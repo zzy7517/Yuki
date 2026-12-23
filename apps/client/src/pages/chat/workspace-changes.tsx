@@ -1,28 +1,41 @@
 /*
- * The Changes tab: one flat row per changed file. The file's name leads, then a smaller path,
- * then the lines it gained and lost. A folder is not a row. The files tab keeps its tree.
+ * The Changes tab: restrained branch header with optional PR status badge, comparison and sync
+ * controls, collapsible change filter, and flat changed-file rows with right-aligned diff stats.
  */
-import type { ListedChange } from "./workspace-state";
-import type { WorkspaceComparison } from "@yuki/client-contracts";
-import { LayoutSelect } from "../../ui";
-import { cleanup, View, windowSize } from "nsh";
+import type {
+  WorkspaceComparison,
+  WorkspacePullRequestView,
+} from "@yuki/client-contracts";
+import { cleanup, openUrl, signal, View, windowSize } from "nsh";
 import {
   Button,
-  Icon,
   colors,
   focusRing,
   grow,
+  Icon,
   Label,
   row,
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
+import type { IconName } from "../../components/icons";
 import { canHover } from "../../components/menu";
-import { control, icon, radius, space, weight } from "../../components/tokens";
-import { hint } from "../../ui/tooltip";
+import type { light } from "../../components/theme";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import type { WorkspaceState } from "./workspace-state";
+import { LayoutSelect, SearchField } from "../../ui";
+import { createDismissable } from "../../ui/behaviors";
+import { hint } from "../../ui/tooltip";
+import { branchWords } from "./workspace-policy";
+import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
   baseName,
   changeCaption,
@@ -32,15 +45,21 @@ import {
 
 export type ChangesState = Pick<
   WorkspaceState,
+  | "activeStatus"
+  | "changes"
+  | "changesQuery"
   | "expanded"
   | "fetchRemote"
   | "fetching"
   | "gitless"
   | "many"
   | "openChange"
+  | "plain"
+  | "pullRequest"
   | "read"
   | "reading"
   | "sections"
+  | "status"
   | "toggle"
 > &
   Partial<
@@ -54,7 +73,125 @@ const PREFETCH_HOVER_MS = 60;
 /** Comparison branch menu width: fits typical remote branch names without crowding. */
 const branchMenuWidth = 288;
 
-/** One changed file: its name, the path behind it, and the lines it gained and lost. */
+/** Filter a group's changed files by path substring (case-insensitive). */
+function filterChanges(
+  items: readonly ListedChange[],
+  query: string,
+): ListedChange[] {
+  const words = query.trim().toLowerCase();
+  if (words === "") return [...items];
+  return items.filter((one) =>
+    changeFullPath(one.path, one.repo).toLowerCase().includes(words),
+  );
+}
+
+/**
+ * Restrained PR/MR status link shown on the right of the branch row.
+ * Clearly distinguishes Open (green gitPullRequest), Draft (muted gitPullRequest),
+ * and Merged (purple gitMerge) without pastel box clutter; omitted when no PR exists.
+ */
+function PullRequestBadge(props: { pr: WorkspacePullRequestView | null }) {
+  const presentation = (): {
+    icon: IconName;
+    tone: keyof typeof light;
+    label: string;
+    stateText: string;
+    iconTestID: string;
+  } | null => {
+    const pr = props.pr;
+    if (!pr) return null;
+    if (pr.state === "merged") {
+      const stateText = uiText("workspacePrMerged");
+      return {
+        icon: "gitMerge",
+        tone: "purple",
+        label: uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: stateText,
+        }),
+        stateText,
+        iconTestID: "workspace-pr-merged",
+      };
+    }
+    if (pr.state === "draft") {
+      const stateText = uiText("workspacePrDraft");
+      return {
+        icon: "gitPullRequest",
+        tone: "muted",
+        label: uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: stateText,
+        }),
+        stateText,
+        iconTestID: "workspace-pr-draft",
+      };
+    }
+    if (pr.state === "closed") {
+      const stateText = uiText("workspacePrClosed");
+      return {
+        icon: "gitPullRequest",
+        tone: "muted",
+        label: uiText("workspacePrBadgeLabel", {
+          number: pr.number,
+          state: stateText,
+        }),
+        stateText,
+        iconTestID: "workspace-pr-closed",
+      };
+    }
+    const stateText = uiText("workspacePrOpen");
+    return {
+      icon: "gitPullRequest",
+      tone: "green",
+      label: uiText("workspacePrNumber", { number: pr.number }),
+      stateText,
+      iconTestID: "workspace-pr-open",
+    };
+  };
+  return (
+    <If when={presentation()}>
+      {(meta) => {
+        const pr = () => props.pr!;
+        const fullLabel = () =>
+          pr().title
+            ? uiText("workspacePrBadgeTitle", {
+                number: pr().number,
+                state: meta().stateText,
+                title: pr().title!,
+              })
+            : uiText("workspacePrBadgeLabel", {
+                number: pr().number,
+                state: meta().stateText,
+              });
+        return (
+          <View testID="workspace-pr-link" style={{ flexShrink: 0 }}>
+            <Button
+              label={meta().label}
+              accessibilityLabel={fullLabel()}
+              tooltip={fullLabel()}
+              icon={meta().icon}
+              iconTestID={meta().iconTestID}
+              tone="ghost"
+              size={control.sm}
+              iconSize={icon.sm}
+              labelVariant="caption"
+              labelWeight={weight.medium}
+              labelTone={meta().tone}
+              onPress={() => {
+                const url = pr().url;
+                if (url.startsWith("https://") || url.startsWith("http://")) {
+                  void openUrl(url);
+                }
+              }}
+            />
+          </View>
+        );
+      }}
+    </If>
+  );
+}
+
+/** One changed file: its name, the muted directory path behind it, and right-aligned diff stats. */
 function ChangeRow(props: {
   change: ListedChange;
   onOpen: (change: ListedChange) => void;
@@ -109,7 +246,7 @@ function ChangeRow(props: {
       style={{
         ...row,
         alignItems: "center",
-        minHeight: space[32],
+        minHeight: control.md,
         paddingRight: space[4],
         gap: space[4],
       }}
@@ -134,16 +271,16 @@ function ChangeRow(props: {
         onMouseLeave={cancelPrefetch}
         onFocusIn={schedulePrefetch}
         onFocusOut={cancelPrefetch}
-        hoverStyle={{ backgroundColor: c().selected }}
-        focusVisibleStyle={focusRing(c())}
+        hoverStyle={{ backgroundColor: c().selectedSoft }}
+        focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
           alignItems: "center",
           flex: 1,
           minWidth: 0,
-          minHeight: space[32],
+          minHeight: control.md,
           gap: space[8],
-          paddingLeft: space[8],
+          paddingLeft: space[12],
           paddingRight: space[4],
           cursor: "pointer",
         }}
@@ -181,27 +318,53 @@ function ChangeRow(props: {
           </Label>
         </View>
         <If when={change().staged}>
-          <Label variant="caption" tone="muted">
+          <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
             {stage()}
           </Label>
         </If>
-        <If when={change().plus > 0}>
-          <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
-            {`+${counts().plus}`}
-          </Label>
-        </If>
-        <If when={change().minus > 0}>
-          <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
-            {`−${counts().minus}`}
-          </Label>
-        </If>
-        <Label
-          mono
-          variant="caption"
-          tone={mark() === "D" ? "red" : mark() === "A" ? "green" : "warning"}
+        <View
+          style={{
+            ...row,
+            alignItems: "center",
+            gap: space[4],
+            flexShrink: 0,
+          }}
         >
-          {mark()}
-        </Label>
+          <If when={change().plus > 0}>
+            <Label
+              variant="caption"
+              mono
+              tone="green"
+              style={{ flexShrink: 0 }}
+            >
+              {`+${counts().plus}`}
+            </Label>
+          </If>
+          <If when={change().minus > 0}>
+            <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
+              {`−${counts().minus}`}
+            </Label>
+          </If>
+          <View
+            style={{
+              width: space[16],
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <Label
+              mono
+              variant="caption"
+              weight={weight.medium}
+              tone={
+                mark() === "D" ? "red" : mark() === "A" ? "green" : "warning"
+              }
+            >
+              {mark()}
+            </Label>
+          </View>
+        </View>
       </View>
     </View>
   );
@@ -306,7 +469,7 @@ function Baseline(props: {
   const selectedValue = () => (info().custom ? (info().target ?? "") : "");
   return (
     <View style={{ paddingHorizontal: space[8], gap: space[4] }}>
-      <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+      <View style={{ ...row, alignItems: "center", gap: space[4] }}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <LayoutSelect
             accessibilityLabel={uiText("workspaceBaseline")}
@@ -373,7 +536,7 @@ function Baseline(props: {
                   ...row,
                   alignItems: "center",
                   gap: space[4],
-                  minHeight: control.md,
+                  minHeight: control.sm,
                   minWidth: 0,
                   paddingHorizontal: space[4],
                   borderRadius: radius.md,
@@ -384,7 +547,7 @@ function Baseline(props: {
                   {uiText("workspaceBaseline")}
                 </Label>
                 <Label
-                  variant="small"
+                  variant="caption"
                   mono
                   lines={1}
                   style={{ flexShrink: 1, minWidth: 0 }}
@@ -396,41 +559,72 @@ function Baseline(props: {
             }
           />
         </View>
+        <If when={!failed() && (ahead() > 0 || behind() > 0)}>
+          <View
+            style={{
+              ...row,
+              alignItems: "center",
+              gap: space[4],
+              flexShrink: 0,
+            }}
+          >
+            <If when={ahead() > 0}>
+              <Label variant="caption" mono tone="muted">
+                {`↑${ahead()}`}
+              </Label>
+            </If>
+            <If when={behind() > 0}>
+              <Label variant="caption" mono tone="muted">
+                {`↓${behind()}`}
+              </Label>
+            </If>
+          </View>
+        </If>
         <Button
           label={uiText("workspaceFetch")}
           tone="ghost"
           size={control.sm}
+          labelVariant="caption"
+          labelTone="muted"
+          hoverTone="ink"
           busy={busy()}
           disabled={(props.state.reading() && !busy()) || syncingAny()}
           onPress={() => void props.state.fetchRemote(target())}
         />
       </View>
-      <Label variant="caption" tone={failed() ? "warning" : "muted"}>
-        {(info().targetOid?.slice(0, 8) ?? "") +
-          "  " +
-          uiText(
-            failed()
-              ? "workspaceFetchFailed"
-              : info().freshness === "fetched"
-                ? "workspaceFetched"
-                : "workspaceCached",
-          )}
-      </Label>
-      <If when={!failed()}>
-        <Label
-          variant="caption"
-          tone={
-            info().state === "merged" && behind() === 0
-              ? "green"
-              : info().committed
-                ? "muted"
-                : "warning"
-          }
-        >
-          {uiText(comparisonWord(info())) +
-            (countsCaption() ? ` · ${countsCaption()}` : "")}
+      <View
+        style={{
+          paddingHorizontal: space[4],
+          gap: space[2],
+        }}
+      >
+        <Label variant="caption" tone={failed() ? "warning" : "muted"}>
+          {(info().targetOid?.slice(0, 8) ?? "") +
+            "  " +
+            uiText(
+              failed()
+                ? "workspaceFetchFailed"
+                : info().freshness === "fetched"
+                  ? "workspaceFetched"
+                  : "workspaceCached",
+            )}
         </Label>
-      </If>
+        <If when={!failed()}>
+          <Label
+            variant="caption"
+            tone={
+              info().state === "merged" && behind() === 0
+                ? "green"
+                : info().committed
+                  ? "muted"
+                  : "warning"
+            }
+          >
+            {uiText(comparisonWord(info())) +
+              (countsCaption() ? ` · ${countsCaption()}` : "")}
+          </Label>
+        </If>
+      </View>
       <If when={showSync()}>
         <View
           style={{
@@ -438,6 +632,7 @@ function Baseline(props: {
             alignItems: "center",
             flexWrap: "wrap",
             gap: space[4],
+            paddingHorizontal: space[4],
             paddingTop: space[2],
           }}
         >
@@ -519,7 +714,7 @@ function Baseline(props: {
       </If>
       <If when={syncAlert()}>
         {(alert) => (
-          <View role="alert">
+          <View role="alert" style={{ paddingHorizontal: space[4] }}>
             <Label variant="caption" tone={alert().tone}>
               {alert().text}
             </Label>
@@ -534,11 +729,14 @@ function Group(props: {
   state: ChangesState;
   section: Section;
   committed: boolean;
+  query: string;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
-  const items = () =>
+  const rawItems = () =>
     props.committed ? props.section.committed : props.section.working;
+  const items = () => filterChanges(rawItems(), props.query);
+  const filtering = () => props.query.trim() !== "";
   const truncated = () =>
     props.committed
       ? props.section.answer?.comparison?.committed?.truncated
@@ -547,90 +745,111 @@ function Group(props: {
     uiText(props.committed ? "workspaceBranchChanges" : "workspaceWorking") +
     " " +
     items().length +
-    (truncated() ? "+" : "");
+    (!filtering() && truncated() ? "+" : "");
   const key = () =>
     JSON.stringify([props.section.repo.target, props.committed]);
-  const open = () => props.state.expanded(key());
+  const open = () => filtering() || props.state.expanded(key());
   return (
-    <View>
-      <View
-        style={{
-          ...row,
-          alignItems: "center",
-          paddingHorizontal: space[8],
-          minHeight: space[32],
-        }}
-      >
+    <If when={!filtering() || items().length > 0}>
+      <View>
         <View
-          role="button"
-          accessibilityLabel={label()}
-          onPress={() => props.state.toggle(key(), !open())}
           style={{
             ...row,
-            flex: 1,
             alignItems: "center",
-            gap: space[4],
-            minHeight: space[32],
-            cursor: "pointer",
+            paddingLeft: space[12],
+            paddingRight: space[8],
+            minHeight: control.md,
           }}
         >
-          <Icon name={open() ? "down" : "right"} size={icon.sm} tone="muted" />
-          <Label variant="small" weight={weight.strong} tone="muted">
-            {label()}
-          </Label>
-        </View>
-        <If when={items().length > 0}>
-          <Button
-            label={uiText("workspaceViewAll")}
-            tone="ghost"
-            size={control.sm}
-            onPress={() => {
-              const list = items();
-              if (props.onOpenAllCenter) {
-                props.onOpenAllCenter({
-                  section: props.section,
-                  committed: props.committed,
-                  items: list,
-                });
-              } else if (list[0]) {
-                void props.state.openChange(list[0], { items: list, index: 0 });
-              }
+          <View
+            role="button"
+            accessibilityLabel={label()}
+            onPress={() => props.state.toggle(key(), !open())}
+            style={{
+              ...row,
+              flex: 1,
+              alignItems: "center",
+              gap: space[4],
+              minHeight: control.md,
+              cursor: "pointer",
             }}
-          />
+          >
+            <Icon
+              name={open() ? "down" : "right"}
+              size={icon.sm}
+              tone="muted"
+            />
+            <Label variant="caption" weight={weight.medium} tone="muted">
+              {label()}
+            </Label>
+          </View>
+          <If when={items().length > 0}>
+            <Button
+              label={uiText("workspaceViewAll")}
+              tone="ghost"
+              size={control.sm}
+              labelVariant="caption"
+              labelTone="muted"
+              hoverTone="ink"
+              onPress={() => {
+                const list = items();
+                if (props.onOpenAllCenter) {
+                  props.onOpenAllCenter({
+                    section: props.section,
+                    committed: props.committed,
+                    items: list,
+                  });
+                } else if (list[0]) {
+                  void props.state.openChange(list[0], {
+                    items: list,
+                    index: 0,
+                  });
+                }
+              }}
+            />
+          </If>
+        </View>
+        <If when={open()}>
+          <Each
+            of={items()}
+            key={(change) =>
+              change.path +
+              "\0" +
+              (change.committed ?? "") +
+              "\0" +
+              (change.from ?? "")
+            }
+          >
+            {(change) => (
+              <ChangeRow
+                change={change()}
+                onOpen={props.onOpenCenter ?? props.state.openChange}
+                onPrefetch={props.state.prefetchDiff}
+              />
+            )}
+          </Each>
+          <If when={!filtering() && truncated()}>
+            <Label
+              variant="caption"
+              tone="muted"
+              style={{
+                paddingHorizontal: space[12],
+                paddingVertical: space[4],
+              }}
+            >
+              {uiText("workspaceMoreChanges")}
+            </Label>
+          </If>
         </If>
       </View>
-      <If when={open()}>
-        <Each
-          of={items()}
-          key={(change) =>
-            change.path +
-            "\0" +
-            (change.committed ?? "") +
-            "\0" +
-            (change.from ?? "")
-          }
-        >
-          {(change) => (
-            <ChangeRow
-              change={change()}
-              onOpen={props.onOpenCenter ?? props.state.openChange}
-              onPrefetch={props.state.prefetchDiff}
-            />
-          )}
-        </Each>
-        <If when={truncated()}>
-          <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
-            {uiText("workspaceMoreChanges")}
-          </Label>
-        </If>
-      </If>
-    </View>
+    </If>
   );
 }
 
 function Repository(props: {
   state: ChangesState;
   section: Section;
+  query: string;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
@@ -640,9 +859,9 @@ function Repository(props: {
   return (
     <View
       style={{
-        paddingVertical: space[8],
+        paddingVertical: space[4],
         gap: space[4],
-        borderBottomWidth: 1,
+        borderBottomWidth: props.state.many() ? border.hair : 0,
         borderColor: c().border,
       }}
     >
@@ -650,9 +869,10 @@ function Repository(props: {
         <View
           style={{
             ...row,
-            paddingHorizontal: space[8],
+            paddingHorizontal: space[12],
             gap: space[8],
             alignItems: "center",
+            minHeight: control.md,
           }}
         >
           <Label
@@ -664,10 +884,22 @@ function Repository(props: {
             {section().repo.label}
           </Label>
           <Icon name="gitBranch" size={icon.sm} tone="muted" />
-          <Label variant="small" mono lines={1} style={{ flexShrink: 1 }}>
-            {section().answer?.branch ??
-              (section().answer ? "HEAD" : uiText("workspaceUnavailable"))}
-          </Label>
+          <View
+            tooltip={
+              section().answer?.path
+                ? hint(section().answer!.path, c)
+                : undefined
+            }
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            <Label variant="small" mono lines={1}>
+              {section().answer?.branch ??
+                (section().answer ? "HEAD" : uiText("workspaceUnavailable"))}
+            </Label>
+          </View>
+          <PullRequestBadge
+            pr={props.state.pullRequest(section().repo.target)}
+          />
         </View>
       </If>
       <If when={info()}>
@@ -684,6 +916,7 @@ function Repository(props: {
           state={props.state}
           section={section()}
           committed={false}
+          query={props.query}
           onOpenCenter={props.onOpenCenter}
           onOpenAllCenter={props.onOpenAllCenter}
         />
@@ -692,6 +925,7 @@ function Repository(props: {
             state={props.state}
             section={section()}
             committed
+            query={props.query}
             onOpenCenter={props.onOpenCenter}
             onOpenAllCenter={props.onOpenAllCenter}
           />
@@ -706,57 +940,234 @@ export function ChangesPane(props: {
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
+  const c = colors();
+  const searchOpen = signal(false);
+  const query = () => props.state.changesQuery();
+  const searchVisible = () => searchOpen() || query().length > 0;
+  const closeSearch = () => {
+    props.state.changesQuery.set("");
+    searchOpen.set(false);
+  };
+  const currentStatus = () =>
+    props.state.activeStatus() ?? props.state.status();
+  const hasEntries = () =>
+    props.state
+      .sections()
+      .some((s) => s.answer?.comparison || s.working.length || !s.answer);
+  const totalCount = () =>
+    props.state
+      .sections()
+      .reduce((sum, s) => sum + s.working.length + s.committed.length, 0);
+  const totalPlus = () =>
+    props.state.many()
+      ? props.state
+          .changes()
+          .reduce((sum, one) => sum + (one.plus < 0 ? 0 : one.plus), 0)
+      : (props.state.status()?.plus ?? 0);
+  const totalMinus = () =>
+    props.state.many()
+      ? props.state
+          .changes()
+          .reduce((sum, one) => sum + (one.minus < 0 ? 0 : one.minus), 0)
+      : (props.state.status()?.minus ?? 0);
+  const anyMatches = () => {
+    if (query().trim() === "") return true;
+    return props.state
+      .sections()
+      .some(
+        (s) =>
+          filterChanges(s.working, query()).length > 0 ||
+          filterChanges(s.committed, query()).length > 0,
+      );
+  };
   return (
-    <If
-      when={!props.state.gitless()}
-      else={
-        <EmptyState
-          testID="workspace-not-git"
-          size="page"
-          status="empty"
-          loading={null}
-          error={null}
-          announce
-          empty={{
-            title: uiText("workspaceNotRepository"),
-            description: uiText("workspaceNotRepositoryHint"),
+    <View style={{ ...grow, minHeight: 0 }}>
+      <If when={!props.state.many()}>
+        <View
+          style={{
+            ...row,
+            alignItems: "center",
+            gap: space[8],
+            minHeight: space[32],
+            paddingLeft: space[12],
+            paddingRight: space[4],
+            paddingVertical: space[4],
+            flexShrink: 0,
           }}
-        />
-      }
-    >
+        >
+          <Icon
+            name={props.state.plain() ? "folder" : "gitBranch"}
+            size={icon.md}
+            tone="muted"
+          />
+          <View
+            tooltip={
+              currentStatus()?.path ? hint(currentStatus()!.path, c) : undefined
+            }
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            <Label variant="small" mono weight={weight.medium} lines={1}>
+              {branchWords(currentStatus())}
+            </Label>
+          </View>
+          <If when={!props.state.plain()}>
+            <PullRequestBadge pr={props.state.pullRequest()} />
+          </If>
+        </View>
+      </If>
       <If
-        when={props.state
-          .sections()
-          .some((s) => s.answer?.comparison || s.working.length || !s.answer)}
+        when={!props.state.gitless()}
         else={
           <EmptyState
+            testID="workspace-not-git"
             size="page"
             status="empty"
             loading={null}
             error={null}
+            announce
             empty={{
-              title: uiText("workspaceNoChanges"),
-              description: uiText("workspaceNoChangesHint"),
+              title: uiText("workspaceNotRepository"),
+              description: uiText("workspaceNotRepositoryHint"),
             }}
           />
         }
       >
-        <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
-          <Each
-            of={props.state.sections().filter((s) => s.answer?.isGit !== false)}
-            key={(section) => JSON.stringify(section.repo.target)}
+        <If
+          when={hasEntries()}
+          else={
+            <EmptyState
+              size="page"
+              status="empty"
+              loading={null}
+              error={null}
+              empty={{
+                title: uiText("workspaceNoChanges"),
+                description: uiText("workspaceNoChangesHint"),
+              }}
+            />
+          }
+        >
+          <View
+            style={{
+              ...row,
+              alignItems: "center",
+              gap: space[8],
+              minHeight: control.md,
+              paddingLeft: space[12],
+              paddingRight: space[4],
+              flexShrink: 0,
+            }}
           >
-            {(section) => (
-              <Repository
-                state={props.state}
-                section={section()}
-                onOpenCenter={props.onOpenCenter}
-                onOpenAllCenter={props.onOpenAllCenter}
+            <Label variant="caption" weight={weight.medium} tone="mutedInk">
+              {uiText("workspaceAllChanges")}
+            </Label>
+            <Label variant="caption" mono tone="muted">
+              {String(totalCount()) +
+                (props.state.sections().some((s) => s.answer?.truncated)
+                  ? "+"
+                  : "")}
+            </Label>
+            <If when={totalPlus() > 0}>
+              <Label variant="caption" mono tone="green">
+                {`+${totalPlus()}`}
+              </Label>
+            </If>
+            <If when={totalMinus() > 0}>
+              <Label variant="caption" mono tone="red">
+                {`−${totalMinus()}`}
+              </Label>
+            </If>
+            <View style={{ flex: 1 }} />
+            <Button
+              label={uiText("workspaceSearchChanges")}
+              tooltip={uiText("workspaceSearchChanges")}
+              icon="search"
+              iconOnly
+              tone="ghost"
+              size={control.sm}
+              iconSize={icon.sm}
+              labelTone={searchVisible() ? "ink" : "muted"}
+              hoverTone="ink"
+              selected={searchVisible()}
+              expanded={searchVisible()}
+              iconTestID="workspace-changes-search"
+              onPress={() => {
+                if (searchVisible()) closeSearch();
+                else searchOpen.set(true);
+              }}
+            />
+          </View>
+          <If when={searchVisible()}>
+            <ChangesSearchBar
+              value={query()}
+              onChange={props.state.changesQuery.set}
+              onClose={closeSearch}
+            />
+          </If>
+          <If
+            when={anyMatches()}
+            else={
+              <EmptyState
+                size="page"
+                status="empty"
+                loading={null}
+                error={null}
+                announce
+                empty={{ title: uiText("workspaceNoChangesMatch") }}
               />
-            )}
-          </Each>
-        </SmoothScroll>
+            }
+          >
+            <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
+              <Each
+                of={props.state
+                  .sections()
+                  .filter((s) => s.answer?.isGit !== false)}
+                key={(section) => JSON.stringify(section.repo.target)}
+              >
+                {(section) => (
+                  <Repository
+                    state={props.state}
+                    section={section()}
+                    query={query()}
+                    onOpenCenter={props.onOpenCenter}
+                    onOpenAllCenter={props.onOpenAllCenter}
+                  />
+                )}
+              </Each>
+            </SmoothScroll>
+          </If>
+        </If>
       </If>
-    </If>
+    </View>
+  );
+}
+
+/** Mounted only while open so Escape closes the search bar without blocking outer overlays. */
+function ChangesSearchBar(props: {
+  value: string;
+  onChange: (value: string) => void;
+  onClose: () => void;
+}) {
+  createDismissable({ onDismiss: props.onClose });
+  return (
+    <View
+      style={{
+        paddingHorizontal: space[8],
+        paddingBottom: space[8],
+        flexShrink: 0,
+      }}
+    >
+      <SearchField
+        label={uiText("workspaceFilterChanges")}
+        placeholder={uiText("workspaceFilterChanges")}
+        compact
+        autoFocus
+        value={props.value}
+        onChange={props.onChange}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") props.onClose();
+        }}
+      />
+    </View>
   );
 }

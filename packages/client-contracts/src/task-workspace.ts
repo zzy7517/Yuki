@@ -279,6 +279,26 @@ export interface WorkspaceFileView {
   truncated: boolean;
 }
 
+/** Lifecycle state of a pull/merge request associated with a workspace branch. */
+export type WorkspacePullRequestState = "open" | "draft" | "merged" | "closed";
+
+/** Lightweight pull/merge request metadata shown beside a workspace branch. */
+export interface WorkspacePullRequestView {
+  /** PR/MR number (e.g. 2591). */
+  number: number;
+  /** Validated http(s) URL to open externally. */
+  url: string;
+  /** Current state: open/draft (unmerged), merged, or closed. */
+  state: WorkspacePullRequestState;
+  /** Optional short title for tooltips and accessibility labels. */
+  title?: string;
+}
+
+/** `taskWorkspace.pullRequest`: optional PR status for the current branch (null when none/unavailable). */
+export interface TaskWorkspacePullRequestResult {
+  pullRequest: WorkspacePullRequestView | null;
+}
+
 /** `taskWorkspace.tree`: the workspace's files, relative to it, as its machine walked them. */
 export type TaskWorkspaceTreeResult = {
   files: string[];
@@ -364,6 +384,8 @@ export interface TaskWorkspaceDiffBatchResult {
 
 export interface TaskWorkspaceArgs {
   status: WorkspaceTarget & { refreshRemote?: boolean };
+  /** Non-blocking lookup of the PR/MR associated with the current branch (cached, degrades silently). */
+  pullRequest: WorkspaceTarget & { branch?: string; refresh?: boolean };
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };
   /**
@@ -434,6 +456,7 @@ export interface TaskWorkspaceArgs {
 /** What the `taskWorkspace` calls answer. */
 export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
+  pullRequest: TaskWorkspacePullRequestResult;
   setComparison: WorkspaceStatusView;
   syncBranch: TaskWorkspaceSyncBranchResult;
   diff: WorkspaceDiffView;

@@ -9,6 +9,7 @@ import type {
   WorkspaceDiffView,
   WorkspaceChangeView,
   WorkspaceFileView,
+  WorkspacePullRequestView,
   WorkspaceStatusView,
   WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
@@ -315,8 +316,56 @@ const treeViewCache = new WeakMap<
   Map<string, WorkspaceTreeViewState>
 >();
 const SNAPSHOT_CACHE_MAX = 32;
+/** Last non-blocking PR lookup per (host, origin, target, branch). */
+const prCache = new WeakMap<
+  object,
+  Map<string, WorkspacePullRequestView | null>
+>();
+const PR_CACHE_MAX = 32;
 const PREFETCH_CONCURRENCY = 2;
 const AUTO_REFRESH_DEBOUNCE_MS = 200;
+
+function prCacheKey(
+  address: string | undefined,
+  target: WorkspaceTarget,
+  branch: string,
+): string {
+  return JSON.stringify([address ?? "", workspaceTargetKey(target), branch]);
+}
+
+function getCachedPullRequest(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  branch: string,
+): { hit: true; value: WorkspacePullRequestView | null } | { hit: false } {
+  const map = prCache.get(host);
+  const key = prCacheKey(address, target, branch);
+  if (!map || !map.has(key)) return { hit: false };
+  return { hit: true, value: map.get(key) ?? null };
+}
+
+function setCachedPullRequest(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  branch: string,
+  value: WorkspacePullRequestView | null,
+): void {
+  let map = prCache.get(host);
+  if (!map) {
+    map = new Map();
+    prCache.set(host, map);
+  }
+  const key = prCacheKey(address, target, branch);
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > PR_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 type WorkspaceMutation = { targetKey: string; seq: number; source: symbol };
 const mutationSignals = new WeakMap<object, Signal<WorkspaceMutation>>();
@@ -766,6 +815,16 @@ export function createWorkspaceState(
     if (targetMap === folders) persistTreeFolders();
   }
   let seenQuery = "";
+  const changesQuery = signal("");
+  const pullRequests = signal<Map<string, WorkspacePullRequestView | null>>(
+    new Map(),
+  );
+  const pullRequest = (
+    target: WorkspaceTarget = defaultTarget,
+  ): WorkspacePullRequestView | null =>
+    pullRequests().get(workspaceTargetKey(target)) ?? null;
+  const prAsked = new Map<string, string>();
+  const prSeq = new Map<string, number>();
   effect(() => {
     const nextQuery = query();
     if (nextQuery === seenQuery) return;
@@ -1082,7 +1141,75 @@ export function createWorkspaceState(
     const done = await read({ target, fetch: true });
     if (done === undefined) return;
     if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
+    const row = checkouts().find((one) => sameTarget(one.repo.target, target));
+    if (row?.answer?.isGit !== false && row?.answer?.branch) {
+      void readPullRequest(target, row.answer.branch, { refresh: true });
+    }
     notifyWorkspaceMutated(host, target, instanceId);
+  }
+
+  function setPullRequestEntry(
+    targetKey: string,
+    value: WorkspacePullRequestView | null,
+  ) {
+    pullRequests.update((map) => {
+      if (map.get(targetKey) === value && map.has(targetKey)) return map;
+      const next = new Map(map);
+      next.set(targetKey, value);
+      return next;
+    });
+  }
+
+  /** Non-blocking, cached PR/MR lookup for one checkout; degrades silently on any failure. */
+  async function readPullRequest(
+    target: WorkspaceTarget,
+    branch: string | null | undefined,
+    prOptions?: { refresh?: boolean },
+  ) {
+    const targetKey = workspaceTargetKey(target);
+    const cleanBranch = branch?.trim() ?? "";
+    if (!alive || !cleanBranch || !host.can("taskWorkspace.pullRequest")) {
+      setPullRequestEntry(targetKey, null);
+      return;
+    }
+    if (!prOptions?.refresh) {
+      const cached = getCachedPullRequest(host, address, target, cleanBranch);
+      if (cached.hit) setPullRequestEntry(targetKey, cached.value);
+      if (prAsked.get(targetKey) === cleanBranch) return;
+    }
+    prAsked.set(targetKey, cleanBranch);
+    const seq = (prSeq.get(targetKey) ?? 0) + 1;
+    prSeq.set(targetKey, seq);
+    try {
+      const answer = await host.call("taskWorkspace", "pullRequest", {
+        ...target,
+        branch: cleanBranch,
+        ...(prOptions?.refresh ? { refresh: true } : {}),
+      });
+      if (!alive || prSeq.get(targetKey) !== seq) return;
+      const currentBranch = checkouts().find((one) =>
+        sameTarget(one.repo.target, target),
+      )?.answer?.branch;
+      if (currentBranch && currentBranch !== cleanBranch) return;
+      const value = answer?.pullRequest ?? null;
+      setCachedPullRequest(host, address, target, cleanBranch, value);
+      setPullRequestEntry(targetKey, value);
+    } catch {
+      // Degrade silently: never surface PR lookup failures or block workspace status.
+    }
+  }
+
+  function refreshPullRequests(force = false) {
+    if (!alive || !host.can("taskWorkspace.pullRequest")) return;
+    for (const row of checkouts()) {
+      if (row.answer?.isGit === false || !row.answer?.branch) {
+        setPullRequestEntry(workspaceTargetKey(row.repo.target), null);
+        continue;
+      }
+      void readPullRequest(row.repo.target, row.answer.branch, {
+        refresh: force,
+      });
+    }
   }
 
   async function syncBranch(
@@ -1468,7 +1595,10 @@ export function createWorkspaceState(
     }
   }
 
-  async function refresh(refreshOptions?: { includeFiles?: boolean }) {
+  async function refresh(refreshOptions?: {
+    includeFiles?: boolean;
+    refreshPr?: boolean;
+  }) {
     const requestId = openedRequestId;
     const readingStatus = read();
     const shouldRefreshFiles =
@@ -1484,6 +1614,9 @@ export function createWorkspaceState(
       }
     }
     await readingStatus;
+    if (refreshOptions?.refreshPr || tab() === "changes") {
+      refreshPullRequests(Boolean(refreshOptions?.refreshPr));
+    }
     const at = opened();
     if (
       at &&
@@ -2023,6 +2156,13 @@ export function createWorkspaceState(
       if (tab() === "files" && status() !== undefined && !filesAsked)
         void untracked(readFiles);
     });
+    // Lazily query PR status in the background when the Changes tab is open, without blocking status/tree.
+    effect(() => {
+      if (tab() !== "changes") return;
+      const rows = checkouts();
+      if (rows.length === 0) return;
+      untracked(() => refreshPullRequests(false));
+    });
     // Auto-refresh when the app returns to foreground.
     let wasActive = untracked(lifecycle) === "active";
     effect(() => {
@@ -2096,6 +2236,8 @@ export function createWorkspaceState(
     syncBranch,
     files,
     query,
+    changesQuery,
+    pullRequest,
     words,
     committing,
     notice,

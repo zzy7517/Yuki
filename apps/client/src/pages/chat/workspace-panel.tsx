@@ -1,29 +1,41 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
-import { effect, Scroll, type Signal, untracked, View } from "nsh";
-import { Button, colors, grow, Icon, Label, row } from "../../components";
+import { effect, type JSX, Scroll, type Signal, untracked, View } from "nsh";
+import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+} from "../../components";
 import { EmptyState } from "../../components/empty-state";
+import { chosenFade, hoverFade } from "../../components/motion";
 import { showToast } from "../../components/toast";
-import { control, icon, space } from "../../components/tokens";
+import { border, control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Field, Segmented } from "../../ui";
+import { Field } from "../../ui";
+import { createRovingFocus } from "../../ui/behaviors";
+import { hint } from "../../ui/tooltip";
 import type { CenterOpenActions } from "./center-tabs-state";
 import { ChangesPane } from "./workspace-changes";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { inWorkspace, type FileReference } from "./workspace-links";
 import { OpenedFile } from "./workspace-opened";
-import {
-  branchWords,
-  commitShown,
-  codeOf,
-  workspaceProblem,
-} from "./workspace-policy";
+import { commitShown, codeOf, workspaceProblem } from "./workspace-policy";
 import {
   createWorkspaceState,
   workspaceTabs,
   type WorkspaceRepo,
+  type WorkspaceTab,
 } from "./workspace-state";
+
+const tabIcons = {
+  files: "files",
+  changes: "gitBranch",
+} as const;
 
 /** One panel per bound project. Only task targets offer commit-all. */
 export function WorkspacePanel(props: {
@@ -32,6 +44,8 @@ export function WorkspacePanel(props: {
   select: (id: string) => void;
   transparent?: boolean;
   repos?: readonly WorkspaceRepo[];
+  repoTitle?: string | undefined;
+  repoPicker?: JSX.Element | undefined;
   center?: CenterOpenActions | undefined;
 }) {
   const host = useHost();
@@ -67,48 +81,75 @@ export function WorkspacePanel(props: {
     untracked(() => state.openReference(match.path, file.line));
   });
 
-  /** Where the workspace is said to be: its branch and change summary. */
-  function Head() {
+  /** Compact icon tab switcher at the top of the panel (Files / Changes). */
+  function TabBar() {
+    const roving = createRovingFocus<WorkspaceTab>({
+      orientation: "horizontal",
+      activeId: () => state.tab(),
+      items: () => workspaceTabs.map((one) => ({ id: one.value })),
+      onFocusChange: (id) => state.tab.set(id),
+    });
     return (
       <View
         style={{
           ...row,
           alignItems: "center",
+          justifyContent: "space-between",
           gap: space[8],
           height: space[40],
+          paddingHorizontal: space[8],
+          borderBottomWidth: border.hair,
+          borderColor: c().border,
           flexShrink: 0,
         }}
       >
-        <Icon
-          name={state.plain() ? "folder" : "gitBranch"}
-          size={icon.md}
-          tone="muted"
-        />
-        <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
-          {branchWords(state.activeStatus() ?? state.status())}
-        </Label>
-        <If when={state.listShown() && (!state.plain() || state.many())}>
-          <Label mono variant="caption">
-            {String(state.changes().length) +
-              (state.sections().some((s) => s.answer?.truncated) ? "+" : "")}
-          </Label>
-          <Label mono variant="caption" tone="green">{`+${
-            state.many()
-              ? state
-                  .changes()
-                  .reduce((sum, one) => sum + (one.plus < 0 ? 0 : one.plus), 0)
-              : state.status()?.plus
-          }`}</Label>
-          <Label mono variant="caption" tone="red">{`−${
-            state.many()
-              ? state
-                  .changes()
-                  .reduce(
-                    (sum, one) => sum + (one.minus < 0 ? 0 : one.minus),
-                    0,
-                  )
-              : state.status()?.minus
-          }`}</Label>
+        <View
+          role="tablist"
+          captureKeys={roving.captureKeys}
+          onKeyDown={roving.onKeyDown}
+          style={{ ...row, alignItems: "center", gap: space[4], flexShrink: 0 }}
+        >
+          <Each of={workspaceTabs} key={(one) => one.value}>
+            {(one) => {
+              const active = () => state.tab() === one().value;
+              const label = () => uiText(one().label);
+              return (
+                <View
+                  ref={(node) => roving.register(one().value, node)}
+                  role="tab"
+                  focusable={roving.isTabStop(one().value)}
+                  accessibilityLabel={label()}
+                  accessibilityState={{ selected: active() }}
+                  tooltip={hint(label(), c)}
+                  onPress={() => state.tab.set(one().value)}
+                  hoverStyle={
+                    active() ? undefined : { backgroundColor: c().selectedSoft }
+                  }
+                  focusVisibleStyle={focusRing(c(), "inset")}
+                  style={{
+                    ...row,
+                    justifyContent: "center",
+                    width: control.md,
+                    height: control.md,
+                    borderRadius: radius.md,
+                    backgroundColor: active() ? c().selected : "transparent",
+                    cursor: "pointer",
+                    ...hoverFade(),
+                    ...chosenFade(active()),
+                  }}
+                >
+                  <Icon
+                    name={tabIcons[one().value]}
+                    size={icon.md}
+                    tone={active() ? "ink" : "muted"}
+                  />
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+        <If when={props.repoPicker !== undefined}>
+          <View style={{ minWidth: 0, flexShrink: 1 }}>{props.repoPicker}</View>
         </If>
       </View>
     );
@@ -123,7 +164,7 @@ export function WorkspacePanel(props: {
     return (
       <View
         style={{
-          borderTopWidth: 1,
+          borderTopWidth: border.hair,
           borderColor: c().border,
           padding: space[8],
           gap: space[4],
@@ -173,14 +214,29 @@ export function WorkspacePanel(props: {
       mode: "file",
     });
 
-  /** The two lists with their tabs, and the file opened over them. */
+  /** The two lists with their icon tabs, and the file opened over them. */
   function Body() {
     const tab = state.tab;
     return (
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
-          <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
-            <If when={state.drafts().length}>
+          <TabBar />
+          <If when={state.failure() !== undefined}>
+            <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
+              <FailureLine
+                text={workspaceProblem(state.failure())}
+                retry={() => state.refresh()}
+              />
+            </View>
+          </If>
+          <If when={state.drafts().length}>
+            <View
+              style={{
+                paddingHorizontal: space[8],
+                paddingTop: space[4],
+                flexShrink: 0,
+              }}
+            >
               <Scroll horizontal style={{ height: control.lg, flexShrink: 0 }}>
                 <Each of={state.drafts()}>
                   {(path) => (
@@ -197,16 +253,8 @@ export function WorkspacePanel(props: {
                   )}
                 </Each>
               </Scroll>
-            </If>
-            <Segmented
-              options={workspaceTabs.map((one) => ({
-                value: one.value,
-                label: uiText(one.label),
-              }))}
-              value={tab()}
-              onChange={(value) => state.tab.set(value)}
-            />
-          </View>
+            </View>
+          </If>
         </If>
         <If when={state.listShown() && tab() === "changes"}>
           <ChangesPane
@@ -252,10 +300,28 @@ export function WorkspacePanel(props: {
         <If when={state.listShown() && tab() === "files"}>
           <FilesPane
             state={state}
+            repoTitle={props.repoTitle}
+            repoPath={state.activeStatus()?.path ?? state.status()?.path}
             onOpenCenter={canOpenCenter() ? openFile : undefined}
           />
         </If>
         <If when={!state.listShown()}>
+          <If when={props.repoPicker !== undefined}>
+            <View
+              style={{
+                ...row,
+                alignItems: "center",
+                justifyContent: "flex-end",
+                height: space[40],
+                paddingHorizontal: space[8],
+                borderBottomWidth: border.hair,
+                borderColor: c().border,
+                flexShrink: 0,
+              }}
+            >
+              {props.repoPicker}
+            </View>
+          </If>
           <OpenedFile
             state={state}
             onOpenCenter={
@@ -294,22 +360,6 @@ export function WorkspacePanel(props: {
         backgroundColor: props.transparent ? "transparent" : c().surface,
       }}
     >
-      <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
-        <If when={state.status() !== undefined}>
-          <Label mono variant="caption" tone="muted" lines={1}>
-            {state.activeStatus()?.path}
-          </Label>
-          <Head />
-        </If>
-        <If
-          when={state.status() !== undefined && state.failure() !== undefined}
-        >
-          <FailureLine
-            text={workspaceProblem(state.failure())}
-            retry={() => state.refresh()}
-          />
-        </If>
-      </View>
       <If when={state.status() === undefined}>
         <EmptyState
           size="page"

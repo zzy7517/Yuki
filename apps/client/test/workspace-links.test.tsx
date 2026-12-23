@@ -92,7 +92,6 @@ test("another link to the open file moves the preview and closing consumes the j
   expect(app.shows("label:File contents")).toBe(false);
   await app.press("label:Close login.ts");
   await app.waitFor("label:src/login.ts");
-  expect(app.shows("id:workspace-refresh")).toBe(false);
   await app.press("label:Finish step");
   expect(app.shows("id:workspace-file")).toBe(false);
 });
@@ -211,7 +210,6 @@ test("auto-refresh keeps a reference in edit mode even before typing", async () 
   await app.waitFor("id:workspace-file");
   expect(app.shows("id:center-file-view-src/login.ts")).toBe(true);
   await app.waitFor("label:File contents");
-  expect(app.shows("id:workspace-refresh")).toBe(false);
   await app.press("label:Finish step");
   await app.waitUntil(
     () =>

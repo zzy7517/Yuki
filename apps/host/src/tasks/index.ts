@@ -2764,6 +2764,25 @@ export class Tasks {
         { unordered: true },
       ),
 
+      op(
+        wire,
+        "taskWorkspace",
+        "pullRequest",
+        (args): Promise<TaskWorkspaceResults["pullRequest"]> => {
+          const branch = args.optionalString("branch");
+          const refresh = args.optionalBoolean("refresh");
+          return this.#workspacePanel.pullRequest(
+            workspaceOwner(args),
+            panelDirectory(args),
+            {
+              ...(branch !== undefined ? { branch } : {}),
+              ...(refresh !== undefined ? { refresh } : {}),
+            },
+          );
+        },
+        { unordered: true },
+      ),
+
       op(wire, "taskWorkspace", "setComparison", (args) =>
         this.#workspacePanel.setComparison(
           workspaceOwner(args),

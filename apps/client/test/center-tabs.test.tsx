@@ -341,6 +341,7 @@ test("Enter on a filtered file opens the editor and the fixed tab returns to the
   const app = await openAt(1440, "en-US");
   await app.waitFor("id:workspace-panel >> label:Files");
   await app.press("id:workspace-panel >> label:Files");
+  await app.press("label:Search files");
   await app.waitFor("label:Filter files");
   await app.type("label:Filter files", "login");
   await app.waitFor("label:src/login.ts");

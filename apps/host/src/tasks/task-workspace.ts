@@ -13,11 +13,13 @@ import type {
   TaskWorkspaceDiffBatchEntry,
   TaskWorkspaceDiffBatchItem,
   TaskWorkspaceDiffBatchResult,
+  TaskWorkspacePullRequestResult,
   TaskWorkspaceSyncBranchResult,
   TaskWorkspaceTreeResult,
   WorkspaceDiffLine,
   WorkspaceDiffView,
   WorkspaceFileView,
+  WorkspacePullRequestView,
   WorkspaceStatusView,
   WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
@@ -183,10 +185,21 @@ export interface TaskWorkspaceDeps {
 }
 
 /** A task's workspace, as the panel asks of it. */
+const PR_CACHE_TTL_MS = 60_000;
+const PR_CACHE_MAX = 64;
+
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
   readonly #warn: (message: string) => void;
   readonly #syncingWorkspaces = new Set<string>();
+  readonly #prCache = new Map<
+    string,
+    { value: WorkspacePullRequestView | null; expiresAt: number }
+  >();
+  readonly #prInFlight = new Map<
+    string,
+    Promise<WorkspacePullRequestView | null>
+  >();
 
   constructor(deps: TaskWorkspaceDeps) {
     this.#deps = deps;
@@ -204,6 +217,61 @@ export class TaskWorkspace {
   ): Promise<WorkspaceStatusView> {
     const where = await this.#where(taskId, directoryId, { probe: false });
     return this.#statusFast(where, refreshRemote);
+  }
+
+  /**
+   * Non-blocking, TTL-cached lookup of the PR/MR for the workspace's current branch.
+   * Never throws on missing CLI/network/remote capability; returns `{ pullRequest: null }`.
+   */
+  async pullRequest(
+    owner: Owner,
+    directoryId?: string,
+    options: { branch?: string; refresh?: boolean } = {},
+  ): Promise<TaskWorkspacePullRequestResult> {
+    const where = await this.#where(owner, directoryId, { probe: false });
+    if (where.repository === false || !where.machine.workspacePullRequest) {
+      return { pullRequest: null };
+    }
+    const branch = options.branch?.trim() || "";
+    const cacheKey = JSON.stringify([where.machineId, where.path, branch]);
+    const now = Date.now();
+    if (!options.refresh) {
+      const cached = this.#prCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return { pullRequest: cached.value };
+      }
+      const pending = this.#prInFlight.get(cacheKey);
+      if (pending) {
+        return { pullRequest: await pending };
+      }
+    }
+    const lookup = where.machine
+      .workspacePullRequest({
+        root: where.path,
+        scope: where.scope,
+        ...(branch ? { branch } : {}),
+      })
+      .then((reply) => reply?.pullRequest ?? null)
+      .catch(() => null);
+    this.#prInFlight.set(cacheKey, lookup);
+    try {
+      const value = await lookup;
+      this.#prCache.delete(cacheKey);
+      this.#prCache.set(cacheKey, {
+        value,
+        expiresAt: Date.now() + PR_CACHE_TTL_MS,
+      });
+      while (this.#prCache.size > PR_CACHE_MAX) {
+        const oldest = this.#prCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.#prCache.delete(oldest);
+      }
+      return { pullRequest: value };
+    } finally {
+      if (this.#prInFlight.get(cacheKey) === lookup) {
+        this.#prInFlight.delete(cacheKey);
+      }
+    }
   }
 
   async setComparison(owner: Owner, directoryId?: string, branch?: string) {

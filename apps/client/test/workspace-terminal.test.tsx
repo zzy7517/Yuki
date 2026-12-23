@@ -19,10 +19,10 @@ test("the terminal tab is not drawn where the host declared no terminal ops", as
   const app = await openAt("changes");
   await app.waitFor("id:workspace-panel");
   await app.waitFor("label:Files");
-  // The changes and files tabs are there; the terminal tab is not.
-  expect(app.shows("text:Changes")).toBe(true);
-  expect(app.shows("text:Files")).toBe(true);
-  expect(app.shows("text:Terminal")).toBe(false);
+  // The changes and files icon tabs are there; the terminal tab is not.
+  expect(app.shows("id:workspace-panel >> label:Changes")).toBe(true);
+  expect(app.shows("id:workspace-panel >> label:Files")).toBe(true);
+  expect(app.shows("label:Terminal")).toBe(false);
   expect(app.shows("id:center-tab-add")).toBe(false);
 });
 

@@ -11,7 +11,7 @@ import {
 import { onWindows } from "../../app/platform";
 import { grow, Icon, Label, row } from "../../components";
 import { wheelScroll } from "../../components/scroll-follow";
-import { icon, space } from "../../components/tokens";
+import { control, icon, space } from "../../components/tokens";
 import { DisclosureMark } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import {
@@ -74,7 +74,7 @@ function FolderRow<T extends { path: string }>(props: {
         cursor: "pointer",
         paddingLeft: space[8] + Math.min(props.row.depth, 8) * space[16],
         paddingRight: space[12],
-        minHeight: space[32],
+        minHeight: control.md,
         ...press.fade(),
       }}
     >
@@ -82,9 +82,6 @@ function FolderRow<T extends { path: string }>(props: {
       <Icon name="folder" size={icon.md} tone="muted" />
       <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
         {props.row.name}
-      </Label>
-      <Label variant="caption" tone="muted">
-        {props.row.count}
       </Label>
     </View>
   );
@@ -130,7 +127,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
       each={rows()}
       keyExtractor={(entry) => entry.key}
       initialScrollIndex={startIndex}
-      estimatedItemSize={space[32]}
+      estimatedItemSize={control.md}
       scrollbar={false}
       testID="workspace-files-list"
       ref={(node) => {
