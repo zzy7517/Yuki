@@ -6,8 +6,26 @@
  */
 import type { McpServer } from "@botiverse/oar";
 import { ErrorCode } from "@yuki/remote/protocol";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { SqliteMcpIdempotency } from "../src/mcp/idempotency";
 import { McpBridge } from "../src/ssh/runtimes";
+import { Store } from "../src/store";
+
+const migrationsDir = fileURLToPath(
+  new URL("../src/migrations/", import.meta.url),
+);
+
+function makeIdempotencyStore(now: () => number, ttlMs?: number) {
+  const db = openDatabase(":memory:");
+  applyMigrations(db, loadMigrations(migrationsDir));
+  const store = new Store(db);
+  return {
+    db,
+    idempotency: new SqliteMcpIdempotency(store, now, ttlMs),
+  };
+}
 
 const SERVER = {
   type: "http",
@@ -99,5 +117,152 @@ describe("McpBridge", () => {
       { id: 10, error: { code: ErrorCode.bridge_disconnected } },
       { id: "req-20", error: { code: ErrorCode.bridge_disconnected } },
     ]);
+  });
+
+  it("isolates idempotency keys across shim incarnations, tool/argument fingerprints, and TTL expiration (V-05)", async () => {
+    let clock = 10_000;
+    const { db, idempotency } = makeIdempotencyStore(() => clock, 60_000);
+    try {
+      let fetchCalls = 0;
+      const fakeFetch: typeof fetch = async (_url, init) => {
+        fetchCalls += 1;
+        const body = JSON.parse(String(init?.body)) as {
+          id: number | string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              call: fetchCalls,
+              tool: body.params?.name ?? null,
+              args: body.params?.arguments ?? null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      };
+
+      const sent: Record<string, unknown>[] = [];
+      const bridge = new McpBridge(() => undefined, fakeFetch, idempotency);
+      bridge.out = (_method, params) => {
+        sent.push(JSON.parse(String(params.data)) as Record<string, unknown>);
+      };
+      bridge.register("b-1", bridge.served(SERVER)!);
+
+      // 1. Shim 1 calls toolA with id=1.
+      const callA = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "toolA", arguments: { a: 1, b: 2 } },
+      });
+      await bridge.fromRemote("b-1", callA);
+      expect(fetchCalls).toBe(1);
+      expect(sent.at(-1)?.result).toMatchObject({ call: 1, tool: "toolA" });
+
+      // 2. Shim restarts (shimGone) and calls toolB with the same JSON-RPC id=1:
+      // must NOT collide with toolA's cached result.
+      bridge.shimGone("b-1");
+      const callB = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "toolB", arguments: { x: 9 } },
+      });
+      await bridge.fromRemote("b-1", callB);
+      expect(fetchCalls).toBe(2);
+      expect(sent.at(-1)?.result).toMatchObject({ call: 2, tool: "toolB" });
+
+      // 3. Even on a fresh bridge after host restart (shimEpoch=0), calling toolB with id=1
+      // must NOT hit toolA's cached result, while replaying toolA with canonicalized key order DOES hit cache.
+      const restarted = new McpBridge(() => undefined, fakeFetch, idempotency);
+      const sentRestarted: Record<string, unknown>[] = [];
+      restarted.out = (_method, params) => {
+        sentRestarted.push(
+          JSON.parse(String(params.data)) as Record<string, unknown>,
+        );
+      };
+      restarted.register("b-1", restarted.served(SERVER)!);
+
+      const callAReordered = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "toolA", arguments: { b: 2, a: 1 } },
+      });
+      await restarted.fromRemote("b-1", callAReordered);
+      expect(fetchCalls).toBe(2);
+      expect(sentRestarted.at(-1)?.result).toMatchObject({
+        call: 1,
+        tool: "toolA",
+      });
+
+      await restarted.fromRemote("b-1", callB);
+      expect(fetchCalls).toBe(3);
+      expect(sentRestarted.at(-1)?.result).toMatchObject({
+        call: 3,
+        tool: "toolB",
+      });
+
+      // 4. After TTL expires (without calling sweep()), get() refuses stale cached entries.
+      clock += 60_001;
+      await restarted.fromRemote("b-1", callA);
+      expect(fetchCalls).toBe(4);
+      expect(sentRestarted.at(-1)?.result).toMatchObject({
+        call: 4,
+        tool: "toolA",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("answers deduplicated in-flight waiters with the error response when the upstream tool call fails (V-40)", async () => {
+    const { db, idempotency } = makeIdempotencyStore(() => 1_000);
+    try {
+      let fetchCalls = 0;
+      let releaseFetch!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+      });
+      const fakeFetch: typeof fetch = async () => {
+        fetchCalls += 1;
+        await gate;
+        return new Response("", { status: 502 });
+      };
+
+      const sent: Record<string, unknown>[] = [];
+      const bridge = new McpBridge(() => undefined, fakeFetch, idempotency);
+      bridge.out = (_method, params) => {
+        sent.push(JSON.parse(String(params.data)) as Record<string, unknown>);
+      };
+      bridge.register("b-fail", bridge.served(SERVER)!);
+
+      const payload = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: { name: "flaky_tool", arguments: { n: 1 } },
+      });
+      const first = bridge.fromRemote("b-fail", payload);
+      const second = bridge.fromRemote("b-fail", payload);
+      releaseFetch();
+      await Promise.all([first, second]);
+
+      expect(fetchCalls).toBe(1);
+      expect(sent).toHaveLength(2);
+      expect(sent[0]).toMatchObject({
+        id: 77,
+        error: { code: ErrorCode.bridge_disconnected },
+      });
+      expect(sent[1]).toMatchObject({
+        id: 77,
+        error: { code: ErrorCode.bridge_disconnected },
+      });
+    } finally {
+      db.close();
+    }
   });
 });

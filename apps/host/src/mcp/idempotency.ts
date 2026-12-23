@@ -1,7 +1,7 @@
 import type { Store } from "../store";
 
 export interface McpIdempotency {
-  get(key: string): string | undefined;
+  get(key: string, ttlMs?: number): string | undefined;
   set(key: string, response: string): void;
   sweep(ttlMs?: number): number;
 }
@@ -12,16 +12,24 @@ const DEFAULT_TTL_MS = 24 * 60 * 60_000;
 export class SqliteMcpIdempotency implements McpIdempotency {
   readonly #store: Store;
   readonly #now: () => number;
+  readonly #ttlMs: number;
 
-  constructor(store: Store, now: () => number = Date.now) {
+  constructor(
+    store: Store,
+    now: () => number = Date.now,
+    ttlMs = DEFAULT_TTL_MS,
+  ) {
     this.#store = store;
     this.#now = now;
+    this.#ttlMs = Math.max(0, ttlMs);
   }
 
-  get(key: string): string | undefined {
+  get(key: string, ttlMs = this.#ttlMs): string | undefined {
+    const cutoff = this.#now() - Math.max(0, ttlMs);
     const row = this.#store.get<{ response: string }>(
-      "SELECT response FROM mcp_tool_idempotency WHERE key = ?",
+      "SELECT response FROM mcp_tool_idempotency WHERE key = ? AND created_at >= ?",
       key,
+      cutoff,
     );
     return row?.response;
   }

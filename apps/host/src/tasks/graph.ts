@@ -249,15 +249,20 @@ export class TaskGraph {
   /** What the task waits on: its own edges and its parents', each target once, its own first. */
   heldBy(id: string): HeldEdge[] {
     const out: HeldEdge[] = [];
-    const seen = new Set<string>();
+    const byTarget = new Map<string, HeldEdge>();
     for (const [owner, inherited] of [
       [id, false] as const,
       ...this.ancestorsOf(id).map((a) => [a.id, true] as const),
     ])
       for (const edge of this.dependenciesOf(owner)) {
-        if (seen.has(edge.dependsOnId)) continue;
-        seen.add(edge.dependsOnId);
-        out.push({ ...edge, inherited });
+        const existing = byTarget.get(edge.dependsOnId);
+        if (existing !== undefined) {
+          if (edge.requireDone) existing.requireDone = true;
+          continue;
+        }
+        const held: HeldEdge = { ...edge, inherited };
+        byTarget.set(edge.dependsOnId, held);
+        out.push(held);
       }
     return out;
   }
@@ -353,6 +358,37 @@ export class TaskGraph {
       throw new Error(
         `${nameOf(parent)} cannot be the parent of ${nameOf(task)}: a task cannot be its own ancestor`,
       );
+    // Match checkEdge's ancestor/descendant refusal rules even when `parent.runsWithChildren` is true.
+    const above = [parent, ...this.ancestorsOf(parentId)];
+    const aboveIds = new Set(above.map((t) => t.id));
+    const below = [task, ...this.descendantsOf(taskId)];
+    const belowIds = new Set(below.map((t) => t.id));
+    for (const sub of below) {
+      const dep = this.dependenciesOf(sub.id).find((e) =>
+        aboveIds.has(e.dependsOnId),
+      );
+      if (dep !== undefined) {
+        const target = this.#tasks.get(dep.dependsOnId);
+        if (target !== undefined) {
+          throw new Error(
+            `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, #${sub.number} → #${target.number} → #${sub.number}${TREE_HINT}`,
+          );
+        }
+      }
+    }
+    for (const anc of above) {
+      const dep = this.dependenciesOf(anc.id).find((e) =>
+        belowIds.has(e.dependsOnId),
+      );
+      if (dep !== undefined) {
+        const target = this.#tasks.get(dep.dependsOnId);
+        if (target !== undefined) {
+          throw new Error(
+            `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, #${anc.number} → #${target.number} → #${anc.number}${TREE_HINT}`,
+          );
+        }
+      }
+    }
     const after = new TaskGraph(
       [...this.#tasks.values()].map((t) =>
         t.id === taskId ? { ...t, parentId } : t,

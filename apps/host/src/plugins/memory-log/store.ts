@@ -1054,28 +1054,47 @@ export class MemoryLogStore {
     sessionId: string,
     summary: string,
     keywords?: readonly string[],
+    expectedEndSeq?: number,
   ): boolean {
     const existing = this.#db
       .prepare(
-        "SELECT keywords, updated_at FROM session_index WHERE session_id = ?",
+        "SELECT keywords, end_seq, updated_at FROM session_index WHERE session_id = ?",
       )
-      .get(sessionId) as { keywords: string; updated_at: number } | undefined;
+      .get(sessionId) as
+      | { keywords: string; end_seq: number; updated_at: number }
+      | undefined;
     if (!existing) return false;
+    if (expectedEndSeq !== undefined && existing.end_seq !== expectedEndSeq) {
+      return false;
+    }
     const clean = summary.trim().slice(0, 600);
     if (!clean) return false;
-    this.#db
-      .prepare(
-        `UPDATE session_index
-         SET summary = ?, keywords = ?, source = 'llm', updated_at = ?
-         WHERE session_id = ?`,
-      )
-      .run(
-        clean,
-        keywords ? JSON.stringify(keywords.slice(0, 16)) : existing.keywords,
-        Date.now(),
-        sessionId,
-      );
-    return true;
+    const serializedKeywords = keywords
+      ? JSON.stringify(keywords.slice(0, 16))
+      : existing.keywords;
+    const result =
+      expectedEndSeq === undefined
+        ? this.#db
+            .prepare(
+              `UPDATE session_index
+               SET summary = ?, keywords = ?, source = 'llm', updated_at = ?
+               WHERE session_id = ?`,
+            )
+            .run(clean, serializedKeywords, Date.now(), sessionId)
+        : this.#db
+            .prepare(
+              `UPDATE session_index
+               SET summary = ?, keywords = ?, source = 'llm', updated_at = ?
+               WHERE session_id = ? AND end_seq = ?`,
+            )
+            .run(
+              clean,
+              serializedKeywords,
+              Date.now(),
+              sessionId,
+              expectedEndSeq,
+            );
+    return Number(result.changes) > 0;
   }
 
   #getMetaNumber(key: string): number {

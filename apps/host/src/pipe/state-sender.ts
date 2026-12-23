@@ -42,6 +42,11 @@ interface AddressedFrame {
   frame: ServerFrame;
 }
 
+/** One pending frame computed without advancing the baseline until `commit()` runs. */
+export interface PendingFrame extends AddressedFrame {
+  commit: () => void;
+}
+
 export interface StateSender {
   /**
    * A socket wants a target's state. Returns what to send it now (a full snapshot, or
@@ -63,10 +68,13 @@ export interface StateSender {
   push: (target: string) => AddressedFrame[];
   /**
    * What one socket is owed for one target, right now — the same decision `push` makes,
-   * for one subscriber. `undefined` when it is current (or not subscribed). This is the
-   * seam a frame budget sits on: pacing decides *when* to ask, this decides *what*.
+   * for one subscriber, without advancing its baseline until `commit()` runs. `undefined`
+   * when it is current (or not subscribed). This is the seam a frame budget sits on: pacing
+   * decides *when* to ask, this decides *what*.
    */
-  pending: (socketId: number, target: string) => AddressedFrame | undefined;
+  pending: (socketId: number, target: string) => PendingFrame | undefined;
+  /** Clear stored baselines for every subscriber watching `target` (e.g. target unregistered). */
+  resetTarget: (target: string) => void;
   /** Every socket watching a target, with the event filter each one asked for. */
   watchersOf: (
     target: string,
@@ -87,6 +95,35 @@ export function createStateSender(options: StateSenderOptions): StateSender {
   /** socket → target → what that socket holds. */
   const subscriptions = new Map<number, Map<string, Baseline>>();
 
+  const diffFor = (
+    socketId: number,
+    target: string,
+    version: number,
+    snapshot: StateSnapshot,
+    held: Baseline,
+  ):
+    | { addressed: AddressedFrame; nextRevisions: Record<string, string> }
+    | undefined => {
+    const diff = stateDiff(held.revisions, snapshot);
+    if (diff === undefined) return undefined;
+    if (diff === "full") {
+      return {
+        addressed: {
+          socketId,
+          frame: { type: "state", target, version, snapshot },
+        },
+        nextRevisions: snapshot.revisions,
+      };
+    }
+    return {
+      addressed: {
+        socketId,
+        frame: { type: "state", target, version, patch: diff },
+      },
+      nextRevisions: (diff as StatePatch).revisions,
+    };
+  };
+
   const frameFor = (
     socketId: number,
     target: string,
@@ -94,27 +131,27 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     snapshot: StateSnapshot,
     held: Baseline,
   ): AddressedFrame | undefined => {
-    const diff = stateDiff(held.revisions, snapshot);
-    if (diff === undefined) return undefined;
-    if (diff === "full") {
-      held.revisions = snapshot.revisions;
-      return { socketId, frame: { type: "state", target, version, snapshot } };
-    }
-    held.revisions = (diff as StatePatch).revisions;
-    return { socketId, frame: { type: "state", target, version, patch: diff } };
+    const computed = diffFor(socketId, target, version, snapshot, held);
+    if (computed === undefined) return undefined;
+    held.revisions = computed.nextRevisions;
+    return computed.addressed;
   };
 
   return {
     subscribe(socketId, target, filter): ServerFrame[] {
       const held = subscriptions.get(socketId) ?? new Map<string, Baseline>();
       subscriptions.set(socketId, held);
-      // Already watching: the client is current by construction, so nothing is owed. A
-      // filter that changed is worth re-reading, though — it is a different question.
+      // Already watching: if it already holds a baseline it is current by construction, so
+      // nothing is owed. If its baseline is still undefined (subscribed before registration or
+      // reset after unregister), try delivering the initial snapshot now.
       const watching = held.get(target);
       if (watching !== undefined) {
-        if (watching.filter === filter) return [];
         watching.filter = filter;
-        return [];
+        if (watching.revisions !== undefined) return [];
+        const snapshot = options.snapshot(target);
+        if (snapshot === undefined) return [];
+        const addressed = frameFor(socketId, target, 1, snapshot, watching);
+        return addressed === undefined ? [] : [addressed.frame];
       }
       const baseline: Baseline = {
         revisions: undefined,
@@ -167,12 +204,28 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       return out;
     },
 
-    pending(socketId, target): AddressedFrame | undefined {
+    pending(socketId, target): PendingFrame | undefined {
       const baseline = subscriptions.get(socketId)?.get(target);
       if (baseline === undefined) return undefined;
       const snapshot = options.snapshot(target);
       if (snapshot === undefined) return undefined;
-      return frameFor(socketId, target, 1, snapshot, baseline);
+      const computed = diffFor(socketId, target, 1, snapshot, baseline);
+      if (computed === undefined) return undefined;
+      return {
+        ...computed.addressed,
+        commit: () => {
+          if (subscriptions.get(socketId)?.get(target) === baseline) {
+            baseline.revisions = computed.nextRevisions;
+          }
+        },
+      };
+    },
+
+    resetTarget(target): void {
+      for (const targets of subscriptions.values()) {
+        const baseline = targets.get(target);
+        if (baseline !== undefined) baseline.revisions = undefined;
+      }
     },
 
     watchersOf(target): { socketId: number; filter?: string | undefined }[] {

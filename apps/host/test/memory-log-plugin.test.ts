@@ -2342,4 +2342,178 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       rmSync(dirB, { recursive: true, force: true });
     }
   });
+
+  it("does not expose session tools or prompt notes while an async plugin activate() is pending", async () => {
+    const dir = tempDir("yuki-plugin-half-active-");
+    try {
+      const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
+      const gate = Promise.withResolvers<void>();
+      manager.register({
+        manifest: {
+          id: "test.async-half",
+          name: "Async Half",
+          version: "1.0.0",
+          description: "Registers providers before awaiting activation",
+          capabilities: ["mcp:tools", "prompt:note"],
+        },
+        async activate(ctx) {
+          ctx.registerSessionTools(() => [
+            {
+              name: "half_tool",
+              description: "should stay hidden until enabled",
+              inputSchema: { type: "object", properties: {} },
+              handler: () => "ok",
+            },
+          ]);
+          ctx.registerPromptNote(() => "half-active-note");
+          await gate.promise;
+        },
+      });
+
+      const enabling = manager.enable("test.async-half");
+      // Let activate() execute up to `await gate.promise`.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(manager.isEnabled("test.async-half")).toBe(false);
+      expect(
+        manager.sessionTools({ agentId: "a1", conversationId: "c1" }),
+      ).toEqual([]);
+      expect(
+        await manager.promptNotes(
+          { scopes: [PERSONAL], writeScope: PERSONAL, role: "global_leader" },
+          "q",
+        ),
+      ).toEqual([]);
+
+      gate.resolve();
+      await enabling;
+      expect(manager.isEnabled("test.async-half")).toBe(true);
+      expect(
+        manager.sessionTools({ agentId: "a1", conversationId: "c1" }),
+      ).toHaveLength(1);
+      expect(
+        await manager.promptNotes(
+          { scopes: [PERSONAL], writeScope: PERSONAL, role: "global_leader" },
+          "q",
+        ),
+      ).toEqual(["half-active-note"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects stale refineSession output when newer events sync during await refine", async () => {
+    const dir = tempDir("yuki-memory-refine-race-");
+    const hostPath = join(dir, "host.db");
+    const hostDb = new DatabaseSync(hostPath);
+    try {
+      hostDb.exec(`
+        CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, workspace_task_id TEXT, name TEXT NOT NULL DEFAULT '', main INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE message (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'done', created_at INTEGER NOT NULL);
+        CREATE TABLE session (id TEXT PRIMARY KEY, purpose TEXT NOT NULL, conversation_id TEXT, task_id TEXT);
+        CREATE TABLE session_entry (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE task_activity (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, body TEXT, created_at INTEGER NOT NULL);
+      `);
+      hostDb
+        .prepare(
+          "INSERT INTO project (id, kind, archived) VALUES ('p1', 'project', 0)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          "INSERT INTO conversation VALUES ('c1', 'p1', NULL, NULL, 'Chat 1', 0, 0, NULL, 100, 100)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          "INSERT INTO message VALUES ('m1', 'c1', 1, 'message', 'user', 'first event', '{}', 'done', 100)",
+        )
+        .run();
+
+      const refineGate = Promise.withResolvers<string | null>();
+      const plugin = new MemoryLogPlugin({
+        dataDir: dir,
+        hostDb,
+        warn: () => {},
+        resolvers: {
+          conversationScope: () => projectScope("p1"),
+          taskScope: () => projectScope("p1"),
+        },
+        refine: () => refineGate.promise,
+      });
+      const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
+      manager.register(plugin);
+      await manager.enable(MEMORY_LOG_PLUGIN_ID);
+
+      const refining = plugin.refineSession("conv:c1");
+      // New event arrives and syncs while refine() is in flight.
+      hostDb
+        .prepare(
+          "INSERT INTO message VALUES ('m2', 'c1', 2, 'message', 'user', 'second event', '{}', 'done', 200)",
+        )
+        .run();
+      plugin.sync();
+
+      refineGate.resolve("stale summary covering only seq 1");
+      expect(await refining).toBe(false);
+
+      const index = plugin.store().listSessionIndex([projectScope("p1")])[0];
+      assert.isDefined(index);
+      expect(index.endSeq).toBe(2);
+      expect(index.source).toBe("auto");
+      expect(index.summary).not.toContain("stale summary");
+      await manager.stop();
+    } finally {
+      hostDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("converges plugin activation state across rapid OFF->ON->OFF and ON->OFF->ON toggles", async () => {
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
+    });
+    try {
+      const { memory, plugins } = world.host.product;
+      // OFF -> ON -> OFF synchronously
+      memory.configure({ enabled: false, provider: "sqlite" });
+      await until(
+        () => !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID),
+        "plugin initially disabled",
+      );
+      memory.configure({ enabled: true, provider: "sqlite" });
+      memory.configure({ enabled: false, provider: "sqlite" });
+      await until(
+        () =>
+          !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) && !memory.view().enabled,
+        "OFF->ON->OFF converges to disabled",
+      );
+      // Let any queued microtasks drain and confirm no late inversion.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(false);
+
+      // ON -> OFF -> ON synchronously
+      memory.configure({ enabled: true, provider: "sqlite" });
+      await until(
+        () => plugins.isEnabled(MEMORY_LOG_PLUGIN_ID),
+        "plugin enabled",
+      );
+      memory.configure({ enabled: false, provider: "sqlite" });
+      memory.configure({ enabled: true, provider: "sqlite" });
+      await until(
+        () => plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) && memory.view().enabled,
+        "ON->OFF->ON converges to enabled",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(true);
+    } finally {
+      await world.stop();
+    }
+  });
 });

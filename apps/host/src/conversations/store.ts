@@ -1421,6 +1421,32 @@ export class Timeline {
     return this.get(id) === undefined;
   }
 
+  /** Delete a single row by id, pulling `last_seq` (and `read_seq`) back when it was the tail. */
+  deleteRow(conversationId: string, id: string): boolean {
+    return this.#store.transaction(() => {
+      const { changes } = this.#store.run(
+        "DELETE FROM message WHERE conversation_id = ? AND id = ?",
+        conversationId,
+        id,
+      );
+      if (changes === 0) return false;
+      const top =
+        this.#store.value<number>(
+          "SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?",
+          conversationId,
+        ) ?? 0;
+      const now = this.#now();
+      this.#store.run(
+        "UPDATE conversation SET last_seq = ?, read_seq = MIN(read_seq, ?), updated_at = ? WHERE id = ?",
+        top,
+        top,
+        now,
+        conversationId,
+      );
+      return true;
+    });
+  }
+
   /**
    * Drop every row after `seq` in the conversation, and pull `last_seq` (and `read_seq`) back to
    * what remains. Returns how many rows went. A rewind keeps the prompt at `seq` and clears what

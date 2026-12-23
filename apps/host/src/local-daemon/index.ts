@@ -172,6 +172,7 @@ export class LocalDaemon {
   #program: RemoteProgram | null = null;
   #connecting: Promise<RemoteProgram> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  #needsReattach = false;
   #closing = false;
 
   constructor(deps: LocalDaemonDeps) {
@@ -306,7 +307,8 @@ export class LocalDaemon {
       }
       if (
         candidate.fingerprint !== this.fingerprint &&
-        this.#legacy.has(candidate.fingerprint)
+        (this.#legacy.has(candidate.fingerprint) ||
+          this.#hasLegacyRoot(candidate.root))
       ) {
         continue;
       }
@@ -347,6 +349,11 @@ export class LocalDaemon {
         candidate.fingerprint === this.fingerprint ||
         (!candidate.isLegacySingleRoot && actualFp === this.fingerprint)
       ) {
+        if (this.#program !== null) {
+          program.close();
+          joined = true;
+          continue;
+        }
         this.#bindCurrent(program);
         try {
           const status = await this.runtimes.sessionsOf();
@@ -390,6 +397,11 @@ export class LocalDaemon {
       const key = candidate.isLegacySingleRoot
         ? `legacy-${actualFp}`
         : candidate.fingerprint;
+      if (this.#legacy.has(key) || this.#hasLegacyRoot(candidate.root)) {
+        program.close();
+        joined = true;
+        continue;
+      }
       const knownSessionIds = new Set(status.map((one) => one.sessionId));
       const slot: LegacyGeneration = {
         fingerprint: key,
@@ -434,6 +446,7 @@ export class LocalDaemon {
   /** Close only the host's client sockets (current + legacy), leaving all brokers and sessions alive. */
   detach(): void {
     this.#closing = true;
+    this.#needsReattach = false;
     if (this.#reconnectTimer !== undefined) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = undefined;
@@ -450,6 +463,7 @@ export class LocalDaemon {
   /** Explicitly stop all broker generations (current + legacy; used by tests and explicit teardown). */
   async stopBroker(force = true): Promise<void> {
     this.#closing = true;
+    this.#needsReattach = false;
     if (this.#reconnectTimer !== undefined) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = undefined;
@@ -600,6 +614,7 @@ export class LocalDaemon {
         this.#warn(
           `[local-daemon] disconnected (${end.why}); scheduling reconnect`,
         );
+        this.#needsReattach = true;
         this.#scheduleReconnect();
       }
     });
@@ -610,9 +625,15 @@ export class LocalDaemon {
     if (this.#closing || this.#reconnectTimer !== undefined) return;
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
-      if (this.#closing || this.#program !== null) return;
+      if (this.#closing) return;
+      if (this.#program !== null && !this.#needsReattach) return;
       void this.ensureConnected()
-        .then((program) => program.reattach())
+        .then(async (program) => {
+          await program.reattach();
+          if (this.#program === program) {
+            this.#needsReattach = false;
+          }
+        })
         .catch((error: unknown) => {
           this.#warn(
             `[local-daemon] reconnect failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -621,6 +642,13 @@ export class LocalDaemon {
         });
     }, delayMs);
     this.#reconnectTimer.unref?.();
+  }
+
+  #hasLegacyRoot(root: string): boolean {
+    for (const slot of this.#legacy.values()) {
+      if (slot.root === root) return true;
+    }
+    return false;
   }
 
   async #tryDrainLegacy(key: string): Promise<void> {
@@ -788,11 +816,17 @@ export class LocalDaemon {
     }
   }
 
-  #removeStaleDir(dir: string): void {
+  #removeStaleDir(dir: string, attemptsLeft = 10): void {
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {
-      // Ignore if still releasing file handles.
+      // Broker may still be releasing handles or unlinking its socket during exit.
+    }
+    if (attemptsLeft > 0 && existsSync(dir)) {
+      const timer = setTimeout(() => {
+        this.#removeStaleDir(dir, attemptsLeft - 1);
+      }, 50);
+      timer.unref?.();
     }
   }
 

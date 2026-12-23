@@ -47,7 +47,8 @@ export class SessionWork {
     )
       return event;
     const parent =
-      event.kind === "task_updated" && !event.agentPath.length
+      (event.kind === "task_updated" || event.kind === "task_ended") &&
+      !event.agentPath.length
         ? this.#threads.get(event.sessionId)
         : undefined;
     const start = parent?.taskId === event.taskId ? parent : undefined;

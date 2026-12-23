@@ -44,6 +44,37 @@ export const GIT_BLOB_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BASELINES_PER_PROJECT = 1;
 const DEFAULT_MAX_UNREFERENCED_PROJECTS = 8;
 
+/**
+ * Ref-counted LayerFS project names seeded by an in-flight operation (such as `takeLayer` with
+ * `discardChanges: true`) before its `.layerfs/<task>.json` record is atomically swapped on disk.
+ * Protected from concurrent `pruneLayerProjectsLocked` sweeps until the operation settles.
+ */
+const inFlightLayerProjects = new Map<string, Map<string, number>>();
+
+function protectInFlightProject(
+  layerRoot: string,
+  project: string,
+): () => void {
+  const key = resolve(layerRoot);
+  let counts = inFlightLayerProjects.get(key);
+  if (counts === undefined) {
+    counts = new Map<string, number>();
+    inFlightLayerProjects.set(key, counts);
+  }
+  counts.set(project, (counts.get(project) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = inFlightLayerProjects.get(key);
+    if (current === undefined) return;
+    const next = (current.get(project) ?? 0) - 1;
+    if (next <= 0) current.delete(project);
+    else current.set(project, next);
+    if (current.size === 0) inFlightLayerProjects.delete(key);
+  };
+}
+
 const run = promisify(execFile);
 
 const hash = (...parts: string[]): string =>
@@ -1218,6 +1249,10 @@ async function pruneLayerProjectsLocked(
   if (registry === undefined) return 0;
 
   const referenced = new Set<string>();
+  const protectedProjects = inFlightLayerProjects.get(resolve(layerRoot));
+  if (protectedProjects !== undefined) {
+    for (const project of protectedProjects.keys()) referenced.add(project);
+  }
   for (const file of entries) {
     if (!file.endsWith(".json")) continue;
     if (file === "settings.json" || file === "projects.json") continue;
@@ -1495,50 +1530,62 @@ export async function takeLayer(
       (await git(runner, path, "status", "--porcelain")) !== status
     )
       throw new Error("Task changed while saving");
-    // A requested discard retains the Git tip but must not restore a dirty index on reopen.
-    const fresh =
-      status !== "" && !landed
-        ? await seed(
-            runner,
-            cli,
-            {
-              projectId: layer.directory,
-              projectPath: layer.source,
-              root: dirname(path),
-            },
-            path,
-            head,
-            layer.branch,
-          )
-        : undefined;
-    const reply = await cli.call("workspace", "unmount", "host:" + layer.id);
-    if (reply.ok !== true)
-      throw new Error("LayerFS did not confirm the unmount");
-    await rmdir(path);
-    if (fresh) {
-      await serializeLayer(cli.root, async () => {
-        await cli.call("branch", "fork", fresh.project, fresh.id, "main");
-        const temp = fileOf(path) + "." + randomUUID();
-        await writeFile(temp, JSON.stringify(fresh), {
-          flag: "wx",
-          mode: 0o600,
+    let releaseFresh: (() => void) | undefined;
+    try {
+      // A requested discard retains the Git tip but must not restore a dirty index on reopen.
+      const fresh =
+        status !== "" && !landed
+          ? await seed(
+              runner,
+              cli,
+              {
+                projectId: layer.directory,
+                projectPath: layer.source,
+                root: dirname(path),
+              },
+              path,
+              head,
+              layer.branch,
+              async (seededLayer) => {
+                releaseFresh = protectInFlightProject(
+                  cli.root,
+                  seededLayer.project,
+                );
+              },
+            )
+          : undefined;
+      const reply = await cli.call("workspace", "unmount", "host:" + layer.id);
+      if (reply.ok !== true)
+        throw new Error("LayerFS did not confirm the unmount");
+      await rmdir(path);
+      if (fresh) {
+        await serializeLayer(cli.root, async () => {
+          await cli.call("branch", "fork", fresh.project, fresh.id, "main");
+          const temp = fileOf(path) + "." + randomUUID();
+          await writeFile(temp, JSON.stringify(fresh), {
+            flag: "wx",
+            mode: 0o600,
+          });
+          await rename(temp, fileOf(path));
+          releaseFresh?.();
         });
-        await rename(temp, fileOf(path));
-      });
-    }
-    if (landed || fresh) {
-      const removed = await cli.call(
-        "branch",
-        "remove",
-        layer.project,
-        layer.id,
-      );
-      if (removed.ok !== true)
-        throw new Error("LayerFS did not confirm branch removal");
-      if (landed) await unlink(fileOf(path));
-      await serializeLayer(cli.root, () =>
-        pruneLayerProjectsLocked(dirname(resolve(path)), cli),
-      ).catch(() => undefined);
+      }
+      if (landed || fresh) {
+        const removed = await cli.call(
+          "branch",
+          "remove",
+          layer.project,
+          layer.id,
+        );
+        if (removed.ok !== true)
+          throw new Error("LayerFS did not confirm branch removal");
+        if (landed) await unlink(fileOf(path));
+        await serializeLayer(cli.root, () =>
+          pruneLayerProjectsLocked(dirname(resolve(path)), cli),
+        ).catch(() => undefined);
+      }
+    } finally {
+      releaseFresh?.();
     }
     return {
       result: "removed",

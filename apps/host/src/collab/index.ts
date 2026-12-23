@@ -93,7 +93,8 @@ export class AgentCollaboration {
    * asked is told when it was not they who took it back (`tell`).
    */
   cancel(request: AgentRequest, detail: string, tell: boolean): AgentRequest {
-    this.requests.fail(request.id, detail, "cancelled");
+    const cancelled = this.requests.fail(request.id, detail, "cancelled");
+    if (!cancelled) return this.requests.require(request.id);
     this.deps.engine.stopSpoken(request.id);
     const now = this.requests.require(request.id);
     if (now.toConversationId !== null)
@@ -179,7 +180,7 @@ export class AgentCollaboration {
 
   /** The answer, back to the one who asked: a folded line and a turn of its own, in the chat it asked from. */
   #deliver(request: AgentRequest): void {
-    this.requests.brought(request.id);
+    if (!this.requests.brought(request.id)) return;
     if (request.fromConversationId === null) return;
     const target =
       this.deps.agents.get(request.toAgentId)?.name ?? "the agent asked";

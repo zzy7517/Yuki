@@ -329,7 +329,6 @@ export class HostSchedules {
           if (!current || this.#deps.projects.isDeleted(current.projectId))
             throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
 
-          const nowMs = this.#now();
           let projectId = current.projectId;
           let directoryId = current.directoryId;
           let machineId = current.machineId;
@@ -430,29 +429,34 @@ export class HostSchedules {
             thinkingLevel = resolved.thinkingLevel;
           }
 
+          const latest = this.store.get(id);
+          if (!latest || this.#deps.projects.isDeleted(latest.projectId))
+            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+
           const isolation =
             args.raw("isolation") !== undefined
               ? parseIsolation(args.raw("isolation"))
-              : current.isolation;
+              : latest.isolation;
           const archiveOnFinish =
             args.raw("archiveOnFinish") !== undefined
               ? (args.optionalBoolean("archiveOnFinish") ??
-                current.archiveOnFinish)
-              : current.archiveOnFinish;
+                latest.archiveOnFinish)
+              : latest.archiveOnFinish;
           const maxRuns =
             args.raw("maxRuns") !== undefined
               ? parseMaxRuns(args.raw("maxRuns"))
-              : current.maxRuns;
+              : latest.maxRuns;
           const name =
             args.raw("name") !== undefined
               ? (args.optionalString("name") ?? "").trim()
-              : current.name;
+              : latest.name;
 
+          const updateNowMs = this.#now();
           const cadenceChanged =
-            cron !== current.cron || timezone !== current.timezone;
-          const maxRunsChanged = maxRuns !== current.maxRuns;
-          let status = current.status;
-          let nextRunAt = current.nextRunAt;
+            cron !== latest.cron || timezone !== latest.timezone;
+          const maxRunsChanged = maxRuns !== latest.maxRuns;
+          let status = latest.status;
+          let nextRunAt = latest.nextRunAt;
           if (maxRunsChanged) {
             const completed = this.store.countCompletedRuns(id);
             if (
@@ -471,7 +475,7 @@ export class HostSchedules {
             }
           }
           if (status === "active" && (cadenceChanged || nextRunAt === null)) {
-            nextRunAt = computeNextCronRunAt(cron, timezone, nowMs);
+            nextRunAt = computeNextCronRunAt(cron, timezone, updateNowMs);
             if (nextRunAt === null) {
               throw new Refusal(
                 "bad_args",
@@ -496,17 +500,20 @@ export class HostSchedules {
             archiveOnFinish,
             maxRuns,
             status,
+            ...(status === "active" ? { pausedAt: null } : {}),
             nextRunAt,
             remoteSyncedAt: null,
-            updatedAt: nowMs,
-          })!;
+            updatedAt: updateNowMs,
+          });
+          if (!updated)
+            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
           this.#push();
 
           if (
-            current.machineId !== this.#deps.primaryMachineId &&
-            current.machineId !== updated.machineId
+            latest.machineId !== this.#deps.primaryMachineId &&
+            latest.machineId !== updated.machineId
           ) {
-            await this.#deleteSingleRemote(current.machineId, id);
+            await this.#deleteSingleRemote(latest.machineId, id);
           }
           if (updated.machineId !== this.#deps.primaryMachineId) {
             await this.#syncSingleRemote(updated);
@@ -1128,6 +1135,29 @@ export class HostSchedules {
     const manual = trigger === "manual";
     let cleanupPath: string | null = null;
     let repoHintCwd = "";
+    const ephemeralRun = (fields: {
+      finishedAt: number;
+      status: "succeeded" | "failed";
+      runtimeId: string | null;
+      cwd: string | null;
+      conversationId?: string | null;
+      output?: string | null;
+      error: string | null;
+    }): ScheduleRunView => ({
+      id: runId,
+      scheduleId: schedule.id,
+      trigger,
+      scheduledFor,
+      startedAt,
+      finishedAt: fields.finishedAt,
+      status: fields.status,
+      conversationId: fields.conversationId ?? null,
+      agentId: schedule.agentId,
+      runtimeId: fields.runtimeId,
+      cwd: fields.cwd,
+      output: fields.output ?? null,
+      error: fields.error,
+    });
 
     try {
       const projectDeleted = this.#deps.projects.isDeleted(schedule.projectId);
@@ -1163,6 +1193,15 @@ export class HostSchedules {
           !project || projectDeleted || project.archived
             ? "Project no longer exists or is archived"
             : "Working directory no longer exists";
+        if (!this.store.get(schedule.id)) {
+          return ephemeralRun({
+            finishedAt,
+            status: "failed",
+            runtimeId: schedule.runtimeId,
+            cwd: directory?.path ?? null,
+            error: reason,
+          });
+        }
         const failedRun = this.store.insertRun({
           id: runId,
           scheduleId: schedule.id,
@@ -1219,6 +1258,15 @@ export class HostSchedules {
       }
 
       const runtimeId = this.#resolveRuntimeId(schedule);
+      if (!this.store.get(schedule.id)) {
+        return ephemeralRun({
+          finishedAt: this.#now(),
+          status: "failed",
+          runtimeId,
+          cwd: effectiveCwd,
+          error: "Schedule was deleted before run started",
+        });
+      }
       this.store.insertRun({
         id: runId,
         scheduleId: schedule.id,
@@ -1264,6 +1312,17 @@ export class HostSchedules {
 
       const finishedAt = this.#now();
       const status = outcome.error === null ? "succeeded" : "failed";
+      const latest = this.store.get(schedule.id);
+      if (!latest) {
+        return ephemeralRun({
+          finishedAt,
+          status,
+          runtimeId,
+          cwd: effectiveCwd,
+          output: outcome.output,
+          error: outcome.error,
+        });
+      }
       const materialized = this.#materializeConversation(schedule, {
         prompt: schedule.prompt,
         output: outcome.output,
@@ -1273,52 +1332,59 @@ export class HostSchedules {
         finishedAt,
       });
 
-      const updatedRun = this.store.updateRun(runId, {
-        finishedAt,
-        status,
-        conversationId: materialized?.conversationId ?? null,
-        output: outcome.output,
-        error: outcome.error,
-      })!;
+      const updatedRun =
+        this.store.updateRun(runId, {
+          finishedAt,
+          status,
+          conversationId: materialized?.conversationId ?? null,
+          output: outcome.output,
+          error: outcome.error,
+        }) ??
+        ephemeralRun({
+          finishedAt,
+          status,
+          conversationId: materialized?.conversationId ?? null,
+          runtimeId,
+          cwd: effectiveCwd,
+          output: outcome.output,
+          error: outcome.error,
+        });
 
-      const latest = this.store.get(schedule.id);
-      if (latest) {
-        const completed = this.store.countCompletedRuns(schedule.id);
-        let nextStatus = latest.status;
-        let nextRunAt = latest.nextRunAt;
-        if (!manual && latest.status === "active") {
-          if (latest.maxRuns !== null && completed >= latest.maxRuns) {
-            nextStatus = "completed";
+      const completed = this.store.countCompletedRuns(schedule.id);
+      let nextStatus = latest.status;
+      let nextRunAt = latest.nextRunAt;
+      if (!manual && latest.status === "active") {
+        if (latest.maxRuns !== null && completed >= latest.maxRuns) {
+          nextStatus = "completed";
+          nextRunAt = null;
+        } else {
+          const computed = computeNextCronRunAt(
+            latest.cron,
+            latest.timezone,
+            finishedAt,
+          );
+          if (computed === null) {
             nextRunAt = null;
+            nextStatus = "completed";
           } else {
-            const computed = computeNextCronRunAt(
-              latest.cron,
-              latest.timezone,
-              finishedAt,
-            );
-            if (computed === null) {
-              nextRunAt = null;
-              nextStatus = "completed";
-            } else {
-              const sameCadence =
-                latest.cron === schedule.cron &&
-                latest.timezone === schedule.timezone;
-              const claimFloor = sameCadence
-                ? (options?.nextAfterClaim ?? latest.nextRunAt)
-                : latest.nextRunAt;
-              nextRunAt =
-                claimFloor !== null ? Math.max(claimFloor, computed) : computed;
-            }
+            const sameCadence =
+              latest.cron === schedule.cron &&
+              latest.timezone === schedule.timezone;
+            const claimFloor = sameCadence
+              ? (options?.nextAfterClaim ?? latest.nextRunAt)
+              : latest.nextRunAt;
+            nextRunAt =
+              claimFloor !== null ? Math.max(claimFloor, computed) : computed;
           }
         }
-        this.store.update(schedule.id, {
-          status: nextStatus,
-          nextRunAt,
-          lastRunAt: finishedAt,
-          lastError: outcome.error,
-          updatedAt: finishedAt,
-        });
       }
+      this.store.update(schedule.id, {
+        status: nextStatus,
+        nextRunAt,
+        lastRunAt: finishedAt,
+        lastError: outcome.error,
+        updatedAt: finishedAt,
+      });
 
       this.#deps.inbox.schedule(
         {

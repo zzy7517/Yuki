@@ -70,6 +70,10 @@ export function command(
   options: CommandOptions,
 ): Promise<CommandEnd> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      resolve({ code: 1, ended: "stopped" });
+      return;
+    }
     let sent = args;
     if (options.shell === true) {
       try {
@@ -112,6 +116,7 @@ export function command(
     child.once("error", () => {
       // No such program: it ended before it began.
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", aborted);
       resolve({ code: 127, ...(ended === undefined ? {} : { ended }) });
     });
     child.once("close", (code, signal) => {

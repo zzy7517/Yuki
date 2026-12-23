@@ -205,6 +205,8 @@ interface TaskRunnerDeps extends ReportDelivery {
       }
     | undefined;
   runtimeLabel(id: string, machineId?: string | null): string;
+  /** Whether a task currently has a pending `ask_user` question waiting for the user. */
+  waitingForQuestion?: ((taskId: string) => boolean) | undefined;
 }
 
 /**
@@ -578,7 +580,18 @@ export class TaskRunner implements TaskRuns {
         this.#deps.engine.markNotJoined(input.id);
       }
     }
-    if (!wake && !(delivery === "queue" && open.length)) return;
+    const waitingForQuestion =
+      lane.agentId === null &&
+      (this.#deps.waitingForQuestion?.(lane.taskId) === true ||
+        (open.length > 0 &&
+          open.every(
+            (run) => run.asked || this.#live.get(run.id)?.asked === true,
+          )));
+    if (
+      !wake &&
+      !(delivery === "queue" && open.length > 0 && !waitingForQuestion)
+    )
+      return;
     this.#inputs.leave(
       lane,
       "id" in input ? { messageId: input.id } : input,
@@ -613,6 +626,12 @@ export class TaskRunner implements TaskRuns {
         this.#inputs.clear(lane);
         continue;
       }
+      // Do not start a new executor run while the task is waiting on a durable `ask_user` answer.
+      if (
+        lane.agentId === null &&
+        this.#deps.waitingForQuestion?.(lane.taskId) === true
+      )
+        continue;
       try {
         // Keep the input until the runtime starts the turn, even across restarts.
         this.#queue(lane.taskId, {

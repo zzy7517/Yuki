@@ -574,7 +574,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         if (entry === undefined) continue;
         if (!client.writer.writable) return;
         if (ackWindow > 0 && client.sentRecords - client.acked >= ackWindow)
-          return;
+          break;
         const next = sent + 1;
         if (next > entry.ring.lastSeq) continue;
         if (!entry.ring.has(sent)) {
@@ -1801,7 +1801,10 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         return;
       }
       // The host's answer: the bridge speaks over the connection that last wrote for it.
-      bridge.owner = client;
+      if (bridge.owner !== client) {
+        bridge.owner?.bridges.delete(bridgeId);
+        bridge.owner = client;
+      }
       bridge.claimed = true;
       client.bridges.add(bridgeId);
       for (const id of ids) bridge.pending.delete(id);
@@ -1836,8 +1839,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         // The CLI's MCP server process ended (stdin's end or its exit). The bridge stays the
         // session's: the CLI starts its server again (a probe, a later turn), and that one
         // asks for the same id and is served on it. Only the session's end closes it.
-        bridge.shim = null;
         client.bridges.delete(bridgeId);
+        if (bridge.shim !== client) return;
+        bridge.shim = null;
         if (bridge.owner !== null && !bridge.owner.closed)
           notify(bridge.owner, "mcp.close", {
             bridgeId,
@@ -1852,6 +1856,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         clearHeldBridge(bridge);
         return;
       }
+      client.bridges.delete(bridgeId);
+      if (bridge.owner !== null && bridge.owner !== client) return;
       bridge.owner = null;
       bridge.claimed = false;
       clearHeldBridge(bridge);
@@ -2593,7 +2599,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     } else {
       for (const bridgeId of client.bridges) {
         const bridge = bridges.get(bridgeId);
-        if (bridge === undefined) continue;
+        // Another host connection took ownership of this bridge: this one's closing says nothing of it.
+        if (bridge === undefined || bridge.owner !== client) continue;
         bridge.owner = null;
         bridge.claimed = false;
         bridge.disconnectedAt = Date.now();

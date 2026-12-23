@@ -183,6 +183,7 @@ export class HostPluginManager {
     const seenInstructions = new Set<string>();
 
     for (const [provider, reg] of [...this.#sessionToolProviders.entries()]) {
+      if (!this.isEnabled(reg.pluginId)) continue;
       try {
         let addedForProvider = 0;
         for (const tool of provider(context)) {
@@ -225,6 +226,7 @@ export class HostPluginManager {
   ): Promise<string[]> {
     const notes: string[] = [];
     for (const [provider, id] of [...this.#promptNoteProviders.entries()]) {
+      if (!this.isEnabled(id)) continue;
       try {
         const note = await provider(scope, query);
         if (note.trim()) notes.push(note.trim());

@@ -44,6 +44,7 @@ import type { Store } from "../store";
 import { Refusal } from "../wire";
 import {
   artifactData,
+  statusData,
   statusEntry,
   TASK_STATUSES,
 } from "@yuki/client-contracts";
@@ -1510,7 +1511,28 @@ export class TaskBoard {
       const task = this.#deps.tasks.get(at);
       if (task === undefined || task.status === "cancelled") break;
       const derived = this.graph().derive(at);
-      if (derived === undefined || derived.status === task.status) break;
+      if (derived === undefined) break;
+      if (derived.status === task.status) {
+        const last = this.#deps.tasks.lastStatusEntry(task.id);
+        if (
+          task.status === "blocked" &&
+          last !== undefined &&
+          statusEntry(last.data)?.reason === DEPENDENCY_CANCELLED
+        ) {
+          if (derived.reason === "all_cancelled")
+            this.#deps.tasks.record(task.id, "subtask", SYSTEM, {
+              data: { action: "all_cancelled" },
+            });
+          this.#deps.tasks.record(task.id, "status", SYSTEM, {
+            data: statusData({
+              from: task.status,
+              to: derived.status,
+              reason: derived.reason,
+            }),
+          });
+        }
+        break;
+      }
       if (derived.reason === "all_cancelled")
         this.#deps.tasks.record(task.id, "subtask", SYSTEM, {
           data: { action: "all_cancelled" },
@@ -1585,6 +1607,8 @@ export class TaskBoard {
     try {
       for (const task of this.#deps.tasks.list()) {
         if (task.status !== "blocked") continue;
+        if (task.archivedAt !== null && task.archivedAt !== undefined) continue;
+        if (this.isPlan(task.id)) continue;
         const last = this.#deps.tasks.lastStatusEntry(task.id);
         if (last === undefined) continue;
         if (statusEntry(last.data)?.reason !== DEPENDENCY_CANCELLED) continue;

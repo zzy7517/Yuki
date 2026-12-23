@@ -28,7 +28,11 @@ import type {
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentCollaboration } from "../src/collab";
+import { Agents } from "../src/agents";
+import { Machines } from "../src/machines";
+import { Projects } from "../src/projects";
 import { section, until } from "./client";
 import { toolsOf } from "./tools";
 import { World, refused, registryOf, runtimeOf } from "./world";
@@ -1077,5 +1081,77 @@ describe("the global Leader asking agents of its projects", () => {
     // Bob is free in Q again: a message of the user's is taken there.
     const after = await world.send({ conversationId: qChat, text: "and now?" });
     await world.settled(qChat, after.replies[0]!.id, "done");
+  });
+
+  it("delivers at most once and ignores stale cancel after answer", async () => {
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    model.attach(world);
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+
+    const store = world.host.store;
+    const primary = new Machines(store).primary();
+    if (primary === undefined) throw new Error("missing primary machine");
+    const projects = new Projects(store);
+    const agents = new Agents(store, projects, {
+      primary,
+      home: world.dataDir,
+      installed: () => true,
+      refused: () => undefined,
+    });
+    const deliverSpy = vi.fn();
+    const collab = new AgentCollaboration({
+      store,
+      now: Date.now,
+      agents,
+      projects,
+      engine: {
+        closing: false,
+        deliver: deliverSpy,
+        speakFor: world.host.product.engine.speakFor.bind(
+          world.host.product.engine,
+        ),
+        stopSpoken: world.host.product.engine.stopSpoken.bind(
+          world.host.product.engine,
+        ),
+        note: world.host.product.engine.note.bind(world.host.product.engine),
+        busyAnywhere: world.host.product.engine.busyAnywhere.bind(
+          world.host.product.engine,
+        ),
+        busyIn: world.host.product.engine.busyIn.bind(
+          world.host.product.engine,
+        ),
+        conversations: world.host.product.engine.conversations,
+      },
+      warn: () => {},
+      changed: () => {},
+    });
+
+    const stale = collab.requests.insert({
+      kind: "consult",
+      text: "stale cancel race",
+      depth: 1,
+      from: {
+        agentId: ada.id,
+        projectId: null,
+        conversationId: door,
+        replyId: null,
+      },
+      to: { agentId: bob.id, projectId: q.id },
+    });
+    collab.requests.placed(stale.id, null);
+    expect(collab.requests.answer(stale.id, "done")).toBe(true);
+
+    // Calling cancel(tell=true) with a stale pre-answer snapshot must not overwrite status or deliver.
+    const afterCancel = collab.cancel(stale, "too late", true);
+    expect(afterCancel.status).toBe("answered");
+    expect(afterCancel.broughtAt).toBeNull();
+    expect(deliverSpy).not.toHaveBeenCalled();
+
+    // brought() succeeds once and rejects subsequent delivery attempts.
+    expect(collab.requests.brought(stale.id)).toBe(true);
+    expect(collab.requests.brought(stale.id)).toBe(false);
   });
 });

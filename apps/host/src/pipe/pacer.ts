@@ -30,7 +30,9 @@ interface PacerOptions {
   /** The wire budget, in bytes per second. A frame of N bytes buys `N / this` ms of quiet. */
   targetBytesPerSecond?: number;
   /** Ask the sender what this socket is owed, and account for it. `undefined` = nothing. */
-  next: () => { frame: ServerFrame; bytes: number } | undefined;
+  next: () =>
+    | { frame: ServerFrame; bytes: number; commit?: () => void }
+    | undefined;
   /** Put the frame on the socket. */
   deliver: (frame: ServerFrame) => void;
   now?: () => number;
@@ -109,7 +111,9 @@ export class FramePacer {
       this.arm(wait);
       return;
     }
-    let owed: { frame: ServerFrame; bytes: number } | undefined;
+    let owed:
+      | { frame: ServerFrame; bytes: number; commit?: () => void }
+      | undefined;
     try {
       owed = this.options.next();
     } catch {
@@ -127,6 +131,7 @@ export class FramePacer {
       delivered +
       Math.max(this.options.minIntervalMs(), (owed.bytes * 1000) / budget);
     this.options.deliver(owed.frame);
+    owed.commit?.();
   }
 
   private arm(ms: number): void {

@@ -379,4 +379,172 @@ describe("state", () => {
     loudWire.subscribe(1, "optional.missing");
     expect(loudWarnings).toHaveLength(1);
   });
+
+  it("V-17: queued subscribe behind an in-flight call does not run after close()", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { wire, connect } = host((w) => {
+      w.handle("things", "slow", async () => {
+        await gate;
+        return { result: "ok" };
+      });
+      publishRaw(w, "thing", { count: () => 1 });
+    });
+    const peer = connect(7);
+    const inFlightCall = peer.call("things", "slow", {}, "c1");
+    const queuedSubscribe = peer.connection.handle(
+      JSON.stringify({ op: "subscribe", target: "thing" }),
+    );
+    await tick();
+    peer.connection.close();
+    release();
+    await Promise.all([inFlightCall, queuedSubscribe]);
+    expect(wire.state.watches(7, "thing")).toBe(false);
+    expect(wire.state.watcherCount("thing")).toBe(0);
+  });
+
+  it("V-18: re-subscribing after a missing target registers delivers its initial snapshot", async () => {
+    const { wire, connect } = host();
+    const peer = connect(7);
+    await peer.connection.handle(
+      JSON.stringify({ op: "subscribe", target: "late" }),
+    );
+    expect(peer.fresh()).toEqual([
+      { type: "event", target: "late", name: "target:missing", data: null },
+    ]);
+
+    publishRaw(wire, "late", { count: () => 42 });
+    await peer.connection.handle(
+      JSON.stringify({ op: "subscribe", target: "late" }),
+    );
+    expect(states(peer.fresh())).toEqual([
+      expect.objectContaining({
+        type: "state",
+        target: "late",
+        snapshot: expect.objectContaining({ sections: { count: 42 } }),
+      }),
+    ]);
+  });
+
+  it("V-19: re-registering a target with the same revision clears missing state on push", async () => {
+    let off: () => void = () => undefined;
+    const { wire, connect } = host((w) => {
+      off = publishRaw(w, "ephemeral", { count: () => 1 });
+    });
+    const peer = connect(7);
+    await peer.connection.handle(
+      JSON.stringify({ op: "subscribe", target: "ephemeral" }),
+    );
+    expect(states(peer.fresh())).toHaveLength(1);
+
+    off();
+    expect(peer.fresh()).toEqual([
+      {
+        type: "event",
+        target: "ephemeral",
+        name: "target:missing",
+        data: null,
+      },
+    ]);
+
+    // Re-register with the exact same value / revision: pushNow must still send a full snapshot!
+    publishRaw(wire, "ephemeral", { count: () => 1 });
+    wire.pushNow("ephemeral");
+    expect(states(peer.fresh())).toEqual([
+      expect.objectContaining({
+        type: "state",
+        target: "ephemeral",
+        snapshot: expect.objectContaining({ sections: { count: 1 } }),
+      }),
+    ]);
+  });
+
+  it("V-20: transient JSON.stringify error during paced push preserves baseline for pacer retry", () => {
+    let rev = "r1";
+    let throwOnce = false;
+    let nowMs = 0;
+    let scheduled: (() => void) | undefined;
+    const wire = createWire({
+      backgroundIntervalMs: 10,
+      now: () => nowMs,
+      schedule: (run) => {
+        scheduled = run;
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      unschedule: () => {
+        scheduled = undefined;
+      },
+    });
+    const delivered: ServerFrame[] = [];
+    wire.attachSink((addressed) => {
+      if (addressed.socketId === 1) delivered.push(addressed.frame);
+    });
+    wire.stateOf("flaky", {
+      eager: false,
+      project: () => ({
+        sections: {
+          a: {
+            value: rev,
+            toJSON() {
+              if (throwOnce) {
+                throwOnce = false;
+                throw new Error("transient stringify failure");
+              }
+              return { value: rev };
+            },
+          },
+        },
+        revisions: { a: rev },
+      }),
+    });
+
+    wire.subscribe(1, "flaky");
+    expect(delivered).toHaveLength(1);
+    delivered.length = 0;
+
+    nowMs = 1_000;
+    rev = "r2";
+    throwOnce = true;
+    wire.push("flaky");
+    expect(delivered).toEqual([]);
+    expect(scheduled).toBeDefined();
+
+    nowMs = 2_000;
+    const retry = scheduled!;
+    scheduled = undefined;
+    retry();
+    expect(delivered).toEqual([
+      expect.objectContaining({
+        type: "state",
+        target: "flaky",
+        patch: expect.objectContaining({ revisions: { a: "r2" } }),
+      }),
+    ]);
+    wire.dispose();
+  });
+
+  it("V-59: distinct dotted target/action pairs do not collide in registry", async () => {
+    const { wire, connect } = host((w) => {
+      w.handle("a.b", "c", () => ({ result: "from_ab_c" }), {
+        unordered: true,
+      });
+      w.handle("a", "b.c", () => ({ result: "from_a_bc" }));
+    });
+    expect(wire.isUnordered("a.b", "c")).toBe(true);
+    expect(wire.isUnordered("a", "b.c")).toBe(false);
+
+    const peer = connect(7);
+    await peer.call("a.b", "c", {}, "r1");
+    await peer.call("a", "b.c", {}, "r2");
+    expect(peer.fresh()).toEqual([
+      { type: "reply", requestId: "r1", ok: true, result: "from_ab_c" },
+      { type: "reply", requestId: "r2", ok: true, result: "from_a_bc" },
+    ]);
+
+    expect(wire.registry.unregister("a", "b.c")).toBe(true);
+    expect(wire.isUnordered("a.b", "c")).toBe(true);
+    expect(wire.descriptors().map((d) => `${d.target}|${d.action}`)).toEqual([
+      "a.b|c",
+    ]);
+  });
 });

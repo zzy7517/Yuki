@@ -260,8 +260,10 @@ interface Run {
   from: string;
   controller: AbortController;
   done: Promise<void>;
-  /** The supervisor was asked for the restart: from here the step is its own. */
-  handedOff: boolean;
+  /** Whether the supervisor is being asked or has confirmed ownership of the restart. */
+  handoff: "none" | "asking" | "confirmed";
+  /** Resolves once an in-flight `/restart` ask settles to either `"confirmed"` or `"none"`. */
+  handoffSettled: Promise<"confirmed" | "none"> | undefined;
 }
 
 export class Upgrader {
@@ -487,7 +489,8 @@ export class Upgrader {
       from: view.commit,
       controller: new AbortController(),
       done: Promise.resolve(),
-      handedOff: false,
+      handoff: "none",
+      handoffSettled: undefined,
     };
     this.#run = run;
     run.done = this.#execute(run, force, view, release).catch(
@@ -525,7 +528,8 @@ export class Upgrader {
    */
   async cancel(): Promise<{ cancelled: boolean }> {
     const run = this.#run;
-    if (run === undefined || run.handedOff) return { cancelled: false };
+    if (run === undefined || run.handoff !== "none")
+      return { cancelled: false };
     run.controller.abort();
     await run.done;
     return { cancelled: true };
@@ -537,7 +541,11 @@ export class Upgrader {
    */
   async halt(): Promise<void> {
     const run = this.#run;
-    if (run === undefined || run.handedOff) return;
+    if (run === undefined || run.handoff === "confirmed") return;
+    if (run.handoff === "asking") {
+      const outcome = await run.handoffSettled;
+      if (outcome === "confirmed") return;
+    }
     run.controller.abort();
     await run.done;
   }
@@ -587,6 +595,7 @@ export class Upgrader {
         }
       }
 
+      if (signal.aborted) throw new UpgradeFailure("stopped");
       writer.phase("fetching");
       const branch = await branchOf(this.#git());
       if (
@@ -624,11 +633,13 @@ export class Upgrader {
         writer.finish("done");
         return;
       }
+      if (signal.aborted) throw new UpgradeFailure("stopped");
       moved = true;
       const forward = await fastForward(this.#git(), target, signal);
       if (!forward.ok) throw new UpgradeFailure(forward.error);
       writer.log(`the checkout is on ${short(target)}`);
 
+      if (signal.aborted) throw new UpgradeFailure("stopped");
       writer.phase("installing");
       await this.#program(run, writer, ["install", "--frozen-lockfile"], {
         cwd: options.root,
@@ -636,6 +647,7 @@ export class Upgrader {
         env: { CI: "true" },
       });
 
+      if (signal.aborted) throw new UpgradeFailure("stopped");
       writer.phase("building");
       if (options.webDir === undefined)
         // The client's own `package:web`, written beside the build that is being served.
@@ -688,36 +700,46 @@ export class Upgrader {
         throw new UpgradeFailure(
           "work started while building: retry the update when it finishes",
         );
-      run.handedOff = true;
+      if (signal.aborted) throw new UpgradeFailure("stopped");
+      const handoffDeferred = Promise.withResolvers<"confirmed" | "none">();
+      run.handoffSettled = handoffDeferred.promise;
+      run.handoff = "asking";
       writer.phase("stopping");
-      const taken = await this.#ask(
-        "/restart",
-        {
-          id: run.id,
-          from: run.from,
-          to: target,
-          root: options.root,
-          dataDir: options.dataDir,
-          swaps,
-        } satisfies RestartRequest,
-        timings.handMs,
-      );
-      if (!taken) {
-        if (isUpgradeOwnedBy(options.dataDir, run.id, "supervisor")) {
-          // The /restart response was lost after the supervisor already took ownership: keep the
-          // hand-off intact so the host does not roll back the checkout or clobber the supervisor's
-          // running status.
-          await options.exit();
-          return;
+      let taken = false;
+      try {
+        taken = await this.#ask(
+          "/restart",
+          {
+            id: run.id,
+            from: run.from,
+            to: target,
+            root: options.root,
+            dataDir: options.dataDir,
+            swaps,
+          } satisfies RestartRequest,
+          timings.handMs,
+        );
+        if (taken || isUpgradeOwnedBy(options.dataDir, run.id, "supervisor")) {
+          // Once the supervisor takes the restart (or already wrote ownership on disk before a
+          // lost response), keep the hand-off intact so the host does not roll back the checkout.
+          run.handoff = "confirmed";
+        } else {
+          run.handoff = "none";
         }
-        run.handedOff = false;
+      } finally {
+        const settled: "confirmed" | "none" =
+          run.handoff === "confirmed" ? "confirmed" : "none";
+        run.handoff = settled;
+        handoffDeferred.resolve(settled);
+      }
+      if (run.handoff !== "confirmed") {
         throw new UpgradeFailure(
           "the supervisor did not take the restart: start the host again by hand to run the new code",
         );
       }
       await options.exit();
     } catch (error) {
-      if (run.handedOff) {
+      if (run.handoff === "confirmed") {
         // The supervisor has the restart from here, whatever became of this host's own stop.
         return;
       }
