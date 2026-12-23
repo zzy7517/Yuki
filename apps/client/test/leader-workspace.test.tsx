@@ -897,7 +897,10 @@ test("desktop keeps the double-height Leader above the scrolling projects on sho
         await app.press(side + "label:Expand " + name);
       await app.scroll(side + "label:Pricing page", 500);
       expect(app.layout(entry)!.y).toBe(row.y);
-      expect(app.layout(side + "label:Settings")!.clipped).toBe(false);
+      expect(app.shows(side + "label:Settings")).toBe(false);
+      expect(app.layout("id:subscription-bar >> label:Settings")!.clipped).toBe(
+        false,
+      );
     }
   }
 });
@@ -1825,7 +1828,7 @@ test("a named Leader can switch in chat and in settings", async () => {
   await app.waitFor("text:Hi.");
   await app.waitFor("id:runtime-picker");
   expect(app.shows("id:composer-agent-name")).toBe(false);
-  await app.press(side + "label:Settings");
+  await app.press("id:subscription-bar >> label:Settings");
   await app.press("id:settings-page >> id:runtime-picker");
   expect(app.shows("label:Model for this chat")).toBe(false);
   await app.press("label:Ben");
@@ -1965,7 +1968,7 @@ test("project settings do not show a project default runtime picker", async () =
 test("Leader settings offer a runtime and instructions in place of the roster", async () => {
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
   await app.waitFor("text:Hi.");
-  await app.press(side + "label:Settings");
+  await app.press("id:subscription-bar >> label:Settings");
   await app.waitFor("id:settings-page >> text:Default Leader");
   expect(app.shows("id:settings-page >> text:Instructions")).toBe(true);
   expect(app.shows("id:settings-page >> text:Ben")).toBe(false);
@@ -1983,7 +1986,7 @@ test("Leader settings offer a runtime and instructions in place of the roster", 
 
 test("custom agents stay separate from launch configurations in Settings", async () => {
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
-  await app.press(side + "label:Settings");
+  await app.press("id:subscription-bar >> label:Settings");
   await app.press("label:Custom agents");
   await app.waitFor("id:settings-page >> text:Ben");
   expect(app.shows("id:settings-page >> text:Auto only")).toBe(false);
@@ -2001,7 +2004,7 @@ test("custom agents stay separate from launch configurations in Settings", async
 
 test("deleting a custom agent requires confirmation", async () => {
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
-  await app.press(side + "label:Settings");
+  await app.press("id:subscription-bar >> label:Settings");
   await app.press("label:Custom agents");
   await app.press("label:Edit agent · Ben");
   await app.press("label:Edit");
@@ -2022,7 +2025,7 @@ test("a deleted agent stays readable in historical messages without appearing in
   });
   await app.waitFor("text:Archived insight from Former.");
   expect(app.shows("text:Former")).toBe(true);
-  await app.press(side + "label:Settings");
+  await app.press("id:subscription-bar >> label:Settings");
   await app.press("label:Custom agents");
   await app.waitFor("id:settings-page >> text:Ben");
   expect(app.shows("id:settings-page >> text:Former")).toBe(false);

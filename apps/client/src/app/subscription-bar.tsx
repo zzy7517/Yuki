@@ -40,7 +40,7 @@ import {
   pressFade,
 } from "../components/motion";
 import { runtimeLogo } from "../components/runtime-logos";
-import { StatusDot } from "../components/status-dot";
+import { dotSize, StatusDot } from "../components/status-dot";
 import { showToast } from "../components/toast";
 import {
   border,
@@ -51,7 +51,7 @@ import {
   space,
   weight,
 } from "../components/tokens";
-import { uiText } from "../i18n";
+import { uiText, useText } from "../i18n";
 import { localTime, percentText } from "../pages/settings/quota";
 import { follow, useHost } from "../services/host";
 import {
@@ -639,10 +639,21 @@ export function SubscriptionBar(props: {
   projectId?: string | null | undefined;
   phone: boolean;
   hidden: boolean;
+  /** Whether the host exposes subscription quota polling; defaults to true for standalone fixtures. */
+  subscriptionEnabled?: boolean;
+  /** Open Settings from the trailing icon-only button on desktop/tablet. */
+  onSettings?: () => void;
+  /** Whether the Settings workspace is currently open. */
+  settingsSelected?: boolean;
+  /** Whether an update is waiting behind Settings. */
+  settingsUpdateAvailable?: boolean;
 }) {
   const host = useHost();
   const c = colors();
-  follow(() => "subscription");
+  const text = useText();
+  const subscriptionEnabled = () => props.subscriptionEnabled !== false;
+  const hasSettings = () => Boolean(props.onSettings) && !props.phone;
+  follow(() => (subscriptionEnabled() ? "subscription" : undefined));
 
   const now = signal(Date.now());
   const barHovered = signal(false);
@@ -657,12 +668,14 @@ export function SubscriptionBar(props: {
 
   const hostOpen = () => host.state().status === "open";
   const allHosts = computed(() =>
-    orderSubscriptionHosts(
-      host.list<MachineView>("machines"),
-      host.list<SubscriptionMachine>("subscription"),
-      hostOpen(),
-      now(),
-    ),
+    subscriptionEnabled()
+      ? orderSubscriptionHosts(
+          host.list<MachineView>("machines"),
+          host.list<SubscriptionMachine>("subscription"),
+          hostOpen(),
+          now(),
+        )
+      : [],
   );
   const carouselHosts = computed(() =>
     allHosts().filter((entry) => entry.summaries.length > 0),
@@ -905,7 +918,7 @@ export function SubscriptionBar(props: {
   // Poll every online machine tracked by the host's subscription target independently of
   // carousel rotation, so rotating hosts or switching projects/chats never spams RPCs.
   const pollTargets = computed(() => {
-    if (!hostOpen()) return [];
+    if (!subscriptionEnabled() || !hostOpen()) return [];
     const onlineIds = new Set(
       host
         .list<MachineView>("machines")
@@ -1026,10 +1039,17 @@ export function SubscriptionBar(props: {
     [triggerText(), uiText("subOverviewTrigger")].filter(Boolean).join(" · ");
 
   const rise = () => overviewMotion(reduceMotion());
+  const showBar = () =>
+    !props.hidden && (visible().length > 0 || hasSettings());
+  const settingsTitle = () => text("settings");
+  const settingsAccessibilityLabel = () =>
+    props.settingsUpdateAvailable
+      ? `${settingsTitle()}, ${uiText("updateAvailable")}`
+      : settingsTitle();
 
   return (
     <>
-      <If when={!props.hidden && visible().length > 0}>
+      <If when={showBar()}>
         <View
           testID="subscription-bar"
           onMouseEnter={() => barHovered.set(true)}
@@ -1045,141 +1065,202 @@ export function SubscriptionBar(props: {
             backgroundColor: c().canvas,
           }}
         >
-          <HoverCard
-            open={overviewOpen() && selected() === null}
-            placement="top"
-            align="start"
-            offset={space[4]}
-            openDelay={motion.menuIn}
-            closeDelay={motion.menuIn}
-            margin={space[8]}
-            popupStyle={{
-              width: Math.min(overviewWidth, windowSize().width - space[16]),
-              borderWidth: border.hair,
-              borderColor: c().border,
-              borderRadius: radius.lg,
-              backgroundColor: c().canvas,
-              overflow: "hidden",
-              boxShadow: shadow().popover,
-              ...rise().style,
-            }}
-            popupStartingStyle={rise().starting}
-            popupEndingStyle={rise().ending}
-            onOpenChange={(event) => {
-              if (event.reason !== "triggerPress") {
-                overviewOpen.set(event.open);
-              }
-            }}
-            trigger={
-              <View
-                testID="subscription-host-trigger"
-                role="button"
-                accessibilityLabel={triggerLabel()}
-                accessibilityState={{ expanded: overviewOpen() }}
-                hitSlop={touchSlop(props.phone ? control.md : control.sm)}
-                onPress={() => {
-                  overviewOpen.set(!overviewOpen());
-                }}
-                hoverStyle={
-                  canHover
-                    ? {
-                        backgroundColor: c().selected,
-                        borderColor: c().strong,
-                      }
-                    : undefined
-                }
-                activeStyle={pressFade({
-                  backgroundColor: c().selected,
-                  borderColor: c().ink,
-                })}
-                focusVisibleStyle={focusRing(c(), "inset")}
-                style={{
-                  ...row,
-                  justifyContent: "center",
-                  flexShrink: 0,
-                  height: props.phone ? control.md : control.sm,
-                  paddingHorizontal: space[8],
-                  borderWidth: border.hair,
-                  borderColor: overviewOpen() ? c().ink : "transparent",
-                  borderRadius: radius.md,
-                  backgroundColor: overviewOpen()
-                    ? c().selected
-                    : "transparent",
-                  cursor: "pointer",
-                  ...hoverFade(),
-                }}
-              >
-                <Label
-                  variant="small"
-                  weight={overviewOpen() ? weight.strong : weight.medium}
-                  tone={overviewOpen() ? "ink" : "mutedInk"}
-                  lines={1}
-                >
-                  {triggerText()}
-                </Label>
-              </View>
-            }
-          >
-            <AllHostsOverview
-              entries={allHosts()}
-              currentMachineId={displayedMachineId()}
-              onSelect={selectHostFromOverview}
-              onClose={() => overviewOpen.set(false)}
-            />
-          </HoverCard>
-          <Scroll
-            horizontal
-            scrollbar={false}
+          <View
             style={{
-              flexShrink: 1,
+              ...row,
+              flex: 1,
               minWidth: 0,
-              height: props.phone ? control.touch : control.md,
-              overflow: "hidden",
+              gap: space[4],
             }}
           >
-            <View style={{ position: "relative" }}>
-              <View style={{ ...row, ...stripMotion.style() }}>
-                <Each of={visible()} key={(item) => item.reading.source}>
-                  {(r) => (
-                    <Segment
-                      data={r()}
-                      compact={compact()}
-                      phone={props.phone}
-                      now={now()}
-                      open={() => {
-                        overviewOpen.set(false);
-                        selected.set(r().reading.source);
-                      }}
-                    />
-                  )}
-                </Each>
-              </View>
-              <If when={leaving()}>
-                {(items) => (
+            <If when={visible().length > 0}>
+              <HoverCard
+                open={overviewOpen() && selected() === null}
+                placement="top"
+                align="start"
+                offset={space[4]}
+                openDelay={motion.menuIn}
+                closeDelay={motion.menuIn}
+                margin={space[8]}
+                popupStyle={{
+                  width: Math.min(
+                    overviewWidth,
+                    windowSize().width - space[16],
+                  ),
+                  borderWidth: border.hair,
+                  borderColor: c().border,
+                  borderRadius: radius.lg,
+                  backgroundColor: c().canvas,
+                  overflow: "hidden",
+                  boxShadow: shadow().popover,
+                  ...rise().style,
+                }}
+                popupStartingStyle={rise().starting}
+                popupEndingStyle={rise().ending}
+                onOpenChange={(event) => {
+                  if (event.reason !== "triggerPress") {
+                    overviewOpen.set(event.open);
+                  }
+                }}
+                trigger={
                   <View
+                    testID="subscription-host-trigger"
+                    role="button"
+                    accessibilityLabel={triggerLabel()}
+                    accessibilityState={{ expanded: overviewOpen() }}
+                    hitSlop={touchSlop(props.phone ? control.md : control.sm)}
+                    onPress={() => {
+                      overviewOpen.set(!overviewOpen());
+                    }}
+                    hoverStyle={
+                      canHover
+                        ? {
+                            backgroundColor: c().selected,
+                            borderColor: c().strong,
+                          }
+                        : undefined
+                    }
+                    activeStyle={pressFade({
+                      backgroundColor: c().selected,
+                      borderColor: c().ink,
+                    })}
+                    focusVisibleStyle={focusRing(c(), "inset")}
                     style={{
                       ...row,
-                      position: "absolute",
-                      left: 0,
-                      top: 0,
-                      pointerEvents: "none",
-                      ...leavingMotion.style(),
+                      justifyContent: "center",
+                      flexShrink: 0,
+                      height: props.phone ? control.md : control.sm,
+                      paddingHorizontal: space[8],
+                      borderWidth: border.hair,
+                      borderColor: overviewOpen() ? c().ink : "transparent",
+                      borderRadius: radius.md,
+                      backgroundColor: overviewOpen()
+                        ? c().selected
+                        : "transparent",
+                      cursor: "pointer",
+                      ...hoverFade(),
                     }}
                   >
-                    <Each of={items()} key={(item) => item.reading.source}>
+                    <Label
+                      variant="small"
+                      weight={overviewOpen() ? weight.strong : weight.medium}
+                      tone={overviewOpen() ? "ink" : "mutedInk"}
+                      lines={1}
+                    >
+                      {triggerText()}
+                    </Label>
+                  </View>
+                }
+              >
+                <AllHostsOverview
+                  entries={allHosts()}
+                  currentMachineId={displayedMachineId()}
+                  onSelect={selectHostFromOverview}
+                  onClose={() => overviewOpen.set(false)}
+                />
+              </HoverCard>
+              <Scroll
+                horizontal
+                scrollbar={false}
+                style={{
+                  flexShrink: 1,
+                  minWidth: 0,
+                  height: props.phone ? control.touch : control.md,
+                  overflow: "hidden",
+                }}
+              >
+                <View style={{ position: "relative" }}>
+                  <View style={{ ...row, ...stripMotion.style() }}>
+                    <Each of={visible()} key={(item) => item.reading.source}>
                       {(r) => (
-                        <SegmentGhost
+                        <Segment
                           data={r()}
                           compact={compact()}
                           phone={props.phone}
+                          now={now()}
+                          open={() => {
+                            overviewOpen.set(false);
+                            selected.set(r().reading.source);
+                          }}
                         />
                       )}
                     </Each>
                   </View>
-                )}
+                  <If when={leaving()}>
+                    {(items) => (
+                      <View
+                        style={{
+                          ...row,
+                          position: "absolute",
+                          left: 0,
+                          top: 0,
+                          pointerEvents: "none",
+                          ...leavingMotion.style(),
+                        }}
+                      >
+                        <Each of={items()} key={(item) => item.reading.source}>
+                          {(r) => (
+                            <SegmentGhost
+                              data={r()}
+                              compact={compact()}
+                              phone={props.phone}
+                            />
+                          )}
+                        </Each>
+                      </View>
+                    )}
+                  </If>
+                </View>
+              </Scroll>
+            </If>
+          </View>
+          <If when={hasSettings()}>
+            <View
+              testID="subscription-bar-settings"
+              style={{ position: "relative", flexShrink: 0 }}
+            >
+              <Button
+                label={settingsTitle()}
+                accessibilityLabel={settingsAccessibilityLabel()}
+                tooltip={settingsTitle()}
+                icon="settings"
+                iconOnly
+                iconSize={icon.md}
+                iconTestID="subscription-bar-settings-icon"
+                tone="ghost"
+                size={control.sm}
+                selected={props.settingsSelected}
+                labelTone={props.settingsSelected ? "ink" : "muted"}
+                hoverTone="ink"
+                focusRingKind="inset"
+                onPress={() => {
+                  overviewOpen.set(false);
+                  props.onSettings?.();
+                }}
+              />
+              <If when={props.settingsUpdateAvailable}>
+                <View
+                  testID="subscription-bar-settings-dot"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    right: 0,
+                    width: dotSize,
+                    height: dotSize,
+                    borderRadius: radius.pill,
+                    backgroundColor: props.settingsSelected
+                      ? c().selected
+                      : c().canvas,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    pointerEvents: "none",
+                  }}
+                >
+                  <StatusDot color={c().warning} />
+                </View>
               </If>
             </View>
-          </Scroll>
+          </If>
         </View>
       </If>
       <If when={selected()}>

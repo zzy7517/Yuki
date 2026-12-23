@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
+import { control, space } from "../src/components/tokens";
 
 const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 function workspace(width: number, offline = false) {
@@ -495,4 +496,141 @@ test("left Quota trigger keeps text visible without a resting frame or shadow an
   expect(afterStyle?.boxShadow ?? null).toBeNull();
   expect(afterStyle?.borderWidths).toEqual([1, 1, 1, 1]);
   expect(afterStyle?.borderColors).toEqual(allSides("#00000000"));
+});
+
+test("desktop removes the sidebar Settings footer and places an icon-only Settings button at the trailing edge of SubscriptionBar", async () => {
+  const app = await workspace(1440);
+  await app.waitFor("id:subscription-bar");
+
+  // Neither expanded nor collapsed desktop sidebar renders a footer Settings entry.
+  expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
+  expect(app.shows("id:sidebar-nav-icon-settings")).toBe(false);
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
+  await app.press("label:Expand sidebar");
+  await app.waitFor("label:Collapse sidebar");
+
+  // The bottom bar shows Quota on the left and a single icon-only Settings button on the far right.
+  const bar = app.layout("id:subscription-bar")!;
+  const quota = app.layout("id:subscription-host-trigger")!;
+  const settingsWrap = app.layout("id:subscription-bar-settings")!;
+  const settingsBtn = app.layout("id:subscription-bar >> label:Settings")!;
+  expect(app.shows("id:subscription-bar-settings-icon")).toBe(true);
+  expect(app.shows("id:subscription-bar >> text:Settings")).toBe(false);
+  expect(app.shows("id:subscription-bar-settings-dot")).toBe(false);
+  expect(settingsBtn.clipped).toBe(false);
+  expect(settingsBtn.width).toBe(control.sm);
+  expect(settingsBtn.height).toBe(control.sm);
+  expect(
+    Math.abs(
+      bar.x + bar.width - space[8] - (settingsWrap.x + settingsWrap.width),
+    ),
+  ).toBeLessThanOrEqual(1);
+  expect(settingsWrap.x - (quota.x + quota.width)).toBeGreaterThan(400);
+  expect(
+    app.accessibility("id:subscription-bar >> label:Settings")?.selected,
+  ).toBe(false);
+
+  // Clicking opens Settings while keeping SubscriptionBar fixed in place and highlighting the button.
+  await app.press("id:subscription-bar >> label:Settings");
+  await app.waitFor("id:settings-page");
+  const barInSettings = app.layout("id:subscription-bar")!;
+  expect(barInSettings.y).toBe(bar.y);
+  expect(barInSettings.height).toBe(bar.height);
+  expect(barInSettings.clipped).toBe(false);
+  expect(
+    app.accessibility("id:subscription-bar >> label:Settings")?.selected,
+  ).toBe(true);
+  const selectedStyle = app.viewStyle("id:subscription-bar >> label:Settings");
+  expect(selectedStyle?.backgroundColor).toBe(rgba(palette("light").selected));
+
+  // Closing Settings returns to the workspace and clears the selected highlight without shifting the bar.
+  await app.press("id:settings-page >> label:Back");
+  await app.waitUntil(() => !app.shows("id:settings-page"));
+  expect(app.layout("id:subscription-bar")!.y).toBe(bar.y);
+  expect(
+    app.accessibility("id:subscription-bar >> label:Settings")?.selected,
+  ).toBe(false);
+  app.dispose();
+});
+
+test("desktop and tablet keep the trailing Settings icon button visible even when no host has subscription readings", async () => {
+  for (const [width, scheme] of [
+    [1440, "yuki://fixture/leader/quota-empty/?conversation=main-site"],
+    [1440, "yuki://fixture/leader/?conversation=main-site"],
+    [900, "yuki://fixture/leader/quota-empty/?conversation=main-site"],
+  ] as const) {
+    const app = await open("./fixtures/leader-workspace.tsx", {
+      platform: "web",
+      locale: "zh-CN",
+      width,
+      height: 820,
+      urlScheme: scheme,
+    });
+    await app.waitFor("id:subscription-bar");
+    expect(app.shows("id:subscription-host-trigger")).toBe(false);
+    expect(app.shows("id:subscription-bar >> text:设置")).toBe(false);
+    expect(app.shows("id:subscription-bar >> label:设置")).toBe(true);
+    expect(app.count("label:设置")).toBe(1);
+    const bar = app.layout("id:subscription-bar")!;
+    const settingsBtn = app.layout("id:subscription-bar >> label:设置")!;
+    expect(settingsBtn.clipped).toBe(false);
+    expect(
+      Math.abs(
+        bar.x + bar.width - space[8] - (settingsBtn.x + settingsBtn.width),
+      ),
+    ).toBeLessThanOrEqual(1);
+    await app.press("id:subscription-bar >> label:设置");
+    await app.waitFor("id:settings-page");
+    expect(
+      app.accessibility("id:subscription-bar >> label:设置")?.selected,
+    ).toBe(true);
+    app.dispose();
+  }
+});
+
+test("SubscriptionBar settings icon shows the update corner mark and accessible update label when an update is available", async () => {
+  const app = await open("./fixtures/leader-workspace.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 1440,
+    height: 820,
+    urlScheme:
+      "yuki://fixture/leader/quota-empty-update-available/?conversation=main-site",
+  });
+  await app.waitFor("id:subscription-bar");
+  expect(app.shows("id:subscription-bar-settings-dot")).toBe(true);
+  const btn = "id:subscription-bar >> label:Settings, Host update available";
+  expect(app.shows(btn)).toBe(true);
+  await app.press(btn);
+  await app.waitFor("id:settings-page");
+  expect(app.shows("id:subscription-bar-settings-dot")).toBe(true);
+  expect(app.accessibility(btn)?.selected).toBe(true);
+  app.dispose();
+});
+
+test("phone keeps Settings in More tab and omits the trailing Settings icon from SubscriptionBar", async () => {
+  const withReadings = await workspace(390);
+  await withReadings.waitFor("id:subscription-bar");
+  expect(withReadings.shows("id:subscription-bar-settings")).toBe(false);
+  expect(withReadings.shows("id:subscription-bar >> label:Settings")).toBe(
+    false,
+  );
+  withReadings.dispose();
+
+  const emptyReadings = await open("./fixtures/leader-workspace.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 390,
+    height: 820,
+    urlScheme: "yuki://fixture/leader/quota-empty/?conversation=main-site",
+  });
+  await emptyReadings.waitFor("label:More");
+  expect(emptyReadings.shows("id:subscription-bar")).toBe(false);
+  await emptyReadings.press("label:More");
+  await emptyReadings.waitFor("label:Settings");
+  await emptyReadings.press("label:Settings");
+  await emptyReadings.waitFor("label:Appearance");
+  emptyReadings.dispose();
 });

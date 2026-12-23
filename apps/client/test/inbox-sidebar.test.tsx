@@ -68,7 +68,9 @@ test("opening a task from the inbox reveals its chat under a collapsed project",
 
 test("opening an inbox notification scrolls the linked conversation into view", async () => {
   const app = await window(760, true);
-  const bottom = app.layout("label:Settings")!.y;
+  const sidebar = app.layout("id:desktop-sidebar")!;
+  const bottom = sidebar.y + sidebar.height;
+  expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
   const linked = () => app.layout("label:Core team")!;
   expect(linked().y).toBeGreaterThan(bottom);
   await app.press(firstRow);
@@ -210,27 +212,25 @@ test("Captain's proposals and the routines' reports stay on the page while the r
   expect(app.shows("label:Reject")).toBe(true);
 });
 
-/** What the chat list has, and where Settings ends: the sidebar gives way before the chat list does. */
-function room(app: App, height: number) {
+/** What the chat list has, and where the sidebar ends: the inbox section gives way before the chat list does. */
+function room(app: App, _height: number) {
   const chats = app.layout("id:chat-list-head")!;
-  const settings = app.layout("label:Settings")!;
+  const sidebar = app.layout("id:desktop-sidebar")!;
+  const bottom = sidebar.y + sidebar.height;
   return {
-    chatList: settings.y - chats.y,
-    bottom: settings.y + settings.height,
+    chatList: bottom - chats.y,
+    bottom,
   };
 }
 
-test("show more keeps the chat list its room, and Settings and its own way back on the window", async () => {
+test("show more keeps the chat list its room and keeps Show less visible inside the sidebar", async () => {
   for (const height of [1100, 900, 760]) {
     const app = await window(height, true);
     await app.waitFor(firstRow);
     await app.press("label:Show 28 more");
     await app.waitFor("text:Show less");
-    for (const kept of [
-      "label:Settings",
-      "text:Show less",
-      "text:Design review",
-    ])
+    expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
+    for (const kept of ["text:Show less", "text:Design review"])
       expect(app.shows(kept)).toBe(true);
     expect(room(app, height).chatList).toBeGreaterThanOrEqual(150);
     expect(room(app, height).bottom).toBeLessThanOrEqual(height);
@@ -242,9 +242,10 @@ test("show more keeps the chat list its room, and Settings and its own way back 
   }
 });
 
-test("on a short window the section gives way: the chat list keeps its room, and Settings stays on the window", async () => {
+test("on a short window the section gives way and the chat list keeps its room", async () => {
   const app = await window(584, true);
   await app.waitFor(firstRow);
+  expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
   expect(app.shows("text:Show 28 more")).toBe(true);
   expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
   expect(room(app, 584).bottom).toBeLessThanOrEqual(584);

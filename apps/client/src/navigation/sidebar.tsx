@@ -59,7 +59,6 @@ const itemHeight = {
 } as const;
 /** Five tabs across a phone. */
 const phoneItemWidth = "20%";
-const footerHeight = 36;
 /** Negative right margin to align a centered icon-only button's glyph with `space[16]`. */
 const collapseButtonRightInset = -(control.md - icon.md) / 2;
 /**
@@ -83,10 +82,9 @@ export function NavItem(props: {
   count?: number;
   onContextMenu?: (event: { position: Point }) => void;
   /** Edge to edge in the sidebar. A section's row (`"row"`) has no line of its own: the
-   * sections are one group, and the sidebar draws the one line that ends it. Settings, at
-   * the foot, has its line over it (`"top"`). */
+   * sections are one group, and the sidebar draws the one line that ends it. */
   flush?: "row" | "top";
-  /** One step down: the section rows under the wordmark, not Settings. */
+  /** One step down: the section rows under the wordmark. */
   compact?: boolean;
   compactHeight?: number;
   /** Something waits behind this destination (an update to bring): a mark on the icon, named for a reader. */
@@ -274,8 +272,6 @@ export function DesktopSidebar(
   const text = useText();
   const c = colors();
   const host = useHost();
-  /** An update to bring, as the last check said: the mark on the way to Settings. */
-  const updateWaiting = () => host.upgradeCheck()?.available === true;
   const chrome = WindowChrome();
   const sidebarWidth = () => paneWidth("sidebar");
   const leader = () => host.can("conversations.ensureGlobalLeader");
@@ -519,47 +515,6 @@ export function DesktopSidebar(
           onTopicDirectories={props.onTopicDirectories}
         />
       </View>
-      <If
-        when={props.collapsed}
-        else={
-          <View
-            style={{
-              flexShrink: 0,
-              paddingVertical: space[4],
-              borderTopWidth: 1,
-              borderColor: c().border,
-            }}
-          >
-            <NavItem
-              item={["settings", "settings", "settings"]}
-              layout="desktop"
-              flush="top"
-              dot={updateWaiting()}
-              selected={props.page === "settings"}
-              onPress={() => props.onNavigate("settings")}
-            />
-          </View>
-        }
-      >
-        <View
-          style={{
-            height: footerHeight,
-            justifyContent: "center",
-            alignItems: "center",
-            flexShrink: 0,
-            borderTopWidth: 1,
-            borderColor: c().border,
-          }}
-        >
-          <RailButton
-            label={text("settings")}
-            icon="settings"
-            dot={updateWaiting()}
-            selected={props.page === "settings"}
-            onPress={() => props.onNavigate("settings")}
-          />
-        </View>
-      </If>
       <If when={!props.collapsed}>
         <PaneHandle pane="sidebar" />
       </If>
