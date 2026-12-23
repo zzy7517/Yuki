@@ -15,7 +15,7 @@ import type {
   RunBlock,
   ToolActivity,
 } from "@yuki/client-contracts";
-import { splitReply } from "@yuki/client-contracts";
+import { isShowWidgetTool, splitReply } from "@yuki/client-contracts";
 
 /** A tool result's text: its text parts joined. */
 const MAX_OUTPUT = 4_000;
@@ -53,6 +53,19 @@ function exitCodeOf(details: JsonValue | undefined): number | undefined {
   return typeof code === "number" ? code : undefined;
 }
 
+/** Preserve `show_widget` HTML and title so `artifacts.createFromWidget` can recover full code later. */
+function widgetDetailsOf(
+  details: JsonValue | undefined,
+): Record<string, JsonValue> | undefined {
+  if (typeof details !== "object" || details === null || Array.isArray(details))
+    return undefined;
+  const rec = details as Record<string, JsonValue | undefined>;
+  const out: Record<string, JsonValue> = {};
+  if (typeof rec.widget_code === "string") out.widget_code = rec.widget_code;
+  if (typeof rec.title === "string") out.title = rec.title;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Read a finished run's rows. The run's first user row is the briefing it began with and is not
  * a step; one after that is words the user put into the run, drawn as a `steer`.
@@ -61,6 +74,7 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
   const blocks: Block[] = [];
   const activity: ToolActivity[] = [];
   const calls = new Map<string, ToolActivity>();
+  const widgetInputs = new Map<string, Record<string, JsonValue>>();
   let briefing = true;
   let at = 0;
   for (const row of rows) {
@@ -86,6 +100,10 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
             blocks.push({ type: "text", id: `step${at++}`, text: part.text });
         } else {
           // A call the run ended before the result of stays failed (see `fold.ts`).
+          if (isShowWidgetTool(part.name)) {
+            const rawWidget = widgetDetailsOf(part.arguments as JsonValue);
+            if (rawWidget !== undefined) widgetInputs.set(part.id, rawWidget);
+          }
           const call: ToolActivity = {
             id: part.id,
             name: part.name,
@@ -111,7 +129,16 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     if (output !== "") call.output = output.slice(0, MAX_OUTPUT);
     call.status = row.isError ? "failed" : "completed";
     const exitCode = exitCodeOf(row.details);
-    if (exitCode !== undefined) call.details = { exitCode };
+    const widgetDetails = isShowWidgetTool(call.name)
+      ? (widgetDetailsOf(row.details) ??
+        (row.isError ? undefined : widgetInputs.get(call.id)))
+      : undefined;
+    if (exitCode !== undefined || widgetDetails !== undefined) {
+      call.details = {
+        ...(widgetDetails ?? {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      };
+    }
     const index = blocks.findIndex(
       (block) => block.type === "tool" && block.id === call.id,
     );

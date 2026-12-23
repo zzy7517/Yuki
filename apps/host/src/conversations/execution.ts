@@ -36,6 +36,7 @@ export class Running {
   ) {}
 
   steer(text: string, images?: readonly InputImage[]): Promise<boolean> {
+    if (!this.#accepting) return Promise.resolve(false);
     const sent = this.#steering.then(() =>
       this.#accepting
         ? this.sessions.steer(this.sessionId, text, images)

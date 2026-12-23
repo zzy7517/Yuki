@@ -5,8 +5,10 @@ import type { MemoryLogStore } from "./store";
 export const MEMORY_LOG_TOOL_INSTRUCTIONS = [
   "Long-term memory (SQLite three-tier log) is available for this session's authorized scope.",
   "- Start with `memory_overview` (L0 hot cache + L1 session directory) or `memory_search` (FTS5 over L2 raw messages, tool calls, tool outputs, and task activity).",
-  "- Use `memory_read` with a session_id and seq range to read verbatim L2 logs (such as exact commands, errors, or past decisions).",
+  "- Use `memory_file_history` to inspect past tool calls touching a file path, and `memory_failures` to inspect recent failed tool results or failed task runs.",
+  "- Use `memory_read` with `session_id` + `from_seq`/`to_seq` or `around_seq` (`before`/`after`) to read verbatim L2 windows, or `memory_read` with `event_id` (+ `offset`/`limit`) to read untruncated text when `hasFullText` is true.",
   "- Use `memory_query` for read-only SQL over scope-filtered views (`v_sessions`, `v_events`, `v_session_index`, `v_topic_pointers`, `v_hot_cache`).",
+  "- Items marked `isCurrentSession: true` belong to the current active conversation rather than independent historical evidence.",
   "- Save durable preferences/conventions to L0 via `memory_cache_set` with `source_event_ids`; retire stale ones via `memory_cache_invalidate`.",
   "- Memory is historical background only: always follow the user's current instructions and permissions.",
 ].join("\n");
@@ -58,9 +60,30 @@ export function buildMemoryLogTools(deps: {
   store: () => MemoryLogStore;
   sync: () => void;
   scope: SessionMemoryScope | (() => SessionMemoryScope | undefined);
+  currentSessionId?: string | null | (() => string | null);
   isActive?: () => boolean;
 }): HostTool[] {
-  const ready = (): { store: MemoryLogStore; scope: SessionMemoryScope } => {
+  const resolveCurrentSessionId = (): string | null => {
+    const raw =
+      typeof deps.currentSessionId === "function"
+        ? deps.currentSessionId()
+        : deps.currentSessionId;
+    return typeof raw === "string" && raw.trim() ? raw : null;
+  };
+
+  const withCurrentFlag = <T extends { sessionId: string }>(
+    item: T,
+    currentId: string | null,
+  ): T & { isCurrentSession?: true } =>
+    currentId !== null && item.sessionId === currentId
+      ? { ...item, isCurrentSession: true }
+      : item;
+
+  const ready = (): {
+    store: MemoryLogStore;
+    scope: SessionMemoryScope;
+    currentSessionId: string | null;
+  } => {
     if (deps.isActive && !deps.isActive()) {
       throw new Error("Memory log plugin is inactive");
     }
@@ -69,7 +92,11 @@ export function buildMemoryLogTools(deps: {
       throw new Error("Memory access is outside authorized scope");
     }
     deps.sync();
-    return { store: deps.store(), scope };
+    return {
+      store: deps.store(),
+      scope,
+      currentSessionId: resolveCurrentSessionId(),
+    };
   };
 
   const overview: HostTool = {
@@ -83,9 +110,22 @@ export function buildMemoryLogTools(deps: {
     },
     handler() {
       try {
-        const { store, scope } = ready();
+        const { store, scope, currentSessionId } = ready();
         const data = store.overview(scope.scopes);
-        return JSON.stringify(data, null, 2);
+        return JSON.stringify(
+          {
+            ...data,
+            ...(currentSessionId === null ? {} : { currentSessionId }),
+            sessionIndex: data.sessionIndex.map((row) =>
+              withCurrentFlag(row, currentSessionId),
+            ),
+            topicPointers: data.topicPointers.map((row) =>
+              withCurrentFlag(row, currentSessionId),
+            ),
+          },
+          null,
+          2,
+        );
       } catch (error) {
         return failure(error);
       }
@@ -117,15 +157,21 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
-        const { store, scope } = ready();
+        const { store, scope, currentSessionId } = ready();
         const limit = numberArg(input, "limit");
         const query = stringArg(input, "query");
         const sinceTs = numberArg(input, "since_ts");
-        const sessions = store.listSessions(scope.scopes, {
-          ...(limit === undefined ? {} : { limit }),
-          ...(query === undefined ? {} : { query }),
-          ...(sinceTs === undefined ? {} : { sinceTs }),
-        });
+        const sessions = store
+          .listSessions(scope.scopes, {
+            ...(limit === undefined ? {} : { limit }),
+            ...(query === undefined ? {} : { query }),
+            ...(sinceTs === undefined ? {} : { sinceTs }),
+          })
+          .map((row) =>
+            currentSessionId !== null && row.id === currentSessionId
+              ? { ...row, isCurrentSession: true as const }
+              : row,
+          );
         return JSON.stringify({ sessions }, null, 2);
       } catch (error) {
         return failure(error);
@@ -177,19 +223,21 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
-        const { store, scope } = ready();
+        const { store, scope, currentSessionId } = ready();
         const query = stringArg(input, "query") ?? "";
         if (!query.trim()) throw new Error("query is required");
         const limit = numberArg(input, "limit");
         const role = stringArg(input, "role");
         const kind = stringArg(input, "kind");
         const sessionId = stringArg(input, "session_id");
-        const hits = store.search(scope.scopes, query, {
-          ...(limit === undefined ? {} : { limit }),
-          ...(role === undefined ? {} : { role }),
-          ...(kind === undefined ? {} : { kind }),
-          ...(sessionId === undefined ? {} : { sessionId }),
-        });
+        const hits = store
+          .search(scope.scopes, query, {
+            ...(limit === undefined ? {} : { limit }),
+            ...(role === undefined ? {} : { role }),
+            ...(kind === undefined ? {} : { kind }),
+            ...(sessionId === undefined ? {} : { sessionId }),
+          })
+          .map((hit) => withCurrentFlag(hit, currentSessionId));
         return JSON.stringify({ hits }, null, 2);
       } catch (error) {
         return failure(error);
@@ -200,45 +248,185 @@ export function buildMemoryLogTools(deps: {
   const read: HostTool = {
     name: "memory_read",
     description:
-      "Read a verbatim window of L2 raw events (from_seq to to_seq) from one session in the authorized scope.",
+      "Read verbatim L2 logs in one of three modes: (1) session range via `session_id` + `from_seq`/`to_seq`; (2) anchor window via `session_id` + `around_seq` (+ optional `before`/`after`); (3) full untruncated event slice via `event_id` (+ optional `offset`/`limit`) for events with `hasFullText: true`.",
     inputSchema: {
       type: "object",
       properties: {
         session_id: {
           type: "string",
           description:
-            "Session ID returned by memory_sessions_list or memory_search.",
+            "Session ID returned by memory_sessions_list or memory_search (mutually exclusive with event_id).",
         },
         from_seq: {
           type: "integer",
-          description: "Starting sequence number (inclusive, default 1).",
+          description:
+            "Starting sequence number for range mode (inclusive, default 1; mutually exclusive with around_seq and event_id).",
         },
         to_seq: {
           type: "integer",
           description:
-            "Ending sequence number (inclusive, default from_seq + 49).",
+            "Ending sequence number for range mode (inclusive, default from_seq + 49; mutually exclusive with around_seq and event_id).",
+        },
+        around_seq: {
+          type: "integer",
+          description:
+            "Anchor sequence number for window mode (mutually exclusive with from_seq, to_seq, and event_id).",
+        },
+        before: {
+          type: "integer",
+          description:
+            "Events before around_seq to include in window mode (default 3, 0..50).",
+        },
+        after: {
+          type: "integer",
+          description:
+            "Events after around_seq to include in window mode (default 3, 0..50).",
         },
         max_chars: {
           type: "integer",
           description:
-            "Maximum total characters to return (default 24000, max 48000).",
+            "Maximum total characters to return in session modes (default 24000, max 48000).",
+        },
+        event_id: {
+          type: "integer",
+          description:
+            "Event ID to read untruncated full text (mutually exclusive with session_id and seq parameters).",
+        },
+        offset: {
+          type: "integer",
+          description:
+            "Character offset for event_id full-text slice mode (default 0).",
+        },
+        limit: {
+          type: "integer",
+          description:
+            "Maximum characters to return in event_id full-text slice mode (default 24000, max 48000).",
         },
       },
-      required: ["session_id"],
       additionalProperties: false,
     },
     handler(input) {
       try {
-        const { store, scope } = ready();
-        const sessionId = stringArg(input, "session_id") ?? "";
-        if (!sessionId.trim()) throw new Error("session_id is required");
-        const fromSeq = numberArg(input, "from_seq") ?? 1;
+        const { store, scope, currentSessionId } = ready();
+        const sessionId = stringArg(input, "session_id");
+        const eventId = numberArg(input, "event_id");
+        const fromSeq = numberArg(input, "from_seq");
         const toSeq = numberArg(input, "to_seq");
+        const aroundSeq = numberArg(input, "around_seq");
+        const before = numberArg(input, "before");
+        const after = numberArg(input, "after");
         const maxChars = numberArg(input, "max_chars");
+        const offset = numberArg(input, "offset");
+        const limit = numberArg(input, "limit");
+
+        if (eventId !== undefined) {
+          if (
+            sessionId !== undefined ||
+            fromSeq !== undefined ||
+            toSeq !== undefined ||
+            aroundSeq !== undefined ||
+            before !== undefined ||
+            after !== undefined ||
+            maxChars !== undefined
+          ) {
+            throw new Error(
+              "event_id cannot be combined with session_id or seq window parameters",
+            );
+          }
+          if (!Number.isSafeInteger(eventId) || eventId < 1) {
+            throw new Error("event_id must be a positive integer");
+          }
+          if (
+            offset !== undefined &&
+            (!Number.isSafeInteger(offset) || offset < 0)
+          ) {
+            throw new Error("offset must be a non-negative integer");
+          }
+          if (
+            limit !== undefined &&
+            (!Number.isSafeInteger(limit) || limit < 1 || limit > 48_000)
+          ) {
+            throw new Error("limit must be an integer between 1 and 48000");
+          }
+          const slice = store.readEventFull(scope.scopes, eventId, {
+            ...(offset === undefined ? {} : { offset }),
+            ...(limit === undefined ? {} : { limit }),
+          });
+          if (!slice) {
+            throw new Error(
+              `Event not found or outside authorized scope: ${eventId}`,
+            );
+          }
+          return JSON.stringify(
+            withCurrentFlag(slice, currentSessionId),
+            null,
+            2,
+          );
+        }
+
+        if (!sessionId || !sessionId.trim()) {
+          throw new Error("Either session_id or event_id is required");
+        }
+        if (offset !== undefined || limit !== undefined) {
+          throw new Error("offset and limit are only supported with event_id");
+        }
+        if (aroundSeq !== undefined) {
+          if (fromSeq !== undefined || toSeq !== undefined) {
+            throw new Error(
+              "around_seq cannot be combined with from_seq or to_seq",
+            );
+          }
+          if (!Number.isSafeInteger(aroundSeq) || aroundSeq < 1) {
+            throw new Error("around_seq must be a positive integer");
+          }
+          if (
+            before !== undefined &&
+            (!Number.isSafeInteger(before) || before < 0 || before > 50)
+          ) {
+            throw new Error("before must be an integer between 0 and 50");
+          }
+          if (
+            after !== undefined &&
+            (!Number.isSafeInteger(after) || after < 0 || after > 50)
+          ) {
+            throw new Error("after must be an integer between 0 and 50");
+          }
+          const window = store.readAround(scope.scopes, sessionId, aroundSeq, {
+            ...(before === undefined ? {} : { before }),
+            ...(after === undefined ? {} : { after }),
+            ...(maxChars === undefined ? {} : { maxChars }),
+          });
+          if (!window) {
+            throw new Error(
+              `Session not found or outside authorized scope: ${sessionId}`,
+            );
+          }
+          return JSON.stringify(
+            withCurrentFlag(window, currentSessionId),
+            null,
+            2,
+          );
+        }
+
+        if (before !== undefined || after !== undefined) {
+          throw new Error("before and after require around_seq");
+        }
+        if (
+          fromSeq !== undefined &&
+          (!Number.isSafeInteger(fromSeq) || fromSeq < 1)
+        ) {
+          throw new Error("from_seq must be a positive integer");
+        }
+        if (
+          toSeq !== undefined &&
+          (!Number.isSafeInteger(toSeq) || toSeq < 1)
+        ) {
+          throw new Error("to_seq must be a positive integer");
+        }
         const window = store.readWindow(
           scope.scopes,
           sessionId,
-          fromSeq,
+          fromSeq ?? 1,
           toSeq,
           maxChars,
         );
@@ -247,7 +435,97 @@ export function buildMemoryLogTools(deps: {
             `Session not found or outside authorized scope: ${sessionId}`,
           );
         }
-        return JSON.stringify(window, null, 2);
+        return JSON.stringify(
+          withCurrentFlag(window, currentSessionId),
+          null,
+          2,
+        );
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
+  const fileHistory: HostTool = {
+    name: "memory_file_history",
+    description:
+      "List historical tool calls touching a given file path (exact or normalized suffix match) within the authorized scope, newest first.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file_path: {
+          type: "string",
+          description:
+            "File path or trailing path suffix to match (e.g. 'store.ts' or 'apps/host/src/plugins/memory-log/store.ts').",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum hits to return (default 20, max 50).",
+        },
+        session_id: {
+          type: "string",
+          description: "Optional session_id filter.",
+        },
+      },
+      required: ["file_path"],
+      additionalProperties: false,
+    },
+    handler(input) {
+      try {
+        const { store, scope, currentSessionId } = ready();
+        const filePath = stringArg(input, "file_path") ?? "";
+        if (!filePath.trim()) throw new Error("file_path is required");
+        const limit = numberArg(input, "limit");
+        const sessionId = stringArg(input, "session_id");
+        const hits = store
+          .fileHistory(scope.scopes, filePath, {
+            ...(limit === undefined ? {} : { limit }),
+            ...(sessionId === undefined ? {} : { sessionId }),
+          })
+          .map((hit) => withCurrentFlag(hit, currentSessionId));
+        return JSON.stringify({ hits }, null, 2);
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
+  const failures: HostTool = {
+    name: "memory_failures",
+    description:
+      "List recent failed tool outputs and failed task runs within the authorized scope, newest first.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          description: "Maximum failures to return (default 20, max 50).",
+        },
+        session_id: {
+          type: "string",
+          description: "Optional session_id filter.",
+        },
+        tool_name: {
+          type: "string",
+          description: "Optional exact tool_name filter.",
+        },
+      },
+      additionalProperties: false,
+    },
+    handler(input) {
+      try {
+        const { store, scope, currentSessionId } = ready();
+        const limit = numberArg(input, "limit");
+        const sessionId = stringArg(input, "session_id");
+        const toolName = stringArg(input, "tool_name");
+        const items = store
+          .listFailures(scope.scopes, {
+            ...(limit === undefined ? {} : { limit }),
+            ...(sessionId === undefined ? {} : { sessionId }),
+            ...(toolName === undefined ? {} : { toolName }),
+          })
+          .map((item) => withCurrentFlag(item, currentSessionId));
+        return JSON.stringify({ failures: items }, null, 2);
       } catch (error) {
         return failure(error);
       }
@@ -403,6 +681,8 @@ export function buildMemoryLogTools(deps: {
     listSessions,
     search,
     read,
+    fileHistory,
+    failures,
     query,
     cacheSet,
     cacheInvalidate,

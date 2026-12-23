@@ -15,6 +15,7 @@
  * whose own target `sshHosts` is registered here); and the repositories inside a folder are
  * looked for, to add several at once (`projects.scanNested`, `nested.ts`).
  */
+import type { HostTool } from "@botiverse/oar/mcp";
 import type {
   AgentFields,
   ConversationArgs,
@@ -23,6 +24,7 @@ import type {
   LayerAction,
   MachineView,
   MemberView,
+  MessageArtifactCitation,
   PlaceListing,
   PlaceRef,
   PlaceResolved,
@@ -56,6 +58,8 @@ import {
 import { PlaceError } from "@yuki/places";
 import { basename, dirname, join } from "node:path";
 import { Agents, scopedModel, type AgentSnapshot } from "./agents";
+import { Artifacts } from "./artifacts";
+import { registerArtifactsWire } from "./artifacts/wire";
 import { attachmentBytes, Attachments } from "./attachments";
 import type { Args } from "./wire";
 import {
@@ -122,7 +126,13 @@ import { structuredRequest } from "./sessions/structured";
 import { RuntimeBindings } from "./runtime-bindings";
 import { Settings } from "./settings";
 import type { LeaderMemory } from "./memory";
-import type { HostPluginManager } from "./plugins";
+import {
+  GENERATIVE_UI_PLUGIN_ID,
+  GenerativeUiPlugin,
+  HostPluginManager,
+  registerPluginsWire,
+  type SessionConversationId,
+} from "./plugins";
 import type { MemoryLogPlugin } from "./plugins/memory-log";
 import { registerProjectUpdate } from "./project-update";
 import { productMemory } from "./memory/product";
@@ -248,6 +258,8 @@ export interface Product {
   engine: Engine;
   /** The files messages and comments carry: its rows, its directory, and what readers are told. */
   attachments: Attachments;
+  /** Persistent versioned artifacts store (`~/.yuki/artifacts/`). */
+  artifacts: Artifacts;
   views: Views;
   places: Places;
   /** The sessions the replies and the runs work in. */
@@ -547,6 +559,24 @@ export function registerProduct(deps: ProductDeps): Product {
       }
     },
   });
+  const artifacts = new Artifacts(store, {
+    dir: join(deps.dataDir, "artifacts"),
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
+  const pushArtifactToRemote = async (
+    machineId: string,
+    cacheFilename: string,
+    bytes: Buffer,
+  ): Promise<string | undefined> => {
+    try {
+      const link = ssh.linkOf(machineId);
+      if (link === undefined) return undefined;
+      const remote = `"$HOME"/.yuki-remote/artifacts-cache/${shellQuote(cacheFilename)}`;
+      return await link.putFile(remote, bytes);
+    } catch {
+      return undefined;
+    }
+  };
   let deliver:
     | ((
         reply: import("./conversations/store").MessageRecord,
@@ -583,6 +613,8 @@ export function registerProduct(deps: ProductDeps): Product {
     projects,
     sessions,
     attachments,
+    artifacts,
+    pushArtifactToRemote,
     warn: deps.warn,
     label: labelOf,
     elsewhere: machineNamed,
@@ -691,12 +723,17 @@ export function registerProduct(deps: ProductDeps): Product {
       : null;
   };
 
+  const plugins = new HostPluginManager({
+    dataDir: deps.dataDir,
+    warn: deps.warn,
+  });
+  plugins.register(new GenerativeUiPlugin());
+
   const {
     memory,
-    plugins,
     memoryLog,
     memoryNote,
-    sessionMemoryTools,
+    sessionMemoryScope,
     executionMemorySession,
     registerMemory,
     disposeMemory,
@@ -712,8 +749,37 @@ export function registerProduct(deps: ProductDeps): Product {
     ssh,
     primaryId: primary.id,
     dataDir: deps.dataDir,
+    plugins,
     warn: deps.warn,
   });
+
+  const sessionPluginTools = (context: {
+    agentId: string;
+    conversationId: SessionConversationId;
+    projectId?: string;
+    taskId?: string;
+  }): { tools: readonly HostTool[]; instructions?: string } => {
+    const resolveMemoryScope = () => sessionMemoryScope(context);
+    const initialScope = resolveMemoryScope();
+    const bundle = plugins.sessionToolBundle({
+      agentId: context.agentId,
+      conversationId: context.conversationId,
+      ...(context.projectId === undefined
+        ? {}
+        : { projectId: context.projectId }),
+      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
+      ...(initialScope === undefined
+        ? {}
+        : { memoryScope: initialScope, resolveMemoryScope }),
+    });
+    if (bundle.tools.length === 0) return { tools: [] };
+    return {
+      tools: bundle.tools,
+      ...(bundle.instructions.length === 0
+        ? {}
+        : { instructions: bundle.instructions.join("\n\n") }),
+    };
+  };
   sessions.useLeaderPolicy((record) => {
     if (record.taskId !== null) return false;
     const chat = record.conversationId
@@ -894,6 +960,9 @@ export function registerProduct(deps: ProductDeps): Product {
     wire,
     agents,
     attachments,
+    artifacts,
+    pushArtifactToRemote,
+    conversationChanged: (id) => moved([id]),
     projects,
     machineOf,
     conversations: engine.conversations,
@@ -925,7 +994,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // What a Leader's tools and turns need of the rest of the host (`ADR-0004`).
     globalLeader,
     occupied: () => engine.occupancies(),
-    sessionTools: sessionMemoryTools,
+    sessionTools: sessionPluginTools,
     executionMemorySession,
     // Agents asking other agents (`collab/`): made after the board, since its tools read it.
     collaboration: (who) =>
@@ -2038,6 +2107,45 @@ export function registerProduct(deps: ProductDeps): Product {
         mode,
       });
     const blocks = args.raw("blocks");
+    const rawArtifactRefs = args.raw("artifactRefs");
+    let artifactRefs: MessageArtifactCitation[] | undefined;
+    if (rawArtifactRefs !== undefined) {
+      if (!Array.isArray(rawArtifactRefs))
+        throw new Refusal("bad_args", "artifactRefs must be a list");
+      artifactRefs = [];
+      for (const item of rawArtifactRefs) {
+        if (typeof item !== "object" || item === null)
+          throw new Refusal("bad_args", "each artifactRef must be an object");
+        const rec = item as Record<string, unknown>;
+        const artifactId =
+          typeof rec.artifactId === "string" ? rec.artifactId.trim() : "";
+        if (artifactId === "")
+          throw new Refusal("bad_args", "artifactRef needs artifactId");
+        const found = artifacts.get(artifactId);
+        const rawVer = rec.version;
+        if (
+          rawVer !== undefined &&
+          (typeof rawVer !== "number" ||
+            !Number.isInteger(rawVer) ||
+            rawVer < 1)
+        )
+          throw new Refusal(
+            "bad_args",
+            "artifactRef.version must be a positive integer",
+          );
+        const title =
+          typeof rec.title === "string" && rec.title.trim() !== ""
+            ? rec.title.trim()
+            : found?.title;
+        const version =
+          typeof rawVer === "number" ? rawVer : found?.currentVersion;
+        artifactRefs.push({
+          artifactId,
+          ...(title !== undefined ? { title } : {}),
+          ...(version !== undefined ? { version } : {}),
+        });
+      }
+    }
     const targetId = args.string("conversationId");
     const initial = drafts.get(targetId);
     const conv = initial?.chat ?? engine.conversations.get(targetId);
@@ -2072,6 +2180,9 @@ export function registerProduct(deps: ProductDeps): Product {
           ? (blocks as [number, number][])
           : undefined,
         attachments: args.strings("attachments"),
+        ...(artifactRefs !== undefined && artifactRefs.length > 0
+          ? { artifactRefs }
+          : {}),
       },
       pending,
     );
@@ -3786,6 +3897,31 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks.register(),
     ssh.register(),
     schedules.register(),
+    registerPluginsWire({
+      wire,
+      plugins,
+      settings,
+      defaultEnabled: { [GENERATIVE_UI_PLUGIN_ID]: true },
+      warn: deps.warn,
+    }),
+    registerArtifactsWire({
+      wire,
+      store,
+      artifacts,
+      conversations: engine.conversations,
+      timeline: engine.timeline,
+      projects,
+      workspaceWhere: (owner, directoryId) =>
+        tasks.workspaceWhere(owner, directoryId),
+      recordTaskArtifact: (taskId, actor, entry) =>
+        tasks.board.recordArtifact(taskId, actor, entry),
+      conversationChanged: (id) => moved([id]),
+      taskChanged: (taskId) => {
+        wire.pushNow(`tasks.${taskId}`);
+        wire.push("tasks");
+      },
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    }),
   );
   // A task that moved says so on its project too: how many of them are done, and when one last
   // changed. The list is read again and sent only if that changed it. And on the agents: a run
@@ -3832,6 +3968,7 @@ export function registerProduct(deps: ProductDeps): Product {
   return {
     engine,
     attachments,
+    artifacts,
     views,
     places,
     sessions,
@@ -3918,6 +4055,7 @@ export function registerProduct(deps: ProductDeps): Product {
     memoryLog,
     dispose(): void {
       disposeMemory();
+      void plugins.stop();
       channels.dispose();
       for (const off of offs.reverse()) off();
     },

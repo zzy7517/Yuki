@@ -60,6 +60,10 @@ import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
 import {
   ErrorCode,
   REMOTE_ROOT_NAME,
+  type ArtifactPullChunkReply,
+  type ArtifactPullChunkRequest,
+  type ArtifactWriteWorkspaceReply,
+  type ArtifactWriteWorkspaceRequest,
   type ParamsOf,
   type ReplyOf,
   type WorktreeMethod,
@@ -817,6 +821,52 @@ export class SshHosts {
       this.requireProgram(machineId),
       op,
     )) as WorkspaceReply;
+  }
+
+  /** Pull one bounded chunk of a remote workspace file for artifact ingestion. Undefined when daemon is older. */
+  async artifactPullChunk(
+    machineId: string,
+    req: ArtifactPullChunkRequest,
+    timeoutMs?: number,
+  ): Promise<ArtifactPullChunkReply | undefined> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("artifact.pullChunk"))
+      return undefined;
+    try {
+      return await program.request("artifact.pullChunk", req, timeoutMs);
+    } catch (error) {
+      if (error instanceof RemoteRefusal && error.remoteCode !== -1) {
+        const data = error.data as { code?: unknown } | undefined;
+        const code = typeof data?.code === "string" ? data.code : "file_io";
+        throw new Refusal(code, error.message);
+      }
+      throw this.#unreached(error);
+    }
+  }
+
+  /** Safely write an exported artifact to a remote workspace path. */
+  async artifactWriteWorkspace(
+    machineId: string,
+    req: ArtifactWriteWorkspaceRequest,
+    timeoutMs?: number,
+  ): Promise<ArtifactWriteWorkspaceReply> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("artifact.writeWorkspace")) {
+      throw new Refusal(
+        "unsupported",
+        "Upgrade the remote daemon to export artifacts to this SSH workspace",
+      );
+    }
+    try {
+      return await program.request("artifact.writeWorkspace", req, timeoutMs);
+    } catch (error) {
+      if (error instanceof RemoteRefusal && error.remoteCode !== -1) {
+        const data = error.data as { code?: unknown } | undefined;
+        const code = typeof data?.code === "string" ? data.code : "file_io";
+        throw new Refusal(code, error.message);
+      }
+      throw this.#unreached(error);
+    }
   }
 
   /** Aggregated workspace status + branch comparison in 1 RPC when the daemon supports it. */

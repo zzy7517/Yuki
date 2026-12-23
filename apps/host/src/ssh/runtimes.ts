@@ -364,11 +364,12 @@ export class McpBridge {
       url: string;
       headers: Readonly<Record<string, string>>;
       mcpSessionId: string | null;
+      shimEpoch: number;
     }
   >();
   readonly #fetch: typeof fetch;
   readonly #idempotency: McpIdempotency | undefined;
-  readonly #inFlight = new Map<string, Promise<void>>();
+  readonly #inFlight = new Map<string, Promise<readonly string[]>>();
   #warn: (message: string) => void;
   /** How lines go out: over the machine's client of the moment. */
   #out: ((method: string, params: Record<string, unknown>) => void) | null =
@@ -404,7 +405,7 @@ export class McpBridge {
     bridgeId: string,
     served: { url: string; headers: Readonly<Record<string, string>> },
   ): void {
-    this.#served.set(bridgeId, { ...served, mcpSessionId: null });
+    this.#served.set(bridgeId, { ...served, mcpSessionId: null, shimEpoch: 0 });
   }
 
   /** The host closes a bridge: its tools stopped being served. */
@@ -424,7 +425,10 @@ export class McpBridge {
    */
   shimGone(bridgeId: string): void {
     const entry = this.#served.get(bridgeId);
-    if (entry !== undefined) entry.mcpSessionId = null;
+    if (entry !== undefined) {
+      entry.mcpSessionId = null;
+      entry.shimEpoch += 1;
+    }
   }
 
   /** The host stops serving a bridge of its own accord: the session it was made for is over, or was never opened. */
@@ -445,7 +449,7 @@ export class McpBridge {
       );
       return;
     }
-    const callKey = toolCallIdempotencyKey(bridgeId, data);
+    const callKey = toolCallIdempotencyKey(bridgeId, entry.shimEpoch, data);
     if (callKey !== null) {
       const cached = this.#idempotency?.get(callKey);
       if (cached !== undefined) {
@@ -454,9 +458,33 @@ export class McpBridge {
       }
       const running = this.#inFlight.get(callKey);
       if (running !== undefined) {
-        await running;
+        let lines: readonly string[];
+        try {
+          lines = await running;
+        } catch (error) {
+          this.#answerError(
+            bridgeId,
+            ids,
+            error instanceof Error ? error.message : String(error),
+            ErrorCode.bridge_disconnected,
+          );
+          return;
+        }
         const after = this.#idempotency?.get(callKey);
-        if (after !== undefined) this.#toRemote(bridgeId, after);
+        if (after !== undefined) {
+          this.#toRemote(bridgeId, after);
+        } else if (lines.length > 0) {
+          for (const line of lines) {
+            this.#toRemote(bridgeId, line);
+          }
+        } else {
+          this.#answerError(
+            bridgeId,
+            ids,
+            "in-flight tool call produced no response",
+            ErrorCode.bridge_disconnected,
+          );
+        }
         return;
       }
     }
@@ -481,10 +509,11 @@ export class McpBridge {
       url: string;
       headers: Readonly<Record<string, string>>;
       mcpSessionId: string | null;
+      shimEpoch: number;
     },
     data: string,
     callKey: string | null,
-  ): Promise<void> {
+  ): Promise<readonly string[]> {
     const forwarded = await forwardJsonRpcOverHttp({
       fetchImpl: this.#fetch,
       url: entry.url,
@@ -498,16 +527,20 @@ export class McpBridge {
     if (forwarded.warning !== undefined) {
       this.#warn(`[ssh] bridge ${bridgeId.slice(0, 8)}: ${forwarded.warning}`);
     }
+    const outLines = forwarded.lines.map((line) => `${line}\n`);
+    const [singleLine] = outLines;
     if (
       callKey !== null &&
       forwarded.ok === true &&
-      forwarded.lines.length === 1
+      outLines.length === 1 &&
+      singleLine !== undefined
     ) {
-      this.#idempotency?.set(callKey, `${forwarded.lines[0]!}\n`);
+      this.#idempotency?.set(callKey, singleLine);
     }
-    for (const line of forwarded.lines) {
-      this.#toRemote(bridgeId, `${line}\n`);
+    for (const line of outLines) {
+      this.#toRemote(bridgeId, line);
     }
+    return outLines;
   }
 
   #toRemote(bridgeId: string, data: string): void {
@@ -528,7 +561,29 @@ export class McpBridge {
   }
 }
 
-function toolCallIdempotencyKey(bridgeId: string, line: string): string | null {
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "undefined";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const field = obj[key];
+    if (field === undefined) continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalJson(field)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+function toolCallIdempotencyKey(
+  bridgeId: string,
+  shimEpoch: number,
+  line: string,
+): string | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -537,11 +592,26 @@ function toolCallIdempotencyKey(bridgeId: string, line: string): string | null {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
     return null;
-  const record = parsed as { method?: unknown; id?: unknown };
+  const record = parsed as { method?: unknown; id?: unknown; params?: unknown };
   if (record.method !== "tools/call") return null;
   if (typeof record.id !== "number" && typeof record.id !== "string")
     return null;
-  return `${bridgeId}:${String(record.id)}`;
+  const params =
+    typeof record.params === "object" &&
+    record.params !== null &&
+    !Array.isArray(record.params)
+      ? (record.params as Record<string, unknown>)
+      : undefined;
+  const payload =
+    params === undefined
+      ? null
+      : { name: params.name ?? null, arguments: params.arguments ?? null };
+  const digest = createHash("sha256")
+    .update(canonicalJson(payload))
+    .digest("hex")
+    .slice(0, 32);
+  const idTag = `${typeof record.id === "number" ? "n" : "s"}:${String(record.id)}`;
+  return `${bridgeId}:${shimEpoch}:${idTag}:${digest}`;
 }
 
 /** One remote runtime, as thin as the `Runtime` contract allows. */

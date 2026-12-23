@@ -1,4 +1,5 @@
 import type {
+  MenuArtifact,
   MenuItem,
   MenuMember,
   MenuState,
@@ -100,8 +101,11 @@ export function mention(options: {
   /** The members `@` offers; none: `@` offers files only. */
   members?: () => MenuMember[];
   files?: () => readonly string[];
+  artifacts?: () => readonly MenuArtifact[];
   /** Asked for the project's files when `@` opens. */
   onFiles?: () => void;
+  /** Asked for recent artifacts when `@` opens. */
+  onArtifacts?: () => void;
   tasks?: () => readonly MenuTask[];
   groupId?: string;
   describe?: (item: MenuItem) => string;
@@ -140,11 +144,15 @@ export function mention(options: {
     for (const key of ["mention", "task"] as const) {
       const state = editor.session.suggestion(key);
       if (!state?.active) continue;
-      if (key === "mention") options.onFiles?.();
+      if (key === "mention") {
+        options.onFiles?.();
+        options.onArtifacts?.();
+      }
       const built = buildMenu({
         text: `${key === "mention" ? "@" : "#"}${state.query ?? ""}`,
         members: key === "mention" ? (options.members?.() ?? []) : [],
         files: key === "mention" ? (options.files?.() ?? []) : [],
+        artifacts: key === "mention" ? (options.artifacts?.() ?? []) : [],
         tasks: key === "task" ? (options.tasks?.() ?? []) : [],
         groupId: options.groupId,
         dismissed: false,
@@ -244,12 +252,13 @@ export function mention(options: {
       setup(handle) {
         editor = handle;
         const stop = handle.session.on("transaction", read);
-        // Rows that arrive later (the project's files) refresh an open list.
+        // Rows that arrive later (project files, artifacts) refresh an open or empty list.
         effect(() => {
           options.files?.();
           options.members?.();
+          options.artifacts?.();
           untracked(() => {
-            if (menu()) read();
+            if (menu() || missed()) read();
           });
         });
         return stop;
@@ -347,7 +356,9 @@ function SuggestionList(props: {
                 accessibilityLabel={
                   entry().kind === "member"
                     ? uiText("mention", { name: entry().label })
-                    : entry().value.trim()
+                    : entry().kind === "artifact"
+                      ? entry().label
+                      : entry().value.trim()
                 }
                 accessibilityState={{ selected: props.selected() === i() }}
                 onMouseEnter={() => props.onHover(i())}
@@ -373,7 +384,9 @@ function SuggestionList(props: {
                   lines={1}
                   tone={props.selected() === i() ? "canvas" : "ink"}
                 >
-                  {entry().value.trim()}
+                  {entry().kind === "artifact"
+                    ? entry().label
+                    : entry().value.trim()}
                 </Label>
                 <Label
                   variant="small"

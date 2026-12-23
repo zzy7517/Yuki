@@ -26,6 +26,8 @@ import type {
   TaskActivityView,
   TaskActor,
   TaskArchivedFilter,
+  TaskArtifactEntry,
+  TaskArtifactRef,
   TaskBaseBranch,
   TaskBaseSyncView,
   TaskDependencyView,
@@ -40,7 +42,12 @@ import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
 import type { Store } from "../store";
 import { Refusal } from "../wire";
-import { statusEntry, TASK_STATUSES } from "@yuki/client-contracts";
+import {
+  artifactData,
+  statusData,
+  statusEntry,
+  TASK_STATUSES,
+} from "@yuki/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { resolveAssignee } from "./assignee";
 import { branchKnown, nameOf, TaskGraph } from "./graph";
@@ -157,6 +164,8 @@ interface TaskBoardDeps {
   tasks: TaskStore;
   /** The files a comment carries: the ones it claims, and the ones it has already. */
   attachments: Attachments;
+  /** Persistent artifacts published for tasks, projected into `BoardTaskDetail.artifacts`. */
+  artifacts?: { ofTask: (taskId: string) => TaskArtifactRef[] } | undefined;
   /** The runs of tasks (`runs.ts`): what a page lists, and whether one is still going. */
   runs: Pick<TaskRunStore, "ofTask" | "openOf" | "get">;
   conversations: Pick<Conversations, "get" | "participants">;
@@ -1502,7 +1511,28 @@ export class TaskBoard {
       const task = this.#deps.tasks.get(at);
       if (task === undefined || task.status === "cancelled") break;
       const derived = this.graph().derive(at);
-      if (derived === undefined || derived.status === task.status) break;
+      if (derived === undefined) break;
+      if (derived.status === task.status) {
+        const last = this.#deps.tasks.lastStatusEntry(task.id);
+        if (
+          task.status === "blocked" &&
+          last !== undefined &&
+          statusEntry(last.data)?.reason === DEPENDENCY_CANCELLED
+        ) {
+          if (derived.reason === "all_cancelled")
+            this.#deps.tasks.record(task.id, "subtask", SYSTEM, {
+              data: { action: "all_cancelled" },
+            });
+          this.#deps.tasks.record(task.id, "status", SYSTEM, {
+            data: statusData({
+              from: task.status,
+              to: derived.status,
+              reason: derived.reason,
+            }),
+          });
+        }
+        break;
+      }
       if (derived.reason === "all_cancelled")
         this.#deps.tasks.record(task.id, "subtask", SYSTEM, {
           data: { action: "all_cancelled" },
@@ -1548,6 +1578,23 @@ export class TaskBoard {
     this.#runs?.pump();
   }
 
+  /** Record a published artifact on the task timeline and notify open readers post-commit. */
+  recordArtifact(
+    taskId: string,
+    actor: TaskActor,
+    entry: TaskArtifactEntry,
+    runId?: string,
+  ): void {
+    const task = this.#deps.tasks.get(taskId);
+    if (task === undefined) return;
+    this.#commit(taskId, "changed", () => {
+      this.#deps.tasks.record(taskId, "artifact", actor, {
+        ...(runId === undefined ? {} : { runId }),
+        data: artifactData(entry),
+      });
+    });
+  }
+
   /**
    * Undo the blocks the system made itself (`blockOnCancelled`) whose cause is gone: the
    * dependency was removed, or the task it waited for is not cancelled any more. Such a task goes
@@ -1560,6 +1607,8 @@ export class TaskBoard {
     try {
       for (const task of this.#deps.tasks.list()) {
         if (task.status !== "blocked") continue;
+        if (task.archivedAt !== null && task.archivedAt !== undefined) continue;
+        if (this.isPlan(task.id)) continue;
         const last = this.#deps.tasks.lastStatusEntry(task.id);
         if (last === undefined) continue;
         if (statusEntry(last.data)?.reason !== DEPENDENCY_CANCELLED) continue;
@@ -1735,7 +1784,7 @@ export class TaskBoard {
               branch: one.branch,
             })),
           }),
-      artifacts: [],
+      artifacts: this.#deps.artifacts?.ofTask(task.id) ?? [],
       runs: this.#deps.runs.ofTask(task.id).map(runViewOf),
       dependents: graph
         .dependentsOf(task.id)

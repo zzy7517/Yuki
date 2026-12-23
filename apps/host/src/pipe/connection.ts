@@ -104,6 +104,7 @@ export function createConnection(
   const applyOne = async (
     frame: Exclude<ClientFrame, PingFrame>,
   ): Promise<void> => {
+    if (closed) return;
     if (frame.op === "subscribe") {
       deps.wire.subscribe(socket.id, frame.target, frame.filter);
       return;
@@ -162,6 +163,7 @@ export function createConnection(
 
   return {
     async handle(raw: string): Promise<void> {
+      if (closed) return;
       let frame: ClientFrame;
       try {
         frame = decodeClientFrame(raw);

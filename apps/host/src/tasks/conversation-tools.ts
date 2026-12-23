@@ -52,9 +52,19 @@ import {
 } from "@yuki/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
-import type { ConversationRecord, Conversations } from "../conversations/store";
+import type { Artifacts } from "../artifacts";
+import {
+  ARTIFACT_TOOLS_INSTRUCTIONS,
+  sessionArtifactTools,
+} from "../artifacts/tools";
+import type {
+  ConversationRecord,
+  Conversations,
+  Timeline,
+} from "../conversations/store";
 import type { ProjectRecord } from "../projects";
 import type { TaskBoard } from "./board";
+import type { TaskRunner } from "./runner";
 import type { InboxKind, TaskInbox } from "./inbox";
 import { archivedNote } from "./archived";
 import { resolveAssignee } from "./assignee";
@@ -99,6 +109,19 @@ import { readingTool } from "./tools";
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
 export interface ConversationToolDeps {
   workerRuntime?: WorkerRuntime;
+  artifacts?: Artifacts | undefined;
+  timeline?:
+    | Pick<Timeline, "get" | "setData" | "hasArtifactCitation">
+    | undefined;
+  runner?: Pick<TaskRunner, "workingRunOf"> | undefined;
+  pushArtifactToRemote?:
+    | ((
+        machineId: string,
+        cacheFilename: string,
+        bytes: Buffer,
+      ) => Promise<string | undefined>)
+    | undefined;
+  conversationChanged?: ((conversationId: string) => void) | undefined;
   runtimeOnly?: (id: string) => boolean;
   hosts?: () => readonly HostInfo[];
   hostRuntimes?: HostRuntimesReader;
@@ -112,13 +135,16 @@ export interface ConversationToolDeps {
     | "postMessage"
     | "make"
     | "whereTheyWork"
-  >;
+  > & { recordArtifact?: TaskBoard["recordArtifact"] | undefined };
   agents: Pick<Agents, "get" | "list" | "statuses">;
   projects: {
     get(id: string): ProjectRecord | undefined;
     list(): ProjectRecord[];
+    directory?: (id: string) => { path: string; machineId: string } | undefined;
   };
-  conversations: Pick<Conversations, "get">;
+  conversations: Pick<Conversations, "get"> & {
+    taskChatId?: Conversations["taskChatId"] | undefined;
+  };
   /** This machine, where an agent that names none runs. */
   primary: { id: string; name: string };
   /** What a machine is called in a sentence. */
@@ -241,6 +267,7 @@ export const DISPATCH_INSTRUCTIONS = [
     "global Leader asks, from its own chat, naming the project the agent works in (`project`); " +
     "nothing is asked from a project's chat, so answer with what you have and say what you could " +
     "not check. list_agents says who works where and who is working now.",
+  ARTIFACT_TOOLS_INSTRUCTIONS,
 ].join("\n\n");
 
 /** A failure the model can act on, from anything the board refused. */
@@ -1365,6 +1392,7 @@ export function conversationTools(
   const leaderAtOpen = role();
   const canLocate =
     leaderAtOpen === "global" && deps.sessionLocator !== undefined;
+
   const tools: HostTool[] = [
     listProjects,
     listHostRuntimes,
@@ -1420,6 +1448,13 @@ export function conversationTools(
     inboxUnread,
     markInboxRead,
     archiveInbox,
+    ...sessionArtifactTools(deps, {
+      role: leaderAtOpen === "global" ? "global_leader" : "chat",
+      agentId: who.agentId,
+      conversation: maybeConversation,
+      project: boundProject,
+      replyMessageOf: deps.turnOf,
+    }),
     ...(deps.collab === undefined ? [] : deps.collab(here)),
   ];
   // An in-flight call cannot borrow the new role before Sessions reopens.

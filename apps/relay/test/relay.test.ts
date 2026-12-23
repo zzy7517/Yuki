@@ -902,4 +902,318 @@ describe("standalone single-node relay server", () => {
       store.close();
     }
   });
+
+  test("V-01: detached host TTL timer does not wipe live splices after concurrent control resume", async () => {
+    const relay = await startRelayServer({
+      port: 0,
+      dbPath: ":memory:",
+      detachedHostTtlMs: 80,
+    });
+    servers.push(relay);
+
+    const host = await connectHostControl(relay);
+    const resumeToken = randomTokenB64Url(32);
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "v01-inst",
+        deviceId: "v01-dev",
+        resumeTokenHash: await sha256B64Url(resumeToken),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    await nextMessage(host.ws);
+
+    const clientEph = await generateX25519KeyPair();
+    const e2eeHello: E2eeHello = {
+      v: E2EE_VERSION,
+      clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+      clientNonceB64: randomTokenB64Url(32),
+    };
+    const clientWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+    );
+    await new Promise<void>((r) => clientWs.once("open", () => r()));
+    clientWs.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: resumeToken,
+        e2eeHello,
+      }),
+    );
+    const connOpen = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "conn-open" }>;
+
+    const hostEph = await generateX25519KeyPair();
+    const e2eeReady: E2eeReady = {
+      v: E2EE_VERSION,
+      sessionIdB64: randomTokenB64Url(32),
+      hostEphemeralPubB64: (await exportKeyPair(hostEph)).publicKeyB64,
+      hostNonceB64: randomTokenB64Url(32),
+    };
+    const hostDataWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/data/${connOpen.connId}`, {
+        headers: {
+          "x-yuki-conn-ticket": connOpen.connTicket,
+          "x-yuki-generation": String(host.ack.generation),
+          "x-yuki-e2ee-ready": Buffer.from(
+            JSON.stringify(e2eeReady),
+            "utf8",
+          ).toString("base64url"),
+        },
+      }),
+    );
+    await new Promise<void>((r) => hostDataWs.once("open", () => r()));
+    await nextMessage(clientWs);
+    expect(relay.activeSplices()).toBe(1);
+
+    // Start second control socket up to host-challenge, then send host-proof and drop first socket simultaneously.
+    const ws2 = track(new WebSocket(`${relay.wsUrl}/v1/host/control`));
+    await new Promise<void>((r) => ws2.once("open", () => r()));
+    ws2.send(
+      JSON.stringify({
+        type: "host-hello",
+        v: RELAY_PROTOCOL_VERSION,
+        relayHostId: host.relayHostId,
+        relayEpoch: 1,
+        hostX25519PubB64: host.xSer.publicKeyB64,
+        hostEd25519PubB64: host.edSer.publicKeyB64,
+        controlResumeSecret: host.ack.controlResumeSecret,
+      }),
+    );
+    const ch2 = JSON.parse(
+      (await nextMessage(ws2)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "host-challenge" }>;
+    const sig2 = await signEd25519(
+      host.ed25519.privateKey,
+      buildHostProofTranscript({
+        relayHostId: host.relayHostId,
+        relayEpoch: ch2.relayEpoch,
+        challengeId: ch2.challengeId,
+        nonceB64: ch2.nonceB64,
+        hostX25519PubB64: host.xSer.publicKeyB64,
+        hostEd25519PubB64: host.edSer.publicKeyB64,
+      }),
+    );
+    ws2.send(
+      JSON.stringify({
+        type: "host-proof",
+        challengeId: ch2.challengeId,
+        signatureB64: sig2,
+      }),
+    );
+    host.ws.close();
+
+    const ack2 = JSON.parse(
+      (await nextMessage(ws2)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "hello-ack" }>;
+    expect(ack2.generation).toBe(host.ack.generation);
+    expect(ack2.activeConnIds).toContain(connOpen.connId);
+
+    // Wait well past detachedHostTtlMs (80ms) — healthy resumed host splice must stay alive!
+    await new Promise((r) => setTimeout(r, 200));
+    expect(relay.activeSplices()).toBe(1);
+    clientWs.send(Buffer.from("after-ttl"), { binary: true });
+    expect((await nextMessage(hostDataWs)).data.toString("utf8")).toBe(
+      "after-ttl",
+    );
+  });
+
+  test("V-02 + V-29: duplicate data attaches splice once and stale-generation attaches are rejected", async () => {
+    const relay = await startRelayServer({ port: 0, dbPath: ":memory:" });
+    servers.push(relay);
+
+    const host = await connectHostControl(relay);
+    const resumeToken = randomTokenB64Url(32);
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "v02-inst",
+        deviceId: "v02-dev",
+        resumeTokenHash: await sha256B64Url(resumeToken),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    await nextMessage(host.ws);
+
+    const clientEph = await generateX25519KeyPair();
+    const e2eeHello: E2eeHello = {
+      v: E2EE_VERSION,
+      clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+      clientNonceB64: randomTokenB64Url(32),
+    };
+
+    // V-02: two concurrent host data legs racing on the exact same connId.
+    const client1 = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+    );
+    const client1Frames: string[] = [];
+    client1.on("message", (raw, isBinary) => {
+      if (!isBinary) client1Frames.push(raw.toString("utf8"));
+    });
+    await new Promise<void>((r) => client1.once("open", () => r()));
+    client1.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: resumeToken,
+        e2eeHello,
+      }),
+    );
+    const open1 = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "conn-open" }>;
+
+    const hostEph = await generateX25519KeyPair();
+    const e2eeReady: E2eeReady = {
+      v: E2EE_VERSION,
+      sessionIdB64: randomTokenB64Url(32),
+      hostEphemeralPubB64: (await exportKeyPair(hostEph)).publicKeyB64,
+      hostNonceB64: randomTokenB64Url(32),
+    };
+    const headers = {
+      "x-yuki-conn-ticket": open1.connTicket,
+      "x-yuki-generation": String(host.ack.generation),
+      "x-yuki-e2ee-ready": Buffer.from(
+        JSON.stringify(e2eeReady),
+        "utf8",
+      ).toString("base64url"),
+    };
+    const dataA = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/data/${open1.connId}`, { headers }),
+    );
+    const dataB = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/data/${open1.connId}`, { headers }),
+    );
+    const closedA = waitClose(dataA);
+    const closedB = waitClose(dataB);
+    const loser = await Promise.race([
+      closedA.then((c) => ({ which: "A", ...c })),
+      closedB.then((c) => ({ which: "B", ...c })),
+    ]);
+    expect(loser.code).toBe(RelayCloseCode.HostOffline);
+    expect(loser.reason).toBe("unknown_conn");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(client1Frames).toHaveLength(1);
+    expect(relay.activeSplices()).toBe(1);
+    client1.close();
+
+    // V-29: stale-generation attach after host reconnects without controlResumeSecret.
+    const client2 = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+    );
+    await new Promise<void>((r) => client2.once("open", () => r()));
+    client2.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: resumeToken,
+        e2eeHello,
+      }),
+    );
+    const open2 = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "conn-open" }>;
+
+    const hostGen2 = await connectHostControl(relay, {
+      x25519: host.x25519,
+      ed25519: host.ed25519,
+    });
+    expect(hostGen2.ack.generation).toBeGreaterThan(host.ack.generation);
+
+    const client2Closed = waitClose(client2);
+    const staleData = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/data/${open2.connId}`, {
+        headers: {
+          "x-yuki-conn-ticket": open2.connTicket,
+          "x-yuki-generation": String(host.ack.generation),
+          "x-yuki-e2ee-ready": Buffer.from(
+            JSON.stringify(e2eeReady),
+            "utf8",
+          ).toString("base64url"),
+        },
+      }),
+    );
+    const staleDataClosed = await waitClose(staleData);
+    expect(staleDataClosed.code).toBe(RelayCloseCode.PeerGone);
+    expect((await client2Closed).code).toBe(RelayCloseCode.PeerGone);
+    expect(relay.activeSplices()).toBe(0);
+  });
+
+  test("V-27 + V-28: dead control socket is never installed into hosts and superseded control cannot mutate", async () => {
+    const relay = await startRelayServer({ port: 0, dbPath: ":memory:" });
+    servers.push(relay);
+
+    // V-27: disconnect immediately after sending host-proof.
+    const x25519 = await generateX25519KeyPair();
+    const ed25519 = await generateEd25519KeyPair();
+    const xSer = await exportKeyPair(x25519);
+    const edSer = await exportKeyPair(ed25519);
+    const relayHostId = await deriveRelayHostId(xSer.publicKeyB64);
+
+    const deadWs = track(new WebSocket(`${relay.wsUrl}/v1/host/control`));
+    await new Promise<void>((r) => deadWs.once("open", () => r()));
+    deadWs.send(
+      JSON.stringify({
+        type: "host-hello",
+        v: RELAY_PROTOCOL_VERSION,
+        relayHostId,
+        relayEpoch: 1,
+        hostX25519PubB64: xSer.publicKeyB64,
+        hostEd25519PubB64: edSer.publicKeyB64,
+      }),
+    );
+    const ch = JSON.parse(
+      (await nextMessage(deadWs)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "host-challenge" }>;
+    const sig = await signEd25519(
+      ed25519.privateKey,
+      buildHostProofTranscript({
+        relayHostId,
+        relayEpoch: ch.relayEpoch,
+        challengeId: ch.challengeId,
+        nonceB64: ch.nonceB64,
+        hostX25519PubB64: xSer.publicKeyB64,
+        hostEd25519PubB64: edSer.publicKeyB64,
+      }),
+    );
+    deadWs.send(
+      JSON.stringify({
+        type: "host-proof",
+        challengeId: ch.challengeId,
+        signatureB64: sig,
+      }),
+    );
+    deadWs.close();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(relay.hosts()).toBe(0);
+
+    // V-28: concurrent proofs — superseded control connection cannot apply invite-create.
+    const s1 = await connectHostControl(relay, { x25519, ed25519 });
+    const s1Closed = waitClose(s1.ws);
+    const s2 = await connectHostControl(relay, { x25519, ed25519 });
+    const orphanInvite = randomTokenB64Url(32);
+    if (s1.ws.readyState === WebSocket.OPEN) {
+      s1.ws.send(
+        JSON.stringify({
+          type: "invite-create",
+          reqId: "orphan-inv",
+          inviteTokenHash: await sha256B64Url(orphanInvite),
+          expiresAt: Date.now() + 60_000,
+          maxUses: 1,
+        }),
+      );
+    }
+    expect((await s1Closed).code).toBe(RelayCloseCode.PeerGone);
+    expect(
+      relay.store.verifyCredential(
+        relayHostId,
+        await sha256B64Url(orphanInvite),
+        0,
+      ).ok,
+    ).toBe(false);
+    expect(s2.ws.readyState).toBe(WebSocket.OPEN);
+  });
 });

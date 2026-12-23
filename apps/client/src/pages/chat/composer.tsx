@@ -19,7 +19,10 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import type { DocNode } from "@yuki/client-contracts/composer-doc";
-import type { MenuItem } from "@yuki/client-contracts/composer-menu";
+import type {
+  MenuArtifact,
+  MenuItem,
+} from "@yuki/client-contracts/composer-menu";
 import type { Outgoing } from "./composer-draft";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
 import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
@@ -94,6 +97,8 @@ import { ComposerRecipients } from "./composer-recipients";
 import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
 
+import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
+import { extractArtifactCitations } from "./artifact-annotation";
 import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
@@ -289,6 +294,11 @@ function ComposerBody(
         }
       : undefined;
   const files = signal<string[]>([]);
+  const artifactsList = useArtifactsList(host, {
+    subscribe: false,
+    eager: false,
+    limit: 40,
+  });
   let filesAsked = false;
   function askFiles() {
     if (filesAsked || !props.projectId) return;
@@ -303,9 +313,43 @@ function ComposerBody(
         filesAsked = false;
       });
   }
+  function askArtifacts() {
+    artifactsList.request();
+  }
+  const menuArtifacts = computed((): MenuArtifact[] => {
+    if (!host.can("artifacts.list")) return [];
+    return [...artifactsList.items()]
+      .sort((a, b) => {
+        const aLocal =
+          a.conversationId === conversationId ||
+          (props.projectId !== undefined && a.projectId === props.projectId)
+            ? 0
+            : 1;
+        const bLocal =
+          b.conversationId === conversationId ||
+          (props.projectId !== undefined && b.projectId === props.projectId)
+            ? 0
+            : 1;
+        return aLocal - bLocal || b.updatedAt - a.updatedAt;
+      })
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        kind: item.kind,
+        version: item.currentVersion,
+        filename: item.filename,
+        projectId: item.projectId,
+        updatedAt: item.updatedAt,
+      }));
+  });
   function describe(item: MenuItem) {
     if (item.kind === "task") return item.label;
     if (item.kind === "file") return uiText("projectFile");
+    if (item.kind === "artifact")
+      return uiText("artifactMentionHint", {
+        version: item.version,
+        kind: artifactKindLabel(item.artifactKind),
+      });
     // Working in another chat of this project: said where it is, as the chip says it.
     const elsewhere = addressable().find(
       (agent) => agent.id === item.memberId,
@@ -354,7 +398,9 @@ function ComposerBody(
               }))
           : undefined,
         files,
+        artifacts: menuArtifacts,
         onFiles: askFiles,
+        onArtifacts: askArtifacts,
         tasks: () => host.tasks(),
         groupId: conversationId,
         describe,
@@ -836,6 +882,10 @@ function ComposerBody(
       sent.attachments.map((file) => file.id),
     );
     const mentions = props.group ? targetAtSend.mentions : undefined;
+    const artifactRefs = extractArtifactCitations(
+      sent.text,
+      artifactsList.items(),
+    );
     edit({
       sticky: props.group ? targetAtSend.sticky : undefined,
       outgoing: [
@@ -852,6 +902,7 @@ function ComposerBody(
             blocks: sent.blocks,
             mentions,
             attachments: sent.attachments,
+            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
             at: Date.now(),
             mode: sendMode(),
           },

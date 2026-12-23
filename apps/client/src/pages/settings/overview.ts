@@ -1,6 +1,7 @@
 import type {
   BoardTaskView,
   ChannelView,
+  HostPluginView,
   MachineView,
   McpServerView,
   RelayStatusView,
@@ -33,6 +34,7 @@ export const sections = [
   ["Memory", "book", "memoryTitle"],
   ["MCP servers", "plug", "mcpServers"],
   ["Skills", "book", "skills"],
+  ["Plugins", "plugins", "plugins"],
   ["Tasks", "tasks", "tasks"],
   ["Usage", "cpu", "usage"],
   ["Workspaces", "folder", "workspaces"],
@@ -58,6 +60,7 @@ export const settingSectionsOf = (
     | "memory"
     | "mcp"
     | "skills"
+    | "plugins"
     | "tasks"
     | "workspaces"
     | "channels"
@@ -87,6 +90,8 @@ export const settingSectionsOf = (
         return features.mcp();
       case "Skills":
         return features.skills();
+      case "Plugins":
+        return features.plugins();
       case "Tasks":
         return features.tasks();
       // The worktrees' cleanup is tasks' own doing: a host without the board has none to tidy.
@@ -163,6 +168,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   // Asked for only where the host has them: a target it lacks is answered missing.
   follow(() => (features.mcp() ? "mcp" : undefined));
   follow(() => (features.skills() ? "skills" : undefined));
+  follow(() => (features.plugins() ? "plugins" : undefined));
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
   follow(() => (features.relay() ? "relay" : undefined));
@@ -268,6 +274,14 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
               tone: "warning",
             }
           : { text: String(skills.length) };
+      }
+      case "Plugins": {
+        const list = host.list<HostPluginView>("plugins");
+        if (list.length === 0) return { text: "" };
+        const enabled = list.filter((item) => item.enabled).length;
+        return {
+          text: uiText("pluginsActiveCount", { enabled, total: list.length }),
+        };
       }
       case "Logs":
       case "Tasks":

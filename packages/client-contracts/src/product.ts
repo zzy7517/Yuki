@@ -717,6 +717,25 @@ export interface MemorySearchHit {
   sessionTitle: string;
   snippet: string;
 }
+export interface MemoryEventEvidence {
+  eventId: number;
+  sessionId: string;
+  scope: string;
+  seq: number;
+  ts: number;
+  role: string;
+  kind: string;
+  toolName: string | null;
+  filePath: string | null;
+  isError: boolean;
+  redacted: boolean;
+  hasFullText: boolean;
+  text: string;
+  totalLength: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
 export interface MemoryCacheEntry {
   id: string;
   scope: string;
@@ -1913,6 +1932,8 @@ export interface ConversationArgs {
      * there are some. They are handed to every agent the message wakes, as files it can open.
      */
     attachments?: string[];
+    /** Artifacts cited via `@artifact:<id>` so the host injects concise context into the turn. */
+    artifactRefs?: import("./artifacts").MessageArtifactCitation[];
   };
   /** Retry the last failed single-agent reply without discarding the transcript.
    * messageId is the failed reply. Its original user input is reused. */
@@ -2040,6 +2061,13 @@ export interface ConversationArgs {
   regenerateName: { conversationId: string };
   /** Inspect the saved observations for the current Leader chat, one page at a time. */
   readMemory: { conversationId: string; page?: number };
+  /** Read up to 5 scoped L2 memory event slices (including archived compressed full text) in one call. */
+  readMemoryEvents: {
+    conversationId: string;
+    eventIds: number[];
+    offset?: number;
+    limit?: number;
+  };
   /** Search L2 raw memory logs scoped to the given conversation. */
   searchMemory: { conversationId: string; query: string; limit?: number };
   /** List L0 hot cache entries scoped to the given conversation. */
@@ -2161,6 +2189,9 @@ export interface ConversationResults {
     enabled: boolean;
     text: string;
     hasMore: boolean;
+  };
+  readMemoryEvents: {
+    events: MemoryEventEvidence[];
   };
   searchMemory: {
     hits: MemorySearchHit[];

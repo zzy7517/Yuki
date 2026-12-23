@@ -6,8 +6,10 @@ import type {
   HostPluginStatus,
   PromptNoteProvider,
   SessionMemoryScope,
+  SessionToolBundle,
   SessionToolContext,
   SessionToolProvider,
+  SessionToolRegistrationOptions,
 } from "./types";
 
 interface RegisteredPlugin {
@@ -15,6 +17,11 @@ interface RegisteredPlugin {
   readonly capabilities: ReadonlySet<HostPluginCapability>;
   enabled: boolean;
   disposers: (() => void)[];
+}
+
+interface SessionToolRegistration {
+  readonly pluginId: string;
+  readonly instructions?: string;
 }
 
 /**
@@ -26,8 +33,12 @@ export class HostPluginManager {
   readonly #warn: (line: string) => void;
   readonly #plugins = new Map<string, RegisteredPlugin>();
   readonly #locks = new Map<string, Promise<void>>();
-  readonly #sessionToolProviders = new Map<SessionToolProvider, string>();
+  readonly #sessionToolProviders = new Map<
+    SessionToolProvider,
+    SessionToolRegistration
+  >();
   readonly #promptNoteProviders = new Map<PromptNoteProvider, string>();
+  readonly #changeListeners = new Set<() => void>();
 
   constructor(deps: { dataDir: string; warn: (line: string) => void }) {
     this.#dataDir = deps.dataDir;
@@ -45,6 +56,7 @@ export class HostPluginManager {
       enabled: false,
       disposers: [],
     });
+    this.#notifyChange();
   }
 
   has(id: string): boolean {
@@ -55,15 +67,21 @@ export class HostPluginManager {
     return this.#plugins.get(id)?.enabled === true;
   }
 
+  get(id: string): HostPluginStatus | undefined {
+    const entry = this.#plugins.get(id);
+    if (!entry) return undefined;
+    return this.#statusOf(entry);
+  }
+
   list(): HostPluginStatus[] {
-    return [...this.#plugins.values()].map(({ plugin, enabled }) => ({
-      id: plugin.manifest.id,
-      name: plugin.manifest.name,
-      version: plugin.manifest.version,
-      description: plugin.manifest.description,
-      capabilities: [...plugin.manifest.capabilities],
-      enabled,
-    }));
+    return [...this.#plugins.values()].map((entry) => this.#statusOf(entry));
+  }
+
+  onChange(listener: () => void): () => void {
+    this.#changeListeners.add(listener);
+    return () => {
+      this.#changeListeners.delete(listener);
+    };
   }
 
   async enable(id: string): Promise<void> {
@@ -88,9 +106,17 @@ export class HostPluginManager {
         track: (disposer) => {
           disposers.push(disposer);
         },
-        registerSessionTools: (provider) => {
+        registerSessionTools: (
+          provider,
+          options?: SessionToolRegistrationOptions,
+        ) => {
           requireCapability("mcp:tools");
-          this.#sessionToolProviders.set(provider, id);
+          this.#sessionToolProviders.set(provider, {
+            pluginId: id,
+            ...(options?.instructions
+              ? { instructions: options.instructions }
+              : {}),
+          });
           const dispose = (): void => {
             this.#sessionToolProviders.delete(provider);
           };
@@ -118,6 +144,7 @@ export class HostPluginManager {
         }
         entry.disposers = disposers;
         entry.enabled = true;
+        this.#notifyChange();
       } catch (error) {
         this.#runDisposers(id, disposers);
         throw error;
@@ -144,23 +171,53 @@ export class HostPluginManager {
           `[plugin:${id}] deactivate failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      this.#notifyChange();
     });
   }
 
-  sessionTools(context: SessionToolContext): HostTool[] {
-    const out: HostTool[] = [];
-    for (const [provider, id] of [...this.#sessionToolProviders.entries()]) {
+  /** Collect tools and matching MCP instructions across all enabled plugins, guarding against name collisions. */
+  sessionToolBundle(context: SessionToolContext): SessionToolBundle {
+    const tools: HostTool[] = [];
+    const seenTools = new Map<string, string>();
+    const instructions: string[] = [];
+    const seenInstructions = new Set<string>();
+
+    for (const [provider, reg] of [...this.#sessionToolProviders.entries()]) {
+      if (!this.isEnabled(reg.pluginId)) continue;
       try {
+        let addedForProvider = 0;
         for (const tool of provider(context)) {
-          out.push(tool);
+          const existingOwner = seenTools.get(tool.name);
+          if (existingOwner !== undefined) {
+            this.#warn(
+              `[plugin:${reg.pluginId}] skipped duplicate session tool "${tool.name}" (already registered by ${existingOwner})`,
+            );
+            continue;
+          }
+          seenTools.set(tool.name, reg.pluginId);
+          tools.push(tool);
+          addedForProvider += 1;
+        }
+        if (
+          addedForProvider > 0 &&
+          reg.instructions &&
+          !seenInstructions.has(reg.instructions)
+        ) {
+          seenInstructions.add(reg.instructions);
+          instructions.push(reg.instructions);
         }
       } catch (error) {
         this.#warn(
-          `[plugin:${id}] sessionTools failed: ${error instanceof Error ? error.message : String(error)}`,
+          `[plugin:${reg.pluginId}] sessionTools failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
-    return out;
+
+    return { tools, instructions };
+  }
+
+  sessionTools(context: SessionToolContext): HostTool[] {
+    return [...this.sessionToolBundle(context).tools];
   }
 
   async promptNotes(
@@ -169,6 +226,7 @@ export class HostPluginManager {
   ): Promise<string[]> {
     const notes: string[] = [];
     for (const [provider, id] of [...this.#promptNoteProviders.entries()]) {
+      if (!this.isEnabled(id)) continue;
       try {
         const note = await provider(scope, query);
         if (note.trim()) notes.push(note.trim());
@@ -188,9 +246,39 @@ export class HostPluginManager {
     }
   }
 
+  #statusOf(entry: RegisteredPlugin): HostPluginStatus {
+    const { manifest } = entry.plugin;
+    return {
+      id: manifest.id,
+      name: manifest.name,
+      version: manifest.version,
+      description: manifest.description,
+      capabilities: [...manifest.capabilities],
+      enabled: entry.enabled,
+      toggleable: manifest.toggleable ?? true,
+      ...(manifest.managedBy === undefined
+        ? {}
+        : { managedBy: manifest.managedBy }),
+    };
+  }
+
+  #notifyChange(): void {
+    for (const listener of [...this.#changeListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        this.#warn(
+          `[plugins] change listener failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+
   #serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
-    const prev = this.#locks.get(id) ?? Promise.resolve();
-    const run = prev.then(work, work);
+    const prev = this.#locks.get(id);
+    // Start synchronously up to the first `await` when idle so synchronous plugins
+    // (e.g. built-ins at host startup) are active immediately without a microtask race.
+    const run = prev === undefined ? work() : prev.then(work, work);
     const settled = run.then(
       () => undefined,
       () => undefined,

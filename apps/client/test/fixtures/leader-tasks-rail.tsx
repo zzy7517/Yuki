@@ -166,6 +166,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "a-codex",
         projectId: "p-setsuna",
+        runId: "run-a-sub",
         runStatus: "starting",
         runStartedAt: now - 20_000,
         lastActivityAt: now - 20_000,
@@ -174,6 +175,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "a-claude",
         projectId: "p-setsuna",
+        runId: "run-a-3m",
         runStatus: "running",
         runStartedAt: now - 3 * minute,
         lastActivityAt: now - 1 * minute,
@@ -182,6 +184,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "a-cursor",
         projectId: "p-layerfs",
+        runId: "run-a-12m",
         runStatus: "running",
         runStartedAt: now - 12 * minute,
         lastActivityAt: now - 1 * minute,
@@ -190,6 +193,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "a-codex",
         projectId: "p-orca",
+        runId: "run-a-2h",
         runStatus: "running",
         runStartedAt: now - 2 * hour,
         lastActivityAt: now - 5 * minute,
@@ -198,6 +202,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "a-claude",
         projectId: "p-setsuna",
+        runId: "run-a-10d",
         runStatus: "running",
         runStartedAt: now - 10 * day,
         lastActivityAt: now - 1 * hour,
@@ -206,6 +211,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "deleted-agent",
         projectId: "p-setsuna",
+        runId: "run-a-nomark",
         runStatus: "running",
         runStartedAt: now - 4 * minute,
         lastActivityAt: now - 1 * minute,
@@ -322,7 +328,7 @@ function initialTasks(): BoardTaskView[] {
       runStatus: "failed",
       lastActivityAt: now - 12 * minute,
     }),
-    // Open (running, starting, queued, stopped, paused, non-user blocked, waiting deps)
+    // Running (actively executing tasks)
     makeTask(
       "t-198",
       198,
@@ -331,6 +337,7 @@ function initialTasks(): BoardTaskView[] {
         status: "in_progress",
         assigneeAgentId: "a-codex",
         projectId: "p-setsuna",
+        runId: "run-198",
         runStatus: "running",
         runStartedAt: now - 6 * minute,
         lastActivityAt: now - 1 * minute,
@@ -340,6 +347,7 @@ function initialTasks(): BoardTaskView[] {
       status: "in_progress",
       assigneeAgentId: "a-claude",
       projectId: "p-orca",
+      runId: "run-190",
       runStatus: "starting",
       runStartedAt: now - 25_000,
       lastActivityAt: now - 25_000,
@@ -444,12 +452,23 @@ function Fixture() {
   const model = signal("");
   const openedTask = signal("");
   const openedOverview = signal(0);
+  const lastRpc = signal("");
+
+  host.call = (async (domain: string, method: string, args?: unknown) => {
+    lastRpc.set(`${domain}.${method}:${JSON.stringify(args ?? {})}`);
+    return {};
+  }) as typeof host.call;
 
   function sync() {
     host.state.set({
       ...host.state(),
       status: "open",
-      ops: ["tasks.list", "sessions.nativeActions"],
+      ops: [
+        "tasks.list",
+        "tasks.interrupt",
+        "tasks.rerun",
+        "sessions.nativeActions",
+      ],
       targets: {
         agents: {
           version: 1,
@@ -513,6 +532,7 @@ function Fixture() {
               <View testID="fixture-controls" style={{ flexShrink: 0 }}>
                 <Text testID="opened-task">{`opened:${openedTask()}`}</Text>
                 <Text testID="opened-overview">{`overview:${openedOverview()}`}</Text>
+                <Text testID="last-rpc">{`rpc:${lastRpc()}`}</Text>
                 <Button
                   label="Promote #198 to review"
                   onPress={() => {

@@ -31,6 +31,7 @@ import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { getLru, mapOf, setLru } from "../../services/bounded-lru";
 import { useHost } from "../../services/host";
+import { hasArtifactDrafts } from "../../services/artifacts";
 import { hostIdentity } from "../../services/host-storage-key";
 import {
   annotationSendErrorText,
@@ -123,7 +124,7 @@ export function hasWorkspaceDrafts(host: object): boolean {
     flag = signal(anyDrafts(host));
     draftFlags.set(host, flag);
   }
-  return flag();
+  return flag() || hasArtifactDrafts(host);
 }
 
 function anyDrafts(host: object): boolean {

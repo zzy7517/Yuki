@@ -152,6 +152,7 @@ function createHarness(options: {
     wire,
     projects,
     agents,
+    bindings,
     engine,
     inbox,
     schedules,
@@ -1391,6 +1392,130 @@ describe("host schedules", () => {
       const latestFromList = h.schedules.store.listRuns(sched.id, 1)[0];
       expect(latestFromList?.id).toBe("a-second");
       expect(stats?.lastRunStatus).toBe("succeeded");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("preserves concurrent pause() and rejects concurrent delete() across await #resolveExecutor in schedules.update (V-46, V-47)", async () => {
+    const clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const h = createHarness({
+      clock: () => clock,
+      runner: async () => ({
+        output: "ok",
+        error: null,
+        nativeSessionId: null,
+      }),
+    });
+    try {
+      const dispatch = (action: string, args: unknown) =>
+        h.wire.registry.dispatch(
+          { op: "call", target: "schedules", action, args },
+          { reply: () => undefined },
+        );
+
+      const schedPause = h.schedules.store.create({
+        name: "Race pause",
+        prompt: "Initial prompt",
+        projectId: h.project.id,
+        directoryId: h.project.directories[0]!.id,
+        machineId: h.primary.id,
+        agentId: h.agent.id,
+        runtimeId: "claude",
+        model: null,
+        thinkingLevel: null,
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        isolation: "local",
+        archiveOnFinish: true,
+        maxRuns: null,
+        status: "active",
+        nextRunAt: clock + 60_000,
+        lastRunAt: null,
+        pausedAt: null,
+        lastError: null,
+        remoteSyncedAt: null,
+        createdAt: clock,
+        updatedAt: clock,
+      });
+
+      const schedDelete = h.schedules.store.create({
+        name: "Race delete",
+        prompt: "Initial prompt",
+        projectId: h.project.id,
+        directoryId: h.project.directories[0]!.id,
+        machineId: h.primary.id,
+        agentId: h.agent.id,
+        runtimeId: "claude",
+        model: null,
+        thinkingLevel: null,
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        isolation: "local",
+        archiveOnFinish: true,
+        maxRuns: null,
+        status: "active",
+        nextRunAt: clock + 60_000,
+        lastRunAt: null,
+        pausedAt: null,
+        lastError: null,
+        remoteSyncedAt: null,
+        createdAt: clock,
+        updatedAt: clock,
+      });
+
+      let releaseResolve!: () => void;
+      let resolveEntered!: () => void;
+      let gate = new Promise<void>((resolve) => {
+        releaseResolve = resolve;
+      });
+      let entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve;
+      });
+      h.bindings.resolve = (async () => {
+        resolveEntered();
+        await gate;
+        return h.agent;
+      }) as typeof h.bindings.resolve;
+
+      // V-46: pause() arrives while schedules.update awaits #resolveExecutor.
+      const updatingPause = dispatch("update", {
+        id: schedPause.id,
+        agentId: null,
+        runtimeId: "claude",
+        prompt: "Updated prompt",
+      });
+      await entered;
+      await dispatch("pause", { id: schedPause.id });
+      releaseResolve();
+      await updatingPause;
+
+      const afterPause = h.schedules.store.get(schedPause.id)!;
+      expect(afterPause.status).toBe("paused");
+      expect(afterPause.pausedAt).not.toBeNull();
+      expect(afterPause.nextRunAt).toBeNull();
+      expect(afterPause.prompt).toBe("Updated prompt");
+
+      // V-47: delete() arrives while schedules.update awaits #resolveExecutor.
+      gate = new Promise<void>((resolve) => {
+        releaseResolve = resolve;
+      });
+      entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve;
+      });
+      const updatingDelete = dispatch("update", {
+        id: schedDelete.id,
+        agentId: null,
+        runtimeId: "claude",
+        prompt: "Will not crash",
+      });
+      await entered;
+      await dispatch("delete", { id: schedDelete.id });
+      releaseResolve();
+      await expect(updatingDelete).rejects.toMatchObject({
+        problem: { code: "unknown_schedule" },
+      });
+      expect(h.schedules.store.get(schedDelete.id)).toBeUndefined();
     } finally {
       h.close();
     }

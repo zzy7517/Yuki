@@ -3,6 +3,7 @@ import { platform, UrlScheme } from "nsh";
 const pages: Page[] = [
   "chat",
   "projects",
+  "artifacts",
   "tasks",
   "schedules",
   "settings",

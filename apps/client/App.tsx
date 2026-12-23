@@ -53,6 +53,7 @@ import { scrollbarTheme } from "./src/components/scrollbar";
 import { icon, space } from "./src/components/tokens";
 import { createLanguagePreference, LanguageSettings, uiText } from "./src/i18n";
 import { hasWorkspaceDrafts } from "./src/pages/chat/workspace-state";
+import { hasArtifactDrafts } from "./src/services/artifacts";
 import {
   composerReadyToRestart,
   resumeComposerOutbox,
@@ -98,7 +99,10 @@ function App() {
   const host = createHost();
   resumeComposerOutbox(host);
   host.mac.setGuard(
-    async () => (await composerReadyToRestart()) && !hasWorkspaceDrafts(host),
+    async () =>
+      (await composerReadyToRestart()) &&
+      !hasWorkspaceDrafts(host) &&
+      !hasArtifactDrafts(host),
   );
   const pictureMode = createPictureMode();
   const notifications = createNotificationPreferences();

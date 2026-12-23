@@ -405,3 +405,123 @@ describe("waking", () => {
     expect(listeners.size).toBe(0);
   });
 });
+
+describe("TLA-ts regressions (V-21, V-22, V-23)", () => {
+  it("V-21: synchronous events.close() inside open() does not throw TDZ and schedules retry", () => {
+    let state = initialWireState();
+    const store = {
+      getState: () => state,
+      setState: (
+        update: Partial<WireState> | ((s: WireState) => Partial<WireState>),
+      ) => {
+        state = {
+          ...state,
+          ...(typeof update === "function" ? update(state) : update),
+        };
+      },
+    };
+    const seen: string[] = [];
+    const sockets: Socket[] = [];
+    let attempt = 0;
+    const wire = new Wire({
+      store,
+      initialRetryMs: 100,
+      maxRetryMs: 400,
+      observer: {
+        attemptFailed: () => seen.push("failed"),
+        hello: () => seen.push("hello"),
+      },
+      open: (events) => {
+        attempt += 1;
+        const socket = new Socket(events);
+        sockets.push(socket);
+        if (attempt === 1) {
+          events.close();
+        }
+        return socket;
+      },
+    });
+
+    expect(() => wire.connect()).not.toThrow();
+    expect(state.status).toBe("reconnecting");
+    expect(seen).toEqual(["failed"]);
+
+    vi.advanceTimersByTime(100);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.events.open();
+    sockets[1]!.receive(hello());
+    expect(state.status).toBe("open");
+    expect(seen).toEqual(["failed", "hello"]);
+    wire.close();
+  });
+
+  it("V-22: non-hello frames before hello do not clear the handshake deadline", () => {
+    const { sockets, last, state, seen } = setup({ heartbeatTimeoutMs: 500 });
+    const stuck = last();
+    stuck.events.open();
+
+    vi.advanceTimersByTime(250);
+    stuck.receive({ type: "pong" });
+    stuck.receive({ type: "event", target: "a", name: "x", data: null });
+    stuck.events.message("{not-json");
+
+    vi.advanceTimersByTime(250);
+    expect(stuck.closed).toBe(true);
+    expect(state().status).toBe("reconnecting");
+    expect(seen).toEqual(["failed"]);
+    vi.advanceTimersByTime(100);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it("V-23: ignores stale patch frames on an unfollowed eager target (version 0) until a snapshot lands", () => {
+    const { wire, last, state } = setup();
+    last().events.open();
+    last().receive(
+      hello({
+        t: {
+          sections: { a: "a0", b: "b0" },
+          revisions: { a: "0", b: "0" },
+        },
+      }),
+    );
+    expect(state().targets.t).toEqual({
+      sections: { a: "a0", b: "b0" },
+      revisions: { a: "0", b: "0" },
+      version: 0,
+    });
+
+    wire.subscribe("t");
+    // In-flight stale patch arrives before the new subscription's full snapshot:
+    last().receive({
+      type: "state",
+      target: "t",
+      version: 1,
+      patch: {
+        sections: { b: "b2" },
+        revisions: { a: "1", b: "2" },
+      },
+    });
+    // Must NOT synthesize impossible hybrid state (a0, b2)!
+    expect(state().targets.t).toEqual({
+      sections: { a: "a0", b: "b0" },
+      revisions: { a: "0", b: "0" },
+      version: 0,
+    });
+
+    // Fresh snapshot lands cleanly and subsequent patches apply normally.
+    last().receive({
+      type: "state",
+      target: "t",
+      version: 1,
+      snapshot: {
+        sections: { a: "a1", b: "b2" },
+        revisions: { a: "1", b: "2" },
+      },
+    });
+    expect(state().targets.t).toEqual({
+      sections: { a: "a1", b: "b2" },
+      revisions: { a: "1", b: "2" },
+      version: 1,
+    });
+  });
+});

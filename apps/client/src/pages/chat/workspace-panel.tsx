@@ -1,5 +1,13 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
-import { effect, type JSX, Scroll, type Signal, untracked, View } from "nsh";
+import {
+  effect,
+  type JSX,
+  Scroll,
+  signal,
+  type Signal,
+  untracked,
+  View,
+} from "nsh";
 import {
   Button,
   colors,
@@ -19,6 +27,7 @@ import { Field } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
 import type { CenterOpenActions } from "./center-tabs-state";
+import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ChangesPane } from "./workspace-changes";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
@@ -35,7 +44,10 @@ import {
 const tabIcons = {
   files: "files",
   changes: "gitBranch",
+  artifacts: "artifact",
 } as const;
+
+type PanelModeTab = WorkspaceTab | "artifacts";
 
 /** One panel per bound project. Only task targets offer commit-all. */
 export function WorkspacePanel(props: {
@@ -51,6 +63,24 @@ export function WorkspacePanel(props: {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
+  const artifactsTabOpen = signal(false);
+  const canArtifacts = () => host.can("artifacts.list");
+  const activeTab = (): PanelModeTab =>
+    canArtifacts() && artifactsTabOpen() ? "artifacts" : state.tab();
+  const selectTab = (next: PanelModeTab) => {
+    if (next === "artifacts") {
+      artifactsTabOpen.set(true);
+    } else {
+      artifactsTabOpen.set(false);
+      state.tab.set(next);
+    }
+  };
+  const allTabs = () => [
+    ...workspaceTabs,
+    ...(canArtifacts()
+      ? [{ value: "artifacts" as const, label: "artifactTabLabel" as const }]
+      : []),
+  ];
   effect(() => {
     const resolved = state.status()?.path;
     if (resolved) props.center?.onRootPath?.(props.target, resolved);
@@ -81,13 +111,13 @@ export function WorkspacePanel(props: {
     untracked(() => state.openReference(match.path, file.line));
   });
 
-  /** Compact icon tab switcher at the top of the panel (Files / Changes). */
+  /** Compact icon tab switcher at the top of the panel (Files / Changes / Artifacts). */
   function TabBar() {
-    const roving = createRovingFocus<WorkspaceTab>({
+    const roving = createRovingFocus<PanelModeTab>({
       orientation: "horizontal",
-      activeId: () => state.tab(),
-      items: () => workspaceTabs.map((one) => ({ id: one.value })),
-      onFocusChange: (id) => state.tab.set(id),
+      activeId: () => activeTab(),
+      items: () => allTabs().map((one) => ({ id: one.value })),
+      onFocusChange: (id) => selectTab(id),
     });
     return (
       <View
@@ -109,9 +139,9 @@ export function WorkspacePanel(props: {
           onKeyDown={roving.onKeyDown}
           style={{ ...row, alignItems: "center", gap: space[4], flexShrink: 0 }}
         >
-          <Each of={workspaceTabs} key={(one) => one.value}>
+          <Each of={allTabs()} key={(one) => one.value}>
             {(one) => {
-              const active = () => state.tab() === one().value;
+              const active = () => activeTab() === one().value;
               const label = () => uiText(one().label);
               return (
                 <View
@@ -121,7 +151,7 @@ export function WorkspacePanel(props: {
                   accessibilityLabel={label()}
                   accessibilityState={{ selected: active() }}
                   tooltip={hint(label(), c)}
-                  onPress={() => state.tab.set(one().value)}
+                  onPress={() => selectTab(one().value)}
                   hoverStyle={
                     active() ? undefined : { backgroundColor: c().selectedSoft }
                   }
@@ -256,7 +286,7 @@ export function WorkspacePanel(props: {
             </View>
           </If>
         </If>
-        <If when={state.listShown() && tab() === "changes"}>
+        <If when={state.listShown() && activeTab() === "changes"}>
           <ChangesPane
             state={state}
             onOpenCenter={
@@ -297,12 +327,19 @@ export function WorkspacePanel(props: {
             }
           />
         </If>
-        <If when={state.listShown() && tab() === "files"}>
+        <If when={state.listShown() && activeTab() === "files"}>
           <FilesPane
             state={state}
             repoTitle={props.repoPicker ? undefined : props.repoTitle}
             repoPath={state.activeStatus()?.path ?? state.status()?.path}
             onOpenCenter={canOpenCenter() ? openFile : undefined}
+          />
+        </If>
+        <If when={state.listShown() && activeTab() === "artifacts"}>
+          <ArtifactListPanel
+            taskId={props.target.taskId}
+            conversationId={props.target.conversationId}
+            onOpen={props.center?.openArtifact}
           />
         </If>
         <If when={!state.listShown()}>

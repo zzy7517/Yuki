@@ -28,6 +28,7 @@ interface Pending {
   resource: string;
   /** Where the browser is told to come back to. */
   redirect: string;
+  exchanging: boolean;
   listener?: { close(): void } | undefined;
   timer?: NodeJS.Timeout | undefined;
 }
@@ -118,11 +119,26 @@ export class OAuth {
   readonly #pending = new Map<string, Pending>();
   /** How the sign-in of each server stands while one is under way, or was just refused. */
   readonly #stood = new Map<string, McpSignIn>();
+  /** Single-flight refresh promises keyed by server id. */
+  readonly #refreshing = new Map<string, Promise<string | null>>();
+  /** Monotonic auth epoch per server id to guard async token writes against logout/re-login races. */
+  readonly #epoch = new Map<string, number>();
 
   constructor(
     private readonly fetchImpl: typeof fetch,
     private readonly now: () => number = Date.now,
+    private readonly waitMs: number = WAIT_MS,
   ) {}
+
+  #epochOf(serverId: string): number {
+    return this.#epoch.get(serverId) ?? 0;
+  }
+
+  #bumpEpoch(serverId: string): number {
+    const next = this.#epochOf(serverId) + 1;
+    this.#epoch.set(serverId, next);
+    return next;
+  }
 
   /** Says the page is to be sent the list again: a sign-in began, ended or was refused. */
   moved: () => void = () => undefined;
@@ -211,26 +227,30 @@ export class OAuth {
     // The browser comes back to this host: a listener of this sign-in's own takes the answer,
     // and its address is the one the sign-in server is told to send it to.
     const back = await this.#listen(catalog, serverId);
-    const prior = this.#pending.get(serverId);
-    if (prior !== undefined) this.#quiet(prior);
     let clientId = "yuki";
     let clientSecret: string | undefined;
     const registration = stringField(asMeta, "registration_endpoint");
     if (registration !== undefined) {
-      const res = await this.fetchImpl(registration, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-        },
-        body: JSON.stringify({
-          client_name: "Yuki",
-          redirect_uris: [back.redirect],
-          grant_types: ["authorization_code", "refresh_token"],
-          response_types: ["code"],
-          token_endpoint_auth_method: "none",
-        }),
-      });
+      let res: Response;
+      try {
+        res = await this.fetchImpl(registration, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({
+            client_name: "Yuki",
+            redirect_uris: [back.redirect],
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            token_endpoint_auth_method: "none",
+          }),
+        });
+      } catch (error) {
+        back.quiet();
+        throw error;
+      }
       const registered = await readJson(res);
       const id =
         registered === undefined
@@ -244,11 +264,17 @@ export class OAuth {
       clientId = id;
       clientSecret = stringField(registered ?? {}, "client_secret");
     }
+    if (back.timedOut()) {
+      back.quiet();
+      throw new Error("the sign-in timed out");
+    }
+    const prior = this.#pending.get(serverId);
+    if (prior !== undefined) this.#settle(prior);
     const verifier = base64url(randomBytes(32));
     const challenge = base64url(createHash("sha256").update(verifier).digest());
     const state = base64url(randomBytes(16));
     const pendingId = base64url(randomBytes(16));
-    this.#pending.set(serverId, {
+    const nextPending: Pending = {
       serverId,
       verifier,
       state,
@@ -257,12 +283,14 @@ export class OAuth {
       ...(clientSecret === undefined ? {} : { clientSecret }),
       resource: row.url,
       redirect: back.redirect,
+      exchanging: false,
       ...(back.listener === undefined
         ? {}
         : { listener: back.listener, timer: back.timer }),
-    });
+    };
+    this.#pending.set(serverId, nextPending);
     // Remembered so a second begin still has a pending under the id we hand back.
-    this.#pending.set(pendingId, this.#pending.get(serverId)!);
+    this.#pending.set(pendingId, nextPending);
     catalog.setAuth(serverId, row.auth, true);
     const authorize = new URL(authorizationEndpoint);
     authorize.searchParams.set("response_type", "code");
@@ -290,9 +318,11 @@ export class OAuth {
     listener?: { close(): void };
     timer?: NodeJS.Timeout;
     quiet(): void;
+    timedOut(): boolean;
   }> {
     return new Promise((resolve) => {
       let settled = false;
+      let expired = false;
       const server = createServer((req, res) => {
         void this.#answer(catalog, serverId, req.url ?? "/").then((done) => {
           res.writeHead(done ? 200 : 400, {
@@ -307,6 +337,7 @@ export class OAuth {
         resolve({
           redirect: "http://127.0.0.1/callback",
           quiet: () => undefined,
+          timedOut: () => false,
         });
       });
       server.listen(0, "127.0.0.1", () => {
@@ -316,7 +347,22 @@ export class OAuth {
         }
         settled = true;
         const { port } = server.address() as AddressInfo;
-        const timer = setTimeout(() => server.close(), WAIT_MS);
+        const timer = setTimeout(() => {
+          expired = true;
+          server.close();
+          const current = this.#pending.get(serverId);
+          if (
+            current !== undefined &&
+            current.timer === timer &&
+            !current.exchanging
+          ) {
+            this.#settle(current);
+            this.#stoodSet(serverId, {
+              state: "failed",
+              detail: "the sign-in timed out",
+            });
+          }
+        }, this.waitMs);
         timer.unref?.();
         resolve({
           redirect: `http://127.0.0.1:${port}/callback`,
@@ -326,6 +372,7 @@ export class OAuth {
             clearTimeout(timer);
             server.close();
           },
+          timedOut: () => expired,
         });
       });
     });
@@ -382,21 +429,46 @@ export class OAuth {
     callback: string,
   ): Promise<boolean> {
     const { serverId } = pending;
+    if (this.#pending.get(serverId) !== pending || pending.exchanging)
+      return false;
+    let code: string;
     try {
-      const code = codeOf(callback, pending.state);
+      code = codeOf(callback, pending.state);
+    } catch (error) {
+      // Not this sign-in's answer (another state): it goes on waiting for its own.
+      if (/not the one this host started/.test(String(error))) return false;
+      this.#settle(pending);
+      catalog.setAuth(serverId, catalog.require(serverId).auth, true);
+      this.#stoodSet(serverId, {
+        state: "failed",
+        detail:
+          error instanceof Error
+            ? error.message
+            : "the sign-in did not complete",
+      });
+      return false;
+    }
+    pending.exchanging = true;
+    this.#quiet(pending);
+    try {
       const tokens = await this.#exchange(pending, {
         grant_type: "authorization_code",
         code,
         redirect_uri: pending.redirect,
         code_verifier: pending.verifier,
       });
+      if (this.#pending.get(serverId) !== pending) {
+        return false;
+      }
       this.#settle(pending);
+      this.#bumpEpoch(serverId);
       catalog.setAuth(serverId, tokens, false);
       this.#stoodSet(serverId, null);
       return true;
     } catch (error) {
-      // Not this sign-in's answer (another state): it goes on waiting for its own.
-      if (/not the one this host started/.test(String(error))) return false;
+      if (this.#pending.get(serverId) !== pending) {
+        return false;
+      }
       this.#settle(pending);
       catalog.setAuth(serverId, catalog.require(serverId).auth, true);
       this.#stoodSet(serverId, {
@@ -419,6 +491,7 @@ export class OAuth {
 
   logout(catalog: Catalog, serverId: string): void {
     const row = catalog.require(serverId);
+    this.#bumpEpoch(serverId);
     const pending = this.#pending.get(serverId);
     if (pending !== undefined) this.#settle(pending);
     this.#stoodSet(serverId, null);
@@ -428,40 +501,64 @@ export class OAuth {
 
   /** The access token to send, refreshed when it is about to lapse. Null when nobody has signed in. */
   async token(catalog: Catalog, row: McpRow): Promise<string | null> {
-    const auth = row.auth;
+    const latest = catalog.get(row.id);
+    const auth = latest === undefined ? row.auth : latest.auth;
     if (auth === null) return null;
     if (auth.expiresAt === undefined || auth.expiresAt > this.now() + 60_000)
       return auth.accessToken;
+    const inflight = this.#refreshing.get(row.id);
+    if (inflight !== undefined) return await inflight;
     if (auth.refreshToken === undefined) {
+      this.#bumpEpoch(row.id);
       catalog.setAuth(row.id, null, true);
       return null;
     }
+    const startEpoch = this.#epochOf(row.id);
+    const refreshToken = auth.refreshToken;
+    const task = (async (): Promise<string | null> => {
+      try {
+        const tokens = await this.#exchange(
+          {
+            tokenEndpoint: auth.tokenEndpoint,
+            clientId: auth.clientId,
+            ...(auth.clientSecret === undefined
+              ? {}
+              : { clientSecret: auth.clientSecret }),
+            resource: auth.resource,
+          },
+          { grant_type: "refresh_token", refresh_token: refreshToken },
+        );
+        if (this.#epochOf(row.id) !== startEpoch) {
+          return catalog.get(row.id)?.auth?.accessToken ?? null;
+        }
+        this.#bumpEpoch(row.id);
+        catalog.setAuth(
+          row.id,
+          { ...tokens, refreshToken: tokens.refreshToken ?? refreshToken },
+          false,
+        );
+        return tokens.accessToken;
+      } catch {
+        if (this.#epochOf(row.id) === startEpoch) {
+          this.#bumpEpoch(row.id);
+          catalog.setAuth(row.id, null, true);
+        }
+        return null;
+      }
+    })();
+    this.#refreshing.set(row.id, task);
     try {
-      const tokens = await this.#exchange(
-        {
-          tokenEndpoint: auth.tokenEndpoint,
-          clientId: auth.clientId,
-          ...(auth.clientSecret === undefined
-            ? {}
-            : { clientSecret: auth.clientSecret }),
-          resource: auth.resource,
-        },
-        { grant_type: "refresh_token", refresh_token: auth.refreshToken },
-      );
-      catalog.setAuth(
-        row.id,
-        { ...tokens, refreshToken: tokens.refreshToken ?? auth.refreshToken },
-        false,
-      );
-      return tokens.accessToken;
-    } catch {
-      catalog.setAuth(row.id, null, true);
-      return null;
+      return await task;
+    } finally {
+      if (this.#refreshing.get(row.id) === task) {
+        this.#refreshing.delete(row.id);
+      }
     }
   }
 
   /** A call was refused: the saved token is no longer good, and the view says so. */
   rejected(catalog: Catalog, serverId: string): void {
+    this.#bumpEpoch(serverId);
     catalog.setAuth(serverId, null, true);
   }
 

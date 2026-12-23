@@ -362,6 +362,7 @@ export function startRelayServer(
               const derived = await deriveRelayHostId(
                 msg.hostX25519PubB64,
               ).catch(() => "");
+              if (cleanedUp || socket.readyState !== WebSocket.OPEN) return;
               if (derived === "" || derived !== msg.relayHostId) {
                 closeWith(
                   socket,
@@ -467,16 +468,22 @@ export function startRelayServer(
                 return;
               }
 
+              const incomingResumeHash =
+                ch.controlResumeSecret === undefined
+                  ? undefined
+                  : await sha256B64Url(ch.controlResumeSecret);
+              const controlResumeSecret = randomTokenB64Url(32);
+              const controlResumeSecretHash =
+                await sha256B64Url(controlResumeSecret);
+              if (cleanedUp || socket.readyState !== WebSocket.OPEN) return;
+
               const existing = hosts.get(ch.relayHostId);
               const detached = detachedHosts.get(ch.relayHostId);
               const prior = existing ?? detached?.session;
               const resumed =
                 prior !== undefined &&
-                ch.controlResumeSecret !== undefined &&
-                safeEqual(
-                  await sha256B64Url(ch.controlResumeSecret),
-                  prior.controlResumeSecretHash,
-                );
+                incomingResumeHash !== undefined &&
+                safeEqual(incomingResumeHash, prior.controlResumeSecretHash);
               if (detached !== undefined) {
                 clearTimeout(detached.timer);
                 detachedHosts.delete(ch.relayHostId);
@@ -504,7 +511,6 @@ export function startRelayServer(
                 prior.activeConns.clear();
               }
 
-              const controlResumeSecret = randomTokenB64Url(32);
               const session: HostSession = {
                 relayHostId: ch.relayHostId,
                 hostX25519PubB64: ch.hostX25519PubB64,
@@ -512,8 +518,7 @@ export function startRelayServer(
                 socket,
                 generation,
                 relayEpoch: storedHost.relayEpoch,
-                controlResumeSecretHash:
-                  await sha256B64Url(controlResumeSecret),
+                controlResumeSecretHash,
                 lastHeardAt: Date.now(),
                 activeConns,
               };
@@ -543,6 +548,10 @@ export function startRelayServer(
           }
 
           // Authenticated control-plane message
+          if (hosts.get(authedSession.relayHostId) !== authedSession) {
+            closeWith(socket, RelayCloseCode.PeerGone, "control_superseded");
+            return;
+          }
           authedSession.lastHeardAt = Date.now();
           switch (msg.type) {
             case "pong":
@@ -828,12 +837,16 @@ export function startRelayServer(
         closeWith(socket, RelayCloseCode.BadCredential, "bad_conn_ticket");
         return;
       }
-      pendingAttaches.delete(connId);
+      if (!pendingAttaches.delete(connId)) {
+        closeWith(socket, RelayCloseCode.HostOffline, "unknown_conn");
+        return;
+      }
       clearTimeout(pending.timer);
 
       const hostSession = hosts.get(pending.relayHostId);
       if (
         hostSession === undefined ||
+        hostSession.generation !== pending.generation ||
         pending.clientSocket.readyState !== WebSocket.OPEN ||
         socket.readyState !== WebSocket.OPEN
       ) {

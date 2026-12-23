@@ -1,0 +1,809 @@
+import type {
+  AgentView,
+  ArtifactDetail,
+  ArtifactSummary,
+  ConversationSummary,
+  MachineView,
+  MessageView,
+  ProjectView,
+} from "@yuki/client-contracts";
+import { buildArtifactDiffView } from "@yuki/client-contracts";
+import type { Layout } from "../../src/components";
+import {
+  colorScheme,
+  mount,
+  signal,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
+import { Workspace } from "../../src/app/workspace";
+import {
+  Button,
+  Fonts,
+  Palette,
+  SafeArea,
+  palette,
+} from "../../src/components";
+import { NotificationHost } from "../../src/components/notifications";
+import { Host, createHost } from "../../src/services/host";
+import { inboxTrail } from "../../src/services/inbox-trail";
+import { inboxSectionFolded } from "../../src/services/inbox/view";
+
+const now = Date.parse("2026-06-01T10:00:00.000Z");
+
+const primaryMachine: MachineView = {
+  id: "m-local",
+  kind: "primary",
+  name: "studio",
+  status: "online",
+  fingerprint: null,
+  home: "/home/dev",
+  os: "linux",
+  createdAt: now - 10_000,
+  lastSeenAt: now,
+  version: null,
+  platform: "linux-x64",
+  install: null,
+  protocol: null,
+  updateError: null,
+  tailnetNode: null,
+  build: null,
+};
+
+const agent: AgentView = {
+  id: "agent-1",
+  name: "Builder",
+  runtime: "claude",
+  machineId: "m-local",
+  machineName: "studio",
+  avatar: null,
+  status: "idle",
+  home: "/home/dev/.yuki/agents/agent-1",
+  model: null,
+  thinkingLevel: null,
+  canLead: true,
+  isHomeLeader: true,
+  createdAt: now - 10_000,
+  updatedAt: now - 10_000,
+} as unknown as AgentView;
+
+const project: ProjectView = {
+  id: "proj-1",
+  kind: "project",
+  name: "Yuki Core",
+  path: "/repo/yuki",
+  display: "~/yuki",
+  machineId: "m-local",
+  git: true,
+  archived: false,
+  leaderAgentId: "agent-1",
+  directories: [
+    {
+      id: "dir-1",
+      machineId: "m-local",
+      path: "/repo/yuki",
+      display: "~/yuki",
+      name: "yuki",
+      git: true,
+      position: 0,
+      createdAt: now - 10_000,
+      updatedAt: now - 10_000,
+    },
+  ],
+  createdAt: now - 10_000,
+  updatedAt: now - 10_000,
+} as unknown as ProjectView;
+
+const chat: ConversationSummary = {
+  id: "chat-1",
+  projectId: "proj-1",
+  kind: "group",
+  name: "Architecture Review",
+  archived: false,
+  stewardId: "agent-1",
+  leaderId: "agent-1",
+  participants: [
+    { agentId: "agent-1", sessionId: "sess-1", lastSeq: 2, status: "idle" },
+  ],
+  lastSeq: 2,
+  readSeq: 2,
+  unread: 0,
+  preview: "Published the updated architecture plan.",
+  lastMessageAt: now,
+  createdAt: now - 60_000,
+  updatedAt: now,
+};
+
+const planV1Text = `# Architecture Plan
+
+Initial draft section.
+
+\`\`\`ts
+export const version = 1;
+\`\`\`
+`;
+
+const planV2Text = `# Architecture Plan
+
+Updated section with SSH recovery details.
+
+\`\`\`ts
+export const version = 2;
+\`\`\`
+`;
+
+const planV3Text = `# Architecture Plan
+
+Version 3 after review.
+
+\`\`\`ts
+export const version = 3;
+\`\`\`
+`;
+
+const htmlDashText = `<div><h1>Latency Dashboard</h1><button id="ping">Ping</button></div>`;
+const svgLogoText = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40"><rect width="100" height="40" fill="#111"/></svg>`;
+// 1x1 transparent PNG base64
+const pngBase64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+function makePlanArtifact(currentVersion: number): ArtifactDetail {
+  const versions = [
+    {
+      artifactId: "art-plan",
+      version: 1,
+      filename: "architecture-plan.md",
+      contentType: "text/markdown; charset=utf-8",
+      size: planV1Text.length,
+      sha256: "aaaa111122223333",
+      summary: "Initial draft",
+      createdBy: { kind: "agent" as const, agentId: "agent-1" },
+      conversationId: "chat-1",
+      messageId: "m-2",
+      runId: null,
+      sourcePath: null,
+      sourceCommit: null,
+      createdAt: now - 120_000,
+    },
+    {
+      artifactId: "art-plan",
+      version: 2,
+      filename: "architecture-plan.md",
+      contentType: "text/markdown; charset=utf-8",
+      size: planV2Text.length,
+      sha256: "bbbb111122223333",
+      summary: "Added SSH recovery details",
+      createdBy: { kind: "agent" as const, agentId: "agent-1" },
+      conversationId: "chat-1",
+      messageId: "m-2",
+      runId: null,
+      sourcePath: null,
+      sourceCommit: null,
+      createdAt: now - 30_000,
+    },
+  ];
+  if (currentVersion >= 3) {
+    versions.push({
+      artifactId: "art-plan",
+      version: 3,
+      filename: "architecture-plan.md",
+      contentType: "text/markdown; charset=utf-8",
+      size: planV3Text.length,
+      sha256: "cccc111122223333",
+      summary: "Addressed review feedback",
+      createdBy: { kind: "agent" as const, agentId: "agent-1" },
+      conversationId: "chat-1",
+      messageId: "m-2",
+      runId: null,
+      sourcePath: null,
+      sourceCommit: null,
+      createdAt: now,
+    });
+  }
+  const latest = versions[versions.length - 1]!;
+  return {
+    id: "art-plan",
+    title: "Architecture Plan",
+    kind: "markdown",
+    currentVersion,
+    filename: latest.filename,
+    contentType: latest.contentType,
+    size: latest.size,
+    sha256: latest.sha256,
+    summary: latest.summary,
+    projectId: "proj-1",
+    taskId: null,
+    conversationId: "chat-1",
+    originMessageId: "m-2",
+    createdBy: { kind: "agent", agentId: "agent-1" },
+    sourceMachineId: "m-local",
+    pinned: true,
+    kvBytes: 0,
+    archivedAt: null,
+    createdAt: now - 120_000,
+    updatedAt: latest.createdAt,
+    versions: [...versions].reverse(),
+  };
+}
+
+const dashArtifact: ArtifactDetail = {
+  id: "art-dash",
+  title: "Latency Dashboard",
+  kind: "html",
+  currentVersion: 1,
+  filename: "dashboard.html",
+  contentType: "text/html; charset=utf-8",
+  size: htmlDashText.length,
+  sha256: "dddd111122223333",
+  summary: "Interactive latency chart",
+  projectId: "proj-1",
+  taskId: null,
+  conversationId: "chat-1",
+  originMessageId: "m-2",
+  createdBy: { kind: "agent", agentId: "agent-1" },
+  sourceMachineId: "m-local",
+  pinned: false,
+  kvBytes: 0,
+  archivedAt: null,
+  createdAt: now - 90_000,
+  updatedAt: now - 90_000,
+  versions: [
+    {
+      artifactId: "art-dash",
+      version: 1,
+      filename: "dashboard.html",
+      contentType: "text/html; charset=utf-8",
+      size: htmlDashText.length,
+      sha256: "dddd111122223333",
+      summary: "Interactive latency chart",
+      createdBy: { kind: "agent", agentId: "agent-1" },
+      conversationId: "chat-1",
+      messageId: "m-2",
+      runId: null,
+      sourcePath: null,
+      sourceCommit: null,
+      createdAt: now - 90_000,
+    },
+  ],
+};
+
+const svgArtifact: ArtifactDetail = {
+  id: "art-svg",
+  title: "System Diagram SVG",
+  kind: "svg",
+  currentVersion: 1,
+  filename: "diagram.svg",
+  contentType: "image/svg+xml",
+  size: svgLogoText.length,
+  sha256: "eeee111122223333",
+  summary: "Vector diagram",
+  projectId: "proj-1",
+  taskId: null,
+  conversationId: "chat-1",
+  originMessageId: "m-2",
+  createdBy: { kind: "agent", agentId: "agent-1" },
+  sourceMachineId: "m-local",
+  pinned: false,
+  kvBytes: 0,
+  archivedAt: null,
+  createdAt: now - 80_000,
+  updatedAt: now - 80_000,
+  versions: [
+    {
+      artifactId: "art-svg",
+      version: 1,
+      filename: "diagram.svg",
+      contentType: "image/svg+xml",
+      size: svgLogoText.length,
+      sha256: "eeee111122223333",
+      summary: "Vector diagram",
+      createdBy: { kind: "agent", agentId: "agent-1" },
+      conversationId: "chat-1",
+      messageId: "m-2",
+      runId: null,
+      sourcePath: null,
+      sourceCommit: null,
+      createdAt: now - 80_000,
+    },
+  ],
+};
+
+const imageArtifact: ArtifactDetail = {
+  id: "art-img",
+  title: "Preview Screenshot",
+  kind: "image",
+  currentVersion: 1,
+  filename: "screenshot.png",
+  contentType: "image/png",
+  size: 68,
+  sha256: "ffff111122223333",
+  summary: "Rendered capture",
+  projectId: "proj-1",
+  taskId: null,
+  conversationId: "chat-1",
+  originMessageId: "m-2",
+  createdBy: { kind: "agent", agentId: "agent-1" },
+  sourceMachineId: "m-local",
+  pinned: false,
+  kvBytes: 0,
+  archivedAt: null,
+  createdAt: now - 70_000,
+  updatedAt: now - 70_000,
+  versions: [
+    {
+      artifactId: "art-img",
+      version: 1,
+      filename: "screenshot.png",
+      contentType: "image/png",
+      size: 68,
+      sha256: "ffff111122223333",
+      summary: "Rendered capture",
+      createdBy: { kind: "agent", agentId: "agent-1" },
+      conversationId: "chat-1",
+      messageId: "m-2",
+      runId: null,
+      sourcePath: null,
+      sourceCommit: null,
+      createdAt: now - 70_000,
+    },
+  ],
+};
+
+const messages: MessageView[] = [
+  {
+    id: "m-1",
+    conversationId: "chat-1",
+    seq: 1,
+    author: "user",
+    agentId: null,
+    kind: "message",
+    thinking: "",
+    data: {},
+    text: "Please draft the artifact architecture plan.",
+    createdAt: now - 60_000,
+  } as unknown as MessageView,
+  {
+    id: "m-2",
+    conversationId: "chat-1",
+    seq: 2,
+    author: "agent",
+    agentId: "agent-1",
+    kind: "message",
+    status: "done",
+    thinking: "",
+    data: {
+      artifacts: [
+        {
+          artifactId: "art-plan",
+          title: "Architecture Plan",
+          kind: "markdown",
+          version: 2,
+          filename: "architecture-plan.md",
+          size: planV2Text.length,
+          summary: "Added SSH recovery details",
+        },
+        {
+          artifactId: "art-dash",
+          title: "Latency Dashboard",
+          kind: "html",
+          version: 1,
+          filename: "dashboard.html",
+          size: htmlDashText.length,
+          summary: "Interactive latency chart",
+        },
+      ],
+      activity: [
+        {
+          id: "blk-widget-1",
+          name: "show_widget",
+          status: "completed",
+          details: {
+            title: "Quick Calculator",
+            widget_code: "<div>Quick Calculator Widget</div>",
+          },
+        },
+      ],
+      process: [{ type: "tool", id: "blk-widget-1" }],
+    },
+    text: "Published the updated architecture plan.",
+    createdAt: now,
+  } as unknown as MessageView,
+];
+
+const target = <T,>(sections: T) => ({
+  sections,
+  revisions: {},
+  version: 1,
+});
+
+function Fixture() {
+  const variant = UrlScheme.url() ?? "";
+  const legacy = variant.includes("legacy");
+  const single = variant.includes("single");
+  const calls = signal<string[]>([]);
+  const record = (name: string, payload: unknown) =>
+    calls.update((list) => [
+      ...list,
+      `${name} ${JSON.stringify(payload ?? {})}`,
+    ]);
+
+  const detailsMap = signal<Map<string, ArtifactDetail>>(
+    single
+      ? new Map([["art-plan", makePlanArtifact(2)]])
+      : new Map([
+          ["art-plan", makePlanArtifact(2)],
+          ["art-dash", dashArtifact],
+          ["art-svg", svgArtifact],
+          ["art-img", imageArtifact],
+        ]),
+  );
+  const deletedMap = new Map<string, ArtifactDetail>();
+
+  const summaryList = (): ArtifactSummary[] =>
+    [...detailsMap().values()].map(({ versions: _v, ...rest }) => rest);
+
+  const host = createHost();
+  const syncHost = () => {
+    const plan = detailsMap().get("art-plan") ?? null;
+    host.state.update((state) => ({
+      ...state,
+      status: "open",
+      ops: legacy
+        ? ["conversations.send", "inbox.read", "projects.add"]
+        : [
+            "conversations.send",
+            "inbox.read",
+            "projects.add",
+            "artifacts.list",
+            "artifacts.get",
+            "artifacts.readText",
+            "artifacts.readChunk",
+            "artifacts.versions",
+            "artifacts.create",
+            "artifacts.createFromWidget",
+            "artifacts.createFromMessage",
+            "artifacts.updateMeta",
+            "artifacts.restoreVersion",
+            "artifacts.delete",
+            "artifacts.restore",
+            "artifacts.exportToWorkspace",
+            "artifacts.diff",
+            "artifacts.kvGet",
+            "artifacts.kvSet",
+            "artifacts.kvDelete",
+            "artifacts.kvClear",
+            "artifacts.kvList",
+          ],
+      targets: {
+        ...state.targets,
+        machines: target({ list: [primaryMachine] }),
+        agents: target({ list: [agent] }),
+        projects: target({ list: [project] }),
+        conversations: target({ list: [chat] }),
+        "conversations.chat-1": target({
+          info: chat,
+          members: chat.participants,
+          timeline: { messages, hasMore: false, held: [] },
+        }),
+        inbox: target({ items: [], archived: [] }),
+        ...(legacy
+          ? {}
+          : {
+              artifacts: target({ list: summaryList() }),
+              "artifacts.art-plan": target({
+                meta: plan,
+                versions: plan?.versions ?? [],
+              }),
+            }),
+      },
+    }));
+  };
+  syncHost();
+
+  host.address.set({ origin: "http://example.invalid" });
+  host.everConnected.set(true);
+  inboxSectionFolded.set(false);
+  inboxTrail.set(null);
+
+  const textFor = (id: string, version: number): string => {
+    if (id === "art-plan") {
+      if (version === 1) return planV1Text;
+      if (version === 3) return planV3Text;
+      return planV2Text;
+    }
+    if (id === "art-dash") return htmlDashText;
+    if (id === "art-svg") return svgLogoText;
+    return "saved widget code";
+  };
+
+  host.call = async <T,>(
+    targetName: string,
+    action: string,
+    args?: unknown,
+  ): Promise<T> => {
+    const payload = (args ?? {}) as Record<string, unknown>;
+    record(`${targetName}.${action}`, payload);
+
+    if (targetName === "conversations" && action === "send") {
+      return {
+        message: {
+          id: "m-sent",
+          conversationId: payload.conversationId ?? "chat-1",
+          seq: 3,
+          author: "user",
+          agentId: null,
+          kind: "message",
+          data: {},
+          text: String(payload.text ?? ""),
+          createdAt: Date.now(),
+        },
+      } as T;
+    }
+
+    if (targetName === "artifacts") {
+      if (action === "list") {
+        return { artifacts: summaryList() } as T;
+      }
+      if (action === "get") {
+        const art = detailsMap().get(String(payload.artifactId));
+        if (!art) throw new Error("not_found");
+        return { artifact: art } as T;
+      }
+      if (action === "readText") {
+        const id = String(payload.artifactId);
+        const art = detailsMap().get(id);
+        const version =
+          typeof payload.version === "number"
+            ? payload.version
+            : (art?.currentVersion ?? 1);
+        const text = textFor(id, version);
+        return {
+          artifactId: id,
+          version,
+          filename: art?.filename ?? "file.txt",
+          contentType: art?.contentType ?? "text/plain",
+          size: text.length,
+          sha256: art?.sha256 ?? "0000",
+          text,
+          binary: false,
+          truncated: false,
+        } as T;
+      }
+      if (action === "readChunk") {
+        const id = String(payload.artifactId);
+        return {
+          data: pngBase64,
+          offset: 0,
+          nextOffset: 68,
+          size: 68,
+          contentType: "image/png",
+          name: id === "art-img" ? "screenshot.png" : "file.bin",
+          done: true,
+        } as T;
+      }
+      if (action === "diff") {
+        const id = String(payload.artifactId);
+        const fromV = Number(payload.fromVersion ?? 1);
+        const toV = Number(payload.toVersion ?? 2);
+        const diff = buildArtifactDiffView({
+          fromName: `v${fromV}/architecture-plan.md`,
+          toName: `v${toV}/architecture-plan.md`,
+          fromText: textFor(id, fromV),
+          toText: textFor(id, toV),
+        });
+        return {
+          artifactId: id,
+          fromVersion: fromV,
+          toVersion: toV,
+          diff,
+        } as T;
+      }
+      if (action === "createFromWidget") {
+        const saved: ArtifactDetail = {
+          id: "art-widget-1",
+          title: String(payload.title ?? "Quick Calculator"),
+          kind: "html",
+          currentVersion: 1,
+          filename: "quick-calculator.html",
+          contentType: "text/html; charset=utf-8",
+          size: String(payload.fallbackCode ?? "").length,
+          sha256: "9999aaaa",
+          summary: "Saved from widget",
+          projectId: "proj-1",
+          taskId: null,
+          conversationId: String(payload.conversationId ?? "chat-1"),
+          originMessageId: String(payload.messageId ?? "m-2"),
+          createdBy: { kind: "user", agentId: null },
+          sourceMachineId: null,
+          pinned: false,
+          kvBytes: 0,
+          archivedAt: null,
+          createdAt: now,
+          updatedAt: now,
+          versions: [
+            {
+              artifactId: "art-widget-1",
+              version: 1,
+              filename: "quick-calculator.html",
+              contentType: "text/html; charset=utf-8",
+              size: String(payload.fallbackCode ?? "").length,
+              sha256: "9999aaaa",
+              summary: "Saved from widget",
+              createdBy: { kind: "user", agentId: null },
+              conversationId: String(payload.conversationId ?? "chat-1"),
+              messageId: String(payload.messageId ?? "m-2"),
+              runId: null,
+              sourcePath: null,
+              sourceCommit: null,
+              createdAt: now,
+            },
+          ],
+        };
+        detailsMap.update((prev) => {
+          const next = new Map(prev);
+          next.set(saved.id, saved);
+          return next;
+        });
+        syncHost();
+        return { artifact: saved, version: saved.versions[0]! } as T;
+      }
+      if (action === "createFromMessage") {
+        const content = String(payload.content ?? "");
+        const saved: ArtifactDetail = {
+          id: "art-msg-1",
+          title: String(payload.title ?? "Saved Reply"),
+          kind: "markdown",
+          currentVersion: 1,
+          filename: "saved-reply.md",
+          contentType: "text/markdown; charset=utf-8",
+          size: content.length,
+          sha256: "8888bbbb",
+          summary: "Saved from reply",
+          projectId: "proj-1",
+          taskId: null,
+          conversationId: String(payload.conversationId ?? "chat-1"),
+          originMessageId: String(payload.messageId ?? "m-2"),
+          createdBy: { kind: "user", agentId: null },
+          sourceMachineId: null,
+          pinned: false,
+          kvBytes: 0,
+          archivedAt: null,
+          createdAt: now,
+          updatedAt: now,
+          versions: [
+            {
+              artifactId: "art-msg-1",
+              version: 1,
+              filename: "saved-reply.md",
+              contentType: "text/markdown; charset=utf-8",
+              size: content.length,
+              sha256: "8888bbbb",
+              summary: "Saved from reply",
+              createdBy: { kind: "user", agentId: null },
+              conversationId: String(payload.conversationId ?? "chat-1"),
+              messageId: String(payload.messageId ?? "m-2"),
+              runId: null,
+              sourcePath: null,
+              sourceCommit: null,
+              createdAt: now,
+            },
+          ],
+        };
+        detailsMap.update((prev) => {
+          const next = new Map(prev);
+          next.set(saved.id, saved);
+          return next;
+        });
+        syncHost();
+        return { artifact: saved, version: saved.versions[0]! } as T;
+      }
+      if (action === "kvClear") {
+        return { ok: true, kvBytes: 0 } as T;
+      }
+      if (action === "updateMeta") {
+        const id = String(payload.artifactId);
+        const existing = detailsMap().get(id);
+        if (!existing) throw new Error("not_found");
+        const updated: ArtifactDetail = {
+          ...existing,
+          ...(typeof payload.pinned === "boolean"
+            ? { pinned: payload.pinned }
+            : {}),
+          ...(typeof payload.title === "string"
+            ? { title: payload.title }
+            : {}),
+        };
+        detailsMap.update((prev) => {
+          const next = new Map(prev);
+          next.set(id, updated);
+          return next;
+        });
+        syncHost();
+        return { artifact: updated } as T;
+      }
+      if (action === "delete") {
+        const id = String(payload.artifactId);
+        const existing = detailsMap().get(id);
+        if (existing) deletedMap.set(id, existing);
+        detailsMap.update((prev) => {
+          const next = new Map(prev);
+          next.delete(id);
+          return next;
+        });
+        syncHost();
+        return { deleted: true } as T;
+      }
+      if (action === "restore") {
+        const id = String(payload.artifactId);
+        const restored = deletedMap.get(id);
+        if (!restored) throw new Error("not_found");
+        detailsMap.update((prev) => {
+          const next = new Map(prev);
+          next.set(id, restored);
+          return next;
+        });
+        syncHost();
+        return { artifact: restored } as T;
+      }
+    }
+    return {} as T;
+  };
+
+  const bumpPlanVersion = () => {
+    detailsMap.update((prev) => {
+      const next = new Map(prev);
+      next.set("art-plan", makePlanArtifact(3));
+      return next;
+    });
+    syncHost();
+  };
+
+  const layout = (): Layout =>
+    windowSize().width < 600
+      ? "phone"
+      : windowSize().width < 1200
+        ? "tablet"
+        : "desktop";
+  const c = () => palette(colorScheme(), "default");
+  const fonts = signal({ interface: "", mono: "" });
+
+  return (
+    <Host.Provider value={host}>
+      <Palette.Provider value={c}>
+        <Fonts.Provider value={fonts}>
+          <SafeArea style={{ backgroundColor: c().canvas }}>
+            <Workspace
+              layout={layout()}
+              theme="system"
+              onTheme={() => {}}
+              paletteId="default"
+              onPalette={() => {}}
+              chatWidth="standard"
+              onChatWidth={() => {}}
+              chatRail={false}
+              onChatRail={() => {}}
+              onFonts={() => {}}
+              onConnect={() => {}}
+            />
+          </SafeArea>
+          <NotificationHost />
+          <View
+            style={{
+              position: "absolute",
+              right: 0,
+              bottom: 0,
+              opacity: 0.01,
+            }}
+          >
+            <Button label="fixture-bump-v3" onPress={bumpPlanVersion} />
+            <Text>{calls().join("\n")}</Text>
+          </View>
+        </Fonts.Provider>
+      </Palette.Provider>
+    </Host.Provider>
+  );
+}
+
+mount(Fixture);

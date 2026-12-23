@@ -17,14 +17,14 @@ function Fixture(props: { mode: string }) {
   const host = createHost();
   const mode = props.mode;
   const id = signal(mode === "phone" ? "home" : "alpha");
+  const sqliteMode = mode === "sqlite" || mode === "sqliteLegacy";
   const memory: MemorySettings = {
     enabled: mode !== "phone",
-    provider:
-      mode === "sqlite"
-        ? "sqlite"
-        : mode === "cloud" || mode === "noKey"
-          ? "everos"
-          : "mastra",
+    provider: sqliteMode
+      ? "sqlite"
+      : mode === "cloud" || mode === "noKey"
+        ? "everos"
+        : "mastra",
     hasKey: mode === "cloud",
     status: "idle",
     pending: 0,
@@ -36,7 +36,7 @@ function Fixture(props: { mode: string }) {
       scope: "project-alpha",
       key: "merge_policy",
       value: "Use squash merge",
-      sourceEventIds: [1],
+      sourceEventIds: [1, 2, 3, 4, 5, 6],
       hitCount: 2,
       status: "active" as const,
       supersededBy: null,
@@ -45,6 +45,10 @@ function Fixture(props: { mode: string }) {
       expiresAt: null,
     },
   ];
+  let evidenceCallCount = 0;
+  let evidenceAvailable = true;
+  let failNextEvidence = false;
+  let lastEvidenceBatchSize = 0;
   function publish() {
     host.state.update((state) => ({
       ...state,
@@ -55,11 +59,19 @@ function Fixture(props: { mode: string }) {
           : mode === "sqlite"
             ? [
                 "conversations.readMemory",
+                "conversations.readMemoryEvents",
                 "conversations.searchMemory",
                 "conversations.listMemoryCache",
                 "conversations.invalidateMemoryCache",
               ]
-            : ["conversations.readMemory"],
+            : mode === "sqliteLegacy"
+              ? [
+                  "conversations.readMemory",
+                  "conversations.searchMemory",
+                  "conversations.listMemoryCache",
+                  "conversations.invalidateMemoryCache",
+                ]
+              : ["conversations.readMemory"],
       targets: {
         ...state.targets,
         conversations: {
@@ -84,7 +96,7 @@ function Fixture(props: { mode: string }) {
     goal: "",
     decided: "",
     archived: mode === "archived",
-    isMain: id() !== "home" && mode !== "worker" && mode !== "sqlite",
+    isMain: id() !== "home" && mode !== "worker" && !sqliteMode,
     stewardId: "ada",
     readSeq: 0,
     lastSeq: 0,
@@ -101,6 +113,43 @@ function Fixture(props: { mode: string }) {
       args: Record<string, unknown>,
     ): Promise<unknown> {
       if (target !== "conversations") throw new Error("Unexpected target");
+      if (action === "readMemoryEvents") {
+        evidenceCallCount += 1;
+        const ids = Array.isArray(args.eventIds)
+          ? (args.eventIds as number[])
+          : [];
+        lastEvidenceBatchSize = ids.length;
+        if (failNextEvidence) {
+          failNextEvidence = false;
+          throw new Error("evidence backend error");
+        }
+        return {
+          events:
+            evidenceAvailable && ids.includes(1)
+              ? [
+                  {
+                    eventId: 1,
+                    sessionId: "conv:alpha",
+                    scope: "project-alpha",
+                    seq: 1,
+                    ts: 1,
+                    role: "user",
+                    kind: "user_msg",
+                    toolName: null,
+                    filePath: null,
+                    isError: false,
+                    redacted: false,
+                    hasFullText: false,
+                    text: `Always use squash merge on main. (batch=${lastEvidenceBatchSize}, calls=${evidenceCallCount})`,
+                    totalLength: 64,
+                    offset: 0,
+                    limit: 1200,
+                    hasMore: false,
+                  },
+                ]
+              : [],
+        } satisfies ConversationResults["readMemoryEvents"];
+      }
       if (action === "listMemoryCache") {
         return {
           entries: [...cache],
@@ -166,7 +215,7 @@ function Fixture(props: { mode: string }) {
         text:
           mode === "empty"
             ? ""
-            : mode === "sqlite"
+            : sqliteMode
               ? sqlitePageText
               : readArgs.conversationId + " observation " + page,
         hasMore: memory.provider === "everos" && page === 1,
@@ -203,6 +252,18 @@ function Fixture(props: { mode: string }) {
           }}
         />
         <Button label="Release" onPress={() => release?.()} />
+        <Button
+          label="Archive evidence"
+          onPress={() => {
+            evidenceAvailable = false;
+          }}
+        />
+        <Button
+          label="Fail next evidence"
+          onPress={() => {
+            failNextEvidence = true;
+          }}
+        />
         <If
           when={mode === "phone"}
           else={

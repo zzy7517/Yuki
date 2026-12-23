@@ -9,17 +9,23 @@ import type {
 import { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 import {
   MemoryLogStore,
+  type EventFullSliceResult,
+  type FailureHit,
+  type FileHistoryHit,
   type HostSyncResolvers,
   type ReadOnlyQueryResult,
   type ReadWindowResult,
   type SessionSummaryRow,
 } from "./store";
-import { buildMemoryLogTools } from "./tools";
+import { buildMemoryLogTools, MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 
 export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 export { MemoryLogStore } from "./store";
 export type {
+  EventFullSliceResult,
+  FailureHit,
+  FileHistoryHit,
   HostSyncResolvers,
   ReadOnlyQueryResult,
   ReadWindowResult,
@@ -82,29 +88,39 @@ export class MemoryLogPlugin implements HostPlugin {
       );
     }
 
-    ctx.registerSessionTools((sessionCtx) => {
-      if (!this.#active) return [];
-      const resolveScope =
-        sessionCtx.resolveMemoryScope ??
-        (sessionCtx.memoryScope ? () => sessionCtx.memoryScope : undefined);
-      if (!resolveScope) return [];
-      return buildMemoryLogTools({
-        isActive: () => this.#active,
-        store: () => {
-          if (!this.#active) {
-            throw new Error("Memory log plugin is inactive");
-          }
-          return this.#ensureStore();
-        },
-        sync: () => {
-          if (!this.#active) {
-            throw new Error("Memory log plugin is inactive");
-          }
-          this.sync();
-        },
-        scope: resolveScope,
-      });
-    });
+    ctx.registerSessionTools(
+      (sessionCtx) => {
+        if (!this.#active) return [];
+        const resolveScope =
+          sessionCtx.resolveMemoryScope ??
+          (sessionCtx.memoryScope ? () => sessionCtx.memoryScope : undefined);
+        if (!resolveScope || !resolveScope()) return [];
+        return buildMemoryLogTools({
+          isActive: () => this.#active,
+          store: () => {
+            if (!this.#active) {
+              throw new Error("Memory log plugin is inactive");
+            }
+            return this.#ensureStore();
+          },
+          sync: () => {
+            if (!this.#active) {
+              throw new Error("Memory log plugin is inactive");
+            }
+            this.sync();
+          },
+          scope: resolveScope,
+          currentSessionId: () => {
+            const convId =
+              typeof sessionCtx.conversationId === "function"
+                ? sessionCtx.conversationId()
+                : sessionCtx.conversationId;
+            return convId ? this.conversationSessionId(convId) : null;
+          },
+        });
+      },
+      { instructions: MEMORY_LOG_TOOL_INSTRUCTIONS },
+    );
 
     ctx.registerPromptNote((scope) => {
       if (!this.#active) return "";
@@ -152,6 +168,8 @@ export class MemoryLogPlugin implements HostPlugin {
     if (!scope) return false;
     const overview = store.readWindow([scope], sessionId, 1, 80, 12_000);
     if (!overview || overview.events.length === 0) return false;
+    const expectedEndSeq = overview.events[overview.events.length - 1]?.seq;
+    if (expectedEndSeq === undefined) return false;
     const transcript = overview.events
       .map(
         (e) =>
@@ -172,7 +190,12 @@ export class MemoryLogPlugin implements HostPlugin {
       return false;
     }
     if (!refined || !refined.trim()) return false;
-    return store.refineSessionIndex(sessionId, refined);
+    return store.refineSessionIndex(
+      sessionId,
+      refined,
+      undefined,
+      expectedEndSeq,
+    );
   }
 
   /** Read saved L0 + L1 view for the UI memory panel (works even while paused). */
@@ -252,6 +275,71 @@ export class MemoryLogPlugin implements HostPlugin {
     }
     return this.#withReadableStore((store) =>
       store.readWindow(scopes, sessionId, fromSeq, toSeq),
+    );
+  }
+
+  readAround(
+    scopes: readonly string[],
+    sessionId: string,
+    aroundSeq: number,
+    options?: { before?: number; after?: number; maxChars?: number },
+  ): ReadWindowResult | null {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readAround(scopes, sessionId, aroundSeq, options),
+    );
+  }
+
+  readEventsFull(
+    scopes: readonly string[],
+    eventIds: readonly number[],
+    options?: { offset?: number; limit?: number },
+  ): EventFullSliceResult[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readEventsFull(scopes, eventIds, options),
+    );
+  }
+
+  readEventFull(
+    scopes: readonly string[],
+    eventId: number,
+    options?: { offset?: number; limit?: number },
+  ): EventFullSliceResult | null {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readEventFull(scopes, eventId, options),
+    );
+  }
+
+  fileHistory(
+    scopes: readonly string[],
+    filePath: string,
+    options?: { limit?: number; sessionId?: string },
+  ): FileHistoryHit[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.fileHistory(scopes, filePath, options),
+    );
+  }
+
+  listFailures(
+    scopes: readonly string[],
+    options?: { limit?: number; sessionId?: string; toolName?: string },
+  ): FailureHit[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.listFailures(scopes, options),
     );
   }
 

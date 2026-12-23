@@ -28,7 +28,11 @@ export interface Features {
   schedules: () => boolean;
   /** The host's own library of skills, each a folder with a `SKILL.md` (the `skills` target). */
   skills: () => boolean;
+  /** Host plugins managed by `HostPluginManager` (`plugins.setEnabled`). */
+  plugins: () => boolean;
   mcp: () => boolean;
+  /** Persistent multi-version artifacts (`artifacts.list`). */
+  artifacts: () => boolean;
   /** A message can carry files (`conversations.attach`). */
   attachments: () => boolean;
   /**
@@ -71,7 +75,9 @@ export function useFeatures(): Features {
     pending: served("inbox"),
     schedules: () => has("schedules"),
     skills: served("skills"),
+    plugins: () => host.can("plugins.setEnabled"),
     mcp: served("mcp"),
+    artifacts: () => host.can("artifacts.list"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
     upgrade: () => !host.everConnected() || host.can("upgrade.check"),

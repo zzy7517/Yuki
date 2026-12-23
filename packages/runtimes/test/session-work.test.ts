@@ -93,3 +93,56 @@ it("settles a Codex thread reopened after resume without its original start", ()
   work.see({ ...ended, taskId: "child" });
   expect(work.hasTasks).toBe(false);
 });
+
+it("does not pin hasTasks or busy forever for Antigravity spawns that lack terminal ACP events", () => {
+  const work = new SessionWork("antigravity");
+  work.see({
+    kind: "task_started",
+    sessionId: "root",
+    agentPath: [],
+    seq: 10,
+    receivedAt: 1,
+    taskId: "call-1",
+    toolCallId: "call-1",
+    taskType: "agent",
+    background: true,
+  });
+  expect(work.hasTasks).toBe(false);
+  expect(work.before(20)).toEqual([]);
+  expect(
+    work.busy({
+      status: () => ({ value: { kind: "idle" }, seq: 10 }),
+    }),
+  ).toBe(false);
+  expect(
+    work.busy({
+      status: () => ({
+        value: {
+          kind: "running",
+          sinceSeq: 1,
+          phase: "thinking",
+          lastEventAt: 1,
+        },
+        seq: 10,
+      }),
+    }),
+  ).toBe(true);
+});
+
+it("clears a non-Codex task ended from its child thread", () => {
+  const work = new SessionWork("claude");
+  const childStart = {
+    ...started,
+    childSessionId: "child-session",
+  } as const;
+  work.see(childStart);
+  expect(work.hasTasks).toBe(true);
+  const resolved = work.see({
+    ...ended,
+    sessionId: "child-session",
+    agentPath: [],
+  });
+  expect(resolved.sessionId).toBe("root");
+  expect(work.hasTasks).toBe(false);
+  expect(work.before(7)).toEqual([]);
+});

@@ -180,6 +180,85 @@ export function Lightbox(props: {
   );
 }
 
+/**
+ * Inline interactive picture stage: fits the picture into its available container or displays it
+ * at 1:1 with two-axis pan/scroll when zoomed. Reused by both `LightboxDialog` and inline viewers
+ * such as `CenterArtifactTabView`.
+ */
+export function PictureStage(props: {
+  picture: () => ViewedPicture;
+  actual?: () => boolean;
+  onToggleActual?: () => void;
+  onSwipe?: (delta: -1 | 1) => void;
+  testID?: string;
+}) {
+  const localActual = signal(false);
+  const actual = () => (props.actual ? props.actual() : localActual());
+  const toggleActual = () => {
+    if (props.onToggleActual) props.onToggleActual();
+    else localActual.update((was) => !was);
+  };
+  const stage = signal({ width: 0, height: 0 });
+  return (
+    <View
+      role="button"
+      testID={props.testID ?? "picture-stage"}
+      accessibilityLabel={props.picture().caption}
+      accessibilityState={{ selected: actual() }}
+      focusable={false}
+      onLayout={(event) =>
+        stage.set({
+          width: event.bounds.size.width,
+          height: event.bounds.size.height,
+        })
+      }
+      onPress={toggleActual}
+      onPanEnd={(event) => {
+        if (!props.onSwipe || actual() || event.cancelled) return;
+        const { x, y } = event.translation;
+        if (Math.abs(x) < 48 || Math.abs(x) < Math.abs(y)) return;
+        props.onSwipe(x < 0 ? 1 : -1);
+      }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        overflow: "hidden",
+        cursor: actual() ? "zoom-out" : "zoom-in",
+      }}
+    >
+      <Each of={[`${props.picture().key}:${actual()}`]}>
+        {() => (
+          <If
+            when={actual()}
+            else={
+              <PictureImage
+                picture={props.picture()}
+                maxWidth={stage().width}
+                maxHeight={stage().height}
+              />
+            }
+          >
+            {/* At its own size the picture scrolls, from its top-left corner. */}
+            {/* eslint-disable-next-line no-restricted-syntax -- a pan area: it scrolls both ways, with the horizontal Scroll inside */}
+            <Scroll style={{ ...fill }} contentStyle={{ flexGrow: 1 }}>
+              <Scroll horizontal contentStyle={{ flexGrow: 1 }}>
+                <PictureImage
+                  picture={props.picture()}
+                  maxWidth={stage().width}
+                  maxHeight={stage().height}
+                  actual
+                />
+              </Scroll>
+            </Scroll>
+          </If>
+        )}
+      </Each>
+    </View>
+  );
+}
+
 function LightboxDialog(props: {
   pictures: () => readonly ViewedPicture[];
   index: () => number;
@@ -188,7 +267,6 @@ function LightboxDialog(props: {
   const c = colors();
   const insets = screenInsets();
   const actual = signal(false);
-  const stage = signal({ width: 0, height: 0 });
   const count = () => props.pictures().length;
   const picture = () => props.pictures()[props.index()]!;
   const step = (by: number) => {
@@ -224,62 +302,12 @@ function LightboxDialog(props: {
           backgroundColor: c().surface,
         }}
       >
-        <View
-          role="button"
-          testID="picture-stage"
-          accessibilityLabel={picture().caption}
-          accessibilityState={{ selected: actual() }}
-          focusable={false}
-          onLayout={(event) =>
-            stage.set({
-              width: event.bounds.size.width,
-              height: event.bounds.size.height,
-            })
-          }
-          onPress={() => actual.update((was) => !was)}
-          onPanEnd={(event) => {
-            if (actual() || event.cancelled) return;
-            const { x, y } = event.translation;
-            if (Math.abs(x) < 48 || Math.abs(x) < Math.abs(y)) return;
-            step(x < 0 ? 1 : -1);
-          }}
-          style={{
-            flex: 1,
-            minHeight: 0,
-            alignItems: "center",
-            justifyContent: "center",
-            overflow: "hidden",
-            cursor: actual() ? "zoom-out" : "zoom-in",
-          }}
-        >
-          <Each of={[`${picture().key}:${actual()}`]}>
-            {() => (
-              <If
-                when={actual()}
-                else={
-                  <PictureImage
-                    picture={picture()}
-                    maxWidth={stage().width}
-                    maxHeight={stage().height}
-                  />
-                }
-              >
-                {/* At its own size the picture scrolls, from its top-left corner. */}
-                {/* eslint-disable-next-line no-restricted-syntax -- a pan area: it scrolls both ways, with the horizontal Scroll inside */}
-                <Scroll style={{ ...fill }} contentStyle={{ flexGrow: 1 }}>
-                  <Scroll horizontal contentStyle={{ flexGrow: 1 }}>
-                    <PictureImage
-                      picture={picture()}
-                      maxWidth={stage().width}
-                      maxHeight={stage().height}
-                      actual
-                    />
-                  </Scroll>
-                </Scroll>
-              </If>
-            )}
-          </Each>
-        </View>
+        <PictureStage
+          picture={picture}
+          actual={actual}
+          onToggleActual={() => actual.update((was) => !was)}
+          onSwipe={(delta) => step(delta)}
+        />
       </View>
       <View
         style={{

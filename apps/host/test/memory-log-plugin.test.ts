@@ -1006,6 +1006,613 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("migrates legacy memory-log.db in place, archives redacted >16KB blobs, and enforces scope on event_id slices", () => {
+    const dir = tempDir("yuki-memory-blob-");
+    const dbPath = join(dir, "memory-log.db");
+    // Simulate a legacy DB created before file_path / is_error / has_full_text / event_blobs existed.
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      legacy.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT, conversation_id TEXT,
+          task_id TEXT, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'chat',
+          started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          event_count INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+          ts INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, tool_name TEXT,
+          content TEXT NOT NULL, source_table TEXT, source_id TEXT, redacted INTEGER NOT NULL DEFAULT 0,
+          UNIQUE (session_id, seq)
+        );
+        CREATE VIRTUAL TABLE events_fts_u61 USING fts5(content, tool_name, tokenize='unicode61');
+        CREATE VIRTUAL TABLE events_fts_tri USING fts5(content, tool_name, tokenize='trigram');
+        CREATE TABLE session_index (
+          session_id TEXT PRIMARY KEY, scope TEXT NOT NULL, summary TEXT NOT NULL,
+          keywords TEXT NOT NULL DEFAULT '[]', tools_used TEXT NOT NULL DEFAULT '[]',
+          start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL, event_count INTEGER NOT NULL,
+          source TEXT NOT NULL DEFAULT 'auto', updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE topic_pointers (
+          id TEXT PRIMARY KEY, scope TEXT NOT NULL, topic TEXT NOT NULL, hint TEXT NOT NULL,
+          session_id TEXT NOT NULL, start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE hot_cache (
+          id TEXT PRIMARY KEY, scope TEXT NOT NULL, cache_key TEXT NOT NULL, value TEXT NOT NULL,
+          source_event_ids TEXT NOT NULL DEFAULT '[]', hit_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER
+        );
+        INSERT INTO sessions (id, scope, title, started_at, updated_at, event_count)
+          VALUES ('conv:legacy', 'project-a', 'Legacy Chat', 100, 100, 1);
+        INSERT INTO events (id, session_id, seq, ts, role, kind, content)
+          VALUES (1, 'conv:legacy', 1, 100, 'user', 'user_msg', 'legacy message intact');
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const store = new MemoryLogStore(dbPath);
+    try {
+      expect(store.selfTest()).toBe(true);
+      const migrated = store.readWindow(["project-a"], "conv:legacy", 1, 10);
+      assert.isNotNull(migrated);
+      expect(migrated.events).toHaveLength(1);
+      expect(migrated.events[0]?.content).toBe("legacy message intact");
+      expect(migrated.events[0]?.filePath).toBeNull();
+      expect(migrated.events[0]?.isError).toBe(false);
+      expect(migrated.events[0]?.hasFullText).toBe(false);
+
+      // Append an oversized payload containing a secret past the 16KB hot-table cutoff.
+      const secret = "sk-live-supersecret9876543210";
+      const tailMarker = "UNTRUNCATED_TAIL_EVIDENCE_25K";
+      const longPayload = `${"L".repeat(18_000)}\nsecret=${secret}\n${tailMarker}`;
+      const longEventId = store.appendEvent({
+        sessionId: "conv:legacy",
+        ts: 200,
+        role: "tool",
+        kind: "tool_result",
+        toolName: "Bash",
+        isError: true,
+        content: longPayload,
+      });
+      assert.isNotNull(longEventId);
+
+      // Hot table is clipped, redacted, and flagged hasFullText = true.
+      const hotWindow = store.readWindow(["project-a"], "conv:legacy", 2, 2);
+      assert.isNotNull(hotWindow);
+      const hotRow = hotWindow.events[0];
+      assert.isDefined(hotRow);
+      expect(hotRow.hasFullText).toBe(true);
+      expect(hotRow.redacted).toBe(true);
+      expect(hotRow.content).toContain("[truncated ");
+      expect(hotRow.content).not.toContain(tailMarker);
+      expect(hotRow.content).not.toContain(secret);
+
+      // Read full redacted text in slices via memory_read(event_id, offset, limit).
+      const tools = buildMemoryLogTools({
+        store: () => store,
+        sync: () => {},
+        scope: {
+          scopes: ["project-a"],
+          writeScope: "project-a",
+          role: "project_chat",
+        },
+      });
+      const readTool = tools.find((t) => t.name === "memory_read");
+      assert.isDefined(readTool);
+      const ctx = { signal: new AbortController().signal };
+
+      const p1 = JSON.parse(
+        readTool.handler(
+          { event_id: longEventId, offset: 0, limit: 10_000 },
+          ctx,
+        ) as string,
+      ) as { text: string; hasMore: boolean; totalLength: number };
+      const p2 = JSON.parse(
+        readTool.handler(
+          { event_id: longEventId, offset: 10_000, limit: 10_000 },
+          ctx,
+        ) as string,
+      ) as { text: string; hasMore: boolean; totalLength: number };
+      expect(p1.hasMore).toBe(true);
+      expect(p2.hasMore).toBe(false);
+      const reconstructed = p1.text + p2.text;
+      expect(reconstructed.length).toBe(p1.totalLength);
+      expect(reconstructed).toContain(tailMarker);
+      expect(reconstructed).not.toContain(secret);
+      expect(reconstructed).toContain("[REDACTED");
+
+      // Cross-scope reads and direct SQL reads against event_blobs must fail closed.
+      expect(store.readEventFull(["project-b"], longEventId)).toBeNull();
+      expect(() =>
+        store.queryReadOnly(["project-a"], "SELECT * FROM event_blobs"),
+      ).toThrow();
+
+      // Missing/corrupt archived blob must fail closed rather than silently returning truncated hot text.
+      const tamperDb = new DatabaseSync(dbPath);
+      try {
+        tamperDb
+          .prepare("UPDATE event_blobs SET payload = ? WHERE event_id = ?")
+          .run(Buffer.from([0xff, 0x00, 0xde, 0xad]), longEventId);
+      } finally {
+        tamperDb.close();
+      }
+      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow();
+
+      const deleteBlobDb = new DatabaseSync(dbPath);
+      try {
+        deleteBlobDb
+          .prepare("DELETE FROM event_blobs WHERE event_id = ?")
+          .run(longEventId);
+      } finally {
+        deleteBlobDb.close();
+      }
+      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow(
+        /missing or uses unsupported codec/iu,
+      );
+
+      // Archiving the session immediately blocks full-event reads.
+      store.upsertSession({
+        id: "conv:legacy",
+        scope: "project-a",
+        startedAt: 100,
+        updatedAt: 300,
+        archived: true,
+      });
+      expect(store.readEventFull(["project-a"], longEventId)).toBeNull();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts normalized file_path and is_error, powers memory_file_history and memory_failures, marks isCurrentSession, supports around_seq, and validates single-statement SQL via sourceSQL", () => {
+    const dir = tempDir("yuki-memory-diag-");
+    const hostDb = new DatabaseSync(":memory:");
+    const store = new MemoryLogStore(join(dir, "memory-log.db"));
+    try {
+      hostDb.exec(`
+        CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, workspace_task_id TEXT, name TEXT NOT NULL, main INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE message (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'done', created_at INTEGER NOT NULL);
+        CREATE TABLE session (id TEXT PRIMARY KEY, purpose TEXT NOT NULL, conversation_id TEXT, task_id TEXT);
+        CREATE TABLE session_entry (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE task_activity (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, body TEXT, created_at INTEGER NOT NULL);
+      `);
+      hostDb
+        .prepare(
+          "INSERT INTO project (id, kind, archived) VALUES ('pa', 'project', 0), ('pb', 'project', 0)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          `INSERT INTO conversation VALUES
+            ('ca1', 'pa', NULL, NULL, 'Alpha Chat 1', 0, 0, NULL, 100, 500),
+            ('ca2', 'pa', NULL, NULL, 'Alpha Chat 2', 0, 0, NULL, 600, 900),
+            ('cb1', 'pb', NULL, NULL, 'Beta Chat', 0, 0, NULL, 100, 500)`,
+        )
+        .run();
+      hostDb
+        .prepare(
+          `INSERT INTO session VALUES
+            ('rt-a1', 'chat', 'ca1', NULL),
+            ('rt-a2', 'chat', 'ca2', NULL),
+            ('rt-b1', 'chat', 'cb1', NULL)`,
+        )
+        .run();
+
+      // Seed 6 messages in ca1 so we can test around_seq windowing cleanly.
+      for (let i = 1; i <= 6; i += 1) {
+        hostDb
+          .prepare(
+            "INSERT INTO message VALUES (?, 'ca1', ?, 'message', 'user', ?, '{}', 'done', ?)",
+          )
+          .run(`ma-${i}`, i, `alpha step ${i} auth-check`, 100 + i * 10);
+      }
+      hostDb
+        .prepare(
+          "INSERT INTO message VALUES ('ma2-1', 'ca2', 1, 'message', 'user', 'second session auth-check', '{}', 'done', 650)",
+        )
+        .run();
+
+      // Tool calls with Windows path, apply_patch text, successful output, and failed outputs.
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        1,
+        "e1",
+        JSON.stringify({
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "Edit",
+              arguments: {
+                file_path: "apps\\host\\src\\plugins\\memory-log\\store.ts",
+              },
+            },
+          ],
+        }),
+        170,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        2,
+        "e2",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "Bash",
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: "Error: handled internally\nExit code 0\nall tests passed",
+            },
+          ],
+        }),
+        180,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        21,
+        "e2b",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "Read",
+          content: [
+            {
+              type: "text",
+              text: "line 1: const msg = 'ok';\nError: documentation example\nline 3: done",
+            },
+          ],
+        }),
+        185,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        22,
+        "e2c",
+        JSON.stringify({
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "Write",
+              arguments: JSON.stringify({
+                target_file: "./docs/string-args.md",
+              }),
+            },
+          ],
+        }),
+        186,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        3,
+        "e3",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "Bash",
+          content: [
+            { type: "text", text: "Exit code 1\nAssertionError: expected 200" },
+          ],
+        }),
+        190,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a2",
+        1,
+        "e4",
+        JSON.stringify({
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "apply_patch",
+              arguments: {
+                patch:
+                  "*** Begin Patch\n*** Update File: packages/core/auth.ts\n@@\n-old\n+new",
+              },
+            },
+          ],
+        }),
+        700,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a2",
+        2,
+        "e5",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "Edit",
+          isError: true,
+          content: [{ type: "text", text: "target string not found" }],
+        }),
+        710,
+      );
+      // Project B data that must never leak to Project A tools.
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-b1",
+        1,
+        "eb1",
+        JSON.stringify({
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "Edit",
+              arguments: {
+                file_path: "apps/host/src/plugins/memory-log/store.ts",
+              },
+            },
+          ],
+        }),
+        200,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-b1",
+        2,
+        "eb2",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "Bash",
+          isError: true,
+          content: [{ type: "text", text: "beta secret crash" }],
+        }),
+        210,
+      );
+
+      // Failed task activity in project A.
+      hostDb
+        .prepare(
+          "INSERT INTO task VALUES ('ta1', 'pa', 'Fix auth', 'investigate', NULL, 300, 350)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          "INSERT INTO task_activity VALUES ('act-fail', 'ta1', 'run_failed', 'system', 'worker timed out', 350)",
+        )
+        .run();
+
+      store.syncFromHost(hostDb, {
+        conversationScope: (r) => `project-${r.projectId}`,
+        taskScope: (r) => `project-${r.projectId}`,
+      });
+
+      // Verify dynamic currentSessionId marking across tools.
+      let activeSession = "conv:ca1";
+      const tools = buildMemoryLogTools({
+        store: () => store,
+        sync: () => {},
+        scope: {
+          scopes: ["project-pa"],
+          writeScope: "project-pa",
+          role: "project_chat",
+        },
+        currentSessionId: () => activeSession,
+      });
+      const ctx = { signal: new AbortController().signal };
+      const byName = (name: string) => {
+        const tool = tools.find((t) => t.name === name);
+        assert.isDefined(tool);
+        return tool;
+      };
+
+      const searchA = JSON.parse(
+        byName("memory_search").handler({ query: "auth-check" }, ctx) as string,
+      ) as { hits: { sessionId: string; isCurrentSession?: boolean }[] };
+      expect(
+        searchA.hits.some(
+          (h) => h.sessionId === "conv:ca1" && h.isCurrentSession === true,
+        ),
+      ).toBe(true);
+      expect(
+        searchA.hits.some(
+          (h) => h.sessionId === "conv:ca2" && h.isCurrentSession === undefined,
+        ),
+      ).toBe(true);
+
+      // Switching active conversation updates isCurrentSession dynamically.
+      activeSession = "conv:ca2";
+      const sessionsList = JSON.parse(
+        byName("memory_sessions_list").handler({}, ctx) as string,
+      ) as { sessions: { id: string; isCurrentSession?: boolean }[] };
+      expect(
+        sessionsList.sessions.find((s) => s.id === "conv:ca2")
+          ?.isCurrentSession,
+      ).toBe(true);
+      expect(
+        sessionsList.sessions.find((s) => s.id === "conv:ca1")
+          ?.isCurrentSession,
+      ).toBeUndefined();
+
+      // Pin a topic pointer on conv:ca2 to verify memory_overview marks topicPointers too.
+      store.upsertTopicPointer(
+        "project-pa",
+        {
+          topic: "auth_refactor",
+          hint: "auth change pointer",
+          sessionId: "conv:ca2",
+          startSeq: 1,
+          endSeq: 2,
+        },
+        ["project-pa"],
+      );
+
+      const overview = JSON.parse(
+        byName("memory_overview").handler({}, ctx) as string,
+      ) as {
+        currentSessionId?: string;
+        sessionIndex: { sessionId: string; isCurrentSession?: boolean }[];
+        topicPointers: { sessionId: string; isCurrentSession?: boolean }[];
+      };
+      expect(overview.currentSessionId).toBe("conv:ca2");
+      expect(
+        overview.sessionIndex.find((s) => s.sessionId === "conv:ca2")
+          ?.isCurrentSession,
+      ).toBe(true);
+      expect(
+        overview.topicPointers.find((p) => p.sessionId === "conv:ca2")
+          ?.isCurrentSession,
+      ).toBe(true);
+
+      // memory_file_history matches normalized Windows path, JSON-string arguments, and apply_patch by suffix while isolating project-pb.
+      const fileHits = JSON.parse(
+        byName("memory_file_history").handler(
+          { file_path: "store.ts" },
+          ctx,
+        ) as string,
+      ) as {
+        hits: {
+          sessionId: string;
+          filePath: string;
+          toolName: string | null;
+        }[];
+      };
+      expect(fileHits.hits).toHaveLength(1);
+      expect(fileHits.hits[0]?.sessionId).toBe("conv:ca1");
+      expect(fileHits.hits[0]?.filePath).toBe(
+        "apps/host/src/plugins/memory-log/store.ts",
+      );
+
+      const stringArgHits = JSON.parse(
+        byName("memory_file_history").handler(
+          { file_path: "string-args.md" },
+          ctx,
+        ) as string,
+      ) as { hits: { filePath: string; toolName: string | null }[] };
+      expect(stringArgHits.hits).toHaveLength(1);
+      expect(stringArgHits.hits[0]?.filePath).toBe("docs/string-args.md");
+      expect(stringArgHits.hits[0]?.toolName).toBe("Write");
+
+      const patchHits = JSON.parse(
+        byName("memory_file_history").handler(
+          { file_path: "core/auth.ts" },
+          ctx,
+        ) as string,
+      ) as { hits: { sessionId: string; isCurrentSession?: boolean }[] };
+      expect(patchHits.hits).toHaveLength(1);
+      expect(patchHits.hits[0]?.sessionId).toBe("conv:ca2");
+      expect(patchHits.hits[0]?.isCurrentSession).toBe(true);
+
+      // memory_failures captures isError toolResult, Exit code 1 text, and run_failed task activity,
+      // while excluding Exit code 0, multiline Read output, and project-pb failures.
+      const failureRes = JSON.parse(
+        byName("memory_failures").handler({}, ctx) as string,
+      ) as {
+        failures: {
+          sessionId: string;
+          toolName: string | null;
+          kind: string;
+          isCurrentSession?: boolean;
+        }[];
+      };
+      expect(failureRes.failures).toHaveLength(3);
+      expect(
+        failureRes.failures.every((f) => !f.sessionId.includes("cb1")),
+      ).toBe(true);
+      expect(
+        failureRes.failures.find((f) => f.sessionId === "conv:ca2")
+          ?.isCurrentSession,
+      ).toBe(true);
+      expect(failureRes.failures.some((f) => f.kind === "task_activity")).toBe(
+        true,
+      );
+
+      const bashFailures = JSON.parse(
+        byName("memory_failures").handler({ tool_name: "Bash" }, ctx) as string,
+      ) as { failures: { toolName: string | null }[] };
+      expect(bashFailures.failures).toHaveLength(1);
+      expect(bashFailures.failures[0]?.toolName).toBe("Bash");
+
+      const sessionFailures = JSON.parse(
+        byName("memory_failures").handler(
+          { session_id: "conv:ca2" },
+          ctx,
+        ) as string,
+      ) as { failures: { sessionId: string }[] };
+      expect(sessionFailures.failures).toHaveLength(1);
+      expect(sessionFailures.failures[0]?.sessionId).toBe("conv:ca2");
+
+      // memory_read around_seq windowing + numeric boundary & mutual exclusion validation.
+      const aroundRes = JSON.parse(
+        byName("memory_read").handler(
+          { session_id: "conv:ca1", around_seq: 4, before: 2, after: 1 },
+          ctx,
+        ) as string,
+      ) as { anchorSeq?: number; events: { seq: number }[] };
+      expect(aroundRes.anchorSeq).toBe(4);
+      expect(aroundRes.events.map((e) => e.seq)).toEqual([2, 3, 4, 5]);
+
+      const conflict1 = byName("memory_read").handler(
+        { session_id: "conv:ca1", around_seq: 4, from_seq: 1 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(conflict1.isError).toBe(true);
+      const conflict2 = byName("memory_read").handler(
+        { session_id: "conv:ca1", event_id: 1 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(conflict2.isError).toBe(true);
+      const conflict3 = byName("memory_read").handler(
+        { session_id: "conv:ca1", before: 2 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(conflict3.isError).toBe(true);
+      const badBefore = byName("memory_read").handler(
+        { session_id: "conv:ca1", around_seq: 4, before: -1 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(badBefore.isError).toBe(true);
+      const badOffset = byName("memory_read").handler(
+        { event_id: 1, offset: -5 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(badOffset.isError).toBe(true);
+      const badLimit = byName("memory_read").handler(
+        { event_id: 1, limit: 0 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(badLimit.isError).toBe(true);
+
+      // Engine-level sourceSQL single-statement validation & new v_events columns.
+      const literalSemicolon = store.queryReadOnly(
+        ["project-pa"],
+        "SELECT 'a; b' AS lit, file_path, is_error, has_full_text FROM v_events WHERE file_path IS NOT NULL -- ; trailing comment",
+      );
+      expect(literalSemicolon.rows).toHaveLength(3);
+      expect(literalSemicolon.rows[0]?.lit).toBe("a; b");
+
+      const singleWithSemicolon = store.queryReadOnly(
+        ["project-pa"],
+        "SELECT COUNT(*) AS n FROM v_events WHERE is_error = 1;",
+      );
+      expect(singleWithSemicolon.rows[0]?.n).toBe(3);
+
+      expect(() =>
+        store.queryReadOnly(
+          ["project-pa"],
+          "SELECT 1 FROM v_events; SELECT 2 FROM v_events",
+        ),
+      ).toThrow(/single SELECT/iu);
+      expect(() =>
+        store.queryReadOnly(["project-pa"], "SELECT 1 FROM v_events;;"),
+      ).toThrow(/single SELECT/iu);
+      expect(() =>
+        store.queryReadOnly(
+          ["project-pa"],
+          "SELECT 1 FROM v_events; /* unclosed trailing comment",
+        ),
+      ).toThrow(/single SELECT/iu);
+    } finally {
+      store.close();
+      hostDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Yuki Host SQLite Memory Log Plugin integration", () => {
@@ -1026,6 +1633,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       });
 
       expect(world.ops()).toContain("conversations.searchMemory");
+      expect(world.ops()).toContain("conversations.readMemoryEvents");
       expect(world.ops()).toContain("conversations.listMemoryCache");
       expect(world.ops()).toContain("conversations.setMemoryCache");
       expect(world.ops()).toContain("conversations.invalidateMemoryCache");
@@ -1125,6 +1733,49 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           { conversationId: chatA },
         );
         expect(cached.entries.some((e) => e.id === entry.id)).toBe(true);
+
+        // Read L0 source evidence via conversations.readMemoryEvents within authorized scope only
+        const sourceId = searchA.hits[0]?.eventId ?? 1;
+        const ownEvidence = await world.call<
+          ConversationResults["readMemoryEvents"]
+        >("conversations", "readMemoryEvents", {
+          conversationId: chatA,
+          eventIds: [sourceId],
+          offset: 0,
+          limit: 500,
+        });
+        expect(ownEvidence.events).toHaveLength(1);
+        expect(ownEvidence.events[0]?.eventId).toBe(sourceId);
+        expect(ownEvidence.events[0]?.text).toContain("复现内存泄漏");
+
+        const crossEvidence = await world.call<
+          ConversationResults["readMemoryEvents"]
+        >("conversations", "readMemoryEvents", {
+          conversationId: chatB,
+          eventIds: [sourceId],
+        });
+        expect(crossEvidence.events).toEqual([]);
+
+        await expect(
+          world.call("conversations", "readMemoryEvents", {
+            conversationId: chatA,
+            eventIds: [],
+          }),
+        ).rejects.toThrow(/1 and 5 valid memory events/iu);
+        await expect(
+          world.call("conversations", "readMemoryEvents", {
+            conversationId: chatA,
+            eventIds: [sourceId],
+            offset: -1,
+          }),
+        ).rejects.toThrow(/valid memory offset/iu);
+        await expect(
+          world.call("conversations", "readMemoryEvents", {
+            conversationId: chatA,
+            eventIds: [sourceId],
+            limit: 0,
+          }),
+        ).rejects.toThrow(/valid memory limit/iu);
 
         // Starting a fresh turn on a new session in Project A injects L0 hot cache zero-hop
         await world.call("conversations", "resetContext", {
@@ -1689,6 +2340,180 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       await world.stop();
       rmSync(dirA, { recursive: true, force: true });
       rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("does not expose session tools or prompt notes while an async plugin activate() is pending", async () => {
+    const dir = tempDir("yuki-plugin-half-active-");
+    try {
+      const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
+      const gate = Promise.withResolvers<void>();
+      manager.register({
+        manifest: {
+          id: "test.async-half",
+          name: "Async Half",
+          version: "1.0.0",
+          description: "Registers providers before awaiting activation",
+          capabilities: ["mcp:tools", "prompt:note"],
+        },
+        async activate(ctx) {
+          ctx.registerSessionTools(() => [
+            {
+              name: "half_tool",
+              description: "should stay hidden until enabled",
+              inputSchema: { type: "object", properties: {} },
+              handler: () => "ok",
+            },
+          ]);
+          ctx.registerPromptNote(() => "half-active-note");
+          await gate.promise;
+        },
+      });
+
+      const enabling = manager.enable("test.async-half");
+      // Let activate() execute up to `await gate.promise`.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(manager.isEnabled("test.async-half")).toBe(false);
+      expect(
+        manager.sessionTools({ agentId: "a1", conversationId: "c1" }),
+      ).toEqual([]);
+      expect(
+        await manager.promptNotes(
+          { scopes: [PERSONAL], writeScope: PERSONAL, role: "global_leader" },
+          "q",
+        ),
+      ).toEqual([]);
+
+      gate.resolve();
+      await enabling;
+      expect(manager.isEnabled("test.async-half")).toBe(true);
+      expect(
+        manager.sessionTools({ agentId: "a1", conversationId: "c1" }),
+      ).toHaveLength(1);
+      expect(
+        await manager.promptNotes(
+          { scopes: [PERSONAL], writeScope: PERSONAL, role: "global_leader" },
+          "q",
+        ),
+      ).toEqual(["half-active-note"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects stale refineSession output when newer events sync during await refine", async () => {
+    const dir = tempDir("yuki-memory-refine-race-");
+    const hostPath = join(dir, "host.db");
+    const hostDb = new DatabaseSync(hostPath);
+    try {
+      hostDb.exec(`
+        CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, workspace_task_id TEXT, name TEXT NOT NULL DEFAULT '', main INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE message (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'done', created_at INTEGER NOT NULL);
+        CREATE TABLE session (id TEXT PRIMARY KEY, purpose TEXT NOT NULL, conversation_id TEXT, task_id TEXT);
+        CREATE TABLE session_entry (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE task_activity (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, body TEXT, created_at INTEGER NOT NULL);
+      `);
+      hostDb
+        .prepare(
+          "INSERT INTO project (id, kind, archived) VALUES ('p1', 'project', 0)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          "INSERT INTO conversation VALUES ('c1', 'p1', NULL, NULL, 'Chat 1', 0, 0, NULL, 100, 100)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          "INSERT INTO message VALUES ('m1', 'c1', 1, 'message', 'user', 'first event', '{}', 'done', 100)",
+        )
+        .run();
+
+      const refineGate = Promise.withResolvers<string | null>();
+      const plugin = new MemoryLogPlugin({
+        dataDir: dir,
+        hostDb,
+        warn: () => {},
+        resolvers: {
+          conversationScope: () => projectScope("p1"),
+          taskScope: () => projectScope("p1"),
+        },
+        refine: () => refineGate.promise,
+      });
+      const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
+      manager.register(plugin);
+      await manager.enable(MEMORY_LOG_PLUGIN_ID);
+
+      const refining = plugin.refineSession("conv:c1");
+      // New event arrives and syncs while refine() is in flight.
+      hostDb
+        .prepare(
+          "INSERT INTO message VALUES ('m2', 'c1', 2, 'message', 'user', 'second event', '{}', 'done', 200)",
+        )
+        .run();
+      plugin.sync();
+
+      refineGate.resolve("stale summary covering only seq 1");
+      expect(await refining).toBe(false);
+
+      const index = plugin.store().listSessionIndex([projectScope("p1")])[0];
+      assert.isDefined(index);
+      expect(index.endSeq).toBe(2);
+      expect(index.source).toBe("auto");
+      expect(index.summary).not.toContain("stale summary");
+      await manager.stop();
+    } finally {
+      hostDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("converges plugin activation state across rapid OFF->ON->OFF and ON->OFF->ON toggles", async () => {
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
+    });
+    try {
+      const { memory, plugins } = world.host.product;
+      // OFF -> ON -> OFF synchronously
+      memory.configure({ enabled: false, provider: "sqlite" });
+      await until(
+        () => !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID),
+        "plugin initially disabled",
+      );
+      memory.configure({ enabled: true, provider: "sqlite" });
+      memory.configure({ enabled: false, provider: "sqlite" });
+      await until(
+        () =>
+          !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) && !memory.view().enabled,
+        "OFF->ON->OFF converges to disabled",
+      );
+      // Let any queued microtasks drain and confirm no late inversion.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(false);
+
+      // ON -> OFF -> ON synchronously
+      memory.configure({ enabled: true, provider: "sqlite" });
+      await until(
+        () => plugins.isEnabled(MEMORY_LOG_PLUGIN_ID),
+        "plugin enabled",
+      );
+      memory.configure({ enabled: false, provider: "sqlite" });
+      memory.configure({ enabled: true, provider: "sqlite" });
+      await until(
+        () => plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) && memory.view().enabled,
+        "ON->OFF->ON converges to enabled",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(true);
+    } finally {
+      await world.stop();
     }
   });
 });

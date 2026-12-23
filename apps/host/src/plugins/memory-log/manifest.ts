@@ -15,4 +15,6 @@ export const MEMORY_LOG_MANIFEST: HostPluginManifest = {
     "prompt:note",
     "wire:ops",
   ],
+  toggleable: false,
+  managedBy: "memory",
 };

@@ -585,51 +585,65 @@ export function createRemoteSchedules(
         `Unknown schedule ${scheduleId}`,
       );
     }
+    const manual = trigger === "manual";
+    if (!manual && spec.status !== "active") {
+      throw new Refused(
+        ErrorCode.bad_request,
+        `Schedule ${scheduleId} is not active (${spec.status})`,
+      );
+    }
     const runId = randomUUID();
     const startedAt = now();
-    const manual = trigger === "manual";
+    let cleanupPath: string | null = null;
 
     runningIds.add(scheduleId);
-
-    // Advance nextRunAt immediately on scheduled claim to prevent overlapping ticks.
-    let nextAfterClaim: number | null = spec.nextRunAt;
-    if (!manual) {
-      nextAfterClaim =
-        spec.maxRuns !== null && spec.runCount + 1 >= spec.maxRuns
-          ? null
-          : advanceCronRunPast(
-              spec.cron,
-              spec.timezone,
-              computeNextCronRunAt(spec.cron, spec.timezone, scheduledFor) ??
-                startedAt,
-              startedAt,
-            );
-      schedules.set(scheduleId, { ...spec, nextRunAt: nextAfterClaim });
-    }
-
-    const runningRun: RemoteScheduleRun = {
-      id: runId,
-      scheduleId,
-      trigger,
-      scheduledFor,
-      startedAt,
-      finishedAt: null,
-      status: "running",
-      runtimeId: spec.runtimeId,
-      cwd: spec.cwd,
-      nativeSessionId: null,
-      output: null,
-      error: null,
-      targetGone: false,
-      nextRunAt: schedules.get(scheduleId)?.nextRunAt ?? null,
-      scheduleStatus: schedules.get(scheduleId)?.status ?? spec.status,
-      runCount: spec.runCount,
-    };
-    pendingRuns.set(runId, runningRun);
-    await persist();
-
-    let cleanupPath: string | null = null;
     try {
+      // Advance nextRunAt immediately on scheduled claim to prevent overlapping ticks.
+      let nextAfterClaim: number | null = spec.nextRunAt;
+      let claimedSpec: RemoteScheduleSpec | null = null;
+      if (!manual) {
+        nextAfterClaim =
+          spec.maxRuns !== null && spec.runCount + 1 >= spec.maxRuns
+            ? null
+            : advanceCronRunPast(
+                spec.cron,
+                spec.timezone,
+                computeNextCronRunAt(spec.cron, spec.timezone, scheduledFor) ??
+                  startedAt,
+                startedAt,
+              );
+        claimedSpec = { ...spec, nextRunAt: nextAfterClaim };
+        schedules.set(scheduleId, claimedSpec);
+      }
+
+      const runningRun: RemoteScheduleRun = {
+        id: runId,
+        scheduleId,
+        trigger,
+        scheduledFor,
+        startedAt,
+        finishedAt: null,
+        status: "running",
+        runtimeId: spec.runtimeId,
+        cwd: spec.cwd,
+        nativeSessionId: null,
+        output: null,
+        error: null,
+        targetGone: false,
+        nextRunAt: schedules.get(scheduleId)?.nextRunAt ?? null,
+        scheduleStatus: schedules.get(scheduleId)?.status ?? spec.status,
+        runCount: spec.runCount,
+      };
+      pendingRuns.set(runId, runningRun);
+      try {
+        await persist();
+      } catch (error) {
+        pendingRuns.delete(runId);
+        if (claimedSpec !== null && schedules.get(scheduleId) === claimedSpec) {
+          schedules.set(scheduleId, spec);
+        }
+        throw error;
+      }
       const finalizeOutcome = async (outcome: {
         effectiveCwd: string;
         output: string | null;
@@ -794,6 +808,58 @@ export function createRemoteSchedules(
     }
   };
 
+  const mergeIncomingSpec = (
+    existing: RemoteScheduleSpec | undefined,
+    spec: RemoteScheduleSpec,
+  ): RemoteScheduleSpec => {
+    if (!existing) return spec;
+    const runCount = Math.max(existing.runCount, spec.runCount);
+    if (spec.status !== "active") {
+      return { ...spec, runCount };
+    }
+    const sameCadence =
+      existing.cron === spec.cron && existing.timezone === spec.timezone;
+    // Never reactivate past maxRuns when the remote has already executed up to the limit.
+    if (spec.maxRuns !== null && runCount >= spec.maxRuns) {
+      return {
+        ...spec,
+        runCount,
+        status: "completed",
+        nextRunAt: null,
+        updatedAt: Math.max(existing.updatedAt, spec.updatedAt),
+      };
+    }
+    const reopened =
+      existing.status === "completed" &&
+      (!sameCadence ||
+        (existing.maxRuns !== null &&
+          (spec.maxRuns === null || spec.maxRuns > existing.maxRuns)));
+    // Preserve remote progress if the remote already ran ahead while the host was offline/stale.
+    if (
+      existing.updatedAt > spec.updatedAt &&
+      existing.runCount > spec.runCount &&
+      !reopened
+    ) {
+      return {
+        ...spec,
+        runCount,
+        status: existing.status,
+        nextRunAt:
+          existing.status === "active" && !sameCadence
+            ? spec.nextRunAt
+            : existing.nextRunAt,
+        updatedAt: existing.updatedAt,
+      };
+    }
+    return {
+      ...spec,
+      runCount,
+      ...(runningIds.has(spec.id) && sameCadence
+        ? { nextRunAt: existing.nextRunAt }
+        : {}),
+    };
+  };
+
   return {
     async init() {
       await recoverOnStartup();
@@ -804,33 +870,7 @@ export function createRemoteSchedules(
       for (const raw of incoming) {
         const spec = parseSpec(raw);
         seen.add(spec.id);
-        const existing = schedules.get(spec.id);
-        // Preserve remote progress if the remote already ran while the host was offline,
-        // and preserve claimed nextRunAt while a run is currently executing.
-        if (
-          existing &&
-          existing.updatedAt > spec.updatedAt &&
-          existing.runCount > spec.runCount &&
-          spec.status === "active"
-        ) {
-          schedules.set(spec.id, {
-            ...spec,
-            runCount: Math.max(existing.runCount, spec.runCount),
-            status: existing.status,
-            nextRunAt: existing.nextRunAt,
-            updatedAt: existing.updatedAt,
-          });
-        } else if (existing) {
-          schedules.set(spec.id, {
-            ...spec,
-            runCount: Math.max(existing.runCount, spec.runCount),
-            ...(runningIds.has(spec.id) && spec.status === "active"
-              ? { nextRunAt: existing.nextRunAt }
-              : {}),
-          });
-        } else {
-          schedules.set(spec.id, spec);
-        }
+        schedules.set(spec.id, mergeIncomingSpec(schedules.get(spec.id), spec));
       }
       for (const id of [...schedules.keys()]) {
         if (!seen.has(id)) schedules.delete(id);
@@ -841,7 +881,7 @@ export function createRemoteSchedules(
 
     async upsert(raw) {
       const spec = parseSpec(raw);
-      schedules.set(spec.id, spec);
+      schedules.set(spec.id, mergeIncomingSpec(schedules.get(spec.id), spec));
       await persist();
       return { synced: true };
     },
@@ -899,8 +939,11 @@ export function createRemoteSchedules(
 
     async tick(nowMs) {
       if (stopped) return;
-      for (const spec of [...schedules.values()]) {
-        if (spec.status !== "active" || spec.nextRunAt === null) continue;
+      for (const id of [...schedules.keys()]) {
+        if (stopped) return;
+        const spec = schedules.get(id);
+        if (!spec || spec.status !== "active" || spec.nextRunAt === null)
+          continue;
         if (runningIds.has(spec.id)) continue;
         if (spec.maxRuns !== null && spec.runCount >= spec.maxRuns) {
           schedules.set(spec.id, {

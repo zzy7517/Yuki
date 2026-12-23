@@ -1,8 +1,9 @@
+import type { light } from "./theme";
 import { Image, View } from "nsh";
 import { logoSource } from "./model-logos";
 import { runtimeLogo } from "./runtime-logos";
 import { colors } from "./theme";
-import { avatar } from "./tokens";
+import { avatar, opacity } from "./tokens";
 
 /** Whether this runtime has a bundled brand mark. Names and models are not used to guess. */
 export function runtimeHasMark(runtime: string): boolean {
@@ -55,13 +56,17 @@ export function codexLeaderCaption(agent: {
 export function RuntimeMark(props: {
   runtime: string;
   size?: number;
+  monochrome?: boolean;
+  tone?: keyof typeof light;
   testID?: string;
 }) {
   const c = colors();
   const size = () => props.size ?? avatar.sm;
   const src = () => {
     const mark = runtimeLogo(props.runtime, props.runtime);
-    return mark === undefined ? undefined : logoSource(mark, c().ink);
+    if (mark === undefined) return undefined;
+    const tint = c()[props.tone ?? (props.monochrome ? "faint" : "ink")];
+    return logoSource(mark, tint, { monochrome: props.monochrome });
   };
   // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
   const markSide = () => Math.max(1, Math.round(size() * 0.875));
@@ -77,6 +82,7 @@ export function RuntimeMark(props: {
             flexShrink: 0,
             alignItems: "center",
             justifyContent: "center",
+            opacity: props.monochrome ? opacity.muted : 1,
           }}
         >
           <Image

@@ -1,6 +1,8 @@
 import { ActionItem, ActionMenu } from "../../ui";
 import { ForkReply } from "./native-actions";
 import type {
+  ArtifactDetail,
+  ArtifactSummary,
   AttachmentView,
   BoardTaskView,
   CaptainOperationView,
@@ -25,9 +27,13 @@ import {
 import {
   askOf,
   captainProposalOf,
+  isArtifactKind,
   isPictureType,
+  messageArtifactsOf,
   runBlocks,
   runFromOf,
+  stateTargets,
+  type MessageArtifactRef,
 } from "@yuki/client-contracts";
 import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
 import { mentionLabel } from "@yuki/client-contracts/composer-target";
@@ -76,7 +82,7 @@ import {
 import { uiText } from "../../i18n";
 import { clock, follow, useHost } from "../../services/host";
 import { PictureModes } from "../../services/picture-mode";
-import { problemReason } from "../../services/problem-text";
+import { problemReason, problemText } from "../../services/problem-text";
 import { Card, Disclosure, Popover, WarningLine } from "../../ui";
 import { subtasksOf, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
@@ -103,6 +109,8 @@ import { runInView } from "./run/run-timing";
 import { callsLine } from "./run/tool-line";
 import { draftTitle } from "./task-draft-detail";
 import { Widget, widgetFrom } from "./widgets/widget";
+import { ArtifactCard } from "./artifact-card";
+import type { OpenArtifactInput } from "../../services/artifacts";
 
 /** Every block of a reply (process, text, widget, question, time)
  * sits this far from the next, on every screen size. */
@@ -847,6 +855,7 @@ export function Message(props: {
   readOnly?: boolean;
   members: MemberView[];
   onWidgetDraft: (text: string) => void;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   /** The reader selected part of the reply's text (`""`: nothing); `reply` is
    * the view around that text. */
   onSelectionChange?: (
@@ -1060,6 +1069,98 @@ export function Message(props: {
       const widget = widgetFrom(step);
       return widget ? [widget] : [];
     });
+  const artifacts = (): MessageArtifactRef[] => messageArtifactsOf(item().data);
+  const liveArtifacts = () =>
+    host.section<ArtifactSummary[]>("artifacts", "list");
+  const isArtifactDeleted = (artifactId: string): boolean => {
+    const subscribedMeta = host.section<ArtifactDetail | null>(
+      stateTargets.artifact(artifactId),
+      "meta",
+    );
+    if (subscribedMeta === null) return true;
+    if (subscribedMeta !== undefined && subscribedMeta.archivedAt !== null) {
+      return true;
+    }
+    const liveList = liveArtifacts();
+    if (liveList !== undefined && liveList.length < 200) {
+      return !liveList.some(
+        (entry) => entry.id === artifactId && entry.archivedAt === null,
+      );
+    }
+    return false;
+  };
+  const savingMessageArtifact = signal(false);
+  async function saveReplyAsArtifact() {
+    const text = answer()?.trim();
+    if (
+      savingMessageArtifact() ||
+      !text ||
+      !host.can("artifacts.createFromMessage")
+    ) {
+      return;
+    }
+    savingMessageArtifact.set(true);
+    try {
+      const result = await host.call("artifacts", "createFromMessage", {
+        conversationId: item().conversationId,
+        messageId: item().id,
+        content: text,
+      });
+      showToast({
+        title: uiText("artifactSavedFromWidget"),
+        action: props.onOpenArtifact
+          ? {
+              label: uiText("artifactOpen"),
+              onPress: () =>
+                props.onOpenArtifact?.({
+                  artifactId: result.artifact.id,
+                  title: result.artifact.title,
+                  kind: result.artifact.kind,
+                  version: result.version.version,
+                  mode: "preview",
+                }),
+            }
+          : undefined,
+      });
+    } catch (error) {
+      showToast({
+        title: uiText("artifactSaveFailed"),
+        body: problemText(error),
+        tone: "red",
+      });
+    } finally {
+      savingMessageArtifact.set(false);
+    }
+  }
+  const streamingArtifacts = (): MessageArtifactRef[] =>
+    content()
+      .steps.filter(
+        (step): step is Extract<RunBlock, { type: "tool" }> =>
+          step.type === "tool" &&
+          step.name === "write_artifact" &&
+          step.status === "running",
+      )
+      .map((step) => {
+        const input = (step.input ?? {}) as Record<string, unknown>;
+        return {
+          artifactId:
+            typeof input.artifact_id === "string" && input.artifact_id.trim()
+              ? input.artifact_id
+              : step.id,
+          title:
+            typeof input.title === "string" && input.title.trim()
+              ? input.title
+              : uiText("artifacts"),
+          kind: isArtifactKind(input.kind) ? input.kind : "markdown",
+          version:
+            typeof input.expected_version === "number"
+              ? input.expected_version + 1
+              : 1,
+          filename: typeof input.filename === "string" ? input.filename : "",
+          size: typeof input.content === "string" ? input.content.length : 0,
+          summary: typeof input.summary === "string" ? input.summary : "",
+        };
+      });
   const asked = () =>
     item().status === "waiting_for_input" ? askOf(item().data) : undefined;
   const question = () =>
@@ -1993,6 +2094,30 @@ export function Message(props: {
                 })
               }
             />
+            <If
+              when={
+                !props.readOnly &&
+                item().author === "agent" &&
+                item().status === "done" &&
+                Boolean(answer()?.trim()) &&
+                host.can("artifacts.createFromMessage")
+              }
+            >
+              <Button
+                label={uiText("artifactSaveMessage")}
+                icon="artifact"
+                iconOnly
+                iconTestID={`save-message-artifact-${item().id}`}
+                tooltip={uiText("artifactSaveMessage")}
+                tone="ghost"
+                size={control.sm}
+                iconSize={icon.sm}
+                labelTone="muted"
+                busy={savingMessageArtifact()}
+                disabled={savingMessageArtifact()}
+                onPress={() => void saveReplyAsArtifact()}
+              />
+            </If>
             <If when={Boolean(props.onOpenFileInCenter)}>
               {() => {
                 const refs = () =>
@@ -2115,7 +2240,31 @@ export function Message(props: {
         </If>
         <Each of={widgets()} key={(widget) => widget.id}>
           {(widget) => (
-            <Widget value={widget()} onDraft={props.onWidgetDraft} />
+            <Widget
+              value={widget()}
+              conversationId={item().conversationId}
+              messageId={item().id}
+              onDraft={props.onWidgetDraft}
+              onOpenArtifact={props.onOpenArtifact}
+            />
+          )}
+        </Each>
+        <Each
+          of={streamingArtifacts()}
+          key={(entry) => `stream:${entry.artifactId}:${entry.version}`}
+        >
+          {(entry) => <ArtifactCard artifact={entry()} streaming />}
+        </Each>
+        <Each
+          of={artifacts()}
+          key={(entry) => `${entry.artifactId}:${entry.version}`}
+        >
+          {(entry) => (
+            <ArtifactCard
+              artifact={entry()}
+              deleted={isArtifactDeleted(entry().artifactId)}
+              onOpen={props.onOpenArtifact}
+            />
           )}
         </Each>
         <If when={asked()}>

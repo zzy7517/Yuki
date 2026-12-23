@@ -16,11 +16,24 @@
  * part that can be tested without a browser.
  */
 
+import type { ArtifactKind } from "./artifacts";
+
 export interface MenuMember {
   id: string;
   name: string;
   /** Answering right now; the row says so instead of pretending it is free. */
   busy: boolean;
+}
+
+/** An artifact the `@` menu can complete to. */
+export interface MenuArtifact {
+  id: string;
+  title: string;
+  kind: ArtifactKind;
+  version: number;
+  filename: string;
+  projectId: string | null;
+  updatedAt: number;
 }
 
 export type MenuItem =
@@ -32,6 +45,14 @@ export type MenuItem =
       memberId: string;
     }
   | { kind: "file"; value: string; label: string }
+  | {
+      kind: "artifact";
+      value: string;
+      label: string;
+      artifactId: string;
+      artifactKind: ArtifactKind;
+      version: number;
+    }
   | {
       kind: "task";
       value: string;
@@ -63,6 +84,7 @@ export interface MenuState {
 /** How many rows each source may contribute: enough to choose from, short enough to read. */
 const MAX_MEMBERS = 8;
 const MAX_FILES = 8;
+const MAX_ARTIFACTS = 6;
 const MAX_TASKS = 8;
 
 /**
@@ -134,6 +156,8 @@ export function buildMenu(input: {
   text: string;
   members: readonly MenuMember[];
   files: readonly string[];
+  /** Artifacts available to `@` reference. */
+  artifacts?: readonly MenuArtifact[] | undefined;
   /** The board, for `#`. */
   tasks: readonly MenuTask[];
   /** The group the composer is writing in: its tasks are the ones in reach, so they come first. */
@@ -168,7 +192,43 @@ export function buildMenu(input: {
         value: `@${entry.file} `,
         label: entry.file,
       }));
-    const items = [...members, ...files];
+    const isArtifactPrefix =
+      query.startsWith("artifact:") ||
+      query.startsWith("art:") ||
+      (query.length >= 2 && "artifact:".startsWith(query));
+    const artifactQuery = query.startsWith("artifact:")
+      ? query.slice("artifact:".length)
+      : query.startsWith("art:")
+        ? query.slice("art:".length)
+        : isArtifactPrefix
+          ? ""
+          : query;
+    const artifacts: MenuItem[] = (input.artifacts ?? [])
+      .map((artifact) => ({
+        artifact,
+        score: Math.max(
+          fuzzyScore(artifactQuery, artifact.title),
+          fuzzyScore(artifactQuery, artifact.filename),
+          fuzzyScore(artifactQuery, artifact.id),
+        ),
+      }))
+      .filter((entry) => entry.score >= 0)
+      .sort(
+        (a, b) =>
+          b.score - a.score || b.artifact.updatedAt - a.artifact.updatedAt,
+      )
+      .slice(0, MAX_ARTIFACTS)
+      .map(({ artifact }) => ({
+        kind: "artifact" as const,
+        value: `@artifact:${artifact.id} `,
+        label: artifact.title,
+        artifactId: artifact.id,
+        artifactKind: artifact.kind,
+        version: artifact.version,
+      }));
+    const items = isArtifactPrefix
+      ? [...artifacts, ...members, ...files]
+      : [...members, ...files, ...artifacts];
     return items.length === 0
       ? null
       : { kind: "at", query: mention.query, start: mention.start, items };

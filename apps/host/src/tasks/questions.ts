@@ -219,6 +219,8 @@ export class TaskQuestions {
    * cannot say that the inbox moved (`#reconsider`).
    */
   readonly #pending: Set<string>;
+  /** Question ids mid-`ask()` before `board.update({ status: "blocked" })` has landed. */
+  readonly #asking = new Set<string>();
 
   constructor(deps: TaskQuestionDeps) {
     this.#deps = deps;
@@ -314,6 +316,7 @@ export class TaskQuestions {
       now,
     );
     this.#pending.add(task.id);
+    this.#asking.add(id);
     const actor: TaskActor = { kind: "agent", agentId: input.agentId };
     try {
       // In the executor's own words on the timeline, and not handed back to it: it is the one
@@ -324,6 +327,35 @@ export class TaskQuestions {
         actor,
         { deliver: false, data: taskQuestionData() },
       );
+      const current = this.#row(id);
+      if (current === undefined) {
+        this.#pending.delete(task.id);
+        throw new Error(`no such task: ${task.id}`);
+      }
+      if (current.status !== "pending") return viewOf(current);
+      const latest = board.find(task.id);
+      if (
+        latest === undefined ||
+        finished(latest.status) ||
+        (latest.archivedAt !== null && latest.archivedAt !== undefined) ||
+        board.isPlan(latest.id) ||
+        (latest.status !== task.status && latest.status !== "blocked")
+      ) {
+        this.cancelPendingOf(
+          task.id,
+          latest === undefined
+            ? "the task was deleted"
+            : board.isPlan(latest.id)
+              ? "the task now has subtasks"
+              : latest.archivedAt !== null && latest.archivedAt !== undefined
+                ? "the task was archived"
+                : `the task moved to ${latest.status}`,
+        );
+        const cancelled = this.#row(id);
+        if (cancelled === undefined)
+          throw new Error(`no such task: ${task.id}`);
+        return viewOf(cancelled);
+      }
       board.update(task.id, { status: "blocked" }, actor);
     } catch (error) {
       this.cancelPendingOf(
@@ -331,10 +363,18 @@ export class TaskQuestions {
         "the question could not be put on the task",
       );
       throw error;
+    } finally {
+      this.#asking.delete(id);
     }
+    const after = this.#row(id);
+    if (after === undefined) {
+      this.#pending.delete(task.id);
+      throw new Error(`no such task: ${task.id}`);
+    }
+    if (after.status !== "pending") return viewOf(after);
     runner.asked(input.runId);
     this.#changed(task.id);
-    return viewOf(this.#row(id)!);
+    return viewOf(after);
   }
 
   /**
@@ -506,6 +546,14 @@ export class TaskQuestions {
     }
     if (task.archivedAt !== null && task.archivedAt !== undefined) {
       this.cancelPendingOf(taskId, "the task was archived");
+      return;
+    }
+    if (this.#deps.board.isPlan(taskId)) {
+      this.cancelPendingOf(taskId, "the task now has subtasks");
+      return;
+    }
+    if (!this.#asking.has(pending.id) && task.status !== "blocked") {
+      this.cancelPendingOf(taskId, `the task moved to ${task.status}`);
       return;
     }
     // Old events can still name a different agent. Only messages for the executor answer a question.

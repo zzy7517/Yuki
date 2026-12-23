@@ -569,6 +569,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
     .catch((error: unknown) =>
       warn(`[attachments] could not sweep the drafts: ${messageOf(error)}`),
     );
+  void product.artifacts
+    .sweep()
+    .catch((error: unknown) =>
+      warn(
+        `[artifacts] could not sweep expired artifacts: ${messageOf(error)}`,
+      ),
+    );
 
   // The catalog's router, before the port: a session opened after this is given the servers
   // ticked for its agent. A failure here is the host not coming up.
@@ -625,6 +632,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
     upgradeStatus: () => upgrade.status(),
     // The files messages carry are served by the module that keeps them (`attachments.ts`).
     attachments: { read: (id) => product.attachments.read(id) },
+    artifacts: {
+      readFile: (id, version) => product.artifacts.readFile(id, version),
+    },
+    allowedOrigin: access.allowedOrigin,
   });
   let pipe: PipeServer;
   try {

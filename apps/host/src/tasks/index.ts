@@ -60,6 +60,8 @@ import { type Agents, type AgentSnapshot, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
 import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
+import type { Artifacts } from "../artifacts";
+import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
 import type { Engine } from "../conversations/engine";
 import { describeConversation } from "../conversations/scope";
 import type { ConversationDrafts } from "../conversations/drafts";
@@ -118,8 +120,12 @@ import {
 } from "./conversation-tools";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
-import { TaskWorkspace, type Owner } from "./task-workspace";
 import { TaskBrowsers, type TaskBrowsersDeps } from "./browser";
+import {
+  TaskWorkspace,
+  type BoundCheckout,
+  type Owner,
+} from "./task-workspace";
 import { TaskTerminals } from "./terminal";
 import { registerBrowserOps } from "../pipe/browser-ops";
 import { serveBrowserMcpTools } from "../mcp/browser";
@@ -394,6 +400,18 @@ interface TasksDeps {
   agents: Agents;
   /** The files a comment carries (`attachments.ts`): claimed by the board, told by the runner. */
   attachments: Attachments;
+  /** Persistent artifacts store, projected into `BoardTaskDetail.artifacts` and exposed via MCP tools. */
+  artifacts?: Artifacts | undefined;
+  /** Push binary/image artifact bytes to an SSH remote machine's cache directory. */
+  pushArtifactToRemote?:
+    | ((
+        machineId: string,
+        cacheFilename: string,
+        bytes: Buffer,
+      ) => Promise<string | undefined>)
+    | undefined;
+  /** Notify conversation subscribers when a reply gains `data.artifacts`. */
+  conversationChanged?: ((conversationId: string) => void) | undefined;
   projects: Pick<
     Projects,
     | "get"
@@ -404,7 +422,7 @@ interface TasksDeps {
     | "touchMachineUsed"
     | "checkoutsOnMachine"
   >;
-  conversations: Pick<Conversations, "get" | "participants">;
+  conversations: Pick<Conversations, "get" | "participants" | "taskChatId">;
   /** The drafts an agent proposes, and what becomes of them (`drafts.ts`). */
   drafts: TaskDrafts;
   /**
@@ -610,6 +628,7 @@ export class Tasks {
       conversations: deps.conversations,
       agents: deps.agents,
       attachments: deps.attachments,
+      artifacts: deps.artifacts,
       projects: deps.projects,
       primaryMachineId: deps.primary.id,
       // Whoever is to work in a project is to run on the machine it is on (`#executorOn`).
@@ -735,6 +754,7 @@ export class Tasks {
       conversations: deps.conversations,
       sessions: deps.sessions,
       runtimeLabel: deps.runtimeLabel,
+      waitingForQuestion: (taskId) => this.#questions.waiting(taskId) !== null,
       isFreeChat: (id) => {
         const source = deps.conversations.get(id);
         if (
@@ -806,6 +826,11 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
       warn: deps.warn,
     });
+  }
+
+  /** Resolve a task or conversation workspace binding for artifact export or inspection. */
+  workspaceWhere(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
+    return this.#workspacePanel.where(owner, directoryId);
   }
 
   /**
@@ -1520,6 +1545,11 @@ export class Tasks {
       agents: this.#deps.agents,
       projects: this.#deps.projects,
       conversations: this.#deps.conversations,
+      timeline: this.#deps.engine.timeline,
+      artifacts: this.#deps.artifacts,
+      machineOf: this.#deps.machineOf,
+      pushArtifactToRemote: this.#deps.pushArtifactToRemote,
+      conversationChanged: this.#deps.conversationChanged,
       primary: this.#deps.primary,
       machineName: (machineId: string | null | undefined) =>
         this.#machineName(machineId),
@@ -1557,6 +1587,7 @@ export class Tasks {
             runner: this.#runner,
             questions: this.#questions,
             messageGuard: this.#messageGuard,
+            replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
             deliverToLeader: (input) => {
               const door = this.#deps.globalLeader?.();
               if (door === null || door === undefined)
@@ -1581,7 +1612,7 @@ export class Tasks {
       : conversationTools(
           {
             ...shared,
-            machineOf: this.#deps.machineOf,
+            runner: this.#runner,
             sessionLocator: {
               machineHome: (machineId) =>
                 this.#deps.store.value<string | null>(
@@ -1625,10 +1656,17 @@ export class Tasks {
             request: () => scope?.request() ?? null,
           },
         );
+    const builtInNames = new Set(tools.map((tool) => tool.name));
+    const pluginTools =
+      extra?.tools.filter((tool) => !builtInNames.has(tool.name)) ?? [];
     const allTools =
-      extra && extra.tools.length > 0 ? [...tools, ...extra.tools] : tools;
+      pluginTools.length > 0 ? [...tools, ...pluginTools] : tools;
     const instructionsParts = [
-      ...(taskId ? [] : [DISPATCH_INSTRUCTIONS]),
+      ...(taskId
+        ? this.#deps.artifacts !== undefined
+          ? [ARTIFACT_TOOLS_INSTRUCTIONS]
+          : []
+        : [DISPATCH_INSTRUCTIONS]),
       ...(extra?.instructions ? [extra.instructions] : []),
     ];
     return serveMcpTools({
@@ -2517,7 +2555,9 @@ export class Tasks {
               // A task starts in todo or backlog; the draft says which, and the user may say.
               status: landingStatus(
                 latest.data,
-                edits.status === "backlog" ? "backlog" : "todo",
+                edits.status === "backlog" || edits.status === "todo"
+                  ? edits.status
+                  : undefined,
               ),
               workspace,
               ...(latest.row.agentId === null

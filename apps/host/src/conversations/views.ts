@@ -4,6 +4,7 @@
  *
  */
 import {
+  isShowWidgetTool,
   taskMessageMeta,
   type ChatAbilities,
   type ConversationArgs,
@@ -54,6 +55,8 @@ function foldTaskProcess(row: MessageView) {
         "query",
         "glob",
         "url",
+        "title",
+        "artifact_id",
       ]) {
         if (typeof input?.[key] === "string")
           label[key] = input[key].slice(0, 120);
@@ -63,7 +66,7 @@ function foldTaskProcess(row: MessageView) {
         name,
         status,
         input: label,
-        ...(name === "show_widget" ? { details } : {}),
+        ...(isShowWidgetTool(name) ? { details } : {}),
       };
     });
 }

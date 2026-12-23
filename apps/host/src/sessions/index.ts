@@ -1728,11 +1728,13 @@ export class Live {
 
   #observeWork(event: Event): void {
     const observed = this.#work.see(event);
-    const change = this.nativeChildren.observe(observed, this.session.id);
-    if (change !== null) {
+    const changes = this.nativeChildren.observeAll(observed, this.session.id);
+    let summaryChanged = false;
+    for (const change of changes) {
       this.#onNativeChildChange?.(this, change);
-      if (change.summaryChanged) this.#onChange(this);
+      if (change.summaryChanged) summaryChanged = true;
     }
+    if (summaryChanged) this.#onChange(this);
   }
 
   #see(event: Event): void {
@@ -3933,33 +3935,65 @@ export class Sessions {
    * stays where it is. Names the sessions that were cleared.
    */
   async clearConversation(conversationId: string): Promise<string[]> {
+    const ids = this.#store
+      .all<{ id: string }>(
+        "SELECT id FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0",
+        conversationId,
+      )
+      .map((row) => row.id);
     const live = [...this.#live.values()].filter(
       (one) =>
         one.record.conversationId === conversationId &&
         one.record.purpose === "chat",
     );
+    for (const one of live) {
+      if (!ids.includes(one.record.id)) ids.push(one.record.id);
+    }
     await Promise.all(live.map((one) => this.#letGo(one)));
-    return this.retireIdleConversation(conversationId);
+    if (ids.length === 0) return [];
+    return this.retireIdleConversation(conversationId, ids);
   }
 
   /** Switch an idle project entry atomically. Shared project sessions survive. */
-  retireIdleConversation(conversationId: string): string[] {
-    const records = this.#store
-      .all<Row>(
-        `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0`,
-        conversationId,
-      )
-      .map(recordOf);
+  retireIdleConversation(
+    conversationId: string,
+    sessionIds?: readonly string[],
+  ): string[] {
+    if (sessionIds !== undefined && sessionIds.length === 0) return [];
+    const records = (
+      sessionIds === undefined
+        ? this.#store.all<Row>(
+            `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0`,
+            conversationId,
+          )
+        : this.#store.all<Row>(
+            `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0 AND id IN (${sessionIds.map(() => "?").join(", ")})`,
+            conversationId,
+            ...sessionIds,
+          )
+    ).map(recordOf);
+    const retiring = records.map((record) => record.id);
+    const placeholders = retiring.map(() => "?").join(", ");
     this.#store.transaction(() => {
-      this.#store.run(
-        "UPDATE session SET retired = 1, updated_at = ? WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0",
-        this.#now(),
-        conversationId,
-      );
-      this.#store.run(
-        "UPDATE participant SET session_id = NULL WHERE conversation_id = ?",
-        conversationId,
-      );
+      if (retiring.length > 0) {
+        this.#store.run(
+          `UPDATE session SET retired = 1, updated_at = ? WHERE id IN (${placeholders}) AND retired = 0`,
+          this.#now(),
+          ...retiring,
+        );
+      }
+      if (sessionIds === undefined) {
+        this.#store.run(
+          "UPDATE participant SET session_id = NULL WHERE conversation_id = ?",
+          conversationId,
+        );
+      } else if (retiring.length > 0) {
+        this.#store.run(
+          `UPDATE participant SET session_id = NULL WHERE conversation_id = ? AND session_id IN (${placeholders})`,
+          conversationId,
+          ...retiring,
+        );
+      }
     });
     for (const record of records) {
       const live = this.#live.get(record.id);
@@ -3967,7 +4001,7 @@ export class Sessions {
       this.#hide(record.id);
       this.#changed(record.id);
     }
-    return records.map((record) => record.id);
+    return retiring;
   }
 
   /**

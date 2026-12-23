@@ -241,7 +241,12 @@ function applyState(
       version: frame.version,
     };
   }
-  if (frame.patch === undefined || previous === undefined) return undefined;
+  if (
+    frame.patch === undefined ||
+    previous === undefined ||
+    previous.version <= 0
+  )
+    return undefined;
   const sections: Record<string, unknown> = {};
   for (const name of Object.keys(frame.patch.revisions)) {
     sections[name] =
@@ -320,19 +325,40 @@ export class Wire<Store extends WireStore = WireStore> {
   connect(): void {
     if (this.closed || this.socket !== undefined) return;
     this.greeted = false;
-    const socket: WireSocket = this.openSocket({
+    let socket: WireSocket | undefined;
+    let openedEarly = false;
+    let closedEarly = false;
+    const earlyMessages: string[] = [];
+    socket = this.openSocket({
       open: () => {
+        if (socket === undefined) {
+          openedEarly = true;
+          return;
+        }
         if (this.socket === socket) this.opened();
       },
       message: (text) => {
+        if (socket === undefined) {
+          earlyMessages.push(text);
+          return;
+        }
         if (this.socket === socket) this.receive(text);
       },
       close: () => {
+        if (socket === undefined) {
+          closedEarly = true;
+          return;
+        }
         if (this.socket === socket) this.lost();
       },
     });
     this.socket = socket;
     this.expect(socket);
+    if (openedEarly && this.socket === socket) this.opened();
+    for (const text of earlyMessages) {
+      if (this.socket === socket) this.receive(text);
+    }
+    if (closedEarly && this.socket === socket) this.lost();
   }
 
   /** Try again now instead of waiting out the pause. */
@@ -485,9 +511,12 @@ export class Wire<Store extends WireStore = WireStore> {
   }
 
   private receive(text: string): void {
-    // Anything at all is an answer: the connection is alive.
-    clearTimeout(this.deadline);
-    this.deadline = undefined;
+    // Once greeted, anything at all is an answer: the connection is alive.
+    // Before hello, keep the handshake deadline armed until a valid hello arrives.
+    if (this.greeted) {
+      clearTimeout(this.deadline);
+      this.deadline = undefined;
+    }
     let frame: unknown;
     try {
       frame = JSON.parse(text);
@@ -497,6 +526,8 @@ export class Wire<Store extends WireStore = WireStore> {
     if (!isServerFrame(frame)) return;
     switch (frame.type) {
       case "hello":
+        clearTimeout(this.deadline);
+        this.deadline = undefined;
         this.hello(frame);
         return;
       case "state":

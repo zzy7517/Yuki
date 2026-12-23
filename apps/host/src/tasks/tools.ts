@@ -54,7 +54,10 @@ import {
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
 import type { Agents } from "../agents";
-import type { Conversations } from "../conversations/store";
+import type { Artifacts } from "../artifacts";
+import { sessionArtifactTools } from "../artifacts/tools";
+import type { Conversations, Timeline } from "../conversations/store";
+import type { MachineOf } from "../machine-work";
 import { resolveAssignee } from "./assignee";
 import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
@@ -116,9 +119,29 @@ interface TaskReadingDeps {
 /** What the tools need: the board's rules, the runner's, and a name for an agent. */
 interface TaskToolDeps extends TaskReadingDeps {
   workerRuntime?: WorkerRuntime;
+  artifacts?: Artifacts | undefined;
+  machineOf?: MachineOf | undefined;
+  timeline?:
+    | Pick<Timeline, "get" | "setData" | "hasArtifactCitation">
+    | undefined;
+  pushArtifactToRemote?:
+    | ((
+        machineId: string,
+        cacheFilename: string,
+        bytes: Buffer,
+      ) => Promise<string | undefined>)
+    | undefined;
+  conversationChanged?: ((conversationId: string) => void) | undefined;
+  replyMessageOf?:
+    | ((agentId: string, conversationId: string) => string | undefined)
+    | undefined;
   projects?: DiscoveryProjects | undefined;
   agents?: Pick<Agents, "get" | "list" | "statuses"> | undefined;
-  conversations?: Pick<Conversations, "get"> | undefined;
+  conversations?:
+    | (Pick<Conversations, "get"> & {
+        taskChatId?: Conversations["taskChatId"] | undefined;
+      })
+    | undefined;
   primary?: { id: string; name: string } | undefined;
   machineName?: ((machineId: string | null | undefined) => string) | undefined;
   machineOnline?: ((machineId: string) => boolean) | undefined;
@@ -158,7 +181,7 @@ interface TaskToolDeps extends TaskReadingDeps {
     | "postMessage"
     | "whereTheyWork"
     | "isPlan"
-  >;
+  > & { recordArtifact?: TaskBoard["recordArtifact"] | undefined };
   runner: Pick<
     TaskRunner,
     "workingRunOf" | "requireGoing" | "submit" | "answer"
@@ -1521,6 +1544,17 @@ function runTools(
     proposal(true),
     ask,
     finish,
+    ...sessionArtifactTools(deps, {
+      role: "worker",
+      agentId: who.agentId,
+      taskId: who.taskId,
+      replyMessageOf: deps.replyMessageOf,
+      runId: () => runner.workingRunOf(who.taskId)?.id,
+      requireGoing: () => {
+        const run = workingRun();
+        runner.requireGoing(run, "the artifact was not written");
+      },
+    }),
   ];
 }
 
@@ -1558,6 +1592,12 @@ function reviewTools(
       memoryLogSession: deps.memoryLogSession,
     }),
     answer,
+    ...sessionArtifactTools(deps, {
+      role: "reviewer",
+      agentId: who.agentId,
+      taskId: who.taskId,
+      replyMessageOf: deps.replyMessageOf,
+    }),
   ];
 }
 

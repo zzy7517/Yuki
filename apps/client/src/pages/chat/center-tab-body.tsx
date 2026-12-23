@@ -3,15 +3,18 @@
  * and toggles visibility with `display` so switching tabs preserves scroll position, unsaved
  * file edits, terminal output buffer, and composer drafts.
  */
+import type { WorkspaceTarget } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { grow } from "../../components";
+import { CenterArtifactTabView } from "./center-artifact-tab";
 import { CenterBrowserTabView } from "./center-browser-tab";
 import { CenterChangesTabView } from "./center-changes-tab";
 import { CenterFileTabView } from "./center-file-tab";
 import { CenterSubagentTabView } from "./center-subagent-tab";
 import { CenterTerminalTabView } from "./center-terminal-tab";
 import type {
+  CenterArtifactTab,
   CenterBrowserTab,
   CenterSessionTab,
   CenterSubagentTab,
@@ -24,6 +27,10 @@ export function CenterTabBody(props: {
   renderSession?: (tab: CenterSessionTab, active: () => boolean) => JSX.Element;
   onOpenFile?: () => OpenReference | undefined;
   onOpenFileInCenter?: () => OpenReference | undefined;
+  conversationId?: string | undefined;
+  taskId?: string | undefined;
+  workspaceTarget?: () => WorkspaceTarget | undefined;
+  onArtifactDraftPrompt?: (text: string) => void;
 }) {
   return (
     <Each of={props.controller.tabs()} key={(tab) => tab.id}>
@@ -97,6 +104,19 @@ export function CenterTabBody(props: {
                   active={active}
                   onOpenFile={props.onOpenFile}
                   onOpenFileInCenter={props.onOpenFileInCenter}
+                />
+              )}
+            </If>
+            <If when={tab().kind === "artifact"}>
+              {() => (
+                <CenterArtifactTabView
+                  tab={tab() as CenterArtifactTab}
+                  controller={props.controller}
+                  active={active}
+                  conversationId={props.conversationId}
+                  taskId={props.taskId}
+                  workspaceTarget={props.workspaceTarget?.()}
+                  onDraftPrompt={props.onArtifactDraftPrompt}
                 />
               )}
             </If>

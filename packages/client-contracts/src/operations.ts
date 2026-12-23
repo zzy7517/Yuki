@@ -18,9 +18,11 @@
  *   checked against this table.
  */
 import type { CallFrame } from "@yuki/client-wire-proto";
+import type { ArtifactArgs, ArtifactResults } from "./artifacts";
 import type { BrowserHostArgs, BrowserHostResults } from "./browser";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
+import type { HostPluginsArgs, HostPluginsResults } from "./host-plugins";
 import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
@@ -86,6 +88,27 @@ export const OPERATION_ACTIONS = {
     "runtimeAccount",
     "runtimeAdmin",
   ],
+  artifacts: [
+    "list",
+    "get",
+    "readText",
+    "readChunk",
+    "versions",
+    "create",
+    "createFromWidget",
+    "createFromMessage",
+    "updateMeta",
+    "restoreVersion",
+    "delete",
+    "restore",
+    "exportToWorkspace",
+    "diff",
+    "kvGet",
+    "kvSet",
+    "kvDelete",
+    "kvClear",
+    "kvList",
+  ],
   attachments: ["readChunk"],
   channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
   conversations: [
@@ -100,6 +123,7 @@ export const OPERATION_ACTIONS = {
     "setMemory",
     "testMemory",
     "readMemory",
+    "readMemoryEvents",
     "searchMemory",
     "listMemoryCache",
     "setMemoryCache",
@@ -169,6 +193,7 @@ export const OPERATION_ACTIONS = {
     "remember",
     "importRecent",
   ],
+  plugins: ["list", "setEnabled"],
   projects: [
     "create",
     "add",
@@ -385,6 +410,7 @@ type UnknownResults = {
  */
 export interface OperationResults extends UnknownResults {
   agents: AgentResults;
+  artifacts: ArtifactResults;
   attachments: { readChunk: AttachmentReadChunkResult };
   browserHost: BrowserHostResults;
   collaboration: CollaborationResults;
@@ -393,6 +419,7 @@ export interface OperationResults extends UnknownResults {
   inbox: InboxResults;
   mcp: McpResults;
   places: PlacesResults;
+  plugins: HostPluginsResults;
   projects: ProjectResults;
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
@@ -478,6 +505,7 @@ type UnknownArgs = {
  */
 export interface OperationArgs extends UnknownArgs {
   agents: AgentArgs;
+  artifacts: ArtifactArgs;
   attachments: { readChunk: AttachmentReadChunkArgs };
   browserHost: BrowserHostArgs;
   collaboration: CollaborationArgs;
@@ -486,6 +514,7 @@ export interface OperationArgs extends UnknownArgs {
   inbox: InboxArgs;
   mcp: McpArgs;
   places: PlaceArgs;
+  plugins: HostPluginsArgs;
   projects: ProjectArgs;
   layerfs: Record<LayerAction | "guide", { machineId: string }> & {
     installTask: {

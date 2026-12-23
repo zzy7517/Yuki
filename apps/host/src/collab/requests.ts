@@ -178,12 +178,13 @@ export class AgentRequests {
   }
 
   /** How the request ended has been brought to the one who asked, or there is nothing to bring. */
-  brought(id: string): void {
-    this.store.run(
+  brought(id: string): boolean {
+    const { changes } = this.store.run(
       "UPDATE agent_request SET brought_at = ? WHERE id = ? AND brought_at IS NULL",
       this.now(),
       id,
     );
+    return changes > 0;
   }
 
   /** The requests that ended and were never brought to the one who asked: what a host that starts again brings. */

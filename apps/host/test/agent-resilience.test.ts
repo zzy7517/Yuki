@@ -767,7 +767,8 @@ process.exit(1);
     await until(
       () =>
         !alive(gen1Pid) &&
-        (host2.localDaemon?.legacyGenerations().length ?? 1) === 0,
+        (host2.localDaemon?.legacyGenerations().length ?? 1) === 0 &&
+        !existsSync(gen1Root),
       "draining gen-v1 broker auto-exits after finishing its sessions",
       15_000,
     );

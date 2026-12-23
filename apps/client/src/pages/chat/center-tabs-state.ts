@@ -4,6 +4,7 @@
  * leaks open tabs across scopes.
  */
 import type {
+  ArtifactKind,
   BrowserBackendMode,
   BrowserNodeKind,
   BrowserProfileView,
@@ -16,6 +17,7 @@ import type {
 import { WireError } from "@yuki/client-contracts/wire";
 import { signal, type Signal } from "nsh";
 import { uiText } from "../../i18n";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import type { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
@@ -104,13 +106,27 @@ export interface CenterSubagentTab {
   number: number;
 }
 
+export interface CenterArtifactTab {
+  kind: "artifact";
+  id: string;
+  artifactId: string;
+  /** Currently viewed version; undefined tracks latest. */
+  version?: number | undefined;
+  mode: "preview" | "source" | "diff";
+  diffFromVersion?: number | undefined;
+  title: string;
+  artifactKind?: ArtifactKind | undefined;
+  jumpSeq: number;
+}
+
 export type CenterTab =
   | CenterFileTab
   | CenterChangesTab
   | CenterTerminalTab
   | CenterBrowserTab
   | CenterSessionTab
-  | CenterSubagentTab;
+  | CenterSubagentTab
+  | CenterArtifactTab;
 
 export interface CenterOpenActions {
   openFile: (input: {
@@ -129,6 +145,7 @@ export interface CenterOpenActions {
     rootPath?: string | undefined;
     repoLabel?: string | undefined;
   }) => void;
+  openArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   refreshActive: (target: WorkspaceTarget) => void;
   refreshTarget?: (target: WorkspaceTarget) => void;
   onRootPath?: ((target: WorkspaceTarget, path: string) => void) | undefined;
@@ -189,6 +206,10 @@ export function sessionTabId(conversationId: string): string {
 
 export function subagentTabId(sessionId: string, childKey: string): string {
   return `subagent:${JSON.stringify([sessionId, childKey])}`;
+}
+
+export function artifactTabId(artifactId: string): string {
+  return `artifact:${artifactId}`;
 }
 
 /** Full display path for the file tab's header bar. */
@@ -271,6 +292,15 @@ export function subagentTabLabel(
     name: label,
     index: pos >= 0 ? pos + 1 : tab.number,
   });
+}
+
+/** Label for an artifact tab, keeping the title readable and falling back to its ID. */
+export function artifactTabLabel(
+  tab: CenterArtifactTab,
+  liveTitle?: string | undefined,
+): string {
+  const title = (liveTitle ?? tab.title).trim();
+  return title || tab.artifactId;
 }
 
 /** Pure upsert for opening a file tab: deduplicates by canonical (target, path). */
@@ -555,6 +585,47 @@ export function upsertSubagentTab(
   return { tabs: [...tabs, next], activeId: id, existed: false };
 }
 
+/** Pure upsert for opening or focusing an artifact tab by `artifactId`. */
+export function upsertArtifactTab(
+  tabs: readonly CenterTab[],
+  input: OpenArtifactInput,
+): { tabs: CenterTab[]; activeId: string; existed: boolean } {
+  const id = artifactTabId(input.artifactId);
+  const existing = tabs.find((one) => one.id === id);
+  if (existing && existing.kind === "artifact") {
+    const updated: CenterArtifactTab = {
+      ...existing,
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.kind ? { artifactKind: input.kind } : {}),
+      ...("version" in input ? { version: input.version } : {}),
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
+      ...(input.diffFromVersion !== undefined
+        ? { diffFromVersion: input.diffFromVersion }
+        : {}),
+      jumpSeq: existing.jumpSeq + 1,
+    };
+    return {
+      tabs: tabs.map((one) => (one.id === id ? updated : one)),
+      activeId: id,
+      existed: true,
+    };
+  }
+  const next: CenterArtifactTab = {
+    kind: "artifact",
+    id,
+    artifactId: input.artifactId,
+    ...(input.version !== undefined ? { version: input.version } : {}),
+    mode: input.mode ?? "preview",
+    ...(input.diffFromVersion !== undefined
+      ? { diffFromVersion: input.diffFromVersion }
+      : {}),
+    title: input.title?.trim() || input.artifactId,
+    ...(input.kind ? { artifactKind: input.kind } : {}),
+    jumpSeq: 1,
+  };
+  return { tabs: [...tabs, next], activeId: id, existed: false };
+}
+
 /** Remove one tab (never main) and compute the next active tab id. */
 export function closeCenterTab(
   tabs: readonly CenterTab[],
@@ -654,6 +725,8 @@ export interface CenterTabRuntimeHooks {
   refreshFile: Map<string, () => void>;
   isFileDirty: Map<string, () => boolean>;
   discardFileDraft: Map<string, () => void>;
+  hasArtifactDraft: Map<string, () => boolean>;
+  discardArtifactDraft: Map<string, () => void>;
   terminalEnded: Map<string, () => boolean>;
   browserClosed: Map<string, () => boolean>;
 }
@@ -667,6 +740,8 @@ export function createCenterTabsController(
     refreshFile: new Map(),
     isFileDirty: new Map(),
     discardFileDraft: new Map(),
+    hasArtifactDraft: new Map(),
+    discardArtifactDraft: new Map(),
     terminalEnded: new Map(),
     browserClosed: new Map(),
   };
@@ -892,6 +967,13 @@ export function createCenterTabsController(
     return next.activeId;
   }
 
+  function openArtifact(input: OpenArtifactInput) {
+    const next = upsertArtifactTab(record.tabs(), input);
+    record.tabs.set(next.tabs);
+    record.activeId.set(next.activeId);
+    return next.activeId;
+  }
+
   function select(id: string) {
     if (id === MAIN_TAB_ID || record.tabs().some((one) => one.id === id)) {
       record.activeId.set(id);
@@ -923,11 +1005,13 @@ export function createCenterTabsController(
     setBrowserState,
     openSession,
     openSubagent,
+    openArtifact,
     select,
     remove,
     actions: {
       openFile,
       openChanges,
+      openArtifact,
       refreshActive(target) {
         const tab = record.tabs().find((item) => item.id === record.activeId());
         if (

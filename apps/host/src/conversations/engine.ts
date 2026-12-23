@@ -40,18 +40,22 @@ import type {
   InputOrigin,
   UserQuestionAnswer,
 } from "@botiverse/oar";
-import type {
-  ChatAnswer,
-  ChatAsk,
-  InboxResponse,
-  InteractionView,
-  MessageStatus,
-  MessageView,
-  SendResult,
+import {
+  isPictureType,
+  messageArtifactCitationsOf,
+  type ChatAnswer,
+  type ChatAsk,
+  type InboxResponse,
+  type InteractionView,
+  type MessageArtifactCitation,
+  type MessageStatus,
+  type MessageView,
+  type SendResult,
 } from "@yuki/client-contracts";
 import type { ProjectWorkspace } from "@yuki/reposcan";
 import { basename } from "node:path";
-import type { Attachments } from "../attachments";
+import { fileSize, MAX_IMAGES, type Attachments } from "../attachments";
+import type { Artifacts } from "../artifacts";
 import { AgentFiles } from "../agent-files";
 import { Agents, type AgentSnapshot } from "../agents";
 import { hasPendingRequestFrom } from "../collab";
@@ -188,6 +192,8 @@ interface SendInput {
   clientId?: string | undefined;
   blocks?: readonly (readonly [number, number])[] | undefined;
   attachments?: readonly string[] | undefined;
+  /** Optional `@artifact` citations attached via the composer menu. */
+  artifactRefs?: readonly MessageArtifactCitation[] | undefined;
   /**
    * Set when a chat platform wrote this message. Kept on the row so the reply that answers it
    * can be sent back to that person (`channels/`).
@@ -219,6 +225,16 @@ interface EngineDeps {
   sessions: Sessions;
   /** The files a message carries: what it claims, and what its readers are told of them. */
   attachments: Attachments;
+  /** Persistent artifacts store for expanding `@artifact` citations into turn briefings. */
+  artifacts?: Artifacts | undefined;
+  /** Push cited binary/image artifacts to an SSH remote machine's cache directory. */
+  pushArtifactToRemote?:
+    | ((
+        machineId: string,
+        cacheFilename: string,
+        bytes: Buffer,
+      ) => Promise<string | undefined>)
+    | undefined;
   warn: (message: string) => void;
   /** What a runtime is called in a sentence (a failed reply names it), as the machine it runs on says of it. */
   label: (runtimeId: string, machineId?: string | null) => string;
@@ -344,6 +360,8 @@ export class Engine {
   readonly #projects: Projects;
   readonly #sessions: Sessions;
   readonly #attachments: Attachments;
+  readonly #artifacts: Artifacts | undefined;
+  readonly #pushArtifactToRemote: EngineDeps["pushArtifactToRemote"];
   readonly #warn: (message: string) => void;
   readonly #label: (runtimeId: string, machineId?: string | null) => string;
   readonly #elsewhere: (machineId?: string | null) => string | null;
@@ -365,8 +383,13 @@ export class Engine {
       agentId: string;
       machineId: string;
       sessionId: string;
+      ready: PromiseWithResolvers<
+        { standing: "online" } | { standing: "down" } | { standing: "closing" }
+      >;
     }
   >();
+  /** Conversations currently resetting, rewinding, or switching sessions: concurrent sends wait. */
+  readonly #clearing = new Map<string, Promise<void>>();
   /** Whether a member's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
   readonly #files: AgentFiles;
   readonly #onReply:
@@ -430,6 +453,8 @@ export class Engine {
     this.#projects = deps.projects;
     this.#sessions = deps.sessions;
     this.#attachments = deps.attachments;
+    this.#artifacts = deps.artifacts;
+    this.#pushArtifactToRemote = deps.pushArtifactToRemote;
     this.#warn = deps.warn;
     this.#label = deps.label;
     this.#elsewhere = deps.elsewhere ?? (() => null);
@@ -884,14 +909,21 @@ export class Engine {
    * knowing. The same `clientId` sent again is the same message before any of that is asked.
    */
   async send(input: SendInput, draft?: ConversationDraft): Promise<SendResult> {
-    const conversation =
+    let conversation =
       draft?.chat ?? this.#conversations.require(input.conversationId!);
     const files = input.attachments ?? [];
-    // Absent and blank are the same complaint: there is nothing to say. Files alone are something
-    // to say, though: a screenshot with no words is a message.
+    const artifactRefs = input.artifactRefs ?? [];
+    // Absent and blank are the same complaint: there is nothing to say. Files or artifact
+    // citations alone are something to say, though.
     const text = (input.text ?? "").trim();
-    if (text === "" && files.length === 0)
+    if (text === "" && files.length === 0 && artifactRefs.length === 0)
       throw new Refusal("empty", "there is nothing in the message to send");
+    while (this.#clearing.has(conversation.id)) {
+      await this.#clearing.get(conversation.id);
+    }
+    if (draft === undefined) {
+      conversation = this.#conversations.require(conversation.id);
+    }
     this.#wakeThere(conversation);
     if (input.clientId !== undefined) {
       if (input.clientId === "" || input.clientId.length > 128)
@@ -1003,6 +1035,8 @@ export class Engine {
             : { joinedReplies: plannedReplies }),
           // The files it carries, as the page draws them and as its readers are told.
           ...(carried.length === 0 ? {} : { attachments: carried }),
+          // Persistent `@artifact` citations attached to the message.
+          ...(artifactRefs.length === 0 ? {} : { artifactRefs }),
           // Where the sender's folded pastes sit in `text`, kept as sent and never read.
           ...(blocks.length === 0 ? {} : { blocks }),
           // Activity consumers use the original client correlation id when supplied.
@@ -1216,7 +1250,20 @@ export class Engine {
     if (touched.length) this.#changed(touched);
     for (const row of this.#timeline.active()) {
       const info = this.#canRejoinChat(row);
-      if (info !== null) this.#awayChats.set(row.id, info);
+      if (info !== null) {
+        const ready = Promise.withResolvers<
+          | { standing: "online" }
+          | { standing: "down" }
+          | { standing: "closing" }
+        >();
+        const entry = { ...info, ready };
+        this.#awayChats.set(row.id, entry);
+        void this.#rejoinChatReply(row.id, entry).catch((error: unknown) =>
+          this.#warn(
+            `[conversations] could not rejoin chat reply ${row.id}: ${messageOf(error)}`,
+          ),
+        );
+      }
     }
     for (const row of this.queue.replies())
       this.#schedule(row.conversation_id, row.agent_id, row.id);
@@ -1233,22 +1280,15 @@ export class Engine {
     for (const [replyId, info] of [...this.#awayChats]) {
       if (info.machineId !== machineId) continue;
       this.#awayChats.delete(replyId);
-      if (standing === "down") {
-        const reply = this.#timeline.get(replyId);
-        if (
-          reply !== undefined &&
-          (reply.status === "working" || reply.status === "waiting_for_input")
-        ) {
-          this.#failed(reply, new Error(RESTART_TEXT));
-          this.#changed([reply.conversationId]);
-        }
-        continue;
-      }
-      void this.#rejoinChatReply(replyId, info).catch((error: unknown) =>
-        this.#warn(
-          `[conversations] could not rejoin chat reply ${replyId}: ${messageOf(error)}`,
-        ),
-      );
+      info.ready.resolve({ standing });
+    }
+  }
+
+  #stopAwayReply(reply: MessageRecord): void {
+    this.#dropAsk(reply.id);
+    if (this.#timeline.transition(reply.id, ["stopping"], "stopped")) {
+      this.#ended(reply.id);
+      this.#changed([reply.conversationId]);
     }
   }
 
@@ -1259,28 +1299,55 @@ export class Engine {
       agentId: string;
       machineId: string;
       sessionId: string;
+      ready: PromiseWithResolvers<
+        { standing: "online" } | { standing: "down" } | { standing: "closing" }
+      >;
     },
   ): Promise<void> {
     await this.inSequence(info.conversationId, info.agentId, async () => {
-      if (this.#closing) return;
+      const state = await info.ready.promise;
+      if (state.standing === "closing" || this.#closing) return;
       const reply = this.#timeline.get(replyId);
+      if (reply === undefined) return;
+      if (state.standing === "down") {
+        if (reply.status === "stopping") {
+          this.#stopAwayReply(reply);
+          return;
+        }
+        if (
+          reply.status === "working" ||
+          reply.status === "waiting_for_input"
+        ) {
+          this.#failed(reply, new Error(RESTART_TEXT));
+          this.#changed([reply.conversationId]);
+        }
+        return;
+      }
       if (
-        reply === undefined ||
-        (reply.status !== "working" && reply.status !== "waiting_for_input")
+        reply.status !== "working" &&
+        reply.status !== "waiting_for_input" &&
+        reply.status !== "stopping"
       )
         return;
       const conversation = this.#conversations.get(info.conversationId);
       const agent = this.#agents.get(info.agentId);
       const session = this.#sessions.get(info.sessionId);
       if (!conversation || !agent || !session) {
-        this.#failed(reply, new Error(RESTART_TEXT));
-        this.#changed([reply.conversationId]);
+        if (reply.status === "stopping") this.#stopAwayReply(reply);
+        else {
+          this.#failed(reply, new Error(RESTART_TEXT));
+          this.#changed([reply.conversationId]);
+        }
         return;
       }
       const taken = await this.#sessions.resumeChat(session, agent);
       if ("gone" in taken) {
-        this.#failed(reply, new Error(RESTART_TEXT));
-        this.#changed([conversation.id]);
+        const current = this.#timeline.get(replyId) ?? reply;
+        if (current.status === "stopping") this.#stopAwayReply(current);
+        else {
+          this.#failed(current, new Error(RESTART_TEXT));
+          this.#changed([conversation.id]);
+        }
         return;
       }
       const direct = conversation.directAgentId !== undefined;
@@ -1296,10 +1363,12 @@ export class Engine {
           prompt: "",
           images: [],
           options: { hostQuestions: direct },
-          go: () => !this.#closing,
+          go: () =>
+            !this.#closing &&
+            this.#timeline.get(replyId)?.status !== "stopping",
         },
         {
-          reply,
+          reply: this.#timeline.get(replyId) ?? reply,
           conversation,
           agent,
           seen: undefined,
@@ -1459,6 +1528,21 @@ export class Engine {
     };
   }
 
+  async #whileClearing<T>(
+    conversationId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const done = Promise.withResolvers<void>();
+    this.#clearing.set(conversationId, done.promise);
+    try {
+      return await work();
+    } finally {
+      if (this.#clearing.get(conversationId) === done.promise)
+        this.#clearing.delete(conversationId);
+      done.resolve();
+    }
+  }
+
   /**
    * Start this chat's context over with a fresh runtime session. Every conversation owns its own
    * context, so clearing never affects other conversations.
@@ -1470,6 +1554,7 @@ export class Engine {
     const conversation = this.#conversations.require(conversationId);
     const lane = `${conversation.id}\u0000`;
     if (
+      this.#clearing.has(conversation.id) ||
       this.#timeline.active(conversation.id).length > 0 ||
       this.#scheduleFor(conversation)?.busy?.() ||
       [...this.#chains.keys()].some((key) => key.startsWith(lane))
@@ -1478,16 +1563,19 @@ export class Engine {
         "busy",
         "a reply is still running here; stop it before clearing the context",
       );
-    const cleared = await this.#sessions.clearConversation(conversation.id);
-    this.#store.transaction(() => {
-      const marker = this.#timeline.system(
-        conversation.id,
-        "Context cleared. New session.",
-        { event: "context_cleared" },
-      );
-      // Advance every participant's read mark past the divider so the next fresh session starts
-      // clean without replaying rows before the divider (while keeping timeline history intact).
-      this.#conversations.resetSeen(conversation.id, marker.seq);
+    const cleared = await this.#whileClearing(conversation.id, async () => {
+      const retired = await this.#sessions.clearConversation(conversation.id);
+      this.#store.transaction(() => {
+        const marker = this.#timeline.system(
+          conversation.id,
+          "Context cleared. New session.",
+          { event: "context_cleared" },
+        );
+        // Advance every participant's read mark past the divider so the next fresh session starts
+        // clean without replaying rows before the divider (while keeping timeline history intact).
+        this.#conversations.resetSeen(conversation.id, marker.seq);
+      });
+      return retired;
     });
     this.#changed([conversation.id]);
     return { cleared: cleared.length, conversations: [conversation.id] };
@@ -1508,6 +1596,7 @@ export class Engine {
     const conversation = this.#conversations.require(input.conversationId);
     const lane = `${conversation.id}\u0000`;
     if (
+      this.#clearing.has(conversation.id) ||
       this.#timeline.active(conversation.id).length > 0 ||
       this.#scheduleFor(conversation)?.busy?.() ||
       [...this.#chains.keys()].some((key) => key.startsWith(lane))
@@ -1592,6 +1681,7 @@ export class Engine {
     )
       return this.#sent(source);
     if (
+      this.#clearing.has(conversationId) ||
       conversation.lastSeq !== failed.seq ||
       this.#timeline.active(conversationId).length ||
       scheduler?.busy?.()
@@ -1685,6 +1775,7 @@ export class Engine {
       this.#stopGraceMs,
     );
     if (
+      this.#clearing.has(conversation.id) ||
       this.#timeline.active(conversation.id).length > 0 ||
       this.#scheduleFor(conversation)?.busy?.() ||
       [...this.#chains.keys()].some((key) => key.startsWith(lane))
@@ -1694,35 +1785,39 @@ export class Engine {
         "a reply is still running here; stop it before rewinding",
       );
 
-    const replies: MessageRecord[] = [];
-    this.#store.transaction(() => {
-      this.#timeline.deleteAfter(conversation.id, message.seq);
-      if (text !== message.text) this.#timeline.setText(message.id, text);
-      const current = this.#timeline.get(message.id) ?? message;
-      this.#timeline.setData(message.id, {
-        ...current.data,
-        woke: planned.map((target) => target.agentId),
-        joined: [],
+    await this.#whileClearing(conversation.id, async () => {
+      const next: MessageRecord[] = [];
+      this.#store.transaction(() => {
+        this.#timeline.deleteAfter(conversation.id, message.seq);
+        if (text !== message.text) this.#timeline.setText(message.id, text);
+        const current = this.#timeline.get(message.id) ?? message;
+        this.#timeline.setData(message.id, {
+          ...current.data,
+          woke: planned.map((target) => target.agentId),
+          joined: [],
+        });
+        this.#timeline.setMentions(message.id, routing.named);
+        for (const target of planned) {
+          this.#conversations.touch(conversation.id, target.agentId);
+          next.push(
+            this.#timeline.reply(
+              conversation.id,
+              target.agentId,
+              this.#timeline.get(message.id) ?? current,
+            ),
+          );
+        }
       });
-      this.#timeline.setMentions(message.id, routing.named);
-      for (const target of planned) {
-        this.#conversations.touch(conversation.id, target.agentId);
-        replies.push(
-          this.#timeline.reply(
-            conversation.id,
-            target.agentId,
-            this.#timeline.get(message.id) ?? current,
-          ),
-        );
-      }
+
+      await this.#sessions.clearConversation(conversation.id);
+      // Briefing starts from the beginning of what was kept, in the new sessions.
+      this.#conversations.resetSeen(conversation.id, 0);
+      // Register rewind replies on their lanes before releasing `#clearing` so concurrent sends
+      // waiting on `#clearing` always enqueue behind them.
+      for (const reply of next)
+        this.#schedule(conversation.id, reply.agentId ?? "", reply.id);
     });
 
-    await this.#sessions.clearConversation(conversation.id);
-    // Briefing starts from the beginning of what was kept, in the new sessions.
-    this.#conversations.resetSeen(conversation.id, 0);
-
-    for (const reply of replies)
-      this.#schedule(conversation.id, reply.agentId ?? "", reply.id);
     this.#changed([conversation.id]);
     return this.#sent(this.#timeline.get(message.id) ?? message);
   }
@@ -1807,7 +1902,13 @@ export class Engine {
         sessionId: participant.sessionId,
       })
     ).get(trigger.id);
-    const input = [text, ...(files?.lines ?? [])].join("\n");
+    if (this.#closing || this.#timeline.get(reply.id)?.status !== "queued")
+      return;
+    const input = [
+      text,
+      ...(files?.lines ?? []),
+      ...(files?.artifactLines ?? []),
+    ].join("\n");
     const images = files?.images ?? [];
     if (input.trim() === "" && images.length === 0) return;
     const direct = isSoloChat(
@@ -1815,7 +1916,7 @@ export class Engine {
       this.#projects.get(conversation.projectId),
       this.#conversations.participants(conversation.id).length,
     );
-    return await this.#sessions.enqueue(
+    const held = await this.#sessions.enqueue(
       participant.sessionId,
       input,
       reply.id,
@@ -1823,8 +1924,16 @@ export class Engine {
         ...(direct ? { origin: USER_ORIGIN } : {}),
         chat: conversation.id,
         onStart: ({ runFrom, sessionId }) => {
+          const key = laneKey(conversation.id, agentId);
+          const previous = this.#running.get(key);
+          if (previous !== undefined && previous.replyId !== reply.id) {
+            void previous.finish();
+          }
           const row = this.#timeline.get(reply.id);
-          if (row === undefined || row.status !== "queued") return;
+          if (row === undefined || row.status !== "queued") {
+            void this.#sessions.stop(sessionId);
+            return;
+          }
           this.#timeline.setData(reply.id, { ...row.data, runFrom });
           this.#timeline.transition(reply.id, ["queued"], "working");
           this.#onWorking?.(
@@ -1832,7 +1941,7 @@ export class Engine {
             conversation,
           );
           this.#running.set(
-            laneKey(conversation.id, agentId),
+            key,
             new Running(this.#sessions, reply.id, sessionId),
           );
           this.#changed([conversation.id]);
@@ -1841,6 +1950,14 @@ export class Engine {
       },
       images,
     );
+    if (held !== undefined) {
+      const current = this.#timeline.get(reply.id);
+      if (this.#closing || current === undefined || ENDED.has(current.status)) {
+        await this.#sessions.withdrawHold(participant.sessionId, reply.id);
+        return;
+      }
+    }
+    return held;
   }
 
   readonly #recalls = new HeldRecalls();
@@ -1974,7 +2091,7 @@ export class Engine {
           joined: [agentId],
           woke: [],
         });
-        this.#timeline.deleteAfter(conversationId, message.seq);
+        this.#timeline.deleteRow(conversationId, reply.id);
       }
     }
     this.#changed([conversationId]);
@@ -1983,9 +2100,19 @@ export class Engine {
 
   /** Queue a reply behind whatever its member's lane is doing. */
   #schedule(conversationId: string, agentId: string, replyId: string): void {
-    void this.inSequence(conversationId, agentId, () =>
-      this.#execute(replyId),
-    ).catch((error: unknown) =>
+    const key = laneKey(conversationId, agentId);
+    void this.inSequence(conversationId, agentId, async () => {
+      try {
+        while (this.#clearing.has(conversationId)) {
+          await this.#clearing.get(conversationId);
+        }
+        const retry = this.#recalls.retry(key, replyId);
+        if (retry) await retry;
+        await this.#execute(replyId);
+      } finally {
+        this.#recalls.finish(key, replyId);
+      }
+    }).catch((error: unknown) =>
       this.#warn(`[conversations] a reply could not run: ${messageOf(error)}`),
     );
   }
@@ -2188,7 +2315,12 @@ export class Engine {
         nextProject = this.#agents.ensureHome(next);
       if (mode === "idleOnly") {
         // No await between checking the binding, checking the lane and replacing the participant.
-        if (this.#timeline.active(conversationId).length)
+        const lane = `${conversationId}\u0000`;
+        if (
+          this.#clearing.has(conversationId) ||
+          this.#timeline.active(conversationId).length ||
+          [...this.#chains.keys()].some((key) => key.startsWith(lane))
+        )
           throw new Refusal(
             "leader_busy",
             "Wait for the Leader to finish replying before switching.",
@@ -2196,19 +2328,35 @@ export class Engine {
       } else {
         for (const member of this.#conversations.participants(conversationId))
           await this.#halt(conversationId, member.agentId);
+        while (this.#clearing.has(conversationId)) {
+          await this.#clearing.get(conversationId);
+        }
       }
     }
-    this.#store.transaction(() => {
-      this.#conversations.setSteward(conversationId, agentId, {
-        agentOf: (id) => this.#agents.get(id),
-        project,
-        ...(nextProject === undefined ? {} : { nextProject }),
+    if (replacing) {
+      await this.#whileClearing(conversationId, async () => {
+        this.#store.transaction(() => {
+          this.#conversations.setSteward(conversationId, agentId, {
+            agentOf: (id) => this.#agents.get(id),
+            project,
+            ...(nextProject === undefined ? {} : { nextProject }),
+          });
+          changed?.();
+        });
+        // The agent who left still holds a session. Drop it. The next wake is given every
+        // message (`messageHandoff`): that session has none of them.
+        await this.#sessions.clearConversation(conversationId);
       });
-      changed?.();
-    });
-    // The agent who left still holds a session. Drop it. The next wake is given every
-    // message (`messageHandoff`): that session has none of them.
-    if (replacing) await this.#sessions.clearConversation(conversationId);
+    } else {
+      this.#store.transaction(() => {
+        this.#conversations.setSteward(conversationId, agentId, {
+          agentOf: (id) => this.#agents.get(id),
+          project,
+          ...(nextProject === undefined ? {} : { nextProject }),
+        });
+        changed?.();
+      });
+    }
     return this.#conversations.require(conversationId);
   }
 
@@ -2401,13 +2549,17 @@ export class Engine {
       );
       const hasAttachment =
         filesOfRow(trigger).length > 0 ||
+        messageArtifactCitationsOf(trigger.data).length > 0 ||
         (direct &&
           fresh &&
           !conversation.ownContext &&
           this.#timeline
             .after(conversation.id, 0)
             .some(
-              (row) => row.seq < trigger.seq && filesOfRow(row).length > 0,
+              (row) =>
+                row.seq < trigger.seq &&
+                (filesOfRow(row).length > 0 ||
+                  messageArtifactCitationsOf(row.data).length > 0),
             ));
       const deferFiles = knownImages === undefined && hasAttachment;
       const eager = deferFiles
@@ -2604,6 +2756,10 @@ export class Engine {
     work.active = running;
     const key = target && laneKey(target.conversation.id, agent.id);
     if (target && key) {
+      const previous = this.#running.get(key);
+      if (previous !== undefined && previous.replyId !== replyId) {
+        void previous.finish();
+      }
       this.#running.set(key, running);
       target.onWorking?.();
       this.#changed([target.conversation.id]);
@@ -2880,6 +3036,7 @@ export class Engine {
       row.status !== "waiting_for_input"
     )
       return false;
+    const requestId = held.ask.requestId;
     const sessionId =
       row.agentId === null
         ? undefined
@@ -2888,11 +3045,7 @@ export class Engine {
     const outcome =
       sessionId === undefined
         ? null
-        : await this.#sessions.answerQuestion(
-            sessionId,
-            held.ask.requestId,
-            answer,
-          );
+        : await this.#sessions.answerQuestion(sessionId, requestId, answer);
     if (outcome === null)
       throw new Refusal("unavailable", "the session cannot take an answer now");
     if (outcome.kind === "rejected") {
@@ -2900,18 +3053,35 @@ export class Engine {
         outcome.code === "already_resolved" ||
         outcome.code === "unknown_request"
       ) {
-        this.#clearWaiting(messageId);
+        this.#clearWaiting(messageId, requestId);
         return false;
       }
       throw new Refusal(outcome.code, outcome.reason);
     }
-    this.#clearWaiting(messageId);
+    this.#clearWaiting(messageId, requestId);
     return true;
   }
 
   /** The question is over: the reply goes back to working, and the inbox drops it. */
-  #clearWaiting(messageId: string): void {
+  #clearWaiting(messageId: string, expectedRequestId?: string): void {
+    const current = this.#asks.get(messageId);
+    if (
+      expectedRequestId !== undefined &&
+      current !== undefined &&
+      current.ask.requestId !== expectedRequestId
+    )
+      return;
     const row = this.#timeline.get(messageId);
+    if (
+      expectedRequestId !== undefined &&
+      current === undefined &&
+      row?.data.ask !== undefined &&
+      typeof row.data.ask === "object" &&
+      row.data.ask !== null &&
+      "requestId" in row.data.ask &&
+      row.data.ask.requestId !== expectedRequestId
+    )
+      return;
     const had = this.#asks.delete(messageId);
     if (row !== undefined && row.data.ask !== undefined) {
       const data = { ...row.data };
@@ -3249,22 +3419,107 @@ export class Engine {
   ) {
     const handed = new Map<
       string,
-      { lines: readonly string[]; images: readonly InputImage[] }
+      {
+        lines: readonly string[];
+        artifactLines: readonly string[];
+        images: readonly InputImage[];
+      }
     >();
     let handing;
     for (const row of shown) {
       const files = filesOfRow(row);
-      if (files.length === 0) continue;
+      const citations = messageArtifactCitationsOf(row.data);
+      if (files.length === 0 && citations.length === 0) continue;
       handing ??= await this.#files.handedTo(me, options);
-      handed.set(
-        row.id,
-        await this.#attachments.tell(
-          this.attachmentOwner(conversation),
-          files,
-          handing.onThisMachine,
-          { machineId: me.machineId, images: handing.images },
-        ),
-      );
+      const told =
+        files.length > 0
+          ? await this.#attachments.tell(
+              this.attachmentOwner(conversation),
+              files,
+              handing.onThisMachine,
+              { machineId: me.machineId, images: handing.images },
+            )
+          : { lines: [] as string[], images: [] as InputImage[] };
+
+      const artifactLines: string[] = [];
+      const images: InputImage[] = [...told.images];
+      if (citations.length > 0 && this.#artifacts !== undefined) {
+        for (const cite of citations) {
+          const detail = this.#artifacts.get(cite.artifactId);
+          if (detail === undefined) {
+            artifactLines.push(
+              `- Artifact ${cite.artifactId}: deleted or unavailable`,
+            );
+            continue;
+          }
+          const targetVer = cite.version ?? detail.currentVersion;
+          const ver =
+            detail.versions.find((entry) => entry.version === targetVer) ??
+            detail.versions[0];
+          if (ver === undefined) {
+            artifactLines.push(
+              `- Artifact "${detail.title}" (${detail.id}): version v${targetVer} unavailable`,
+            );
+            continue;
+          }
+          const baseMime = (ver.contentType.split(";")[0] ?? "")
+            .trim()
+            .toLowerCase();
+          const isRasterImage =
+            isPictureType(baseMime) && baseMime !== "image/svg+xml";
+          if (isRasterImage) {
+            let placedPath: string | undefined;
+            if (handing.onThisMachine) {
+              placedPath = this.#artifacts.filePathOf(
+                detail.id,
+                ver.version,
+                ver.filename,
+              );
+            } else if (
+              me.machineId != null &&
+              this.#pushArtifactToRemote !== undefined
+            ) {
+              try {
+                const { bytes } = await this.#artifacts.readBytes(
+                  detail.id,
+                  ver.version,
+                );
+                placedPath = await this.#pushArtifactToRemote(
+                  me.machineId,
+                  `${detail.id}-v${ver.version}-${ver.filename}`,
+                  bytes,
+                );
+              } catch {
+                placedPath = undefined;
+              }
+            }
+            if (
+              placedPath !== undefined &&
+              handing.images &&
+              images.length < MAX_IMAGES
+            ) {
+              images.push({ path: placedPath, mediaType: baseMime });
+              artifactLines.push(
+                `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)}): image attached and readable at ${placedPath}`,
+              );
+            } else {
+              artifactLines.push(
+                `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)})${placedPath ? `: open at ${placedPath}` : ""}. Call read_artifact(artifact_id="${detail.id}", version=${ver.version}) if needed.`,
+              );
+            }
+          } else {
+            artifactLines.push(
+              `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)}). Call read_artifact(artifact_id="${detail.id}", version=${ver.version}) to read its content.`,
+            );
+          }
+        }
+      }
+
+      handed.set(row.id, {
+        lines: told.lines,
+        artifactLines,
+        images,
+      });
     }
     return handed;
   }
@@ -3309,7 +3564,13 @@ export class Engine {
         await this.#filesFor(conversation, [trigger], me, options)
       ).get(trigger.id);
       return {
-        text: background + [trigger.text, ...(files?.lines ?? [])].join("\n"),
+        text:
+          background +
+          [
+            trigger.text,
+            ...(files?.lines ?? []),
+            ...(files?.artifactLines ?? []),
+          ].join("\n"),
         seen: trigger.seq,
         images: files?.images ?? [],
       };
@@ -3327,7 +3588,10 @@ export class Engine {
       rows: shown,
       trigger,
       nameOf: (message) => this.#nameOf(message),
-      filesOf: (message) => handed.get(message.id)?.lines ?? [],
+      filesOf: (message) => {
+        const entry = handed.get(message.id);
+        return [...(entry?.lines ?? []), ...(entry?.artifactLines ?? [])];
+      },
     });
     if (transferred === undefined) return undefined;
     return {
@@ -3392,6 +3656,7 @@ export class Engine {
           this.#agents.get(agentId)?.name ?? "another agent",
         // Its own machine's paths, or the ones pushed onto another (`Attachments.tell`).
         filesOf: (message) => handed.get(message.id)?.lines ?? [],
+        artifactsOf: (message) => handed.get(message.id)?.artifactLines ?? [],
         // A member holding no session is about to open one; one whose mark is back at the start
         // had its side rebuilt (`retireAgent`, `#replace`, a clearing, a rewind). Either way the
         // session that answers has none of the conversation in it, so it is told all of it again.
@@ -3505,6 +3770,10 @@ export class Engine {
    */
   async shutdown(): Promise<void> {
     this.#closing = true;
+    for (const [replyId, info] of [...this.#awayChats]) {
+      this.#awayChats.delete(replyId);
+      info.ready.resolve({ standing: "closing" });
+    }
     // What is held for a later turn is taken back from the runtimes before anything is stopped:
     // stopping the turn under way makes a runtime deliver what it holds as the next turn, and
     // none of it is to run, even for a moment in a process that is going away, on work the host

@@ -6,6 +6,11 @@
  * the protocol so renaming a target, section, or payload shape fails at compile time on both host
  * and client and in contract parity tests rather than silently yielding `undefined` or bad casts.
  */
+import type {
+  ArtifactDetail,
+  ArtifactSummary,
+  ArtifactVersionView,
+} from "./artifacts";
 import type { BrowserTabState } from "./browser";
 import type { ChannelView } from "./channels";
 import type { AgentRequestView } from "./collaboration";
@@ -15,6 +20,7 @@ import type {
   MemberSpend,
 } from "./context-usage";
 import type { StoredTask, Usage } from "./data";
+import type { HostPluginView } from "./host-plugins";
 import type { InboxSections } from "./inbox";
 import type { McpServerView, McpUnreadFile } from "./mcp";
 import type { CloneView, RecentPlace } from "./places/types";
@@ -76,6 +82,7 @@ import type { WorkspaceSections } from "./workspaces";
 export const STATE_TARGET_SECTIONS = {
   agents: ["list", "deleted"],
   archivedConversations: ["list"],
+  artifacts: ["list"],
   channels: ["list"],
   collaboration: ["list"],
   conversations: [
@@ -92,6 +99,7 @@ export const STATE_TARGET_SECTIONS = {
   machines: ["list"],
   mcp: ["list", "unread"],
   places: ["recent", "clones"],
+  plugins: ["list"],
   projects: ["singleLeader", "list", "deleted"],
   relay: ["status", "devices"],
   rustAcceleration: ["hosts"],
@@ -115,6 +123,7 @@ export const STATE_TARGET_SECTIONS = {
 } as const satisfies Record<string, readonly string[]>;
 
 export const DYNAMIC_STATE_TARGET_SECTIONS = {
+  "artifacts.*": ["meta", "versions"],
   "conversations.*": ["info", "members", "timeline", "usage"],
   "tasks.*": ["task", "timeline", "activity", "usage"],
   "sessions.*": [
@@ -215,6 +224,9 @@ export interface StaticStateSectionPayloads {
   archivedConversations: {
     list: ConversationSummary[];
   };
+  artifacts: {
+    list: ArtifactSummary[];
+  };
   channels: {
     list: ChannelView[];
   };
@@ -242,6 +254,9 @@ export interface StaticStateSectionPayloads {
   places: {
     recent: RecentPlace[];
     clones: CloneView[];
+  };
+  plugins: {
+    list: HostPluginView[];
   };
   projects: {
     singleLeader: boolean;
@@ -287,6 +302,10 @@ export interface StaticStateSectionPayloads {
 
 /** Authoritative `(target pattern, section) -> payload` map for every dynamic state target. */
 export interface DynamicStateSectionPayloads {
+  "artifacts.*": {
+    meta: ArtifactDetail | null;
+    versions: ArtifactVersionView[];
+  };
   "conversations.*": {
     info: ConversationInfo | null;
     members: MemberView[];
@@ -362,6 +381,7 @@ export const _statePayloadCatalogCheck: [
 ] = [true, true];
 
 export type DynamicStateTarget =
+  | `artifacts.${string}`
   | `conversations.${string}`
   | `tasks.${string}`
   | `sessions.${string}.nativeChild.${string}`
@@ -375,21 +395,23 @@ export type KnownStateTarget = StaticStateTarget | DynamicStateTarget;
 export type StateSectionPayloadMapOf<T extends KnownStateTarget> =
   T extends StaticStateTarget
     ? StaticStateSectionPayloads[T]
-    : T extends `sessions.${string}.nativeChild.${string}`
-      ? DynamicStateSectionPayloads["sessions.*.nativeChild.*"]
-      : T extends `sessions.${string}`
-        ? DynamicStateSectionPayloads["sessions.*"]
-        : T extends `conversations.${string}`
-          ? DynamicStateSectionPayloads["conversations.*"]
-          : T extends `tasks.${string}`
-            ? DynamicStateSectionPayloads["tasks.*"]
-            : T extends `taskWorkspace.terminals.${string}`
-              ? DynamicStateSectionPayloads["taskWorkspace.terminals.*"]
-              : T extends `taskWorkspace.browsers.${string}`
-                ? DynamicStateSectionPayloads["taskWorkspace.browsers.*"]
-                : T extends `browserHost.commands.${string}`
-                  ? DynamicStateSectionPayloads["browserHost.commands.*"]
-                  : never;
+    : T extends `artifacts.${string}`
+      ? DynamicStateSectionPayloads["artifacts.*"]
+      : T extends `sessions.${string}.nativeChild.${string}`
+        ? DynamicStateSectionPayloads["sessions.*.nativeChild.*"]
+        : T extends `sessions.${string}`
+          ? DynamicStateSectionPayloads["sessions.*"]
+          : T extends `conversations.${string}`
+            ? DynamicStateSectionPayloads["conversations.*"]
+            : T extends `tasks.${string}`
+              ? DynamicStateSectionPayloads["tasks.*"]
+              : T extends `taskWorkspace.terminals.${string}`
+                ? DynamicStateSectionPayloads["taskWorkspace.terminals.*"]
+                : T extends `taskWorkspace.browsers.${string}`
+                  ? DynamicStateSectionPayloads["taskWorkspace.browsers.*"]
+                  : T extends `browserHost.commands.${string}`
+                    ? DynamicStateSectionPayloads["browserHost.commands.*"]
+                    : never;
 
 export type StateSectionNameOf<T extends KnownStateTarget> =
   T extends KnownStateTarget
@@ -455,6 +477,7 @@ export type StateSectionReaders<T extends KnownStateTarget> = {
 
 /** Build typed dynamic target strings without ad-hoc concatenation drift. */
 export const stateTargets = {
+  artifact: (id: string): `artifacts.${string}` => `artifacts.${id}`,
   conversation: (id: string): `conversations.${string}` =>
     `conversations.${id}`,
   task: (id: string): `tasks.${string}` => `tasks.${id}`,
@@ -480,6 +503,9 @@ export function sectionsOfStateTarget(
 ): readonly string[] | undefined {
   if (Object.hasOwn(STATE_TARGET_SECTIONS, target)) {
     return STATE_TARGET_SECTIONS[target as StaticStateTarget];
+  }
+  if (/^artifacts\.[^.]+$/u.test(target)) {
+    return DYNAMIC_STATE_TARGET_SECTIONS["artifacts.*"];
   }
   if (/^sessions\.[^.]+\.nativeChild\.[^.]+$/u.test(target)) {
     return DYNAMIC_STATE_TARGET_SECTIONS["sessions.*.nativeChild.*"];

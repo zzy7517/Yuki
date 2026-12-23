@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
-import { avatar, icon, space } from "../src/components/tokens";
+import { palette } from "../src/components/theme";
+import { icon } from "../src/components/tokens";
 
 const fixture = "./fixtures/leader-tasks-rail.tsx";
 const rail = "id:leader-tasks >> ";
@@ -24,100 +25,132 @@ const openRail = (
     urlScheme: `yuki://fixture/?scenario=${options.scenario ?? "mixed"}&controls=${options.controls ? "1" : "0"}&scheme=${options.colorScheme ?? "dark"}`,
   });
 
-test("scopes header count to this chat, groups tasks accurately, hides review/running text, and folds history", async () => {
+test("slims topbar, unifies live status strip, groups tasks into inset containers, and merges collapsed footer", async () => {
   const app = await openRail({ controls: true });
   await app.waitFor("id:leader-tasks");
 
-  // Header shows this chat's count (14), never the global total (87), and keeps View all -> overview.
-  expect(app.shows(rail + "text:本聊天任务 14")).toBe(true);
-  expect(app.shows(rail + "text:总览 87")).toBe(false);
-  expect(app.shows(rail + "text:87")).toBe(false);
-  await app.press(rail + "label:打开任务总览");
+  // Topbar has only Tasks (with active count 12, never global 87) and Files, no duplicate SectionHeading.
+  expect(app.shows("id:leader-panel-tabs >> label:任务")).toBe(true);
+  expect(app.shows("id:leader-panel-tabs >> text:12")).toBe(true);
+  expect(app.shows("id:leader-panel-tabs >> label:文件")).toBe(true);
+  expect(app.shows("label:BTW")).toBe(false);
+  expect(app.shows("text:本聊天任务 14")).toBe(false);
+  expect(app.shows("text:87")).toBe(false);
+
+  // Right-edge icon button opens global task overview.
+  await app.press("label:打开任务总览");
   expect(app.shows("text:overview:1")).toBe(true);
 
-  // Groups: 待我处理 5, 未结束 7, collapsed 历史 2, collapsed 已归档 1.
-  expect(app.shows("id:leader-tasks-group-attention >> text:待我处理 5")).toBe(
+  // Unified status strip agrees with the running & attention groups below (never says 没有在跑的).
+  expect(app.shows("id:leader-status-running >> text:2 运行中")).toBe(true);
+  expect(app.shows("id:leader-status-attention >> text:5 待处理")).toBe(true);
+  expect(app.shows("id:group-status >> text:本聊天")).toBe(true);
+  expect(app.shows("id:group-status >> text:没有在跑的")).toBe(false);
+
+  // Three active grouped inset containers: 待我处理 5, 运行中 2, 队列与挂起 5.
+  expect(app.shows("id:leader-tasks-group-attention >> text:待我处理")).toBe(
     true,
   );
-  expect(app.shows("id:leader-tasks-group-open >> text:未结束 7")).toBe(true);
-  expect(app.shows(rail + "label:历史 2")).toBe(true);
-  expect(app.shows(rail + "label:已归档 1")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-attention >> text:5")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-running >> text:运行中")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-running >> text:2")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-queued >> text:队列与挂起")).toBe(
+    true,
+  );
+  expect(app.shows("id:leader-tasks-group-queued >> text:5")).toBe(true);
 
-  // Never permanently displays 待验收 / 运行中 / 进行中 or synonymous titles in the rail.
-  const visible = app.texts();
-  for (const forbidden of ["待验收", "运行中", "进行中", "启动中", "执行中"]) {
-    expect(visible).not.toContain(forbidden);
+  // Grouped containers use single-layer canvas fill.
+  const dark = palette("dark", "default");
+  for (const id of ["attention", "running", "queued"] as const) {
+    const boxStyle = app.viewStyle(`id:leader-tasks-box-${id}`);
+    expect(boxStyle?.backgroundColor).toBe(`${dark.canvas}ff`);
+    expect(app.layout(`id:leader-tasks-box-${id}`)!.width).toBeGreaterThan(200);
   }
 
-  // Only evidence-backed attention items (#195 reply, #197/#196 review, #192 cancelled dep, #191 failed)
-  // sit above the Open heading; generic blocked #186 stays in Open.
-  const openHeadY = app.layout("id:leader-tasks-group-open")!.y;
+  // Group vertical ordering: attention -> running -> queued.
+  const runHeadY = app.layout("id:leader-tasks-group-running")!.y;
+  const queuedHeadY = app.layout("id:leader-tasks-group-queued")!.y;
   for (const id of ["t-195", "t-197", "t-196", "t-192", "t-191"]) {
-    expect(app.layout(`id:leader-task-row-${id}`)!.y).toBeLessThan(openHeadY);
+    expect(app.layout(`id:leader-task-row-${id}`)!.y).toBeLessThan(runHeadY);
   }
-  for (const id of [
-    "t-198",
-    "t-190",
-    "t-189",
-    "t-186",
-    "t-188",
-    "t-187",
-    "t-185",
-  ]) {
+  for (const id of ["t-198", "t-190"]) {
+    const y = app.layout(`id:leader-task-row-${id}`)!.y;
+    expect(y).toBeGreaterThan(runHeadY);
+    expect(y).toBeLessThan(queuedHeadY);
+  }
+  for (const id of ["t-189", "t-186", "t-188", "t-187", "t-185"]) {
     expect(app.layout(`id:leader-task-row-${id}`)!.y).toBeGreaterThan(
-      openHeadY,
+      queuedHeadY,
     );
   }
 
-  // Review eye appears only on in_review tasks; progress ring appears only on genuinely running/starting tasks.
+  // Left 16px linear status icons match exact task semantics.
+  expect(app.shows("id:leader-task-state-question-t-195")).toBe(true);
   expect(app.shows("id:leader-task-state-review-t-197")).toBe(true);
   expect(app.shows("id:leader-task-state-review-t-196")).toBe(true);
+  expect(app.shows("id:leader-task-state-failed-t-192")).toBe(true);
+  expect(app.shows("id:leader-task-state-failed-t-191")).toBe(true);
   expect(app.shows("id:leader-task-state-running-t-198")).toBe(true);
   expect(app.shows("id:leader-task-state-running-t-190")).toBe(true);
-  for (const notRunning of [
-    "t-191",
-    "t-189",
-    "t-188",
-    "t-187",
-    "t-186",
-    "t-185",
-  ]) {
-    expect(app.shows(`id:leader-task-state-running-${notRunning}`)).toBe(false);
-  }
+  expect(app.shows("id:leader-task-state-queued-t-189")).toBe(true);
+  expect(app.shows("id:leader-task-state-blocked-t-186")).toBe(true);
+  expect(app.shows("id:leader-task-state-stopped-t-188")).toBe(true);
+  expect(app.shows("id:leader-task-state-paused-t-187")).toBe(true);
+  expect(app.shows("id:leader-task-state-queued-t-185")).toBe(true);
 
-  // Distinct status words for non-icon states and distinguishable running vs last-updated time.
+  // Secondary line carries concise status words and compact tabular time sits on line 1 right edge.
   expect(app.shows("id:leader-task-status-t-195 >> text:待回复")).toBe(true);
+  expect(app.shows("id:leader-task-status-t-197 >> text:待验收")).toBe(true);
   expect(app.shows("id:leader-task-status-t-192 >> text:待决定")).toBe(true);
   expect(app.shows("id:leader-task-status-t-191 >> text:失败")).toBe(true);
+  expect(app.shows("id:leader-task-status-t-190 >> text:启动中")).toBe(true);
   expect(app.shows("id:leader-task-status-t-189 >> text:排队中")).toBe(true);
   expect(app.shows("id:leader-task-status-t-188 >> text:已停止")).toBe(true);
   expect(app.shows("id:leader-task-status-t-187 >> text:已暂停")).toBe(true);
   expect(app.shows("id:leader-task-status-t-186 >> text:已阻塞")).toBe(true);
   expect(app.shows("id:leader-task-status-t-185 >> text:等前置")).toBe(true);
 
-  expect(app.shows("id:leader-task-status-t-198 >> text:6 分钟")).toBe(true);
-  expect(app.shows("id:leader-task-status-t-190 >> text:<1 分钟")).toBe(true);
-  expect(app.shows("id:leader-task-status-t-197 >> text:2 小时前")).toBe(true);
-  expect(app.shows("id:leader-task-status-t-187 >> text:53 分钟前")).toBe(true);
+  expect(app.shows("id:leader-task-time-t-198 >> text:6m")).toBe(true);
+  expect(app.shows("id:leader-task-time-t-190 >> text:<1m")).toBe(true);
+  expect(app.shows("id:leader-task-time-t-197 >> text:2h")).toBe(true);
+  expect(app.shows("id:leader-task-time-t-187 >> text:53m")).toBe(true);
 
-  // History and archived stay collapsed by default and expand cleanly on demand.
+  // Rows with and without a runtime mark share the exact same title left edge (16px left slot).
+  const markedTitleX = app.layout(
+    "id:leader-task-row-t-187 >> text:整理设计系统颜色 token 对比度校验基线",
+  )!.x;
+  const unmarkedTitleX = app.layout(
+    "id:leader-task-row-t-185 >> text:补充跨平台无头回归截图对照文档",
+  )!.x;
+  expect(unmarkedTitleX).toBe(markedTitleX);
+
+  // Runtime marks sit at 12px on the secondary line, not on the left edge.
+  const claudeMark = app.layout("id:leader-task-runtime-t-197-claude")!;
+  expect(claudeMark.width).toBe(icon.sm);
+  expect(claudeMark.height).toBe(icon.sm);
+  expect(claudeMark.x).toBeGreaterThan(markedTitleX);
+
+  // History and archived are merged into one collapsed footer and expand together on click.
   expect(app.shows("id:leader-task-row-t-194")).toBe(false);
   expect(app.shows("id:leader-task-row-t-184")).toBe(false);
   expect(app.shows("id:leader-task-row-t-170")).toBe(false);
-  await app.press(rail + "label:历史 2");
+  expect(app.shows("id:leader-tasks-footer >> label:已完成 2 · 已归档 1")).toBe(
+    true,
+  );
+  await app.press("id:leader-tasks-footer >> label:已完成 2 · 已归档 1");
   await app.waitFor("id:leader-task-row-t-194");
   expect(app.shows("id:leader-task-row-t-184")).toBe(true);
+  expect(app.shows("id:leader-task-row-t-170")).toBe(true);
   expect(app.shows("id:leader-task-status-t-194 >> text:已完成")).toBe(true);
   expect(app.shows("id:leader-task-status-t-184 >> text:已取消")).toBe(true);
-  await app.press(rail + "label:已归档 1");
-  await app.waitFor("id:leader-task-row-t-170");
 
-  // Full-row click and screen reader label preserve task navigation and status meaning.
+  // Screen reader labels preserve full title, full status meaning, project, runtime, and full time.
   const reviewA11y = app.accessibility("id:leader-task-row-t-197");
   expect(reviewA11y?.role).toBe("button");
   expect(reviewA11y?.name).toContain("待验收");
   expect(reviewA11y?.name).toContain("#197 · setsuna");
   expect(reviewA11y?.name).toContain("Claude Code");
+  expect(reviewA11y?.name).toContain("2 小时前");
 
   const runningA11y = app.accessibility("id:leader-task-row-t-198");
   expect(runningA11y?.role).toBe("button");
@@ -128,26 +161,65 @@ test("scopes header count to this chat, groups tasks accurately, hides review/ru
   expect(app.shows("text:opened:t-197")).toBe(true);
 });
 
-test("hover and keyboard focus reveal full title and icon status meaning without permanent text", async () => {
+test("desktop hover reveals in-place micro-actions without layout jitter and dispatches real actions", async () => {
+  const app = await openRail({ locale: "zh-CN", controls: true });
+  await app.waitFor("id:leader-task-row-t-198");
+
+  // Idle state: no hover action buttons mounted.
+  expect(app.shows("id:leader-task-action-t-198")).toBe(false);
+  expect(app.shows("id:leader-task-action-t-197")).toBe(false);
+  expect(app.shows("id:leader-task-action-t-191")).toBe(false);
+
+  const rowBefore = app.layout("id:leader-task-row-t-198")!;
+  const timeBefore = app.layout("id:leader-task-time-t-198")!;
+
+  // Hovering running #198 fades its time and reveals "停止" without changing row height or time box.
+  await app.hover("id:leader-task-row-t-198");
+  await app.waitFor("id:leader-task-action-t-198");
+  expect(app.shows("id:leader-task-action-t-198 >> text:停止")).toBe(true);
+  expect(app.viewStyle("id:leader-task-time-t-198")?.opacity).toBe(0);
+  expect(app.layout("id:leader-task-row-t-198")!.height).toBe(rowBefore.height);
+  expect(app.layout("id:leader-task-time-t-198")!.x).toBe(timeBefore.x);
+
+  // Clicking "停止" calls tasks.interrupt without opening the task row.
+  await app.press("id:leader-task-action-t-198");
+  await app.waitFor(
+    'text:rpc:tasks.interrupt:{"taskId":"t-198","runId":"run-198"}',
+  );
+  expect(app.shows("text:opened:t-198")).toBe(false);
+
+  // Hovering failed #191 reveals "重试" and clicking calls tasks.rerun.
+  await app.hover("id:leader-task-row-t-191");
+  await app.waitFor("id:leader-task-action-t-191");
+  expect(app.shows("id:leader-task-action-t-191 >> text:重试")).toBe(true);
+  await app.press("id:leader-task-action-t-191");
+  await app.waitFor('text:rpc:tasks.rerun:{"taskId":"t-191"}');
+
+  // Hovering review #197 reveals "看变更" and clicking opens #197.
+  await app.hover("id:leader-task-row-t-197");
+  await app.waitFor("id:leader-task-action-t-197");
+  expect(app.shows("id:leader-task-action-t-197 >> text:看变更")).toBe(true);
+  await app.press("id:leader-task-action-t-197");
+  await app.waitFor("text:opened:t-197");
+
+  // Hovering queued #189 keeps time visible with no micro-action.
+  await app.hover("id:leader-task-row-t-189");
+  await app.wait(100);
+  expect(app.shows("id:leader-task-action-t-189")).toBe(false);
+  expect(app.viewStyle("id:leader-task-time-t-189")?.opacity ?? 1).toBe(1);
+});
+
+test("hover and keyboard focus reveal full title and full status meaning in tooltip", async () => {
   const app = await openRail({ locale: "zh-CN", controls: true });
   await app.waitFor("id:leader-task-row-t-197");
 
-  // Closed tooltips do not leak 待验收 / 运行中 into visible text.
-  expect(app.texts()).not.toContain("待验收");
-  expect(app.texts()).not.toContain("运行中");
-
-  // Hovering #197 reveals full title and 待验收 meaning.
+  // Hovering #197 reveals full title and 待验收 meaning with full relative time.
   await app.hover("id:leader-task-row-t-197");
   await app.wait(400);
   expect(
-    app.texts().some((line) => line.includes("待验收 · #197 · setsuna")),
-  ).toBe(true);
-
-  // Hovering #198 reveals 运行中 meaning.
-  await app.hover("id:leader-task-row-t-198");
-  await app.wait(400);
-  expect(
-    app.texts().some((line) => line.includes("运行中 · #198 · setsuna")),
+    app
+      .texts()
+      .some((line) => line.includes("待验收 · #197 · setsuna · Claude Code")),
   ).toBe(true);
 
   // Hovering offline-queued #189 reveals machine waiting detail.
@@ -171,138 +243,162 @@ test("hover and keyboard focus reveal full title and icon status meaning without
   await app.waitFor("text:opened:t-197");
 });
 
-test("hides permanent In review and Running words in English locale too", async () => {
+test("renders English locale labels, status strip, and compact times accurately", async () => {
   const app = await openRail({ locale: "en-US" });
   await app.waitFor("id:leader-tasks");
 
-  expect(app.shows("id:leader-tasks-group-attention >> text:Needs you 5")).toBe(
+  expect(app.shows("id:leader-panel-tabs >> label:Tasks")).toBe(true);
+  expect(app.shows("id:leader-panel-tabs >> text:12")).toBe(true);
+  expect(app.shows("id:leader-status-running >> text:2 running")).toBe(true);
+  expect(app.shows("id:leader-status-attention >> text:5 need you")).toBe(true);
+  expect(app.shows("id:group-status >> text:This chat")).toBe(true);
+
+  expect(app.shows("id:leader-tasks-group-attention >> text:Needs you")).toBe(
     true,
   );
-  expect(app.shows("id:leader-tasks-group-open >> text:Open 7")).toBe(true);
-  expect(app.shows(rail + "label:History 2")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-running >> text:Running")).toBe(true);
+  expect(
+    app.shows("id:leader-tasks-group-queued >> text:Queued & paused"),
+  ).toBe(true);
+  expect(
+    app.shows("id:leader-tasks-footer >> label:Completed 2 · Archived 1"),
+  ).toBe(true);
 
-  const visible = app.texts();
-  for (const forbidden of ["In review", "Running", "In progress", "Starting"]) {
-    expect(visible).not.toContain(forbidden);
-  }
-  expect(app.shows("id:leader-task-status-t-198 >> text:6 min")).toBe(true);
-  expect(app.shows("id:leader-task-status-t-197 >> text:2 h ago")).toBe(true);
+  expect(app.shows("id:leader-task-time-t-198 >> text:6m")).toBe(true);
+  expect(app.shows("id:leader-task-time-t-197 >> text:2h")).toBe(true);
   expect(app.shows("id:leader-task-status-t-187 >> text:Paused")).toBe(true);
 });
 
-test("handles real-time state transitions across groups without duplicating or dropping tasks", async () => {
+test("handles real-time state transitions across groups and updates tab count + status strip consistently", async () => {
   const app = await openRail({ controls: true, height: 1100 });
   await app.waitFor("id:leader-tasks");
 
-  // Promote #198 (running -> in_review): moves Open -> Needs you, swaps ring -> eye.
+  // Promote #198 (running -> in_review): moves Running -> Needs you, updates status strip 2->1 running, 5->6 attention.
   await app.press("label:Promote #198 to review");
   await app.waitFor("id:leader-task-state-review-t-198");
   expect(app.count("id:leader-task-row-t-198")).toBe(1);
   expect(app.shows("id:leader-task-state-running-t-198")).toBe(false);
-  expect(app.shows("id:leader-tasks-group-attention >> text:待我处理 6")).toBe(
-    true,
-  );
-  expect(app.shows("id:leader-tasks-group-open >> text:未结束 6")).toBe(true);
+  expect(app.shows("id:leader-status-running >> text:1 运行中")).toBe(true);
+  expect(app.shows("id:leader-status-attention >> text:6 待处理")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-attention >> text:6")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-running >> text:1")).toBe(true);
   expect(app.layout("id:leader-task-row-t-198")!.y).toBeLessThan(
-    app.layout("id:leader-tasks-group-open")!.y,
+    app.layout("id:leader-tasks-group-running")!.y,
   );
 
-  // Complete #197 (in_review -> done): moves Needs you -> collapsed History.
+  // Complete #197 (in_review -> done): moves Needs you -> collapsed footer; active tab count drops 12 -> 11.
   await app.press("label:Complete #197");
-  await app.waitUntil(() => app.shows(rail + "label:历史 3"));
-  expect(app.count("id:leader-task-row-t-197")).toBe(0);
-  expect(app.shows("id:leader-tasks-group-attention >> text:待我处理 5")).toBe(
-    true,
+  await app.waitUntil(() =>
+    app.shows("id:leader-tasks-footer >> label:已完成 3 · 已归档 1"),
   );
+  expect(app.count("id:leader-task-row-t-197")).toBe(0);
+  expect(app.shows("id:leader-panel-tabs >> text:11")).toBe(true);
+  expect(app.shows("id:leader-status-attention >> text:5 待处理")).toBe(true);
 
-  // Fail #190 (starting -> failed): moves Open -> Needs you with 失败 label.
+  // Fail #190 (starting -> failed): moves Running -> Needs you, hides now-empty Running group!
   await app.press("label:Fail #190");
   await app.waitFor("id:leader-task-status-t-190 >> text:失败");
   expect(app.count("id:leader-task-row-t-190")).toBe(1);
-  expect(app.shows("id:leader-task-state-running-t-190")).toBe(false);
-  expect(app.shows("id:leader-tasks-group-attention >> text:待我处理 6")).toBe(
-    true,
-  );
-  expect(app.shows("id:leader-tasks-group-open >> text:未结束 5")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-running")).toBe(false);
+  expect(app.shows("id:leader-status-running")).toBe(false);
+  expect(app.shows("id:leader-status-attention >> text:6 待处理")).toBe(true);
 
-  // Answer #195 (question archived): moves Needs you -> Open (generic blocked).
+  // Answer #195 (question archived): moves Needs you -> Queued (generic blocked).
   await app.press("label:Answer #195");
   await app.waitFor("id:leader-task-status-t-195 >> text:已阻塞");
   expect(app.count("id:leader-task-row-t-195")).toBe(1);
-  expect(app.shows("id:leader-tasks-group-attention >> text:待我处理 5")).toBe(
-    true,
-  );
-  expect(app.shows("id:leader-tasks-group-open >> text:未结束 6")).toBe(true);
+  expect(app.shows("id:leader-status-attention >> text:5 待处理")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-queued >> text:6")).toBe(true);
   expect(app.layout("id:leader-task-row-t-195")!.y).toBeGreaterThan(
-    app.layout("id:leader-tasks-group-open")!.y,
+    app.layout("id:leader-tasks-group-queued")!.y,
   );
 
-  // Reopen #194 (done -> running): moves History -> Open with progress ring.
+  // Reopen #194 (done -> running): moves footer -> Running group; active count rises 11 -> 12.
   await app.press("label:Reopen #194");
   await app.waitFor("id:leader-task-state-running-t-194");
   expect(app.count("id:leader-task-row-t-194")).toBe(1);
-  expect(app.shows(rail + "label:历史 2")).toBe(true);
-  expect(app.shows("id:leader-tasks-group-open >> text:未结束 7")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-running >> text:1")).toBe(true);
+  expect(app.shows("id:leader-status-running >> text:1 运行中")).toBe(true);
+  expect(app.shows("id:leader-panel-tabs >> text:12")).toBe(true);
+  expect(app.shows("id:leader-tasks-footer >> label:已完成 2 · 已归档 1")).toBe(
+    true,
+  );
 
   // Reassign #198 updates runtime logo in place without duplicating row.
   await app.press("label:Reassign #198");
   await app.waitFor("id:leader-task-runtime-t-198-cursor");
   expect(app.count("id:leader-task-row-t-198")).toBe(1);
   expect(app.shows("id:leader-task-runtime-t-198-codex")).toBe(false);
-
-  // Header count remains exact (14) throughout all live transitions.
-  expect(app.shows(rail + "text:本聊天任务 14")).toBe(true);
 });
 
 test("handles history-only and empty states cleanly while hiding empty groups", async () => {
   const historyOnly = await openRail({ scenario: "history-only" });
   await historyOnly.waitFor("id:leader-tasks");
-  expect(historyOnly.shows(rail + "text:本聊天任务 3")).toBe(true);
+  expect(historyOnly.shows("id:leader-panel-tabs >> text:0")).toBe(true);
+  expect(historyOnly.shows("id:group-status >> text:没有在跑的")).toBe(true);
   expect(historyOnly.shows("id:leader-tasks-group-attention")).toBe(false);
-  expect(historyOnly.shows("id:leader-tasks-group-open")).toBe(false);
+  expect(historyOnly.shows("id:leader-tasks-group-running")).toBe(false);
+  expect(historyOnly.shows("id:leader-tasks-group-queued")).toBe(false);
   expect(historyOnly.shows(rail + "text:暂无未结束任务")).toBe(true);
-  expect(historyOnly.shows(rail + "label:历史 3")).toBe(true);
-  expect(historyOnly.shows(rail + "label:已归档 1")).toBe(true);
+  expect(
+    historyOnly.shows("id:leader-tasks-footer >> label:已完成 3 · 已归档 1"),
+  ).toBe(true);
   expect(historyOnly.shows("id:leader-task-row-t-194")).toBe(false);
-  await historyOnly.press(rail + "label:历史 3");
+  await historyOnly.press(
+    "id:leader-tasks-footer >> label:已完成 3 · 已归档 1",
+  );
   await historyOnly.waitFor("id:leader-task-row-t-194");
+  expect(historyOnly.shows("id:leader-task-row-t-170")).toBe(true);
   historyOnly.dispose();
 
   const empty = await openRail({ scenario: "empty" });
   await empty.waitFor("id:leader-tasks");
-  expect(empty.shows(rail + "text:本聊天任务 0")).toBe(true);
+  expect(empty.shows("id:leader-panel-tabs >> text:0")).toBe(true);
+  expect(empty.shows("id:group-status >> text:没有在跑的")).toBe(true);
   expect(empty.shows("id:leader-tasks-group-attention")).toBe(false);
-  expect(empty.shows("id:leader-tasks-group-open")).toBe(false);
+  expect(empty.shows("id:leader-tasks-group-running")).toBe(false);
+  expect(empty.shows("id:leader-tasks-group-queued")).toBe(false);
+  expect(empty.shows("id:leader-tasks-footer")).toBe(false);
   expect(empty.shows(rail + "text:这个聊天还没有任务")).toBe(true);
   empty.dispose();
 });
 
 for (const width of [390, 310, 280] as const) {
   for (const scheme of ["dark", "light"] as const) {
-    test(`keeps rows unclipped and non-overlapping at ${width}px (${scheme})`, async () => {
+    test(`keeps rows single-line, unclipped, and non-overlapping at ${width}px (${scheme})`, async () => {
       const app = await openRail({ width, height: 1100, colorScheme: scheme });
       await app.waitFor("id:leader-task-row-t-188");
 
-      for (const id of ["t-197", "t-198", "t-188"]) {
+      for (const id of ["t-197", "t-198", "t-188", "t-185"]) {
         const rowBox = app.layout(`id:leader-task-row-${id}`)!;
-        const statusBox = app.layout(`id:leader-task-status-${id}`)!;
+        const timeBox = app.layout(`id:leader-task-time-${id}`)!;
         expect(rowBox.clipped).toBe(false);
-        expect(statusBox.clipped).toBe(false);
-        expect(statusBox.x + statusBox.width).toBeLessThanOrEqual(
+        expect(timeBox.clipped).toBe(false);
+        expect(timeBox.x + timeBox.width).toBeLessThanOrEqual(
           rowBox.x + rowBox.width,
         );
       }
 
+      // Long Chinese title on #197 stays strictly single-line (no orphan-character wrap).
+      const longTitle = app.layout(
+        "id:leader-task-row-t-197 >> text:修复工作区差异视图在超长中文文件名、深层嵌套目录路径与多端窄屏侧栏下的换行裁剪和滚动定位问题",
+      )!;
+      expect(longTitle.height).toBeLessThanOrEqual(20);
+
+      // Monochrome 12px RuntimeMark on secondary line never clips.
       const logo = app.layout("id:leader-task-runtime-t-197-claude")!;
       expect(logo.clipped).toBe(false);
-      expect(logo.width).toBe(avatar.sm);
+      expect(logo.width).toBe(icon.sm);
 
-      // Long project name on #188 never collides with status + time on the right.
+      // Long project name on #188 never collides with status word or 12px RuntimeMark.
       const metaLeft = app.layout(
         "id:leader-task-row-t-188 >> text:#188 · yuki-mobile-companion-workspace",
       )!;
-      const metaRight = app.layout("id:leader-task-status-t-188")!;
-      expect(metaLeft.x + metaLeft.width).toBeLessThanOrEqual(metaRight.x);
+      const statusBox = app.layout("id:leader-task-status-t-188")!;
+      const cursorMark = app.layout("id:leader-task-runtime-t-188-cursor")!;
+      expect(statusBox.clipped).toBe(false);
+      expect(metaLeft.x + metaLeft.width).toBeLessThanOrEqual(statusBox.x);
+      expect(statusBox.x + statusBox.width).toBeLessThanOrEqual(cursorMark.x);
 
       app.dispose();
     });
@@ -311,7 +407,7 @@ for (const width of [390, 310, 280] as const) {
 
 for (const locale of ["zh-CN", "en-US"] as const) {
   for (const width of [390, 280] as const) {
-    test(`vertically aligns running rings and review eyes across varying time widths (${locale}, ${width}px)`, async () => {
+    test(`vertically aligns left 16px icons and right-edge tabular times across all rows (${locale}, ${width}px)`, async () => {
       const app = await openRail({
         scenario: "alignment",
         locale,
@@ -320,36 +416,7 @@ for (const locale of ["zh-CN", "en-US"] as const) {
       });
       await app.waitFor("id:leader-task-row-a-inline");
 
-      const expectedTimes =
-        locale === "zh-CN"
-          ? {
-              "a-rev-now": "刚刚",
-              "a-rev-min": "59 分钟前",
-              "a-rev-hr": "2 小时前",
-              "a-rev-day": "10 天前",
-              "a-run-sub": "<1 分钟",
-              "a-run-3m": "3 分钟",
-              "a-run-12m": "12 分钟",
-              "a-run-2h": "2 小时",
-              "a-run-10d": "10 天",
-              "a-run-nomark": "4 分钟",
-              "a-inline": "42 分钟前",
-            }
-          : {
-              "a-rev-now": "Just now",
-              "a-rev-min": "59 min ago",
-              "a-rev-hr": "2 h ago",
-              "a-rev-day": "10d ago",
-              "a-run-sub": "<1 min",
-              "a-run-3m": "3 min",
-              "a-run-12m": "12 min",
-              "a-run-2h": "2 h",
-              "a-run-10d": "10d",
-              "a-run-nomark": "4 min",
-              "a-inline": "42 min ago",
-            };
-
-      const iconSpecs = [
+      const rowSpecs = [
         { id: "a-rev-now", kind: "review" },
         { id: "a-rev-min", kind: "review" },
         { id: "a-rev-hr", kind: "review" },
@@ -360,73 +427,35 @@ for (const locale of ["zh-CN", "en-US"] as const) {
         { id: "a-run-2h", kind: "running" },
         { id: "a-run-10d", kind: "running" },
         { id: "a-run-nomark", kind: "running" },
+        { id: "a-inline", kind: "stopped" },
       ] as const;
 
-      const anchor = app.layout("id:leader-task-state-review-a-rev-now")!;
-      expect(anchor.width).toBe(icon.sm);
-      const timeWidths = new Set<number>();
+      const leftAnchor = app.layout("id:leader-task-state-review-a-rev-now")!;
+      const rightAnchor = app.layout("id:leader-task-time-a-rev-now")!;
+      expect(leftAnchor.width).toBe(icon.md);
 
-      // Every status icon (ReviewEye and RunningRing) must share the exact same x column.
-      for (const spec of iconSpecs) {
+      // Every left 16px status icon shares the exact same left x column, and every right time shares the exact right edge.
+      for (const spec of rowSpecs) {
         const rowBox = app.layout(`id:leader-task-row-${spec.id}`)!;
         const iconBox = app.layout(
           `id:leader-task-state-${spec.kind}-${spec.id}`,
         )!;
+        const timeBox = app.layout(`id:leader-task-time-${spec.id}`)!;
+
         expect(iconBox.clipped).toBe(false);
-        expect(iconBox.x).toBe(anchor.x);
-        expect(iconBox.x + iconBox.width).toBe(anchor.x + anchor.width);
-        expect(iconBox.x + iconBox.width).toBeLessThanOrEqual(
+        expect(iconBox.x).toBe(leftAnchor.x);
+        expect(iconBox.width).toBe(icon.md);
+
+        expect(timeBox.clipped).toBe(false);
+        expect(timeBox.x + timeBox.width).toBeLessThanOrEqual(
           rowBox.x + rowBox.width,
         );
+        expect(
+          Math.abs(
+            timeBox.x + timeBox.width - (rightAnchor.x + rightAnchor.width),
+          ),
+        ).toBeLessThanOrEqual(1);
       }
-
-      // Time labels stay unclipped, tightly paired to the left of their icon, and span varying widths.
-      for (const spec of iconSpecs) {
-        const iconBox = app.layout(
-          `id:leader-task-state-${spec.kind}-${spec.id}`,
-        )!;
-        const timeText = expectedTimes[spec.id];
-        const timeBox = app.layout(
-          `id:leader-task-status-${spec.id} >> text:${timeText}`,
-        )!;
-        expect(timeBox.clipped).toBe(false);
-        expect(timeBox.x + timeBox.width).toBeLessThanOrEqual(iconBox.x);
-        expect(iconBox.x - (timeBox.x + timeBox.width)).toBeLessThanOrEqual(
-          space[4] + 1,
-        );
-        timeWidths.add(Math.round(timeBox.width));
-      }
-
-      // Sanity check that the fixture actually exercises multiple distinct time label widths.
-      expect(timeWidths.size).toBeGreaterThanOrEqual(3);
-
-      // Inline text status row keeps its [label · time] order, readability, and right-edge alignment.
-      const inlineLabelText = locale === "zh-CN" ? "已停止" : "Stopped";
-      const inlineStatusBox = app.layout("id:leader-task-status-a-inline")!;
-      const inlineLabelBox = app.layout(
-        `id:leader-task-status-a-inline >> text:${inlineLabelText}`,
-      )!;
-      const inlineDotBox = app.layout(
-        "id:leader-task-status-a-inline >> text:·",
-      )!;
-      const inlineTimeBox = app.layout(
-        `id:leader-task-status-a-inline >> text:${expectedTimes["a-inline"]}`,
-      )!;
-
-      expect(inlineStatusBox.clipped).toBe(false);
-      expect(inlineLabelBox.clipped).toBe(false);
-      expect(inlineTimeBox.clipped).toBe(false);
-      expect(inlineLabelBox.x + inlineLabelBox.width).toBeLessThanOrEqual(
-        inlineDotBox.x,
-      );
-      expect(inlineDotBox.x + inlineDotBox.width).toBeLessThanOrEqual(
-        inlineTimeBox.x,
-      );
-      expect(
-        Math.abs(
-          inlineStatusBox.x + inlineStatusBox.width - (anchor.x + anchor.width),
-        ),
-      ).toBeLessThanOrEqual(1);
 
       app.dispose();
     });

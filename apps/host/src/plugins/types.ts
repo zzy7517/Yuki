@@ -1,12 +1,10 @@
 import type { HostTool } from "@botiverse/oar/mcp";
+import type {
+  HostPluginCapability,
+  HostPluginView,
+} from "@yuki/client-contracts";
 
-/** Capabilities a host plugin declares upfront before activation. */
-export type HostPluginCapability =
-  | "history:read"
-  | "storage:own"
-  | "mcp:tools"
-  | "prompt:note"
-  | "wire:ops";
+export type { HostPluginCapability };
 
 /** Static identity and declared permissions of a Yuki host plugin. */
 export interface HostPluginManifest {
@@ -15,6 +13,10 @@ export interface HostPluginManifest {
   readonly version: string;
   readonly description: string;
   readonly capabilities: readonly HostPluginCapability[];
+  /** Defaults to true; set false when another settings page manages this plugin (e.g. Memory). */
+  readonly toggleable?: boolean;
+  /** Optional settings section identifier managing activation when `toggleable` is false. */
+  readonly managedBy?: string;
 }
 
 /** Host-enforced memory visibility for an active turn or session. */
@@ -45,6 +47,16 @@ export type SessionToolProvider = (
   context: SessionToolContext,
 ) => readonly HostTool[];
 
+export interface SessionToolRegistrationOptions {
+  /** Concise MCP server instructions included whenever this provider contributes >= 1 tool. */
+  readonly instructions?: string;
+}
+
+export interface SessionToolBundle {
+  readonly tools: readonly HostTool[];
+  readonly instructions: readonly string[];
+}
+
 export type PromptNoteProvider = (
   scope: SessionMemoryScope,
   query: string,
@@ -57,7 +69,10 @@ export interface HostPluginContext {
   /** Track any cleanup callback (such as a wire op disposer) for automatic teardown. */
   track(disposer: () => void): void;
   /** Register per-session MCP tools; requires `mcp:tools`. */
-  registerSessionTools(provider: SessionToolProvider): () => void;
+  registerSessionTools(
+    provider: SessionToolProvider,
+    options?: SessionToolRegistrationOptions,
+  ): () => void;
   /** Register a zero-hop prompt note contributor; requires `prompt:note`. */
   registerPromptNote(provider: PromptNoteProvider): () => void;
   warn(line: string): void;
@@ -71,11 +86,4 @@ export interface HostPlugin {
 }
 
 /** Runtime status of a registered host plugin. */
-export interface HostPluginStatus {
-  readonly id: string;
-  readonly name: string;
-  readonly version: string;
-  readonly description: string;
-  readonly capabilities: readonly HostPluginCapability[];
-  readonly enabled: boolean;
-}
+export type HostPluginStatus = HostPluginView;

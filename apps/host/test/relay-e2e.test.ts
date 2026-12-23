@@ -850,4 +850,527 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  test("V-31: concurrent pairing attempts on the same pairNonce install at most one credential on Relay", async () => {
+    const relayDir = tempDir("yuki-relay-v31-");
+    const hostDir = tempDir("yuki-host-v31-");
+
+    const relay = await startRelayServer({
+      port: 0,
+      dbPath: join(relayDir, "relay.sqlite"),
+      inviteCooldownMs: 0,
+    });
+    activeRelays.push(relay);
+
+    const host = await startHost({
+      dataDir: hostDir,
+      port: 0,
+      timer: false,
+      taskRuns: false,
+      relay: { url: relay.wsUrl },
+      isRepository: async () => false,
+    });
+    activeHosts.push(host);
+    await waitUntil(() => host.relay?.status().status === "connected");
+
+    const pairing = await host.relay!.createPairingCode({ mode: "relay-only" });
+    const offer = parsePairingOffer(pairing.uri)!;
+
+    const dev1Id = randomTokenB64Url(12);
+    const dev2Id = randomTokenB64Url(12);
+    const token1 = randomTokenB64Url(32);
+    const token2 = randomTokenB64Url(32);
+    const [key1, key2] = await Promise.all([
+      generateEd25519KeyPair(),
+      generateEd25519KeyPair(),
+    ]);
+
+    const [res1, res2] = await Promise.allSettled([
+      dialRelayedHost({
+        offer,
+        deviceId: dev1Id,
+        deviceKeyPair: key1,
+        credential: offer.relay.inviteToken,
+        mode: "pair",
+        resumeToken: token1,
+      }),
+      dialRelayedHost({
+        offer,
+        deviceId: dev2Id,
+        deviceKeyPair: key2,
+        credential: offer.relay.inviteToken,
+        mode: "pair",
+        resumeToken: token2,
+      }),
+    ]);
+
+    const fulfilled = [res1, res2].filter((r) => r.status === "fulfilled");
+    const rejected = [res1, res2].filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(host.relay!.deviceViews()).toHaveLength(1);
+
+    const winnerId = host.relay!.deviceViews()[0]!.id;
+    const loserToken = winnerId === dev1Id ? token2 : token1;
+    // The rejected pairing attempt must NOT leave an orphan credential committed on Relay!
+    expect(
+      relay.store.verifyCredential(
+        offer.relayHostId,
+        await sha256B64Url(loserToken),
+      ).ok,
+    ).toBe(false);
+  });
+
+  test("V-14: rotation distinguishes explicit relay refusal (committed: false) from ambiguous control disconnect", async () => {
+    const hostDir = tempDir("yuki-host-v14-");
+    const server = createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    let controlWs: WebSocket | undefined;
+    let installMode: "commit" | "refuse" | "drop-control" = "commit";
+    const hostDataReady = new Promise<{
+      ws: WebSocket;
+      e2eeReady: {
+        v: 1;
+        sessionIdB64: string;
+        hostEphemeralPubB64: string;
+        hostNonceB64: string;
+      };
+    }>((resolve) => {
+      server.on("upgrade", (req, socket, head) => {
+        const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          if (pathname === "/v1/host/control") {
+            controlWs = ws;
+            ws.on("message", (raw) => {
+              const msg = JSON.parse(raw.toString("utf8")) as Record<
+                string,
+                unknown
+              >;
+              if (msg.type === "host-hello") {
+                ws.send(
+                  JSON.stringify({
+                    type: "host-challenge",
+                    challengeId: "ch-1",
+                    nonceB64: randomTokenB64Url(32),
+                    relayEpoch: 1,
+                    expiresAt: Date.now() + 10_000,
+                  }),
+                );
+              } else if (msg.type === "host-proof") {
+                ws.send(
+                  JSON.stringify({
+                    type: "hello-ack",
+                    generation: 1,
+                    relayEpoch: 1,
+                    controlResumeSecret: randomTokenB64Url(32),
+                    pingIntervalMs: 60_000,
+                    silentTimeoutMs: 120_000,
+                    activeConnIds: [],
+                  }),
+                );
+              } else if (msg.type === "invite-create") {
+                ws.send(
+                  JSON.stringify({
+                    type: "invite-created",
+                    reqId: msg.reqId,
+                    ok: true,
+                  }),
+                );
+              } else if (msg.type === "credential-install") {
+                if (installMode === "commit") {
+                  ws.send(
+                    JSON.stringify({
+                      type: "credential-installed",
+                      reqId: msg.reqId,
+                      deviceId: msg.deviceId,
+                      committed: true,
+                      expiresAt: msg.expiresAt,
+                    }),
+                  );
+                } else if (installMode === "refuse") {
+                  ws.send(
+                    JSON.stringify({
+                      type: "credential-installed",
+                      reqId: msg.reqId,
+                      deviceId: msg.deviceId,
+                      committed: false,
+                      expiresAt: 0,
+                      error: "device_revoked",
+                    }),
+                  );
+                } else if (installMode === "drop-control") {
+                  ws.close(RelayCloseCode.PeerGone, "control_dropped");
+                }
+              }
+            });
+            return;
+          }
+          if (pathname.startsWith("/v1/host/data/")) {
+            const readyHeader = req.headers["x-yuki-e2ee-ready"] as string;
+            const e2eeReady = JSON.parse(
+              Buffer.from(readyHeader, "base64url").toString("utf8"),
+            ) as {
+              v: 1;
+              sessionIdB64: string;
+              hostEphemeralPubB64: string;
+              hostNonceB64: string;
+            };
+            resolve({ ws, e2eeReady });
+          }
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as { port: number }).port;
+    const fakeUrl = `ws://127.0.0.1:${port}`;
+    let host: Host | undefined;
+
+    try {
+      host = await startHost({
+        dataDir: hostDir,
+        port: 0,
+        timer: false,
+        taskRuns: false,
+        relay: { url: fakeUrl },
+        isRepository: async () => false,
+      });
+      activeHosts.push(host);
+      await waitUntil(() => host?.relay?.status().status === "connected");
+
+      const pairing = await host.relay!.createPairingCode({
+        mode: "relay-only",
+      });
+      const offer = parsePairingOffer(pairing.uri)!;
+
+      const clientEph = await generateX25519KeyPair();
+      const e2eeHello: E2eeHello = {
+        v: E2EE_VERSION,
+        clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+        clientNonceB64: randomTokenB64Url(32),
+      };
+      controlWs!.send(
+        JSON.stringify({
+          type: "conn-open",
+          connId: "conn-v14-1",
+          connTicket: "ticket-1",
+          credentialKind: "invite",
+          attachDeadlineMs: 10_000,
+          e2eeHello,
+        }),
+      );
+      const { ws: dataWs, e2eeReady } = await hostDataReady;
+      const incoming: Buffer[] = [];
+      let waiter: ((b: Buffer) => void) | undefined;
+      dataWs.on("message", (raw) => {
+        const b = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        if (waiter !== undefined) {
+          const fn = waiter;
+          waiter = undefined;
+          fn(b);
+        } else {
+          incoming.push(b);
+        }
+      });
+      const nextBin = (): Promise<Buffer> => {
+        const q = incoming.shift();
+        if (q !== undefined) return Promise.resolve(q);
+        return new Promise((r) => {
+          waiter = r;
+        });
+      };
+
+      const cipher = await E2eeSession.forClient({
+        relayHostId: offer.relayHostId,
+        hostX25519PubB64: offer.hostX25519PubB64,
+        clientEphemeralPrivateKey: clientEph.privateKey,
+        hello: e2eeHello,
+        ready: e2eeReady,
+      });
+      const devKey = await generateEd25519KeyPair();
+      const devId = randomTokenB64Url(12);
+      const authMsg: E2eeAuth = {
+        type: "e2ee-auth",
+        v: E2EE_VERSION,
+        mode: "pair",
+        transcriptHashB64: cipher.transcriptHashB64,
+        pairNonce: offer.pairNonce,
+        deviceId: devId,
+        deviceName: "Phone",
+        devicePubKeyB64: (await exportKeyPair(devKey)).publicKeyB64,
+        signatureB64: await signEd25519(
+          devKey.privateKey,
+          buildDeviceAuthMessage(
+            cipher.transcriptHashB64,
+            devId,
+            "pair",
+            offer.pairNonce,
+          ),
+        ),
+        resumeTokenHash: await sha256B64Url(randomTokenB64Url(32)),
+        installReqId: "inst-1",
+      };
+      dataWs.send(
+        await cipher.encrypt(E2eePayloadType.AuthJson, JSON.stringify(authMsg)),
+        { binary: true },
+      );
+      const nextAuthJson = async (): Promise<Record<string, unknown>> => {
+        for (;;) {
+          const dec = await cipher.decrypt(await nextBin());
+          if (dec.payloadType === E2eePayloadType.AuthJson) {
+            return JSON.parse(cipher.decodeText(dec)) as Record<
+              string,
+              unknown
+            >;
+          }
+        }
+      };
+
+      // Consume e2ee-authenticated.
+      const authed = await nextAuthJson();
+      expect(authed.type).toBe("e2ee-authenticated");
+      // Wait for host pipe.attach (leg.connection !== undefined) by consuming wire hello.
+      await waitUntil(() => host?.clients() === 1);
+
+      // V-14a: Explicit Relay refusal -> ok: false AND committed: false.
+      installMode = "refuse";
+      dataWs.send(
+        await cipher.encrypt(
+          E2eePayloadType.AuthJson,
+          JSON.stringify({
+            type: "e2ee-rotate-credential",
+            reqId: "rot-refused",
+            resumeTokenHash: await sha256B64Url("new-tok-1"),
+          }),
+        ),
+        { binary: true },
+      );
+      const refusedRes = (await nextAuthJson()) as {
+        ok: boolean;
+        committed?: boolean;
+        reqId: string;
+      };
+      expect(refusedRes.reqId).toBe("rot-refused");
+      expect(refusedRes.ok).toBe(false);
+      expect(refusedRes.committed).toBe(false);
+
+      // V-14b: Ambiguous control disconnect while rotation is in flight -> ok: false and committed === undefined.
+      installMode = "drop-control";
+      dataWs.send(
+        await cipher.encrypt(
+          E2eePayloadType.AuthJson,
+          JSON.stringify({
+            type: "e2ee-rotate-credential",
+            reqId: "rot-ambiguous",
+            resumeTokenHash: await sha256B64Url("new-tok-2"),
+          }),
+        ),
+        { binary: true },
+      );
+      const ambiguousRes = (await nextAuthJson()) as {
+        ok: boolean;
+        committed?: boolean;
+        reqId: string;
+      };
+      expect(ambiguousRes.reqId).toBe("rot-ambiguous");
+      expect(ambiguousRes.ok).toBe(false);
+      expect(ambiguousRes.committed).toBeUndefined();
+
+      dataWs.close();
+      await waitUntil(() => host?.relay?.status().activeClients === 0);
+    } finally {
+      host?.relay?.configure(null);
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("V-30: closing a data leg during async e2ee-auth does not attach a leaked PipeServer connection", async () => {
+    const hostDir = tempDir("yuki-host-v30-");
+    const server = createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    let controlWs: WebSocket | undefined;
+    let releaseInstall: (() => void) | undefined;
+    let hostDataWs: WebSocket | undefined;
+
+    const hostDataReady = new Promise<{
+      ws: WebSocket;
+      e2eeReady: {
+        v: 1;
+        sessionIdB64: string;
+        hostEphemeralPubB64: string;
+        hostNonceB64: string;
+      };
+    }>((resolve) => {
+      server.on("upgrade", (req, socket, head) => {
+        const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          if (pathname === "/v1/host/control") {
+            controlWs = ws;
+            ws.on("message", (raw) => {
+              const msg = JSON.parse(raw.toString("utf8")) as Record<
+                string,
+                unknown
+              >;
+              if (msg.type === "host-hello") {
+                ws.send(
+                  JSON.stringify({
+                    type: "host-challenge",
+                    challengeId: "ch-v30",
+                    nonceB64: randomTokenB64Url(32),
+                    relayEpoch: 1,
+                    expiresAt: Date.now() + 10_000,
+                  }),
+                );
+              } else if (msg.type === "host-proof") {
+                ws.send(
+                  JSON.stringify({
+                    type: "hello-ack",
+                    generation: 1,
+                    relayEpoch: 1,
+                    controlResumeSecret: randomTokenB64Url(32),
+                    pingIntervalMs: 60_000,
+                    silentTimeoutMs: 120_000,
+                    activeConnIds: [],
+                  }),
+                );
+              } else if (msg.type === "invite-create") {
+                ws.send(
+                  JSON.stringify({
+                    type: "invite-created",
+                    reqId: msg.reqId,
+                    ok: true,
+                  }),
+                );
+              } else if (msg.type === "credential-install") {
+                // Hold credential-install until data leg has closed.
+                releaseInstall = () => {
+                  ws.send(
+                    JSON.stringify({
+                      type: "credential-installed",
+                      reqId: msg.reqId,
+                      deviceId: msg.deviceId,
+                      committed: true,
+                      expiresAt: msg.expiresAt,
+                    }),
+                  );
+                };
+              }
+            });
+            return;
+          }
+          if (pathname.startsWith("/v1/host/data/")) {
+            hostDataWs = ws;
+            const readyHeader = req.headers["x-yuki-e2ee-ready"] as string;
+            const e2eeReady = JSON.parse(
+              Buffer.from(readyHeader, "base64url").toString("utf8"),
+            ) as {
+              v: 1;
+              sessionIdB64: string;
+              hostEphemeralPubB64: string;
+              hostNonceB64: string;
+            };
+            resolve({ ws, e2eeReady });
+          }
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as { port: number }).port;
+    const fakeUrl = `ws://127.0.0.1:${port}`;
+    let host: Host | undefined;
+
+    try {
+      host = await startHost({
+        dataDir: hostDir,
+        port: 0,
+        timer: false,
+        taskRuns: false,
+        relay: { url: fakeUrl },
+        isRepository: async () => false,
+      });
+      activeHosts.push(host);
+      await waitUntil(() => host?.relay?.status().status === "connected");
+      expect(host.clients()).toBe(0);
+
+      const pairing = await host.relay!.createPairingCode({
+        mode: "relay-only",
+      });
+      const offer = parsePairingOffer(pairing.uri)!;
+
+      const clientEph = await generateX25519KeyPair();
+      const e2eeHello: E2eeHello = {
+        v: E2EE_VERSION,
+        clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+        clientNonceB64: randomTokenB64Url(32),
+      };
+      controlWs!.send(
+        JSON.stringify({
+          type: "conn-open",
+          connId: "conn-v30-1",
+          connTicket: "ticket-v30",
+          credentialKind: "invite",
+          attachDeadlineMs: 10_000,
+          e2eeHello,
+        }),
+      );
+      const { ws: dataWs, e2eeReady } = await hostDataReady;
+      const cipher = await E2eeSession.forClient({
+        relayHostId: offer.relayHostId,
+        hostX25519PubB64: offer.hostX25519PubB64,
+        clientEphemeralPrivateKey: clientEph.privateKey,
+        hello: e2eeHello,
+        ready: e2eeReady,
+      });
+      const devKey = await generateEd25519KeyPair();
+      const devId = randomTokenB64Url(12);
+      const authMsg: E2eeAuth = {
+        type: "e2ee-auth",
+        v: E2EE_VERSION,
+        mode: "pair",
+        transcriptHashB64: cipher.transcriptHashB64,
+        pairNonce: offer.pairNonce,
+        deviceId: devId,
+        deviceName: "Closing Phone",
+        devicePubKeyB64: (await exportKeyPair(devKey)).publicKeyB64,
+        signatureB64: await signEd25519(
+          devKey.privateKey,
+          buildDeviceAuthMessage(
+            cipher.transcriptHashB64,
+            devId,
+            "pair",
+            offer.pairNonce,
+          ),
+        ),
+        resumeTokenHash: await sha256B64Url(randomTokenB64Url(32)),
+        installReqId: "inst-v30",
+      };
+      dataWs.send(
+        await cipher.encrypt(E2eePayloadType.AuthJson, JSON.stringify(authMsg)),
+        { binary: true },
+      );
+
+      // Wait until host sent credential-install, then close data leg BEFORE resolving install!
+      await waitUntil(() => releaseInstall !== undefined);
+      hostDataWs!.close(RelayCloseCode.PeerGone, "closed_before_attach");
+      await waitUntil(() => host?.relay?.status().activeClients === 0);
+
+      // Now resolve credential-install: host must NOT attach a leaked PipeServer client!
+      releaseInstall!();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(host.clients()).toBe(0);
+      expect(host.relay!.status().activeClients).toBe(0);
+    } finally {
+      host?.relay?.configure(null);
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

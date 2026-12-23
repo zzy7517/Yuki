@@ -21,17 +21,20 @@ import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
 
 import {
+  artifactTabLabel,
   browserTabLabel,
   changesTabLabel,
   fileTabLabel,
   joinDisplayPath,
   MAIN_TAB_ID,
   subagentTabLabel,
+  type CenterArtifactTab,
   type CenterFileTab,
   type CenterSubagentTab,
   type CenterTab,
   type CenterTabsController,
 } from "./center-tabs-state";
+import { stateTargets, type ArtifactDetail } from "@yuki/client-contracts";
 
 /** Cap each tab pill's width so several tabs stay legible on one horizontal row. */
 // design-value: tab strip pill max width matches desktop tab bar density
@@ -47,6 +50,7 @@ export function CenterTabBar(props: {
   const c = colors();
   const banner = props.controller.banner;
   const closingFile = signal<CenterFileTab | undefined>(undefined);
+  const closingArtifact = signal<CenterArtifactTab | undefined>(undefined);
   const allTabIds = () => [
     MAIN_TAB_ID,
     ...props.controller.tabs().map((one) => one.id),
@@ -76,6 +80,16 @@ export function CenterTabBar(props: {
         props.controller.hooks.isFileDirty.get(tab.id)?.() ?? false;
       if (isDirty) {
         closingFile.set(tab);
+        return;
+      }
+      props.controller.remove(tab.id);
+      return;
+    }
+    if (tab.kind === "artifact") {
+      const hasDraft =
+        props.controller.hooks.hasArtifactDraft.get(tab.id)?.() ?? false;
+      if (hasDraft) {
+        closingArtifact.set(tab);
         return;
       }
       props.controller.remove(tab.id);
@@ -137,6 +151,14 @@ export function CenterTabBar(props: {
   const subagentDisplayName = (tab: CenterSubagentTab) =>
     subagentView(tab)?.name ?? tab.name;
 
+  const artifactDisplayName = (tab: CenterArtifactTab) => {
+    const meta = host.section<ArtifactDetail | null>(
+      stateTargets.artifact(tab.artifactId),
+      "meta",
+    );
+    return artifactTabLabel(tab, meta?.title);
+  };
+
   const tabLabel = (tab: CenterTab) => {
     if (tab.kind === "file") return fileTabLabel(tab, props.controller.tabs());
     if (tab.kind === "changes")
@@ -152,6 +174,7 @@ export function CenterTabBar(props: {
         subagentDisplayName,
       );
     }
+    if (tab.kind === "artifact") return artifactDisplayName(tab);
     return sessionDisplayName(tab);
   };
 
@@ -285,9 +308,14 @@ export function CenterTabBar(props: {
                     return item.kind === "terminal" ? item.rootPath : label();
                   };
                   const dirty = () =>
-                    tab().kind === "file" &&
-                    (props.controller.hooks.isFileDirty.get(tab().id)?.() ??
-                      false);
+                    (tab().kind === "file" &&
+                      (props.controller.hooks.isFileDirty.get(tab().id)?.() ??
+                        false)) ||
+                    (tab().kind === "artifact" &&
+                      (props.controller.hooks.hasArtifactDraft.get(
+                        tab().id,
+                      )?.() ??
+                        false));
                   const busy = () => {
                     const current = tab();
                     return (
@@ -383,6 +411,13 @@ export function CenterTabBar(props: {
                         <If when={tab().kind === "subagent"}>
                           <Icon
                             name="gitBranch"
+                            size={icon.sm}
+                            tone={active() ? "ink" : "muted"}
+                          />
+                        </If>
+                        <If when={tab().kind === "artifact"}>
+                          <Icon
+                            name="artifact"
                             size={icon.sm}
                             tone={active() ? "ink" : "muted"}
                           />
@@ -545,6 +580,27 @@ export function CenterTabBar(props: {
               const current = tab();
               props.controller.hooks.discardFileDraft.get(current.id)?.();
               closingFile.set(undefined);
+              props.controller.remove(current.id);
+            }}
+          />
+        )}
+      </If>
+
+      <If when={closingArtifact()}>
+        {(tab) => (
+          <ConfirmDialog
+            phone={props.phone}
+            title={uiText("artifactCloseUnsavedTitle")}
+            description={uiText("artifactCloseUnsavedBody", {
+              title: artifactDisplayName(tab()),
+            })}
+            confirmLabel={uiText("artifactDiscardAndClose")}
+            tone="danger"
+            onClose={() => closingArtifact.set(undefined)}
+            onConfirm={() => {
+              const current = tab();
+              props.controller.hooks.discardArtifactDraft.get(current.id)?.();
+              closingArtifact.set(undefined);
               props.controller.remove(current.id);
             }}
           />
