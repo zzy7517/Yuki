@@ -119,6 +119,9 @@ export function buildMemoryLogTools(deps: {
             sessionIndex: data.sessionIndex.map((row) =>
               withCurrentFlag(row, currentSessionId),
             ),
+            topicPointers: data.topicPointers.map((row) =>
+              withCurrentFlag(row, currentSessionId),
+            ),
           },
           null,
           2,
@@ -333,6 +336,18 @@ export function buildMemoryLogTools(deps: {
           if (!Number.isSafeInteger(eventId) || eventId < 1) {
             throw new Error("event_id must be a positive integer");
           }
+          if (
+            offset !== undefined &&
+            (!Number.isSafeInteger(offset) || offset < 0)
+          ) {
+            throw new Error("offset must be a non-negative integer");
+          }
+          if (
+            limit !== undefined &&
+            (!Number.isSafeInteger(limit) || limit < 1 || limit > 48_000)
+          ) {
+            throw new Error("limit must be an integer between 1 and 48000");
+          }
           const slice = store.readEventFull(scope.scopes, eventId, {
             ...(offset === undefined ? {} : { offset }),
             ...(limit === undefined ? {} : { limit }),
@@ -364,6 +379,18 @@ export function buildMemoryLogTools(deps: {
           if (!Number.isSafeInteger(aroundSeq) || aroundSeq < 1) {
             throw new Error("around_seq must be a positive integer");
           }
+          if (
+            before !== undefined &&
+            (!Number.isSafeInteger(before) || before < 0 || before > 50)
+          ) {
+            throw new Error("before must be an integer between 0 and 50");
+          }
+          if (
+            after !== undefined &&
+            (!Number.isSafeInteger(after) || after < 0 || after > 50)
+          ) {
+            throw new Error("after must be an integer between 0 and 50");
+          }
           const window = store.readAround(scope.scopes, sessionId, aroundSeq, {
             ...(before === undefined ? {} : { before }),
             ...(after === undefined ? {} : { after }),
@@ -383,6 +410,18 @@ export function buildMemoryLogTools(deps: {
 
         if (before !== undefined || after !== undefined) {
           throw new Error("before and after require around_seq");
+        }
+        if (
+          fromSeq !== undefined &&
+          (!Number.isSafeInteger(fromSeq) || fromSeq < 1)
+        ) {
+          throw new Error("from_seq must be a positive integer");
+        }
+        if (
+          toSeq !== undefined &&
+          (!Number.isSafeInteger(toSeq) || toSeq < 1)
+        ) {
+          throw new Error("to_seq must be a positive integer");
         }
         const window = store.readWindow(
           scope.scopes,

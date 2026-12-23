@@ -1131,6 +1131,29 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         store.queryReadOnly(["project-a"], "SELECT * FROM event_blobs"),
       ).toThrow();
 
+      // Missing/corrupt archived blob must fail closed rather than silently returning truncated hot text.
+      const tamperDb = new DatabaseSync(dbPath);
+      try {
+        tamperDb
+          .prepare("UPDATE event_blobs SET payload = ? WHERE event_id = ?")
+          .run(Buffer.from([0xff, 0x00, 0xde, 0xad]), longEventId);
+      } finally {
+        tamperDb.close();
+      }
+      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow();
+
+      const deleteBlobDb = new DatabaseSync(dbPath);
+      try {
+        deleteBlobDb
+          .prepare("DELETE FROM event_blobs WHERE event_id = ?")
+          .run(longEventId);
+      } finally {
+        deleteBlobDb.close();
+      }
+      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow(
+        /missing or uses unsupported codec/iu,
+      );
+
       // Archiving the session immediately blocks full-event reads.
       store.upsertSession({
         id: "conv:legacy",
@@ -1223,9 +1246,48 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           role: "toolResult",
           toolName: "Bash",
           isError: false,
-          content: [{ type: "text", text: "Exit code 0\nall tests passed" }],
+          content: [
+            {
+              type: "text",
+              text: "Error: handled internally\nExit code 0\nall tests passed",
+            },
+          ],
         }),
         180,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        21,
+        "e2b",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "Read",
+          content: [
+            {
+              type: "text",
+              text: "line 1: const msg = 'ok';\nError: documentation example\nline 3: done",
+            },
+          ],
+        }),
+        185,
+      );
+      hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
+        "rt-a1",
+        22,
+        "e2c",
+        JSON.stringify({
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              name: "Write",
+              arguments: JSON.stringify({
+                target_file: "./docs/string-args.md",
+              }),
+            },
+          ],
+        }),
+        186,
       );
       hostDb.prepare("INSERT INTO session_entry VALUES (?, ?, ?, ?, ?)").run(
         "rt-a1",
@@ -1367,19 +1429,37 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           ?.isCurrentSession,
       ).toBeUndefined();
 
+      // Pin a topic pointer on conv:ca2 to verify memory_overview marks topicPointers too.
+      store.upsertTopicPointer(
+        "project-pa",
+        {
+          topic: "auth_refactor",
+          hint: "auth change pointer",
+          sessionId: "conv:ca2",
+          startSeq: 1,
+          endSeq: 2,
+        },
+        ["project-pa"],
+      );
+
       const overview = JSON.parse(
         byName("memory_overview").handler({}, ctx) as string,
       ) as {
         currentSessionId?: string;
         sessionIndex: { sessionId: string; isCurrentSession?: boolean }[];
+        topicPointers: { sessionId: string; isCurrentSession?: boolean }[];
       };
       expect(overview.currentSessionId).toBe("conv:ca2");
       expect(
         overview.sessionIndex.find((s) => s.sessionId === "conv:ca2")
           ?.isCurrentSession,
       ).toBe(true);
+      expect(
+        overview.topicPointers.find((p) => p.sessionId === "conv:ca2")
+          ?.isCurrentSession,
+      ).toBe(true);
 
-      // memory_file_history matches normalized Windows path by suffix and isolates project-pb.
+      // memory_file_history matches normalized Windows path, JSON-string arguments, and apply_patch by suffix while isolating project-pb.
       const fileHits = JSON.parse(
         byName("memory_file_history").handler(
           { file_path: "store.ts" },
@@ -1398,6 +1478,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         "apps/host/src/plugins/memory-log/store.ts",
       );
 
+      const stringArgHits = JSON.parse(
+        byName("memory_file_history").handler(
+          { file_path: "string-args.md" },
+          ctx,
+        ) as string,
+      ) as { hits: { filePath: string; toolName: string | null }[] };
+      expect(stringArgHits.hits).toHaveLength(1);
+      expect(stringArgHits.hits[0]?.filePath).toBe("docs/string-args.md");
+      expect(stringArgHits.hits[0]?.toolName).toBe("Write");
+
       const patchHits = JSON.parse(
         byName("memory_file_history").handler(
           { file_path: "core/auth.ts" },
@@ -1409,7 +1499,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(patchHits.hits[0]?.isCurrentSession).toBe(true);
 
       // memory_failures captures isError toolResult, Exit code 1 text, and run_failed task activity,
-      // while excluding Exit code 0 and project-pb failures.
+      // while excluding Exit code 0, multiline Read output, and project-pb failures.
       const failureRes = JSON.parse(
         byName("memory_failures").handler({}, ctx) as string,
       ) as {
@@ -1438,7 +1528,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(bashFailures.failures).toHaveLength(1);
       expect(bashFailures.failures[0]?.toolName).toBe("Bash");
 
-      // memory_read around_seq windowing + mutual exclusion validation.
+      const sessionFailures = JSON.parse(
+        byName("memory_failures").handler(
+          { session_id: "conv:ca2" },
+          ctx,
+        ) as string,
+      ) as { failures: { sessionId: string }[] };
+      expect(sessionFailures.failures).toHaveLength(1);
+      expect(sessionFailures.failures[0]?.sessionId).toBe("conv:ca2");
+
+      // memory_read around_seq windowing + numeric boundary & mutual exclusion validation.
       const aroundRes = JSON.parse(
         byName("memory_read").handler(
           { session_id: "conv:ca1", around_seq: 4, before: 2, after: 1 },
@@ -1463,13 +1562,28 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         ctx,
       ) as { isError?: boolean };
       expect(conflict3.isError).toBe(true);
+      const badBefore = byName("memory_read").handler(
+        { session_id: "conv:ca1", around_seq: 4, before: -1 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(badBefore.isError).toBe(true);
+      const badOffset = byName("memory_read").handler(
+        { event_id: 1, offset: -5 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(badOffset.isError).toBe(true);
+      const badLimit = byName("memory_read").handler(
+        { event_id: 1, limit: 0 },
+        ctx,
+      ) as { isError?: boolean };
+      expect(badLimit.isError).toBe(true);
 
       // Engine-level sourceSQL single-statement validation & new v_events columns.
       const literalSemicolon = store.queryReadOnly(
         ["project-pa"],
         "SELECT 'a; b' AS lit, file_path, is_error, has_full_text FROM v_events WHERE file_path IS NOT NULL -- ; trailing comment",
       );
-      expect(literalSemicolon.rows).toHaveLength(2);
+      expect(literalSemicolon.rows).toHaveLength(3);
       expect(literalSemicolon.rows[0]?.lit).toBe("a; b");
 
       const singleWithSemicolon = store.queryReadOnly(
@@ -1519,7 +1633,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       });
 
       expect(world.ops()).toContain("conversations.searchMemory");
-      expect(world.ops()).toContain("conversations.readMemoryEvent");
+      expect(world.ops()).toContain("conversations.readMemoryEvents");
       expect(world.ops()).toContain("conversations.listMemoryCache");
       expect(world.ops()).toContain("conversations.setMemoryCache");
       expect(world.ops()).toContain("conversations.invalidateMemoryCache");
@@ -1620,33 +1734,48 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         );
         expect(cached.entries.some((e) => e.id === entry.id)).toBe(true);
 
-        // Read L0 source evidence via conversations.readMemoryEvent within authorized scope only
+        // Read L0 source evidence via conversations.readMemoryEvents within authorized scope only
         const sourceId = searchA.hits[0]?.eventId ?? 1;
         const ownEvidence = await world.call<
-          ConversationResults["readMemoryEvent"]
-        >("conversations", "readMemoryEvent", {
+          ConversationResults["readMemoryEvents"]
+        >("conversations", "readMemoryEvents", {
           conversationId: chatA,
-          eventId: sourceId,
+          eventIds: [sourceId],
           offset: 0,
           limit: 500,
         });
-        expect(ownEvidence.event?.eventId).toBe(sourceId);
-        expect(ownEvidence.event?.text).toContain("复现内存泄漏");
+        expect(ownEvidence.events).toHaveLength(1);
+        expect(ownEvidence.events[0]?.eventId).toBe(sourceId);
+        expect(ownEvidence.events[0]?.text).toContain("复现内存泄漏");
 
         const crossEvidence = await world.call<
-          ConversationResults["readMemoryEvent"]
-        >("conversations", "readMemoryEvent", {
+          ConversationResults["readMemoryEvents"]
+        >("conversations", "readMemoryEvents", {
           conversationId: chatB,
-          eventId: sourceId,
+          eventIds: [sourceId],
         });
-        expect(crossEvidence.event).toBeNull();
+        expect(crossEvidence.events).toEqual([]);
 
         await expect(
-          world.call("conversations", "readMemoryEvent", {
+          world.call("conversations", "readMemoryEvents", {
             conversationId: chatA,
-            eventId: 0,
+            eventIds: [],
           }),
-        ).rejects.toThrow(/valid memory event/iu);
+        ).rejects.toThrow(/1 and 5 valid memory events/iu);
+        await expect(
+          world.call("conversations", "readMemoryEvents", {
+            conversationId: chatA,
+            eventIds: [sourceId],
+            offset: -1,
+          }),
+        ).rejects.toThrow(/valid memory offset/iu);
+        await expect(
+          world.call("conversations", "readMemoryEvents", {
+            conversationId: chatA,
+            eventIds: [sourceId],
+            limit: 0,
+          }),
+        ).rejects.toThrow(/valid memory limit/iu);
 
         // Starting a fresh turn on a new session in Project A injects L0 hot cache zero-hop
         await world.call("conversations", "resetContext", {

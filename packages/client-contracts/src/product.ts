@@ -2059,10 +2059,10 @@ export interface ConversationArgs {
   regenerateName: { conversationId: string };
   /** Inspect the saved observations for the current Leader chat, one page at a time. */
   readMemory: { conversationId: string; page?: number };
-  /** Read a single scoped L2 memory event slice (including archived compressed full text). */
-  readMemoryEvent: {
+  /** Read up to 5 scoped L2 memory event slices (including archived compressed full text) in one call. */
+  readMemoryEvents: {
     conversationId: string;
-    eventId: number;
+    eventIds: number[];
     offset?: number;
     limit?: number;
   };
@@ -2188,8 +2188,8 @@ export interface ConversationResults {
     text: string;
     hasMore: boolean;
   };
-  readMemoryEvent: {
-    event: MemoryEventEvidence | null;
+  readMemoryEvents: {
+    events: MemoryEventEvidence[];
   };
   searchMemory: {
     hits: MemorySearchHit[];

@@ -25,7 +25,7 @@ Yuki 已通过内置宿主插件 `yuki.memory-log`（`memory-log.db`）落地三
 
 ## 2. 非目标与硬约束
 
-- 不改变既有 `mastra`、`everos` 路径，不修改客户端 Wire 契约（`MemorySearchHit` 等保持向后兼容）。
+- 不改变既有 `mastra`、`everos` 路径；既有客户端 Wire 契约（`MemorySearchHit`、`MemoryCacheEntry`、`readMemory` 等）保持完全向后兼容，仅以能力门控方式新增一条只读操作 `conversations.readMemoryEvents`（旧主机自动隐藏入口）。
 - 不引入任何外部数据库、原生 C++ 插件、Embedding 或强制 LLM 依赖。
 - 严格维护 Yuki 主机侧作用域硬隔离（`personal` vs `project-<id>`，已归档/删除的会话、任务与项目不可见）：
   - 新增工具与 `memory_read(event_id)` 必须复用每次调用实时解析的 `SessionMemoryScope`；
@@ -80,12 +80,12 @@ CREATE TABLE IF NOT EXISTS event_blobs (
   - 兼容补丁类工具参数（`patch` / `input` 文本首处 `*** (Update|Add|Delete) File: <path>`）；
   - 规范化：去除首尾空白、统一 `/` 分隔符、折叠重复 `/`（保留前导 `/`）、过滤含换行/NUL 或超 1024 字符的非法值。
 - **`is_error`（`tool_result` 与 `task_activity`）**：
-  - `tool_result`：当 `msg.isError === true` / `msg.is_error === true` / `msg.error === true`，或正文首行/明显错误前缀匹配非零退出码（如 `Exit code [1-9]\d*`、`exited with code [1-9]\d*`、`Command failed`、`Error:`）时标记为 `1`；
+  - `tool_result`：优先信任结构化布尔字段（`msg.isError` / `msg.is_error` / `msg.error` 为 `true` 时置 `1`，显式为 `false` 时置 `0`）；仅在运行时未提供显式布尔状态时，按正文开头错误前缀或非零退出码（`Error:`、`Command failed`、`Exit code [1-9]\d*`、`Command/Process exited with code [1-9]\d*`，不跨行误匹配普通代码正文）判定；
   - `task_activity`：`act.kind === "run_failed"` 标记为 `1`。
 
 ### 4.2 引擎级单语句 SQL 校验
 
-`queryReadOnly` 在 `reader.prepare(trimmed)` 之后读取 `stmt.sourceSQL`，验证 `trimmed.slice(stmt.sourceSQL.length)` 仅由空白字符与 SQL 注释（`-- ...\n` 或完整闭合的 `/* ... */`）组成；若存在未闭合注释或任何第二条语句的词元则直接拒绝。若运行时未提供 `sourceSQL`（防御性回退），按原有词法检查 fail-closed 拒绝多语句。
+`queryReadOnly` 在 `reader.prepare(trimmed)` 之后读取 `stmt.sourceSQL`，验证 `trimmed.slice(stmt.sourceSQL.length)` 仅由空白字符与 SQL 注释（`-- ...\n` 或完整闭合的 `/* ... */`）组成；若 `sourceSQL` 缺失、存在未闭合注释或任何第二条语句的词元则直接拒绝（fail-closed）。
 
 ## 5. MCP 工具与宿主集成变更
 
@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS event_blobs (
 
 1. **当前会话标注（`isCurrentSession`）**：
    - `MemoryLogPlugin.activate` 向 `buildMemoryLogTools` 注入动态 `currentSessionId: () => string | null`（经 `this.conversationSessionId(...)` 解析 `sessionCtx.conversationId`）；
-   - `memory_overview`（`sessionIndex`）、`memory_sessions_list`、`memory_search`、`memory_file_history`、`memory_failures` 对匹配当前会话的条目附加 `isCurrentSession: true`（非当前会话省略该键）。
+   - `memory_overview`（顶层 `currentSessionId` 及 `sessionIndex`/`topicPointers`）、`memory_sessions_list`、`memory_search`、`memory_read`、`memory_file_history`、`memory_failures` 对匹配当前会话的条目附加 `isCurrentSession: true`（非当前会话省略该键）。
 2. **`memory_read` 三模式统一入口**：
    - 区间模式（兼容旧调用）：`session_id` + 可选 `from_seq` / `to_seq` / `max_chars`；
    - 锚点窗口模式（新增）：`session_id` + `around_seq` + 可选 `before`（默认 3，0–50）+ `after`（默认 3，0–50）+ `max_chars`，返回额外 `anchorSeq`；禁止与 `from_seq`/`to_seq` 混用；
@@ -104,9 +104,9 @@ CREATE TABLE IF NOT EXISTS event_blobs (
 4. **工具提示词（`MEMORY_LOG_TOOL_INSTRUCTIONS`）更新**：
    - 告知模型优先区分 `isCurrentSession: true`（当前对话而非独立历史证据）；
    - 说明 `memory_read(around_seq=...)`、`memory_read(event_id=..., offset=...)`、`memory_file_history` 与 `memory_failures` 的用途。
-5. **客户端 L0 证据溯源查看（`conversations.readMemoryEvent`）**：
-   - 主机注册只读 Wire 操作 `conversations.readMemoryEvent`（`unordered: true`），入参 `{ conversationId, eventId, offset?, limit? }`，严格复用 `searchScopesFor(conversationId)` 鉴权并调用 `memoryLog.readEventFull(...)`；
-   - 客户端 `MemoryPanel` 在主机声明 `conversations.readMemoryEvent` 且 L0 缓存条目携带 `sourceEventIds` 时展示「依据 / Evidence」按钮，按需拉取并展开最多前 5 条关联 L2 原文依据（来源会话归档或缺失时显式提示「来源日志不可用」），旧主机自动隐藏该入口。
+5. **客户端 L0 证据溯源查看（`conversations.readMemoryEvents`）**：
+   - 主机注册只读 Wire 操作 `conversations.readMemoryEvents`（`unordered: true`），入参 `{ conversationId, eventIds (1..5), offset?, limit? }`，严格校验边界并复用 `searchScopesFor(conversationId)` 鉴权后单次调用 `memoryLog.readEventsFull(...)`（底层压缩块缺失或损坏时失败关闭，映射为 `Refusal("memory_unavailable", ...)`）；
+   - 客户端 `MemoryPanel` 在主机声明 `conversations.readMemoryEvents` 且 L0 缓存条目携带 `sourceEventIds` 时展示「依据 / Evidence」按钮，单次批量拉取并展开最多前 5 条关联 L2 原文依据（来源会话归档或缺失时显式提示「来源日志不可用」，刷新面板或失效缓存时清空旧依据并拦截过期在途响应），旧主机自动隐藏该入口。
 
 ## 6. 验证计划
 

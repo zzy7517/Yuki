@@ -282,6 +282,19 @@ export class MemoryLogPlugin implements HostPlugin {
     );
   }
 
+  readEventsFull(
+    scopes: readonly string[],
+    eventIds: readonly number[],
+    options?: { offset?: number; limit?: number },
+  ): EventFullSliceResult[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readEventsFull(scopes, eventIds, options),
+    );
+  }
+
   readEventFull(
     scopes: readonly string[],
     eventId: number,

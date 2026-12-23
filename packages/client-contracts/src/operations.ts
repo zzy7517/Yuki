@@ -99,7 +99,7 @@ export const OPERATION_ACTIONS = {
     "setMemory",
     "testMemory",
     "readMemory",
-    "readMemoryEvent",
+    "readMemoryEvents",
     "searchMemory",
     "listMemoryCache",
     "setMemoryCache",

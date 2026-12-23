@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { constants, DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { deflateSync, inflateSync } from "node:zlib";
-import type { MemoryCacheEntry, MemorySearchHit } from "@yuki/client-contracts";
+import type {
+  MemoryCacheEntry,
+  MemoryEventEvidence,
+  MemorySearchHit,
+} from "@yuki/client-contracts";
 import type { DB } from "../../db";
 import { redactEventText } from "./redact";
 
@@ -183,25 +187,7 @@ export interface ReadWindowResult {
   anchorSeq?: number;
 }
 
-export interface EventFullSliceResult {
-  eventId: number;
-  sessionId: string;
-  scope: string;
-  seq: number;
-  ts: number;
-  role: string;
-  kind: string;
-  toolName: string | null;
-  filePath: string | null;
-  isError: boolean;
-  redacted: boolean;
-  hasFullText: boolean;
-  text: string;
-  totalLength: number;
-  offset: number;
-  limit: number;
-  hasMore: boolean;
-}
+export type EventFullSliceResult = MemoryEventEvidence;
 
 export interface FileHistoryHit {
   eventId: number;
@@ -367,70 +353,6 @@ function isBlankOrCommentTail(tail: string): boolean {
   return true;
 }
 
-function hasMultipleStatements(sql: string): boolean {
-  let inSingle = false;
-  let inDouble = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  let sawSemicolon = false;
-  for (let i = 0; i < sql.length; i += 1) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-    if (inLineComment) {
-      if (ch === "\n") inLineComment = false;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i += 1;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (ch === "'" && next === "'") {
-        i += 1;
-      } else if (ch === "'") {
-        inSingle = false;
-      }
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"' && next === '"') {
-        i += 1;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (ch === "-" && next === "-") {
-      inLineComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (sawSemicolon && ch !== undefined && !/\s/u.test(ch)) {
-      return true;
-    }
-    if (ch === ";") {
-      sawSemicolon = true;
-    }
-  }
-  return false;
-}
-
 function buildFtsMatchTokens(query: string): string {
   const parts = query
     .trim()
@@ -525,7 +447,7 @@ const TOOL_FILE_PATH_KEYS = [
 const PATCH_FILE_PATTERN = /^\*{3}\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/mu;
 
 const TOOL_ERROR_TEXT_PATTERN =
-  /^(?:Error:|Command failed\b|Exit code [1-9]\d*\b|Process exited with code [1-9]\d*\b)|\bexited with (?:exit )?code[:\s]+[1-9]\d*\b/imu;
+  /^(?:Error:|Command failed\b|Exit code [1-9]\d*\b|Process exited with code [1-9]\d*\b)|\b(?:Command|Process) exited with (?:exit )?code[:\s]+[1-9]\d*\b/iu;
 
 function normalizeFilePath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -593,7 +515,10 @@ function detectToolResultError(
   if (msg.isError === true || msg.is_error === true || msg.error === true) {
     return true;
   }
-  return TOOL_ERROR_TEXT_PATTERN.test(text);
+  if (msg.isError === false || msg.is_error === false || msg.error === false) {
+    return false;
+  }
+  return TOOL_ERROR_TEXT_PATTERN.test(text.trimStart());
 }
 
 function extractSessionEntryEvents(rawJson: string): {
@@ -2215,21 +2140,16 @@ export class MemoryLogStore {
     aroundSeq: number,
     options?: { before?: number; after?: number; maxChars?: number },
   ): ReadWindowResult | null {
+    if (!Number.isFinite(aroundSeq)) return null;
     const anchor = Math.max(1, Math.floor(aroundSeq));
-    const before = Math.max(
-      0,
-      Math.min(
-        Math.floor(options?.before ?? DEFAULT_AROUND_WINDOW),
-        MAX_AROUND_WINDOW,
-      ),
-    );
-    const after = Math.max(
-      0,
-      Math.min(
-        Math.floor(options?.after ?? DEFAULT_AROUND_WINDOW),
-        MAX_AROUND_WINDOW,
-      ),
-    );
+    const rawBefore = options?.before ?? DEFAULT_AROUND_WINDOW;
+    const rawAfter = options?.after ?? DEFAULT_AROUND_WINDOW;
+    const before = Number.isFinite(rawBefore)
+      ? Math.max(0, Math.min(Math.floor(rawBefore), MAX_AROUND_WINDOW))
+      : DEFAULT_AROUND_WINDOW;
+    const after = Number.isFinite(rawAfter)
+      ? Math.max(0, Math.min(Math.floor(rawAfter), MAX_AROUND_WINDOW))
+      : DEFAULT_AROUND_WINDOW;
     const result = this.readWindow(
       scopes,
       sessionId,
@@ -2242,19 +2162,33 @@ export class MemoryLogStore {
   }
 
   /**
-   * Read an untruncated slice of a single L2 event (inflating from `event_blobs` when archived).
-   * Strictly enforces scope visibility and non-archived/non-deleted status.
+   * Read untruncated slices for one or more L2 events in a single query, preserving requested ID order.
+   * Strictly enforces scope visibility, non-archived/non-deleted status, and fails closed if an
+   * archived full-text blob is missing or corrupt.
    */
-  readEventFull(
+  readEventsFull(
     scopes: readonly string[],
-    eventId: number,
+    eventIds: readonly number[],
     options?: { offset?: number; limit?: number },
-  ): EventFullSliceResult | null {
-    if (scopes.length === 0 || !Number.isSafeInteger(eventId) || eventId < 1) {
-      return null;
+  ): EventFullSliceResult[] {
+    const uniqueIds = [
+      ...new Set(eventIds.filter((id) => Number.isSafeInteger(id) && id >= 1)),
+    ];
+    if (scopes.length === 0 || uniqueIds.length === 0) {
+      return [];
     }
-    const placeholders = scopes.map(() => "?").join(", ");
-    const row = this.#db
+    const rawOffset = options?.offset ?? 0;
+    const rawLimit = options?.limit ?? DEFAULT_READ_MAX_CHARS;
+    const offset = Number.isFinite(rawOffset)
+      ? Math.max(0, Math.floor(rawOffset))
+      : 0;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(Math.floor(rawLimit), MAX_READ_MAX_CHARS))
+      : DEFAULT_READ_MAX_CHARS;
+
+    const idPlaceholders = uniqueIds.map(() => "?").join(", ");
+    const scopePlaceholders = scopes.map(() => "?").join(", ");
+    const rows = this.#db
       .prepare(
         `SELECT
           e.id,
@@ -2275,65 +2209,80 @@ export class MemoryLogStore {
         FROM events e
         JOIN sessions s ON s.id = e.session_id
         LEFT JOIN event_blobs b ON b.event_id = e.id
-        WHERE e.id = ?
-          AND s.scope IN (${placeholders})
+        WHERE e.id IN (${idPlaceholders})
+          AND s.scope IN (${scopePlaceholders})
           AND s.archived = 0
           AND s.deleted = 0`,
       )
-      .get(eventId, ...scopes) as
-      | {
-          id: number;
-          session_id: string;
-          scope: string;
-          seq: number;
-          ts: number;
-          role: string;
-          kind: string;
-          tool_name: string | null;
-          file_path: string | null;
-          is_error: number;
-          content: string;
-          redacted: number;
-          has_full_text: number;
-          blob_codec: string | null;
-          blob_payload: Uint8Array | null;
-        }
-      | undefined;
-    if (!row) return null;
+      .all(...uniqueIds, ...scopes) as {
+      id: number;
+      session_id: string;
+      scope: string;
+      seq: number;
+      ts: number;
+      role: string;
+      kind: string;
+      tool_name: string | null;
+      file_path: string | null;
+      is_error: number;
+      content: string;
+      redacted: number;
+      has_full_text: number;
+      blob_codec: string | null;
+      blob_payload: Uint8Array | null;
+    }[];
 
-    let fullText = row.content;
-    if (row.blob_payload !== null && row.blob_codec === "deflate") {
-      fullText = inflateSync(row.blob_payload).toString("utf8");
+    const byId = new Map<number, EventFullSliceResult>();
+    for (const row of rows) {
+      let fullText = row.content;
+      if (row.has_full_text === 1) {
+        if (row.blob_payload === null || row.blob_codec !== "deflate") {
+          throw new Error(
+            `Archived full-text blob for event ${row.id} is missing or uses unsupported codec`,
+          );
+        }
+        fullText = inflateSync(row.blob_payload).toString("utf8");
+      }
+      const text = fullText.slice(offset, offset + limit);
+      byId.set(row.id, {
+        eventId: row.id,
+        sessionId: row.session_id,
+        scope: row.scope,
+        seq: row.seq,
+        ts: row.ts,
+        role: row.role,
+        kind: row.kind,
+        toolName: row.tool_name,
+        filePath: row.file_path,
+        isError: row.is_error === 1,
+        redacted: row.redacted === 1,
+        hasFullText: row.has_full_text === 1,
+        text,
+        totalLength: fullText.length,
+        offset,
+        limit,
+        hasMore: offset + limit < fullText.length,
+      });
     }
 
-    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
-    const limit = Math.max(
-      1,
-      Math.min(
-        Math.floor(options?.limit ?? DEFAULT_READ_MAX_CHARS),
-        MAX_READ_MAX_CHARS,
-      ),
-    );
-    const text = fullText.slice(offset, offset + limit);
-    return {
-      eventId: row.id,
-      sessionId: row.session_id,
-      scope: row.scope,
-      seq: row.seq,
-      ts: row.ts,
-      role: row.role,
-      kind: row.kind,
-      toolName: row.tool_name,
-      filePath: row.file_path,
-      isError: row.is_error === 1,
-      redacted: row.redacted === 1,
-      hasFullText: row.has_full_text === 1,
-      text,
-      totalLength: fullText.length,
-      offset,
-      limit,
-      hasMore: offset + limit < fullText.length,
-    };
+    const ordered: EventFullSliceResult[] = [];
+    for (const id of uniqueIds) {
+      const hit = byId.get(id);
+      if (hit) ordered.push(hit);
+    }
+    return ordered;
+  }
+
+  /**
+   * Read an untruncated slice of a single L2 event (inflating from `event_blobs` when archived).
+   * Strictly enforces scope visibility and non-archived/non-deleted status.
+   */
+  readEventFull(
+    scopes: readonly string[],
+    eventId: number,
+    options?: { offset?: number; limit?: number },
+  ): EventFullSliceResult | null {
+    return this.readEventsFull(scopes, [eventId], options)[0] ?? null;
   }
 
   /**
@@ -2581,11 +2530,10 @@ export class MemoryLogStore {
       });
 
       const stmt = reader.prepare(trimmed);
-      if (typeof stmt.sourceSQL === "string") {
-        if (!isBlankOrCommentTail(trimmed.slice(stmt.sourceSQL.length))) {
-          throw new Error("Only a single SELECT statement is allowed");
-        }
-      } else if (hasMultipleStatements(trimmed)) {
+      if (
+        typeof stmt.sourceSQL !== "string" ||
+        !isBlankOrCommentTail(trimmed.slice(stmt.sourceSQL.length))
+      ) {
         throw new Error("Only a single SELECT statement is allowed");
       }
       const rows: Record<string, unknown>[] = [];
@@ -3011,10 +2959,32 @@ export class MemoryLogStore {
       const h2 = probe
         .prepare("SELECT content FROM t_tri WHERE t_tri MATCH ?")
         .all('"内存泄漏"');
-      probe.prepare("DELETE FROM t_u61 WHERE rowid = 1").run();
-      const afterDelete = probe
+      probe
+        .prepare("UPDATE t_u61 SET content = ? WHERE rowid = 1")
+        .run("vitest run --silent");
+      probe
+        .prepare("UPDATE t_tri SET content = ? WHERE rowid = 1")
+        .run("死锁排查手册");
+      const u1Old = probe
         .prepare("SELECT content FROM t_u61 WHERE t_u61 MATCH ?")
         .all('"cargo"');
+      const u1New = probe
+        .prepare("SELECT content FROM t_u61 WHERE t_u61 MATCH ?")
+        .all('"vitest"');
+      const u2Old = probe
+        .prepare("SELECT content FROM t_tri WHERE t_tri MATCH ?")
+        .all('"内存泄漏"');
+      const u2New = probe
+        .prepare("SELECT content FROM t_tri WHERE t_tri MATCH ?")
+        .all('"死锁排查"');
+      probe.prepare("DELETE FROM t_u61 WHERE rowid = 1").run();
+      probe.prepare("DELETE FROM t_tri WHERE rowid = 1").run();
+      const d1 = probe
+        .prepare("SELECT content FROM t_u61 WHERE t_u61 MATCH ?")
+        .all('"vitest"');
+      const d2 = probe
+        .prepare("SELECT content FROM t_tri WHERE t_tri MATCH ?")
+        .all('"死锁排查"');
       probe.exec("ROLLBACK TO SAVEPOINT sp_selftest");
       probe.exec("RELEASE SAVEPOINT sp_selftest");
 
@@ -3046,7 +3016,12 @@ export class MemoryLogStore {
       return (
         h1.length === 1 &&
         h2.length === 1 &&
-        afterDelete.length === 0 &&
+        u1Old.length === 0 &&
+        u1New.length === 1 &&
+        u2Old.length === 0 &&
+        u2New.length === 1 &&
+        d1.length === 0 &&
+        d2.length === 0 &&
         writeBlocked &&
         multiDetected &&
         blobOk

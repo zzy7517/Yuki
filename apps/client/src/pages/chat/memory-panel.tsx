@@ -25,6 +25,14 @@ import { Disclosure } from "../../ui";
 
 type Page = ConversationResults["readMemory"];
 
+interface EvidenceState {
+  open: boolean;
+  busy: boolean;
+  failed: boolean;
+  loaded: boolean;
+  items: MemoryEventEvidence[];
+}
+
 function stripInlineHotCache(text: string): string {
   if (!text.startsWith("L0 Hot Cache\n")) {
     return text;
@@ -138,10 +146,8 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   const hits = signal<MemorySearchHit[] | undefined>();
   const cacheEntries = signal<MemoryCacheEntry[]>([]);
   const cacheLoaded = signal(false);
-  const expandedEvidence = signal<Record<string, boolean>>({});
-  const evidenceItems = signal<Record<string, MemoryEventEvidence[]>>({});
-  const evidenceBusy = signal<Record<string, boolean>>({});
-  const evidenceFailed = signal<Record<string, boolean>>({});
+  const evidence = signal<Record<string, EvidenceState>>({});
+  let evidenceEpoch = 0;
   let closed = false;
   const isClosed = (): boolean => closed;
   cleanup(() => {
@@ -218,10 +224,11 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
         id,
       });
       if (!isClosed()) {
+        evidenceEpoch += 1;
         cacheEntries.set(cacheEntries().filter((entry) => entry.id !== id));
-        const nextExpanded = { ...expandedEvidence() };
-        delete nextExpanded[id];
-        expandedEvidence.set(nextExpanded);
+        const nextEvidence = { ...evidence() };
+        delete nextEvidence[id];
+        evidence.set(nextEvidence);
       }
     } catch {
       // Keep existing list on transient error.
@@ -231,48 +238,77 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   async function toggleEvidence(entry: MemoryCacheEntry): Promise<void> {
     if (
       isClosed() ||
-      !host.can("conversations.readMemoryEvent") ||
+      !host.can("conversations.readMemoryEvents") ||
       entry.sourceEventIds.length === 0
     ) {
       return;
     }
     const id = entry.id;
-    if (expandedEvidence()[id]) {
-      expandedEvidence.set({ ...expandedEvidence(), [id]: false });
+    const prev = evidence()[id];
+    if (prev?.open) {
+      evidence.set({
+        ...evidence(),
+        [id]: { ...prev, open: false },
+      });
       return;
     }
-    expandedEvidence.set({ ...expandedEvidence(), [id]: true });
-    if (evidenceBusy()[id] || (evidenceItems()[id] && !evidenceFailed()[id])) {
+    if (prev?.busy) {
+      evidence.set({
+        ...evidence(),
+        [id]: { ...prev, open: true },
+      });
       return;
     }
-    evidenceBusy.set({ ...evidenceBusy(), [id]: true });
-    evidenceFailed.set({ ...evidenceFailed(), [id]: false });
+    if (prev?.loaded && !prev.failed) {
+      evidence.set({
+        ...evidence(),
+        [id]: { ...prev, open: true },
+      });
+      return;
+    }
+    const requestEpoch = evidenceEpoch;
+    evidence.set({
+      ...evidence(),
+      [id]: {
+        open: true,
+        busy: true,
+        failed: false,
+        loaded: false,
+        items: prev?.items ?? [],
+      },
+    });
     try {
-      const ids = entry.sourceEventIds.slice(0, 5);
-      const responses = await Promise.all(
-        ids.map((eventId) =>
-          host.call("conversations", "readMemoryEvent", {
-            conversationId: props.id,
-            eventId,
-            offset: 0,
-            limit: 1200,
-          }),
-        ),
-      );
-      if (isClosed()) return;
-      const loaded = responses
-        .map((res) => res.event)
-        .filter((ev): ev is MemoryEventEvidence => ev !== null);
-      evidenceItems.set({ ...evidenceItems(), [id]: loaded });
-      evidenceFailed.set({ ...evidenceFailed(), [id]: false });
+      const answer = await host.call("conversations", "readMemoryEvents", {
+        conversationId: props.id,
+        eventIds: entry.sourceEventIds.slice(0, 5),
+        offset: 0,
+        limit: 1200,
+      });
+      if (isClosed() || requestEpoch !== evidenceEpoch) return;
+      const current = evidence()[id];
+      evidence.set({
+        ...evidence(),
+        [id]: {
+          open: current?.open ?? true,
+          busy: false,
+          failed: false,
+          loaded: true,
+          items: answer.events,
+        },
+      });
     } catch {
-      if (!isClosed()) {
-        evidenceFailed.set({ ...evidenceFailed(), [id]: true });
-      }
-    } finally {
-      if (!isClosed()) {
-        evidenceBusy.set({ ...evidenceBusy(), [id]: false });
-      }
+      if (isClosed() || requestEpoch !== evidenceEpoch) return;
+      const current = evidence()[id];
+      evidence.set({
+        ...evidence(),
+        [id]: {
+          open: current?.open ?? true,
+          busy: false,
+          failed: true,
+          loaded: false,
+          items: [],
+        },
+      });
     }
   }
 
@@ -293,6 +329,8 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       result.set(answer);
       page.set(number);
       if (answer.provider === "sqlite") {
+        evidenceEpoch += 1;
+        evidence.set({});
         await loadCache();
       }
     } catch {
@@ -409,16 +447,16 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
                   </Selectable>
                   <If
                     when={
-                      host.can("conversations.readMemoryEvent") &&
+                      host.can("conversations.readMemoryEvents") &&
                       entry().sourceEventIds.length > 0
                     }
                   >
                     <Button
                       tone="ghost"
                       size={size()}
-                      busy={evidenceBusy()[entry().id] === true}
+                      busy={evidence()[entry().id]?.busy === true}
                       label={uiText(
-                        expandedEvidence()[entry().id] === true
+                        evidence()[entry().id]?.open === true
                           ? "memoryCacheHideEvidence"
                           : "memoryCacheEvidence",
                       )}
@@ -434,21 +472,21 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
                     />
                   </If>
                 </View>
-                <If when={expandedEvidence()[entry().id] === true}>
+                <If when={evidence()[entry().id]?.open === true}>
                   <View style={{ paddingLeft: space[12], gap: space[4] }}>
-                    <If when={evidenceFailed()[entry().id] === true}>
+                    <If when={evidence()[entry().id]?.failed === true}>
                       <Label variant="small" tone="red">
                         {uiText("memoryReadFailed")}
                       </Label>
                     </If>
                     <If
                       when={
-                        evidenceFailed()[entry().id] !== true &&
-                        evidenceBusy()[entry().id] !== true
+                        evidence()[entry().id]?.failed !== true &&
+                        evidence()[entry().id]?.busy !== true
                       }
                     >
                       <If
-                        when={(evidenceItems()[entry().id]?.length ?? 0) > 0}
+                        when={(evidence()[entry().id]?.items.length ?? 0) > 0}
                         else={
                           <Label variant="small" tone="muted">
                             {uiText("memoryCacheEvidenceEmpty")}
@@ -457,7 +495,7 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
                       >
                         <Selectable style={{ gap: space[4] }}>
                           <Each
-                            of={evidenceItems()[entry().id] ?? []}
+                            of={evidence()[entry().id]?.items ?? []}
                             key={(ev) => String(ev.eventId)}
                           >
                             {(ev) => (
