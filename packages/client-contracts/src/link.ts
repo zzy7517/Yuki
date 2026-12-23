@@ -1,6 +1,7 @@
 import type { PromptImage } from "./operations";
 import type { MachinePlaceOp } from "./places/types";
 import type { ProcessStep, ToolActivity } from "./product";
+import type { RuntimeTokenCounts } from "./usage";
 
 /**
  * The link between the primary and a machine that runs the daemon.
@@ -88,17 +89,7 @@ interface RunMessageUsage {
   /** The model that answered, as the runtime reported it (not the one asked for). */
   model: string;
   /** Null when the runtime reported no tokens for it: not a count of zero. */
-  tokens: TokenCounts | null;
-}
-
-/** Tokens: cache reads and writes beside `input`, not in it. */
-interface TokenCounts {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  /** A subset of `output`; absent when the runtime gives no reasoning breakdown. */
-  reasoning?: number;
+  tokens: RuntimeTokenCounts | null;
 }
 
 interface RunFailureView {

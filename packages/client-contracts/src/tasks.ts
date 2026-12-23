@@ -23,6 +23,7 @@
  */
 import type { TaskStatus } from "./data";
 import type { AttachmentView, MessageView, TimelineSection } from "./product";
+import type { CacheReportMetrics, TokenBreakdownWithRetention } from "./usage";
 
 /* ------------------------------------------------------------------ views */
 
@@ -1196,10 +1197,17 @@ export interface TaskStepView {
 /* ------------------------------------------------------------------ usage */
 
 /**
- * Tokens summed over the messages that reported them. `total` is the four parts together; there is
- * no money here, only tokens.
+ * Tokens and costs summed over the messages of a task, model bucket, or run that reported token
+ * data (`TaskUsageBrief.tokens` / `TaskUsageGroup.tokens` is `null` as a whole when no message
+ * reported tokens).
+ *
+ * Composes `TokenBreakdownWithRetention` and `CacheReportMetrics` with `usage.ts`: `reasoning`
+ * and `cost` use `null` when unreported or unpriced, while `requests`, `cost`, and `unpriced`
+ * remain optional so older hosts that emitted token-only task totals still satisfy the contract.
  */
-export interface TaskTokenTotals {
+export interface TaskTokenTotals
+  extends TokenBreakdownWithRetention,
+    CacheReportMetrics {
   /** Deltas and legacy rows can each cover more than one request. */
   requests?: number;
   estimatedRequests?: number;
@@ -1208,29 +1216,13 @@ export interface TaskTokenTotals {
   childTokens?: number;
   childCost?: number | null;
   childUnpriced?: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  /** Portion of `cacheWrite` billed at 1-hour retention TTL. Absent from older hosts. */
-  cacheWrite1h?: number;
   /** A subset of `output`. Null when none of the messages broke reasoning out. */
   reasoning: number | null;
   total: number;
   /** USD cost summed from priced rows; null when no row was priced. Absent from older hosts. */
   cost?: number | null;
-  /** Portion of `cost` from authoritative provider-reported cost. Absent from older hosts. */
-  providerCost?: number;
   /** Requests whose model had no known price. Absent from older hosts. */
   unpriced?: number;
-  /** Total tokens belonging to unpriced requests. Absent from older hosts. */
-  unpricedTokens?: number;
-  /** Prompt tokens across requests where runtime reported cache counters separately. */
-  cacheReportedPrompt?: number;
-  /** Cache read tokens across requests where runtime reported cache counters separately. */
-  cacheReportedRead?: number;
-  /** Net USD saved by prompt cache reads relative to full input pricing. */
-  cacheSavings?: number;
 }
 
 /**
