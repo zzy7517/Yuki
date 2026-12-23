@@ -107,6 +107,7 @@ import {
   type Started,
 } from "@yuki/remote/protocol";
 import {
+  filterLeaderMcpServers,
   isLeaderLaunch,
   rowOf,
   RUNTIME_CACHE_TTL_MS,
@@ -1153,7 +1154,10 @@ export class RemoteRuntimes {
     // stdio MCP server for the CLI there.
     const bridges: { name: string; bridgeId: string }[] = [];
     const forwarded: McpServer[] = [];
-    for (const server of given.mcpServers ?? []) {
+    const allowedServers = isLeaderLaunch(given)
+      ? filterLeaderMcpServers(given.mcpServers ?? [])
+      : (given.mcpServers ?? []);
+    for (const server of allowedServers) {
       const served = this.#bridge.served(server);
       if (served === null) {
         forwarded.push(server);

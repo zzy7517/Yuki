@@ -13,6 +13,8 @@ import type {
 export interface OpContext {
   /** Send a frame to the client that called. */
   reply: (frame: ServerFrame) => void;
+  /** Connection id of the calling socket, when dispatched over a live client connection. */
+  socketId?: number | undefined;
 }
 
 /** What an action did, beyond what it returns. */

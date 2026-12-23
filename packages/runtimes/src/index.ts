@@ -27,9 +27,12 @@ export { dictate, validRecording } from "./dictation";
 
 export { RuntimeAdmin, adminRequest } from "./admin";
 export {
+  filterLeaderMcpServers,
+  isLeaderAllowedMcpServer,
   isLeaderLaunch,
   leaderOptions,
   leaderRefusal,
+  YUKI_BROWSER_MCP_NAME,
   YUKI_MCP_BRIDGE_NAME,
 } from "./leader";
 export {
