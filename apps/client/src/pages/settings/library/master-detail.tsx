@@ -535,13 +535,27 @@ export function LibraryListRow(props: {
               {props.subtitle}
             </Label>
           </If>
+          <If
+            when={props.diffBadge !== undefined || props.trailing !== undefined}
+          >
+            <View
+              style={{
+                ...row,
+                flexWrap: "wrap",
+                gap: space[4],
+                paddingTop: space[2],
+                minWidth: 0,
+              }}
+            >
+              {props.diffBadge}
+              {props.trailing}
+            </View>
+          </If>
         </View>
       </View>
 
       <If
         when={
-          props.diffBadge !== undefined ||
-          props.trailing !== undefined ||
           (!props.picking && props.agents.length > 0) ||
           (props.narrow && !props.picking)
         }
@@ -569,8 +583,6 @@ export function LibraryListRow(props: {
               onLocked={props.onShareLocked}
             />
           </If>
-          {props.diffBadge}
-          {props.trailing}
           <If when={props.narrow && !props.picking}>
             <Icon name="right" size={icon.sm} tone="faint" />
           </If>

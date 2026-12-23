@@ -41,6 +41,7 @@ import {
   type Found,
   type FoundOther,
   foundServers,
+  mergeSameNameFound,
   sameDefinition,
   sameLaunch,
 } from "./found";
@@ -303,20 +304,27 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
   /**
    * Match native discovered servers against a catalog row by name or equivalent launch,
    * partitioning into matching native origins vs differing same-name runtime definitions.
+   *
+   * When matched by launch under a *different* name, only the launch-matching runtime places
+   * are consumed; differing `one.others` under the old name remain unconsumed so they stay
+   * visible as their own native entry instead of being swallowed or misreported as diffs.
    */
   const matchNativeForRow = (
     row: McpRow,
     nativeOwn: readonly Found[],
   ): {
-    matchedKeys: string[];
+    consumedPlaces: string[];
     nativeRuntimes: McpNativeOrigin[];
     diffRuntimes: McpRuntimeDiff[];
   } => {
-    const matchedKeys: string[] = [];
+    const consumedPlaces: string[] = [];
     const nativeRuntimes: McpNativeOrigin[] = [];
     const diffRuntimes: McpRuntimeDiff[] = [];
     const seenNative = new Set<string>();
     const seenDiff = new Set<string>();
+
+    const placeKey = (name: string, runtime: string): string =>
+      `${name}\u0000${runtime}`;
 
     const addNative = (origin: McpNativeOrigin): void => {
       if (seenNative.has(origin.runtime)) return;
@@ -331,46 +339,68 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
 
     for (const one of nativeOwn) {
       const nameMatched = one.name === row.name;
-      const launchMatched = sameLaunch(row, one);
-      if (!nameMatched && !launchMatched) continue;
-      matchedKeys.push(one.key);
+      if (nameMatched) {
+        const primaryMatches = sameDefinition(row, one);
+        for (const place of one.from) {
+          consumedPlaces.push(placeKey(one.name, place.runtime));
+          if (primaryMatches) {
+            addNative({
+              runtime: place.runtime,
+              file: place.file,
+              name: place.name,
+            });
+          } else {
+            addDiff({
+              runtime: place.runtime,
+              file: place.file,
+              name: place.name,
+              transport: one.transport,
+              command: one.command,
+              args: one.args,
+              url: one.url,
+              env: one.env,
+              headers: one.headers,
+            });
+          }
+        }
+        for (const other of one.others) {
+          consumedPlaces.push(placeKey(one.name, other.runtime));
+          if (sameDefinition(row, other)) {
+            addNative({
+              runtime: other.runtime,
+              file: other.file,
+              name: other.name,
+            });
+          } else {
+            addDiff(other);
+          }
+        }
+        continue;
+      }
 
-      const primaryMatches =
-        sameDefinition(row, one) || (!nameMatched && launchMatched);
-      for (const place of one.from) {
-        if (primaryMatches) {
+      // Different name: only consume places whose launch matches `row`; leave differing `others` intact.
+      if (sameLaunch(row, one)) {
+        for (const place of one.from) {
+          consumedPlaces.push(placeKey(one.name, place.runtime));
           addNative({
             runtime: place.runtime,
             file: place.file,
             name: place.name,
           });
-        } else {
-          addDiff({
-            runtime: place.runtime,
-            file: place.file,
-            name: place.name,
-            transport: one.transport,
-            command: one.command,
-            args: one.args,
-            url: one.url,
-            env: one.env,
-            headers: one.headers,
-          });
         }
       }
       for (const other of one.others) {
-        if (sameDefinition(row, other)) {
+        if (sameLaunch(row, other)) {
+          consumedPlaces.push(placeKey(one.name, other.runtime));
           addNative({
             runtime: other.runtime,
             file: other.file,
             name: other.name,
           });
-        } else {
-          addDiff(other);
         }
       }
     }
-    return { matchedKeys, nativeRuntimes, diffRuntimes };
+    return { consumedPlaces, nativeRuntimes, diffRuntimes };
   };
 
   const syncRow = (row: McpRow): void => {
@@ -481,6 +511,46 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     };
   };
 
+  /** Compute remaining native-only entries not consumed by any catalog row. */
+  const remainingNative = (
+    nativeOwn: readonly Found[],
+    consumedPlaces: ReadonlySet<string>,
+  ): Found[] => {
+    const out: Found[] = [];
+    for (const one of nativeOwn) {
+      const remainingFrom = one.from.filter(
+        (place) => !consumedPlaces.has(`${one.name}\u0000${place.runtime}`),
+      );
+      const remainingOthers = one.others.filter(
+        (other) => !consumedPlaces.has(`${one.name}\u0000${other.runtime}`),
+      );
+      if (remainingFrom.length === 0 && remainingOthers.length === 0) continue;
+      if (remainingFrom.length > 0) {
+        out.push({ ...one, from: remainingFrom, others: remainingOthers });
+      } else {
+        out.push(
+          mergeSameNameFound(
+            one.name,
+            remainingOthers.map((other) => ({
+              runtime: other.runtime,
+              file: other.file,
+              made: {
+                name: other.name,
+                transport: other.transport,
+                command: other.command,
+                args: other.args,
+                url: other.url,
+                env: other.env,
+                headers: other.headers,
+              },
+            })),
+          ),
+        );
+      }
+    }
+    return out;
+  };
+
   /** Unified single list: catalog rows (enriched with native origins & diffs) + native-only servers. */
   const views = (): McpServerView[] => {
     const rows = catalog.rows();
@@ -491,14 +561,13 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       list.push(rec);
       appliedByServer.set(rec.serverId, list);
     }
-    const matchedKeys = new Set<string>();
+    const consumedPlaces = new Set<string>();
     const out: McpServerView[] = rows.map((row) => {
       const matched = matchNativeForRow(row, nativeOwn);
-      for (const key of matched.matchedKeys) matchedKeys.add(key);
+      for (const key of matched.consumedPlaces) consumedPlaces.add(key);
       return catalogView(row, matched, appliedByServer.get(row.id) ?? []);
     });
-    for (const one of nativeOwn) {
-      if (matchedKeys.has(one.key)) continue;
+    for (const one of remainingNative(nativeOwn, consumedPlaces)) {
       out.push(nativeView(one));
     }
     return out;
@@ -521,8 +590,18 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     draft: McpDraft,
   ): { row: McpRow; alreadyMatched: boolean } => {
     scanCache = undefined;
+    const rows = catalog.rows();
     const { servers: nativeOwn } = scanNativeOwn();
-    const one = nativeOwn.find((item) => item.key === key);
+    const consumedPlaces = new Set<string>();
+    for (const row of rows) {
+      for (const place of matchNativeForRow(row, nativeOwn).consumedPlaces) {
+        consumedPlaces.add(place);
+      }
+    }
+    const one =
+      remainingNative(nativeOwn, consumedPlaces).find(
+        (item) => item.key === key,
+      ) ?? nativeOwn.find((item) => item.key === key);
     if (one === undefined) {
       throw new Refusal(
         "notFound",
@@ -530,9 +609,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         { key },
       );
     }
-    const existing = catalog
-      .rows()
-      .find((row) => row.name === one.name || sameLaunch(row, one));
+    const existing = rows.find(
+      (row) => row.name === one.name || sameLaunch(row, one),
+    );
     if (existing !== undefined) {
       catalog.update(existing.id, draft);
       return { row: catalog.require(existing.id), alreadyMatched: true };
@@ -562,25 +641,63 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         if (v !== null) headersMerged[k] = v;
       }
     }
+    const nextTransport = draft.transport ?? one.transport;
+    const nextCommand =
+      draft.command !== undefined ? draft.command : one.command;
+    const nextArgs = draft.args ?? one.args;
+    const nextUrl = draft.url !== undefined ? draft.url : one.url;
+    const nextEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(envMerged)) {
+      if (v !== null) nextEnv[k] = v;
+    }
+    const nextHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headersMerged)) {
+      if (v !== null) nextHeaders[k] = v;
+    }
+    const promotedDef = {
+      transport: nextTransport,
+      command: nextCommand,
+      args: nextArgs,
+      url: nextUrl,
+      env: nextEnv,
+      headers: nextHeaders,
+    };
+    // If editing a native server changed its definition under the same name, exclude runtimes
+    // whose original native files now differ so we never attempt to overwrite them or trap the
+    // user in a spurious conflict error.
+    const sameNameChanged =
+      name === one.name && !sameDefinition(promotedDef, one);
+    const conflictingRuntimes = new Set<string>();
+    if (name === one.name) {
+      if (sameNameChanged) {
+        for (const place of one.from) conflictingRuntimes.add(place.runtime);
+      }
+      for (const other of one.others) {
+        if (!sameDefinition(promotedDef, other)) {
+          conflictingRuntimes.add(other.runtime);
+        }
+      }
+    }
+    const initialAgents = (draft.agents ?? nativeAgentKeys(one.from)).filter(
+      (targetId) => {
+        if (conflictingRuntimes.size === 0) return true;
+        for (const rt of runtimesFromTargets([targetId])) {
+          if (conflictingRuntimes.has(rt)) return false;
+        }
+        return true;
+      },
+    );
     const added = catalog.add({
       name,
-      transport: draft.transport ?? one.transport,
-      ...(draft.command !== undefined
-        ? { command: draft.command }
-        : one.command === null
-          ? {}
-          : { command: one.command }),
-      args: draft.args ?? one.args,
+      transport: nextTransport,
+      ...(nextCommand === null ? {} : { command: nextCommand }),
+      args: nextArgs,
       ...(Object.keys(envMerged).length === 0 ? {} : { env: envMerged }),
-      ...(draft.url !== undefined
-        ? { url: draft.url }
-        : one.url === null
-          ? {}
-          : { url: one.url }),
+      ...(nextUrl === null ? {} : { url: nextUrl }),
       ...(Object.keys(headersMerged).length === 0
         ? {}
         : { headers: headersMerged }),
-      agents: draft.agents ?? nativeAgentKeys(one.from),
+      agents: initialAgents,
       ...(draft.enabled === undefined ? {} : { enabled: draft.enabled }),
       ...(draft.direct === undefined ? {} : { direct: draft.direct }),
       ...(draft.disabledTools === undefined

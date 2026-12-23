@@ -424,6 +424,20 @@ export function ServerForm(props: {
         <AgentChips
           agents={props.agents}
           ticked={one().agents}
+          blocked={(id) => {
+            if (!existing?.diffRuntimes?.length) return undefined;
+            const target = props.agents.find((agent) => agent.id === id);
+            const rt = id.startsWith("runtime:")
+              ? id.slice(8)
+              : (target?.runtime ?? host.agent(id)?.runtime);
+            if (
+              rt !== undefined &&
+              existing.diffRuntimes.some((diff) => diff.runtime === rt)
+            ) {
+              return uiText("mcpDiffTag");
+            }
+            return undefined;
+          }}
           all
           onChange={(ticked) => set({ agents: ticked })}
         />

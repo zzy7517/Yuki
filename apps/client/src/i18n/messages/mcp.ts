@@ -62,7 +62,10 @@ export const mcpMessages = {
     "这是 {{runtime}} 自己的原生配置，Yuki 不会删除原配置",
   ],
   mcpDiffersIn: ["• Differs in {{agents}}", "• {{agents}} 中不同"],
-  mcpDiffersMore: ["{{first}} and {{count}} more", "{{first}} 等 {{total}} 个"],
+  mcpDiffersInMore: [
+    "• Differs in {{first}} and {{count}} more",
+    "• {{first}} 等 {{total}} 个中不同",
+  ],
   mcpDiffDetailHeading: [
     "Different config in other runtimes",
     "其他运行时中有不同配置",
@@ -257,11 +260,6 @@ export const mcpMessages = {
   libraryShareAgents: ["Share with runtimes", "共享给运行时"],
   librarySharePopoverTitle: ["Runtimes", "运行时"],
   librarySharePopoverTitleAgents: ["Agents", "智能体"],
-  libraryShareSummary: [
-    "Shared with {{count}} runtimes",
-    "已共享给 {{count}} 个运行时",
-  ],
-  libraryShareNone: ["Share", "共享"],
   libraryShowMore: ["Show {{count}} more", "显示其余 {{count}} 个"],
   libraryShowLess: ["Show less", "收起"],
   libraryAgentFilterRuntime: ["All runtimes", "全部运行时"],

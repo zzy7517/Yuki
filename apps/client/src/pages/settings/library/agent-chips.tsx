@@ -1,5 +1,6 @@
 import type { JSX } from "nsh";
 import { cleanup, signal, View } from "nsh";
+import { SmoothScroll } from "../../../components";
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { LetterBox } from "../section";
 import { AgentFace } from "../../../components/agent-face";
@@ -7,7 +8,6 @@ import { canHover, touchScreen } from "../../../components/menu";
 import { colors, focusRing, row } from "../../../components/theme";
 import {
   avatar,
-  border,
   control,
   icon,
   opacity,
@@ -78,8 +78,9 @@ export interface ShareTargetState {
 
 /** Max active runtime icons rendered inline on a compact list row before collapsing to `+N`. */
 const MAX_ROW_ICONS = 4;
-/** Width of the on-demand Agent / Runtime share popover (on the 4px design grid). */
+/** Width and max scroll height of the on-demand Agent / Runtime share popover (on the 4px design grid). */
 const sharePopupWidth = 224;
+const sharePopupMaxHeight = 280;
 
 /**
  * Pure static display of ONLY the runtimes/agents where an item is currently active.
@@ -210,94 +211,96 @@ export function RowShareControl(props: {
             )}
           </Label>
         </View>
-        <Each of={props.agents} key={(agent) => agent.id}>
-          {(agent) => {
-            const state = () => props.stateOf(agent());
-            const blocked = () =>
-              props.disabled === true || state().blocked !== undefined;
-            const hint = () => hintOf(state());
-            const rowLabel = (): string => {
-              const base = agent().name;
-              const extra = hint();
-              return extra === undefined ? base : `${base}: ${extra}`;
-            };
-            return (
-              <View
-                testID={props.optionTestID?.(agent().id)}
-                role="checkbox"
-                accessibilityLabel={rowLabel()}
-                accessibilityState={{
-                  checked: state().active,
-                  disabled: blocked(),
-                }}
-                onPress={() => {
-                  const st = state();
-                  if (props.disabled || st.blocked !== undefined) return;
-                  if (st.locked !== undefined) {
-                    props.onLocked?.(agent(), st.locked);
-                    return;
-                  }
-                  props.onToggle(agent(), !st.active);
-                }}
-                hoverStyle={
-                  canHover && !blocked()
-                    ? { backgroundColor: c().selectedSoft }
-                    : undefined
-                }
-                focusVisibleStyle={focusRing(c(), "inset")}
-                style={{
-                  ...row,
-                  minHeight: touchScreen ? control.touch : control.lg,
-                  paddingHorizontal: space[12],
-                  gap: space[8],
-                  opacity: blocked() ? opacity.disabled : 1,
-                  cursor: blocked() ? "default" : "pointer",
-                }}
-              >
+        <SmoothScroll style={{ maxHeight: sharePopupMaxHeight }}>
+          <Each of={props.agents} key={(agent) => agent.id}>
+            {(agent) => {
+              const state = () => props.stateOf(agent());
+              const blocked = () =>
+                props.disabled === true || state().blocked !== undefined;
+              const hint = () => hintOf(state());
+              const rowLabel = (): string => {
+                const base = agent().name;
+                const extra = hint();
+                return extra === undefined ? base : `${base}: ${extra}`;
+              };
+              return (
                 <View
+                  testID={props.optionTestID?.(agent().id)}
+                  role="checkbox"
+                  accessibilityLabel={rowLabel()}
+                  accessibilityState={{
+                    checked: state().active,
+                    disabled: blocked(),
+                  }}
+                  onPress={() => {
+                    const st = state();
+                    if (props.disabled || st.blocked !== undefined) return;
+                    if (st.locked !== undefined) {
+                      props.onLocked?.(agent(), st.locked);
+                      return;
+                    }
+                    props.onToggle(agent(), !st.active);
+                  }}
+                  hoverStyle={
+                    canHover && !blocked()
+                      ? { backgroundColor: c().selectedSoft }
+                      : undefined
+                  }
+                  focusVisibleStyle={focusRing(c(), "inset")}
                   style={{
-                    width: icon.md,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
+                    ...row,
+                    minHeight: touchScreen ? control.touch : control.lg,
+                    paddingHorizontal: space[12],
+                    gap: space[8],
+                    opacity: blocked() ? opacity.disabled : 1,
+                    cursor: blocked() ? "default" : "pointer",
                   }}
                 >
-                  <If when={state().active}>
-                    <Icon name="check" size={icon.sm} tone="ink" />
-                  </If>
-                  <If when={!state().active && state().locked === "diff"}>
-                    <Icon name="warning" size={icon.sm} tone="warningInk" />
+                  <View
+                    style={{
+                      width: icon.md,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <If when={state().active}>
+                      <Icon name="check" size={icon.sm} tone="ink" />
+                    </If>
+                    <If when={!state().active && state().locked === "diff"}>
+                      <Icon name="warning" size={icon.sm} tone="warningInk" />
+                    </If>
+                  </View>
+                  <TargetFace id={agent().id} size={avatar.sm} />
+                  <Label
+                    variant="small"
+                    weight={state().active ? weight.medium : weight.regular}
+                    tone={blocked() ? "muted" : "ink"}
+                    lines={1}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
+                    {agent().name}
+                  </Label>
+                  <If when={hint() !== undefined}>
+                    <Label
+                      variant="caption"
+                      tone={
+                        state().locked === "diff"
+                          ? "warningInk"
+                          : state().error !== undefined
+                            ? "red"
+                            : "muted"
+                      }
+                      lines={1}
+                    >
+                      {hint() ?? ""}
+                    </Label>
                   </If>
                 </View>
-                <TargetFace id={agent().id} size={avatar.sm} />
-                <Label
-                  variant="small"
-                  weight={state().active ? weight.medium : weight.regular}
-                  tone={blocked() ? "muted" : "ink"}
-                  lines={1}
-                  style={{ flex: 1, minWidth: 0 }}
-                >
-                  {agent().name}
-                </Label>
-                <If when={hint() !== undefined}>
-                  <Label
-                    variant="caption"
-                    tone={
-                      state().locked === "diff"
-                        ? "warningInk"
-                        : state().error !== undefined
-                          ? "red"
-                          : "muted"
-                    }
-                    lines={1}
-                  >
-                    {hint() ?? ""}
-                  </Label>
-                </If>
-              </View>
-            );
-          }}
-        </Each>
+              );
+            }}
+          </Each>
+        </SmoothScroll>
       </Popover>
     </If>
   );

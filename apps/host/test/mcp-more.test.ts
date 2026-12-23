@@ -766,6 +766,85 @@ describe("the servers the runtimes have of their own", () => {
     expect(pushedFrames.length).toBeLessThanOrEqual(2);
     wire.unsubscribe(1, "mcp");
   });
+
+  it("keeps differing native entries visible when another catalog row matches by launch under a different name, and avoids conflict traps when editing a native server's command", async () => {
+    const home = mkdtempSync(join(tmpdir(), "yuki-mcp-rename-diff-"));
+    folders.push(home);
+    writeFileSync(
+      join(home, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          "postgres-core": {
+            command: "npx",
+            args: ["-y", "@mcp/postgres", "postgresql://db/a"],
+          },
+          "edit-me": {
+            command: "old-cmd",
+            args: ["--v1"],
+          },
+        },
+      }),
+    );
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(
+      join(home, ".codex", "config.toml"),
+      [
+        '[mcp_servers."postgres-core"]',
+        'command = "npx"',
+        'args = ["-y", "@mcp/postgres", "postgresql://db/b"]',
+        "",
+      ].join("\n"),
+    );
+
+    const wire = createWire();
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: scripted().spawn,
+      clock: new ManualClock(),
+      home,
+      env: {},
+    });
+    running.push(mcp);
+
+    // Adding a catalog server with a DIFFERENT name (`postgres-a`) that matches Claude's launch
+    // consumes only Claude's `postgres-core` and leaves Codex's differing `postgres-core` intact!
+    await add(wire, {
+      name: "postgres-a",
+      command: "npx",
+      args: ["-y", "@mcp/postgres", "postgresql://db/a"],
+      agents: [],
+    });
+    const pgA = named(wire, "postgres-a");
+    expect(pgA.nativeRuntimes?.map((n) => n.runtime)).toEqual(["claude"]);
+    expect(pgA.diffRuntimes).toBeUndefined();
+    // Codex's `postgres-core` is STILL present as its own native row and can be promoted!
+    const codexPg = named(wire, "postgres-core");
+    expect(codexPg.origin).toBe("native");
+    expect(codexPg.nativeRuntimes?.map((n) => n.runtime)).toEqual(["codex"]);
+    expect(codexPg.args).toEqual(["-y", "@mcp/postgres", "postgresql://db/b"]);
+    const promotedCodex = await call<{ server: McpServerView }>(
+      wire,
+      "update",
+      { id: codexPg.id, agents: ["runtime:codex", "runtime:pi"] },
+    );
+    expect(promotedCodex.server.syncedRuntimes).toEqual(["pi"]);
+
+    // Editing a native server's command on promotion drops the now-differing original runtime
+    // from `agents` instead of trapping the user in a permanent syncError conflict.
+    const editMe = named(wire, "edit-me");
+    const edited = await call<{ server: McpServerView }>(wire, "update", {
+      id: editMe.id,
+      command: "new-cmd",
+      args: ["--v2"],
+      agents: ["runtime:claude"],
+    });
+    expect(edited.server.syncErrors).toBeUndefined();
+    expect(edited.server.diffRuntimes?.map((d) => d.runtime)).toEqual([
+      "claude",
+    ]);
+    expect(edited.server.agents).not.toContain("runtime:claude");
+  });
 });
 
 describe("the sign-in", () => {

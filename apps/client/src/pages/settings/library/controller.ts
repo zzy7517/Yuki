@@ -31,17 +31,28 @@ export function createListFold<TItem extends { id: string }>(options: {
     }
   });
 
+  // Bump the visible limit only when `selectedId` changes to a new item past the current fold,
+  // so calling `showLess()` cleanly collapses back even when a later item is already selected.
+  let lastRevealedId: string | undefined;
+  effect(() => {
+    const current = options.selectedId();
+    if (current === lastRevealedId) return;
+    lastRevealedId = current;
+    if (current === undefined || untracked(() => options.bypass())) return;
+    const list = untracked(() => options.shown());
+    if (list.length <= LIST_FOLD_THRESHOLD) return;
+    const idx = list.findIndex((one) => one.id === current);
+    const curLimit = untracked(() => limit());
+    if (idx >= curLimit) {
+      untracked(() => limit.set(idx + 1));
+    }
+  });
+
   const visible = computed<readonly TItem[]>(() => {
     const list = options.shown();
     if (options.bypass() || list.length <= LIST_FOLD_THRESHOLD) return list;
-    let cap = limit();
-    if (cap >= list.length) return list;
-    const current = options.selectedId();
-    if (current !== undefined) {
-      const idx = list.findIndex((one) => one.id === current);
-      if (idx >= cap) cap = idx + 1;
-    }
-    return list.slice(0, cap);
+    const cap = limit();
+    return cap >= list.length ? list : list.slice(0, cap);
   });
 
   const remaining = computed(() =>
@@ -149,10 +160,17 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
   all: () => readonly TItem[];
   shown: () => readonly TItem[];
   split: () => boolean;
+  foldBypass?: () => boolean;
 }) {
   const selectedId = signal<string | undefined>(undefined);
   const detailMode = signal<"item" | "discover">("item");
   const mobileDetailOpen = signal(false);
+
+  const fold = createListFold({
+    shown: options.shown,
+    bypass: options.foldBypass ?? (() => true),
+    selectedId,
+  });
 
   let previousShownIds: string[] = [];
   effect(() => {
@@ -223,8 +241,15 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
 
   const roving = createRovingFocus({
     orientation: "vertical",
-    activeId: () => activeItem()?.id ?? options.shown()[0]?.id,
-    items: () => options.shown().map((one) => ({ id: one.id })),
+    activeId: () => {
+      const visible = fold.visible();
+      const active = activeItem()?.id;
+      if (active !== undefined && visible.some((one) => one.id === active)) {
+        return active;
+      }
+      return visible[0]?.id;
+    },
+    items: () => fold.visible().map((one) => ({ id: one.id })),
     onFocusChange: (id) => {
       selectedId.set(id);
       if (options.split()) detailMode.set("item");
@@ -240,6 +265,7 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
     openDiscover,
     closeMobileDetail,
     handleRemoved,
+    fold,
     roving,
   };
 }

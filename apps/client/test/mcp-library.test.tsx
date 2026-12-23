@@ -596,8 +596,15 @@ test("same-name server with differing runtime config renders one row with diff b
   expect(en.texts()).toContain(
     "npx -y @modelcontextprotocol/server-postgres postgresql://db/codex-only",
   );
+  expect(en.texts()).toContain("PGSSLMODE");
   expect(en.accessibility("id:mcp-chip-native:k-pg-bob")?.disabled).toBe(true);
   expect(sw(en, "id:mcp-chip-native:k-pg-bob")).toBe(false);
+  // Opening ServerForm disables the differing runtime so `All` never ticks it into a conflict.
+  await en.press("label:Edit postgres-core");
+  await en.waitFor("role:dialog");
+  expect(en.accessibility("role:dialog >> label:Bob")?.disabled).toBe(true);
+  await en.press("label:Close");
+  await en.waitUntil(() => en.count("role:dialog") === 0);
   // Opening the share popover and pressing the differing runtime explains it stays untouched.
   await en.press("id:mcp-row-share-native:k-pg");
   await en.waitFor("id:mcp-row-share-opt-native:k-pg-bob");
@@ -608,16 +615,21 @@ test("same-name server with differing runtime config renders one row with diff b
   expect(count(en, "mcp.update")).toBe(0);
   en.dispose();
 
-  // Chinese localization matches Magpie's `• Codex 中不同` copy.
-  const zh = await page({ variant: "diff", locale: "zh-CN" });
-  await zh.waitFor("id:mcp-diff-native:k-pg");
-  expect(zh.texts()).toContain("• Codex 中不同");
-  expect(zh.texts()).not.toContain("有问题");
-  expect(zh.texts()).toContain("其他运行时中有不同配置");
-  zh.dispose();
+  // Narrow tablet split (900px, ~270px master pane) keeps diff pill & row inside pane without overflow.
+  const tablet = await page({ width: 900, variant: "diff", locale: "zh-CN" });
+  await tablet.waitFor("id:mcp-diff-native:k-pg");
+  const masterBox = tablet.layout("id:library-master-pane")!;
+  const diffBox = tablet.layout("id:mcp-diff-native:k-pg")!;
+  expect(diffBox.x + diffBox.width).toBeLessThanOrEqual(
+    masterBox.x + masterBox.width + 1,
+  );
+  expect(tablet.texts()).toContain("• Codex 中不同");
+  expect(tablet.texts()).not.toContain("有问题");
+  expect(tablet.texts()).toContain("其他运行时中有不同配置");
+  tablet.dispose();
 });
 
-test("long MCP lists progressively fold past 15 rows, expand/collapse cleanly, and bypass fold when searching; initial mcp.check is bounded", async () => {
+test("long MCP lists progressively fold past 15 rows, expand/collapse cleanly even with a late row selected, keep roving focus inside visible rows, and bound mcp.check batches", async () => {
   const app = await page({ variant: "long", locale: "zh-CN" });
   await app.waitFor("id:library-fold-toggle");
   expect(app.shows("id:mcp-row-s-0")).toBe(true);
@@ -625,26 +637,46 @@ test("long MCP lists progressively fold past 15 rows, expand/collapse cleanly, a
   expect(app.shows("id:mcp-row-s-15")).toBe(false);
   expect(app.texts()).toContain("显示其余 10 个");
 
+  // Pressing ArrowUp on the first visible row wraps to the last visible row (`s-14`) without exploding the fold.
+  await app.press("id:mcp-row-s-0");
+  await app.keyboard.press("ArrowUp");
+  await app.waitUntil(() => lit(app, "id:mcp-row-s-14"));
+  expect(app.shows("id:mcp-row-s-15")).toBe(false);
+
   // Search bypasses the fold immediately.
   await app.type("label:搜索服务器", "server-23");
   await app.waitFor("id:mcp-row-s-22");
   expect(app.shows("id:library-fold-toggle")).toBe(false);
 
-  // Clearing search restores the fold; clicking "显示其余 10 个" reveals all 25 and offers "收起".
+  // Clearing search restores the fold; expanding, selecting `s-24` (beyond row 15), and pressing "收起" still collapses cleanly back to 15!
   await app.clear("label:搜索服务器");
   await app.waitFor("id:library-fold-toggle");
   await app.press("id:library-fold-toggle");
   await app.waitFor("id:mcp-row-s-24");
+  await app.press("id:mcp-row-s-24");
+  await app.waitUntil(() => lit(app, "id:mcp-row-s-24"));
   expect(app.texts()).toContain("收起");
   await app.press("id:library-fold-toggle");
   await app.waitUntil(() => !app.shows("id:mcp-row-s-24"));
+  expect(app.texts()).toContain("显示其余 10 个");
   app.dispose();
 
-  // With 5 unchecked servers, initial `mcp.check` sends a bounded batch (<= 2) rather than all 5 at once.
+  // With 5 unchecked servers, `mcp.check` dispatches bounded batches (<= 2 per call) and drains all 5 servers cleanly.
   const burst = await page({ variant: "burst-check" });
-  await burst.waitUntil(() => count(burst, "mcp.check ") >= 1);
-  const firstCheck = sent(burst, "mcp.check ")[0] as { ids?: string[] };
-  expect(firstCheck.ids?.length).toBeLessThanOrEqual(2);
+  await burst.waitUntil(() => {
+    const allIds = sent(burst, "mcp.check ").flatMap(
+      (body) => (body.ids as string[] | undefined) ?? [],
+    );
+    return new Set(allIds).size === 5;
+  });
+  const batches = sent(burst, "mcp.check ").map(
+    (body) => (body.ids as string[] | undefined) ?? [],
+  );
+  expect(batches.length).toBeGreaterThanOrEqual(3);
+  for (const ids of batches) {
+    expect(ids.length).toBeGreaterThanOrEqual(1);
+    expect(ids.length).toBeLessThanOrEqual(2);
+  }
   burst.dispose();
 });
 

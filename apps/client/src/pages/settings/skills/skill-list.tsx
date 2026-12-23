@@ -1,6 +1,5 @@
 import {
   createLibrarySelection,
-  createListFold,
   createPendingReconciler,
   sameStringSet,
 } from "../library/controller";
@@ -90,9 +89,10 @@ function runtimeOfTarget(
 
 /**
  * Settings › Skills: unified single-list master-detail view.
- * Left column (~30%): single merged list of Yuki-managed skills and skills discovered in runtime
- * folders / `~/.agents/skills`, with direct clickable runtime sharing chips under every row,
- * search, runtime filter, batch sharing, batch git update check, and Discover.
+ * Left column (~30%): compact hairline-separated merged list of Yuki-managed skills and skills
+ * discovered in runtime folders / `~/.agents/skills`, showing only active runtime icons (with
+ * one on-demand share popover), progressive folding, search, runtime filter, batch sharing,
+ * batch git update check, and Discover.
  * Right column (~70%): selected skill detail, SKILL.md preview & folder files, per-runtime
  * symlink sharing switches with original & shared-directory protection, placements, and projects.
  */
@@ -269,23 +269,25 @@ export function SkillSettings(props: {
     openDiscover,
     closeMobileDetail,
     handleRemoved,
+    fold,
     roving,
   } = createLibrarySelection({
     all: skills,
     shown,
     split,
-  });
-
-  const fold = createListFold({
-    shown,
-    bypass: () => search() !== "" || whose() !== undefined,
-    selectedId,
+    foldBypass: () => search() !== "" || whose() !== undefined,
   });
 
   const batch = createBatchSelection(skills, shown);
 
   effect(() => {
-    if (batch.picking() && untracked(() => openShareId()) !== undefined) {
+    const openId = openShareId();
+    if (openId === undefined) return;
+    if (
+      batch.picking() ||
+      mobileDetailOpen() ||
+      !fold.visible().some((one) => one.id === openId)
+    ) {
       untracked(() => openShareId.set(undefined));
     }
   });
@@ -802,7 +804,13 @@ export function SkillSettings(props: {
                         `skill-row-share-opt-${item().id}-${agentId}`
                       }
                       onShareOpenChange={(open) =>
-                        openShareId.set(open ? item().id : undefined)
+                        openShareId.update((cur) =>
+                          open
+                            ? item().id
+                            : cur === item().id
+                              ? undefined
+                              : cur,
+                        )
                       }
                       onShareToggle={(target, next) =>
                         toggleTargetOnSkill(item(), target, next)
@@ -824,9 +832,7 @@ export function SkillSettings(props: {
                       }
                       last={
                         item().id ===
-                          fold.visible()[fold.visible().length - 1]?.id &&
-                        fold.remaining() === 0 &&
-                        !fold.canCollapse()
+                        fold.visible()[fold.visible().length - 1]?.id
                       }
                       narrow={!split()}
                       roving={roving}

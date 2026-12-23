@@ -454,7 +454,7 @@ export const launchKey = (one: {
     .slice(0, 16);
 };
 
-const foundKey = (
+export const foundKey = (
   name: string,
   one: {
     transport: string;
@@ -688,6 +688,62 @@ export interface UnreadFile {
 }
 
 /**
+ * Group multiple native definitions sharing the same server `name` into one primary `Found` entry
+ * (largest agreeing cluster, tie-broken by input order) plus differing `others`.
+ */
+export function mergeSameNameFound(
+  name: string,
+  entries: readonly { made: Launch; runtime: string; file: string }[],
+): Found {
+  interface Cluster {
+    representative: Launch;
+    members: { made: Launch; runtime: string; file: string }[];
+  }
+  const clusters: Cluster[] = [];
+  for (const item of entries) {
+    const match = clusters.find((cluster) =>
+      sameDefinition(cluster.representative, item.made),
+    );
+    if (match !== undefined) {
+      match.members.push(item);
+    } else {
+      clusters.push({ representative: item.made, members: [item] });
+    }
+  }
+  let best = clusters[0]!;
+  for (const cluster of clusters.slice(1)) {
+    if (cluster.members.length > best.members.length) best = cluster;
+  }
+  const others: FoundOther[] = [];
+  for (const cluster of clusters) {
+    if (cluster === best) continue;
+    for (const item of cluster.members) {
+      others.push({
+        runtime: item.runtime,
+        file: item.file,
+        name: item.made.name,
+        transport: item.made.transport,
+        command: item.made.command,
+        args: item.made.args,
+        url: item.made.url,
+        env: item.made.env,
+        headers: item.made.headers,
+      });
+    }
+  }
+  return {
+    ...best.representative,
+    key: foundKey(name, best.representative),
+    from: best.members.map((item) => ({
+      runtime: item.runtime,
+      file: item.file,
+      name: item.made.name,
+    })),
+    others,
+  };
+}
+
+/**
  * Scan every built-in runtime's native MCP configuration files and merge by server name
  * (aligned with Magpie's `foundServersOf`).
  *
@@ -726,53 +782,7 @@ export function foundServers(
 
   const servers: Found[] = [];
   for (const [name, entries] of byName) {
-    interface Cluster {
-      representative: Launch;
-      members: Discovered[];
-    }
-    const clusters: Cluster[] = [];
-    for (const item of entries) {
-      const match = clusters.find((cluster) =>
-        sameDefinition(cluster.representative, item.made),
-      );
-      if (match !== undefined) {
-        match.members.push(item);
-      } else {
-        clusters.push({ representative: item.made, members: [item] });
-      }
-    }
-    // Prefer the largest agreeing cluster; ties keep canonical scan order.
-    let best = clusters[0]!;
-    for (const cluster of clusters.slice(1)) {
-      if (cluster.members.length > best.members.length) best = cluster;
-    }
-    const others: FoundOther[] = [];
-    for (const cluster of clusters) {
-      if (cluster === best) continue;
-      for (const item of cluster.members) {
-        others.push({
-          runtime: item.runtime,
-          file: item.file,
-          name: item.made.name,
-          transport: item.made.transport,
-          command: item.made.command,
-          args: item.made.args,
-          url: item.made.url,
-          env: item.made.env,
-          headers: item.made.headers,
-        });
-      }
-    }
-    servers.push({
-      ...best.representative,
-      key: foundKey(name, best.representative),
-      from: best.members.map((item) => ({
-        runtime: item.runtime,
-        file: item.file,
-        name: item.made.name,
-      })),
-      others,
-    });
+    servers.push(mergeSameNameFound(name, entries));
   }
   return { servers, unread };
 }
