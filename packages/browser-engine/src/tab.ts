@@ -18,13 +18,18 @@ import {
   readRecord,
   readString,
 } from "./json-guards";
-import { hasNonShiftModifier, parseKeyChord } from "./key-map";
+import {
+  hasNonShiftModifier,
+  parseKeyChord,
+  resolveKeyDefinition,
+} from "./key-map";
 import { RingBuffer } from "./ring-buffer";
 import { ScreencastController } from "./screencast";
 import {
   assertEvaluateSize,
   assertNotSecretTainted,
   clampWaitTimeoutMs,
+  narrowUploadRoots,
   stripSensitiveHeaders,
   validateNavigationUrl,
   validateUploadPaths,
@@ -272,6 +277,7 @@ export class BrowserTab {
   readonly #refMap = new Map<string, SnapshotRefEntry>();
   readonly #unsubscribers: (() => void)[] = [];
   readonly #activeWaitCancels = new Set<() => void>();
+  readonly #activeLoadCancels = new Set<() => void>();
   readonly #createdAt: number;
 
   #actionTail: Promise<void> = Promise.resolve();
@@ -409,6 +415,22 @@ export class BrowserTab {
     return this.#mainFrameId;
   }
 
+  public allowedUploadRoots(): readonly string[] {
+    return [...this.#allowedUploadRoots];
+  }
+
+  public currentViewport(): Viewport {
+    return this.#screencast.currentViewport();
+  }
+
+  public consoleDroppedCount(): number {
+    return this.#consoleBuffer.droppedCount();
+  }
+
+  public networkDroppedCount(): number {
+    return this.#networkBuffer.droppedCount();
+  }
+
   public setController(mode: ControllerMode): TabInfo {
     this.#controller = mode;
     this.#touch();
@@ -448,6 +470,15 @@ export class BrowserTab {
     this.#assertOpen();
     this.#touch();
     await this.#screencast.updateViewport(viewerId, viewport);
+  }
+
+  public async setViewport(viewport: Viewport): Promise<void> {
+    this.#assertOpen();
+    this.#touch();
+    await this.#screencast.setViewport(viewport);
+    if (!this.#disposed) {
+      this.#emitState();
+    }
   }
 
   public async detachScreencast(viewerId: string): Promise<void> {
@@ -502,14 +533,19 @@ export class BrowserTab {
       }
       case "key": {
         const type = event.action === "down" ? "keyDown" : "keyUp";
+        const resolved = resolveKeyDefinition(event.key);
+        const code = event.code ?? resolved.code;
+        const vk =
+          event.windowsVirtualKeyCode ??
+          (resolved.windowsVirtualKeyCode > 0
+            ? resolved.windowsVirtualKeyCode
+            : undefined);
         await this.#session.send("Input.dispatchKeyEvent", {
           type,
           key: event.key,
-          ...(event.code !== undefined ? { code: event.code } : {}),
+          ...(code.length > 0 ? { code } : {}),
           ...(event.text !== undefined ? { text: event.text } : {}),
-          ...(event.windowsVirtualKeyCode !== undefined
-            ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode }
-            : {}),
+          ...(vk !== undefined ? { windowsVirtualKeyCode: vk } : {}),
           modifiers: event.modifiers ?? 0,
         });
         if (
@@ -616,12 +652,15 @@ export class BrowserTab {
           type: "keyDown",
           key: "a",
           code: "KeyA",
+          windowsVirtualKeyCode: 65,
+          commands: ["selectAll"],
           modifiers: mod,
         });
         await this.#session.send("Input.dispatchKeyEvent", {
           type: "keyUp",
           key: "a",
           code: "KeyA",
+          windowsVirtualKeyCode: 65,
           modifiers: mod,
         });
         return undefined;
@@ -717,12 +756,10 @@ export class BrowserTab {
         } else if (isSameDoc) {
           // Same-document #hash navigations do not fire loadEventFired, but when the target URL
           // differs from the current URL Chromium emits Page.navigatedWithinDocument
-          // asynchronously. Wait briefly so the committed URL settles before #refreshPageMeta().
+          // asynchronously. Wait briefly with a local clearable timer so closing the tab
+          // never leaves a dangling rejected sleep promise.
           if (this.#url !== safeUrl) {
-            await Promise.race([
-              loadWaiter.promise,
-              this.#cancellableSleep(500),
-            ]);
+            await this.#raceWithLocalTimeout(loadWaiter.promise, 500);
           }
           loadWaiter.cancel();
         } else {
@@ -809,21 +846,43 @@ export class BrowserTab {
     this.#assertOpen();
     const actor = options.actor ?? "agent";
     this.#assertActorAllowed(actor);
-    const result = await this.#runWithEffects(actor, async () => {
-      await this.#session.sendBypass("Page.stopLoading");
-      this.#loading = false;
-      await this.#refreshPageMeta();
-      return { ok: true as const };
-    });
-    return result;
+    this.#touch();
+
+    const urlBefore = this.#url;
+    await this.#session.sendBypass("Page.stopLoading");
+    const loadCancels = [...this.#activeLoadCancels];
+    this.#activeLoadCancels.clear();
+    for (const cancel of loadCancels) {
+      cancel();
+    }
+    this.#loading = false;
+    await this.#refreshPageMetaBypass();
+    this.#touch();
+    if (!this.#disposed) {
+      this.#emitState();
+    }
+    return {
+      ok: true,
+      effects: {
+        urlChanged: this.#url !== urlBefore,
+        url: this.#url,
+        title: this.#title,
+        newConsoleErrors: [],
+        loadError: null,
+        dialogsHandled: [],
+        openedTabIds: [],
+      },
+    };
   }
 
   public async snapshot(
     options: SnapshotOptions = {},
   ): Promise<SnapshotResult> {
     this.#assertOpen();
+    assertNotSecretTainted(this.#secretTaint, "snapshot");
     this.#touch();
     await this.#refreshPageMeta();
+    assertNotSecretTainted(this.#secretTaint, "snapshot");
 
     const selector =
       options.selector !== undefined && options.selector.trim().length > 0
@@ -842,6 +901,7 @@ export class BrowserTab {
       this.#lastSnapshotKey === snapshotKey ? this.#lastSnapshotLines : null;
 
     const axResult = await this.#session.send("Accessibility.getFullAXTree");
+    assertNotSecretTainted(this.#secretTaint, "snapshot");
     const rawNodes = parseRawAxNodes(readArray(axResult, "nodes") ?? []);
     const built = buildAriaSnapshot(rawNodes, options, {
       ...(rootBackendNodeId !== undefined ? { rootBackendNodeId } : {}),
@@ -872,6 +932,7 @@ export class BrowserTab {
     options: ScreenshotOptions = {},
   ): Promise<ScreenshotResult> {
     this.#assertOpen();
+    assertNotSecretTainted(this.#secretTaint, "screenshot");
     this.#touch();
     const format = options.format ?? "png";
     const fullPage = options.fullPage === true;
@@ -911,7 +972,9 @@ export class BrowserTab {
       }
     }
 
+    assertNotSecretTainted(this.#secretTaint, "screenshot");
     const result = await this.#session.send("Page.captureScreenshot", params);
+    assertNotSecretTainted(this.#secretTaint, "screenshot");
     const dataBase64 = readString(result, "data") ?? "";
     return {
       format,
@@ -947,11 +1010,13 @@ export class BrowserTab {
     options: NetworkOptions = {},
   ): Promise<readonly NetworkEntry[]> {
     this.#assertOpen();
-    if (options.includeBody === true) {
-      assertNotSecretTainted(this.#secretTaint, "networkBody");
-    }
+    assertNotSecretTainted(
+      this.#secretTaint,
+      options.includeBody === true ? "networkBody" : "network",
+    );
     this.#touch();
-    let entries = this.#networkBuffer.list();
+    // Never expose requests captured while secretTaint was active.
+    let entries = this.#networkBuffer.list().filter((entry) => !entry.tainted);
     if (options.urlContains !== undefined && options.urlContains.length > 0) {
       const needle = options.urlContains;
       entries = entries.filter((entry) => entry.url.includes(needle));
@@ -971,9 +1036,16 @@ export class BrowserTab {
           const bodyRes = await this.#session.send("Network.getResponseBody", {
             requestId: item.requestId,
           });
+          assertNotSecretTainted(this.#secretTaint, "networkBody");
           responseBody = readString(bodyRes, "body");
           responseBodyBase64Encoded = readBoolean(bodyRes, "base64Encoded");
-        } catch {
+        } catch (error: unknown) {
+          if (
+            error instanceof BrowserEngineError &&
+            error.code === "SECRET_TAINT_BLOCKED"
+          ) {
+            throw error;
+          }
           // Body may no longer be cached by Chromium
         }
       }
@@ -1006,6 +1078,10 @@ export class BrowserTab {
           : {}),
       });
     }
+    assertNotSecretTainted(
+      this.#secretTaint,
+      options.includeBody === true ? "networkBody" : "network",
+    );
     return result;
   }
 
@@ -1015,16 +1091,25 @@ export class BrowserTab {
     this.#assertOpen();
     assertNotSecretTainted(this.#secretTaint, "networkBody");
     const recorded = this.#networkById.get(requestId);
-    if (recorded?.tainted === true) {
+    if (recorded === undefined) {
+      throw new BrowserEngineError(
+        "SECRET_TAINT_BLOCKED",
+        `Response body for unknown or evicted request "${requestId}" is denied (fail-closed).`,
+        { details: { requestId } },
+      );
+    }
+    if (recorded.tainted) {
       throw new BrowserEngineError(
         "SECRET_TAINT_BLOCKED",
         `Response body for request "${requestId}" was captured while secretTaint was active and cannot be read.`,
+        { details: { requestId } },
       );
     }
     this.#touch();
     const res = await this.#session.send("Network.getResponseBody", {
       requestId,
     });
+    assertNotSecretTainted(this.#secretTaint, "networkBody");
     return {
       body: readString(res, "body") ?? "",
       base64Encoded: readBoolean(res, "base64Encoded") ?? false,
@@ -1091,6 +1176,9 @@ export class BrowserTab {
         `function(val) {
           if (this.disabled || this.getAttribute?.("aria-disabled") === "true") {
             return { ok: false, reason: "element is disabled" };
+          }
+          if (this.readOnly || this.getAttribute?.("aria-readonly") === "true") {
+            return { ok: false, reason: "element is read-only" };
           }
           if (typeof this.focus === "function") {
             this.focus();
@@ -1210,14 +1298,16 @@ export class BrowserTab {
           if (this.disabled || this.getAttribute?.("aria-disabled") === "true") {
             return { ok: false, reason: "select element is disabled" };
           }
-          let matched = 0;
-          for (const opt of Array.from(this.options)) {
-            const match = wantedValues.includes(opt.value) || wantedValues.includes(opt.text.trim());
-            opt.selected = match;
-            if (match) matched += 1;
-          }
+          const opts = Array.from(this.options);
+          const matchedFlags = opts.map(
+            (opt) => wantedValues.includes(opt.value) || wantedValues.includes(opt.text.trim()),
+          );
+          const matched = matchedFlags.filter(Boolean).length;
           if (matched === 0) {
             return { ok: false, reason: "no matching option found" };
+          }
+          for (let i = 0; i < opts.length; i += 1) {
+            opts[i].selected = Boolean(matchedFlags[i]);
           }
           this.dispatchEvent(new Event("input", { bubbles: true }));
           this.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1285,7 +1375,13 @@ export class BrowserTab {
     this.#assertOpen();
     const actor = options.actor ?? "agent";
     this.#assertActorAllowed(actor);
-    const roots = options.allowedRoots ?? this.#allowedUploadRoots;
+    const roots =
+      options.allowedRoots !== undefined
+        ? await narrowUploadRoots(
+            this.#allowedUploadRoots,
+            options.allowedRoots,
+          )
+        : this.#allowedUploadRoots;
     // Fail-closed realpath validation BEFORE issuing any CDP command.
     const verifiedPaths = await validateUploadPaths(paths, roots);
 
@@ -1303,9 +1399,32 @@ export class BrowserTab {
 
   public async wait(options: WaitOptions): Promise<ActionResult> {
     this.#assertOpen();
-    if (options.text !== undefined) {
-      assertNotSecretTainted(this.#secretTaint, "waitText");
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+
+    const assertWaitSecretTaint = (): void => {
+      if (!this.#secretTaint) {
+        return;
+      }
+      if (options.text !== undefined) {
+        assertNotSecretTainted(true, "waitText");
+      }
+      if (options.selector !== undefined || options.url !== undefined) {
+        assertNotSecretTainted(true, "wait");
+      }
+    };
+    assertWaitSecretTaint();
+
+    if (
+      options.delayMs !== undefined &&
+      (!Number.isFinite(options.delayMs) || options.delayMs < 0)
+    ) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        `wait() delayMs must be a non-negative finite number, got ${String(options.delayMs)}.`,
+      );
     }
+
     const hasCondition =
       options.text !== undefined ||
       options.url !== undefined ||
@@ -1322,7 +1441,8 @@ export class BrowserTab {
     this.#touch();
     const timeoutMs = clampWaitTimeoutMs(options.timeoutMs);
 
-    const result = await this.#runWithEffects("agent", async () => {
+    const result = await this.#runWithEffects(actor, async () => {
+      assertWaitSecretTaint();
       const deadline = this.#now() + timeoutMs;
 
       if (options.delayMs !== undefined && options.delayMs > 0) {
@@ -1350,9 +1470,8 @@ export class BrowserTab {
             "Tab closed while waiting.",
           );
         }
-        if (options.text !== undefined) {
-          assertNotSecretTainted(this.#secretTaint, "waitText");
-        }
+        this.#assertActorAllowed(actor);
+        assertWaitSecretTaint();
 
         const matched = await this.#checkWaitCondition(options, idleSince);
         if (matched.satisfied) {
@@ -1387,11 +1506,13 @@ export class BrowserTab {
     assertEvaluateSize(expression);
 
     const result = await this.#runWithEffects(actor, async () => {
+      assertNotSecretTainted(this.#secretTaint, "evaluate");
       const res = await this.#session.send("Runtime.evaluate", {
         expression,
         returnByValue: true,
         awaitPromise: options.awaitPromise ?? true,
       });
+      assertNotSecretTainted(this.#secretTaint, "evaluate");
       const exceptionText = extractExceptionMessage(res);
       if (exceptionText !== null) {
         return { value: undefined, exception: exceptionText };
@@ -1408,6 +1529,7 @@ export class BrowserTab {
       return;
     }
     this.#disposed = true;
+    this.#activeLoadCancels.clear();
     const cancels = [...this.#activeWaitCancels];
     this.#activeWaitCancels.clear();
     for (const cancel of cancels) {
@@ -2013,6 +2135,7 @@ export class BrowserTab {
     await prev;
     try {
       this.#assertOpen();
+      this.#assertActorAllowed(actor);
       this.#touch();
       if (actor === "agent") {
         this.#activeAgentActions += 1;
@@ -2088,23 +2211,41 @@ export class BrowserTab {
     }
     try {
       const history = await this.#session.send("Page.getNavigationHistory");
-      const currentIndex = readNumber(history, "currentIndex") ?? 0;
-      const entries = readArray(history, "entries") ?? [];
-      this.#canGoBack = currentIndex > 0;
-      this.#canGoForward = currentIndex + 1 < entries.length;
-      const current = entries[currentIndex];
-      if (isRecord(current)) {
-        const entryUrl = readString(current, "url");
-        const entryTitle = readString(current, "title");
-        if (entryUrl !== undefined) {
-          this.#url = entryUrl;
-        }
-        if (entryTitle !== undefined) {
-          this.#title = entryTitle;
-        }
-      }
+      this.#applyNavigationHistory(history);
     } catch {
       // Fall back to existing state if session is mid-navigation
+    }
+  }
+
+  async #refreshPageMetaBypass(): Promise<void> {
+    if (this.#disposed || this.#session.isClosed()) {
+      return;
+    }
+    try {
+      const history = await this.#session.sendBypass(
+        "Page.getNavigationHistory",
+      );
+      this.#applyNavigationHistory(history);
+    } catch {
+      // Fall back to existing state if session is mid-navigation
+    }
+  }
+
+  #applyNavigationHistory(history: Readonly<Record<string, unknown>>): void {
+    const currentIndex = readNumber(history, "currentIndex") ?? 0;
+    const entries = readArray(history, "entries") ?? [];
+    this.#canGoBack = currentIndex > 0;
+    this.#canGoForward = currentIndex + 1 < entries.length;
+    const current = entries[currentIndex];
+    if (isRecord(current)) {
+      const entryUrl = readString(current, "url");
+      const entryTitle = readString(current, "title");
+      if (entryUrl !== undefined) {
+        this.#url = entryUrl;
+      }
+      if (entryTitle !== undefined) {
+        this.#title = entryTitle;
+      }
     }
   }
 
@@ -2144,6 +2285,7 @@ export class BrowserTab {
         unsubSameDoc = null;
       }
       this.#activeWaitCancels.delete(cancelFn);
+      this.#activeLoadCancels.delete(cancelFn);
     };
 
     const { promise, resolve } = Promise.withResolvers<{
@@ -2164,6 +2306,7 @@ export class BrowserTab {
       finish(false, true);
     };
     this.#activeWaitCancels.add(cancelFn);
+    this.#activeLoadCancels.add(cancelFn);
 
     unsubLoad = this.#session.onEvent("Page.loadEventFired", () => {
       finish(false, false);
@@ -2205,6 +2348,20 @@ export class BrowserTab {
       },
       cancel: cancelFn,
     };
+  }
+
+  async #raceWithLocalTimeout(
+    waiterPromise: Promise<unknown>,
+    ms: number,
+  ): Promise<void> {
+    const { promise: timerPromise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+    try {
+      await Promise.race([waiterPromise, timerPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async #cancellableSleep(ms: number): Promise<void> {

@@ -53,20 +53,39 @@ export {
 export type { ScreencastControllerOptions } from "./screencast";
 
 export {
+  BrowserNodeRunnerError,
+  createBrowserNodeRunner,
+  isBrowserNodeRunnerError,
+  mapEngineErrorCode,
+  toBrowserProtocolError,
+} from "./node-runner";
+export type {
+  BrowserNodeRunner,
+  BrowserNodeRunnerDownloadEvent,
+  BrowserNodeRunnerFrameEvent,
+  BrowserNodeRunnerOptions,
+  BrowserNodeRunnerPopupEvent,
+  BrowserNodeRunnerSelectPopupEvent,
+  BrowserNodeRunnerStatus,
+} from "./node-runner";
+
+export {
   assertEvaluateSize,
   assertLoopbackWebSocketUrl,
   assertNotSecretTainted,
   clampWaitTimeoutMs,
   isLoopbackHostname,
   MAX_EVALUATE_BYTES,
+  MAX_NAVIGATION_URL_LENGTH,
   MAX_WAIT_TIMEOUT_MS,
+  narrowUploadRoots,
   parseLoopbackAttachTarget,
   SENSITIVE_HEADER_NAMES,
   stripSensitiveHeaders,
   validateNavigationUrl,
   validateUploadPaths,
 } from "./security";
-export type { ParsedAttachTarget } from "./security";
+export type { ParsedAttachTarget, SecretTaintOperation } from "./security";
 
 export { BrowserTab } from "./tab";
 export type { BrowserTabInit } from "./tab";

@@ -372,6 +372,10 @@ importers:
         version: 0.28.2
 
   packages/browser-engine:
+    dependencies:
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../client-contracts
     devDependencies:
       '@types/node':
         specifier: ^24.10.0

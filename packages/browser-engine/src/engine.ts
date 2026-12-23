@@ -119,6 +119,7 @@ export class BrowserEngine {
   #connection: CdpConnection | null = null;
   #startPromise: Promise<CdpConnection> | null = null;
   #stopPromise: Promise<void> | null = null;
+  #closePromise: Promise<void> | null = null;
   #openTail: Promise<void> = Promise.resolve();
   #pendingOpens = 0;
   #unsubTargetCreated: (() => void) | null = null;
@@ -269,66 +270,16 @@ export class BrowserEngine {
         );
       }
 
-      let sessionId = "";
-      try {
-        const attached = await connection.send("Target.attachToTarget", {
-          targetId,
-          flatten: true,
-        });
-        const attachedSessionId = readString(attached, "sessionId");
-        if (attachedSessionId === undefined) {
-          throw new BrowserEngineError(
-            "CDP_PROTOCOL_ERROR",
-            "Target.attachToTarget did not return a sessionId.",
-          );
-        }
-        sessionId = attachedSessionId;
-      } catch (error: unknown) {
-        await this.#safeCloseTarget(connection, targetId);
-        await this.#releaseContext(contextKey);
-        throw error;
-      }
-
       const tabId = `tab_${randomUUID().slice(0, 12)}`;
-      const session = new CdpSession(connection, sessionId);
-      tab = new BrowserTab({
+      tab = await this.#attachAndRegisterTab(connection, {
         tabId,
         targetId,
         scope,
         contextKey,
-        session,
-        defaultViewport: options.viewport ?? this.#defaultViewport,
+        viewport: options.viewport ?? this.#defaultViewport,
         allowedUploadRoots:
           options.allowedUploadRoots ?? this.#defaultAllowedUploadRoots,
-        ...(this.#options.dialogPolicy !== undefined
-          ? { dialogPolicy: this.#options.dialogPolicy }
-          : {}),
-        ...(this.#options.platform !== undefined
-          ? { platform: this.#options.platform }
-          : {}),
-        now: this.#now,
-        onStateChange: (info): void => {
-          this.#emit({ type: "tabStateChanged", tab: info });
-        },
-        onSelectPopup: (popup): void => {
-          this.#emit({ type: "selectPopup", tabId, popup });
-        },
-        flushPendingAdoptions: async (): Promise<void> => {
-          await this.#flushPendingAdoptions();
-        },
       });
-
-      this.#tabs.set(tabId, tab);
-      this.#tabIdByTargetId.set(targetId, tabId);
-      this.#contextKeyByTabId.set(tabId, contextKey);
-      this.#initializingTabIds.add(tabId);
-      await tab.initialize();
-      if (this.isClosed()) {
-        throw new BrowserEngineError(
-          "ENGINE_CLOSED",
-          "BrowserEngine was closed while initializing a tab.",
-        );
-      }
     } catch (error: unknown) {
       if (tab !== null) {
         this.#initializingTabIds.delete(tab.tabId);
@@ -353,6 +304,12 @@ export class BrowserEngine {
       if (initialUrl !== "about:blank") {
         await tab.navigate(initialUrl);
       }
+      if (this.isClosed() || tab.isDisposed()) {
+        throw new BrowserEngineError(
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while navigating a new tab.",
+        );
+      }
     } catch (error: unknown) {
       this.#initializingTabIds.delete(tab.tabId);
       // Do not emit tabClosed because tabOpened was never emitted.
@@ -371,7 +328,7 @@ export class BrowserEngine {
     this.#pendingOpens = Math.max(0, this.#pendingOpens - 1);
     this.#ensureTabSweepTimer();
     const info = tab.info();
-    this.#emit({ type: "tabOpened", tab: info });
+    this.#emit({ type: "tabOpened", tab: info, isPopup: false });
     return info;
   }
 
@@ -411,7 +368,7 @@ export class BrowserEngine {
     });
   }
 
-  // Facade methods delegating to `BrowserTab` by `tabId`
+  /** @deprecated Use `getTab(tabId).navigate(...)` directly. */
   public async navigate(
     tabId: string,
     url: string,
@@ -421,6 +378,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).back(...)` directly. */
   public async back(
     tabId: string,
     options?: { readonly actor?: "agent" | "human" },
@@ -429,6 +387,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).forward(...)` directly. */
   public async forward(
     tabId: string,
     options?: { readonly actor?: "agent" | "human" },
@@ -437,6 +396,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).reload(...)` directly. */
   public async reload(
     tabId: string,
     options?: ReloadOptions,
@@ -445,6 +405,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).stop(...)` directly. */
   public async stop(
     tabId: string,
     options?: { readonly actor?: "agent" | "human" },
@@ -453,6 +414,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).snapshot(...)` directly. */
   public async snapshot(
     tabId: string,
     options?: SnapshotOptions,
@@ -461,6 +423,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).screenshot(...)` directly. */
   public async screenshot(
     tabId: string,
     options?: ScreenshotOptions,
@@ -469,6 +432,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).console(...)` directly. */
   public console(
     tabId: string,
     options?: ConsoleOptions,
@@ -476,6 +440,7 @@ export class BrowserEngine {
     return this.getTab(tabId).console(options);
   }
 
+  /** @deprecated Use `getTab(tabId).network(...)` directly. */
   public async network(
     tabId: string,
     options?: NetworkOptions,
@@ -484,6 +449,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).networkBody(...)` directly. */
   public async networkBody(
     tabId: string,
     requestId: string,
@@ -492,6 +458,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).click(...)` directly. */
   public async click(
     tabId: string,
     target: ElementTarget,
@@ -501,6 +468,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).fill(...)` directly. */
   public async fill(
     tabId: string,
     target: Exclude<ElementTarget, { readonly x: number; readonly y: number }>,
@@ -511,6 +479,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).type(...)` directly. */
   public async type(
     tabId: string,
     target:
@@ -523,6 +492,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).press(...)` directly. */
   public async press(
     tabId: string,
     key: string,
@@ -532,6 +502,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).select(...)` directly. */
   public async select(
     tabId: string,
     target: Exclude<ElementTarget, { readonly x: number; readonly y: number }>,
@@ -542,6 +513,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).scroll(...)` directly. */
   public async scroll(
     tabId: string,
     options?: ScrollOptions,
@@ -550,6 +522,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).upload(...)` directly. */
   public async upload(
     tabId: string,
     target: Exclude<ElementTarget, { readonly x: number; readonly y: number }>,
@@ -560,6 +533,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).wait(...)` directly. */
   public async wait(
     tabId: string,
     options: WaitOptions,
@@ -568,6 +542,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).evaluate(...)` directly. */
   public async evaluate(
     tabId: string,
     expression: string,
@@ -577,6 +552,7 @@ export class BrowserEngine {
     return res;
   }
 
+  /** @deprecated Use `getTab(tabId).dispatchHumanInput(...)` directly. */
   public async dispatchHumanInput(
     tabId: string,
     event: HumanInputEvent,
@@ -584,6 +560,7 @@ export class BrowserEngine {
     await this.getTab(tabId).dispatchHumanInput(event);
   }
 
+  /** @deprecated Use `getTab(tabId).respondToSelectPopup(...)` directly. */
   public async respondToSelectPopup(
     tabId: string,
     popupId: string,
@@ -596,6 +573,7 @@ export class BrowserEngine {
     return ok;
   }
 
+  /** @deprecated Use `getTab(tabId).clipboardAction(...)` directly. */
   public async clipboardAction(
     tabId: string,
     action: ClipboardActionKind,
@@ -669,6 +647,7 @@ export class BrowserEngine {
     return true;
   }
 
+  /** @deprecated Use `getTab(tabId).attachScreencast(...)` directly. */
   public async attachScreencast(
     tabId: string,
     viewerId: string,
@@ -677,6 +656,7 @@ export class BrowserEngine {
     await this.getTab(tabId).attachScreencast(viewerId, options);
   }
 
+  /** @deprecated Use `getTab(tabId).detachScreencast(...)` directly. */
   public async detachScreencast(
     tabId: string,
     viewerId: string,
@@ -684,6 +664,7 @@ export class BrowserEngine {
     await this.getTab(tabId).detachScreencast(viewerId);
   }
 
+  /** @deprecated Use `getTab(tabId).ackScreencastFrame(...)` directly. */
   public ackScreencastFrame(
     tabId: string,
     viewerId: string,
@@ -692,6 +673,7 @@ export class BrowserEngine {
     this.getTab(tabId).ackScreencastFrame(viewerId, seq);
   }
 
+  /** @deprecated Use `getTab(tabId).updateViewport(...)` directly. */
   public async updateViewport(
     tabId: string,
     viewerId: string,
@@ -700,14 +682,22 @@ export class BrowserEngine {
     await this.getTab(tabId).updateViewport(viewerId, viewport);
   }
 
+  /** @deprecated Use `getTab(tabId).setViewport(...)` directly. */
+  public async setViewport(tabId: string, viewport: Viewport): Promise<void> {
+    await this.getTab(tabId).setViewport(viewport);
+  }
+
+  /** @deprecated Use `getTab(tabId).screencastStats()` directly. */
   public screencastStats(tabId: string): ScreencastStats {
     return this.getTab(tabId).screencastStats();
   }
 
+  /** @deprecated Use `getTab(tabId).setController(...)` directly. */
   public setController(tabId: string, mode: ControllerMode): TabInfo {
     return this.getTab(tabId).setController(mode);
   }
 
+  /** @deprecated Use `getTab(tabId).setSecretTaint(...)` directly. */
   public setSecretTaint(tabId: string, enabled: boolean): TabInfo {
     return this.getTab(tabId).setSecretTaint(enabled);
   }
@@ -723,6 +713,7 @@ export class BrowserEngine {
     const toReap: string[] = [];
     for (const tab of this.#tabs.values()) {
       if (
+        !this.#initializingTabIds.has(tab.tabId) &&
         tab.viewerCount() === 0 &&
         tab.controller() === "idle" &&
         nowMs - tab.lastActivityAt() >= this.#tabIdleTimeoutMs
@@ -740,13 +731,16 @@ export class BrowserEngine {
   }
 
   public async close(): Promise<void> {
-    if (this.#closed) {
-      if (this.#stopPromise !== null) {
-        await this.#stopPromise;
-      }
+    if (this.#closePromise !== null) {
+      await this.#closePromise;
       return;
     }
     this.#closed = true;
+    this.#closePromise = this.#doClose();
+    await this.#closePromise;
+  }
+
+  async #doClose(): Promise<void> {
     this.#clearBrowserIdleTimer();
     this.#clearTabSweepTimer();
 
@@ -778,17 +772,24 @@ export class BrowserEngine {
   }
 
   async #ensureConnection(): Promise<CdpConnection> {
+    while (this.#stopPromise !== null) {
+      await this.#stopPromise;
+      this.#assertNotClosed();
+    }
     if (this.#connection !== null && !this.#connection.isClosed()) {
       return this.#connection;
     }
     if (this.#startPromise !== null) {
       return this.#startPromise;
     }
-    this.#startPromise = this.#startRuntime();
+    const startTask = this.#startRuntime();
+    this.#startPromise = startTask;
     try {
-      return await this.#startPromise;
+      return await startTask;
     } finally {
-      this.#startPromise = null;
+      if (this.#startPromise === startTask) {
+        this.#startPromise = null;
+      }
     }
   }
 
@@ -856,12 +857,15 @@ export class BrowserEngine {
     }
 
     this.#connection = connection;
-    if (this.#managedProcess !== null) {
-      this.#unsubProcExit = this.#managedProcess.onExit(() => {
-        void this.#handleUnexpectedRuntimeExit();
+    const activeProc = this.#managedProcess;
+    if (activeProc !== null) {
+      this.#unsubProcExit = activeProc.onExit(() => {
+        if (!this.#closed && this.#managedProcess === activeProc) {
+          void this.#handleUnexpectedRuntimeExit(connection, activeProc);
+        }
       });
     }
-    this.#bindBrowserEvents(connection);
+    this.#bindBrowserEvents(connection, activeProc);
 
     // Isolate downloads into a dedicated staging directory in managed mode (EMBRACE).
     if (this.#mode === "managed") {
@@ -907,7 +911,10 @@ export class BrowserEngine {
     }
   }
 
-  #bindBrowserEvents(connection: CdpConnection): void {
+  #bindBrowserEvents(
+    connection: CdpConnection,
+    proc: ManagedBrowserProcess | null,
+  ): void {
     this.#unsubTargetCreated = connection.onEvent(
       "Target.targetCreated",
       (params) => {
@@ -933,7 +940,6 @@ export class BrowserEngine {
             if (parentTab !== undefined) {
               const childTabId = `tab_${randomUUID().slice(0, 12)}`;
               this.#tabIdByTargetId.set(newTargetId, childTabId);
-              parentTab.recordOpenedChildTab(childTabId);
               const adoption = this.#trackPopupAdoption(
                 connection,
                 childTabId,
@@ -966,7 +972,7 @@ export class BrowserEngine {
 
     this.#unsubConnClose = connection.onClose(() => {
       if (!this.#closed && this.#connection === connection) {
-        void this.#handleUnexpectedRuntimeExit();
+        void this.#handleUnexpectedRuntimeExit(connection, proc);
       }
     });
 
@@ -1139,35 +1145,48 @@ export class BrowserEngine {
     }
   }
 
-  async #adoptPopupTarget(
+  async #attachAndRegisterTab(
     connection: CdpConnection,
-    childTabId: string,
-    targetId: string,
-    parentTab: BrowserTab,
-  ): Promise<void> {
-    if (this.isClosed() || connection.isClosed()) {
-      this.#tabIdByTargetId.delete(targetId);
-      return;
-    }
+    params: {
+      readonly tabId: string;
+      readonly targetId: string;
+      readonly scope: string;
+      readonly contextKey: string;
+      readonly viewport: Viewport;
+      readonly allowedUploadRoots: readonly string[];
+    },
+  ): Promise<BrowserTab> {
+    const { tabId, targetId, scope, contextKey, viewport, allowedUploadRoots } =
+      params;
+    let tab: BrowserTab | null = null;
     try {
       const attached = await connection.send("Target.attachToTarget", {
         targetId,
         flatten: true,
       });
       const sessionId = readString(attached, "sessionId");
-      if (sessionId === undefined || this.isClosed()) {
-        this.#tabIdByTargetId.delete(targetId);
-        return;
+      if (sessionId === undefined) {
+        throw new BrowserEngineError(
+          "CDP_PROTOCOL_ERROR",
+          "Target.attachToTarget did not return a sessionId.",
+        );
       }
+      if (this.isClosed() || connection.isClosed()) {
+        throw new BrowserEngineError(
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while attaching to a tab target.",
+        );
+      }
+
       const session = new CdpSession(connection, sessionId);
-      const childTab = new BrowserTab({
-        tabId: childTabId,
+      tab = new BrowserTab({
+        tabId,
         targetId,
-        scope: parentTab.scope,
-        contextKey: parentTab.contextKey,
+        scope,
+        contextKey,
         session,
-        defaultViewport: this.#defaultViewport,
-        allowedUploadRoots: this.#defaultAllowedUploadRoots,
+        defaultViewport: viewport,
+        allowedUploadRoots,
         ...(this.#options.dialogPolicy !== undefined
           ? { dialogPolicy: this.#options.dialogPolicy }
           : {}),
@@ -1179,32 +1198,109 @@ export class BrowserEngine {
           this.#emit({ type: "tabStateChanged", tab: info });
         },
         onSelectPopup: (popup): void => {
-          this.#emit({ type: "selectPopup", tabId: childTabId, popup });
+          this.#emit({ type: "selectPopup", tabId, popup });
         },
         flushPendingAdoptions: async (): Promise<void> => {
           await this.#flushPendingAdoptions();
         },
       });
-      this.#tabs.set(childTabId, childTab);
+
+      this.#tabs.set(tabId, tab);
+      this.#tabIdByTargetId.set(targetId, tabId);
+      this.#contextKeyByTabId.set(tabId, contextKey);
+      this.#initializingTabIds.add(tabId);
+      await tab.initialize();
+      if (this.isClosed() || tab.isDisposed()) {
+        throw new BrowserEngineError(
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while initializing a tab.",
+        );
+      }
+      return tab;
+    } catch (error: unknown) {
+      this.#initializingTabIds.delete(tabId);
+      this.#tabs.delete(tabId);
+      if (this.#tabIdByTargetId.get(targetId) === tabId) {
+        this.#tabIdByTargetId.delete(targetId);
+      }
+      this.#contextKeyByTabId.delete(tabId);
+      if (tab !== null) {
+        tab.dispose();
+      }
+      if (!connection.isClosed()) {
+        await this.#safeCloseTarget(connection, targetId);
+      }
+      await this.#releaseContext(contextKey);
+      throw error;
+    }
+  }
+
+  async #adoptPopupTarget(
+    connection: CdpConnection,
+    childTabId: string,
+    targetId: string,
+    parentTab: BrowserTab,
+  ): Promise<void> {
+    if (this.isClosed() || connection.isClosed()) {
+      this.#tabIdByTargetId.delete(targetId);
+      return;
+    }
+
+    const prevOpen = this.#openTail;
+    const { promise: nextOpen, resolve: releaseOpen } =
+      Promise.withResolvers<void>();
+    this.#openTail = nextOpen;
+
+    let adoptedTab: BrowserTab | null = null;
+    try {
+      await prevOpen;
+      if (this.isClosed() || connection.isClosed()) {
+        this.#tabIdByTargetId.delete(targetId);
+        return;
+      }
+
+      try {
+        await this.#enforceTabLimits(parentTab.scope);
+      } catch {
+        this.#tabIdByTargetId.delete(targetId);
+        await this.#safeCloseTarget(connection, targetId);
+        return;
+      }
+
       const parentCtx = this.#isolatedContexts.get(parentTab.contextKey);
       if (parentCtx !== undefined) {
         parentCtx.refCount += 1;
       }
-      this.#contextKeyByTabId.set(childTabId, parentTab.contextKey);
-      await childTab.initialize();
-      if (this.isClosed()) {
-        await this.#closeTabInternal(childTabId, "engine_closed", {
-          closeCdpTarget: true,
-          emitClosedEvent: false,
-        });
-        return;
-      }
-      this.#ensureTabSweepTimer();
-      this.#emit({ type: "tabOpened", tab: childTab.info() });
+
+      adoptedTab = await this.#attachAndRegisterTab(connection, {
+        tabId: childTabId,
+        targetId,
+        scope: parentTab.scope,
+        contextKey: parentTab.contextKey,
+        viewport: this.#defaultViewport,
+        allowedUploadRoots: parentTab.allowedUploadRoots(),
+      });
+      this.#initializingTabIds.delete(childTabId);
     } catch {
-      this.#tabIdByTargetId.delete(targetId);
-      this.#tabs.delete(childTabId);
+      this.#initializingTabIds.delete(childTabId);
+      if (this.#tabIdByTargetId.get(targetId) === childTabId) {
+        this.#tabIdByTargetId.delete(targetId);
+      }
+      return;
+    } finally {
+      releaseOpen();
     }
+
+    if (this.isClosed() || adoptedTab.isDisposed()) {
+      await this.#closeTabInternal(childTabId, "engine_closed", {
+        closeCdpTarget: true,
+        emitClosedEvent: false,
+      });
+      return;
+    }
+    parentTab.recordOpenedChildTab(childTabId);
+    this.#ensureTabSweepTimer();
+    this.#emit({ type: "tabOpened", tab: adoptedTab.info(), isPopup: true });
   }
 
   async #flushPendingAdoptions(): Promise<void> {
@@ -1213,7 +1309,19 @@ export class BrowserEngine {
     }
   }
 
-  async #handleUnexpectedRuntimeExit(): Promise<void> {
+  async #handleUnexpectedRuntimeExit(
+    expectedConnection: CdpConnection,
+    expectedProcess: ManagedBrowserProcess | null,
+  ): Promise<void> {
+    if (this.#closed) {
+      return;
+    }
+    const matchesConnection = this.#connection === expectedConnection;
+    const matchesProcess =
+      expectedProcess !== null && this.#managedProcess === expectedProcess;
+    if (!matchesConnection && !matchesProcess) {
+      return;
+    }
     const tabIds = [...this.#tabs.keys()];
     for (const tabId of tabIds) {
       await this.#closeTabInternal(tabId, "target_destroyed", {

@@ -13,12 +13,22 @@ import { BrowserEngineError } from "./errors";
 
 export const MAX_EVALUATE_BYTES = 64 * 1024;
 export const MAX_WAIT_TIMEOUT_MS = 30_000;
+export const MAX_NAVIGATION_URL_LENGTH = 8192;
 
 export const SENSITIVE_HEADER_NAMES: ReadonlySet<string> = new Set([
   "authorization",
   "cookie",
   "set-cookie",
+  "set-cookie2",
   "proxy-authorization",
+  "www-authenticate",
+  "proxy-authenticate",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "x-access-token",
 ]);
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
@@ -28,36 +38,77 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "[::1]",
 ]);
 
+const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//iu;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.codePointAt(index);
+    if (code !== undefined && (code <= 31 || code === 127)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateNavigationUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (trimmed.length === 0) {
+  if (rawUrl.length === 0) {
     throw new BrowserEngineError(
       "URL_BLOCKED",
       "Navigation URL must not be empty.",
     );
   }
+  if (rawUrl.length > MAX_NAVIGATION_URL_LENGTH) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      `Navigation URL exceeds maximum allowed length (${String(MAX_NAVIGATION_URL_LENGTH)} chars).`,
+    );
+  }
+  if (rawUrl !== rawUrl.trim() || hasAsciiControlChar(rawUrl)) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      "Navigation URL must not contain leading/trailing whitespace or ASCII control characters.",
+    );
+  }
+  if (rawUrl === "about:blank") {
+    return "about:blank";
+  }
+  if (!HTTP_SCHEME_PREFIX_RE.test(rawUrl)) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      `Blocked navigation URL "${rawUrl}". Only http://, https://, and exact about:blank are permitted.`,
+    );
+  }
   let parsed: URL | null = null;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(rawUrl);
   } catch (error: unknown) {
     throw new BrowserEngineError(
       "URL_BLOCKED",
-      `Invalid navigation URL: ${trimmed}`,
+      `Invalid navigation URL: ${rawUrl}`,
       { cause: error },
     );
   }
   const protocol = parsed.protocol.toLowerCase();
-  if (protocol === "http:" || protocol === "https:") {
-    return parsed.href;
+  if (protocol !== "http:" && protocol !== "https:") {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      `Blocked navigation to disallowed scheme "${protocol}". Only http:, https:, and about:blank are permitted.`,
+      { details: { protocol } },
+    );
   }
-  if (protocol === "about:" && parsed.pathname.toLowerCase() === "blank") {
-    return "about:blank";
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      "Navigation URL must not include embedded credentials (user:pass@).",
+    );
   }
-  throw new BrowserEngineError(
-    "URL_BLOCKED",
-    `Blocked navigation to disallowed scheme "${protocol}". Only http:, https:, and about:blank are permitted.`,
-    { details: { protocol } },
-  );
+  if (parsed.hostname.length === 0) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      `Invalid navigation URL (missing hostname): ${rawUrl}`,
+    );
+  }
+  return parsed.href;
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -202,6 +253,69 @@ async function resolveCandidateUploadFile(
   );
 }
 
+export async function narrowUploadRoots(
+  baseRoots: readonly string[],
+  requestedRoots: readonly string[],
+): Promise<readonly string[]> {
+  if (baseRoots.length === 0) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      "Upload rejected: no allowed workspace root configured.",
+    );
+  }
+  if (requestedRoots.length === 0) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      "Upload rejected: requested upload roots must not be empty.",
+    );
+  }
+
+  const canonicalBase: string[] = [];
+  for (const root of baseRoots) {
+    try {
+      canonicalBase.push(await realpath(root));
+    } catch (error: unknown) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: allowed root could not be resolved (${root}).`,
+        { cause: error },
+      );
+    }
+  }
+
+  const canonicalRequested: string[] = [];
+  for (const root of requestedRoots) {
+    try {
+      canonicalRequested.push(await realpath(root));
+    } catch (error: unknown) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: requested root could not be resolved (${root}).`,
+        { cause: error },
+      );
+    }
+  }
+
+  const intersected = new Set<string>();
+  for (const reqRoot of canonicalRequested) {
+    for (const baseRoot of canonicalBase) {
+      if (isPathWithinRoot(reqRoot, baseRoot)) {
+        intersected.add(reqRoot);
+      } else if (isPathWithinRoot(baseRoot, reqRoot)) {
+        intersected.add(baseRoot);
+      }
+    }
+  }
+
+  if (intersected.size === 0) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      "Upload rejected: requested allowedRoots do not intersect configured workspace roots.",
+    );
+  }
+  return [...intersected];
+}
+
 export async function validateUploadPaths(
   paths: readonly string[],
   allowedRoots: readonly string[],
@@ -326,9 +440,20 @@ export function clampWaitTimeoutMs(timeoutMs?: number): number {
   return Math.min(Math.floor(timeoutMs), MAX_WAIT_TIMEOUT_MS);
 }
 
+export type SecretTaintOperation =
+  | "evaluate"
+  | "console"
+  | "network"
+  | "networkBody"
+  | "snapshot"
+  | "screenshot"
+  | "wait"
+  | "waitText"
+  | "write";
+
 export function assertNotSecretTainted(
   secretTaint: boolean,
-  operation: "evaluate" | "console" | "networkBody" | "waitText" | "write",
+  operation: SecretTaintOperation,
 ): void {
   if (secretTaint) {
     throw new BrowserEngineError(

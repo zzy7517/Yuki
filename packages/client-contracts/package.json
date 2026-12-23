@@ -7,6 +7,8 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./browser": "./src/browser.ts",
+    "./browser-parse": "./src/browser-parse.ts",
     "./composer-doc": "./src/composer-doc.ts",
     "./composer-draft": "./src/composer-draft.ts",
     "./composer-markdown": "./src/composer-markdown.ts",

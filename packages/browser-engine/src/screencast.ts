@@ -61,8 +61,14 @@ function normalizeViewport(raw: Viewport): Viewport | null {
   };
 }
 
-function estimateBase64DecodedBytes(base64: string): number {
-  return Math.floor((base64.length * 3) / 4);
+function decodedBase64Bytes(base64: string): number {
+  let padding = 0;
+  if (base64.endsWith("==")) {
+    padding = 2;
+  } else if (base64.endsWith("=")) {
+    padding = 1;
+  }
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
 export class ScreencastController {
@@ -80,7 +86,10 @@ export class ScreencastController {
 
   #viewport: Viewport;
   #running = false;
+  #startInFlightCount = 0;
+  #latestStartPromise: Promise<void> | null = null;
   #currentQuality: number;
+  #adaptiveMaxQuality: number;
   #nextSeq = 1;
   #droppedFrames = 0;
   #deliveredFrames = 0;
@@ -107,6 +116,7 @@ export class ScreencastController {
         ? normalizeViewport(options.initialViewport)
         : null) ?? DEFAULT_VIEWPORT;
     this.#currentQuality = this.#highQuality;
+    this.#adaptiveMaxQuality = this.#highQuality;
     this.#now = options.now ?? ((): number => Date.now());
 
     this.#unsubFrame = this.#session.onEvent(
@@ -165,17 +175,48 @@ export class ScreencastController {
 
     if (normalized !== null) {
       await this.#applyViewport(viewport);
+      if (this.#isDisposed() || this.#viewers.get(viewerId) !== viewer) {
+        return;
+      }
     }
 
     if (!this.#running) {
+      this.#adaptiveMaxQuality = this.#highQuality;
       this.#currentQuality = this.#highQuality;
       await this.#startScreencast(this.#currentQuality);
     } else if (viewportChanged) {
+      this.#adaptiveMaxQuality = this.#highQuality;
+      this.#currentQuality = Math.min(
+        this.#currentQuality,
+        this.#adaptiveMaxQuality,
+      );
       this.#motionEpoch += 1;
       await this.#startScreencast(this.#currentQuality);
     } else if (this.#lastFrameBody !== null) {
       // Immediately hydrate a newly joined viewer on static pages so it isn't blank.
       this.#deliverToViewer(viewer, this.#lastFrameBody);
+    }
+  }
+
+  /**
+   * Apply a viewport override even when 0 viewers are attached (and restart screencast if active).
+   */
+  public async setViewport(rawViewport: Viewport): Promise<void> {
+    if (this.#disposed) {
+      return;
+    }
+    const viewport = normalizeViewport(rawViewport);
+    if (viewport === null) {
+      return;
+    }
+    this.#motionEpoch += 1;
+    this.#adaptiveMaxQuality = this.#highQuality;
+    await this.#applyViewport(viewport);
+    if (this.#isDisposed()) {
+      return;
+    }
+    if (this.#running && this.#viewers.size > 0) {
+      await this.#startScreencast(this.#currentQuality);
     }
   }
 
@@ -196,7 +237,11 @@ export class ScreencastController {
     }
     viewer.viewport = viewport;
     this.#motionEpoch += 1;
+    this.#adaptiveMaxQuality = this.#highQuality;
     await this.#applyViewport(viewport);
+    if (this.#isDisposed() || this.#viewers.get(viewerId) !== viewer) {
+      return;
+    }
     if (this.#running) {
       await this.#startScreencast(this.#currentQuality);
     }
@@ -211,9 +256,17 @@ export class ScreencastController {
       this.#motionEpoch += 1;
       this.#clearSettleTimer();
       this.#lastFrameBody = null;
+      this.#adaptiveMaxQuality = this.#highQuality;
+      this.#currentQuality = this.#highQuality;
+      if (this.#startInFlightCount > 0 && this.#latestStartPromise !== null) {
+        // Wait for the in-flight startScreencast to finish; it will issue the single
+        // Page.stopScreencast once it observes 0 active viewers.
+        this.#running = false;
+        await this.#latestStartPromise;
+        return;
+      }
       if (this.#running) {
         this.#running = false;
-        this.#currentQuality = this.#highQuality;
         if (!this.#session.isClosed()) {
           try {
             await this.#session.sendBypass("Page.stopScreencast");
@@ -235,7 +288,11 @@ export class ScreencastController {
         fallbackViewer.viewport.dpr !== this.#viewport.dpr)
     ) {
       this.#motionEpoch += 1;
+      this.#adaptiveMaxQuality = this.#highQuality;
       await this.#applyViewport(fallbackViewer.viewport);
+      if (this.#disposed || this.#viewers.size === 0) {
+        return;
+      }
       if (this.#running) {
         await this.#startScreencast(this.#currentQuality);
       }
@@ -268,9 +325,10 @@ export class ScreencastController {
       return;
     }
     this.#motionEpoch += 1;
-    if (this.#currentQuality !== this.#lowQuality) {
-      this.#currentQuality = this.#lowQuality;
-      void this.#safeStartScreencast(this.#lowQuality);
+    const motionQuality = Math.min(this.#lowQuality, this.#adaptiveMaxQuality);
+    if (this.#currentQuality > motionQuality) {
+      this.#currentQuality = motionQuality;
+      void this.#safeStartScreencast(motionQuality);
     }
     this.#armSettleTimer();
   }
@@ -285,7 +343,11 @@ export class ScreencastController {
     this.#unsubFrame();
     this.#viewers.clear();
     this.#lastFrameBody = null;
-    if (this.#running && !this.#session.isClosed()) {
+    if (
+      this.#running &&
+      this.#startInFlightCount === 0 &&
+      !this.#session.isClosed()
+    ) {
       this.#running = false;
       void this.#safeStopScreencast();
     }
@@ -347,16 +409,42 @@ export class ScreencastController {
       1,
       Math.round(this.#viewport.height * this.#viewport.dpr),
     );
-    await this.#session.sendBypass("Page.startScreencast", {
-      format: "jpeg",
-      quality,
-      maxWidth,
-      maxHeight,
-      everyNthFrame: 1,
-    });
-    if (this.#hasActiveViewers()) {
-      this.#running = true;
+    this.#startInFlightCount += 1;
+    const startTask = (async (): Promise<void> => {
+      try {
+        await this.#session.sendBypass("Page.startScreencast", {
+          format: "jpeg",
+          quality,
+          maxWidth,
+          maxHeight,
+          everyNthFrame: 1,
+        });
+      } finally {
+        this.#startInFlightCount = Math.max(0, this.#startInFlightCount - 1);
+      }
+      if (this.#hasActiveViewers()) {
+        this.#running = true;
+      } else if (this.#startInFlightCount === 0) {
+        // Last viewer left (or controller disposed) while startScreencast was in flight:
+        // stop Chromium's background JPEG encoder exactly once so it never leaks.
+        this.#running = false;
+        if (!this.#session.isClosed()) {
+          await this.#safeStopScreencast();
+        }
+      }
+    })();
+    this.#latestStartPromise = startTask;
+    try {
+      await startTask;
+    } finally {
+      if (this.#latestStartPromise === startTask) {
+        this.#latestStartPromise = null;
+      }
     }
+  }
+
+  #isDisposed(): boolean {
+    return this.#disposed;
   }
 
   #hasActiveViewers(): boolean {
@@ -387,16 +475,20 @@ export class ScreencastController {
       return;
     }
 
-    // Adaptively step down quality if a frame exceeds the 256 KB channel budget.
-    if (
-      estimateBase64DecodedBytes(dataBase64) > this.#maxFrameBytes &&
-      this.#currentQuality > this.#minQuality
-    ) {
-      this.#currentQuality = Math.max(
-        this.#minQuality,
-        this.#currentQuality - 15,
+    // Hard-enforce the 256 KiB per-frame channel budget: never broadcast oversized
+    // frames (which would be rejected downstream without ack and deadlock inFlight).
+    if (decodedBase64Bytes(dataBase64) > this.#maxFrameBytes) {
+      this.#droppedFrames += 1;
+      const nextQuality = Math.max(this.#minQuality, this.#currentQuality - 15);
+      this.#adaptiveMaxQuality = Math.min(
+        this.#adaptiveMaxQuality,
+        nextQuality,
       );
-      void this.#safeStartScreencast(this.#currentQuality);
+      if (nextQuality < this.#currentQuality) {
+        this.#currentQuality = nextQuality;
+        void this.#safeStartScreencast(nextQuality);
+      }
+      return;
     }
 
     const metadata = readRecord(params, "metadata");
@@ -423,6 +515,10 @@ export class ScreencastController {
   }
 
   #broadcastFrame(frameBody: Omit<ScreencastFrame, "seq">): void {
+    if (decodedBase64Bytes(frameBody.dataBase64) > this.#maxFrameBytes) {
+      this.#droppedFrames += 1;
+      return;
+    }
     this.#lastFrameBody = frameBody;
     const snapshot = [...this.#viewers.values()];
     for (const viewer of snapshot) {
@@ -469,9 +565,13 @@ export class ScreencastController {
       (ts) => ts >= cutoff,
     );
     this.#recentFrameTimestamps.push(nowMs);
+    const motionQuality = Math.min(this.#lowQuality, this.#adaptiveMaxQuality);
     if (this.#recentFrameTimestamps.length >= this.#burstFrameThreshold) {
       this.notifyMotionActivity();
-    } else if (this.#currentQuality === this.#lowQuality) {
+    } else if (
+      this.#currentQuality <= motionQuality &&
+      this.#currentQuality < this.#adaptiveMaxQuality
+    ) {
       this.#armSettleTimer();
     }
   }
@@ -497,27 +597,41 @@ export class ScreencastController {
     if (this.#isSettledStale(expectedEpoch)) {
       return;
     }
-    this.#currentQuality = this.#highQuality;
+    const targetQuality = this.#adaptiveMaxQuality;
+    this.#currentQuality = targetQuality;
     if (this.#session.isClosed()) {
       return;
     }
     try {
-      await this.#startScreencast(this.#highQuality);
+      await this.#startScreencast(targetQuality);
       if (this.#isSettledStale(expectedEpoch)) {
         return;
       }
-      let settleQuality = this.#highQuality;
+      let settleQuality = targetQuality;
       let result = await this.#session.sendBypass("Page.captureScreenshot", {
         format: "jpeg",
         quality: settleQuality,
       });
       let dataBase64 = readString(result, "data");
-      if (
+      while (
         dataBase64 !== undefined &&
-        estimateBase64DecodedBytes(dataBase64) > this.#maxFrameBytes &&
-        settleQuality > this.#lowQuality
+        dataBase64.length > 0 &&
+        decodedBase64Bytes(dataBase64) > this.#maxFrameBytes &&
+        settleQuality > this.#minQuality
       ) {
-        settleQuality = this.#lowQuality;
+        const nextQuality =
+          settleQuality > this.#lowQuality
+            ? Math.max(this.#minQuality, this.#lowQuality)
+            : this.#minQuality;
+        settleQuality = nextQuality;
+        this.#adaptiveMaxQuality = Math.min(
+          this.#adaptiveMaxQuality,
+          settleQuality,
+        );
+        this.#currentQuality = settleQuality;
+        if (this.#isSettledStale(expectedEpoch)) {
+          return;
+        }
         result = await this.#session.sendBypass("Page.captureScreenshot", {
           format: "jpeg",
           quality: settleQuality,
@@ -528,6 +642,10 @@ export class ScreencastController {
         return;
       }
       if (dataBase64 !== undefined && dataBase64.length > 0) {
+        if (decodedBase64Bytes(dataBase64) > this.#maxFrameBytes) {
+          this.#droppedFrames += 1;
+          return;
+        }
         this.#broadcastFrame({
           dataBase64,
           width: this.#viewport.width,

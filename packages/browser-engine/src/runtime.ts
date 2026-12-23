@@ -39,9 +39,11 @@ export const MANDATORY_PROXY_BYPASS_LIST =
   "<-loopback>;localhost;127.0.0.1;[::1]";
 
 const DEVTOOLS_WS_REGEX = /DevTools listening on (ws:\/\/[^\s]+)/u;
-const PROFILE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
+const PROFILE_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const WINDOWS_RESERVED_NAME_REGEX =
   /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/iu;
+const WIN_VERSION_DIR_REGEX = /^\d+\.\d+\.\d+\.\d+$/u;
+const WIN_VERSION_MANIFEST_REGEX = /^(\d+\.\d+\.\d+\.\d+)\.manifest$/iu;
 
 export interface DiscoveryResult {
   readonly executablePath: string | null;
@@ -400,11 +402,70 @@ export function discoverChromeExecutable(
   return { executablePath: null, source: "none" };
 }
 
+function compareDottedVersions(a: string, b: string): number {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  return 0;
+}
+
+async function probeWindowsBrowserVersion(
+  executablePath: string,
+  listDirectory: (dirPath: string) => readonly string[],
+  runCommand: CommandRunner,
+): Promise<{ readonly version: string | null; readonly hint?: string }> {
+  const dir = win32.dirname(executablePath);
+  const entries = listDirectory(dir);
+  const versions: string[] = [];
+  for (const entry of entries) {
+    if (WIN_VERSION_DIR_REGEX.test(entry)) {
+      versions.push(entry);
+    } else {
+      const manifestMatch = WIN_VERSION_MANIFEST_REGEX.exec(entry);
+      if (manifestMatch?.[1] !== undefined) {
+        versions.push(manifestMatch[1]);
+      }
+    }
+  }
+  if (versions.length > 0) {
+    versions.sort(compareDottedVersions);
+    const highest = versions.at(-1);
+    if (highest !== undefined) {
+      return { version: highest };
+    }
+  }
+
+  // Avoid running GUI `chrome.exe --version` on Windows (produces empty stdout or flashes a window).
+  // Base64-encode the path so special characters can never be interpreted by PowerShell.
+  const encodedPath = Buffer.from(executablePath, "utf8").toString("base64");
+  const psCommand = `(Get-Item -LiteralPath ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedPath}')))).VersionInfo.ProductVersion`;
+  const psOut = await runCommand(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", psCommand],
+    5000,
+  );
+  const trimmed = psOut.stdout.trim();
+  if (psOut.exitCode === 0 && trimmed.length > 0) {
+    return { version: trimmed };
+  }
+  return {
+    version: null,
+    ...(psOut.stderr.trim().length > 0 ? { hint: psOut.stderr.trim() } : {}),
+  };
+}
+
 export async function probeBrowserEnvironment(
   options: ProbeEnvironmentOptions = {},
 ): Promise<BrowserDoctorReport> {
   const platform = options.platform ?? detectPlatform();
   const runCommand = options.runCommand ?? defaultRunCommand;
+  const listDirectory = options.listDirectory ?? defaultListDirectory;
   const fileExists = options.fileExists ?? existsSync;
   const readTextFile = options.readTextFile ?? defaultReadTextFile;
   const discovery = discoverChromeExecutable(options);
@@ -419,6 +480,24 @@ export async function probeBrowserEnvironment(
         "No Chromium, Google Chrome, or Microsoft Edge executable was found.",
       hint: "Set YUKI_CHROME_PATH or install Chromium/Chrome, or place Chrome for Testing under <dataDir>/browsers/.",
     });
+  } else if (platform === "win32") {
+    const winVer = await probeWindowsBrowserVersion(
+      discovery.executablePath,
+      listDirectory,
+      runCommand,
+    );
+    if (winVer.version !== null) {
+      version = winVer.version;
+    } else {
+      issues.push({
+        severity: "warning",
+        code: "VERSION_CHECK_FAILED",
+        message: `Failed to query browser version from ${discovery.executablePath}.`,
+        hint:
+          winVer.hint ??
+          "Verify Chrome/Edge installation metadata is accessible.",
+      });
+    }
   } else {
     const versionOut = await runCommand(
       discovery.executablePath,
@@ -603,18 +682,19 @@ export function resolveProfileDirectory(
   dataDir: string,
   profileName: string,
 ): string {
-  const safeName = profileName.trim();
   if (
-    !PROFILE_NAME_REGEX.test(safeName) ||
-    safeName.includes("..") ||
-    WINDOWS_RESERVED_NAME_REGEX.test(safeName)
+    profileName !== profileName.trim() ||
+    !PROFILE_NAME_REGEX.test(profileName) ||
+    profileName.endsWith(".") ||
+    profileName.includes("..") ||
+    WINDOWS_RESERVED_NAME_REGEX.test(profileName)
   ) {
     throw new BrowserEngineError(
       "BROWSER_LAUNCH_FAILED",
       `Invalid browser profile name: "${profileName}".`,
     );
   }
-  return resolvePath(dataDir, "browser-profiles", safeName);
+  return resolvePath(dataDir, "browser-profiles", profileName);
 }
 
 export function ensureIsolatedDownloadDirectory(
@@ -734,14 +814,21 @@ export async function launchManagedChromium(
       child.off("exit", onExit);
     };
 
+    const failAsync = async (error: BrowserEngineError): Promise<void> => {
+      try {
+        await terminateChildProcess(child);
+      } finally {
+        reject(error);
+      }
+    };
+
     const fail = (error: BrowserEngineError): void => {
       if (settled) {
         return;
       }
       settled = true;
       cleanup();
-      void terminateChildProcess(child);
-      reject(error);
+      void failAsync(error);
     };
 
     const inspectLine = (line: string): boolean => {
@@ -781,10 +868,6 @@ export async function launchManagedChromium(
         if (inspectLine(line)) {
           return;
         }
-      }
-      // Also inspect unterminated buffer in case DevTools URL arrives without trailing newline.
-      if (stderrBuffer.length > 0) {
-        inspectLine(stderrBuffer);
       }
     };
 

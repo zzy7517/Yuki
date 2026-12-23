@@ -158,6 +158,11 @@ export async function createNativeWebSocket(
       if (!opened) {
         if (!settled) {
           settled = true;
+          try {
+            ws.close();
+          } catch {
+            // Ignore close race
+          }
           reject(err);
         }
         return;
@@ -204,6 +209,11 @@ export class CdpConnection {
     });
     this.#unsubError = socket.onError((error) => {
       this.#handleDisconnect(`CDP socket error: ${error.message}`);
+      try {
+        this.#socket.close(1006, "socket_error");
+      } catch {
+        // Ignore already-closed socket
+      }
     });
   }
 

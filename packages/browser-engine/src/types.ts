@@ -388,6 +388,7 @@ export interface WaitOptions {
   readonly delayMs?: number;
   /** Capped at 30_000 ms. */
   readonly timeoutMs?: number;
+  readonly actor?: ActionActor;
 }
 
 export interface EvaluateOptions {
@@ -429,7 +430,13 @@ export type HumanInputEvent =
       readonly action: "move" | "down" | "up";
       readonly x: number;
       readonly y: number;
-      readonly button?: "none" | "left" | "middle" | "right";
+      readonly button?:
+        | "none"
+        | "left"
+        | "middle"
+        | "right"
+        | "back"
+        | "forward";
       readonly clickCount?: number;
       readonly modifiers?: number;
     }
@@ -496,7 +503,11 @@ export interface DownloadChunk {
 }
 
 export type EngineEvent =
-  | { readonly type: "tabOpened"; readonly tab: TabInfo }
+  | {
+      readonly type: "tabOpened";
+      readonly tab: TabInfo;
+      readonly isPopup?: boolean;
+    }
   | {
       readonly type: "tabClosed";
       readonly tabId: string;
