@@ -35,7 +35,7 @@ import {
   loose,
   noFile,
   parseServers,
-  sameLaunch,
+  sameDefinition,
   toml,
   tomlTable,
 } from "./found";
@@ -669,7 +669,7 @@ function existingEntryMatches(
   }
   const match = parsed.servers.find((one) => one.name === row.name);
   if (match === undefined) return "absent";
-  return sameLaunch(match, row) ? "same" : "conflict";
+  return sameDefinition(match, row) ? "same" : "conflict";
 }
 
 function writeNative(file: NativeMcpFile, row: McpRow): void {

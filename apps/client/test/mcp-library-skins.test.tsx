@@ -46,10 +46,8 @@ test("both themes list the same servers and open the same detail, tools and edit
     chips[skin] = [
       app.accessibility("id:mcp-row-s-context7")?.name,
       app.accessibility("id:mcp-row-native:k-browser")?.name,
-      app.accessibility("id:mcp-row-chip-native:k-browser-ada"),
-      app.accessibility("id:mcp-row-chip-native:k-browser-bob"),
-      app.enabled("id:mcp-row-chip-native:k-browser-ada"),
-      app.enabled("id:mcp-row-chip-native:k-browser-bob"),
+      app.accessibility("id:mcp-row-share-native:k-browser"),
+      app.enabled("id:mcp-row-share-native:k-browser"),
     ];
 
     // Back to `context7` to open its editor and remove confirmation.

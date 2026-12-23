@@ -3,6 +3,7 @@ import { signal, View, windowSize } from "nsh";
 import {
   colors,
   fill,
+  focusRing,
   grow,
   Header,
   Icon,
@@ -32,13 +33,12 @@ import {
 } from "../../../ui";
 import {
   createDismissable,
-  createPressable,
   type createRovingFocus,
 } from "../../../ui/behaviors";
 import { LibraryGlyph } from "../section";
 import {
   type ChipAgent,
-  RuntimeShareChips,
+  RowShareControl,
   type ShareTargetState,
   TargetFace,
 } from "./agent-chips";
@@ -317,60 +317,158 @@ export function StatusTagPill(props: StatusTag): JSX.Element {
   );
 }
 
+/** Amber difference pill shown on a merged row when another runtime defines a different config under the same name. */
+export function DiffPill(props: {
+  label: string;
+  testID?: string | undefined;
+}): JSX.Element {
+  const c = colors();
+  return (
+    <View
+      testID={props.testID}
+      style={{
+        ...row,
+        gap: space[4],
+        paddingHorizontal: space[8],
+        paddingVertical: space[2],
+        borderRadius: radius.pill,
+        borderWidth: border.hair,
+        borderColor: c().warningLine,
+        backgroundColor: c().surface,
+        flexShrink: 1,
+        minWidth: 0,
+      }}
+    >
+      <Label variant="caption" tone="warningInk" lines={1}>
+        {props.label}
+      </Label>
+    </View>
+  );
+}
+
+/** Compact bordered group container for hairline-separated library list rows (aligned with Magpie & Tone UI v1.3). */
+export function LibraryListGroup(props: {
+  children: JSX.Element;
+  roving?: ReturnType<typeof createRovingFocus> | undefined;
+}): JSX.Element {
+  const c = colors();
+  return (
+    <View
+      captureKeys={props.roving?.captureKeys}
+      onKeyDown={props.roving?.onKeyDown}
+      style={{
+        borderRadius: radius.lg,
+        borderWidth: border.hair,
+        borderColor: c().border,
+        backgroundColor: c().canvas,
+        overflow: "hidden",
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+/** Progressive reveal footer at the bottom of a long `LibraryListGroup` (`Show N more` / `Show less`). */
+export function LibraryFoldFooter(props: {
+  label: string;
+  expanded?: boolean | undefined;
+  testID?: string | undefined;
+  onPress: () => void;
+}): JSX.Element {
+  const c = colors();
+  return (
+    <View
+      testID={props.testID ?? "library-fold-toggle"}
+      role="button"
+      accessibilityLabel={props.label}
+      accessibilityState={{ expanded: props.expanded === true }}
+      onPress={props.onPress}
+      hoverStyle={canHover ? { backgroundColor: c().selectedSoft } : undefined}
+      focusVisibleStyle={focusRing(c(), "inset")}
+      style={{
+        ...row,
+        justifyContent: "center",
+        gap: space[4],
+        minHeight: touchScreen ? control.touch : space[40],
+        paddingHorizontal: space[12],
+        borderTopWidth: border.hair,
+        borderColor: c().border,
+        cursor: "pointer",
+      }}
+    >
+      <Label variant="caption" tone="muted" lines={1}>
+        {props.label}
+      </Label>
+      <Icon
+        name={props.expanded ? "arrowUp" : "down"}
+        size={icon.sm}
+        tone="muted"
+      />
+    </View>
+  );
+}
+
 /**
- * Unified library list row card:
- * Top clickable region selects the item (leading glyph, single-line name + optional badge,
- * protocol/source metadata, narrow-screen chevron).
- * Bottom sibling region renders direct clickable runtime sharing chips so toggling a runtime
- * never triggers row selection and never requires a "Bring in" step.
+ * Compact Magpie-style hairline-separated library list row:
+ * - Left clickable area selects the item (24px glyph or batch checkbox, title + optional inline
+ *   tag, single-line muted subtitle such as command/URL or skill description).
+ * - Right sibling area shows ONLY active runtime icons (opening one on-demand share popover on
+ *   click), optional diff pill (`• Codex 中不同`), optional urgent badge, and narrow chevron.
  */
 export function LibraryListRow(props: {
   id: string;
   title: string;
   titleTone?: "ink" | "muted";
   monoTitle?: boolean;
+  titleBadge?: JSX.Element | undefined;
+  subtitle: string;
+  monoSubtitle?: boolean;
+  /** Optional secondary faint metadata line (e.g. skill source/shared path under description). */
+  meta?: string | undefined;
   glyph: "terminal" | "globe" | "book";
+  diffBadge?: JSX.Element | undefined;
   trailing?: JSX.Element | undefined;
-  kindText: string;
   agents: readonly ChipAgent[];
+  activeAgents: readonly ChipAgent[];
+  shareOpen: boolean;
   shareStateOf: (agent: ChipAgent) => ShareTargetState;
   shareDisabled?: boolean | undefined;
-  shareTestID?: ((agentId: string) => string) | undefined;
+  shareTriggerTestID?: string | undefined;
+  shareOptionTestID?: ((agentId: string) => string) | undefined;
+  onShareOpenChange: (open: boolean) => void;
   onShareToggle: (agent: ChipAgent, next: boolean) => void;
   onShareLocked?:
-    | ((agent: ChipAgent, kind: "native" | "shared") => void)
+    | ((agent: ChipAgent, kind: "native" | "shared" | "diff") => void)
     | undefined;
   picking?: { checked: boolean; onToggle: () => void } | undefined;
   selected: boolean;
+  last?: boolean | undefined;
   narrow: boolean;
   roving?: ReturnType<typeof createRovingFocus> | undefined;
   testID?: string | undefined;
   onSelect: () => void;
 }): JSX.Element {
   const c = colors();
-  const press = createPressable({
-    label: () => props.title,
-    selected: () => props.selected,
-    focusRingKind: "inset",
-    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
-    onPress: () => {
-      if (props.picking) {
-        props.picking.onToggle();
-        return;
-      }
-      props.roving?.focusId(props.id);
-      props.onSelect();
-    },
-  });
+
+  const onRowPress = (): void => {
+    if (props.picking) {
+      props.picking.onToggle();
+      return;
+    }
+    props.roving?.focusId(props.id);
+    props.onSelect();
+  };
 
   return (
     <View
       style={{
-        borderRadius: radius.lg,
-        borderWidth: border.hair,
-        borderColor: props.selected ? c().strong : c().border,
+        ...row,
+        alignItems: "center",
+        minHeight: touchScreen ? control.touch : space[48],
+        borderBottomWidth: props.last ? 0 : border.hair,
+        borderColor: c().border,
         backgroundColor: props.selected ? c().selected : undefined,
-        overflow: "hidden",
       }}
     >
       <View
@@ -379,26 +477,32 @@ export function LibraryListRow(props: {
         focusable={props.roving ? props.roving.isTabStop(props.id) : true}
         role="button"
         accessibilityLabel={props.title}
-        accessibilityState={press.accessibilityState()}
-        onMouseEnter={press.onMouseEnter}
-        onMouseLeave={press.onMouseLeave}
-        onPress={press.press}
-        hoverStyle={press.hoverStyle()}
-        focusVisibleStyle={press.focusVisibleStyle()}
+        accessibilityState={{ selected: props.selected }}
+        onPress={onRowPress}
+        hoverStyle={
+          canHover
+            ? {
+                backgroundColor: props.selected
+                  ? c().selected
+                  : c().selectedSoft,
+              }
+            : undefined
+        }
+        focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
-          minHeight: touchScreen ? control.touch : undefined,
-          gap: space[12],
-          paddingHorizontal: space[12],
-          paddingTop: space[12],
-          paddingBottom: props.agents.length > 0 ? space[8] : space[12],
+          flex: 1,
+          minWidth: 0,
+          gap: space[8],
+          paddingLeft: space[12],
+          paddingRight: space[8],
+          paddingVertical: space[8],
           cursor: "pointer",
-          ...(canHover ? press.fade() : {}),
         }}
       >
         <If
           when={props.picking}
-          else={<LibraryGlyph kind={props.glyph} size="md" />}
+          else={<LibraryGlyph kind={props.glyph} size="sm" />}
         >
           {(picking) => (
             <CheckControl
@@ -410,41 +514,85 @@ export function LibraryListRow(props: {
           )}
         </If>
         <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-          <View style={{ ...row, gap: space[8], minWidth: 0 }}>
+          <View style={{ ...row, gap: space[4], minWidth: 0 }}>
             <Label
+              variant="small"
               mono={props.monoTitle}
               weight={props.selected ? weight.strong : weight.medium}
               tone={props.titleTone ?? "ink"}
               lines={1}
-              style={{ flex: 1, minWidth: 0 }}
+              style={{ flexShrink: 1, minWidth: 0 }}
             >
               {props.title}
             </Label>
-            {props.trailing}
+            {props.titleBadge}
           </View>
-          <Label variant="caption" tone="muted" lines={1}>
-            {props.kindText}
-          </Label>
+          <If when={props.subtitle !== ""}>
+            <Label
+              variant="caption"
+              mono={props.monoSubtitle}
+              tone="muted"
+              lines={1}
+            >
+              {props.subtitle}
+            </Label>
+          </If>
+          <If when={props.meta !== undefined && props.meta !== ""}>
+            <Label variant="caption" tone="faint" lines={1}>
+              {props.meta ?? ""}
+            </Label>
+          </If>
+          <If
+            when={props.diffBadge !== undefined || props.trailing !== undefined}
+          >
+            <View
+              style={{
+                ...row,
+                flexWrap: "wrap",
+                gap: space[4],
+                paddingTop: space[2],
+                minWidth: 0,
+              }}
+            >
+              {props.diffBadge}
+              {props.trailing}
+            </View>
+          </If>
         </View>
-        <If when={props.narrow && !props.picking}>
-          <Icon name="right" size={icon.sm} tone="faint" />
-        </If>
       </View>
-      <If when={props.agents.length > 0}>
+
+      <If
+        when={
+          (!props.picking && props.agents.length > 0) ||
+          (props.narrow && !props.picking)
+        }
+      >
         <View
           style={{
-            paddingHorizontal: space[12],
-            paddingBottom: space[12],
+            ...row,
+            gap: space[4],
+            paddingRight: space[12],
+            flexShrink: 0,
+            alignItems: "center",
           }}
         >
-          <RuntimeShareChips
-            agents={props.agents}
-            stateOf={props.shareStateOf}
-            disabled={props.shareDisabled}
-            testID={props.shareTestID}
-            onToggle={props.onShareToggle}
-            onLocked={props.onShareLocked}
-          />
+          <If when={!props.picking && props.agents.length > 0}>
+            <RowShareControl
+              agents={props.agents}
+              activeAgents={props.activeAgents}
+              open={props.shareOpen}
+              disabled={props.shareDisabled}
+              triggerTestID={props.shareTriggerTestID}
+              optionTestID={props.shareOptionTestID}
+              stateOf={props.shareStateOf}
+              onOpenChange={props.onShareOpenChange}
+              onToggle={props.onShareToggle}
+              onLocked={props.onShareLocked}
+            />
+          </If>
+          <If when={props.narrow && !props.picking}>
+            <Icon name="right" size={icon.sm} tone="faint" />
+          </If>
         </View>
       </If>
     </View>

@@ -29,6 +29,10 @@ type Variant =
   | "full"
   | "empty"
   | "many"
+  | "long"
+  | "diff"
+  | "burst-check"
+  | "fail-check"
   | "missing"
   | "alone"
   | "stubborn"
@@ -527,7 +531,7 @@ test("a server that asks for a sign-in is signed in from its detail pane: browse
 const ticked = (app: App, selector: string): boolean =>
   String(app.accessibility(selector)?.checked) === "true";
 
-test("unified single list merges native runtime servers with clickable runtime sharing chips and protects user-owned configs", async () => {
+test("unified single list merges native runtime servers with lightweight active icons + on-demand share popover and protects user-owned configs", async () => {
   const app = await page();
   await app.waitFor("id:mcp-row-native:k-browser");
 
@@ -540,33 +544,149 @@ test("unified single list merges native runtime servers with clickable runtime s
   expect(app.shows("id:mcp-row-native:k-browser")).toBe(true);
   expect(app.texts()).toContain("7");
 
-  // Native owners are naturally lit on the row's inline chips; non-owners are unlit.
-  expect(lit(app, "id:mcp-row-chip-native:k-linear-ada")).toBe(true);
-  expect(lit(app, "id:mcp-row-chip-native:k-linear-bob")).toBe(true);
-  expect(lit(app, "id:mcp-row-chip-native:k-browser-ada")).toBe(true);
-  expect(lit(app, "id:mcp-row-chip-native:k-browser-bob")).toBe(false);
+  // Compact row shows ONLY active runtime icons at rest, with zero share-popover checkboxes mounted until opened.
+  expect(app.accessibility("id:mcp-row-share-native:k-linear")?.name).toBe(
+    "Ada, Bob",
+  );
+  expect(app.accessibility("id:mcp-row-share-native:k-browser")?.name).toBe(
+    "Ada",
+  );
+  expect(app.count("id:mcp-row-share-opt-native:k-browser-ada")).toBe(0);
+  expect(app.count("id:mcp-row-share-opt-native:k-browser-bob")).toBe(0);
 
-  // Clicking the native owner chip explains that Yuki never deletes original configs.
-  await app.press("id:mcp-row-chip-native:k-browser-ada");
+  // Open the single on-demand share popover for `browser` and verify native protection + direct cross-runtime sharing.
+  await app.press("id:mcp-row-share-native:k-browser");
+  await app.waitFor("id:mcp-row-share-opt-native:k-browser-ada");
+  expect(ticked(app, "id:mcp-row-share-opt-native:k-browser-ada")).toBe(true);
+  expect(ticked(app, "id:mcp-row-share-opt-native:k-browser-bob")).toBe(false);
+
+  // Clicking the native owner option explains that Yuki never deletes original configs.
+  await app.press("id:mcp-row-share-opt-native:k-browser-ada");
   await app.waitFor(
     "text:Configured natively in Ada; Yuki keeps original files untouched",
   );
   expect(count(app, "mcp.update")).toBe(0);
 
-  // Clicking Bob's chip directly underneath `browser` immediately shares it to Bob without any Bring in menu!
-  await app.press("id:mcp-row-chip-native:k-browser-bob");
+  // Clicking Bob inside the popover immediately shares `browser` to Bob without any Bring in menu!
+  await app.press("id:mcp-row-share-opt-native:k-browser-bob");
   await app.waitUntil(() =>
     called(app, 'mcp.update {"agents":["ada","bob"],"id":"native:k-browser"}'),
   );
-  // After promotion, clicking Bob again unshares cleanly while Ada remains lit.
+  // After promotion, clicking Bob again unshares cleanly while Ada remains checked.
   await app.waitFor("id:mcp-row-s-browser");
-  expect(lit(app, "id:mcp-row-chip-s-browser-bob")).toBe(true);
-  await app.press("id:mcp-row-chip-s-browser-bob");
+  await app.waitFor("id:mcp-row-share-opt-s-browser-bob");
+  expect(ticked(app, "id:mcp-row-share-opt-s-browser-bob")).toBe(true);
+  await app.press("id:mcp-row-share-opt-s-browser-bob");
   await app.waitUntil(() =>
     called(app, 'mcp.update {"agents":["ada"],"id":"s-browser"}'),
   );
-  expect(lit(app, "id:mcp-row-chip-s-browser-ada")).toBe(true);
-  expect(lit(app, "id:mcp-row-chip-s-browser-bob")).toBe(false);
+  await app.waitUntil(() => !ticked(app, "id:mcp-row-share-opt-s-browser-bob"));
+  expect(ticked(app, "id:mcp-row-share-opt-s-browser-ada")).toBe(true);
+});
+
+test("same-name server with differing runtime config renders one row with diff badge and detail guidance instead of vague issue or duplicate rows", async () => {
+  const en = await page({ variant: "diff", locale: "en-US" });
+  await en.waitFor("id:mcp-row-native:k-pg");
+  expect(en.count("id:mcp-row-native:k-pg")).toBe(1);
+  expect(en.texts()).toContain("• Differs in Codex");
+  expect(en.texts()).not.toContain("Has an issue");
+  expect(en.accessibility("id:mcp-row-share-native:k-pg")?.name).toBe("Ada");
+  // Detail pane explains the differing Codex config and locks Codex's switch.
+  expect(en.texts()).toContain("Different config in other runtimes");
+  expect(en.texts()).toContain("/home/dev/.codex/config.toml");
+  expect(en.texts()).toContain(
+    "npx -y @modelcontextprotocol/server-postgres postgresql://db/codex-only",
+  );
+  expect(en.texts()).toContain("PGSSLMODE");
+  expect(en.accessibility("id:mcp-chip-native:k-pg-bob")?.disabled).toBe(true);
+  expect(sw(en, "id:mcp-chip-native:k-pg-bob")).toBe(false);
+  // Opening ServerForm disables the differing runtime so `All` never ticks it into a conflict.
+  await en.press("label:Edit postgres-core");
+  await en.waitFor("role:dialog");
+  expect(en.accessibility("role:dialog >> label:Bob")?.disabled).toBe(true);
+  await en.press("label:Close");
+  await en.waitUntil(() => en.count("role:dialog") === 0);
+  // Opening the share popover and pressing the differing runtime explains it stays untouched.
+  await en.press("id:mcp-row-share-native:k-pg");
+  await en.waitFor("id:mcp-row-share-opt-native:k-pg-bob");
+  await en.press("id:mcp-row-share-opt-native:k-pg-bob");
+  await en.waitFor(
+    "text:Bob has another server by this name; Yuki keeps its config untouched",
+  );
+  expect(count(en, "mcp.update")).toBe(0);
+  en.dispose();
+
+  // Narrow tablet split (900px, ~270px master pane) keeps diff pill & row inside pane without overflow.
+  const tablet = await page({ width: 900, variant: "diff", locale: "zh-CN" });
+  await tablet.waitFor("id:mcp-diff-native:k-pg");
+  const masterBox = tablet.layout("id:library-master-pane")!;
+  const diffBox = tablet.layout("id:mcp-diff-native:k-pg")!;
+  expect(diffBox.x + diffBox.width).toBeLessThanOrEqual(
+    masterBox.x + masterBox.width + 1,
+  );
+  expect(tablet.texts()).toContain("• Codex 中不同");
+  expect(tablet.texts()).not.toContain("有问题");
+  expect(tablet.texts()).toContain("其他运行时中有不同配置");
+  tablet.dispose();
+});
+
+test("long MCP lists progressively fold past 15 rows, expand/collapse cleanly even with a late row selected, keep roving focus inside visible rows, and bound mcp.check batches", async () => {
+  const app = await page({ variant: "long", locale: "zh-CN" });
+  await app.waitFor("id:library-fold-toggle");
+  expect(app.shows("id:mcp-row-s-0")).toBe(true);
+  expect(app.shows("id:mcp-row-s-14")).toBe(true);
+  expect(app.shows("id:mcp-row-s-15")).toBe(false);
+  expect(app.texts()).toContain("显示其余 10 个");
+
+  // Pressing ArrowUp on the first visible row wraps to the last visible row (`s-14`) without exploding the fold.
+  await app.press("id:mcp-row-s-0");
+  await app.keyboard.press("ArrowUp");
+  await app.waitUntil(() => lit(app, "id:mcp-row-s-14"));
+  expect(app.shows("id:mcp-row-s-15")).toBe(false);
+
+  // Search bypasses the fold immediately.
+  await app.type("label:搜索服务器", "server-23");
+  await app.waitFor("id:mcp-row-s-22");
+  expect(app.shows("id:library-fold-toggle")).toBe(false);
+
+  // Clearing search restores the fold; expanding, selecting `s-24` (beyond row 15), and pressing "收起" still collapses cleanly back to 15!
+  await app.clear("label:搜索服务器");
+  await app.waitFor("id:library-fold-toggle");
+  await app.press("id:library-fold-toggle");
+  await app.waitFor("id:mcp-row-s-24");
+  await app.press("id:mcp-row-s-24");
+  await app.waitUntil(() => lit(app, "id:mcp-row-s-24"));
+  expect(app.texts()).toContain("收起");
+  await app.press("id:library-fold-toggle");
+  await app.waitUntil(() => !app.shows("id:mcp-row-s-24"));
+  expect(app.texts()).toContain("显示其余 10 个");
+  app.dispose();
+
+  // With 5 unchecked servers, `mcp.check` dispatches bounded batches (<= 2 per call) and drains all 5 servers cleanly.
+  const burst = await page({ variant: "burst-check" });
+  await burst.waitUntil(() => {
+    const allIds = sent(burst, "mcp.check ").flatMap(
+      (body) => (body.ids as string[] | undefined) ?? [],
+    );
+    return new Set(allIds).size === 5;
+  });
+  const batches = sent(burst, "mcp.check ").map(
+    (body) => (body.ids as string[] | undefined) ?? [],
+  );
+  expect(batches.length).toBeGreaterThanOrEqual(3);
+  for (const ids of batches) {
+    expect(ids.length).toBeGreaterThanOrEqual(1);
+    expect(ids.length).toBeLessThanOrEqual(2);
+  }
+  burst.dispose();
+
+  // Transient `mcp.check` RPC failure backs off instead of spinning in an infinite tight retry loop.
+  const failing = await page({ variant: "fail-check" });
+  await failing.waitUntil(() => count(failing, "mcp.check ") >= 3);
+  await failing.wait(250);
+  // 5 servers / batch size 2 = 3 calls total (2 + 2 + 1); zero tight-loop retries after that.
+  expect(count(failing, "mcp.check ")).toBe(3);
+  failing.dispose();
 });
 
 test("selecting a native server shows its source config file and locks native owner switch in detail pane", async () => {
@@ -806,16 +926,19 @@ test("empty, search, and load-error states render cleanly", async () => {
 });
 
 test("narrow screen navigates from list to detail and back, preserving selection, search, and scroll position", async () => {
-  const app = await page({ width: 390, variant: "many" });
+  const app = await page({ width: 390, variant: "long" });
   // Starts on the list, not inside detail.
   expect(app.shows("id:library-detail-pane")).toBe(false);
-  await app.scroll("id:mcp-list-scroll", 700);
+  await app.waitFor("id:library-fold-toggle");
+  await app.press("id:library-fold-toggle");
+  await app.waitFor("id:mcp-row-s-24");
+  await app.scroll("id:mcp-list-scroll", 400);
   const beforeOffset =
-    app.layout("id:mcp-row-s-10")!.y - app.layout("id:mcp-list-scroll")!.y;
+    app.layout("id:mcp-row-s-15")!.y - app.layout("id:mcp-list-scroll")!.y;
   expect(beforeOffset).toBeLessThan(500);
 
-  // Tap server-11 (`s-10`) to push detail view.
-  await app.press("id:mcp-row-s-10");
+  // Tap server-16 (`s-15`) to push detail view.
+  await app.press("id:mcp-row-s-15");
   await app.waitFor("id:library-detail-pane");
   expect(app.texts()).toContain("Definition");
   const cmdBox = app.layout("label:Copy command")!;
@@ -824,14 +947,14 @@ test("narrow screen navigates from list to detail and back, preserving selection
   // Press Back to return to list: selection and scroll offset stay where they were.
   await app.press("label:Back");
   await app.waitUntil(() => !app.shows("id:library-detail-pane"));
-  expect(lit(app, "id:mcp-row-s-10")).toBe(true);
+  expect(lit(app, "id:mcp-row-s-15")).toBe(true);
   const afterOffset =
-    app.layout("id:mcp-row-s-10")!.y - app.layout("id:mcp-list-scroll")!.y;
+    app.layout("id:mcp-row-s-15")!.y - app.layout("id:mcp-list-scroll")!.y;
   expect(Math.abs(afterOffset - beforeOffset)).toBe(0);
 
   // Search narrows list, opening detail and pressing Escape returns with search intact.
   await app.type("label:Search servers", "server-12");
-  await app.waitUntil(() => !app.shows("id:mcp-row-s-10"));
+  await app.waitUntil(() => !app.shows("id:mcp-row-s-15"));
   await app.press("id:mcp-row-s-11");
   await app.waitFor("id:library-detail-pane");
   await app.keyboard.press("escape");
@@ -839,20 +962,22 @@ test("narrow screen navigates from list to detail and back, preserving selection
   expect(app.value("label:Search servers")).toBe("server-12");
   expect(lit(app, "id:mcp-row-s-11")).toBe(true);
 
-  // Chinese phone layout renders the single unified list cleanly with inline chips and no Bring in copy.
+  // Chinese phone layout renders the single unified list cleanly with on-demand share popover and no Bring in copy.
   const zh = await page({ width: 390, locale: "zh-CN" });
   for (const said of ["MCP 服务器", "有问题", "全部 Agent", "批量"])
     expect(zh.texts()).toContain(said);
   for (const gone of ["带进来", "全部带进来", "智能体自己就有的"])
     expect(zh.texts()).not.toContain(gone);
-  // Tapping an inline chip on a phone toggles sharing directly without pushing the detail screen!
-  await zh.scroll("id:mcp-list-scroll", 400);
-  await zh.waitFor("id:mcp-row-chip-native:k-browser-bob");
-  await zh.press("id:mcp-row-chip-native:k-browser-bob");
+  // Tapping the row share trigger on a phone opens the popover and toggles sharing without pushing the detail screen!
+  await zh.waitFor("id:mcp-row-share-native:k-browser");
+  await zh.press("id:mcp-row-share-native:k-browser");
+  await zh.waitFor("id:mcp-row-share-opt-native:k-browser-bob");
+  await zh.press("id:mcp-row-share-opt-native:k-browser-bob");
   await zh.waitUntil(() =>
     called(zh, 'mcp.update {"agents":["ada","bob"],"id":"native:k-browser"}'),
   );
-  // Tablet layout (900px) renders master-detail side by side and supports direct inline chip sharing.
+  expect(zh.shows("id:library-detail-pane")).toBe(false);
+  // Tablet layout (900px) renders master-detail side by side and supports direct on-demand share popover.
   const tablet = await page({ width: 900 });
   await tablet.waitFor("id:library-detail-pane");
   expect(tablet.texts()).not.toContain("In your agents");
@@ -861,7 +986,9 @@ test("narrow screen navigates from list to detail and back, preserving selection
   const detailBox = tablet.layout("id:library-detail-pane")!;
   expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 2);
   expect(detailBox.x + detailBox.width).toBeLessThanOrEqual(900);
-  await tablet.press("id:mcp-row-chip-native:k-browser-bob");
+  await tablet.press("id:mcp-row-share-native:k-browser");
+  await tablet.waitFor("id:mcp-row-share-opt-native:k-browser-bob");
+  await tablet.press("id:mcp-row-share-opt-native:k-browser-bob");
   await tablet.waitUntil(() =>
     called(
       tablet,
@@ -907,7 +1034,6 @@ test("a configuration file the host could not read to the end is said under the 
   expect(phone.texts()).toContain(
     "这些配置文件没读到头，里面的服务器可能没列全：",
   );
-  await phone.scroll("id:mcp-list-scroll", 600);
   await phone.waitUntil(() => phone.shows("id:mcp-unread-row-codex"));
   const row = phone.layout("id:mcp-unread-row-codex")!;
   expect(row.x).toBeGreaterThan(0);

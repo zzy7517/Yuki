@@ -1,5 +1,99 @@
-import { cleanup, effect, signal, untracked } from "nsh";
+import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { createRovingFocus } from "../../../ui/behaviors";
+
+/** Default initial row budget for long MCP & Skills lists (aligned with Magpie's progressive fold). */
+export const LIST_INITIAL_VISIBLE = 15;
+/** Fold only when at least 3 rows would remain hidden ("two or fewer aren't worth a click"). */
+export const LIST_FOLD_THRESHOLD = LIST_INITIAL_VISIBLE + 2;
+/** How many additional rows each "Show more" press reveals on very long lists. */
+export const LIST_EXPAND_STEP = 30;
+
+/**
+ * Progressive list reveal for long MCP & Skills lists.
+ * Keeps initial render light by displaying the first `LIST_INITIAL_VISIBLE` items with a
+ * "Show N more" footer, while bypassing the fold whenever searching/filtering and automatically
+ * revealing any active selection beyond the fold.
+ */
+export function createListFold<TItem extends { id: string }>(options: {
+  shown: () => readonly TItem[];
+  bypass: () => boolean;
+  selectedId: () => string | undefined;
+}) {
+  const limit = signal(LIST_INITIAL_VISIBLE);
+
+  effect(() => {
+    const total = options.shown().length;
+    if (
+      total <= LIST_FOLD_THRESHOLD &&
+      untracked(() => limit()) !== LIST_INITIAL_VISIBLE
+    ) {
+      untracked(() => limit.set(LIST_INITIAL_VISIBLE));
+    }
+  });
+
+  // Bump the visible limit only when `selectedId` changes to a new item past the current fold,
+  // so calling `showLess()` cleanly collapses back even when a later item is already selected.
+  // Only mark `lastRevealedId` once the item is actually located while not bypassing, so async
+  // `onSaved` selections or selections made while searching still reveal once the list settles.
+  let lastRevealedId: string | undefined;
+  effect(() => {
+    const current = options.selectedId();
+    if (current === undefined) {
+      lastRevealedId = undefined;
+      return;
+    }
+    if (current === lastRevealedId) return;
+    if (options.bypass()) return;
+    const list = options.shown();
+    if (list.length <= LIST_FOLD_THRESHOLD) {
+      lastRevealedId = current;
+      return;
+    }
+    const idx = list.findIndex((one) => one.id === current);
+    if (idx === -1) return;
+    lastRevealedId = current;
+    const curLimit = untracked(() => limit());
+    if (idx >= curLimit) {
+      untracked(() => limit.set(idx + 1));
+    }
+  });
+
+  const visible = computed<readonly TItem[]>(() => {
+    const list = options.shown();
+    if (options.bypass() || list.length <= LIST_FOLD_THRESHOLD) return list;
+    const cap = limit();
+    return cap >= list.length ? list : list.slice(0, cap);
+  });
+
+  const remaining = computed(() =>
+    Math.max(0, options.shown().length - visible().length),
+  );
+
+  const canCollapse = computed(
+    () =>
+      !options.bypass() &&
+      options.shown().length > LIST_FOLD_THRESHOLD &&
+      remaining() === 0,
+  );
+
+  const showMore = (): void => {
+    const total = options.shown().length;
+    const next = visible().length + LIST_EXPAND_STEP;
+    limit.set(total - next <= 10 ? total : next);
+  };
+
+  const showLess = (): void => {
+    limit.set(LIST_INITIAL_VISIBLE);
+  };
+
+  return {
+    visible,
+    remaining,
+    canCollapse,
+    showMore,
+    showLess,
+  };
+}
 
 /** Compare two string sets regardless of element order. */
 export function sameStringSet(
@@ -76,10 +170,17 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
   all: () => readonly TItem[];
   shown: () => readonly TItem[];
   split: () => boolean;
+  foldBypass?: () => boolean;
 }) {
   const selectedId = signal<string | undefined>(undefined);
   const detailMode = signal<"item" | "discover">("item");
   const mobileDetailOpen = signal(false);
+
+  const fold = createListFold({
+    shown: options.shown,
+    bypass: options.foldBypass ?? (() => true),
+    selectedId,
+  });
 
   let previousShownIds: string[] = [];
   effect(() => {
@@ -108,7 +209,7 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
     }
   });
 
-  const activeItem = (): TItem | undefined => {
+  const activeItem = computed<TItem | undefined>(() => {
     const list = options.shown();
     const current = selectedId();
     if (current !== undefined) {
@@ -120,7 +221,7 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
       if (exact !== undefined) return exact;
     }
     return options.split() ? list[0] : undefined;
-  };
+  });
 
   const selectItem = (id: string): void => {
     selectedId.set(id);
@@ -150,8 +251,15 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
 
   const roving = createRovingFocus({
     orientation: "vertical",
-    activeId: () => activeItem()?.id ?? options.shown()[0]?.id,
-    items: () => options.shown().map((one) => ({ id: one.id })),
+    activeId: () => {
+      const visible = fold.visible();
+      const active = activeItem()?.id;
+      if (active !== undefined && visible.some((one) => one.id === active)) {
+        return active;
+      }
+      return visible[0]?.id;
+    },
+    items: () => fold.visible().map((one) => ({ id: one.id })),
     onFocusChange: (id) => {
       selectedId.set(id);
       if (options.split()) detailMode.set("item");
@@ -167,6 +275,7 @@ export function createLibrarySelection<TItem extends { id: string }>(options: {
     openDiscover,
     closeMobileDetail,
     handleRemoved,
+    fold,
     roving,
   };
 }

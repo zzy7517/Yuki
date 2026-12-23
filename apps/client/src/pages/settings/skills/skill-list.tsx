@@ -12,7 +12,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { Layout } from "../../../components";
-import { effect, signal, untracked, View } from "nsh";
+import { computed, effect, signal, untracked, View } from "nsh";
 import { grow, row } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
 import { showToast } from "../../../components/toast";
@@ -42,6 +42,8 @@ import {
   createBatchSelection,
 } from "../library/found";
 import {
+  LibraryFoldFooter,
+  LibraryListGroup,
   LibraryListRow,
   LibraryMasterDetail,
   ProblemPill,
@@ -87,9 +89,10 @@ function runtimeOfTarget(
 
 /**
  * Settings › Skills: unified single-list master-detail view.
- * Left column (~30%): single merged list of Yuki-managed skills and skills discovered in runtime
- * folders / `~/.agents/skills`, with direct clickable runtime sharing chips under every row,
- * search, runtime filter, batch sharing, batch git update check, and Discover.
+ * Left column (~30%): compact hairline-separated merged list of Yuki-managed skills and skills
+ * discovered in runtime folders / `~/.agents/skills`, showing only active runtime icons (with
+ * one on-demand share popover), progressive folding, search, runtime filter, batch sharing,
+ * batch git update check, and Discover.
  * Right column (~70%): selected skill detail, SKILL.md preview & folder files, per-runtime
  * symlink sharing switches with original & shared-directory protection, placements, and projects.
  */
@@ -120,6 +123,8 @@ export function SkillSettings(props: {
   const updating = signal(false);
   const notUpdated = signal<{ id: string; why: string }[]>([]);
   const taking = signal<readonly string[]>([]);
+  /** At most one row's on-demand runtime share popover is open at any time. */
+  const openShareId = signal<string | undefined>(undefined);
 
   const skills = () => host.list<SkillView>("skills");
   const load = useLoadState({ targets: () => ["skills"] });
@@ -152,9 +157,22 @@ export function SkillSettings(props: {
     }
   };
 
-  const search = () => query().trim().toLowerCase();
-  const matches = (one: SkillView): boolean =>
-    [
+  const targetById = computed(
+    () => new Map(agents().map((target) => [target.id, target])),
+  );
+  const runtimeByTargetId = computed(() => {
+    const out = new Map<string, string>();
+    for (const target of agents()) {
+      const rt = runtimeOfTarget(target, host.agent);
+      if (rt !== undefined) out.set(target.id, rt);
+    }
+    return out;
+  });
+
+  const search = computed(() => query().trim().toLowerCase());
+  const matches = (one: SkillView, needle: string): boolean => {
+    if (needle === "") return true;
+    return [
       one.name,
       one.description,
       sourceShort(one.source),
@@ -164,10 +182,14 @@ export function SkillSettings(props: {
     ]
       .join("\n")
       .toLowerCase()
-      .includes(search());
-  const fromGit = () => skills().some((one) => one.source.kind === "git");
-  const waiting = () =>
-    skills().filter((one) => one.update?.state === "available");
+      .includes(needle);
+  };
+  const fromGit = computed(() =>
+    skills().some((one) => one.source.kind === "git"),
+  );
+  const waiting = computed(() =>
+    skills().filter((one) => one.update?.state === "available"),
+  );
   const canWrite = () => host.can("skills.setAgents");
 
   const say = (problem: unknown): void =>
@@ -200,31 +222,42 @@ export function SkillSettings(props: {
   }
 
   const whose = signal<string | undefined>(undefined);
+  const isLocalTarget = (target: LibraryTarget | undefined): boolean =>
+    target !== undefined &&
+    tickBlocked(target, roots(), primaryId()) !== "libraryAgentOtherMachine";
+
   const activeForTarget = (
     one: SkillView,
     target: LibraryTarget | undefined,
+    rt: string | undefined,
   ): boolean => {
     if (target === undefined) return true;
     if (assignedTo(target, one.agents)) return true;
-    const rt = runtimeOfTarget(target, host.agent);
-    if (rt === undefined) return false;
+    if (rt === undefined || !isLocalTarget(target)) return false;
     return (
       one.nativeRuntimes?.includes(rt) === true ||
       one.sharedRuntimes?.includes(rt) === true
     );
   };
-  const theirs = (one: SkillView): boolean =>
-    whose() === undefined ||
-    activeForTarget(
-      one,
-      agents().find((target) => target.id === whose()),
-    );
-  const shown = () => skills().filter((one) => matches(one) && theirs(one));
+  const theirsList = computed<readonly SkillView[]>(() => {
+    const id = whose();
+    const all = skills();
+    if (id === undefined) return all;
+    const target = targetById().get(id);
+    if (target === undefined) return all;
+    const rt = runtimeByTargetId().get(id);
+    return all.filter((one) => activeForTarget(one, target, rt));
+  });
+  const shown = computed<readonly SkillView[]>(() => {
+    const needle = search();
+    const list = theirsList();
+    if (needle === "") return list;
+    return list.filter((one) => matches(one, needle));
+  });
 
   effect(() => {
-    const ids = agents().map((one) => one.id);
     const id = untracked(() => whose());
-    if (id !== undefined && !ids.includes(id)) whose.set(undefined);
+    if (id !== undefined && !targetById().has(id)) whose.set(undefined);
   });
 
   const {
@@ -236,30 +269,58 @@ export function SkillSettings(props: {
     openDiscover,
     closeMobileDetail,
     handleRemoved,
+    fold,
     roving,
   } = createLibrarySelection({
     all: skills,
     shown,
     split,
+    foldBypass: () => search() !== "" || whose() !== undefined,
   });
 
   const batch = createBatchSelection(skills, shown);
 
-  const whoseOf = (): number => skills().filter(theirs).length;
-  const rowsOf = (id: string | undefined): number => {
-    if (id === undefined) return skills().length;
-    const target = agents().find((t) => t.id === id);
-    return skills().filter((one) => activeForTarget(one, target)).length;
-  };
+  effect(() => {
+    const openId = openShareId();
+    if (openId === undefined) return;
+    if (
+      batch.picking() ||
+      mobileDetailOpen() ||
+      !fold.visible().some((one) => one.id === openId)
+    ) {
+      untracked(() => openShareId.set(undefined));
+    }
+  });
+
+  const countsByTarget = computed(() => {
+    const counts = new Map<string, number>();
+    const all = skills();
+    const rts = runtimeByTargetId();
+    for (const target of agents()) {
+      const rt = rts.get(target.id);
+      let n = 0;
+      for (const one of all) {
+        if (activeForTarget(one, target, rt)) n += 1;
+      }
+      counts.set(target.id, n);
+    }
+    return counts;
+  });
+  const whoseOf = (): number => theirsList().length;
+  const rowsOf = (id: string | undefined): number =>
+    id === undefined ? skills().length : (countsByTarget().get(id) ?? 0);
   const nothing = (): string =>
     search() !== ""
       ? uiText("librarySearchNothing")
       : uiText("libraryNoneForAgent", {
-          agent: agents().find((one) => one.id === whose())?.name ?? "",
+          agent:
+            (whose() !== undefined
+              ? targetById().get(whose()!)?.name
+              : undefined) ?? "",
         });
 
   const whyBlocked = (id: string): string | undefined => {
-    const agent = agents().find((one) => one.id === id);
+    const agent = targetById().get(id);
     if (agent === undefined) return undefined;
     const why = tickBlocked(agent, roots(), primaryId());
     return why === undefined ? undefined : uiText(why);
@@ -269,16 +330,18 @@ export function SkillSettings(props: {
     one: SkillView,
     target: ChipAgent,
   ): ShareTargetState => {
-    const rt = runtimeOfTarget(target, host.agent);
+    const libTarget = targetById().get(target.id);
+    const local = isLocalTarget(libTarget);
+    const rt = runtimeByTargetId().get(target.id);
     const blocked = one.missing
       ? uiText("libraryMarkMissing")
       : whyBlocked(target.id);
     const isNative =
-      rt !== undefined && one.nativeRuntimes?.includes(rt) === true;
+      local && rt !== undefined && one.nativeRuntimes?.includes(rt) === true;
     const isShared =
-      rt !== undefined && one.sharedRuntimes?.includes(rt) === true;
+      local && rt !== undefined && one.sharedRuntimes?.includes(rt) === true;
     const placement =
-      rt !== undefined
+      local && rt !== undefined
         ? one.placements.find((p) => p.scope === "user" && p.runtime === rt)
         : undefined;
     const active = isNative || isShared || assignedTo(target, tickedOf(one));
@@ -291,6 +354,23 @@ export function SkillSettings(props: {
           ? (placement.detail ?? uiText("libraryStateError"))
           : undefined,
     };
+  };
+
+  const activeTargetsOf = (one: SkillView): ChipAgent[] => {
+    const rts = runtimeByTargetId();
+    const ticked = tickedOf(one);
+    return agents().filter((target) => {
+      const rt = rts.get(target.id);
+      if (
+        isLocalTarget(target) &&
+        rt !== undefined &&
+        (one.nativeRuntimes?.includes(rt) === true ||
+          one.sharedRuntimes?.includes(rt) === true)
+      ) {
+        return true;
+      }
+      return assignedTo(target, ticked);
+    });
   };
 
   const toggleTargetOnSkill = (
@@ -308,7 +388,10 @@ export function SkillSettings(props: {
     void writeAgents(one.id, next).catch(say);
   };
 
-  const notifyLocked = (target: ChipAgent, kind: "native" | "shared"): void => {
+  const notifyLocked = (
+    target: ChipAgent,
+    kind: "native" | "shared" | "diff",
+  ): void => {
     showToast({
       title: uiText(
         kind === "shared"
@@ -698,12 +781,8 @@ export function SkillSettings(props: {
                 </Card>
               }
             >
-              <View
-                captureKeys={roving.captureKeys}
-                onKeyDown={roving.onKeyDown}
-                style={{ gap: space[8] }}
-              >
-                <Each of={shown()} key={(item) => item.id}>
+              <LibraryListGroup roving={roving}>
+                <Each of={fold.visible()} key={(item) => item.id}>
                   {(item) => (
                     <LibraryListRow
                       id={item().id}
@@ -711,14 +790,27 @@ export function SkillSettings(props: {
                       title={item().name}
                       monoTitle
                       titleTone={item().missing ? "muted" : "ink"}
+                      subtitle={item().description.trim()}
+                      meta={rowSourceText(item())}
                       glyph="book"
                       trailing={rowBadge(item())}
-                      kindText={rowSourceText(item())}
                       agents={agents()}
+                      activeAgents={activeTargetsOf(item())}
+                      shareOpen={openShareId() === item().id}
                       shareStateOf={(target) => shareStateOf(item(), target)}
                       shareDisabled={!canWrite() || item().missing}
-                      shareTestID={(agentId) =>
-                        `skill-row-chip-${item().id}-${agentId}`
+                      shareTriggerTestID={`skill-row-share-${item().id}`}
+                      shareOptionTestID={(agentId) =>
+                        `skill-row-share-opt-${item().id}-${agentId}`
+                      }
+                      onShareOpenChange={(open) =>
+                        openShareId.update((cur) =>
+                          open
+                            ? item().id
+                            : cur === item().id
+                              ? undefined
+                              : cur,
+                        )
                       }
                       onShareToggle={(target, next) =>
                         toggleTargetOnSkill(item(), target, next)
@@ -738,13 +830,32 @@ export function SkillSettings(props: {
                           ? activeSkill()?.id === item().id
                           : selectedId() === item().id)
                       }
+                      last={
+                        item().id ===
+                        fold.visible()[fold.visible().length - 1]?.id
+                      }
                       narrow={!split()}
                       roving={roving}
                       onSelect={() => selectSkill(item().id)}
                     />
                   )}
                 </Each>
-              </View>
+                <If when={fold.remaining() > 0}>
+                  <LibraryFoldFooter
+                    label={uiText("libraryShowMore", {
+                      count: fold.remaining(),
+                    })}
+                    onPress={fold.showMore}
+                  />
+                </If>
+                <If when={fold.canCollapse()}>
+                  <LibraryFoldFooter
+                    expanded
+                    label={uiText("libraryShowLess")}
+                    onPress={fold.showLess}
+                  />
+                </If>
+              </LibraryListGroup>
             </If>
           </If>
         }

@@ -29,7 +29,7 @@ import {
 } from "./catalog";
 
 /** How many servers are asked at once, so that opening the page does not start them all at once. */
-const AT_ONCE = 3;
+const AT_ONCE = 2;
 
 /** How long after a check that did not go well the next one is made. */
 export const RETRY_MS = 15_000;

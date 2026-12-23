@@ -142,6 +142,59 @@ function initialServers(variant: string): McpServerView[] {
         health: well(1 + at, `server-${at + 1}`),
       }),
     );
+  if (variant === "long")
+    return Array.from({ length: 25 }, (_, at) =>
+      server(`s-${at}`, `server-${at + 1}`, {
+        agents: at % 2 === 0 ? ["ada"] : [],
+        health: well(1 + at, `server-${at + 1}`),
+      }),
+    );
+  if (variant === "burst-check" || variant === "fail-check")
+    return Array.from({ length: 5 }, (_, at) =>
+      server(`s-u${at}`, `unchecked-${at + 1}`, {
+        agents: ["ada"],
+        health: null,
+        updatedAt: 20 + at,
+      }),
+    );
+  if (variant === "diff")
+    return [
+      server("native:k-pg", "postgres-core", {
+        command: "npx",
+        args: [
+          "-y",
+          "@modelcontextprotocol/server-postgres",
+          "postgresql://db/core",
+        ],
+        agents: ["ada"],
+        origin: "native",
+        nativeRuntimes: [
+          {
+            runtime: "claude",
+            file: "/home/dev/.claude.json",
+            name: "postgres-core",
+          },
+        ],
+        diffRuntimes: [
+          {
+            runtime: "codex",
+            file: "/home/dev/.codex/config.toml",
+            name: "postgres-core",
+            transport: "stdio",
+            command: "npx",
+            args: [
+              "-y",
+              "@modelcontextprotocol/server-postgres",
+              "postgresql://db/codex-only",
+            ],
+            url: null,
+            envNames: ["PGSSLMODE"],
+            headerNames: [],
+          },
+        ],
+        updatedAt: 0,
+      }),
+    ];
   return [
     server("s-context7", "context7", {
       command: "npx",
@@ -412,6 +465,8 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       };
       switch (action) {
         case "check": {
+          if (variant === "fail-check")
+            return refuse("unavailable", "mcp check temporarily unavailable");
           const ids =
             (input.ids as string[] | undefined) ??
             servers

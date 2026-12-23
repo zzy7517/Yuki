@@ -12,6 +12,7 @@ type App = Awaited<ReturnType<typeof open>>;
 type Variant =
   | "full"
   | "empty"
+  | "long"
   | "missing"
   | "no-places"
   | "check-failed"
@@ -512,7 +513,7 @@ test("empty, batch-update, folder files, new skill, Discover, and load-error sta
   expect(lit(app, "id:skill-row-s-agent-browser")).toBe(true);
 });
 
-test("unified single list merges native & ~/.agents/skills with clickable sharing chips, protects originals, and supports batch sharing and agent filtering", async () => {
+test("unified single list merges native & ~/.agents/skills with lightweight active icons + on-demand share popover, protects originals, and supports batch sharing and agent filtering", async () => {
   const app = await page();
   await app.waitFor("id:skill-row-native:lint");
 
@@ -522,25 +523,33 @@ test("unified single list merges native & ~/.agents/skills with clickable sharin
   expect(texts).not.toContain("Bring in");
   expect(texts).not.toContain("Bring all in");
 
-  // Native original (`pdf`) has Ada, Lin, Bob lit natively; `~/.agents/skills` (`lint`) has Bob lit via shared folder and Ada unlit.
-  expect(lit(app, "id:skill-row-chip-native:pdf-ada")).toBe(true);
-  expect(lit(app, "id:skill-row-chip-native:pdf-bob")).toBe(true);
-  expect(lit(app, "id:skill-row-chip-native:lint-bob")).toBe(true);
-  expect(lit(app, "id:skill-row-chip-native:lint-ada")).toBe(false);
-  expect(app.accessibility("id:skill-row-chip-native:lint-rex")?.disabled).toBe(
-    true,
+  // Row shows only active runtime icons at rest, with zero popover checkboxes mounted until opened.
+  expect(app.accessibility("id:skill-row-share-native:pdf")?.name).toBe(
+    "Ada, Lin, Bob",
   );
+  expect(app.accessibility("id:skill-row-share-native:lint")?.name).toBe("Bob");
+  expect(app.count("id:skill-row-share-opt-native:lint-ada")).toBe(0);
 
-  // Clicking the shared-folder chip (Bob) explains why it isn't removed; clicking Ada directly shares via symlink!
-  await app.press("id:skill-row-chip-native:lint-bob");
+  // Open on-demand share popover for `lint` (`~/.agents/skills`): Bob is checked (shared folder), Ada unchecked, Rex disabled.
+  await app.press("id:skill-row-share-native:lint");
+  await app.waitFor("id:skill-row-share-opt-native:lint-ada");
+  expect(sw(app, "id:skill-row-share-opt-native:lint-bob")).toBe(true);
+  expect(sw(app, "id:skill-row-share-opt-native:lint-ada")).toBe(false);
+  expect(
+    app.accessibility("id:skill-row-share-opt-native:lint-rex")?.disabled,
+  ).toBe(true);
+
+  // Clicking the shared-folder option (Bob) explains why it isn't removed; clicking Ada directly shares via symlink!
+  await app.press("id:skill-row-share-opt-native:lint-bob");
   await app.waitFor("text:Bob reads this directly from ~/.agents/skills");
   expect(count(app, "skills.setAgents")).toBe(0);
 
-  await app.press("id:skill-row-chip-native:lint-ada");
+  await app.press("id:skill-row-share-opt-native:lint-ada");
   await app.waitUntil(() =>
     called(app, 'skills.setAgents {"id":"native:lint","agents":["bob","ada"]}'),
   );
-  expect(lit(app, "id:skill-row-chip-native:lint-ada")).toBe(true);
+  await app.waitUntil(() => sw(app, "id:skill-row-share-opt-native:lint-ada"));
+  await app.keyboard.press("escape");
 
   // Clicking the native skill row opens its SKILL.md preview inline and hides destructive Remove.
   await app.press("id:skill-row-native:pdf");
@@ -572,14 +581,52 @@ test("unified single list merges native & ~/.agents/skills with clickable sharin
   await app.waitFor("text:Rex has no skill");
 });
 
+test("long Skills lists progressively fold past 15 rows, expand/collapse cleanly, and bypass fold when searching", async () => {
+  const app = await page({ variant: "long", locale: "zh-CN" });
+  await app.waitFor("id:library-fold-toggle");
+  expect(app.shows("id:skill-row-s-0")).toBe(true);
+  expect(app.shows("id:skill-row-s-14")).toBe(true);
+  expect(app.shows("id:skill-row-s-15")).toBe(false);
+  expect(app.texts()).toContain("显示其余 10 个");
+
+  await app.type("label:搜索技能", "skill-22");
+  await app.waitFor("id:skill-row-s-21");
+  expect(app.shows("id:library-fold-toggle")).toBe(false);
+
+  await app.clear("label:搜索技能");
+  await app.waitFor("id:library-fold-toggle");
+  await app.press("id:library-fold-toggle");
+  await app.waitFor("id:skill-row-s-24");
+  expect(app.texts()).toContain("收起");
+  await app.press("id:library-fold-toggle");
+  await app.waitUntil(() => !app.shows("id:skill-row-s-24"));
+  app.dispose();
+});
+
 test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back while preserving selection, search, and scroll", async () => {
+  // Long list verifies scroll offset preservation on narrow screens across push -> Back.
+  const longApp = await page({ width: 390, variant: "long" });
+  expect(longApp.shows("id:library-detail-pane")).toBe(false);
+  await longApp.waitFor("id:library-fold-toggle");
+  await longApp.press("id:library-fold-toggle");
+  await longApp.waitFor("id:skill-row-s-24");
+  await longApp.scroll("id:skills-list-scroll", 400);
+  const beforeOffset =
+    longApp.layout("id:skill-row-s-15")!.y -
+    longApp.layout("id:skills-list-scroll")!.y;
+  await longApp.press("id:skill-row-s-15");
+  await longApp.waitFor("id:library-detail-pane");
+  await longApp.press("label:Back");
+  await longApp.waitUntil(() => !longApp.shows("id:library-detail-pane"));
+  expect(lit(longApp, "id:skill-row-s-15")).toBe(true);
+  const afterOffset =
+    longApp.layout("id:skill-row-s-15")!.y -
+    longApp.layout("id:skills-list-scroll")!.y;
+  expect(Math.abs(afterOffset - beforeOffset)).toBe(0);
+  longApp.dispose();
+
   const app = await page({ width: 390 });
   expect(app.shows("id:library-detail-pane")).toBe(false);
-  await app.scroll("id:skills-list-scroll", 120);
-  const beforeOffset =
-    app.layout("id:skill-row-s-deploy")!.y -
-    app.layout("id:skills-list-scroll")!.y;
-
   await app.press("id:skill-row-s-deploy");
   await app.waitFor("id:library-detail-pane");
   expect(app.count("label:Edit")).toBe(1);
@@ -587,14 +634,10 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
     "A folder of that name is already there. Yuki did not put it",
   );
 
-  // Back returns to list with selection and scroll preserved.
+  // Back returns to list with selection preserved.
   await app.press("label:Back");
   await app.waitUntil(() => !app.shows("id:library-detail-pane"));
   expect(lit(app, "id:skill-row-s-deploy")).toBe(true);
-  const afterOffset =
-    app.layout("id:skill-row-s-deploy")!.y -
-    app.layout("id:skills-list-scroll")!.y;
-  expect(Math.abs(afterOffset - beforeOffset)).toBe(0);
 
   // Open release-notes, read a secondary file on a full-screen page, then return to list with search preserved.
   await app.type("label:Search skills", "release");
@@ -617,21 +660,22 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   expect(app.value("label:Search skills")).toBe("release");
   expect(lit(app, "id:skill-row-s-notes")).toBe(true);
 
-  // Chinese localization on phone: unified list, inline chip toggle without pushing detail, no Bring in copy.
+  // Chinese localization on phone: unified list, on-demand share popover without pushing detail, no Bring in copy.
   const zh = await page({ width: 390, locale: "zh-CN" });
   for (const text of ["技能", "冲突", "有更新", "文件夹不见了", "批量"])
     expect(zh.texts()).toContain(text);
   for (const gone of ["带进来", "全部带进来", "智能体自己就有的"])
     expect(zh.texts()).not.toContain(gone);
-  await zh.scroll("id:skills-list-scroll", 400);
-  await zh.waitFor("id:skill-row-chip-native:lint-ada");
-  await zh.press("id:skill-row-chip-native:lint-ada");
+  await zh.waitFor("id:skill-row-share-native:lint");
+  await zh.press("id:skill-row-share-native:lint");
+  await zh.waitFor("id:skill-row-share-opt-native:lint-ada");
+  await zh.press("id:skill-row-share-opt-native:lint-ada");
   await zh.waitUntil(() =>
     called(zh, 'skills.setAgents {"id":"native:lint","agents":["bob","ada"]}'),
   );
   expect(zh.shows("id:library-detail-pane")).toBe(false);
 
-  // Tablet layout (900px) renders master-detail side by side with inline chip sharing.
+  // Tablet layout (900px) renders master-detail side by side with on-demand share popover.
   const tablet = await page({ width: 900 });
   await tablet.waitFor("id:library-detail-pane");
   expect(tablet.texts()).not.toContain("In your agents");
@@ -640,7 +684,9 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   const detailBox = tablet.layout("id:library-detail-pane")!;
   expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 2);
   expect(detailBox.x + detailBox.width).toBeLessThanOrEqual(900);
-  await tablet.press("id:skill-row-chip-native:lint-ada");
+  await tablet.press("id:skill-row-share-native:lint");
+  await tablet.waitFor("id:skill-row-share-opt-native:lint-ada");
+  await tablet.press("id:skill-row-share-opt-native:lint-ada");
   await tablet.waitUntil(() =>
     called(
       tablet,
