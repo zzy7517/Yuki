@@ -764,20 +764,31 @@ describe("conversation engine concurrency invariants", () => {
       await openStarted.promise;
       expect(world.row(conversation.id, r1Id)?.status).toBe("working");
 
-      // Send a steer while Turn 1's session is still opening (not yet live or prompted).
-      const steerSend = world.host.product.engine.send({
+      // Send two consecutive steers while Turn 1's session is still opening (not yet live or prompted).
+      const steerSend1 = world.host.product.engine.send({
         conversationId: conversation.id,
-        text: "follow-up steer while opening",
+        text: "first-steer-alpha",
+        mentions: [agent.id],
+        mode: "steer",
+      });
+      const steerSend2 = world.host.product.engine.send({
+        conversationId: conversation.id,
+        text: "second-steer-beta",
         mentions: [agent.id],
         mode: "steer",
       });
       await new Promise((resolve) => setTimeout(resolve, 40));
 
-      // Now finish opening Turn 1; the waiting steer must land in Turn 1 after prompt starts.
+      // Now finish opening Turn 1; both waiting steers must land in Turn 1 in order after prompt starts.
       openRelease.resolve();
-      const steerResult = await steerSend;
-      expect(steerResult.joined).toEqual([agent.id]);
-      expect(steerResult.replies).toEqual([]);
+      const [steerResult1, steerResult2] = await Promise.all([
+        steerSend1,
+        steerSend2,
+      ]);
+      expect(steerResult1.joined).toEqual([agent.id]);
+      expect(steerResult1.replies).toEqual([]);
+      expect(steerResult2.joined).toEqual([agent.id]);
+      expect(steerResult2.replies).toEqual([]);
 
       await until(
         () => prompts.length === 1,
@@ -787,16 +798,20 @@ describe("conversation engine concurrency invariants", () => {
       await world.settled(conversation.id, r1Id, "done");
 
       expect(prompts).toHaveLength(1);
-      // Turn 1's initial prompt must NOT swallow the waiting steer into background.
+      // Turn 1's initial prompt must NOT swallow either waiting steer into background.
       expect(prompts[0]).toContain("first issue with screenshot");
-      expect(prompts[0]).not.toContain("follow-up steer while opening");
-      // The steer must land mid-turn cleanly without replaying Turn 1's trigger or attachments.
+      expect(prompts[0]).not.toContain("first-steer-alpha");
+      expect(prompts[0]).not.toContain("second-steer-beta");
+      // Both steers must land mid-turn cleanly in order without replaying Turn 1 or each other as background.
       expect(steered).toHaveLength(1);
-      expect(steered[0]).toHaveLength(1);
-      expect(steered[0]![0]).toContain("follow-up steer while opening");
+      expect(steered[0]).toHaveLength(2);
+      expect(steered[0]![0]).toContain("first-steer-alpha");
       expect(steered[0]![0]).not.toContain("Since you last looked:");
       expect(steered[0]![0]).not.toContain("The conversation so far:");
       expect(steered[0]![0]).not.toContain("screenshot.png");
+      expect(steered[0]![1]).toContain("second-steer-beta");
+      expect(steered[0]![1]).not.toContain("Since you last looked:");
+      expect(steered[0]![1]).not.toContain("first-steer-alpha");
     } finally {
       openRelease.resolve();
       turnGate.resolve();

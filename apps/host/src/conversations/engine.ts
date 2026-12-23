@@ -1410,6 +1410,7 @@ export class Engine {
       if (running !== this.#joinable(conversation.id, agentId)) return false;
       const prepared = await this.messageFor(conversation, agentId, input, {
         sessionId: running.sessionId,
+        replyId: running.replyId,
       });
       if (
         running !== this.#joinable(conversation.id, agentId) ||
@@ -1469,6 +1470,7 @@ export class Engine {
     options?: {
       sessionId?: string | null | undefined;
       images?: boolean | undefined;
+      replyId?: string | undefined;
     },
   ) {
     const agent = this.#agents.require(agentId);
@@ -2577,32 +2579,32 @@ export class Engine {
       // Open the session before preparing ordinary turns so `live.takesImages` is authoritative
       // and `#running` is registered before slow open, memory, or upload awaits. Only a slash
       // command needs `verbatim`/`compact` decided before `turn()` dispatches to `compact()`.
-      const hasPrior =
-        command !== undefined &&
-        direct &&
-        fresh &&
-        this.#timeline
-          .after(conversation.id, 0)
-          .some((row) => row.seq < trigger.seq);
-      const eager =
-        command === undefined
-          ? undefined
-          : hasPrior
-            ? await compose(
-                (await this.#sessions.imageSupport(
-                  agent.runtime,
-                  agent.machineId,
-                  session.id,
-                )) ?? false,
-              )
-            : {
-                prompt: command,
-                images: [] as readonly InputImage[],
-                verbatim: true,
-                compact: bareCompact(command),
-                accepted: undefined,
-                seen: trigger.seq,
-              };
+      let eager: Awaited<ReturnType<typeof compose>> | undefined;
+      if (command !== undefined) {
+        const hasPrior =
+          direct &&
+          fresh &&
+          this.#timeline
+            .after(conversation.id, 0)
+            .some((row) => row.seq < trigger.seq);
+        if (!hasPrior) {
+          eager = {
+            prompt: command,
+            images: [],
+            verbatim: true,
+            compact: bareCompact(command),
+            accepted: undefined,
+            seen: trigger.seq,
+          };
+        } else {
+          const knownImages = await this.#sessions.imageSupport(
+            agent.runtime,
+            agent.machineId,
+            session.id,
+          );
+          if (knownImages !== undefined) eager = await compose(knownImages);
+        }
+      }
 
       await this.turn(
         {
@@ -3660,6 +3662,7 @@ export class Engine {
     options?: {
       sessionId?: string | null | undefined;
       images?: boolean | undefined;
+      replyId?: string | undefined;
     },
   ): Promise<Briefing & { images: readonly InputImage[] }> {
     // The task scheduler delivers each pending message explicitly. Replaying
@@ -3679,17 +3682,28 @@ export class Engine {
         )
         .map((row) => row.replyToId),
     );
-    // A later message slated to steer this agent's turn (for instance, arriving while a cold
-    // session opens and prepares its first prompt) will be delivered by `trySteer`, not as
-    // earlier background of this turn.
+    // Messages slated to steer this turn (later pending steers while a cold session opens, or
+    // earlier sibling steers already joining the same reply) are delivered by `trySteer`,
+    // never replayed as earlier background of this turn.
+    const sameTurnSteer = (row: MessageRecord): boolean => {
+      if (row.id === trigger.id) return false;
+      if (
+        row.seq > trigger.seq &&
+        Array.isArray(row.data.joined) &&
+        row.data.joined.includes(me.id)
+      )
+        return true;
+      if (options?.replyId === undefined) return false;
+      const joinedReplies = row.data.joinedReplies;
+      return (
+        typeof joinedReplies === "object" &&
+        joinedReplies !== null &&
+        !Array.isArray(joinedReplies) &&
+        (joinedReplies as Record<string, unknown>)[me.id] === options.replyId
+      );
+    };
     const rows = unseen.filter(
-      (row) =>
-        !deferred.has(row.id) &&
-        !(
-          row.seq > trigger.seq &&
-          Array.isArray(row.data.joined) &&
-          row.data.joined.includes(me.id)
-        ),
+      (row) => !deferred.has(row.id) && !sameTurnSteer(row),
     );
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
