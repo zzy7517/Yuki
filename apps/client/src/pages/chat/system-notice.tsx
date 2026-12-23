@@ -100,11 +100,22 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
       when={event()}
       else={
         <If
-          when={notice().kind !== "contextCleared"}
+          when={
+            notice().kind !== "contextCleared" &&
+            props.item.data.nativeChildRound === undefined
+          }
           else={
             <View
-              testID="context-cleared-divider"
-              accessibilityLabel={uiText("systemContextCleared")}
+              testID={
+                props.item.data.nativeChildRound !== undefined
+                  ? `native-child-round-${String(props.item.data.nativeChildRound)}`
+                  : "context-cleared-divider"
+              }
+              accessibilityLabel={
+                props.item.data.nativeChildRound !== undefined
+                  ? props.item.text
+                  : uiText("systemContextCleared")
+              }
               style={{
                 ...row,
                 alignSelf: "stretch",
@@ -122,7 +133,9 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
                 }}
               />
               <Label variant="caption" tone="muted" lines={1}>
-                {uiText("systemContextCleared")}
+                {props.item.data.nativeChildRound !== undefined
+                  ? props.item.text
+                  : uiText("systemContextCleared")}
               </Label>
               <View
                 style={{

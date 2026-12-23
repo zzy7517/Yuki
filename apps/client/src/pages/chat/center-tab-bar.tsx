@@ -17,7 +17,6 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { ConfirmDialog, hint } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
-import { taskSessionLabel } from "./task-sessions";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
 
@@ -114,10 +113,9 @@ export function CenterTabBar(props: {
 
   const sessionDisplayName = (tab: Extract<CenterTab, { kind: "session" }>) => {
     const info = host.section(`conversations.${tab.conversationId}`, "info");
-    return taskSessionLabel(
-      host,
-      info ? { ...tab, name: info.name, nameSource: info.nameSource } : tab,
-    );
+    const summary = host.conversation(tab.conversationId);
+    const name = (info?.name ?? summary?.name ?? tab.name ?? "").trim();
+    return name || uiText("centerFreeChatName", { index: tab.number });
   };
 
   const sessionAgentId = (tab: Extract<CenterTab, { kind: "session" }>) => {

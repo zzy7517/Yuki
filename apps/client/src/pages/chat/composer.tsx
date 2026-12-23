@@ -1357,7 +1357,6 @@ function ComposerBody(
                 current={props.leader}
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
-                tempSession={props.agentPicker === "temp"}
                 taskProject={props.taskProject}
                 workspaceMachineId={props.workspaceMachineId}
                 modelOverride={props.modelOverride}

@@ -352,6 +352,9 @@ export function ArchiveSettings(props: { phone?: boolean }) {
                   props.phone ? (
                     <Label variant="small" tone="muted" lines={2}>
                       {[
+                        item().workspaceTask
+                          ? `#${item().workspaceTask!.number} ${item().workspaceTask!.title}`.trim()
+                          : undefined,
                         archivedOn(item()) ??
                           messageTime(
                             item().lastMessageAt ?? item().updatedAt,
@@ -364,11 +367,13 @@ export function ArchiveSettings(props: { phone?: boolean }) {
                     </Label>
                   ) : (
                     [
-                      conversationProjectNames(
-                        item(),
-                        host.projects(),
-                        host.deletedProjects(),
-                      ) ?? uiText("generalChatSubtitle"),
+                      item().workspaceTask
+                        ? `#${item().workspaceTask!.number} ${item().workspaceTask!.title}`.trim()
+                        : (conversationProjectNames(
+                            item(),
+                            host.projects(),
+                            host.deletedProjects(),
+                          ) ?? uiText("generalChatSubtitle")),
                       archivedOn(item()),
                     ]
                       .filter(Boolean)

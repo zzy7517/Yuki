@@ -1,0 +1,191 @@
+import { expect, open, test } from "nsh/test";
+
+const fixture = "./fixtures/unified-free-chats-client.tsx";
+
+const openAt = (width = 1440, locale: "zh-CN" | "en-US" = "zh-CN") =>
+  open(fixture, {
+    width,
+    height: 900,
+    locale,
+    platform: "web",
+  });
+
+const callsText = (app: Awaited<ReturnType<typeof openAt>>) =>
+  (app.texts().find((line) => line.startsWith("Calls:")) ?? "Calls:").trim();
+
+test("unified free chats panel merges unbound, project, and task free chats with search, unread aggregation, and GroupMenu across desktop/tablet/phone", async () => {
+  for (const width of [1440, 940, 390]) {
+    const app = await openAt(width, "zh-CN");
+    await app.waitFor("text:Leader ready.");
+    if (width === 390) {
+      await app.press("label:返回");
+    }
+    await app.waitFor("id:free-chats-trigger");
+    // Unread aggregates unbound (1) + project direct (2) + task-workspace (3) = 6.
+    expect(app.shows("id:free-chats-unread >> text:6")).toBe(true);
+
+    await app.press("id:free-chats-trigger");
+    await app.waitFor("id:free-chats-new");
+    // No legacy "临时会话" tab exists; single header "自由聊天" + permanent "+" button.
+    expect(app.shows("role:tab[临时会话]")).toBe(false);
+    expect(app.shows("id:free-chat-free-1")).toBe(true);
+    expect(app.shows("id:free-chat-proj-chat-1 >> text:Setsuna")).toBe(true);
+    expect(app.shows("id:free-chat-task-chat-1 >> text:#101 实现搜索")).toBe(
+      true,
+    );
+    expect(app.shows("id:free-chat-task-chat-old >> text:#102 旧任务")).toBe(
+      true,
+    );
+    expect(app.shows("id:free-chat-task-chat-old >> text:已归档")).toBe(true);
+
+    // Unified search works by #N, project name, and session name.
+    await app.type("label:搜索会话名、项目或 #任务", "#101");
+    expect(app.shows("id:free-chat-task-chat-1")).toBe(true);
+    expect(app.shows("id:free-chat-free-1")).toBe(false);
+    expect(app.shows("id:free-chat-proj-chat-1")).toBe(false);
+
+    // Desktop right-click opens full GroupMenu (Rename, Regenerate, Clear context, Archive) on task free chat.
+    if (width === 1440) {
+      await app.rightClick("id:free-chat-task-chat-1");
+      await app.waitFor("role:menuitem[重命名…]");
+      expect(app.shows("role:menuitem[按内容重新取名]")).toBe(true);
+      expect(app.shows("role:menuitem[清理上下文…]")).toBe(true);
+      expect(app.shows("role:menuitem[归档]")).toBe(true);
+      await app.keyboard.press("escape");
+    }
+
+    // Clicking task free chat jumps straight to task #101 with its center tab focused!
+    await app.press("id:free-chat-task-chat-1");
+    await app.waitFor("text:Task free chat reply.");
+    expect(app.shows("role:tab[排查日志]")).toBe(true);
+    app.dispose();
+  }
+});
+
+test("left sidebar two-level tree shows L1 project chats and tasks, L2 task free chats and Subagents, and exits sidebar when task completes", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("text:Leader ready.");
+
+  // Expand project Setsuna to reveal L1 (active task #101 + project direct free chat 架构讨论).
+  await app.press("label:展开「Setsuna」");
+  await app.waitFor("id:project-task-t101");
+  expect(app.shows("text:架构讨论")).toBe(true);
+
+  // L2 under active task #101 shows both task free chat and Subagent with distinct markers.
+  await app.waitFor("id:project-task-l2-t101");
+  expect(app.shows("id:project-task-chat-task-chat-1 >> text:排查日志")).toBe(
+    true,
+  );
+  expect(
+    app.shows("id:project-task-subagent-t101-child-explore-1 >> text:Explore"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-t101-child-explore-1 >> text:子智能体"),
+  ).toBe(true);
+
+  // Clicking L2 Subagent opens the task and focuses the read-only Subagent center tab (unified timeline).
+  await app.press("id:project-task-subagent-t101-child-explore-1");
+  await app.waitFor("id:center-subagent-timeline");
+  await app.waitFor("text:Checked src/search.ts successfully.");
+  expect(app.shows("id:editor")).toBe(false);
+
+  // Clicking L2 task free chat switches directly to that center tab!
+  await app.press("id:project-task-chat-task-chat-1");
+  await app.waitFor("text:Task free chat reply.");
+  expect(app.shows("role:tab[排查日志]")).toBe(true);
+
+  // Completing task #101 removes task + L2 from sidebar, while task free chat remains in top-bar Free Chats!
+  await app.press("label:Complete 101");
+  await app.waitUntil(() => !app.shows("id:project-task-t101"));
+  expect(app.shows("id:project-task-l2-t101")).toBe(false);
+  await app.press("id:free-chats-trigger");
+  await app.waitFor("id:free-chat-task-chat-1");
+});
+
+test("persist-on-first-send drafts discard on leave for top-bar +, project +, and fork; fork matrix hides on Leader/task execution/Subagent and shows on all free chats", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("text:Leader ready.");
+
+  // 1. Global Leader hides Fork button, and exposes unified RuntimeButton switch.
+  expect(app.shows("label:分叉")).toBe(false);
+  await app.waitFor("id:runtime-picker");
+  expect(app.shows("id:composer-agent-name")).toBe(false);
+
+  // 2. Top-bar "+" creates draft free chat; leaving before sending discards it via conversations.discardDraft.
+  await app.press("id:free-chats-trigger");
+  await app.press("id:free-chats-new");
+  await app.waitFor("label:Ada");
+  await app.press("label:Ada");
+  await app.waitFor("text:和 Ada 聊天");
+  expect(callsText(app)).toContain('"draft":true');
+  // Return to Leader without sending -> discards draft-free-1!
+  await app.press("id:desktop-sidebar >> label:Leader");
+  await app.waitUntil(() =>
+    callsText(app).includes(
+      'conversations.discardDraft {"conversationId":"draft-free-1"}',
+    ),
+  );
+
+  // 3. Project "+" creates draft project chat; leaving discards it.
+  await app.press("label:展开「Setsuna」");
+  await app.press("id:sidebar-new-topic-p1");
+  await app.waitFor("label:Ben");
+  await app.press("label:Ben");
+  await app.waitFor("text:和 Ben 聊天");
+  expect(callsText(app)).toContain("conversations.openProjectChat");
+  await app.press("id:desktop-sidebar >> label:Leader");
+  await app.waitUntil(() =>
+    callsText(app).includes(
+      'conversations.discardDraft {"conversationId":"draft-proj-2"}',
+    ),
+  );
+
+  // 4. Project direct free chat shows Fork button; forking opens draft and leaving discards it.
+  await app.press("id:desktop-sidebar >> label:架构讨论");
+  await app.waitFor("text:Project free chat reply.");
+  expect(app.shows("id:runtime-picker")).toBe(true);
+  await app.waitFor("label:分叉");
+  await app.press("label:分叉");
+  await app.waitFor("label:创建分支对话");
+  await app.press("label:创建分支对话");
+  await app.waitUntil(() => callsText(app).includes("sessions.fork"));
+  await app.waitFor("text:和 Ada 聊天");
+  await app.press("id:desktop-sidebar >> label:Leader");
+  await app.waitUntil(() =>
+    callsText(app).includes(
+      'conversations.discardDraft {"conversationId":"fork-3"}',
+    ),
+  );
+
+  // 5. Task execution conversation hides Fork; task-workspace free chat shows Fork!
+  await app.press("id:project-task-t101");
+  await app.waitFor("text:Task execution reply.");
+  expect(app.shows("label:分叉")).toBe(false);
+  expect(app.shows("id:runtime-picker")).toBe(true);
+
+  await app.press("id:project-task-chat-task-chat-1");
+  await app.waitFor("text:Task free chat reply.");
+  expect(app.shows("label:分叉")).toBe(true);
+  expect(app.shows("id:runtime-picker")).toBe(true);
+});
+
+test("CommandPalette jumps to task free chats by #N and Settings Archive displays task context", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("text:Leader ready.");
+
+  // Cmd+K searches task-workspace free chat by #101 and opens its task center tab.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.type("label:搜索或运行命令", "#101");
+  await app.waitFor("id:command-palette >> text:排查日志");
+  await app.press("id:command-palette >> text:排查日志");
+  await app.waitFor("text:Task free chat reply.");
+  expect(app.shows("role:tab[排查日志]")).toBe(true);
+
+  // Settings -> Archived shows archived task-workspace free chat with #102 旧任务 context.
+  await app.press("id:desktop-sidebar >> label:设置");
+  await app.waitFor("id:settings-page");
+  await app.press("id:settings-page >> label:已归档");
+  await app.waitFor("text:已归档的排查会话");
+  expect(app.texts().join(" ")).toContain("#102 旧任务");
+});

@@ -54,7 +54,8 @@ import {
   ProjectHeading,
 } from "./project-folder";
 import { FreeChatsControl } from "./free-chats";
-import { ProjectWork, WorkingAgents } from "./project-work";
+import { ProjectWork, TaskL2Children, WorkingAgents } from "./project-work";
+import { MAIN_TAB_ID, taskTabs } from "../pages/chat/center-tabs-state";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
 import { groupRowsDrag } from "./group-drag";
@@ -653,9 +654,19 @@ export function ChatList(
         const drag = groupRowsDrag(ids, (id, to) =>
           setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
         );
-        /** The row's pill: the folder's unread chats, theirs to show once it is open. */
-        const unread = () => chatUnreadTotal(chats());
-        const working = () => chats().filter(running).length;
+        const taskChatList = () => {
+          const ids = new Set(tasks().map((task) => task.id));
+          if (!ids.size) return [];
+          return live().filter(
+            (chat) =>
+              chat.workspaceTask !== undefined &&
+              ids.has(chat.workspaceTask.taskId),
+          );
+        };
+        /** The row's pill: the folder's unread chats (including L2 task free chats), theirs to show once it is open. */
+        const unread = () => chatUnreadTotal([...chats(), ...taskChatList()]);
+        const working = () =>
+          [...chats(), ...taskChatList()].filter(running).length;
         return (
           <>
             <ProjectHeading
@@ -682,31 +693,47 @@ export function ChatList(
                   tasks={tasks()}
                   selectedTask={props.selectedTask}
                   onOpenTask={(id) => props.onOpenTask?.(id)}
+                  onChatMenu={(chatId, at) => menu.set({ id: chatId, at })}
                 />
               </If>
               <If when={singleLeader(host) && !showProjectWork(folder())}>
                 <Each of={tasks()} key={(task) => task.id}>
                   {(task) => (
-                    <View
-                      style={{
-                        ...row,
-                        paddingLeft: space[24],
-                        paddingRight: space[8],
-                      }}
-                    >
-                      <Button
-                        label={`#${task().number} ${task().title}`}
-                        tone="ghost"
-                        icon="tasks"
-                        size={phone() ? control.touch : control.md}
+                    <>
+                      <View
                         style={{
-                          flex: 1,
-                          minWidth: 0,
-                          justifyContent: "flex-start",
+                          ...row,
+                          paddingLeft: space[24],
+                          paddingRight: space[8],
                         }}
-                        onPress={() => props.onOpenTask?.(task().id)}
+                      >
+                        <Button
+                          label={`#${task().number} ${task().title}`}
+                          tone="ghost"
+                          icon="tasks"
+                          size={phone() ? control.touch : control.md}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            justifyContent: "flex-start",
+                          }}
+                          onPress={() => {
+                            taskTabs(host, task().id).select(MAIN_TAB_ID);
+                            props.onOpenTask?.(task().id);
+                          }}
+                        />
+                      </View>
+                      <TaskL2Children
+                        task={task()}
+                        selectedTask={props.selectedTask}
+                        phone={phone()}
+                        indent={space[32] + space[8]}
+                        onOpenTask={(id) => props.onOpenTask?.(id)}
+                        onChatMenu={(chatId, at) =>
+                          menu.set({ id: chatId, at })
+                        }
                       />
-                    </View>
+                    </>
                   )}
                 </Each>
               </If>
@@ -1052,6 +1079,39 @@ export function ChatList(
               group={group()}
               phone={phone()}
               onClose={() => renaming.set("")}
+            />
+          )}
+        </If>
+        <If
+          when={(() => {
+            const opened = menu();
+            const group = opened ? named(opened.id) : undefined;
+            return opened && group?.workspaceTask
+              ? { at: opened.at, group }
+              : undefined;
+          })()}
+        >
+          {(opened) => (
+            <GroupMenu
+              pinned={false}
+              group={opened().group}
+              at={opened().at}
+              onClose={() => menu.set(undefined)}
+              onRename={() => {
+                const id = opened().group.id;
+                menu.set(undefined);
+                renaming.set(id);
+              }}
+              onArchive={() => {
+                const group = opened().group;
+                menu.set(undefined);
+                archive(group);
+              }}
+              onResetContext={() => {
+                const id = opened().group.id;
+                menu.set(undefined);
+                resetting.set(id);
+              }}
             />
           )}
         </If>

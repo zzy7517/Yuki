@@ -64,12 +64,14 @@ export function GroupMenu(props: {
   const renamable = () =>
     host.can("conversations.regenerateName") &&
     props.group.kind === "group" &&
-    // An older host named a chat of one by what was said in it. This one names only a chat
-    // whose context is its own (a free chat, a topic forked from a reply), never the main chat.
+    // An older host named a chat of one by what was said in it. This one names any
+    // non-main free/direct chat (unbound, project-scoped, task-workspace, or forked).
     (props.group.type === undefined
       ? props.group.participants.length === 1
       : !props.group.isMain &&
-        (props.group.type === "free" || props.group.ownContext === true));
+        (props.group.type === "free" ||
+          props.group.ownContext === true ||
+          Boolean(props.group.directAgentId)));
   /** Takes the chat's name from its content again: the host derives a title and tidies it once. */
   function regenerate() {
     props.onClose();
@@ -129,9 +131,7 @@ export function GroupMenu(props: {
         trigger={<View style={{ width: 1, height: 1 }} />}
       >
         {props.project}
-        <If
-          when={!props.pinned && !props.group.directAgentId && !props.history}
-        >
+        <If when={!props.pinned && !props.history}>
           <ActionItem
             label={uiText("renameGroupMenu")}
             disabled={!editable()}

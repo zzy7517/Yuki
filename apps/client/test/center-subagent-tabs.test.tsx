@@ -1,6 +1,9 @@
 import type { NativeChildStep } from "@yuki/client-contracts";
 import { expect, open, test } from "nsh/test";
-import { keyedNativeChildSteps } from "../src/pages/chat/center-subagent-tab";
+import {
+  keyedNativeChildSteps,
+  projectNativeChildMessages,
+} from "../src/pages/chat/center-subagent-tab";
 
 const fixture = "./fixtures/center-subagent-tabs.tsx";
 
@@ -41,8 +44,10 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   expect(sent(app)).not.toContain("taskWorkspace.sessionCreate");
   expect(sent(app)).not.toContain("conversations.send");
 
-  // Expand the Read tool call card inside subagent 1.
-  await app.press("text:Read");
+  // Expand the collapsible tool summary and Read tool card inside the unified timeline.
+  await app.press("text:读取 auth.ts");
+  await app.waitFor("text:Read · src/auth.ts");
+  await app.press("text:Read · src/auth.ts");
   await app.waitFor("text:export function verifyToken() {}");
 
   // Push a live update while subagent 1 is open -> appears immediately!
@@ -109,6 +114,56 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   );
   expect(sent(app)).not.toContain("taskWorkspace.sessionCreate");
   expect(sent(app)).not.toContain("conversations.send");
+});
+
+test("projectNativeChildMessages projects rounds and steps into standard read-only MessageView rows", () => {
+  const steps: NativeChildStep[] = [
+    { seq: 1, round: 1, at: 100, kind: "text", text: "Scanning files." },
+    {
+      seq: 2,
+      round: 1,
+      at: 101,
+      kind: "tool",
+      callId: "c1",
+      name: "Read",
+      status: "running",
+      input: { path: "src/auth.ts" },
+    },
+    { seq: 3, round: 1, at: 102, kind: "text", text: "Found `src/auth.ts`." },
+    { seq: 4, round: 2, at: 200, kind: "text", text: "Round 2 verified." },
+  ];
+  const rows = projectNativeChildMessages({
+    sessionId: "sess-1",
+    childKey: "child-1",
+    child: {
+      id: "child-1",
+      name: "Explore",
+      status: "running",
+      capability: "live_stream",
+      rounds: 2,
+      stepCount: 4,
+      startedAt: 100,
+      updatedAt: 200,
+    },
+    steps,
+    fallbackName: "Explore",
+  });
+  expect(rows.map((r) => r.kind)).toEqual([
+    "system",
+    "message",
+    "system",
+    "message",
+  ]);
+  expect(rows[0]!.data.nativeChildRound).toBe(1);
+  expect(rows[1]!.text).toBe("Found `src/auth.ts`.");
+  expect(rows[1]!.data.senderName).toBe("Explore");
+  expect(Array.isArray(rows[1]!.data.process)).toBe(true);
+  expect(Array.isArray(rows[1]!.data.activity)).toBe(true);
+  expect((rows[1]!.data.activity as { status: string }[])[0]!.status).toBe(
+    "running",
+  );
+  expect(rows[2]!.data.nativeChildRound).toBe(2);
+  expect(rows[3]!.text).toBe("Round 2 verified.");
 });
 
 test("keyedNativeChildSteps keeps text step keys stable when streaming deltas advance step.seq", () => {

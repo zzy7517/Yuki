@@ -364,28 +364,16 @@ export const taskWorkspaceMessages = {
   centerTabAdd: ["New tab", "新建标签"],
   centerNewTerminal: ["New terminal", "新建终端"],
   centerAddTerminal: ["Terminal", "终端"],
-  chatAndTaskSessions: [
-    "Free chats and temporary sessions",
-    "自由聊天与临时会话",
-  ],
-  taskSessionHistory: ["Temporary sessions", "临时会话"],
-  taskSessionEmpty: ["No temporary sessions yet", "还没有临时会话"],
-  taskSessionStart: [
-    "Use + in a task to start a temporary session.",
-    "在任务标题栏点「＋」新建临时会话。",
-  ],
-  centerAddTempSession: ["Temporary session", "临时会话"],
-  centerReopenTempSession: ["Open {{name}}", "打开 {{name}}"],
-  centerTempSessionName: ["Temporary session {{index}}", "临时会话 {{index}}"],
+  centerAddFreeChat: ["Free chat", "自由聊天"],
+  centerReopenFreeChat: ["Open {{name}}", "打开 {{name}}"],
+  centerFreeChatName: ["Free chat {{index}}", "自由聊天 {{index}}"],
   centerTerminalName: ["Terminal {{index}}", "终端 {{index}}"],
-  centerTempSessionFailed: [
-    "Could not start temporary session",
-    "无法创建临时会话",
+  centerFreeChatFailed: ["Could not start free chat", "无法创建自由聊天"],
+  centerFreeChatHint: [
+    "Independent free chat in this task's working directory",
+    "当前任务工作目录下的独立自由聊天",
   ],
-  centerTempSessionHint: [
-    "Independent session in this task's working directory",
-    "当前任务工作目录下的独立临时会话",
-  ],
+  subagentTag: ["Subagent", "子智能体"],
   centerOpenInTab: ["Open in center tab", "在中央标签打开"],
   centerOpenFileInTab: [
     "Open {{path}} in center tab",

@@ -1,5 +1,6 @@
 import { RuntimeButton } from "../settings/agents/runtime";
 import type {
+  ConversationInfo,
   MachineView,
   MemberView,
   ProjectView,
@@ -72,10 +73,8 @@ export function StewardMenu(props: {
   phone?: boolean;
   leader?: boolean;
   projectChat?: boolean;
-  /** Task temporary session: always allows switching to any agent/runtime on the workspace machine. */
-  tempSession?: boolean | undefined;
   taskProject?: ProjectView | undefined;
-  /** Pin agent/runtime choices to this machine (for task temporary sessions). */
+  /** Pin agent/runtime choices to this machine (for task free chats). */
   workspaceMachineId?: string | undefined;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
@@ -88,16 +87,19 @@ export function StewardMenu(props: {
   let turn = 0;
   const activeSteward = () =>
     pending() !== undefined ? pending() : (props.current ?? null);
-  const project = () =>
-    props.taskProject ??
-    host
-      .projects()
-      .find(
-        (one) =>
-          one.id ===
-          host.conversations().find((chat) => chat.id === props.conversationId)
-            ?.projectId,
-      );
+  const project = () => {
+    if (props.taskProject) return props.taskProject;
+    const projectId =
+      host.section<ConversationInfo>(
+        `conversations.${props.conversationId}`,
+        "info",
+      )?.projectId ??
+      host.conversations().find((chat) => chat.id === props.conversationId)
+        ?.projectId;
+    return projectId
+      ? host.projects().find((one) => one.id === projectId)
+      : undefined;
+  };
   const runtime = () =>
     host.can("agents.resolveRuntime") && props.appearance === "composer";
   /**
@@ -395,57 +397,21 @@ export function StewardMenu(props: {
         </MenuFrame>
       }
     >
-      <If
-        when={
-          props.tempSession ||
-          props.workspaceMachineId !== undefined ||
-          host.agent(answering())?.runtimeOnly
+      <RuntimeButton
+        purpose="switch"
+        leader={choosesLeader()}
+        markRuntime
+        modelOverride={props.modelOverride}
+        phone={props.phone}
+        current={answering()}
+        disabled={props.disabled}
+        machineId={
+          props.workspaceMachineId ??
+          props.taskProject?.machineId ??
+          (props.projectChat ? (project()?.machineId ?? undefined) : undefined)
         }
-        else={
-          <View
-            testID="composer-agent-name"
-            style={{
-              ...row,
-              minWidth: 0,
-              flexShrink: 1,
-              gap: space[4],
-              paddingHorizontal: space[8],
-            }}
-          >
-            <AgentFace id={answering()} size={avatar.sm} />
-            <Label
-              variant="small"
-              tone="mutedInk"
-              lines={1}
-              style={{ flexShrink: 1 }}
-            >
-              {answeringName()}
-            </Label>
-          </View>
-        }
-      >
-        <RuntimeButton
-          purpose={
-            props.tempSession || props.workspaceMachineId !== undefined
-              ? "switch"
-              : undefined
-          }
-          leader={choosesLeader()}
-          markRuntime
-          modelOverride={props.modelOverride}
-          phone={props.phone}
-          current={answering()}
-          disabled={props.disabled}
-          machineId={
-            props.workspaceMachineId ??
-            props.taskProject?.machineId ??
-            (props.projectChat
-              ? (project()?.machineId ?? undefined)
-              : undefined)
-          }
-          onSelect={choose}
-        />
-      </If>
+        onSelect={choose}
+      />
     </If>
   );
 }

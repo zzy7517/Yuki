@@ -33,14 +33,16 @@ import {
   weight,
 } from "../components/tokens";
 import { uiText, useText } from "../i18n";
+import {
+  sessionInputFromConversation,
+  taskTabs,
+} from "../pages/chat/center-tabs-state";
+import { projectsOf } from "../services/bindings";
 import { useHost } from "../services/host";
-import { hostIdentity } from "../services/host-storage-key";
 import { singleLeader } from "../services/project-chats";
 import { chatUnreadTotal, formatUnread } from "../services/unread";
-import { Empty, hint, Popover, Tabs, UnreadPill } from "../ui";
+import { Empty, hint, Popover, SearchField, UnreadPill } from "../ui";
 import { createDismissable } from "../ui/behaviors";
-import { taskTabs } from "../pages/chat/task-sessions";
-import { TaskSessionHistory } from "./task-session-history";
 import { GroupRow } from "./chat-list-rows";
 import {
   ArchiveGroup,
@@ -81,10 +83,7 @@ export function FreeChatsControl(props: {
   const text = useText();
   const host = useHost();
   const open = signal(false);
-  const section = signal<"free" | "tasks">("free");
-  const hasHistory = () =>
-    !!props.onOpenTask && host.can("taskWorkspace.sessionHistory");
-  const history = () => open() && hasHistory() && section() === "tasks";
+  const query = signal("");
   const menu = signal<{ id: string; at: Point } | undefined>(undefined);
   const renaming = signal("");
   const resetting = signal("");
@@ -93,6 +92,9 @@ export function FreeChatsControl(props: {
   const phone = () => props.layout === "phone";
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
+  );
+  const deletedProjectIds = computed(
+    () => new Set(host.deletedProjects().map((project) => project.id)),
   );
   const home = () => host.can("conversations.ensureGlobalLeader");
   const globalLeader = () =>
@@ -119,17 +121,67 @@ export function FreeChatsControl(props: {
     chat.participants.some((person) => memberWorking(person.status)) ||
     !!attention().get(chat.id)?.runs;
 
+  /** Unified list of all unarchived free chats: unbound, project-scoped, and task-workspace. */
   const chats = computed(() => {
-    const items = host
-      .conversations()
-      .filter(
-        (group) =>
-          !group.archived &&
-          group.kind === "group" &&
-          !pinned(group.id) &&
-          chatFolderId(group, projects()) === freeChats,
-      );
+    const items = host.conversations().filter((group) => {
+      if (group.archived || group.kind !== "group" || pinned(group.id))
+        return false;
+      if (group.workspaceTask) return true;
+      return !deletedProjectIds().has(chatFolderId(group, projects()));
+    });
     return arrangeGroups(items, groupsSortMode(), groupsOrder(), recentAt);
+  });
+
+  const subtitleOf = (
+    chat: ConversationSummary,
+  ): { text: string; badge?: string | undefined } | undefined => {
+    if (chat.workspaceTask) {
+      const wt = chat.workspaceTask;
+      const taskLabel = `#${wt.number} ${wt.title}`.trim();
+      return {
+        text: taskLabel,
+        badge: wt.archived ? text("archived") : undefined,
+      };
+    }
+    const folderId = chatFolderId(chat, projects());
+    if (folderId !== freeChats) {
+      const name = projects().get(folderId)?.name;
+      if (name) return { text: name };
+    }
+    return undefined;
+  };
+
+  const searchMatches = (chat: ConversationSummary, key: string): boolean => {
+    if (chat.name.toLowerCase().includes(key)) return true;
+    const wt = chat.workspaceTask;
+    if (wt) {
+      if (
+        `#${wt.number}`.toLowerCase().includes(key) ||
+        String(wt.number).includes(key) ||
+        wt.title.toLowerCase().includes(key)
+      )
+        return true;
+    }
+    const folderId = chatFolderId(chat, projects());
+    if (folderId !== freeChats) {
+      const folderName = projects().get(folderId)?.name;
+      if (folderName?.toLowerCase().includes(key)) return true;
+    }
+    for (const id of projectsOf(chat)) {
+      const project = projects().get(id);
+      if (
+        project &&
+        project.kind !== "agent_home" &&
+        project.name.toLowerCase().includes(key)
+      )
+        return true;
+    }
+    return false;
+  };
+
+  const filtered = computed(() => {
+    const key = query().trim().toLowerCase();
+    return key ? chats().filter((chat) => searchMatches(chat, key)) : chats();
   });
 
   const named = (id: string) =>
@@ -140,15 +192,18 @@ export function FreeChatsControl(props: {
   const createLabel = () =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
 
-  const ids = () => chats().map((chat) => chat.id);
-  const draggable = () => groupsSortMode() === "manual" && canHover;
+  const ids = () => filtered().map((chat) => chat.id);
+  const draggable = () =>
+    groupsSortMode() === "manual" && canHover && !query().trim();
   const drag = groupRowsDrag(ids, (id, to) =>
     setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
   );
 
   function show(next: boolean) {
-    if (!next) menu.set(undefined);
-    if (next) section.set("free");
+    if (!next) {
+      menu.set(undefined);
+      query.set("");
+    }
     open.set(next);
   }
 
@@ -172,6 +227,25 @@ export function FreeChatsControl(props: {
     props.onCreate();
   }
 
+  function openItem(chat: ConversationSummary) {
+    show(false);
+    const wt = chat.workspaceTask;
+    if (wt && props.onOpenTask) {
+      const task = host.tasks().find((one) => one.id === wt.taskId);
+      const project = task?.projectId
+        ? projects().get(task.projectId)
+        : undefined;
+      const input = sessionInputFromConversation(
+        chat,
+        task?.machineId ?? project?.machineId ?? undefined,
+      );
+      if (input) taskTabs(host, wt.taskId).openSession(input);
+      props.onOpenTask(wt.taskId);
+      return;
+    }
+    props.onConversation(chat.id);
+  }
+
   const statusNote = () => {
     if (unread() > 0) return formatUnread(unread());
     if (runningCount() > 0)
@@ -183,8 +257,7 @@ export function FreeChatsControl(props: {
   const highlighted = () => active() || open();
   const slop = () => touchSlop(buttonSize());
 
-  const triggerLabel = () =>
-    uiText(hasHistory() ? "chatAndTaskSessions" : "chatFreeFolder");
+  const triggerLabel = () => uiText("chatFreeFolder");
   const trigger = () => (
     <View
       testID="free-chats-trigger"
@@ -278,63 +351,37 @@ export function FreeChatsControl(props: {
         ...row,
         height: phone() ? space[40] : space[32] + space[4],
         paddingLeft: space[16],
-        paddingRight: phone() ? space[8] : space[8],
+        paddingRight: space[8],
         gap: space[8],
         borderBottomWidth: border.hair,
         borderColor: c().border,
         flexShrink: 0,
       }}
     >
-      <If
-        when={hasHistory()}
-        else={
-          <Label
-            variant={phone() ? "body" : "small"}
-            weight={weight.strong}
-            lines={1}
-            style={grow}
-          >
-            {uiText("chatFreeFolder")}
-          </Label>
-        }
+      <Label
+        variant={phone() ? "body" : "small"}
+        weight={weight.strong}
+        lines={1}
+        style={grow}
       >
-        <Tabs
-          options={
-            [
-              { value: "free", label: uiText("chatFreeFolder") },
-              { value: "tasks", label: uiText("taskSessionHistory") },
-            ] as const
-          }
-          value={section()}
-          labelVariant={phone() ? "body" : "small"}
-          boldActive
-          style={{
-            flex: 1,
-            height: "100%",
-            paddingHorizontal: 0,
-            borderBottomWidth: 0,
-          }}
-          onChange={(value) => section.set(value)}
-        />
-      </If>
-      <If when={!history()}>
-        <Button
-          iconTestID="free-chats-new"
-          label={createLabel()}
-          tooltip={phone() ? undefined : createLabel()}
-          icon="plus"
-          iconOnly
-          tone="ghost"
-          size={phone() ? control.touch : control.sm}
-          iconSize={phone() ? icon.md : icon.sm}
-          onPress={startNew}
-        />
-      </If>
+        {uiText("chatFreeFolder")}
+      </Label>
+      <Button
+        iconTestID="free-chats-new"
+        label={createLabel()}
+        tooltip={phone() ? undefined : createLabel()}
+        icon="plus"
+        iconOnly
+        tone="ghost"
+        size={phone() ? control.touch : control.sm}
+        iconSize={phone() ? icon.md : icon.sm}
+        onPress={startNew}
+      />
     </View>
   );
 
   const rows = () => (
-    <Each of={chats()} key={(chat) => chat.id}>
+    <Each of={filtered()} key={(chat) => chat.id}>
       {(chat) => {
         const held = drag.gesture(chat().id);
         const choose = (then: () => void) => () => {
@@ -344,16 +391,15 @@ export function FreeChatsControl(props: {
         };
         return (
           <GroupRow
+            testID={`free-chat-${chat().id}`}
             group={chat()}
+            subtitle={subtitleOf(chat())}
             layout={props.layout}
             running={!phone() && running(chat())}
             activityAt={recentAt(chat())}
             note={door() === chat().id ? uiText("globalLeader") : undefined}
             selected={props.selected === chat().id}
-            onPress={() => {
-              show(false);
-              props.onConversation(chat().id);
-            }}
+            onPress={() => openItem(chat())}
             onMenu={(at) => menu.set({ id: chat().id, at })}
             drag={{
               active: () => drag.active() === chat().id,
@@ -382,60 +428,78 @@ export function FreeChatsControl(props: {
   );
 
   const freeList = () => (
-    <If
-      when={chats().length > 0}
-      else={
-        <Empty
-          testID="free-chats-empty"
-          title={text("noConversations")}
+    <>
+      <If when={chats().length > 0}>
+        <View
           style={{
-            paddingHorizontal: space[16],
-            paddingVertical: space[24],
+            paddingHorizontal: space[12],
+            paddingTop: space[8],
+            paddingBottom: space[4],
           }}
         >
-          <Button
-            label={createLabel()}
-            icon="plus"
-            tone="plain"
-            size={phone() ? control.touch : control.sm}
-            onPress={startNew}
+          <SearchField
+            compact
+            label={uiText("searchFreeChats")}
+            placeholder={uiText("searchFreeChats")}
+            value={query()}
+            onChange={query.set}
           />
-        </Empty>
-      }
-    >
-      <SmoothScroll
-        testID="free-chats-list"
-        style={{
-          flexShrink: 1,
-          maxHeight: phone() ? undefined : popupListMaxHeight,
-          paddingVertical: phone() ? 0 : space[4],
-        }}
-        scrollbar={false}
+        </View>
+      </If>
+      <If
+        when={filtered().length > 0}
+        else={
+          <If
+            when={chats().length > 0}
+            else={
+              <Empty
+                testID="free-chats-empty"
+                title={text("noConversations")}
+                style={{
+                  paddingHorizontal: space[16],
+                  paddingVertical: space[24],
+                }}
+              >
+                <Button
+                  label={createLabel()}
+                  icon="plus"
+                  tone="plain"
+                  size={phone() ? control.touch : control.sm}
+                  onPress={startNew}
+                />
+              </Empty>
+            }
+          >
+            <Empty
+              testID="free-chats-no-match"
+              title={uiText("noGroupsMatch", { query: query().trim() })}
+              style={{
+                paddingHorizontal: space[16],
+                paddingVertical: space[24],
+              }}
+            />
+          </If>
+        }
       >
-        {rows()}
-      </SmoothScroll>
-    </If>
+        <SmoothScroll
+          testID="free-chats-list"
+          style={{
+            flexShrink: 1,
+            maxHeight: phone() ? undefined : popupListMaxHeight,
+            paddingVertical: phone() ? 0 : space[4],
+          }}
+          scrollbar={false}
+        >
+          {rows()}
+        </SmoothScroll>
+      </If>
+    </>
   );
 
   const body = () => (
     <Compact when={!phone()}>
       {header()}
-      <If when={history()} else={freeList()}>
-        <Each of={[hostIdentity(host.address())]}>
-          {() => (
-            <TaskSessionHistory
-              maxHeight={phone() ? undefined : popupListMaxHeight}
-              onPick={(session) => {
-                const navigate = props.onOpenTask;
-                if (!navigate || !hasHistory()) return;
-                show(false);
-                taskTabs(host, session.taskId).openSession(session);
-                navigate(session.taskId);
-              }}
-            />
-          )}
-        </Each>
-      </If>
+      {freeList()}
     </Compact>
   );
 

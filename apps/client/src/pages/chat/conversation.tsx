@@ -290,6 +290,8 @@ export function Conversation(props: {
     target,
     info,
     summary,
+    draftSummary,
+    isDraft,
     members,
     leaderId,
     historical,
@@ -341,22 +343,33 @@ export function Conversation(props: {
     return hasProjectChats(host) || !messages().length ? "chat" : undefined;
   };
   const directAgent = () =>
-    props.access ? undefined : (info() ?? summary())?.directAgentId;
+    props.access
+      ? undefined
+      : (info() ?? summary() ?? draftSummary())?.directAgentId;
   const title = () =>
     props.contextTitle ??
     (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??
+    draftSummary()?.name ??
     (props.captain ? "Captain" : "Chat");
   const group = () => capabilities().group;
   const project = () =>
     host
       .projects()
-      .find((item) => item.id === (info()?.projectId ?? summary()?.projectId));
+      .find(
+        (item) =>
+          item.id ===
+          (info()?.projectId ??
+            summary()?.projectId ??
+            draftSummary()?.projectId),
+      );
   /** Every project the group works in, in its order: the one it says, or all of them. */
   const projects = () =>
     conversationProjects(
-      info() ?? summary() ?? { projectId: "", projectIds: [] },
+      info() ??
+        summary() ??
+        draftSummary() ?? { projectId: "", projectIds: [] },
       host.projects(),
     );
   /** A project's chat whose project lists no directory: nothing can be sent there yet. */
@@ -372,7 +385,7 @@ export function Conversation(props: {
   const projectChat = () =>
     !props.access &&
     isProjectChat(
-      info() ?? summary() ?? { projectId: "" },
+      info() ?? summary() ?? draftSummary() ?? { projectId: "" },
       new Map(host.projects().map((one) => [one.id, one])),
     );
   const choices = leaderDirectories(props.id, globalHome);
@@ -463,7 +476,7 @@ export function Conversation(props: {
       : undefined;
   const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
   const taskContext = computed((): TaskRoleContext | undefined => {
-    if (!props.access) return undefined;
+    if (!props.access || props.access.kind === "temp") return undefined;
     const taskProject = project();
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",
@@ -1062,7 +1075,7 @@ export function Conversation(props: {
                 lines={1}
                 style={{ flex: 1, minWidth: 0 }}
               >
-                {props.embeddedDirectory || uiText("centerTempSessionHint")}
+                {props.embeddedDirectory || uiText("centerFreeChatHint")}
               </Label>
             </View>
           </If>
@@ -1079,7 +1092,11 @@ export function Conversation(props: {
           </If>
           {props.centerTabBody?.()}
           <If when={ownCenterEnabled()}>
-            <CenterTabBody controller={ownCenter} />
+            <CenterTabBody
+              controller={ownCenter}
+              onOpenFile={links.open}
+              onOpenFileInCenter={ownOpenFileInCenter}
+            />
           </If>
           <View
             style={{
@@ -1232,7 +1249,7 @@ export function Conversation(props: {
                   }
                   accessible={
                     !host.state().missing[target()] &&
-                    Boolean(summary() || props.access)
+                    Boolean(summary() || info() || isDraft() || props.access)
                   }
                   onReadDraft={props.onReadDraft}
                   rows={indexed().rows}

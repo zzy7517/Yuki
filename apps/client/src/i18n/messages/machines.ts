@@ -126,18 +126,18 @@ export const machinesMessages = {
     "暂无安装包。智能体可在独立任务中向你确认后从源码安装",
   ],
   layerNoPackageChat: [
-    "Open a temporary chat so an agent can install LayerFS into Yuki's managed folder and enable it automatically",
-    "直接打开临时会话，让智能体安装到 Yuki 托管目录并在完成后自动验证启用",
+    "Open a free chat so an agent can install LayerFS into Yuki's managed folder and enable it automatically",
+    "直接打开自由聊天，让智能体安装到 Yuki 托管目录并在完成后自动验证启用",
   ],
   layerNeedsFuseChat: [
-    "FUSE 3 needs setup on this machine. Open a temporary chat to let an agent handle it with your approval, or copy the command",
-    "这台机器还需配置 FUSE 3。可直接打开临时会话让智能体在确认后处理，或手动复制命令",
+    "FUSE 3 needs setup on this machine. Open a free chat to let an agent handle it with your approval, or copy the command",
+    "这台机器还需配置 FUSE 3。可直接打开自由聊天让智能体在确认后处理，或手动复制命令",
   ],
   layerChatTitle: [
     "Install LayerFS · {{machine}}",
     "安装 LayerFS · {{machine}}",
   ],
-  layerChatCreated: ["Opened LayerFS installation chat", "已打开安装临时会话"],
+  layerChatCreated: ["Opened LayerFS installation chat", "已打开安装自由聊天"],
   layerNeedAgent: [
     "Choose an available agent or runtime on this machine",
     "请选择这台机器上可用的智能体或运行方式",

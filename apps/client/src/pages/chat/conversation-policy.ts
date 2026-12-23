@@ -176,7 +176,31 @@ export function replyContent(
   live: readonly RunBlock[] = [],
 ): { steps: RunBlock[]; answer?: string } {
   const active = activeReply(message.status);
-  const blocks = active ? live : savedBlocks(message);
+  let blocks = active ? live : savedBlocks(message);
+  if (
+    !active &&
+    message.data.nativeChild === true &&
+    Array.isArray(message.data.activity)
+  ) {
+    const runningIds = new Set(
+      message.data.activity
+        .filter(
+          (entry): entry is { id: string; status: string } =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { id?: unknown }).id === "string" &&
+            (entry as { status?: unknown }).status === "running",
+        )
+        .map((entry) => entry.id),
+    );
+    if (runningIds.size > 0) {
+      blocks = blocks.map((block) =>
+        block.type === "tool" && runningIds.has(block.id)
+          ? { ...block, status: "running" as const }
+          : block,
+      );
+    }
+  }
   const { steps, answer } = splitReply(blocks);
   const joined = answer
     .flatMap((block) => (block.type === "text" ? [block.text] : []))

@@ -870,17 +870,22 @@ test("the task agent picker hands off to a same-machine agent without starting a
   }
 });
 
-test("a named Worker has no model or agent switch in the composer", async () => {
+test("a named Worker can switch to another custom agent or runtime in the composer", async () => {
   const app = await openAt("custom-handoff", 390);
-  await app.waitFor("id:composer-agent-name >> text:Ada");
-  expect(app.shows("id:runtime-picker")).toBe(false);
-  expect(app.shows("id:composer-agent-picker")).toBe(false);
+  await app.waitFor("id:runtime-picker");
+  expect(app.shows("id:composer-agent-name")).toBe(false);
+  await app.press("id:runtime-picker");
+  await app.waitFor("label:Ben");
+  expect(app.shows("label:Choose runtime and model")).toBe(true);
+  await app.press("label:Ben");
+  await app.waitUntil(() => sent(app).includes("execution/ada/ben"));
 });
 
-test("an ordinary Worker switches runtime on its own machine without choosing an agent", async () => {
+test("an ordinary Worker can switch to either a custom agent or a runtime on its own machine", async () => {
   const app = await openAt("runtime-handoff", 390);
   await app.press("id:runtime-picker");
-  expect(app.shows("label:Ben")).toBe(false);
+  await app.waitFor("label:Ben");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("label:Model");
   await app.press("label:Runtime");
   await app.press("label:Codex");

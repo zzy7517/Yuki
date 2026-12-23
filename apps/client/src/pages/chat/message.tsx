@@ -4,6 +4,8 @@ import type {
   AttachmentView,
   BoardTaskView,
   CaptainOperationView,
+  ConversationInfo,
+  GlobalLeaderView,
   MemberView,
   MessageView,
   RunBlock,
@@ -45,6 +47,7 @@ import {
   Compact,
   focusRing,
   grow,
+  Icon,
   Label,
   Markdown,
   row,
@@ -363,7 +366,7 @@ function TurnSteps(props: {
   initialSpeaker: () => FlowSpeaker;
   renderResumedHeader: (stamp?: string) => JSX.Element;
   initialStamp: () => string;
-  onViewMore: () => void;
+  onViewMore?: (() => void) | undefined;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
 }) {
@@ -728,7 +731,7 @@ function ProcessFlow(props: {
 function TurnSegment(props: {
   detail: ReturnType<typeof createTaskProcess>;
   steps: () => RunBlock[];
-  onViewMore: () => void;
+  onViewMore?: (() => void) | undefined;
 }) {
   const c = colors();
   const line = () => callsLine(props.steps());
@@ -767,24 +770,28 @@ function TurnSegment(props: {
               <Each of={props.steps()} key={(step) => step.id}>
                 {(step) => <ProcessStep value={step()} />}
               </Each>
-              <View
-                role="button"
-                accessibilityLabel={uiText("processViewMore")}
-                onPress={props.onViewMore}
-                hoverStyle={{ backgroundColor: c().selected }}
-                focusVisibleStyle={focusRing(c())}
-                style={{
-                  ...row,
-                  alignSelf: "flex-start",
-                  minHeight: control.md,
-                  paddingHorizontal: space[12],
-                  cursor: "pointer",
-                }}
-              >
-                <Label variant="caption" tone="muted">
-                  {uiText("processViewMore")}
-                </Label>
-              </View>
+              <If when={props.onViewMore}>
+                {(viewMore) => (
+                  <View
+                    role="button"
+                    accessibilityLabel={uiText("processViewMore")}
+                    onPress={viewMore()}
+                    hoverStyle={{ backgroundColor: c().selected }}
+                    focusVisibleStyle={focusRing(c())}
+                    style={{
+                      ...row,
+                      alignSelf: "flex-start",
+                      minHeight: control.md,
+                      paddingHorizontal: space[12],
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Label variant="caption" tone="muted">
+                      {uiText("processViewMore")}
+                    </Label>
+                  </View>
+                )}
+              </If>
             </>
           }
         >
@@ -836,6 +843,8 @@ export function Message(props: {
   phone: boolean;
   compact?: boolean;
   captain?: boolean;
+  /** Pure read-only snapshot (e.g. native subagent timeline): hides interactive mutations & fork. */
+  readOnly?: boolean;
   members: MemberView[];
   onWidgetDraft: (text: string) => void;
   /** The reader selected part of the reply's text (`""`: nothing); `reply` is
@@ -897,6 +906,10 @@ export function Message(props: {
     if (!active()) stopping.set(false);
   });
   const replyName = () => {
+    const customSender = item().data.senderName;
+    if (typeof customSender === "string" && customSender.trim()) {
+      return customSender.trim();
+    }
     const config = host.agent(item().agentId);
     if (config?.runtimeOnly && !props.taskContext) {
       const chat = host.conversation(item().conversationId);
@@ -1619,7 +1632,24 @@ export function Message(props: {
             testID="reply-meta"
             style={{ ...row, minHeight: control.md, gap: space[8] }}
           >
-            <If when={!props.captain ? item().agentId : undefined}>
+            <If
+              when={!props.captain ? item().agentId : undefined}
+              else={
+                <If when={item().data.nativeChild === true}>
+                  <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+                    <Icon name="gitBranch" size={icon.sm} tone="muted" />
+                    <Label
+                      variant="small"
+                      weight={weight.medium}
+                      lines={1}
+                      style={{ flexShrink: 1, minWidth: 0 }}
+                    >
+                      {replyName()}
+                    </Label>
+                  </View>
+                </If>
+              }
+            >
               {(agentId) => (
                 <SenderIdentity
                   agentId={agentId()}
@@ -1629,9 +1659,11 @@ export function Message(props: {
                 />
               )}
             </If>
-            <Label variant="caption" tone="muted" lines={1}>
-              {stamp()}
-            </Label>
+            <If when={item().createdAt > 0 || props.taskStartedAt}>
+              <Label variant="caption" tone="muted" lines={1}>
+                {stamp()}
+              </Label>
+            </If>
             <View style={grow} />
             <If when={props.canInsert || props.inserting}>
               <View style={hiddenUntilRevealed(actionsShown())}>
@@ -1688,7 +1720,9 @@ export function Message(props: {
                     </If>
                   </View>
                 )}
-                onViewMore={() => process.set(true)}
+                onViewMore={
+                  props.readOnly ? undefined : () => process.set(true)
+                }
                 textOf={stored}
                 pluginsFor={pluginsFor}
               />
@@ -2022,33 +2056,53 @@ export function Message(props: {
             </If>
           </If>
           <If
-            when={
-              item().author === "agent" &&
-              item().status === "done" &&
-              item().data.forkSession === memberSession() &&
-              item().data.forkAnchor &&
-              host.can("sessions.fork") &&
-              !(
-                host.can("conversations.openProjectChat") &&
-                host.conversation(item().conversationId)?.type === "project"
-              ) &&
-              !host.conversation(item().conversationId)?.archived
-                ? memberSession()
-                : undefined
-            }
-          >
-            {(session) => (
-              <ForkReply
-                session={session()}
-                messageId={item().id}
-                title={
-                  host.conversation(item().conversationId)?.name ??
+            when={(() => {
+              if (props.readOnly || props.captain || props.taskContext?.isTask)
+                return undefined;
+              if (
+                item().author !== "agent" ||
+                item().status !== "done" ||
+                !item().data.forkAnchor ||
+                !host.can("sessions.fork")
+              )
+                return undefined;
+              const session = memberSession();
+              if (!session || item().data.forkSession !== session)
+                return undefined;
+              const chat = host.conversation(item().conversationId);
+              const info = host.section<ConversationInfo>(
+                `conversations.${item().conversationId}`,
+                "info",
+              );
+              if (info?.archived ?? chat?.archived) return undefined;
+              const leaderId = host.section<GlobalLeaderView | null>(
+                "conversations",
+                "globalLeader",
+              )?.conversationId;
+              if (leaderId && leaderId === item().conversationId)
+                return undefined;
+              return {
+                session,
+                workspaceTask: info?.workspaceTask ?? chat?.workspaceTask,
+                title:
+                  info?.name ??
+                  chat?.name ??
                   host.agentDisplay(item().agentId)?.name ??
-                  uiText("agent")
-                }
+                  uiText("agent"),
+              };
+            })()}
+          >
+            {(forkInfo) => (
+              <ForkReply
+                session={forkInfo().session}
+                messageId={item().id}
+                title={forkInfo().title}
+                workspaceTask={forkInfo().workspaceTask}
+                agentId={item().agentId}
                 phone={props.phone}
                 busy={props.members.some(
-                  (m) => m.sessionId === session() && activeReply(m.status),
+                  (m) =>
+                    m.sessionId === forkInfo().session && activeReply(m.status),
                 )}
               />
             )}

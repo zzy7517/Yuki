@@ -320,6 +320,7 @@ const summary = (
   archived: false,
   stewardId: of.stewardId,
   type: of.type,
+  ...(of.workspaceTask ? { workspaceTask: of.workspaceTask } : {}),
   isMain: of.isMain,
   directAgentId: of.directAgentId,
   leaderId: of.leaderId,
@@ -906,6 +907,31 @@ function Fixture(props: { skin: PaletteId }) {
             leaderId: null,
           }),
           summary(looseInfo, [member("zed")], { ...old }),
+          ...(history
+            ? [
+                summary(
+                  {
+                    ...freeInfo,
+                    id: "saved",
+                    name: "Build notes",
+                    nameSource: "derived",
+                    projectId: "site",
+                    projectIds: ["site"],
+                    directoryIds: ["dir-site"],
+                    type: "free",
+                    workspaceTask: {
+                      taskId: "old",
+                      directoryId: "dir-site",
+                      number: 411,
+                      title: "Past release",
+                      archived: true,
+                    },
+                  },
+                  [member("ada")],
+                  { lastMessageAt: now, updatedAt: now },
+                ),
+              ]
+            : []),
           ...(address.includes("cold-archive")
             ? []
             : [summary(goneInfo, [], { ...old, archived: true })]),

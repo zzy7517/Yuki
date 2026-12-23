@@ -38,7 +38,10 @@ const groupRowHeight = { phone: 64, regular: space[32] } as const;
 const facesWidth = 36;
 
 export function GroupRow(props: {
+  testID?: string;
   group: ConversationSummary;
+  /** Optional second-line context shown inside unified pickers (project name or #N task title). */
+  subtitle?: { text: string; badge?: string | undefined } | undefined;
   /** Only the pinned desktop row uses the sidebar's full width. */
   leaderWidth?: number;
   history?: boolean;
@@ -158,6 +161,7 @@ export function GroupRow(props: {
   );
   const detailed = () => (
     <View
+      testID={props.testID}
       role={archived() ? undefined : "button"}
       accessibilityLabel={
         archived()
@@ -167,7 +171,13 @@ export function GroupRow(props: {
             : props.group.name
       }
       accessibilityHint={
-        archived() || props.leaderMark ? undefined : props.note
+        archived() || props.leaderMark
+          ? undefined
+          : props.subtitle
+            ? [props.subtitle.text, props.subtitle.badge]
+                .filter(Boolean)
+                .join(" · ")
+            : props.note
       }
       accessibilityState={archived() ? undefined : { selected: props.selected }}
       onPress={archived() ? undefined : () => props.onPress()}
@@ -253,7 +263,28 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
-          <If when={preview() || props.note}>
+          <If when={props.subtitle}>
+            {(sub) => (
+              <View style={{ ...row, gap: space[8] }}>
+                <Label
+                  variant="caption"
+                  tone="muted"
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {sub().text}
+                </Label>
+                <If when={sub().badge}>
+                  {(badge) => (
+                    <Label variant="caption" tone="muted">
+                      {badge()}
+                    </Label>
+                  )}
+                </If>
+              </View>
+            )}
+          </If>
+          <If when={!props.subtitle && (preview() || props.note)}>
             <View style={{ ...row, gap: space[4] }}>
               <If when={preview()}>
                 <Label
@@ -392,6 +423,37 @@ export function GroupRow(props: {
             )}
           </If>
         </View>
+        <If when={props.subtitle}>
+          {(sub) => (
+            <View
+              style={{
+                ...row,
+                gap: space[8],
+                paddingLeft: people().length ? avatar.sm + space[4] : 0,
+              }}
+            >
+              <Label
+                variant="caption"
+                tone="muted"
+                lines={1}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {sub().text}
+              </Label>
+              <If when={sub().badge}>
+                {(badge) => (
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    style={{ flexShrink: 0 }}
+                  >
+                    {badge()}
+                  </Label>
+                )}
+              </If>
+            </View>
+          )}
+        </If>
       </If>
     </View>
   );
