@@ -6,11 +6,14 @@ import {
 } from "../src/runtime-inventory";
 import {
   fitsWorkspaceImage,
+  formatComparisonSnapshot,
+  parseComparisonSnapshot,
   workspaceImageMime,
   workspaceImageSource,
   WORKSPACE_IMAGE_BYTES,
+  type ComparisonSnapshotParts,
   type WorkspaceImage,
-} from "../src/task-workspace";
+} from "../src/index";
 
 it("limits workspace previews to static raster types and bounded dimensions", () => {
   expect(
@@ -64,4 +67,56 @@ it("keeps base64-encoded workspace images and dictation audio safely inside the 
   expect(
     base64EncodedLength(MAX_DICTATION_BYTES) + envelopeAllowance,
   ).toBeLessThan(REMOTE_MAX_FRAME_BYTES);
+});
+
+it("round-trips workspace comparison snapshots and rejects malformed tokens (缝隙2)", () => {
+  const sha1Parts: ComparisonSnapshotParts = {
+    target: "origin/feature/v2",
+    oid: "a".repeat(40),
+    base: "0123456789abcdef0123456789abcdef01234567",
+    head: "FEDCBA9876543210fedcba9876543210fedcba98",
+  };
+  const encoded = formatComparisonSnapshot(sha1Parts);
+  expect(encoded).toBe(
+    `origin/feature/v2:${sha1Parts.oid}:${sha1Parts.base}:${sha1Parts.head}`,
+  );
+  expect(parseComparisonSnapshot(encoded)).toEqual(sha1Parts);
+
+  // Supports abbreviated OIDs (>= 7 hex chars) and SHA-256 64-hex OIDs.
+  const sha256Parts: ComparisonSnapshotParts = {
+    target: "upstream/release-1.0",
+    oid: "b".repeat(64),
+    base: "c".repeat(64),
+    head: "d".repeat(64),
+  };
+  expect(
+    parseComparisonSnapshot(formatComparisonSnapshot(sha256Parts)),
+  ).toEqual(sha256Parts);
+
+  const shortParts: ComparisonSnapshotParts = {
+    target: "origin/main",
+    oid: "5b3f1d0",
+    base: "1234abc",
+    head: "9f8e7d6",
+  };
+  expect(parseComparisonSnapshot(formatComparisonSnapshot(shortParts))).toEqual(
+    shortParts,
+  );
+
+  for (const invalid of [
+    undefined,
+    null,
+    "",
+    "origin/main:1234567:89abcde",
+    "origin/main:extra:1234567:89abcde:fedcba9",
+    ":1234567:89abcde:fedcba9",
+    "origin/main::89abcde:fedcba9",
+    "origin/main:123456:89abcde:fedcba9",
+    "origin/main:123456g:89abcde:fedcba9",
+    `origin/main:${"a".repeat(65)}:89abcde:fedcba9`,
+    "origin main:1234567:89abcde:fedcba9",
+    "origin\nmain:1234567:89abcde:fedcba9",
+  ]) {
+    expect(parseComparisonSnapshot(invalid)).toBeNull();
+  }
 });

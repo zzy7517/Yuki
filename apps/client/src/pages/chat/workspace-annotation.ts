@@ -1,9 +1,10 @@
-import type {
-  BoardTaskStatus,
-  MemberView,
-  WorkspaceDiffHunk,
-  WorkspaceDiffView,
-  WorkspaceStatusView,
+import {
+  parseComparisonSnapshot,
+  type BoardTaskStatus,
+  type MemberView,
+  type WorkspaceDiffHunk,
+  type WorkspaceDiffView,
+  type WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
 import { uiText } from "../../i18n";
@@ -72,9 +73,6 @@ const CONTEXT_RADIUS = 2;
 
 /** Maximum selected rows rendered in the snippet before eliding the middle. */
 const SELECTED_SNIPPET_MAX = 24;
-
-const SNAPSHOT_PARTS =
-  /^(.+):([0-9a-f]{7,40}):([0-9a-f]{7,40}):([0-9a-f]{7,40})$/iu;
 
 function signOfKind(kind: "context" | "add" | "del"): "" | "+" | "-" {
   if (kind === "context") {
@@ -147,39 +145,10 @@ export function diffBaselineToken(
     status?.comparison?.targetOid ?? null,
     isCommitted
       ? (status?.comparison?.committed?.snapshot ?? null)
-      : (parseSnapshot(status?.comparison?.committed?.snapshot)?.head ?? null),
+      : (parseComparisonSnapshot(status?.comparison?.committed?.snapshot)
+          ?.head ?? null),
     status?.path ?? null,
   ]);
-}
-
-function parseSnapshot(snapshot: string | undefined):
-  | {
-      target: string;
-      targetOid: string;
-      base: string;
-      head: string;
-    }
-  | undefined {
-  if (snapshot === undefined || snapshot === "") {
-    return undefined;
-  }
-  const match = SNAPSHOT_PARTS.exec(snapshot);
-  if (match === null) {
-    return undefined;
-  }
-  const target = match.at(1);
-  const targetOid = match.at(2);
-  const base = match.at(3);
-  const head = match.at(4);
-  if (
-    target === undefined ||
-    targetOid === undefined ||
-    base === undefined ||
-    head === undefined
-  ) {
-    return undefined;
-  }
-  return { target, targetOid, base, head };
 }
 
 /** Human-readable description of the diff's version and comparison baseline. */
@@ -187,7 +156,7 @@ export function describeDiffBaseline(
   status: WorkspaceStatusView | undefined,
   committed?: string,
 ): string {
-  const parsed = parseSnapshot(
+  const parsed = parseComparisonSnapshot(
     committed ?? status?.comparison?.committed?.snapshot,
   );
   const branch = status?.branch ?? null;
@@ -195,7 +164,7 @@ export function describeDiffBaseline(
     const target = parsed?.target ?? status?.comparison?.target ?? committed;
     const targetOid = status?.comparison?.targetOid;
     let baseRev = target;
-    if (parsed !== undefined) {
+    if (parsed !== null) {
       baseRev = `${target} ${parsed.base.slice(0, 8)}`;
     } else if (targetOid !== undefined && targetOid !== "") {
       baseRev = `${target} ${targetOid.slice(0, 8)}`;
@@ -213,7 +182,7 @@ export function describeDiffBaseline(
       : uiText("workspaceBaselineCommittedTarget", { base: baseRev });
   }
   const headLabel =
-    parsed !== undefined ? `HEAD ${parsed.head.slice(0, 8)}` : "HEAD";
+    parsed !== null ? `HEAD ${parsed.head.slice(0, 8)}` : "HEAD";
   return branch !== null
     ? uiText("workspaceBaselineWorkingBranch", {
         head: headLabel,

@@ -85,10 +85,61 @@ export interface WorkspaceComparison {
   behind?: number;
   /** Present only when the committed range was read successfully. */
   committed?: {
+    /** Canonical `<target>:<oid>:<base>:<head>` token encoded with `formatComparisonSnapshot`. */
     snapshot: string;
     changes: WorkspaceChangeView[];
     truncated: boolean;
   };
+}
+
+/**
+ * Decoded components of `WorkspaceComparison.committed.snapshot`:
+ * - `target`: remote-tracking ref compared against (e.g. `origin/main`, never contains `:` or whitespace)
+ * - `oid`: resolved commit OID of `target`
+ * - `base`: unique merge-base commit OID between `oid` and `head`
+ * - `head`: checkout `HEAD` commit OID
+ */
+export interface ComparisonSnapshotParts {
+  target: string;
+  oid: string;
+  base: string;
+  head: string;
+}
+
+const SNAPSHOT_OID_RE = /^[0-9a-f]{7,64}$/iu;
+const SNAPSHOT_BAD_TARGET_RE = /[\s\u0000-\u001f\u007f]/u;
+
+/** Encode comparison range parts into the wire `WorkspaceComparison.committed.snapshot` token. */
+export function formatComparisonSnapshot(
+  parts: ComparisonSnapshotParts,
+): string {
+  return `${parts.target}:${parts.oid}:${parts.base}:${parts.head}`;
+}
+
+/**
+ * Parse a `WorkspaceComparison.committed.snapshot` token produced by `formatComparisonSnapshot`.
+ * Returns `null` for empty, missing, extra-colon, whitespace/control-char, or non-hex-OID inputs.
+ */
+export function parseComparisonSnapshot(
+  snapshot: string | null | undefined,
+): ComparisonSnapshotParts | null {
+  if (!snapshot) return null;
+  const segments = snapshot.split(":");
+  if (segments.length !== 4) return null;
+  const [target, oid, base, head] = segments;
+  if (
+    !target ||
+    !oid ||
+    !base ||
+    !head ||
+    SNAPSHOT_BAD_TARGET_RE.test(target) ||
+    !SNAPSHOT_OID_RE.test(oid) ||
+    !SNAPSHOT_OID_RE.test(base) ||
+    !SNAPSHOT_OID_RE.test(head)
+  ) {
+    return null;
+  }
+  return { target, oid, base, head };
 }
 
 /** How to synchronize the current branch with a newer or diverged comparison target. */
