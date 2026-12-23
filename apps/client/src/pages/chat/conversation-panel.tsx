@@ -125,7 +125,7 @@ export function ConversationPanel(props: {
         })
       : undefined,
   );
-  const hasArtifacts = () => host.can("artifacts.list");
+  const hasArtifacts = () => !props.global && host.can("artifacts.list");
   const tabs = () => {
     const base: { value: PanelTab; label: string; count?: number }[] =
       props.global

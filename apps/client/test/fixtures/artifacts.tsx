@@ -421,6 +421,7 @@ const target = <T,>(sections: T) => ({
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
   const legacy = variant.includes("legacy");
+  const single = variant.includes("single");
   const calls = signal<string[]>([]);
   const record = (name: string, payload: unknown) =>
     calls.update((list) => [
@@ -429,12 +430,14 @@ function Fixture() {
     ]);
 
   const detailsMap = signal<Map<string, ArtifactDetail>>(
-    new Map([
-      ["art-plan", makePlanArtifact(2)],
-      ["art-dash", dashArtifact],
-      ["art-svg", svgArtifact],
-      ["art-img", imageArtifact],
-    ]),
+    single
+      ? new Map([["art-plan", makePlanArtifact(2)]])
+      : new Map([
+          ["art-plan", makePlanArtifact(2)],
+          ["art-dash", dashArtifact],
+          ["art-svg", svgArtifact],
+          ["art-img", imageArtifact],
+        ]),
   );
   const deletedMap = new Map<string, ArtifactDetail>();
 
@@ -470,6 +473,7 @@ function Fixture() {
             "artifacts.kvGet",
             "artifacts.kvSet",
             "artifacts.kvDelete",
+            "artifacts.kvClear",
             "artifacts.kvList",
           ],
       targets: {
@@ -644,6 +648,59 @@ function Fixture() {
         });
         syncHost();
         return { artifact: saved, version: saved.versions[0]! } as T;
+      }
+      if (action === "createFromMessage") {
+        const content = String(payload.content ?? "");
+        const saved: ArtifactDetail = {
+          id: "art-msg-1",
+          title: String(payload.title ?? "Saved Reply"),
+          kind: "markdown",
+          currentVersion: 1,
+          filename: "saved-reply.md",
+          contentType: "text/markdown; charset=utf-8",
+          size: content.length,
+          sha256: "8888bbbb",
+          summary: "Saved from reply",
+          projectId: "proj-1",
+          taskId: null,
+          conversationId: String(payload.conversationId ?? "chat-1"),
+          originMessageId: String(payload.messageId ?? "m-2"),
+          createdBy: { kind: "user", agentId: null },
+          sourceMachineId: null,
+          pinned: false,
+          kvBytes: 0,
+          archivedAt: null,
+          createdAt: now,
+          updatedAt: now,
+          versions: [
+            {
+              artifactId: "art-msg-1",
+              version: 1,
+              filename: "saved-reply.md",
+              contentType: "text/markdown; charset=utf-8",
+              size: content.length,
+              sha256: "8888bbbb",
+              summary: "Saved from reply",
+              createdBy: { kind: "user", agentId: null },
+              conversationId: String(payload.conversationId ?? "chat-1"),
+              messageId: String(payload.messageId ?? "m-2"),
+              runId: null,
+              sourcePath: null,
+              sourceCommit: null,
+              createdAt: now,
+            },
+          ],
+        };
+        detailsMap.update((prev) => {
+          const next = new Map(prev);
+          next.set(saved.id, saved);
+          return next;
+        });
+        syncHost();
+        return { artifact: saved, version: saved.versions[0]! } as T;
+      }
+      if (action === "kvClear") {
+        return { ok: true, kvBytes: 0 } as T;
       }
       if (action === "updateMeta") {
         const id = String(payload.artifactId);

@@ -55,8 +55,7 @@ import type { Agents } from "../agents";
 import type { Artifacts } from "../artifacts";
 import {
   ARTIFACT_TOOLS_INSTRUCTIONS,
-  artifactTools,
-  conversationWorkspaceOf,
+  sessionArtifactTools,
 } from "../artifacts/tools";
 import type {
   ConversationRecord,
@@ -111,7 +110,9 @@ import { readingTool } from "./tools";
 export interface ConversationToolDeps {
   workerRuntime?: WorkerRuntime;
   artifacts?: Artifacts | undefined;
-  timeline?: Pick<Timeline, "get" | "setData" | "after"> | undefined;
+  timeline?:
+    | Pick<Timeline, "get" | "setData" | "hasArtifactCitation">
+    | undefined;
   runner?: Pick<TaskRunner, "workingRunOf"> | undefined;
   pushArtifactToRemote?:
     | ((
@@ -1391,45 +1392,6 @@ export function conversationTools(
   const leaderAtOpen = role();
   const canLocate =
     leaderAtOpen === "global" && deps.sessionLocator !== undefined;
-  const chatArtifactTools = (): HostTool[] => {
-    if (
-      deps.artifacts === undefined ||
-      deps.machineOf === undefined ||
-      deps.timeline === undefined
-    ) {
-      return [];
-    }
-    return artifactTools(
-      {
-        artifacts: deps.artifacts,
-        primaryId: deps.primary.id,
-        machineOf: deps.machineOf,
-        board: deps.board,
-        runner: deps.runner,
-        projects: deps.projects,
-        conversations: deps.conversations,
-        timeline: deps.timeline,
-        agentOf: deps.agentOf,
-        machineName: deps.machineName,
-        pushToRemoteCache: deps.pushArtifactToRemote,
-        conversationChanged: deps.conversationChanged,
-      },
-      {
-        role: leaderAtOpen === "global" ? "global_leader" : "chat",
-        agentId: who.agentId,
-        conversationId: () => maybeConversation()?.id ?? null,
-        project: () => boundProject(),
-        replyMessageId: () => {
-          const convId = maybeConversation()?.id;
-          return convId ? deps.turnOf?.(who.agentId, convId) : undefined;
-        },
-        workspace: async () =>
-          conversationWorkspaceOf(maybeConversation(), deps.projects),
-        agentMachineId: () =>
-          agents.get(who.agentId)?.machineId ?? deps.primary.id,
-      },
-    );
-  };
 
   const tools: HostTool[] = [
     listProjects,
@@ -1486,7 +1448,13 @@ export function conversationTools(
     inboxUnread,
     markInboxRead,
     archiveInbox,
-    ...chatArtifactTools(),
+    ...sessionArtifactTools(deps, {
+      role: leaderAtOpen === "global" ? "global_leader" : "chat",
+      agentId: who.agentId,
+      conversation: maybeConversation,
+      project: boundProject,
+      replyMessageOf: deps.turnOf,
+    }),
     ...(deps.collab === undefined ? [] : deps.collab(here)),
   ];
   // An in-flight call cannot borrow the new role before Sessions reopens.

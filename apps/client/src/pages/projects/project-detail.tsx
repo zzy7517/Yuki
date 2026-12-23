@@ -1097,31 +1097,11 @@ export function ProjectDetail(props: {
                       }
                     >
                       {(artId) => (
-                        <View style={{ ...grow, minHeight: 0 }}>
-                          <View
-                            style={{
-                              ...row,
-                              alignItems: "center",
-                              paddingHorizontal: space[12],
-                              paddingVertical: space[4],
-                              borderBottomWidth: border.hair,
-                              borderColor: c().border,
-                              flexShrink: 0,
-                            }}
-                          >
-                            <Button
-                              label={uiText("back")}
-                              icon="back"
-                              tone="ghost"
-                              size={control.sm}
-                              onPress={() => openedArtifactId.set(undefined)}
-                            />
-                          </View>
-                          <ArtifactViewer
-                            artifactId={artId()}
-                            onDeleted={() => openedArtifactId.set(undefined)}
-                          />
-                        </View>
+                        <ArtifactViewer
+                          artifactId={artId()}
+                          onBack={() => openedArtifactId.set(undefined)}
+                          onDeleted={() => openedArtifactId.set(undefined)}
+                        />
                       )}
                     </If>
                   </If>

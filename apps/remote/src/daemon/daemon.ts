@@ -2464,15 +2464,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const expectedStat =
         typeof rawStat === "object" &&
         rawStat !== null &&
-        typeof (rawStat as Record<string, unknown>).dev === "number" &&
-        typeof (rawStat as Record<string, unknown>).ino === "number" &&
+        typeof (rawStat as Record<string, unknown>).dev === "string" &&
+        typeof (rawStat as Record<string, unknown>).ino === "string" &&
         typeof (rawStat as Record<string, unknown>).size === "number" &&
-        typeof (rawStat as Record<string, unknown>).mtimeMs === "number"
+        typeof (rawStat as Record<string, unknown>).ctimeNs === "string"
           ? {
-              dev: (rawStat as Record<string, number>).dev!,
-              ino: (rawStat as Record<string, number>).ino!,
+              dev: (rawStat as Record<string, string>).dev!,
+              ino: (rawStat as Record<string, string>).ino!,
               size: (rawStat as Record<string, number>).size!,
-              mtimeMs: (rawStat as Record<string, number>).mtimeMs!,
+              ctimeNs: (rawStat as Record<string, string>).ctimeNs!,
             }
           : undefined;
       respond(

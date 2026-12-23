@@ -10,6 +10,7 @@
  * how a reply a dead process left in flight ends.
  */
 import {
+  messageArtifactCitationsOf,
   taskMessageMeta,
   type ChatNameSource,
   type MessageKind,
@@ -1502,6 +1503,34 @@ export class Timeline {
             conversationId,
           )
           .map(messageOfRow);
+  }
+
+  /** Whether any message in `conversationId` cites `artifactId` in `data.artifactRefs`. */
+  hasArtifactCitation(conversationId: string, artifactId: string): boolean {
+    const escaped = artifactId.replace(/[\\%_]/g, "\\$&");
+    const rows = this.#store.all<{ data: string }>(
+      `SELECT data FROM message
+        WHERE conversation_id = ?
+          AND data LIKE '%"artifactRefs"%'
+          AND data LIKE ? ESCAPE '\\'`,
+      conversationId,
+      `%${escaped}%`,
+    );
+    for (const row of rows) {
+      try {
+        const data = JSON.parse(row.data) as Record<string, unknown>;
+        if (
+          messageArtifactCitationsOf(data).some(
+            (cite) => cite.artifactId === artifactId,
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   /** The replies a row woke. */

@@ -19,10 +19,6 @@ export const artifactsMessages = {
   artifactDownload: ["Download", "下载"],
   artifactExportToWorkspace: ["Export to workspace", "写入仓库目录"],
   artifactExportPathLabel: ["Relative path", "相对路径"],
-  artifactExportPathHint: [
-    "Path inside the workspace directory",
-    "工作区目录内的相对路径",
-  ],
   artifactExportConfirm: ["Write file", "写入文件"],
   artifactExportOverwriteTitle: ["Overwrite existing file?", "覆盖已有文件？"],
   artifactExportOverwriteBody: [
@@ -31,10 +27,8 @@ export const artifactsMessages = {
   ],
   artifactExportOverwriteConfirm: ["Overwrite", "覆盖"],
   artifactExported: ["Exported to {{path}}", "已写入 {{path}}"],
-  artifactExportFailed: ["Could not export artifact", "无法写入产物"],
   artifactExpandInTab: ["Expand in tab", "在标签页展开"],
   artifactCopy: ["Copy content", "复制内容"],
-  artifactCopySource: ["Copy source", "复制源码"],
   artifactPin: ["Pin artifact", "置顶产物"],
   artifactUnpin: ["Unpin artifact", "取消置顶"],
   artifactPinned: ["Pinned", "已置顶"],
@@ -62,10 +56,6 @@ export const artifactsMessages = {
     "Select two different versions to compare",
     "请选择两个不同的版本进行对比",
   ],
-  artifactDiffBinary: [
-    "Binary content cannot be diffed as text",
-    "二进制内容无法按文本对比",
-  ],
   artifactDiffEmpty: [
     "No differences between these versions",
     "这两个版本没有差异",
@@ -81,6 +71,7 @@ export const artifactsMessages = {
     "无法渲染「{{title}}」",
   ],
   artifactSaveFromWidget: ["Save as artifact", "保存为产物"],
+  artifactSaveMessage: ["Save reply as artifact", "将回复保存为产物"],
   artifactSavingFromWidget: ["Saving…", "正在保存…"],
   artifactSavedFromWidget: ["Saved as artifact", "已保存为产物"],
   artifactSaveFailed: ["Could not save artifact", "无法保存产物"],
@@ -154,5 +145,6 @@ export const artifactsMessages = {
   artifactTabLabel: ["Artifacts", "产物"],
   artifactVersionPicker: ["Select version", "选择版本"],
   artifactMoreActions: ["Artifact actions", "产物操作"],
+  artifactKindFilter: ["Filter by type", "按类型筛选"],
   artifactProjectFilter: ["Filter by project", "按项目筛选"],
 } as const;

@@ -21,6 +21,7 @@ import {
 } from "../../../components";
 import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
+import { clearArtifactKv } from "../../../services/artifacts";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import {
@@ -132,6 +133,9 @@ export function ArtifactWebViewFrame(props: {
   }
 
   function resetInstance() {
+    clearTimeout(timer);
+    timer = undefined;
+    frame = undefined;
     problem.set(false);
     ready.set(false);
     sent = undefined;
@@ -155,6 +159,7 @@ export function ArtifactWebViewFrame(props: {
     const now = mounted();
     if (now && !wasMounted) {
       wasMounted = true;
+      problem.set(false);
       ready.set(false);
       sent = undefined;
       themeSent = undefined;
@@ -164,6 +169,7 @@ export function ArtifactWebViewFrame(props: {
       wasMounted = false;
       clearTimeout(startup);
       clearTimeout(timer);
+      timer = undefined;
       ready.set(false);
       frame = undefined;
     }
@@ -177,8 +183,8 @@ export function ArtifactWebViewFrame(props: {
     props.mode === "html" &&
     host.can("artifacts.kvGet") &&
     host.can("artifacts.kvSet") &&
-    host.can("artifacts.kvDelete") &&
-    host.can("artifacts.kvList");
+    host.can("artifacts.kvList") &&
+    (host.can("artifacts.kvClear") || host.can("artifacts.kvDelete"));
 
   function draw(reset = false) {
     const code = props.code();
@@ -261,6 +267,11 @@ export function ArtifactWebViewFrame(props: {
     key?: string,
     value?: unknown,
   ) {
+    const myAttempt = attempt();
+    const reply = (payload: object) => {
+      if (disposed || attempt() !== myAttempt) return;
+      post(payload);
+    };
     try {
       if (!kvEnabled()) throw new Error("KV storage is unavailable");
       if (op === "get") {
@@ -269,7 +280,11 @@ export function ArtifactWebViewFrame(props: {
           artifactId: props.artifactId,
           key,
         });
-        post({ kind: "kv-result", reqId, value: res.found ? res.value : null });
+        reply({
+          kind: "kv-result",
+          reqId,
+          value: res.found ? res.value : null,
+        });
       } else if (op === "set") {
         if (typeof key !== "string") throw new Error("Invalid key");
         await host.call("artifacts", "kvSet", {
@@ -277,37 +292,30 @@ export function ArtifactWebViewFrame(props: {
           key,
           value,
         });
-        post({ kind: "kv-result", reqId, value: true });
+        reply({ kind: "kv-result", reqId, value: true });
       } else if (op === "delete") {
         if (typeof key !== "string") throw new Error("Invalid key");
+        if (!host.can("artifacts.kvDelete")) {
+          throw new Error("KV delete is unavailable");
+        }
         await host.call("artifacts", "kvDelete", {
           artifactId: props.artifactId,
           key,
         });
-        post({ kind: "kv-result", reqId, value: true });
+        reply({ kind: "kv-result", reqId, value: true });
       } else if (op === "keys") {
         const res = await host.call("artifacts", "kvList", {
           artifactId: props.artifactId,
         });
-        post({ kind: "kv-result", reqId, value: Object.keys(res.entries) });
+        reply({ kind: "kv-result", reqId, value: Object.keys(res.entries) });
       } else if (op === "clear") {
-        const res = await host.call("artifacts", "kvList", {
-          artifactId: props.artifactId,
-        });
-        for (const existingKey of Object.keys(res.entries)) {
-          await host.call("artifacts", "kvDelete", {
-            artifactId: props.artifactId,
-            key: existingKey,
-          });
-        }
-        post({ kind: "kv-result", reqId, value: true });
+        await clearArtifactKv(host, props.artifactId);
+        reply({ kind: "kv-result", reqId, value: true });
       } else {
         throw new Error(`Unsupported KV op: ${op}`);
       }
     } catch (error) {
-      if (!disposed) {
-        post({ kind: "kv-result", reqId, error: problemText(error) });
-      }
+      reply({ kind: "kv-result", reqId, error: problemText(error) });
     }
   }
 

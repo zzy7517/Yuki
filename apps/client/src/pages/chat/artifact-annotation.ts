@@ -366,7 +366,7 @@ export function formatArtifactAnnotation(input: {
 }
 
 const ARTIFACT_REF_RE =
-  /(?:^|[\s，。！？、；：,.!?;:])@artifact:([A-Za-z0-9_-]{1,64})(?=$|[\s，。！？、；：,.!?;:])/g;
+  /(?<![A-Za-z0-9_.-])@artifact:([A-Za-z0-9_-]{1,64})(?![A-Za-z0-9_-])/g;
 
 /** Extract unique `@artifact:<id>` citations from composer text for `message.data.artifactRefs`. */
 export function extractArtifactCitations(

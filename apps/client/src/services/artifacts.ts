@@ -5,17 +5,27 @@
 import type {
   ArtifactKind,
   ArtifactReadChunkResult,
+  ArtifactSummary,
 } from "@yuki/client-contracts";
 import { isPictureType } from "@yuki/client-contracts";
-import { platform, signal, type Signal } from "nsh";
-import { Clipboard } from "nsh";
+import {
+  cleanup,
+  Clipboard,
+  computed,
+  effect,
+  platform,
+  signal,
+  untracked,
+  type Signal,
+} from "nsh";
 import { startProgress } from "../components/progress-notification";
 import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
 import type { ViewedPicture } from "../components/picture-viewer";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
+import { getLru, setLru } from "./bounded-lru";
 import { canSaveFiles, createFileSaver } from "./file-saver";
-import type { HostAddress, useHost } from "./host";
+import { follow, type HostAddress, type useHost } from "./host";
 import { hostIdentity } from "./host-storage-key";
 import { fileSize } from "./pictures";
 import { problemText } from "./problem-text";
@@ -30,7 +40,6 @@ export interface OpenArtifactInput {
   version?: number | undefined;
   mode?: "preview" | "source" | "diff" | undefined;
   diffFromVersion?: number | undefined;
-  line?: number | undefined;
 }
 
 /** Build the authenticated host HTTP path for an immutable artifact version. */
@@ -171,7 +180,12 @@ export async function readArtifactOverWire(
     if (totalSize > 0) {
       onProgress?.(Math.min(1, offset / totalSize));
     }
-    if (part.done || part.data.length === 0) break;
+    if (part.done) break;
+    if (part.data.length === 0) {
+      throw new Error(
+        `Unexpected empty chunk for artifact ${input.artifactId} at offset ${offset}`,
+      );
+    }
   }
 
   const combined = new Uint8Array(offset);
@@ -185,7 +199,7 @@ export async function readArtifactOverWire(
 
 /**
  * Read raw bytes for an artifact version:
- * - Over Relay (when `address.relay && host.can("artifacts.readChunk")`): chunked Wire RPC.
+ * - Over Relay: chunked Wire RPC (`artifacts.readChunk`), failing fast if unsupported.
  * - Direct connection: authenticated HTTP `GET /artifacts/<id>/v<N>/<name>`.
  */
 export async function readArtifactBytes(
@@ -200,7 +214,10 @@ export async function readArtifactBytes(
   if (!address) {
     throw new Error(uiText("connectHostFirst"));
   }
-  if (address.relay && host.can("artifacts.readChunk")) {
+  if (address.relay) {
+    if (!host.can("artifacts.readChunk")) {
+      throw new Error("Relay artifact reads require artifacts.readChunk");
+    }
     return readArtifactOverWire(
       (args) => host.call("artifacts", "readChunk", args),
       { artifactId, version },
@@ -306,6 +323,215 @@ export async function downloadArtifactFile(
   }
 }
 
+/* ----------------------------------------------------- artifact KV & list */
+
+/** Whether `host` supports clearing an artifact's KV store (atomic or sequential fallback). */
+export function canClearArtifactKv(host: Pick<ClientHost, "can">): boolean {
+  return (
+    host.can("artifacts.kvClear") ||
+    (host.can("artifacts.kvList") && host.can("artifacts.kvDelete"))
+  );
+}
+
+/**
+ * Clear all saved KV entries for `artifactId`: uses atomic `artifacts.kvClear` when supported,
+ * falling back to sequential `kvList` + `kvDelete` on older hosts.
+ */
+export async function clearArtifactKv(
+  host: Pick<ClientHost, "can" | "call">,
+  artifactId: string,
+): Promise<void> {
+  if (host.can("artifacts.kvClear")) {
+    await host.call("artifacts", "kvClear", { artifactId });
+    return;
+  }
+  if (!host.can("artifacts.kvList") || !host.can("artifacts.kvDelete")) {
+    throw new Error("KV storage is unavailable");
+  }
+  const listed = await host.call("artifacts", "kvList", { artifactId });
+  for (const key of Object.keys(listed.entries)) {
+    await host.call("artifacts", "kvDelete", { artifactId, key });
+  }
+}
+
+const LIVE_ARTIFACTS_LIMIT = 200;
+
+export interface ArtifactsListScope {
+  taskId?: string | undefined;
+  conversationId?: string | undefined;
+  projectId?: string | undefined;
+}
+
+export interface UseArtifactsListOptions {
+  /** Reactive scope filter (task, conversation, or project). */
+  scope?: () => ArtifactsListScope | undefined;
+  /** Maximum rows requested when issuing an RPC fallback. */
+  limit?: number;
+  /** Subscribe to the live `"artifacts"` state target (default `true`). */
+  subscribe?: boolean;
+  /** Fetch automatically on mount / scope change when live state is absent or truncated (default `true`). */
+  eager?: boolean;
+}
+
+function matchesArtifactScope(
+  item: ArtifactSummary,
+  scope: ArtifactsListScope | undefined,
+): boolean {
+  if (!scope) return true;
+  if (scope.taskId && item.taskId !== scope.taskId) return false;
+  if (scope.conversationId && item.conversationId !== scope.conversationId) {
+    return false;
+  }
+  if (scope.projectId && item.projectId !== scope.projectId) return false;
+  return true;
+}
+
+function hasArtifactScope(scope: ArtifactsListScope | undefined): boolean {
+  return Boolean(scope?.taskId || scope?.conversationId || scope?.projectId);
+}
+
+/**
+ * Unified reactive artifact list hook for global, scoped, and mention-autocomplete consumers.
+ *
+ * Distinguishes `host.section("artifacts", "list") !== undefined` (authoritative live state
+ * arrived, so `[]` after deleting the last artifact never falls back to stale `fetched()`) from
+ * `undefined` (not yet subscribed/pushed). Filters `archivedAt === null` and sorts
+ * `pinned DESC, updatedAt DESC`.
+ */
+export function useArtifactsList(
+  host: Pick<ClientHost, "can" | "call" | "section">,
+  options: UseArtifactsListOptions = {},
+) {
+  const subscribe = options.subscribe ?? true;
+  const eager = options.eager ?? true;
+  if (subscribe) {
+    follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
+  }
+
+  const fetched = signal<ArtifactSummary[] | undefined>(undefined);
+  const loading = signal(false);
+  const error = signal("");
+  let alive = true;
+  let requestSeq = 0;
+  cleanup(() => {
+    alive = false;
+  });
+
+  const seenLiveIds = new Set<string>();
+  const removedLiveIds = signal<Set<string>>(new Set());
+  const liveList = () => host.section<ArtifactSummary[]>("artifacts", "list");
+
+  effect(() => {
+    const live = liveList();
+    if (live === undefined) return;
+    const currentIds = new Set(
+      live.filter((item) => item.archivedAt === null).map((item) => item.id),
+    );
+    const prevRemoved = untracked(() => removedLiveIds());
+    let changed = false;
+    const nextRemoved = new Set(prevRemoved);
+    for (const id of seenLiveIds) {
+      if (!currentIds.has(id) && !nextRemoved.has(id)) {
+        nextRemoved.add(id);
+        changed = true;
+      }
+    }
+    for (const id of currentIds) {
+      seenLiveIds.add(id);
+      if (nextRemoved.delete(id)) changed = true;
+    }
+    if (changed) removedLiveIds.set(nextRemoved);
+  });
+
+  async function refresh(): Promise<void> {
+    if (!host.can("artifacts.list")) return;
+    const scope = options.scope?.();
+    const mine = ++requestSeq;
+    loading.set(true);
+    error.set("");
+    try {
+      const result = await host.call("artifacts", "list", {
+        ...(scope?.taskId ? { taskId: scope.taskId } : {}),
+        ...(scope?.conversationId
+          ? { conversationId: scope.conversationId }
+          : {}),
+        ...(scope?.projectId ? { projectId: scope.projectId } : {}),
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      });
+      if (alive && mine === requestSeq) {
+        fetched.set(result.artifacts);
+      }
+    } catch (err) {
+      if (alive && mine === requestSeq) {
+        error.set(problemText(err));
+      }
+    } finally {
+      if (alive && mine === requestSeq) {
+        loading.set(false);
+      }
+    }
+  }
+
+  /** Lazy demand-fetch (used by composer `@` menu): skips RPC when live list is present, and
+   * never permanently locks out future fetches when an earlier fetch returned empty. */
+  function request(): void {
+    if (!host.can("artifacts.list")) return;
+    if (untracked(() => liveList() !== undefined)) return;
+    if (untracked(() => loading())) return;
+    const existing = untracked(() => fetched());
+    if (existing !== undefined && existing.length > 0) return;
+    void refresh();
+  }
+
+  if (eager) {
+    effect(() => {
+      if (!host.can("artifacts.list")) return;
+      const scope = options.scope?.();
+      const scoped = hasArtifactScope(scope);
+      const live = untracked(() => liveList());
+      if (
+        live !== undefined &&
+        (!scoped || live.length < LIVE_ARTIFACTS_LIMIT)
+      ) {
+        return;
+      }
+      void refresh();
+    });
+  }
+
+  const items = computed((): ArtifactSummary[] => {
+    const scope = options.scope?.();
+    const scoped = hasArtifactScope(scope);
+    const live = liveList();
+    let list: ArtifactSummary[];
+    if (live !== undefined && (!scoped || live.length < LIVE_ARTIFACTS_LIMIT)) {
+      list = live;
+    } else if (live !== undefined && scoped) {
+      const removed = removedLiveIds();
+      const byId = new Map<string, ArtifactSummary>();
+      for (const item of fetched() ?? []) {
+        if (!removed.has(item.id)) byId.set(item.id, item);
+      }
+      for (const item of live) {
+        if (matchesArtifactScope(item, scope)) byId.set(item.id, item);
+      }
+      list = [...byId.values()];
+    } else {
+      list = fetched() ?? [];
+    }
+    return list
+      .filter(
+        (item) => item.archivedAt === null && matchesArtifactScope(item, scope),
+      )
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt,
+      );
+  });
+
+  return { items, loading, error, refresh, request, liveList };
+}
+
 /* ----------------------------------------------------- artifact image cache */
 
 interface PictureCacheEntry {
@@ -313,7 +539,13 @@ interface PictureCacheEntry {
   request?: Promise<string>;
 }
 
+const MAX_PICTURE_ENTRIES = 24;
 const pictureEntries = new Map<string, PictureCacheEntry>();
+
+function revokePictureEntry(entry: PictureCacheEntry) {
+  const src = untracked(() => entry.state().src);
+  if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+}
 
 function pictureKeyOf(
   address: HostAddress,
@@ -324,10 +556,10 @@ function pictureKeyOf(
 }
 
 function pictureEntryOf(key: string): PictureCacheEntry {
-  let entry = pictureEntries.get(key);
+  let entry = getLru(pictureEntries, key);
   if (!entry) {
     entry = { state: signal<{ src?: string; failed?: boolean }>({}) };
-    pictureEntries.set(key, entry);
+    setLru(pictureEntries, key, entry, MAX_PICTURE_ENTRIES, revokePictureEntry);
   }
   return entry;
 }

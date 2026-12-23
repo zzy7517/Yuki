@@ -1,16 +1,21 @@
 import { buildMenu } from "@yuki/client-contracts/composer-menu";
+import { signal } from "nsh";
 import { expect, open, test } from "nsh/test";
 import {
   extractArtifactCitations,
   formatArtifactAnnotation,
   splitMarkdownBlocks,
 } from "../src/pages/chat/artifact-annotation";
+import { upsertArtifactTab } from "../src/pages/chat/center-tabs-state";
 import {
   artifactHtmlDocument,
   artifactSvgDocument,
 } from "../src/pages/chat/widgets/artifact-webview";
 import {
+  clearArtifactKv,
   hasArtifactDrafts,
+  readArtifactBytes,
+  readArtifactOverWire,
   registerArtifactDraft,
   touchArtifactDrafts,
 } from "../src/services/artifacts";
@@ -36,10 +41,11 @@ test("hides Artifacts navigation and widget save button when host omits artifact
   await app.waitFor("label:Projects");
   expect(app.shows("label:Artifacts")).toBe(false);
 
-  // Open the chat and verify widget save-as-artifact is gated off
+  // Open the chat and verify widget & message save-as-artifact are gated off
   await app.press("text:Architecture Review");
   await app.waitFor("text:Published the updated architecture plan.");
   expect(app.shows("label:Save as artifact")).toBe(false);
+  expect(app.shows("label:Save reply as artifact")).toBe(false);
   app.dispose();
 });
 
@@ -303,4 +309,236 @@ test("pure helpers: Markdown block splitting, sandbox security invariants, draft
     { artifactId: "art-plan", title: "Architecture Plan", version: 2 },
     { artifactId: "art-dash" },
   ]);
+
+  // CJK adjacency, brackets, and backticks are extracted while email-like prefixes are ignored
+  const cjkCitations = extractArtifactCitations(
+    "请看@artifact:art-plan的改动、(@artifact:art-2)、`@artifact:art-3`和[@artifact:art-4]，忽略foo@artifact:nope和a.b@artifact:nope2",
+  );
+  expect(cjkCitations.map((c) => c.artifactId)).toEqual([
+    "art-plan",
+    "art-2",
+    "art-3",
+    "art-4",
+  ]);
+
+  // Explicitly passing version: undefined unpins an existing artifact tab back to latest
+  const pinned = upsertArtifactTab([], {
+    artifactId: "art-plan",
+    title: "Plan",
+    version: 2,
+    mode: "preview",
+  });
+  expect((pinned.tabs[0] as { version?: number }).version).toBe(2);
+  const unpinned = upsertArtifactTab(pinned.tabs, {
+    artifactId: "art-plan",
+    version: undefined,
+    mode: "preview",
+  });
+  expect((unpinned.tabs[0] as { version?: number }).version).toBeUndefined();
+});
+
+test("Pin/Unpin metadata push does NOT reload text or unmount ArtifactViewer", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("text:Architecture Review");
+  await app.press("text:Architecture Review");
+  await app.waitFor("id:artifact-card-art-plan");
+  await app.press("id:artifact-card-art-plan >> label:Open");
+  await app.waitFor("id:artifact-markdown-preview");
+
+  const readsBefore = calls(app).filter((line) =>
+    line.startsWith("artifacts.readText "),
+  ).length;
+  expect(readsBefore).toBe(1);
+
+  await app.press("id:center-artifact-view-art-plan >> label:Artifact actions");
+  await app.waitFor("text:Unpin artifact");
+  await app.press("text:Unpin artifact");
+  await app.waitUntil(() =>
+    calls(app).some((line) => line.startsWith("artifacts.updateMeta ")),
+  );
+  expect(app.shows("id:artifact-markdown-preview")).toBe(true);
+  const readsAfter = calls(app).filter((line) =>
+    line.startsWith("artifacts.readText "),
+  ).length;
+  expect(readsAfter).toBe(readsBefore);
+  app.dispose();
+});
+
+test("deleting the last artifact empties the list without ghost fallback and marks ArtifactCard deleted", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/single",
+  });
+  await app.waitFor("id:desktop-sidebar >> label:Artifacts");
+  await app.press("id:desktop-sidebar >> label:Artifacts");
+  await app.waitFor("id:artifact-library-row-art-plan");
+
+  await app.press("id:artifact-library-row-art-plan >> label:Artifact actions");
+  await app.waitFor("text:Delete artifact");
+  await app.press("text:Delete artifact");
+  await app.waitFor("text:No artifacts yet");
+  expect(app.shows("id:artifact-library-row-art-plan")).toBe(false);
+
+  // Navigate to the chat and verify ArtifactCard reflects the deleted state
+  await app.press("text:Architecture Review");
+  await app.waitFor("id:artifact-card-art-plan");
+  await app.waitFor("id:artifact-card-art-plan >> text:Artifact deleted");
+  expect(app.shows("id:artifact-card-art-plan >> label:Open")).toBe(false);
+  app.dispose();
+});
+
+test("open annotation draft allows Compare and View latest without blocking version switches", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("text:Architecture Review");
+  await app.press("text:Architecture Review");
+  await app.waitFor("id:artifact-card-art-plan");
+  await app.press("id:artifact-card-art-plan >> label:Open");
+  await app.waitFor("id:artifact-md-annotate-1");
+
+  // Open annotation on v2, then bump live version to v3
+  await app.press("id:artifact-md-annotate-1");
+  await app.waitFor("id:artifact-annotation-box");
+  await app.press("label:fixture-bump-v3");
+  await app.waitFor("id:artifact-annotation-stale");
+  await app.waitFor("id:artifact-newer-banner");
+
+  // Compare from the newer-version banner works while annotation box stays open
+  await app.press("id:artifact-newer-banner >> label:Compare");
+  await app.waitUntil(() =>
+    calls(app).some(
+      (line) =>
+        line.startsWith("artifacts.diff ") &&
+        line.includes('"fromVersion":2') &&
+        line.includes('"toVersion":3'),
+    ),
+  );
+  expect(app.shows("id:artifact-annotation-box")).toBe(true);
+
+  // Switch back to Preview and verify v3 content is loaded (unpinned to latest)
+  await app.press("id:center-artifact-view-art-plan >> text:Preview");
+  await app.waitFor("text:Version 3 after review.");
+  app.dispose();
+});
+
+test("reply-actions Save reply as artifact calls artifacts.createFromMessage and shows Open toast", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("text:Architecture Review");
+  await app.press("text:Architecture Review");
+  await app.waitFor("id:save-message-artifact-m-2");
+
+  await app.press("label:Save reply as artifact");
+  await app.waitUntil(() =>
+    calls(app).some(
+      (line) =>
+        line.startsWith("artifacts.createFromMessage ") &&
+        line.includes('"messageId":"m-2"'),
+    ),
+  );
+  await app.waitFor("text:Saved as artifact");
+  app.dispose();
+});
+
+test("clearArtifactKv uses atomic artifacts.kvClear and falls back sequentially; Relay reads reject premature EOF and missing readChunk", async () => {
+  const modernCalls: string[] = [];
+  await clearArtifactKv(
+    {
+      can: (op) => op === "artifacts.kvClear",
+      call: async (target, action, args) => {
+        modernCalls.push(`${target}.${action}:${JSON.stringify(args)}`);
+        return { ok: true, kvBytes: 0 } as never;
+      },
+    },
+    "art-dash",
+  );
+  expect(modernCalls).toEqual(['artifacts.kvClear:{"artifactId":"art-dash"}']);
+
+  const legacyCalls: string[] = [];
+  await clearArtifactKv(
+    {
+      can: (op) => op === "artifacts.kvList" || op === "artifacts.kvDelete",
+      call: async (target, action, args) => {
+        legacyCalls.push(`${target}.${action}:${JSON.stringify(args)}`);
+        if (action === "kvList") {
+          return { entries: { a: 1, b: 2 }, kvBytes: 12 } as never;
+        }
+        return { ok: true, kvBytes: 0 } as never;
+      },
+    },
+    "art-dash",
+  );
+  expect(legacyCalls).toEqual([
+    'artifacts.kvList:{"artifactId":"art-dash"}',
+    'artifacts.kvDelete:{"artifactId":"art-dash","key":"a"}',
+    'artifacts.kvDelete:{"artifactId":"art-dash","key":"b"}',
+  ]);
+
+  // Premature EOF over Wire throws instead of silently truncating
+  await expect(
+    readArtifactOverWire(
+      async () => ({
+        data: "",
+        offset: 0,
+        nextOffset: 0,
+        size: 100,
+        contentType: "text/plain",
+        name: "a.txt",
+        done: false,
+      }),
+      { artifactId: "art-1", version: 1 },
+    ),
+  ).rejects.toThrow("Unexpected empty chunk");
+
+  // Relay connection without artifacts.readChunk fails fast
+  await expect(
+    readArtifactBytes(
+      {
+        address: signal({
+          origin: "https://relay.invalid",
+          relay: {
+            url: "wss://relay.invalid",
+            relayHostId: "host-1",
+            relayEpoch: 1,
+            hostName: "studio",
+            hostX25519PubB64: "",
+            hostEd25519PubB64: "",
+            directOrigins: [],
+            deviceId: "dev-1",
+            deviceEd25519PubB64: "",
+            deviceEd25519PrivatePkcs8B64: "",
+            resumeBundle: {
+              epoch: 1,
+              sessionId: "s-1",
+              resumeToken: "t-1",
+            } as never,
+            mode: "relay-only",
+          },
+        }),
+        can: () => false,
+        call: async () => {
+          throw new Error("should not call");
+        },
+      },
+      "art-1",
+      1,
+      "a.txt",
+    ),
+  ).rejects.toThrow("artifacts.readChunk");
 });

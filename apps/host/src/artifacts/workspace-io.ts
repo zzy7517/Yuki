@@ -1,9 +1,10 @@
 /*
  * Host-side workspace file ingestion and export for artifacts:
- * - Local safe read/write with `validWorkspacePath`, segment-by-segment symlink rejection,
- *   `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, 20 MiB cap, stat stability checks, and atomic `.tmp` + `rename`.
- * - Remote pull loop over `artifact.pullChunk` with 45s total deadline and `expectedStat` continuity,
- *   falling back ONLY for compatible images on old daemons via `places.serve` (`workspaceFile` with `image: true`).
+ * - Local operations delegate directly to `@yuki/reposcan/workspace-artifact`
+ *   (`readWorkspaceArtifactLocal` direct fast-path without Base64 chunking,
+ *   `writeWorkspaceArtifactBytes` atomic non-overwriting writes).
+ * - Remote SSH machines use `artifact.pullChunk` with a 45s total deadline and `expectedStat`
+ *   continuity, falling back ONLY for compatible raster images on old daemons via `places.serve`.
  */
 import {
   ARTIFACT_CHUNK_BYTES,
@@ -12,202 +13,72 @@ import {
   type ArtifactKind,
 } from "@yuki/client-contracts";
 import type {
-  ArtifactFileStat,
   ArtifactPullChunkReply,
   ArtifactPullChunkRequest,
+  ArtifactWriteWorkspaceReply,
+  ArtifactWriteWorkspaceRequest,
 } from "@yuki/remote/protocol";
+import {
+  pullWorkspaceArtifactChunk,
+  readWorkspaceArtifactLocal,
+  WorkspaceArtifactError,
+  writeWorkspaceArtifact,
+  writeWorkspaceArtifactBytes,
+} from "@yuki/reposcan/workspace-artifact";
 import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
-import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
 import type { Machine } from "../machine-work";
 import { Refusal } from "../wire";
 
 /** Total deadline for pulling a workspace file over SSH (leaves 15s margin under 60s MCP bridge timeout). */
 export const ARTIFACT_PULL_TIMEOUT_MS = 45_000;
-const MAX_CHUNK_LIMIT = 1024 * 1024;
 
-const errnoCode = (error: unknown): string | undefined =>
-  (error as NodeJS.ErrnoException | null)?.code;
-
-function statOf(info: {
-  dev: number;
-  ino: number;
-  size: number;
-  mtimeMs: number;
-}): ArtifactFileStat {
-  return {
-    dev: Number(info.dev),
-    ino: Number(info.ino),
-    size: Number(info.size),
-    mtimeMs: Number(info.mtimeMs),
-  };
-}
-
-function sameStat(a: ArtifactFileStat, b: ArtifactFileStat): boolean {
-  return (
-    a.dev === b.dev &&
-    a.ino === b.ino &&
-    a.size === b.size &&
-    a.mtimeMs === b.mtimeMs
+function toRefusal(error: unknown): never {
+  if (error instanceof Refusal) throw error;
+  if (error instanceof WorkspaceArtifactError) {
+    throw new Refusal(error.code, error.message);
+  }
+  throw new Refusal(
+    "file_io",
+    error instanceof Error ? error.message : String(error),
   );
 }
 
-async function requireRootDir(root: string): Promise<string> {
-  if (!isAbsolute(root)) {
-    throw new Refusal("bad_root", "workspace root must be an absolute path");
-  }
+/** Direct local workspace read without Base64 chunking round-trips. */
+export async function readLocalArtifact(
+  root: string,
+  relPath: string,
+): Promise<Buffer> {
   try {
-    const info = await lstat(root);
-    if (!info.isDirectory()) {
-      throw new Refusal("no_workspace", "workspace root is unavailable");
-    }
+    const { bytes } = await readWorkspaceArtifactLocal(
+      root,
+      relPath,
+      MAX_BINARY_ARTIFACT_BYTES,
+    );
+    return bytes;
   } catch (error) {
-    if (error instanceof Refusal) throw error;
-    throw new Refusal("no_workspace", "workspace root is unavailable");
+    toRefusal(error);
   }
-  return root;
 }
 
-/** Local implementation of `artifact.pullChunk` mirroring the remote daemon contract. */
+/** Local implementation of `artifact.pullChunk` delegating to `@yuki/reposcan/workspace-artifact`. */
 export async function pullLocalArtifactChunk(
   req: ArtifactPullChunkRequest,
 ): Promise<ArtifactPullChunkReply> {
-  const root = await requireRootDir(req.root);
-  if (!validWorkspacePath(req.path)) {
-    throw new Refusal("bad_path", "invalid workspace path");
-  }
-  const offset = req.offset ?? 0;
-  if (!Number.isInteger(offset) || offset < 0) {
-    throw new Refusal("bad_offset", "offset must be a non-negative integer");
-  }
-  const limit = req.limit ?? ARTIFACT_CHUNK_BYTES;
-  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CHUNK_LIMIT) {
-    throw new Refusal("bad_limit", "invalid chunk limit");
-  }
-
-  const segments = req.path.split(/[\\/]/);
-  let cursor = root;
-  for (let i = 0; i < segments.length; i++) {
-    cursor = join(cursor, segments[i]!);
-    let entry;
-    try {
-      entry = await lstat(cursor);
-    } catch (error) {
-      const code = errnoCode(error);
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        throw new Refusal("not_found", `file not found: ${req.path}`);
-      }
-      throw new Refusal(
-        "unreadable",
-        `file could not be accessed: ${req.path}`,
-      );
-    }
-    if (entry.isSymbolicLink()) {
-      throw new Refusal(
-        "symlink_rejected",
-        "symlinks are not allowed in artifact paths",
-      );
-    }
-    const last = i === segments.length - 1;
-    if (!last && !entry.isDirectory()) {
-      throw new Refusal("not_found", `file not found: ${req.path}`);
-    }
-    if (last && !entry.isFile()) {
-      throw new Refusal("not_a_file", "artifact source must be a regular file");
-    }
-  }
-
-  let handle;
   try {
-    handle = await open(
-      cursor,
-      constants.O_RDONLY |
-        (constants.O_NOFOLLOW ?? 0) |
-        (constants.O_NONBLOCK ?? 0),
+    return await pullWorkspaceArtifactChunk(
+      {
+        root: req.root,
+        path: req.path,
+        offset: req.offset ?? 0,
+        ...(req.limit === undefined ? {} : { limit: req.limit }),
+        ...(req.expectedStat === undefined
+          ? {}
+          : { expectedStat: req.expectedStat }),
+      },
+      MAX_BINARY_ARTIFACT_BYTES,
     );
   } catch (error) {
-    const code = errnoCode(error);
-    if (code === "ELOOP") {
-      throw new Refusal(
-        "symlink_rejected",
-        "symlinks are not allowed in artifact paths",
-      );
-    }
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      throw new Refusal("not_found", `file not found: ${req.path}`);
-    }
-    throw new Refusal("unreadable", `file could not be opened: ${req.path}`);
-  }
-
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) {
-      throw new Refusal("not_a_file", "artifact source must be a regular file");
-    }
-    if (info.size > MAX_BINARY_ARTIFACT_BYTES) {
-      throw new Refusal(
-        "too_large",
-        `file exceeds maximum artifact size (${MAX_BINARY_ARTIFACT_BYTES} bytes)`,
-        { size: info.size, limit: MAX_BINARY_ARTIFACT_BYTES },
-      );
-    }
-    const currentStat = statOf(info);
-    if (
-      req.expectedStat !== undefined &&
-      !sameStat(req.expectedStat, currentStat)
-    ) {
-      throw new Refusal(
-        "file_changed",
-        "file changed while reading artifact chunks",
-      );
-    }
-    if (offset > info.size) {
-      throw new Refusal("bad_offset", "offset exceeds file size");
-    }
-
-    const toRead = Math.min(limit, info.size - offset);
-    const buffer = Buffer.alloc(toRead);
-    let readTotal = 0;
-    while (readTotal < toRead) {
-      const { bytesRead } = await handle.read(
-        buffer,
-        readTotal,
-        toRead - readTotal,
-        offset + readTotal,
-      );
-      if (bytesRead <= 0) break;
-      readTotal += bytesRead;
-    }
-
-    let latest;
-    try {
-      latest = await lstat(cursor);
-    } catch {
-      throw new Refusal(
-        "file_changed",
-        "file changed while reading artifact chunks",
-      );
-    }
-    if (latest.isSymbolicLink() || !sameStat(statOf(latest), currentStat)) {
-      throw new Refusal(
-        "file_changed",
-        "file changed while reading artifact chunks",
-      );
-    }
-
-    const nextOffset = offset + readTotal;
-    return {
-      dataBase64: buffer.subarray(0, readTotal).toString("base64"),
-      offset,
-      nextOffset,
-      size: info.size,
-      done: nextOffset >= info.size,
-      stat: currentStat,
-    };
-  } finally {
-    await handle.close();
+    toRefusal(error);
   }
 }
 
@@ -218,104 +89,41 @@ export async function writeLocalArtifact(
   bytes: Buffer,
   overwrite = false,
 ): Promise<{ path: string; size: number }> {
-  await requireRootDir(root);
-  if (!validWorkspacePath(relPath)) {
-    throw new Refusal("bad_path", "invalid workspace path");
-  }
-  if (bytes.byteLength > MAX_BINARY_ARTIFACT_BYTES) {
-    throw new Refusal(
-      "too_large",
-      `file exceeds maximum artifact size (${MAX_BINARY_ARTIFACT_BYTES} bytes)`,
-      { size: bytes.byteLength, limit: MAX_BINARY_ARTIFACT_BYTES },
-    );
-  }
-
-  const segments = relPath.split(/[\\/]/);
-  let cursor = root;
-  for (let i = 0; i < segments.length - 1; i++) {
-    cursor = join(cursor, segments[i]!);
-    try {
-      const entry = await lstat(cursor);
-      if (entry.isSymbolicLink()) {
-        throw new Refusal(
-          "symlink_rejected",
-          "symlinks are not allowed in artifact export paths",
-        );
-      }
-      if (!entry.isDirectory()) {
-        throw new Refusal(
-          "not_directory",
-          "parent path component is not a directory",
-        );
-      }
-    } catch (error) {
-      if (error instanceof Refusal) throw error;
-      if (errnoCode(error) === "ENOENT") {
-        await mkdir(cursor);
-      } else {
-        throw new Refusal("file_io", "could not prepare parent directory");
-      }
-    }
-  }
-
-  const full = join(cursor, segments[segments.length - 1]!);
-  const checkTarget = async (): Promise<void> => {
-    try {
-      const existing = await lstat(full);
-      if (existing.isSymbolicLink()) {
-        throw new Refusal(
-          "symlink_rejected",
-          "symlinks are not allowed as export targets",
-        );
-      }
-      if (!existing.isFile()) {
-        throw new Refusal(
-          "not_a_file",
-          "export target exists and is not a regular file",
-        );
-      }
-      if (!overwrite) {
-        throw new Refusal(
-          "file_exists",
-          `target file already exists: ${relPath}`,
-          { path: relPath },
-        );
-      }
-    } catch (error) {
-      if (error instanceof Refusal) throw error;
-      if (errnoCode(error) !== "ENOENT") {
-        throw new Refusal("file_io", "export target could not be inspected");
-      }
-    }
-  };
-
-  await checkTarget();
-
-  const temp = join(dirname(full), `.yuki-artifact-${randomUUID()}.tmp`);
-  const handle = await open(temp, "wx", 0o644);
   try {
-    try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await checkTarget();
-    await rename(temp, full);
-  } finally {
-    await unlink(temp).catch(() => undefined);
+    return await writeWorkspaceArtifactBytes({
+      root,
+      path: relPath,
+      bytes,
+      overwrite,
+      maxBytes: MAX_BINARY_ARTIFACT_BYTES,
+    });
+  } catch (error) {
+    toRefusal(error);
   }
+}
 
-  return { path: relPath, size: bytes.byteLength };
+/** Local Base64 wrapper matching `Machine.artifactWriteWorkspace` with pre-decode byte bound. */
+export async function writeLocalArtifactBase64(
+  req: ArtifactWriteWorkspaceRequest,
+): Promise<ArtifactWriteWorkspaceReply> {
+  try {
+    return await writeWorkspaceArtifact(req, MAX_BINARY_ARTIFACT_BYTES);
+  } catch (error) {
+    toRefusal(error);
+  }
 }
 
 /**
  * Pull complete file bytes from a workspace (local or SSH remote) with a 45s total deadline.
- * On old SSH daemons lacking `artifact.pullChunk`, falls back ONLY for compatible raster images
- * via `places.serve` (`workspaceFile` with `image: true`).
+ * Uses direct local reads when the machine provides `artifactReadLocal` (zero Base64 chunking),
+ * chunked `artifact.pullChunk` for SSH machines, and falls back ONLY for compatible raster
+ * images on old daemons via `places.serve` (`workspaceFile` with `image: true`).
  */
 export async function pullArtifactFromMachine(
-  machine: Pick<Machine, "artifactPullChunk" | "workspace">,
+  machine: Pick<
+    Machine,
+    "artifactReadLocal" | "artifactPullChunk" | "workspace"
+  >,
   root: string,
   relPath: string,
   options: {
@@ -326,6 +134,11 @@ export async function pullArtifactFromMachine(
   if (!validWorkspacePath(relPath)) {
     throw new Refusal("bad_path", "invalid workspace path");
   }
+
+  if (machine.artifactReadLocal !== undefined) {
+    return await machine.artifactReadLocal(root, relPath);
+  }
+
   const deadline = Date.now() + (options.timeoutMs ?? ARTIFACT_PULL_TIMEOUT_MS);
 
   if (machine.artifactPullChunk !== undefined) {

@@ -1932,6 +1932,8 @@ export interface ConversationArgs {
      * there are some. They are handed to every agent the message wakes, as files it can open.
      */
     attachments?: string[];
+    /** Artifacts cited via `@artifact:<id>` so the host injects concise context into the turn. */
+    artifactRefs?: import("./artifacts").MessageArtifactCitation[];
   };
   /** Retry the last failed single-agent reply without discarding the transcript.
    * messageId is the failed reply. Its original user input is reused. */

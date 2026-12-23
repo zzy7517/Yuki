@@ -46,6 +46,35 @@ import { Refusal } from "../wire";
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1_000;
 const DELETED_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+const TEXT_NUL_PROBE_BYTES = 8 * 1024;
+
+/** Trim any incomplete trailing UTF-8 multi-byte codepoint so slicing never emits U+FFFD. */
+export function trimIncompleteUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let continuations = 0;
+  while (i > 0 && continuations < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+    continuations += 1;
+  }
+  const lead = buf[i]!;
+  let expected = 1;
+  if ((lead & 0x80) === 0) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  return buf.length - i < expected ? buf.subarray(0, i) : buf;
+}
+
+function isForeignKeyError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const rec = error as { errcode?: unknown; code?: unknown };
+  return (
+    rec.errcode === 787 ||
+    rec.code === "SQLITE_CONSTRAINT_FOREIGNKEY" ||
+    error.message.includes("FOREIGN KEY constraint failed")
+  );
+}
 
 const noneThere = (error: unknown): boolean => {
   const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -167,6 +196,14 @@ export interface WriteArtifactInput {
   sourceCommit?: string | null | undefined;
 }
 
+export interface ArtifactAccessFilter {
+  projectIds?: readonly string[] | undefined;
+  conversationIds?: readonly string[] | undefined;
+  nullProjectConversationIds?: readonly string[] | undefined;
+  taskIds?: readonly string[] | undefined;
+  excludeProjectIds?: readonly string[] | undefined;
+}
+
 export interface ArtifactListFilter {
   projectId?: string | undefined;
   taskId?: string | undefined;
@@ -175,6 +212,7 @@ export interface ArtifactListFilter {
   query?: string | undefined;
   includeArchived?: boolean | undefined;
   limit?: number | undefined;
+  access?: ArtifactAccessFilter | undefined;
 }
 
 export class Artifacts {
@@ -294,6 +332,47 @@ export class Artifacts {
       where.push("(LOWER(a.title) LIKE ? OR LOWER(v.filename) LIKE ?)");
       params.push(needle, needle);
     }
+    if (filter.access !== undefined) {
+      const {
+        projectIds,
+        conversationIds,
+        nullProjectConversationIds,
+        taskIds,
+        excludeProjectIds,
+      } = filter.access;
+      if (excludeProjectIds !== undefined && excludeProjectIds.length > 0) {
+        where.push(
+          `(a.project_id IS NULL OR a.project_id NOT IN (${excludeProjectIds.map(() => "?").join(", ")}))`,
+        );
+        params.push(...excludeProjectIds);
+      }
+      const allow: string[] = [];
+      if (projectIds !== undefined && projectIds.length > 0) {
+        allow.push(`a.project_id IN (${projectIds.map(() => "?").join(", ")})`);
+        params.push(...projectIds);
+      }
+      if (conversationIds !== undefined && conversationIds.length > 0) {
+        allow.push(
+          `a.conversation_id IN (${conversationIds.map(() => "?").join(", ")})`,
+        );
+        params.push(...conversationIds);
+      }
+      if (
+        nullProjectConversationIds !== undefined &&
+        nullProjectConversationIds.length > 0
+      ) {
+        allow.push(
+          `(a.project_id IS NULL AND a.conversation_id IN (${nullProjectConversationIds.map(() => "?").join(", ")}))`,
+        );
+        params.push(...nullProjectConversationIds);
+      }
+      if (taskIds !== undefined && taskIds.length > 0) {
+        allow.push(`a.task_id IN (${taskIds.map(() => "?").join(", ")})`);
+        params.push(...taskIds);
+      }
+      if (allow.length === 0) return [];
+      where.push(`(${allow.join(" OR ")})`);
+    }
     const limit = Math.max(1, Math.min(200, filter.limit ?? 100));
     params.push(limit);
     const rows = this.#store.all<Row>(
@@ -311,21 +390,29 @@ export class Artifacts {
     options?: { includeDeleted?: boolean | undefined },
   ): ArtifactDetail | undefined {
     const id = this.#validateId(artifactId);
+    const includeDeleted = options?.includeDeleted === true;
     const row = this.#store.get<Row>(
-      `${SUMMARY_SQL} WHERE a.id = ?${options?.includeDeleted === true ? "" : " AND a.deleted_at IS NULL"}`,
+      `${SUMMARY_SQL} WHERE a.id = ?${includeDeleted ? "" : " AND a.deleted_at IS NULL"}`,
       id,
     );
     if (row === undefined) return undefined;
     return {
       ...summaryViewOf(row),
-      versions: this.versions(id),
+      versions: this.versions(id, { includeDeleted }),
     };
   }
 
-  versions(artifactId: string): ArtifactVersionView[] {
+  versions(
+    artifactId: string,
+    options?: { includeDeleted?: boolean | undefined },
+  ): ArtifactVersionView[] {
     const id = this.#validateId(artifactId);
     const rows = this.#store.all<Row>(
-      `SELECT * FROM artifact_version WHERE artifact_id = ? ORDER BY version DESC`,
+      `SELECT v.*
+       FROM artifact_version v
+       JOIN artifact a ON a.id = v.artifact_id
+       WHERE v.artifact_id = ?${options?.includeDeleted === true ? "" : " AND a.deleted_at IS NULL"}
+       ORDER BY v.version DESC`,
       id,
     );
     return rows.map(versionViewOf);
@@ -457,9 +544,14 @@ export class Artifacts {
     const targetPath = join(targetDir, filename);
 
     await mkdir(stagingDir, { recursive: true });
-    await writeFile(partPath, input.bytes);
-    await mkdir(targetDir, { recursive: true });
-    await rename(partPath, targetPath);
+    try {
+      await writeFile(partPath, input.bytes);
+      await mkdir(targetDir, { recursive: true });
+      await rename(partPath, targetPath);
+    } catch (error) {
+      await rm(partPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
 
     const now = this.#now();
     try {
@@ -535,7 +627,21 @@ export class Artifacts {
         );
       });
     } catch (error) {
-      await rm(targetDir, { recursive: true, force: true });
+      if (existing === undefined) {
+        await rm(join(this.#dir, id), { recursive: true, force: true }).catch(
+          () => undefined,
+        );
+      } else {
+        await rm(targetDir, { recursive: true, force: true }).catch(
+          () => undefined,
+        );
+      }
+      if (isForeignKeyError(error)) {
+        throw new Refusal(
+          "not_found",
+          "referenced project, task, or conversation does not exist",
+        );
+      }
       throw error;
     }
 
@@ -556,7 +662,10 @@ export class Artifacts {
   async readFile(
     artifactId: string,
     version?: number,
-  ): Promise<{ version: ArtifactVersionView; path: string } | undefined> {
+  ): Promise<
+    | { kind: ArtifactKind; version: ArtifactVersionView; path: string }
+    | undefined
+  > {
     const id = this.#validateId(artifactId);
     const detail = this.get(id);
     if (detail === undefined) return undefined;
@@ -570,7 +679,7 @@ export class Artifacts {
       if (noneThere(error)) return undefined;
       throw whyNotRead(error);
     }
-    return { version: ver, path };
+    return { kind: detail.kind, version: ver, path };
   }
 
   async readBytes(
@@ -593,9 +702,72 @@ export class Artifacts {
     artifactId: string,
     version?: number,
   ): Promise<ArtifactReadTextResult> {
-    const { version: ver, bytes } = await this.readBytes(artifactId, version);
-    const binary = bytes.includes(0);
-    if (binary) {
+    const found = await this.readFile(artifactId, version);
+    if (found === undefined) {
+      throw new Refusal("not_found", `no such artifact version: ${artifactId}`);
+    }
+    const ver = found.version;
+    const maxProbe = MAX_TEXT_ARTIFACT_BYTES + 1;
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      handle = await open(found.path, "r");
+    } catch (error) {
+      throw whyNotRead(error);
+    }
+    let slice: Buffer;
+    let totalSize: number;
+    let isBinary = false;
+    try {
+      const info = await handle.stat();
+      totalSize = info.size;
+      const firstLen = Math.min(TEXT_NUL_PROBE_BYTES, totalSize);
+      const firstBuf = Buffer.alloc(firstLen);
+      let firstRead = 0;
+      while (firstRead < firstLen) {
+        const { bytesRead } = await handle.read(
+          firstBuf,
+          firstRead,
+          firstLen - firstRead,
+          firstRead,
+        );
+        if (bytesRead <= 0) break;
+        firstRead += bytesRead;
+      }
+      const head = firstBuf.subarray(0, firstRead);
+      if (head.includes(0)) {
+        isBinary = true;
+        slice = Buffer.alloc(0);
+      } else {
+        const targetLen = Math.min(maxProbe, totalSize);
+        if (targetLen <= firstRead) {
+          slice = head;
+        } else {
+          const full = Buffer.alloc(targetLen);
+          head.copy(full, 0);
+          let readTotal = firstRead;
+          while (readTotal < targetLen) {
+            const { bytesRead } = await handle.read(
+              full,
+              readTotal,
+              targetLen - readTotal,
+              readTotal,
+            );
+            if (bytesRead <= 0) break;
+            readTotal += bytesRead;
+          }
+          slice = full.subarray(0, readTotal);
+          if (slice.subarray(firstRead).includes(0)) {
+            isBinary = true;
+          }
+        }
+      }
+    } catch (error) {
+      throw whyNotRead(error);
+    } finally {
+      await handle.close();
+    }
+
+    if (isBinary) {
       return {
         artifactId: ver.artifactId,
         version: ver.version,
@@ -608,10 +780,12 @@ export class Artifacts {
         truncated: false,
       };
     }
-    const truncated = bytes.byteLength > MAX_TEXT_ARTIFACT_BYTES;
-    const slice = truncated
-      ? bytes.subarray(0, MAX_TEXT_ARTIFACT_BYTES)
-      : bytes;
+    const truncated =
+      slice.byteLength > MAX_TEXT_ARTIFACT_BYTES ||
+      totalSize > MAX_TEXT_ARTIFACT_BYTES;
+    const textBytes = truncated
+      ? trimIncompleteUtf8(slice.subarray(0, MAX_TEXT_ARTIFACT_BYTES))
+      : slice;
     return {
       artifactId: ver.artifactId,
       version: ver.version,
@@ -619,7 +793,7 @@ export class Artifacts {
       contentType: ver.contentType,
       size: ver.size,
       sha256: ver.sha256,
-      text: slice.toString("utf8"),
+      text: textBytes.toString("utf8"),
       binary: false,
       truncated,
     };
@@ -742,7 +916,12 @@ export class Artifacts {
       existing.id,
     );
     const updated = this.get(existing.id)!;
-    void this.#writeMetaSnapshot(updated).catch(() => undefined);
+    void this.#withLock(`write:${existing.id}`, async () => {
+      const latest = this.get(existing.id);
+      if (latest !== undefined) {
+        await this.#writeMetaSnapshot(latest);
+      }
+    }).catch(() => undefined);
     this.#emit({ artifactId: existing.id, kind: "updated" });
     return updated;
   }
@@ -752,7 +931,11 @@ export class Artifacts {
     version: number,
     actor: ArtifactActor,
     summary?: string,
-  ): Promise<{ artifact: ArtifactDetail; version: ArtifactVersionView }> {
+  ): Promise<{
+    artifact: ArtifactDetail;
+    version: ArtifactVersionView;
+    unchanged: boolean;
+  }> {
     const existing = this.get(artifactId);
     if (existing === undefined) {
       throw new Refusal("not_found", `no such artifact: ${artifactId}`);
@@ -771,7 +954,11 @@ export class Artifacts {
       taskId: existing.taskId,
       projectId: existing.projectId,
     });
-    return { artifact: result.artifact, version: result.version };
+    return {
+      artifact: result.artifact,
+      version: result.version,
+      unchanged: result.unchanged,
+    };
   }
 
   softDelete(artifactId: string): boolean {
@@ -846,12 +1033,19 @@ export class Artifacts {
     await mkdir(dir, { recursive: true });
     const target = this.#statePath(artifactId);
     const tmp = `${target}.${newId()}.tmp`;
-    await writeFile(tmp, json, "utf8");
-    await rename(tmp, target);
+    let renamed = false;
+    try {
+      await writeFile(tmp, json, "utf8");
+      await rename(tmp, target);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+      }
+    }
     this.#store.run(
-      "UPDATE artifact SET kv_bytes = ?, updated_at = ? WHERE id = ?",
+      "UPDATE artifact SET kv_bytes = ? WHERE id = ?",
       bytes,
-      this.#now(),
       artifactId,
     );
     this.#emit({ artifactId, kind: "kv" });
@@ -922,12 +1116,32 @@ export class Artifacts {
     });
   }
 
+  async kvClear(artifactId: string): Promise<ArtifactKvSetResult> {
+    const id = this.#validateId(artifactId);
+    return await this.#withLock(`kv:${id}`, async () => {
+      const existing = this.get(id);
+      if (existing === undefined) {
+        throw new Refusal("not_found", `no such artifact: ${artifactId}`);
+      }
+      const kvBytes = await this.#writeKvMap(id, {});
+      return { kvBytes };
+    });
+  }
+
   async #writeMetaSnapshot(detail: ArtifactDetail): Promise<void> {
     const dir = join(this.#dir, detail.id);
     await mkdir(dir, { recursive: true });
     const tmp = `${this.#metaPath(detail.id)}.${newId()}.tmp`;
-    await writeFile(tmp, `${JSON.stringify(detail, null, 2)}\n`, "utf8");
-    await rename(tmp, this.#metaPath(detail.id));
+    let renamed = false;
+    try {
+      await writeFile(tmp, `${JSON.stringify(detail, null, 2)}\n`, "utf8");
+      await rename(tmp, this.#metaPath(detail.id));
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+      }
+    }
   }
 
   /** Remove stale staging files and soft-deleted artifacts past retention. */
@@ -944,9 +1158,17 @@ export class Artifacts {
       deletedCut,
     );
     for (const row of expired) {
-      this.#store.run("DELETE FROM artifact WHERE id = ?", row.id);
-      await rm(join(this.#dir, row.id), { recursive: true, force: true });
-      cleaned += 1;
+      await this.#withLock(`write:${row.id}`, async () => {
+        const { changes } = this.#store.run(
+          "DELETE FROM artifact WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at < ?",
+          row.id,
+          deletedCut,
+        );
+        if (changes > 0) {
+          await rm(join(this.#dir, row.id), { recursive: true, force: true });
+          cleaned += 1;
+        }
+      });
     }
 
     let staged: string[] = [];

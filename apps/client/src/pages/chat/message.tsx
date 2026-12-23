@@ -1,6 +1,8 @@
 import { ActionItem, ActionMenu } from "../../ui";
 import { ForkReply } from "./native-actions";
 import type {
+  ArtifactDetail,
+  ArtifactSummary,
   AttachmentView,
   BoardTaskView,
   CaptainOperationView,
@@ -30,6 +32,7 @@ import {
   messageArtifactsOf,
   runBlocks,
   runFromOf,
+  stateTargets,
   type MessageArtifactRef,
 } from "@yuki/client-contracts";
 import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
@@ -79,7 +82,7 @@ import {
 import { uiText } from "../../i18n";
 import { clock, follow, useHost } from "../../services/host";
 import { PictureModes } from "../../services/picture-mode";
-import { problemReason } from "../../services/problem-text";
+import { problemReason, problemText } from "../../services/problem-text";
 import { Card, Disclosure, Popover, WarningLine } from "../../ui";
 import { subtasksOf, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
@@ -1067,6 +1070,68 @@ export function Message(props: {
       return widget ? [widget] : [];
     });
   const artifacts = (): MessageArtifactRef[] => messageArtifactsOf(item().data);
+  const liveArtifacts = () =>
+    host.section<ArtifactSummary[]>("artifacts", "list");
+  const isArtifactDeleted = (artifactId: string): boolean => {
+    const subscribedMeta = host.section<ArtifactDetail | null>(
+      stateTargets.artifact(artifactId),
+      "meta",
+    );
+    if (subscribedMeta === null) return true;
+    if (subscribedMeta !== undefined && subscribedMeta.archivedAt !== null) {
+      return true;
+    }
+    const liveList = liveArtifacts();
+    if (liveList !== undefined && liveList.length < 200) {
+      return !liveList.some(
+        (entry) => entry.id === artifactId && entry.archivedAt === null,
+      );
+    }
+    return false;
+  };
+  const savingMessageArtifact = signal(false);
+  async function saveReplyAsArtifact() {
+    const text = answer()?.trim();
+    if (
+      savingMessageArtifact() ||
+      !text ||
+      !host.can("artifacts.createFromMessage")
+    ) {
+      return;
+    }
+    savingMessageArtifact.set(true);
+    try {
+      const result = await host.call("artifacts", "createFromMessage", {
+        conversationId: item().conversationId,
+        messageId: item().id,
+        content: text,
+      });
+      showToast({
+        title: uiText("artifactSavedFromWidget"),
+        action: props.onOpenArtifact
+          ? {
+              label: uiText("artifactOpen"),
+              onPress: () =>
+                props.onOpenArtifact?.({
+                  artifactId: result.artifact.id,
+                  title: result.artifact.title,
+                  kind: result.artifact.kind,
+                  version: result.version.version,
+                  mode: "preview",
+                }),
+            }
+          : undefined,
+      });
+    } catch (error) {
+      showToast({
+        title: uiText("artifactSaveFailed"),
+        body: problemText(error),
+        tone: "red",
+      });
+    } finally {
+      savingMessageArtifact.set(false);
+    }
+  }
   const streamingArtifacts = (): MessageArtifactRef[] =>
     content()
       .steps.filter(
@@ -2029,6 +2094,30 @@ export function Message(props: {
                 })
               }
             />
+            <If
+              when={
+                !props.readOnly &&
+                item().author === "agent" &&
+                item().status === "done" &&
+                Boolean(answer()?.trim()) &&
+                host.can("artifacts.createFromMessage")
+              }
+            >
+              <Button
+                label={uiText("artifactSaveMessage")}
+                icon="artifact"
+                iconOnly
+                iconTestID={`save-message-artifact-${item().id}`}
+                tooltip={uiText("artifactSaveMessage")}
+                tone="ghost"
+                size={control.sm}
+                iconSize={icon.sm}
+                labelTone="muted"
+                busy={savingMessageArtifact()}
+                disabled={savingMessageArtifact()}
+                onPress={() => void saveReplyAsArtifact()}
+              />
+            </If>
             <If when={Boolean(props.onOpenFileInCenter)}>
               {() => {
                 const refs = () =>
@@ -2171,7 +2260,11 @@ export function Message(props: {
           key={(entry) => `${entry.artifactId}:${entry.version}`}
         >
           {(entry) => (
-            <ArtifactCard artifact={entry()} onOpen={props.onOpenArtifact} />
+            <ArtifactCard
+              artifact={entry()}
+              deleted={isArtifactDeleted(entry().artifactId)}
+              onOpen={props.onOpenArtifact}
+            />
           )}
         </Each>
         <If when={asked()}>

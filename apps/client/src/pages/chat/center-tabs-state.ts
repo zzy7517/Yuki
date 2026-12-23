@@ -96,7 +96,6 @@ export interface CenterArtifactTab {
   title: string;
   artifactKind?: ArtifactKind | undefined;
   jumpSeq: number;
-  line?: number | undefined;
 }
 
 export type CenterTab =
@@ -501,12 +500,11 @@ export function upsertArtifactTab(
       ...existing,
       ...(input.title ? { title: input.title } : {}),
       ...(input.kind ? { artifactKind: input.kind } : {}),
-      ...(input.version !== undefined ? { version: input.version } : {}),
+      ...("version" in input ? { version: input.version } : {}),
       ...(input.mode !== undefined ? { mode: input.mode } : {}),
       ...(input.diffFromVersion !== undefined
         ? { diffFromVersion: input.diffFromVersion }
         : {}),
-      ...(input.line !== undefined ? { line: input.line } : {}),
       jumpSeq: existing.jumpSeq + 1,
     };
     return {
@@ -526,7 +524,6 @@ export function upsertArtifactTab(
       : {}),
     title: input.title?.trim() || input.artifactId,
     ...(input.kind ? { artifactKind: input.kind } : {}),
-    ...(input.line !== undefined ? { line: input.line } : {}),
     jumpSeq: 1,
   };
   return { tabs: [...tabs, next], activeId: id, existed: false };

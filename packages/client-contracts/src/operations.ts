@@ -105,6 +105,7 @@ export const OPERATION_ACTIONS = {
     "kvGet",
     "kvSet",
     "kvDelete",
+    "kvClear",
     "kvList",
   ],
   attachments: ["readChunk"],

@@ -6,6 +6,8 @@
 import {
   isArtifactKind,
   isShowWidgetTool,
+  MAX_BINARY_ARTIFACT_BYTES,
+  MAX_TEXT_ARTIFACT_BYTES,
   messageArtifactsOf,
   type AgentMessage,
   type ArtifactActor,
@@ -16,6 +18,7 @@ import {
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
+import { fileSize } from "../attachments";
 import type {
   Conversations,
   MessageRecord,
@@ -126,24 +129,32 @@ function extractWidgetFromSessionTranscript(
   taskId: string | undefined,
   blockId: string,
 ): { code?: string; title?: string } {
+  const escapedBlockId = blockId.replace(/[\\%_]/g, "\\$&");
+  const pattern = `%${escapedBlockId}%`;
   const rows =
     taskId !== undefined
       ? store.all<{ message: string }>(
           `SELECT e.message
              FROM session_entry e
              JOIN session s ON s.id = e.session_id
-            WHERE s.conversation_id = ? OR s.task_id = ?
-            ORDER BY e.rowid DESC`,
+            WHERE (s.conversation_id = ? OR s.task_id = ?)
+              AND e.message LIKE ? ESCAPE '\\'
+            ORDER BY e.rowid DESC
+            LIMIT 50`,
           conversationId,
           taskId,
+          pattern,
         )
       : store.all<{ message: string }>(
           `SELECT e.message
              FROM session_entry e
              JOIN session s ON s.id = e.session_id
             WHERE s.conversation_id = ?
-            ORDER BY e.rowid DESC`,
+              AND e.message LIKE ? ESCAPE '\\'
+            ORDER BY e.rowid DESC
+            LIMIT 50`,
           conversationId,
+          pattern,
         );
 
   let foundCode: string | undefined;
@@ -251,13 +262,24 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
   const { wire, store, artifacts } = deps;
   const now = deps.now ?? Date.now;
 
-  /** Per-artifact sliding-window timestamps for `kvSet`/`kvDelete` rate limiting. */
+  /** Per-artifact sliding-window timestamps for `kvSet`/`kvDelete`/`kvClear` rate limiting. */
   const kvWrites = new Map<string, number[]>();
   const checkKvRate = (artifactId: string): void => {
     const t = now();
     const cut = t - KV_RATE_WINDOW_MS;
+    for (const [id, timestamps] of kvWrites) {
+      if (id === artifactId) continue;
+      if (
+        timestamps.length === 0 ||
+        timestamps[timestamps.length - 1]! <= cut
+      ) {
+        kvWrites.delete(id);
+      }
+    }
     const recent = (kvWrites.get(artifactId) ?? []).filter((ts) => ts > cut);
     if (recent.length >= KV_RATE_LIMIT_PER_SEC) {
+      if (recent.length === 0) kvWrites.delete(artifactId);
+      else kvWrites.set(artifactId, recent);
       throw new Refusal(
         "rate_limited",
         "too many artifact state writes; try again shortly",
@@ -307,6 +329,13 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       { eager: true },
     ),
     artifacts.onChange(({ artifactId, kind }) => {
+      if (kind === "kv") {
+        wire.pushNow(`artifacts.${artifactId}`);
+        return;
+      }
+      if (kind === "deleted") {
+        kvWrites.delete(artifactId);
+      }
       if (kind === "created" || kind === "restored") {
         showArtifact(artifactId);
       }
@@ -320,6 +349,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     () => {
       for (const off of shown.values()) off();
       shown.clear();
+      kvWrites.clear();
     },
 
     op(wire, "artifacts", "list", (args): ArtifactResults["list"] => {
@@ -417,6 +447,30 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
             throw new Refusal("bad_kind", `unknown artifact kind: ${rawKind}`);
           }
           kind = rawKind;
+        }
+        const maxBytes =
+          kind !== undefined &&
+          (kind === "markdown" ||
+            kind === "html" ||
+            kind === "mermaid" ||
+            kind === "svg")
+            ? MAX_TEXT_ARTIFACT_BYTES
+            : MAX_BINARY_ARTIFACT_BYTES;
+        if (contentBase64 !== undefined) {
+          const maxBase64Len = Math.ceil(maxBytes / 3) * 4 + 4;
+          if (contentBase64.length > maxBase64Len) {
+            throw new Refusal(
+              "artifact_too_large",
+              `artifact exceeds maximum size (${fileSize(maxBytes)})`,
+              { limit: maxBytes },
+            );
+          }
+        } else if (Buffer.byteLength(content!, "utf8") > maxBytes) {
+          throw new Refusal(
+            "artifact_too_large",
+            `artifact exceeds maximum size (${fileSize(maxBytes)})`,
+            { limit: maxBytes },
+          );
         }
         const bytes =
           contentBase64 !== undefined
@@ -679,7 +733,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
           USER_ACTOR,
           args.optionalString("summary"),
         );
-        if (result.artifact.taskId !== null) {
+        if (!result.unchanged && result.artifact.taskId !== null) {
           deps.recordTaskArtifact?.(result.artifact.taskId, USER_ACTOR, {
             artifactId: result.artifact.id,
             title: result.artifact.title,
@@ -688,7 +742,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
             summary: result.version.summary,
           });
         }
-        return result;
+        return { artifact: result.artifact, version: result.version };
       },
     ),
 
@@ -715,11 +769,20 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         const target = parseWorkspaceTarget(
           args.raw("target") as WorkspaceTarget,
         );
+        let owner = target.owner;
+        let directoryId = target.directoryId;
+        if (typeof owner !== "string") {
+          const conv = deps.conversations.get(owner.conversationId);
+          if (conv !== undefined) {
+            const linkedTaskId = conv.taskId ?? conv.workspaceTaskId;
+            if (linkedTaskId !== undefined) {
+              owner = linkedTaskId;
+              directoryId = directoryId ?? conv.workspaceDirectoryId;
+            }
+          }
+        }
         const { bytes } = await artifacts.readBytes(artifactId, version);
-        const checkout = await deps.workspaceWhere(
-          target.owner,
-          target.directoryId,
-        );
+        const checkout = await deps.workspaceWhere(owner, directoryId);
         if (checkout.local) {
           return await writeLocalArtifact(
             checkout.path,
@@ -788,6 +851,17 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
         return await artifacts.kvDelete(artifactId, args.string("key"));
+      },
+    ),
+
+    op(
+      wire,
+      "artifacts",
+      "kvClear",
+      async (args): Promise<ArtifactResults["kvClear"]> => {
+        const artifactId = args.string("artifactId");
+        checkKvRate(artifactId);
+        return await artifacts.kvClear(artifactId);
       },
     ),
 

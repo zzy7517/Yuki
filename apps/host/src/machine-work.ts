@@ -19,7 +19,8 @@ import type {
 } from "@yuki/remote/protocol";
 import {
   pullLocalArtifactChunk,
-  writeLocalArtifact,
+  readLocalArtifact,
+  writeLocalArtifactBase64,
 } from "./artifacts/workspace-io";
 import {
   workspaceFile,
@@ -107,6 +108,7 @@ export interface Machine {
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined>;
+  artifactReadLocal?(root: string, path: string): Promise<Buffer>;
   artifactPullChunk?(
     req: ArtifactPullChunkRequest,
     timeoutMs?: number,
@@ -238,14 +240,9 @@ function here(deps: MachineDeps): Machine {
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
+    artifactReadLocal: (root, relPath) => readLocalArtifact(root, relPath),
     artifactPullChunk: (req) => pullLocalArtifactChunk(req),
-    artifactWriteWorkspace: (req) =>
-      writeLocalArtifact(
-        req.root,
-        req.path,
-        Buffer.from(req.dataBase64, "base64"),
-        req.overwrite === true,
-      ),
+    artifactWriteWorkspace: (req) => writeLocalArtifactBase64(req),
     files: (path, limit, confined) =>
       walkProjectFiles(
         confined ? workspaceFilesFs : nodeProjectFilesFs,
