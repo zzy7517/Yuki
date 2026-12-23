@@ -4441,12 +4441,15 @@ describe("the host's tools", () => {
         "finish_task",
         "get_task",
         "list_agents",
+        "list_artifacts",
         "list_host_runtimes",
         "list_projects",
         "list_tasks",
         "message_worker",
+        "read_artifact",
         "report_to_leader",
         "update_task",
+        "write_artifact",
       ]);
       expect(said.slice(1)).toEqual([
         {
@@ -4564,12 +4567,15 @@ describe("the host's tools", () => {
         "get_task",
         "inbox_unread",
         "list_agents",
+        "list_artifacts",
         "list_host_runtimes",
         "list_inbox",
         "list_projects",
         "list_tasks",
         "mark_inbox_read",
+        "read_artifact",
         "request_agent",
+        "write_artifact",
       ]);
       expect(world.timeline(conversation.id).at(-1)!.text).toBe("Hello.");
     } finally {

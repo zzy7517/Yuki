@@ -68,9 +68,10 @@ const collapseButtonRightInset = -(control.md - icon.md) / 2;
  */
 const chatListLeast = space[32] + space[48] * 2 + space[24];
 
-/** Desktop sidebar keeps Projects and Inbox above the always-visible chat list (ADR-0006). */
+/** Desktop sidebar keeps Projects, Artifacts, Schedules, and Inbox above the chat list (ADR-0006). */
 const desktopSections: Destination[] = [
   ["projects", "projects", "folder"],
+  ["artifacts", "artifacts", "artifact"],
   ["schedules", "schedules", "routines"],
   ["pending", "pending", "bell"],
 ];
@@ -294,6 +295,7 @@ export function DesktopSidebar(
     desktopSections.filter(
       ([page]) =>
         (page === "projects" && features.projects()) ||
+        (page === "artifacts" && features.artifacts()) ||
         (page === "schedules" && features.schedules()) ||
         (page === "pending" && features.pending()),
     );

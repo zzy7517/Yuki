@@ -59,6 +59,7 @@ import { CenterAddMenu } from "./center-add-menu";
 import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
 import { createCenterTabsController, MAIN_TAB_ID } from "./center-tabs-state";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import {
   ChatFiles,
   leaderDirectories,
@@ -219,6 +220,8 @@ export function Conversation(props: {
   onOpenSubagent?:
     | ((child: NativeChildView, sessionId: string) => void)
     | undefined;
+  /** Opens a persistent artifact in a central tab (delegated from parent task/layout when present). */
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   questionRuns?: readonly { sessionId: string | null }[];
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
@@ -275,7 +278,22 @@ export function Conversation(props: {
     JSON.stringify([hostIdentity(host.address()), "chat", props.id]),
   );
   const ownCenterEnabled = () =>
-    !props.centerTabBar && !props.embedded && canBrowse();
+    !props.centerTabBar &&
+    !props.embedded &&
+    (canBrowse() || host.can("artifacts.list"));
+  const openArtifact = (): ((input: OpenArtifactInput) => void) | undefined => {
+    if (props.onOpenArtifact) return props.onOpenArtifact;
+    if (ownCenterEnabled() && host.can("artifacts.list")) {
+      return (input) => {
+        ownCenter.openArtifact(input);
+        if (props.layout !== "desktop") {
+          drawer.set(false);
+          workspace.set(false);
+        }
+      };
+    }
+    return undefined;
+  };
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
   const member = signal<{ id: string; session: string }>();
@@ -857,6 +875,7 @@ export function Conversation(props: {
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
         onCloseDrawer={() => drawer.set(false)}
+        onOpenArtifact={openArtifact()}
       />
     );
   }
@@ -1039,7 +1058,7 @@ export function Conversation(props: {
                 </Label>
               </If>
               {tools()}
-              <If when={ownCenterEnabled()}>
+              <If when={ownCenterEnabled() && canBrowse()}>
                 <CenterAddMenu
                   controller={ownCenter}
                   target={ownCenterTarget}
@@ -1096,6 +1115,12 @@ export function Conversation(props: {
               controller={ownCenter}
               onOpenFile={links.open}
               onOpenFileInCenter={ownOpenFileInCenter}
+              conversationId={props.id}
+              taskId={props.taskId}
+              workspaceTarget={ownCenterTarget}
+              onArtifactDraftPrompt={(draftText) =>
+                widgetDraft.set({ conversationId: props.id, text: draftText })
+              }
             />
           </If>
           <View
@@ -1321,6 +1346,7 @@ export function Conversation(props: {
                   onWidgetDraft={(conversationId, text) =>
                     widgetDraft.set({ conversationId, text })
                   }
+                  onOpenArtifact={openArtifact()}
                   onQuote={(conversationId, text) =>
                     quote.set({ conversationId, text })
                   }

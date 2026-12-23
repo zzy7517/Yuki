@@ -488,6 +488,55 @@ export interface Methods {
     },
     never
   >;
+  /** Safely pull one bounded chunk of a workspace file for host artifact ingestion. */
+  readonly "artifact.pullChunk": Method<
+    ArtifactPullChunkRequest,
+    ArtifactPullChunkReply,
+    typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
+  >;
+  /** Safely write an exported artifact into a workspace path (atomic rename, symlink rejection). */
+  readonly "artifact.writeWorkspace": Method<
+    ArtifactWriteWorkspaceRequest,
+    ArtifactWriteWorkspaceReply,
+    typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
+  >;
+}
+
+/** Stat identity snapshot carried across `artifact.pullChunk` calls to detect mid-read changes. */
+export interface ArtifactFileStat {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+export type ArtifactPullChunkRequest = {
+  readonly root: string;
+  readonly path: string;
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly expectedStat?: ArtifactFileStat;
+};
+
+export interface ArtifactPullChunkReply {
+  readonly dataBase64: string;
+  readonly offset: number;
+  readonly nextOffset: number;
+  readonly size: number;
+  readonly done: boolean;
+  readonly stat: ArtifactFileStat;
+}
+
+export type ArtifactWriteWorkspaceRequest = {
+  readonly root: string;
+  readonly path: string;
+  readonly dataBase64: string;
+  readonly overwrite?: boolean;
+};
+
+export interface ArtifactWriteWorkspaceReply {
+  readonly path: string;
+  readonly size: number;
 }
 
 /** A method of the protocol: one of the names in `Methods`. */

@@ -56,6 +56,8 @@ import { ProjectSkills } from "./project-skills";
 import { LayerPanel } from "../settings/layerfs-panel";
 import { ToggleSwitch } from "../../ui/selection-controls";
 import { CollaborationList } from "../chat/agent-request";
+import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
+import { ArtifactViewer } from "../chat/center-artifact-tab";
 import {
   hasProjectChats,
   singleLeader,
@@ -295,9 +297,11 @@ export function ProjectDetail(props: {
       : props.project.directories?.length !== 0;
   const withGroups = () =>
     hasDirectory() && host.can("conversations.create") && runsThere();
-  const tab = signal<"overview" | "tasks" | "groups">(
+  const hasArtifacts = () => host.can("artifacts.list");
+  const tab = signal<"overview" | "tasks" | "groups" | "artifacts">(
     props.layout === "phone" ? "overview" : "tasks",
   );
+  const openedArtifactId = signal<string | undefined>(undefined);
   /** The rail stands beside the tasks instead of a tab of its own, so a wide page has no
    * Overview tab; a phone, which has no room for the rail, keeps it as one. */
   const railBeside = () => props.layout !== "phone";
@@ -353,8 +357,9 @@ export function ProjectDetail(props: {
       count: onTheBoard().filter((task) => task.status === status).length,
     })).filter((entry) => entry.count > 0 || counted.includes(entry.status));
   /** The tabs: back to the Overview, the task open in the other one goes with it. */
-  const changeTab = (value: "overview" | "tasks" | "groups") => {
+  const changeTab = (value: "overview" | "tasks" | "groups" | "artifacts") => {
     if (value !== "tasks") props.onLeaveTasks();
+    if (value !== "artifacts") openedArtifactId.set(undefined);
     tab.set(value);
   };
   /** Off the page, to the list: the task open in it closes, and the related ones under it. */
@@ -465,7 +470,9 @@ export function ProjectDetail(props: {
           : "overview"
         : tab() === "groups" && !withGroups()
           ? "overview"
-          : tab();
+          : tab() === "artifacts" && !hasArtifacts()
+            ? "overview"
+            : tab();
   const tabs = () => [
     ...(railBeside()
       ? []
@@ -485,6 +492,14 @@ export function ProjectDetail(props: {
             value: "groups" as const,
             label: uiText("projectTabGroups"),
             count: groups().length,
+          },
+        ]
+      : []),
+    ...(hasArtifacts()
+      ? [
+          {
+            value: "artifacts" as const,
+            label: uiText("artifacts"),
           },
         ]
       : []),
@@ -1062,9 +1077,54 @@ export function ProjectDetail(props: {
               <If
                 when={shown() === "groups" && withGroups()}
                 else={
-                  /* The rail is the overview's place beside the tasks; a page that has no
-                     column of its own draws it as its one tab. */
-                  <If when={!railBeside()}>{overview(false)}</If>
+                  <If
+                    when={shown() === "artifacts" && hasArtifacts()}
+                    else={
+                      /* The rail is the overview's place beside the tasks; a page that has no
+                         column of its own draws it as its one tab. */
+                      <If when={!railBeside()}>{overview(false)}</If>
+                    }
+                  >
+                    <If
+                      when={openedArtifactId()}
+                      else={
+                        <ArtifactListPanel
+                          projectId={project().id}
+                          onOpen={(input) =>
+                            openedArtifactId.set(input.artifactId)
+                          }
+                        />
+                      }
+                    >
+                      {(artId) => (
+                        <View style={{ ...grow, minHeight: 0 }}>
+                          <View
+                            style={{
+                              ...row,
+                              alignItems: "center",
+                              paddingHorizontal: space[12],
+                              paddingVertical: space[4],
+                              borderBottomWidth: border.hair,
+                              borderColor: c().border,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <Button
+                              label={uiText("back")}
+                              icon="back"
+                              tone="ghost"
+                              size={control.sm}
+                              onPress={() => openedArtifactId.set(undefined)}
+                            />
+                          </View>
+                          <ArtifactViewer
+                            artifactId={artId()}
+                            onDeleted={() => openedArtifactId.set(undefined)}
+                          />
+                        </View>
+                      )}
+                    </If>
+                  </If>
                 }
               >
                 <ProjectGroups

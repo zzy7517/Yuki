@@ -23,6 +23,7 @@ import type {
   LayerAction,
   MachineView,
   MemberView,
+  MessageArtifactCitation,
   PlaceListing,
   PlaceRef,
   PlaceResolved,
@@ -56,6 +57,8 @@ import {
 import { PlaceError } from "@yuki/places";
 import { basename, dirname, join } from "node:path";
 import { Agents, scopedModel, type AgentSnapshot } from "./agents";
+import { Artifacts } from "./artifacts";
+import { registerArtifactsWire } from "./artifacts/wire";
 import { attachmentBytes, Attachments } from "./attachments";
 import type { Args } from "./wire";
 import {
@@ -224,6 +227,8 @@ export interface Product {
   engine: Engine;
   /** The files messages and comments carry: its rows, its directory, and what readers are told. */
   attachments: Attachments;
+  /** Persistent versioned artifacts store (`~/.yuki/artifacts/`). */
+  artifacts: Artifacts;
   views: Views;
   places: Places;
   /** The sessions the replies and the runs work in. */
@@ -523,6 +528,24 @@ export function registerProduct(deps: ProductDeps): Product {
       }
     },
   });
+  const artifacts = new Artifacts(store, {
+    dir: join(deps.dataDir, "artifacts"),
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
+  const pushArtifactToRemote = async (
+    machineId: string,
+    cacheFilename: string,
+    bytes: Buffer,
+  ): Promise<string | undefined> => {
+    try {
+      const link = ssh.linkOf(machineId);
+      if (link === undefined) return undefined;
+      const remote = `"$HOME"/.yuki-remote/artifacts-cache/${shellQuote(cacheFilename)}`;
+      return await link.putFile(remote, bytes);
+    } catch {
+      return undefined;
+    }
+  };
   let deliver:
     | ((
         reply: import("./conversations/store").MessageRecord,
@@ -559,6 +582,8 @@ export function registerProduct(deps: ProductDeps): Product {
     projects,
     sessions,
     attachments,
+    artifacts,
+    pushArtifactToRemote,
     warn: deps.warn,
     label: labelOf,
     elsewhere: machineNamed,
@@ -870,6 +895,9 @@ export function registerProduct(deps: ProductDeps): Product {
     wire,
     agents,
     attachments,
+    artifacts,
+    pushArtifactToRemote,
+    conversationChanged: (id) => moved([id]),
     projects,
     machineOf,
     conversations: engine.conversations,
@@ -2009,6 +2037,45 @@ export function registerProduct(deps: ProductDeps): Product {
         mode,
       });
     const blocks = args.raw("blocks");
+    const rawArtifactRefs = args.extra("artifactRefs");
+    let artifactRefs: MessageArtifactCitation[] | undefined;
+    if (rawArtifactRefs !== undefined) {
+      if (!Array.isArray(rawArtifactRefs))
+        throw new Refusal("bad_args", "artifactRefs must be a list");
+      artifactRefs = [];
+      for (const item of rawArtifactRefs) {
+        if (typeof item !== "object" || item === null)
+          throw new Refusal("bad_args", "each artifactRef must be an object");
+        const rec = item as Record<string, unknown>;
+        const artifactId =
+          typeof rec.artifactId === "string" ? rec.artifactId.trim() : "";
+        if (artifactId === "")
+          throw new Refusal("bad_args", "artifactRef needs artifactId");
+        const found = artifacts.get(artifactId);
+        const rawVer = rec.version;
+        if (
+          rawVer !== undefined &&
+          (typeof rawVer !== "number" ||
+            !Number.isInteger(rawVer) ||
+            rawVer < 1)
+        )
+          throw new Refusal(
+            "bad_args",
+            "artifactRef.version must be a positive integer",
+          );
+        const title =
+          typeof rec.title === "string" && rec.title.trim() !== ""
+            ? rec.title.trim()
+            : found?.title;
+        const version =
+          typeof rawVer === "number" ? rawVer : found?.currentVersion;
+        artifactRefs.push({
+          artifactId,
+          ...(title !== undefined ? { title } : {}),
+          ...(version !== undefined ? { version } : {}),
+        });
+      }
+    }
     const targetId = args.string("conversationId");
     const initial = drafts.get(targetId);
     const conv = initial?.chat ?? engine.conversations.get(targetId);
@@ -2043,6 +2110,9 @@ export function registerProduct(deps: ProductDeps): Product {
           ? (blocks as [number, number][])
           : undefined,
         attachments: args.strings("attachments"),
+        ...(artifactRefs !== undefined && artifactRefs.length > 0
+          ? { artifactRefs }
+          : {}),
       },
       pending,
     );
@@ -3757,6 +3827,24 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks.register(),
     ssh.register(),
     schedules.register(),
+    registerArtifactsWire({
+      wire,
+      store,
+      artifacts,
+      conversations: engine.conversations,
+      timeline: engine.timeline,
+      projects,
+      workspaceWhere: (owner, directoryId) =>
+        tasks.workspaceWhere(owner, directoryId),
+      recordTaskArtifact: (taskId, actor, entry) =>
+        tasks.board.recordArtifact(taskId, actor, entry),
+      conversationChanged: (id) => moved([id]),
+      taskChanged: (taskId) => {
+        wire.pushNow(`tasks.${taskId}`);
+        wire.push("tasks");
+      },
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    }),
   );
   // A task that moved says so on its project too: how many of them are done, and when one last
   // changed. The list is read again and sent only if that changed it. And on the agents: a run
@@ -3803,6 +3891,7 @@ export function registerProduct(deps: ProductDeps): Product {
   return {
     engine,
     attachments,
+    artifacts,
     views,
     places,
     sessions,

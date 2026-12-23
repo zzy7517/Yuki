@@ -1,5 +1,6 @@
 import type { JSX } from "nsh";
 import type { Layout } from "../../components";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import { uiText } from "../../i18n";
 import { Conversation } from "../chat/conversation";
 import { TaskChatLayout } from "./task-chat-layout";
@@ -17,6 +18,8 @@ interface TaskDetailProps {
   onTask: (id: string) => void;
   /** In the chat's side panel: under its tabs, its own top bar, a way back to the tabs. */
   docked?: boolean;
+  /** Optional parent opener used when docked inside another view without its own center strip. */
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
 }
 
 /** Use the same page from the board, a report, the inbox or a docked task.
@@ -54,6 +57,7 @@ export function TaskDetail(props: TaskDetailProps) {
               onBack={props.onClose}
               unread={props.unread}
               docked={props.docked}
+              onOpenArtifact={props.onOpenArtifact}
             >
               {(header, open, center) => (
                 <>
@@ -90,6 +94,7 @@ export function TaskDetail(props: TaskDetailProps) {
                                 }
                                 fileOpener={open}
                                 fileOpenerInCenter={center.openFileInCenter}
+                                onOpenArtifact={center.openArtifact}
                                 onTask={props.onTask}
                                 onTaskPage={props.onTask}
                                 onRelatedTask={props.onTask}
@@ -104,6 +109,9 @@ export function TaskDetail(props: TaskDetailProps) {
                     fileOpener={open}
                     fileOpenerInCenter={center?.openFileInCenter}
                     onOpenSubagent={center?.openSubagent}
+                    onOpenArtifact={
+                      center?.openArtifact ?? props.onOpenArtifact
+                    }
                     access={state.access()}
                     taskModel={state.task()?.modelOverride}
                     focusComposer={props.layout === "desktop" && !props.docked}

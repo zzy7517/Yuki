@@ -2,6 +2,7 @@ import type { NativeChildView, WorkspaceTarget } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import { cleanup, computed, signal, View } from "nsh";
 import { paneLimits } from "../../app/pane-width";
 import { workspacesOf } from "../../services/bindings";
@@ -49,6 +50,7 @@ export interface TaskCenterSlot {
   hasTabs: () => boolean;
   openFileInCenter: () => OpenReference | undefined;
   openSubagent: (child: NativeChildView, sessionId: string) => void;
+  openArtifact: ((input: OpenArtifactInput) => void) | undefined;
 }
 
 /** Keyed by conversation so a different task starts with its own workspace and panel state. */
@@ -57,6 +59,7 @@ export function TaskChatLayout(props: {
   state: TaskDetailState;
   layout: Layout;
   docked?: boolean;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   onBack: () => void;
   unread?: (() => JSX.Element) | undefined;
   children: (
@@ -99,7 +102,9 @@ export function TaskChatLayout(props: {
       });
   });
   const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
-  const workspaceShown = () => workspaceOpen() && canBrowse();
+  const hasArtifacts = () => !props.docked && host.can("artifacts.list");
+  const canDock = () => canBrowse() || hasArtifacts();
+  const workspaceShown = () => workspaceOpen() && canDock();
   const links = createWorkspaceLinks(canBrowse, () =>
     workspaceChosen.set(true),
   );
@@ -301,6 +306,8 @@ export function TaskChatLayout(props: {
                       return entry && rootPath(entry);
                     }}
                   />
+                </If>
+                <If when={canDock()}>
                   <Button
                     label={uiText("workspacePanel")}
                     tooltip={uiText("workspacePanel")}
@@ -349,6 +356,15 @@ export function TaskChatLayout(props: {
     </View>
   );
 
+  const openArtifactInCenter = (input: OpenArtifactInput) => {
+    if (props.docked) {
+      props.onOpenArtifact?.(input);
+      return;
+    }
+    centerController.openArtifact(input);
+    if (props.layout !== "desktop") workspaceChosen.set(false);
+  };
+
   const centerSlot: TaskCenterSlot | undefined = props.docked
     ? undefined
     : {
@@ -366,6 +382,9 @@ export function TaskChatLayout(props: {
             renderSession={renderSession}
             onOpenFile={links.open}
             onOpenFileInCenter={openFileInCenter}
+            taskId={props.id}
+            conversationId={state.task()?.executionConversationId ?? undefined}
+            workspaceTarget={() => selected()?.target}
           />
         ),
         hasTabs: () => centerController.tabs().length > 0,
@@ -380,6 +399,9 @@ export function TaskChatLayout(props: {
             conversationId: state.task()?.executionConversationId ?? undefined,
           });
         },
+        openArtifact: host.can("artifacts.list")
+          ? openArtifactInCenter
+          : undefined,
       };
 
   return (
@@ -422,6 +444,7 @@ export function TaskChatLayout(props: {
               centerController.openChanges(input);
               if (props.layout !== "desktop") workspaceChosen.set(false);
             },
+            openArtifact: openArtifactInCenter,
           }}
           close={() => workspaceChosen.set(false)}
         />

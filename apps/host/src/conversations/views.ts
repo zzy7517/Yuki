@@ -54,6 +54,8 @@ function foldTaskProcess(row: MessageView) {
         "query",
         "glob",
         "url",
+        "title",
+        "artifact_id",
       ]) {
         if (typeof input?.[key] === "string")
           label[key] = input[key].slice(0, 120);

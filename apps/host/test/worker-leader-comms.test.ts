@@ -139,7 +139,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       }
 
       // Reviewer private turn
-      if (names.length === 2 && names.includes("comment_task")) {
+      if (!names.includes("draft_task") && names.includes("comment_task")) {
         toolSnapshots.reviewer = names;
         await tools.call("comment_task", { body: "Reviewed." });
         said.say("Reviewed.");
@@ -228,7 +228,13 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       await world.follow(`tasks.${reviewTask.id}`);
       await waitRun(world, reviewTask.id, "completed", 0);
       await waitRun(world, reviewTask.id, "completed", 1);
-      expect(toolSnapshots.reviewer).toEqual(["comment_task", "get_task"]);
+      expect(toolSnapshots.reviewer).toEqual([
+        "comment_task",
+        "get_task",
+        "list_artifacts",
+        "read_artifact",
+        "write_artifact",
+      ]);
       expect(toolSnapshots.reviewer).not.toContain("report_to_leader");
       expect(toolSnapshots.reviewer).not.toContain("ask_leader");
 

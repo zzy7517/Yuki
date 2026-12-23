@@ -25,6 +25,7 @@ import {
   WindowChrome,
 } from "../../ui/desktop-frame";
 import type { CenterOpenActions } from "./center-tabs-state";
+import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { WorkspacePanel } from "./workspace-panel";
 import { inWorkspace, type FileReference } from "./workspace-links";
 import { baseName } from "./workspace-tree";
@@ -179,7 +180,24 @@ function Projects(props: DockProps) {
   return (
     <>
       <If when={!id()}>
-        <Label style={{ padding: space[12] }}>{uiText("workspaceBind")}</Label>
+        <If
+          when={host.can("artifacts.list")}
+          else={
+            <Label style={{ padding: space[12] }}>
+              {uiText("workspaceBind")}
+            </Label>
+          }
+        >
+          <ArtifactListPanel
+            taskId={"taskId" in props.owner ? props.owner.taskId : undefined}
+            conversationId={
+              "conversationId" in props.owner
+                ? props.owner.conversationId
+                : undefined
+            }
+            onOpen={props.center?.openArtifact}
+          />
+        </If>
       </If>
       <If when={id()}>
         <Each

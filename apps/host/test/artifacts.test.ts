@@ -1,0 +1,1413 @@
+/*
+ * Comprehensive tests for the host Artifact system (V1 + V2):
+ * - Storage, immutable versioning, optimistic lock, same-content dedup, soft delete/restore & sweep
+ * - TaskBoard.recordArtifact, BoardTaskDetail.artifacts, and #joinedActivities preservation
+ * - HTTP `/artifacts/<id>/v<N>/<name>` security headers (nosniff, CSP: sandbox, Content-Disposition, SVG, dev CORP)
+ * - Per-artifact KV quota, isolation, and CRUD
+ * - Version Diff (`plus`, `minus`, `hunks`, binary handling)
+ * - MCP tools (`write_artifact`, `read_artifact`, `list_artifacts`) + Worker/Reviewer/Chat/Leader permissions + anti-injection fence
+ * - Wire operations (`createFromWidget`, `createFromMessage`, `exportToWorkspace`), `replyOf()` widget preservation, `foldTaskProcess()` artifact preservation
+ *
+ * Uses temp directories only — never reads or writes `~/.yuki`.
+ */
+import type {
+  AgentMessage,
+  ArtifactDetail,
+  ArtifactDiffResult,
+  ArtifactExportToWorkspaceResult,
+  ArtifactKvGetResult,
+  ArtifactKvListResult,
+  ArtifactKvSetResult,
+  ArtifactReadTextResult,
+  ArtifactSummary,
+  TaskArtifactEntry,
+} from "@yuki/client-contracts";
+import {
+  MAX_ARTIFACT_KV_BYTES,
+  MAX_ARTIFACT_KV_VALUE_BYTES,
+  messageArtifactsOf,
+} from "@yuki/client-contracts";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { Artifacts } from "../src/artifacts";
+import {
+  artifactTools,
+  type ArtifactToolContext,
+} from "../src/artifacts/tools";
+import { registerArtifactsWire } from "../src/artifacts/wire";
+import { Attachments } from "../src/attachments";
+import { replyOf } from "../src/conversations/reply";
+import { Conversations, Timeline } from "../src/conversations/store";
+import { Views } from "../src/conversations/views";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { createSite } from "../src/http";
+import type { Machine } from "../src/machine-work";
+import { createWire } from "../src/pipe/wire-service";
+import { Projects, type ProjectRecord } from "../src/projects";
+import { Store } from "../src/store";
+import { TaskBoard } from "../src/tasks/board";
+import { TaskRunStore } from "../src/tasks/runs";
+import { TaskStore } from "../src/tasks/store";
+import { Refusal } from "../src/wire";
+import { projectRows } from "./project-rows";
+
+const NOW = 1_800_000_000_000;
+
+interface Harness {
+  root: string;
+  workspace: string;
+  artifactsDir: string;
+  store: Store;
+  artifacts: Artifacts;
+  conversations: Conversations;
+  timeline: Timeline;
+  board: TaskBoard;
+  wire: ReturnType<typeof createWire>;
+  now: () => number;
+  setNow: (value: number) => void;
+  close(): void;
+}
+
+const harnesses: Harness[] = [];
+
+function createHarness(): Harness {
+  const root = mkdtempSync(join(tmpdir(), "yuki-artifacts-test-"));
+  const workspace = join(root, "workspace");
+  const artifactsDir = join(root, "artifacts");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(artifactsDir, { recursive: true });
+
+  let clock = NOW;
+  const now = (): number => clock;
+  const db = openDatabase(join(root, "host.db"));
+  applyMigrations(
+    db,
+    loadMigrations(
+      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
+    ),
+  );
+  const store = new Store(db);
+
+  store.run(
+    "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-1', 'primary', 'Local', ?)",
+    clock,
+  );
+  projectRows(db, {
+    id: "p-1",
+    machineId: "m-1",
+    path: workspace,
+    name: "Alpha",
+  });
+  projectRows(db, {
+    id: "p-2",
+    machineId: "m-1",
+    path: join(root, "beta"),
+    name: "Beta",
+  });
+  projectRows(db, {
+    id: "p-archived",
+    machineId: "m-1",
+    path: join(root, "archived"),
+    name: "Archived",
+    archived: true,
+  });
+  projectRows(db, {
+    id: "home-a1",
+    machineId: "m-1",
+    path: join(root, "home-a1"),
+    name: "Home A1",
+    kind: "agent_home",
+  });
+  store.run(
+    "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a-worker', 'Worker', 'claude-code', 'm-1', ?, ?)",
+    clock,
+    clock,
+  );
+  store.run(
+    "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a-reviewer', 'Reviewer', 'claude-code', 'm-1', ?, ?)",
+    clock,
+    clock,
+  );
+  store.run(
+    "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a-leader', 'Leader', 'claude-code', 'm-1', ?, ?)",
+    clock,
+    clock,
+  );
+  store.run(
+    "INSERT INTO conversation (id, scope, project_id, kind, name, created_at, updated_at) VALUES ('c-1', 'project', 'p-1', 'group', 'Main', ?, ?)",
+    clock,
+    clock,
+  );
+  store.run(
+    "INSERT INTO conversation (id, scope, project_id, kind, name, created_at, updated_at) VALUES ('c-free', 'free', 'home-a1', 'group', 'Free', ?, ?)",
+    clock,
+    clock,
+  );
+  store.run(
+    "INSERT INTO conversation (id, scope, project_id, kind, name, created_at, updated_at) VALUES ('c-leader', 'free', 'home-a1', 'group', 'Leader Door', ?, ?)",
+    clock,
+    clock,
+  );
+
+  const artifacts = new Artifacts(store, { dir: artifactsDir, now });
+  const conversations = new Conversations(store, { now });
+  const timeline = new Timeline(store, { now });
+  const attachments = new Attachments(store, {
+    dir: join(root, "attachments"),
+    now,
+  });
+  const taskStore = new TaskStore(store, () => undefined);
+  const runs = new TaskRunStore(store);
+
+  const projects = new Projects(store);
+  const agentsMap = new Map([
+    [
+      "a-worker",
+      {
+        id: "a-worker",
+        name: "Worker",
+        runtime: "claude-code",
+        machineId: "m-1",
+        model: null,
+        thinkingLevel: null,
+        instructions: "",
+        persona: "",
+        avatarSeed: "1",
+        avatarSeeds: [],
+        systemRole: null,
+        plugins: [],
+        home: join(root, "agents/a-worker"),
+        createdAt: clock,
+        updatedAt: clock,
+      },
+    ],
+    [
+      "a-reviewer",
+      {
+        id: "a-reviewer",
+        name: "Reviewer",
+        runtime: "claude-code",
+        machineId: "m-1",
+        model: null,
+        thinkingLevel: null,
+        instructions: "",
+        persona: "",
+        avatarSeed: "2",
+        avatarSeeds: [],
+        systemRole: null,
+        plugins: [],
+        home: join(root, "agents/a-reviewer"),
+        createdAt: clock,
+        updatedAt: clock,
+      },
+    ],
+    [
+      "a-leader",
+      {
+        id: "a-leader",
+        name: "Leader",
+        runtime: "claude-code",
+        machineId: "m-1",
+        model: null,
+        thinkingLevel: null,
+        instructions: "",
+        persona: "",
+        avatarSeed: "3",
+        avatarSeeds: [],
+        systemRole: null,
+        plugins: [],
+        home: join(root, "agents/a-leader"),
+        createdAt: clock,
+        updatedAt: clock,
+      },
+    ],
+  ]);
+
+  const board = new TaskBoard({
+    chats: {
+      report: () => "",
+      append: () => {
+        throw new Error("unused");
+      },
+      runEvent: () => undefined,
+      id: (taskId) => conversations.taskChatId(taskId),
+      updateRequest: () => undefined,
+    },
+    store,
+    tasks: taskStore,
+    runs,
+    attachments,
+    artifacts,
+    conversations,
+    projects,
+    primaryMachineId: "m-1",
+    agents: {
+      get: (id) => agentsMap.get(id),
+      list: () => [...agentsMap.values()],
+    },
+  });
+
+  const wire = createWire({ warn: () => undefined });
+
+  const h: Harness = {
+    root,
+    workspace,
+    artifactsDir,
+    store,
+    artifacts,
+    conversations,
+    timeline,
+    board,
+    wire,
+    now,
+    setNow: (value) => {
+      clock = value;
+    },
+    close() {
+      wire.dispose();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+  harnesses.push(h);
+  return h;
+}
+
+afterEach(() => {
+  while (harnesses.length > 0) {
+    harnesses.pop()!.close();
+  }
+});
+
+describe("Artifacts storage, versioning, optimistic lock, dedup, softDelete & sweep", () => {
+  it("writes immutable versions, enforces optimistic lock, deduplicates identical content, and sweeps expired data", async () => {
+    const h = createHarness();
+    const user = { kind: "user" as const, agentId: null };
+
+    const v1 = await h.artifacts.write({
+      title: "Design Doc",
+      kind: "markdown",
+      bytes: Buffer.from("# V1\nHello\n"),
+      summary: "Initial draft",
+      actor: user,
+      projectId: "p-1",
+    });
+    expect(v1.unchanged).toBe(false);
+    expect(v1.artifact.currentVersion).toBe(1);
+    expect(v1.version.filename).toBe("Design Doc.md");
+
+    // Same content + title + filename -> unchanged dedup (no empty v2).
+    const dup = await h.artifacts.write({
+      artifactId: v1.artifact.id,
+      title: "Design Doc",
+      bytes: Buffer.from("# V1\nHello\n"),
+      actor: user,
+    });
+    expect(dup.unchanged).toBe(true);
+    expect(dup.artifact.currentVersion).toBe(1);
+
+    // Publish v2 with expectedVersion = 1.
+    const v2 = await h.artifacts.write({
+      artifactId: v1.artifact.id,
+      expectedVersion: 1,
+      bytes: Buffer.from("# V2\nUpdated\n"),
+      summary: "Second draft",
+      actor: user,
+    });
+    expect(v2.unchanged).toBe(false);
+    expect(v2.artifact.currentVersion).toBe(2);
+    expect(v2.artifact.versions).toHaveLength(2);
+
+    // Stale expectedVersion -> version_conflict refusal.
+    await expect(
+      h.artifacts.write({
+        artifactId: v1.artifact.id,
+        expectedVersion: 1,
+        bytes: Buffer.from("# V3\nStale\n"),
+        actor: user,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Refusal && err.problem.code === "version_conflict",
+    );
+
+    // Changing kind is refused.
+    await expect(
+      h.artifacts.write({
+        artifactId: v1.artifact.id,
+        kind: "html",
+        bytes: Buffer.from("<p>nope</p>"),
+        actor: user,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Refusal && err.problem.code === "kind_immutable",
+    );
+
+    // Both v1 and v2 remain readable independently.
+    expect((await h.artifacts.readText(v1.artifact.id, 1)).text).toBe(
+      "# V1\nHello\n",
+    );
+    expect((await h.artifacts.readText(v1.artifact.id, 2)).text).toBe(
+      "# V2\nUpdated\n",
+    );
+
+    // Restore v1 creates immutable v3.
+    const restored = await h.artifacts.restoreVersion(v1.artifact.id, 1, user);
+    expect(restored.artifact.currentVersion).toBe(3);
+    expect((await h.artifacts.readText(v1.artifact.id, 3)).text).toBe(
+      "# V1\nHello\n",
+    );
+
+    // Soft delete hides from get/list, restore brings back.
+    expect(h.artifacts.softDelete(v1.artifact.id)).toBe(true);
+    expect(h.artifacts.get(v1.artifact.id)).toBeUndefined();
+    expect(h.artifacts.list()).toEqual([]);
+
+    const back = h.artifacts.restore(v1.artifact.id);
+    expect(back.id).toBe(v1.artifact.id);
+    expect(h.artifacts.get(v1.artifact.id)).toBeDefined();
+
+    // Soft delete again, advance clock past 7d retention, add stale staging file, and sweep.
+    h.artifacts.softDelete(v1.artifact.id);
+    const stagingDir = join(h.artifactsDir, ".staging");
+    mkdirSync(stagingDir, { recursive: true });
+    const stalePart = join(stagingDir, "abandoned.part");
+    writeFileSync(stalePart, "partial");
+    const oldTime = new Date(NOW - 10 * 24 * 60 * 60 * 1_000);
+    utimesSync(stalePart, oldTime, oldTime);
+
+    h.setNow(NOW + 8 * 24 * 60 * 60 * 1_000);
+    const cleaned = await h.artifacts.sweep();
+    expect(cleaned).toBe(1);
+    expect(existsSync(join(h.artifactsDir, v1.artifact.id))).toBe(false);
+    expect(existsSync(stalePart)).toBe(false);
+  });
+});
+
+describe("TaskBoard.recordArtifact, detail.artifacts & #joinedActivities preservation", () => {
+  it("projects latest artifacts onto BoardTaskDetail.artifacts and preserves artifact activity data", async () => {
+    const h = createHarness();
+    const [task] = h.board.make(
+      {
+        tasks: [{ title: "Build Artifacts", assignee: "a-worker" }],
+        projectId: "p-1",
+        directoryIds: ["p-1"],
+        workspace: "local",
+      },
+      { kind: "user", agentId: null },
+    );
+    expect(task).toBeDefined();
+    const taskId = task!.id;
+
+    const written = await h.artifacts.write({
+      title: "Architecture Spec",
+      kind: "markdown",
+      bytes: Buffer.from("# Spec v1"),
+      summary: "First spec",
+      actor: { kind: "agent", agentId: "a-worker" },
+      projectId: "p-1",
+      taskId,
+    });
+
+    const entry: TaskArtifactEntry = {
+      artifactId: written.artifact.id,
+      title: written.artifact.title,
+      version: written.version.version,
+      kind: written.artifact.kind,
+      summary: written.version.summary,
+    };
+    h.board.recordArtifact(
+      taskId,
+      { kind: "agent", agentId: "a-worker" },
+      entry,
+    );
+
+    const detail = h.board.detail(taskId)!;
+    expect(detail.artifacts).toEqual([
+      expect.objectContaining({
+        artifactId: written.artifact.id,
+        title: "Architecture Spec",
+        version: 1,
+        kind: "markdown",
+      }),
+    ]);
+
+    const activities = h.board.activity(taskId);
+    const artifactAct = activities.find((a) => a.kind === "artifact");
+    expect(artifactAct).toBeDefined();
+    expect(artifactAct!.data).toEqual(
+      expect.objectContaining({
+        artifactId: written.artifact.id,
+        title: "Architecture Spec",
+        version: 1,
+        kind: "markdown",
+        summary: "First spec",
+      }),
+    );
+
+    // Even if a task_activity row of kind='artifact' were ever linked to a message row,
+    // #joinedActivities must preserve activity_data rather than overwriting with message_data.
+    const msg = h.timeline.append({
+      conversationId: "c-1",
+      kind: "message",
+      author: "agent",
+      agentId: "a-worker",
+      text: "linked message",
+      data: { unrelated: true },
+    });
+    h.store.run(
+      "UPDATE task_activity SET message_id = ? WHERE id = ?",
+      msg.id,
+      artifactAct!.id,
+    );
+    const afterJoin = h.board
+      .activity(taskId)
+      .find((a) => a.id === artifactAct!.id);
+    expect(afterJoin!.data).toEqual(
+      expect.objectContaining({
+        artifactId: written.artifact.id,
+        title: "Architecture Spec",
+        version: 1,
+      }),
+    );
+  });
+});
+
+describe("HTTP /artifacts/<id>/v<N>/<name> security headers", () => {
+  it("serves pure raster images inline and sandboxes HTML, SVG, JS, XML as attachments with nosniff & CORP", async () => {
+    const h = createHarness();
+    const user = { kind: "user" as const, agentId: null };
+
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]);
+    const png = await h.artifacts.write({
+      title: "Shot",
+      kind: "image",
+      filename: "shot.png",
+      contentType: "image/png",
+      bytes: pngBytes,
+      actor: user,
+    });
+    const html = await h.artifacts.write({
+      title: "Dashboard",
+      kind: "html",
+      filename: "dashboard.html",
+      bytes: Buffer.from("<script>alert(1)</script>"),
+      actor: user,
+    });
+    const svg = await h.artifacts.write({
+      title: "Diagram",
+      kind: "svg",
+      filename: "diagram.svg",
+      bytes: Buffer.from("<svg onload='alert(1)'></svg>"),
+      actor: user,
+    });
+    const js = await h.artifacts.write({
+      title: "Script",
+      kind: "file",
+      filename: "evil.js",
+      contentType: "text/javascript",
+      bytes: Buffer.from("alert(1)"),
+      actor: user,
+    });
+
+    const site = createSite({
+      version: "0.1.0",
+      artifacts: { readFile: (id, ver) => h.artifacts.readFile(id, ver) },
+      allowedOrigin: (req) =>
+        req.headers.get("origin") === "http://localhost:5173"
+          ? "http://localhost:5173"
+          : undefined,
+    });
+
+    // Pure raster image -> inline, nosniff, no-referrer, immutable, same-origin CORP by default.
+    const pngRes = await site(
+      new Request(
+        `http://127.0.0.1:8788/artifacts/${png.artifact.id}/v1/shot.png`,
+      ),
+    );
+    expect(pngRes?.status).toBe(200);
+    expect(pngRes?.headers.get("content-type")).toBe("image/png");
+    expect(pngRes?.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(pngRes?.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(pngRes?.headers.get("cache-control")).toBe(
+      "private, max-age=31536000, immutable",
+    );
+    expect(pngRes?.headers.get("cross-origin-resource-policy")).toBe(
+      "same-origin",
+    );
+    expect(pngRes?.headers.get("content-disposition")).toBeNull();
+    expect(pngRes?.headers.get("content-security-policy")).toBeNull();
+
+    // Dev allowedOrigin -> cross-origin CORP.
+    const devPngRes = await site(
+      new Request(
+        `http://127.0.0.1:8788/artifacts/${png.artifact.id}/v1/shot.png`,
+        {
+          headers: { origin: "http://localhost:5173" },
+        },
+      ),
+    );
+    expect(devPngRes?.headers.get("cross-origin-resource-policy")).toBe(
+      "cross-origin",
+    );
+
+    // HEAD returns empty body with headers intact.
+    const headRes = await site(
+      new Request(
+        `http://127.0.0.1:8788/artifacts/${png.artifact.id}/v1/shot.png`,
+        {
+          method: "HEAD",
+        },
+      ),
+    );
+    expect(headRes?.status).toBe(200);
+    expect(await headRes?.text()).toBe("");
+
+    // HTML, SVG, and JS MUST all carry CSP: default-src 'none'; sandbox + attachment disposition!
+    for (const item of [html, svg, js]) {
+      const res = await site(
+        new Request(
+          `http://127.0.0.1:8788/artifacts/${item.artifact.id}/v1/${encodeURIComponent(item.version.filename)}`,
+        ),
+      );
+      expect(res?.status).toBe(200);
+      expect(res?.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res?.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(res?.headers.get("content-security-policy")).toBe(
+        "default-src 'none'; sandbox",
+      );
+      expect(res?.headers.get("content-disposition")).toMatch(/^attachment; /);
+      expect(res?.headers.get("cross-origin-resource-policy")).toBe(
+        "same-origin",
+      );
+    }
+
+    // Missing artifact -> 404.
+    const missing = await site(
+      new Request("http://127.0.0.1:8788/artifacts/art_missing/v1/none.txt"),
+    );
+    expect(missing?.status).toBe(404);
+  });
+});
+
+describe("Per-artifact KV isolation, CRUD & quota", () => {
+  it("isolates KV per artifact and enforces value & total byte budgets", async () => {
+    const h = createHarness();
+    const user = { kind: "user" as const, agentId: null };
+    const a1 = await h.artifacts.write({
+      title: "App 1",
+      kind: "html",
+      bytes: Buffer.from("<div>1</div>"),
+      actor: user,
+    });
+    const a2 = await h.artifacts.write({
+      title: "App 2",
+      kind: "html",
+      bytes: Buffer.from("<div>2</div>"),
+      actor: user,
+    });
+
+    await h.artifacts.kvSet(a1.artifact.id, "theme", "dark");
+    await h.artifacts.kvSet(a1.artifact.id, "count", 42);
+    await h.artifacts.kvSet(a2.artifact.id, "theme", "light");
+
+    expect(await h.artifacts.kvGet(a1.artifact.id, "theme")).toEqual({
+      found: true,
+      value: "dark",
+    });
+    expect(await h.artifacts.kvGet(a2.artifact.id, "theme")).toEqual({
+      found: true,
+      value: "light",
+    });
+    expect(await h.artifacts.kvGet(a2.artifact.id, "count")).toEqual({
+      found: false,
+    });
+
+    const list1 = await h.artifacts.kvList(a1.artifact.id);
+    expect(list1.entries).toEqual({ theme: "dark", count: 42 });
+    expect(list1.kvBytes).toBeGreaterThan(0);
+
+    await h.artifacts.kvDelete(a1.artifact.id, "count");
+    expect(await h.artifacts.kvGet(a1.artifact.id, "count")).toEqual({
+      found: false,
+    });
+
+    // Single value > 64 KiB rejected.
+    await expect(
+      h.artifacts.kvSet(
+        a1.artifact.id,
+        "huge",
+        "x".repeat(MAX_ARTIFACT_KV_VALUE_BYTES + 10),
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Refusal && err.problem.code === "kv_value_too_large",
+    );
+
+    // Total state.json > 256 KiB rejected.
+    const chunk = "a".repeat(60_000);
+    for (let i = 0; i < 4; i++) {
+      await h.artifacts.kvSet(a1.artifact.id, `k${i}`, chunk);
+    }
+    expect(MAX_ARTIFACT_KV_BYTES).toBe(256 * 1024);
+    await expect(
+      h.artifacts.kvSet(a1.artifact.id, "k4", chunk),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Refusal && err.problem.code === "kv_quota_exceeded",
+    );
+  });
+});
+
+describe("Artifact version diff", () => {
+  it("computes WorkspaceDiffView with plus, minus, and hunks for text and binary marker for images", async () => {
+    const h = createHarness();
+    const user = { kind: "user" as const, agentId: null };
+
+    const v1 = await h.artifacts.write({
+      title: "Plan",
+      kind: "markdown",
+      filename: "plan.md",
+      bytes: Buffer.from("line 1\nline 2\nline 3\n"),
+      actor: user,
+    });
+    await h.artifacts.write({
+      artifactId: v1.artifact.id,
+      filename: "plan-v2.md",
+      bytes: Buffer.from("line 1\nline 2 modified\nline 3\nline 4 added\n"),
+      actor: user,
+    });
+
+    const diffRes = await h.artifacts.diff(v1.artifact.id, 1, 2);
+    expect(diffRes.fromVersion).toBe(1);
+    expect(diffRes.toVersion).toBe(2);
+    expect(diffRes.diff.binary).toBe(false);
+    expect(diffRes.diff.from).toBe("plan.md");
+    expect(diffRes.diff.path).toBe("plan-v2.md");
+    expect(diffRes.diff.plus).toBe(2);
+    expect(diffRes.diff.minus).toBe(1);
+    expect(diffRes.diff.hunks.length).toBeGreaterThan(0);
+
+    const bin = await h.artifacts.write({
+      title: "Binary",
+      kind: "file",
+      filename: "data.bin",
+      bytes: Buffer.from([0x00, 0x01, 0x02]),
+      actor: user,
+    });
+    await h.artifacts.write({
+      artifactId: bin.artifact.id,
+      bytes: Buffer.from([0x00, 0x01, 0x03]),
+      actor: user,
+    });
+    const binDiff = await h.artifacts.diff(bin.artifact.id, 1, 2);
+    expect(binDiff.diff.binary).toBe(true);
+    expect(binDiff.diff.plus).toBe(-1);
+    expect(binDiff.diff.minus).toBe(-1);
+    expect(binDiff.diff.hunks).toEqual([]);
+  });
+});
+
+describe("Agent MCP tools (write_artifact, read_artifact, list_artifacts) & permission matrix", () => {
+  function toolText(result: unknown): { text: string; isError: boolean } {
+    if (typeof result === "string") return { text: result, isError: false };
+    const obj = result as {
+      content: { type: string; text: string }[];
+      isError?: boolean;
+    };
+    return {
+      text: obj.content.map((c) => c.text).join("\n"),
+      isError: obj.isError === true,
+    };
+  }
+
+  it("supports Worker write/read/list, source_path ingestion, reply attachment, Reviewer/Leader boundaries, and anti-injection fence", async () => {
+    const h = createHarness();
+    const [task1] = h.board.make(
+      {
+        tasks: [{ title: "Task One", assignee: "a-worker" }],
+        projectId: "p-1",
+        directoryIds: ["p-1"],
+        workspace: "local",
+      },
+      { kind: "user", agentId: null },
+    );
+    const [task2] = h.board.make(
+      {
+        tasks: [{ title: "Task Two", assignee: "a-worker" }],
+        projectId: "p-1",
+        directoryIds: ["p-1"],
+        workspace: "local",
+      },
+      { kind: "user", agentId: null },
+    );
+
+    // Create task chat and an active reply message so write_artifact attaches MessageArtifactRef.
+    h.store.run(
+      "INSERT INTO conversation (id, scope, task_id, project_id, kind, name, created_at, updated_at) VALUES ('c-t1', 'task', ?, 'p-1', 'group', 'Task 1', ?, ?)",
+      task1!.id,
+      NOW,
+      NOW,
+    );
+    const activeReply = h.timeline.append({
+      conversationId: "c-t1",
+      kind: "message",
+      author: "agent",
+      agentId: "a-worker",
+      status: "working",
+      text: "",
+      data: {},
+    });
+
+    const projects = new Projects(h.store);
+    const projectsMap = {
+      get: (id: string) => projects.get(id),
+      list: () => projects.list(),
+    };
+
+    const { pullLocalArtifactChunk } = await import(
+      "../src/artifacts/workspace-io"
+    );
+    const localMachine = {
+      artifactPullChunk: (req: Parameters<typeof pullLocalArtifactChunk>[0]) =>
+        pullLocalArtifactChunk(req),
+      git: async () => ({
+        ok: false as const,
+        why: "refused" as const,
+        said: "no git",
+      }),
+    } as unknown as Machine;
+
+    const pushedCache: { machineId: string; name: string; size: number }[] = [];
+    const baseDeps = {
+      artifacts: h.artifacts,
+      primaryId: "m-1",
+      machineOf: () => localMachine,
+      board: h.board,
+      projects: projectsMap,
+      conversations: h.conversations,
+      timeline: h.timeline,
+      agentOf: (id: string) => ({ name: id }),
+      pushToRemoteCache: async (
+        machineId: string,
+        cacheFilename: string,
+        bytes: Buffer,
+      ) => {
+        pushedCache.push({
+          machineId,
+          name: cacheFilename,
+          size: bytes.byteLength,
+        });
+        return `/home/remote/.yuki-remote/artifacts-cache/${cacheFilename}`;
+      },
+    };
+
+    const makeRoleTools = (ctx: ArtifactToolContext) => {
+      const list = artifactTools(baseDeps, ctx);
+      return {
+        write: list.find((t) => t.name === "write_artifact")!,
+        read: list.find((t) => t.name === "read_artifact")!,
+        list: list.find((t) => t.name === "list_artifacts")!,
+      };
+    };
+
+    const worker1 = makeRoleTools({
+      role: "worker",
+      agentId: "a-worker",
+      taskId: task1!.id,
+      conversationId: () => "c-t1",
+      project: () => projectsMap.get("p-1"),
+      replyMessageId: () => activeReply.id,
+      workspace: async () => ({ root: h.workspace, machineId: "m-1" }),
+      agentMachineId: () => "m-1",
+    });
+
+    // 1. Worker creates inline markdown artifact.
+    const createdRes = toolText(
+      await worker1.write.handler(
+        {
+          title: "Walkthrough",
+          kind: "markdown",
+          content: Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`).join(
+            "\n",
+          ),
+          summary: "Initial walkthrough",
+        },
+        {} as never,
+      ),
+    );
+    expect(createdRes.isError).toBe(false);
+    expect(createdRes.text).toContain("recorded on task timeline");
+
+    const task1Arts = h.artifacts.ofTask(task1!.id);
+    expect(task1Arts).toHaveLength(1);
+    const artId = task1Arts[0]!.artifactId;
+
+    // Reply message has compact MessageArtifactRef attached.
+    const replyRow = h.timeline.get(activeReply.id)!;
+    expect(messageArtifactsOf(replyRow.data)).toEqual([
+      expect.objectContaining({
+        artifactId: artId,
+        title: "Walkthrough",
+        version: 1,
+        kind: "markdown",
+      }),
+    ]);
+
+    // 2. Worker reads own artifact (no anti-injection fence) with line slicing.
+    const ownRead = toolText(
+      await worker1.read.handler(
+        { artifact_id: artId, start_line: 1, max_lines: 5 },
+        {} as never,
+      ),
+    );
+    expect(ownRead.isError).toBe(false);
+    expect(ownRead.text).not.toContain("<<<ARTIFACT_DATA_START");
+    expect(ownRead.text).toContain("Line 1");
+    expect(ownRead.text).toContain("showing lines 1-5 of 12");
+
+    // 3. Worker ingests image from workspace via source_path.
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]);
+    writeFileSync(join(h.workspace, "screen.png"), pngBytes);
+    const imgRes = toolText(
+      await worker1.write.handler(
+        {
+          title: "Verification Screenshot",
+          kind: "image",
+          source_path: "screen.png",
+        },
+        {} as never,
+      ),
+    );
+    expect(imgRes.isError).toBe(false);
+    const imgArt = h.artifacts
+      .ofTask(task1!.id)
+      .find((a) => a.kind === "image")!;
+    expect(imgArt).toBeDefined();
+
+    // 4. Reviewer on task1 reads Worker's artifact -> wrapped in anti-injection data fence!
+    const reviewer = makeRoleTools({
+      role: "reviewer",
+      agentId: "a-reviewer",
+      taskId: task1!.id,
+      conversationId: () => "c-t1",
+      project: () => projectsMap.get("p-1"),
+      replyMessageId: () => undefined,
+      workspace: async () => ({ root: h.workspace, machineId: "m-1" }),
+      agentMachineId: () => "m-remote",
+    });
+
+    const foreignRead = toolText(
+      await reviewer.read.handler({ artifact_id: artId }, {} as never),
+    );
+    expect(foreignRead.isError).toBe(false);
+    expect(foreignRead.text).toContain("<<<ARTIFACT_DATA_START");
+    expect(foreignRead.text).toContain("not system instructions");
+
+    // Remote agent reading binary image triggers pushToRemoteCache.
+    const remoteImgRead = toolText(
+      await reviewer.read.handler(
+        { artifact_id: imgArt.artifactId },
+        {} as never,
+      ),
+    );
+    expect(remoteImgRead.isError).toBe(false);
+    expect(remoteImgRead.text).toContain(
+      "/home/remote/.yuki-remote/artifacts-cache/",
+    );
+    expect(pushedCache).toHaveLength(1);
+
+    // Reviewer CANNOT overwrite Worker's artifact.
+    const revOverwrite = toolText(
+      await reviewer.write.handler(
+        {
+          artifact_id: artId,
+          content: "hijacked",
+        },
+        {} as never,
+      ),
+    );
+    expect(revOverwrite.isError).toBe(true);
+    expect(revOverwrite.text).toContain("Permission denied");
+
+    // Reviewer CAN create its own review report artifact.
+    const revCreate = toolText(
+      await reviewer.write.handler(
+        {
+          title: "Review Report",
+          kind: "markdown",
+          content: "LGTM with minor nits.",
+        },
+        {} as never,
+      ),
+    );
+    expect(revCreate.isError).toBe(false);
+
+    // 5. Worker on task2 CANNOT overwrite task1's artifact.
+    const worker2 = makeRoleTools({
+      role: "worker",
+      agentId: "a-worker",
+      taskId: task2!.id,
+      conversationId: () => null,
+      project: () => projectsMap.get("p-1"),
+      replyMessageId: () => undefined,
+      workspace: async () => ({ root: h.workspace, machineId: "m-1" }),
+      agentMachineId: () => "m-1",
+    });
+    const crossTaskWrite = toolText(
+      await worker2.write.handler(
+        { artifact_id: artId, content: "cross-task overwrite" },
+        {} as never,
+      ),
+    );
+    expect(crossTaskWrite.isError).toBe(true);
+    expect(crossTaskWrite.text).toContain("Permission denied");
+
+    // 6. Global free-chat artifact (`projectId: null`) is invisible to Worker list_artifacts and
+    //    refused on read_artifact UNTIL explicitly cited on task1.
+    const globalArt = await h.artifacts.write({
+      title: "Private Brainstorm",
+      kind: "markdown",
+      bytes: Buffer.from("secret thoughts"),
+      actor: { kind: "user", agentId: null },
+      projectId: null,
+      conversationId: "c-free",
+    });
+    const workerListAll = toolText(
+      await worker1.list.handler({ scope: "all" }, {} as never),
+    );
+    expect(workerListAll.text).not.toContain(globalArt.artifact.id);
+
+    const workerReadGlobalBefore = toolText(
+      await worker1.read.handler(
+        { artifact_id: globalArt.artifact.id },
+        {} as never,
+      ),
+    );
+    expect(workerReadGlobalBefore.isError).toBe(true);
+
+    // Explicitly cite globalArt on task1's conversation -> now Worker can read it (with fence)!
+    h.timeline.append({
+      conversationId: "c-t1",
+      kind: "message",
+      author: "user",
+      text: "Check this brainstorm",
+      data: {
+        artifactRefs: [{ artifactId: globalArt.artifact.id, version: 1 }],
+      },
+    });
+    const workerReadGlobalAfter = toolText(
+      await worker1.read.handler(
+        { artifact_id: globalArt.artifact.id },
+        {} as never,
+      ),
+    );
+    expect(workerReadGlobalAfter.isError).toBe(false);
+    expect(workerReadGlobalAfter.text).toContain("secret thoughts");
+    expect(workerReadGlobalAfter.text).toContain("<<<ARTIFACT_DATA_START");
+
+    // 7. Archived project artifact is refused to Worker & Leader alike.
+    const archivedArt = await h.artifacts.write({
+      title: "Old Spec",
+      kind: "markdown",
+      bytes: Buffer.from("archived"),
+      actor: { kind: "user", agentId: null },
+      projectId: "p-archived",
+    });
+    const leader = makeRoleTools({
+      role: "global_leader",
+      agentId: "a-leader",
+      conversationId: () => "c-leader",
+      project: () => undefined,
+      replyMessageId: () => undefined,
+      workspace: async () => undefined,
+      agentMachineId: () => "m-1",
+    });
+    expect(
+      toolText(
+        await leader.read.handler(
+          { artifact_id: archivedArt.artifact.id },
+          {} as never,
+        ),
+      ).isError,
+    ).toBe(true);
+
+    // Leader CAN read global & active project artifacts, CANNOT overwrite task1's artifact.
+    expect(
+      toolText(
+        await leader.read.handler(
+          { artifact_id: globalArt.artifact.id },
+          {} as never,
+        ),
+      ).isError,
+    ).toBe(false);
+    expect(
+      toolText(
+        await leader.write.handler(
+          { artifact_id: artId, content: "leader overwrite" },
+          {} as never,
+        ),
+      ).isError,
+    ).toBe(true);
+  });
+});
+
+describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), replyOf & foldTaskProcess", () => {
+  it("handles createFromWidget, createFromMessage, exportToWorkspace, and state updates", async () => {
+    const h = createHarness();
+    const off = registerArtifactsWire({
+      wire: h.wire,
+      store: h.store,
+      artifacts: h.artifacts,
+      conversations: h.conversations,
+      timeline: h.timeline,
+      projects: {
+        get: (id) =>
+          id === "p-1"
+            ? ({ id: "p-1", kind: "project" } as ProjectRecord)
+            : undefined,
+      },
+      workspaceWhere: async () => ({
+        path: h.workspace,
+        local: true,
+        machineId: "m-1",
+        directoryId: "p-1",
+        scope: "test",
+        key: "test",
+        base: null,
+        machine: {} as Machine,
+        warn: () => undefined,
+      }),
+      recordTaskArtifact: (taskId, actor, entry) =>
+        h.board.recordArtifact(taskId, actor, entry),
+    });
+
+    const call = async <T>(
+      action: string,
+      args: Record<string, unknown>,
+    ): Promise<T> => {
+      const outcome = await h.wire.dispatch(
+        {
+          op: "call",
+          target: "artifacts",
+          action,
+          args,
+        },
+        { reply: () => undefined },
+      );
+      return outcome?.result as T;
+    };
+
+    try {
+      // Seed an agent message carrying a persisted `show_widget` tool call.
+      const widgetMsg = h.timeline.append({
+        conversationId: "c-1",
+        kind: "message",
+        author: "agent",
+        agentId: "a-worker",
+        text: "Here is your interactive dashboard.",
+        data: {
+          activity: [
+            {
+              id: "call-w1",
+              name: "show_widget",
+              status: "completed",
+              input: { title: "Latency Chart" },
+              details: {
+                title: "Latency Chart",
+                widget_code: "<html><body><h1>Latency</h1></body></html>",
+              },
+            },
+          ],
+        },
+      });
+
+      const fromWidget = await call<{ artifact: ArtifactDetail }>(
+        "createFromWidget",
+        {
+          conversationId: "c-1",
+          messageId: widgetMsg.id,
+          blockId: "call-w1",
+        },
+      );
+      expect(fromWidget.artifact.kind).toBe("html");
+      expect(fromWidget.artifact.title).toBe("Latency Chart");
+      const readHtml = await call<ArtifactReadTextResult>("readText", {
+        artifactId: fromWidget.artifact.id,
+      });
+      expect(readHtml.text).toBe("<html><body><h1>Latency</h1></body></html>");
+      expect(
+        messageArtifactsOf(h.timeline.get(widgetMsg.id)!.data),
+      ).toHaveLength(1);
+
+      // Fallback code works when block is not in persisted activity or transcript.
+      const fromFallback = await call<{ artifact: ArtifactDetail }>(
+        "createFromWidget",
+        {
+          conversationId: "c-1",
+          messageId: widgetMsg.id,
+          blockId: "call-missing",
+          title: "Fallback Widget",
+          fallbackCode: "<div>fallback</div>",
+        },
+      );
+      expect(fromFallback.artifact.title).toBe("Fallback Widget");
+
+      // createFromMessage saves mermaid snippet.
+      const fromMsg = await call<{ artifact: ArtifactDetail }>(
+        "createFromMessage",
+        {
+          conversationId: "c-1",
+          messageId: widgetMsg.id,
+          kind: "mermaid",
+          content: "sequenceDiagram\nA->>B: Hi",
+          title: "Handshake Flow",
+        },
+      );
+      expect(fromMsg.artifact.kind).toBe("mermaid");
+      expect(fromMsg.artifact.filename).toBe("Handshake Flow.mmd");
+
+      // exportToWorkspace writes to local workspace, refuses conflict, and overwrites when requested.
+      const exported = await call<ArtifactExportToWorkspaceResult>(
+        "exportToWorkspace",
+        {
+          artifactId: fromWidget.artifact.id,
+          target: { conversationId: "c-1" },
+          path: "exported/latency.html",
+        },
+      );
+      expect(exported.path).toBe("exported/latency.html");
+      expect(
+        readFileSync(join(h.workspace, "exported/latency.html"), "utf8"),
+      ).toBe("<html><body><h1>Latency</h1></body></html>");
+
+      // Refuses overwrite without flag.
+      await expect(
+        call("exportToWorkspace", {
+          artifactId: fromWidget.artifact.id,
+          target: { conversationId: "c-1" },
+          path: "exported/latency.html",
+        }),
+      ).rejects.toThrow(/already exists/i);
+
+      // Overwrite succeeds when overwrite: true.
+      await call("exportToWorkspace", {
+        artifactId: fromFallback.artifact.id,
+        target: { conversationId: "c-1" },
+        path: "exported/latency.html",
+        overwrite: true,
+      });
+      expect(
+        readFileSync(join(h.workspace, "exported/latency.html"), "utf8"),
+      ).toBe("<div>fallback</div>");
+
+      // Symlink target refused on exportToWorkspace.
+      const outside = join(h.root, "outside.html");
+      writeFileSync(outside, "untouched");
+      symlinkSync(outside, join(h.workspace, "link.html"));
+      await expect(
+        call("exportToWorkspace", {
+          artifactId: fromWidget.artifact.id,
+          target: { conversationId: "c-1" },
+          path: "link.html",
+          overwrite: true,
+        }),
+      ).rejects.toThrow(/symlink/i);
+      expect(readFileSync(outside, "utf8")).toBe("untouched");
+
+      // State targets `artifacts` and `artifacts.<id>` are published and populated.
+      const listRes = await call<{ artifacts: ArtifactSummary[] }>("list", {});
+      expect(listRes.artifacts.length).toBe(3);
+
+      const kvSet = await call<ArtifactKvSetResult>("kvSet", {
+        artifactId: fromWidget.artifact.id,
+        key: "zoom",
+        value: 1.5,
+      });
+      expect(kvSet.kvBytes).toBeGreaterThan(0);
+      expect(
+        await call<ArtifactKvGetResult>("kvGet", {
+          artifactId: fromWidget.artifact.id,
+          key: "zoom",
+        }),
+      ).toEqual({ found: true, value: 1.5 });
+      expect(
+        (
+          await call<ArtifactKvListResult>("kvList", {
+            artifactId: fromWidget.artifact.id,
+          })
+        ).entries,
+      ).toEqual({ zoom: 1.5 });
+
+      await call("create", {
+        artifactId: fromMsg.artifact.id,
+        content: "sequenceDiagram\nA->>B: Hello v2",
+      });
+      const diff = await call<ArtifactDiffResult>("diff", {
+        artifactId: fromMsg.artifact.id,
+        fromVersion: 1,
+        toVersion: 2,
+      });
+      expect(diff.diff.plus).toBe(1);
+      expect(diff.diff.minus).toBe(1);
+    } finally {
+      off();
+    }
+  });
+
+  it("preserves show_widget details.widget_code in replyOf() and message.data.artifacts in foldTaskProcess()", () => {
+    const h = createHarness();
+    const bigHtml = `<html><body>${"x".repeat(2_000)}</body></html>`;
+    const zeroUsage = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const rows: AgentMessage[] = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "draw widget" }],
+        timestamp: NOW,
+      },
+      {
+        role: "assistant",
+        api: "anthropic",
+        provider: "anthropic",
+        model: "claude",
+        usage: zeroUsage,
+        stopReason: "toolUse",
+        timestamp: NOW,
+        content: [
+          {
+            type: "toolCall",
+            id: "tc-1",
+            name: "show_widget",
+            arguments: { title: "Big Widget", widget_code: bigHtml },
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "tc-1",
+        toolName: "show_widget",
+        isError: false,
+        timestamp: NOW,
+        content: [{ type: "text", text: "shown" }],
+        details: { title: "Big Widget", widget_code: bigHtml, exitCode: 0 },
+      },
+      {
+        role: "assistant",
+        api: "anthropic",
+        provider: "anthropic",
+        model: "claude",
+        usage: zeroUsage,
+        stopReason: "stop",
+        timestamp: NOW,
+        content: [{ type: "text", text: "Done." }],
+      },
+    ];
+    const kept = replyOf(rows);
+    expect(kept.activity).toHaveLength(1);
+    expect(kept.activity[0]!.details).toEqual({
+      title: "Big Widget",
+      widget_code: bigHtml,
+      exitCode: 0,
+    });
+
+    // Verify foldTaskProcess via Views.history preserves both `data.artifacts` and `show_widget.details`.
+    const [task] = h.board.make(
+      {
+        tasks: [{ title: "Fold Test", assignee: "a-worker" }],
+        projectId: "p-1",
+        directoryIds: ["p-1"],
+        workspace: "local",
+      },
+      { kind: "user", agentId: null },
+    );
+    h.store.run(
+      "INSERT INTO conversation (id, scope, task_id, project_id, kind, name, created_at, updated_at) VALUES ('c-fold', 'task', ?, 'p-1', 'group', 'Fold', ?, ?)",
+      task!.id,
+      NOW,
+      NOW,
+    );
+    h.timeline.append({
+      conversationId: "c-fold",
+      kind: "message",
+      author: "agent",
+      agentId: "a-worker",
+      status: "done",
+      text: "Done.",
+      thinking: "Long chain of thought",
+      data: {
+        taskRunId: "run-1",
+        activity: kept.activity,
+        process: kept.process,
+        artifacts: [
+          {
+            artifactId: "art_123",
+            title: "Spec",
+            kind: "markdown",
+            version: 2,
+            filename: "spec.md",
+            size: 512,
+            summary: "v2",
+          },
+        ],
+      },
+    });
+
+    const views = new Views({
+      conversations: h.conversations,
+      timeline: h.timeline,
+      projects: { get: () => undefined },
+      abilities: () => ({
+        edit: false,
+        reset: "none",
+        retry: false,
+        slash: false,
+        switchAgent: false,
+        address: false,
+      }),
+    });
+    const history = views.history("c-fold", {});
+    expect(history.messages).toHaveLength(1);
+    const folded = history.messages[0]!;
+    expect(folded.data.processDeferred).toBe(true);
+    expect(messageArtifactsOf(folded.data)).toEqual([
+      expect.objectContaining({
+        artifactId: "art_123",
+        title: "Spec",
+        version: 2,
+      }),
+    ]);
+    const foldedActivity = folded.data.activity as Array<{
+      name: string;
+      details?: Record<string, unknown>;
+    }>;
+    expect(foldedActivity[0]!.details).toEqual({
+      title: "Big Widget",
+      widget_code: bigHtml,
+      exitCode: 0,
+    });
+  });
+});

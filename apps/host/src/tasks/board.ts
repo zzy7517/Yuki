@@ -26,6 +26,8 @@ import type {
   TaskActivityView,
   TaskActor,
   TaskArchivedFilter,
+  TaskArtifactEntry,
+  TaskArtifactRef,
   TaskBaseBranch,
   TaskBaseSyncView,
   TaskDependencyView,
@@ -40,7 +42,11 @@ import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
 import type { Store } from "../store";
 import { Refusal } from "../wire";
-import { statusEntry, TASK_STATUSES } from "@yuki/client-contracts";
+import {
+  artifactData,
+  statusEntry,
+  TASK_STATUSES,
+} from "@yuki/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { resolveAssignee } from "./assignee";
 import { branchKnown, nameOf, TaskGraph } from "./graph";
@@ -157,6 +163,8 @@ interface TaskBoardDeps {
   tasks: TaskStore;
   /** The files a comment carries: the ones it claims, and the ones it has already. */
   attachments: Attachments;
+  /** Persistent artifacts published for tasks, projected into `BoardTaskDetail.artifacts`. */
+  artifacts?: { ofTask: (taskId: string) => TaskArtifactRef[] } | undefined;
   /** The runs of tasks (`runs.ts`): what a page lists, and whether one is still going. */
   runs: Pick<TaskRunStore, "ofTask" | "openOf" | "get">;
   conversations: Pick<Conversations, "get" | "participants">;
@@ -1548,6 +1556,23 @@ export class TaskBoard {
     this.#runs?.pump();
   }
 
+  /** Record a published artifact on the task timeline and notify open readers post-commit. */
+  recordArtifact(
+    taskId: string,
+    actor: TaskActor,
+    entry: TaskArtifactEntry,
+    runId?: string,
+  ): void {
+    const task = this.#deps.tasks.get(taskId);
+    if (task === undefined) return;
+    this.#commit(taskId, "changed", () => {
+      this.#deps.tasks.record(taskId, "artifact", actor, {
+        ...(runId === undefined ? {} : { runId }),
+        data: artifactData(entry),
+      });
+    });
+  }
+
   /**
    * Undo the blocks the system made itself (`blockOnCancelled`) whose cause is gone: the
    * dependency was removed, or the task it waited for is not cancelled any more. Such a task goes
@@ -1735,7 +1760,7 @@ export class TaskBoard {
               branch: one.branch,
             })),
           }),
-      artifacts: [],
+      artifacts: this.#deps.artifacts?.ofTask(task.id) ?? [],
       runs: this.#deps.runs.ofTask(task.id).map(runViewOf),
       dependents: graph
         .dependentsOf(task.id)

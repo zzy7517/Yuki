@@ -357,10 +357,14 @@ export interface TaskBoardSettings {
 }
 
 /** The newest version of an artifact published for a task. */
-interface TaskArtifactRef {
+export interface TaskArtifactRef {
   artifactId: string;
   title: string;
   version: number;
+  kind?: import("./artifacts").ArtifactKind | undefined;
+  filename?: string | undefined;
+  size?: number | undefined;
+  updatedAt?: number | undefined;
 }
 
 export type TaskBaseSyncStatus =
@@ -776,6 +780,54 @@ export function conversationData(entry: {
   to: string | null;
 }): Record<string, unknown> {
   return { from: entry.from, to: entry.to };
+}
+
+/** What an `artifact` timeline entry's `data` says. */
+export interface TaskArtifactEntry {
+  artifactId: string;
+  title: string;
+  version: number;
+  kind?: import("./artifacts").ArtifactKind | undefined;
+  summary?: string | undefined;
+}
+
+/** An `artifact` entry's `data` read, or undefined when required fields are missing. */
+export function artifactEntry(
+  data: Record<string, unknown>,
+): TaskArtifactEntry | undefined {
+  if (
+    typeof data.artifactId !== "string" ||
+    typeof data.title !== "string" ||
+    typeof data.version !== "number"
+  ) {
+    return undefined;
+  }
+  const kind =
+    typeof data.kind === "string"
+      ? (data.kind as import("./artifacts").ArtifactKind)
+      : undefined;
+  return {
+    artifactId: data.artifactId,
+    title: data.title,
+    version: data.version,
+    ...(kind !== undefined ? { kind } : {}),
+    ...(typeof data.summary === "string" ? { summary: data.summary } : {}),
+  };
+}
+
+/** An `artifact` entry's `data`, as the host writes it. */
+export function artifactData(
+  entry: TaskArtifactEntry,
+): Record<string, unknown> {
+  return {
+    artifactId: entry.artifactId,
+    title: entry.title,
+    version: entry.version,
+    ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
+    ...(entry.summary !== undefined && entry.summary !== ""
+      ? { summary: entry.summary }
+      : {}),
+  };
 }
 
 /**

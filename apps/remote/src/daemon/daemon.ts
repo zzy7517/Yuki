@@ -2459,6 +2459,47 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : undefined,
         ),
       ),
+    "artifact.pullChunk": async (client, id, params) => {
+      const rawStat = params.expectedStat;
+      const expectedStat =
+        typeof rawStat === "object" &&
+        rawStat !== null &&
+        typeof (rawStat as Record<string, unknown>).dev === "number" &&
+        typeof (rawStat as Record<string, unknown>).ino === "number" &&
+        typeof (rawStat as Record<string, unknown>).size === "number" &&
+        typeof (rawStat as Record<string, unknown>).mtimeMs === "number"
+          ? {
+              dev: (rawStat as Record<string, number>).dev!,
+              ino: (rawStat as Record<string, number>).ino!,
+              size: (rawStat as Record<string, number>).size!,
+              mtimeMs: (rawStat as Record<string, number>).mtimeMs!,
+            }
+          : undefined;
+      respond(
+        client,
+        id,
+        await services.artifactPullChunk({
+          root: text(params, "root"),
+          path: text(params, "path"),
+          ...(typeof params.offset === "number"
+            ? { offset: params.offset }
+            : {}),
+          ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
+          ...(expectedStat === undefined ? {} : { expectedStat }),
+        }),
+      );
+    },
+    "artifact.writeWorkspace": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.artifactWriteWorkspace({
+          root: text(params, "root"),
+          path: text(params, "path"),
+          dataBase64: text(params, "dataBase64"),
+          ...(params.overwrite === true ? { overwrite: true } : {}),
+        }),
+      ),
   };
 
   const onRequest = async (

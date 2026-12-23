@@ -100,8 +100,15 @@ import {
   updateRustAcceleration,
 } from "../rust-acceleration";
 import type { Paths } from "../self";
+import { artifactPullChunk, artifactWriteWorkspace } from "./artifacts";
 import { badRequest, Refused } from "./errors";
-import { ErrorCode } from "../protocol";
+import {
+  ErrorCode,
+  type ArtifactPullChunkReply,
+  type ArtifactPullChunkRequest,
+  type ArtifactWriteWorkspaceReply,
+  type ArtifactWriteWorkspaceRequest,
+} from "../protocol";
 
 /** How long a git the host asks of has, and the most it may say. */
 const GIT_MS = 20_000;
@@ -202,6 +209,12 @@ export interface Services {
   ): Promise<{ probe: RustHostProbe; changed: boolean }>;
   rustRollback(version?: string): Promise<RustHostProbe>;
   rustUninstall(removeCache?: boolean): Promise<RustHostProbe>;
+  artifactPullChunk(
+    req: ArtifactPullChunkRequest,
+  ): Promise<ArtifactPullChunkReply>;
+  artifactWriteWorkspace(
+    req: ArtifactWriteWorkspaceRequest,
+  ): Promise<ArtifactWriteWorkspaceReply>;
 }
 
 export interface ServiceOptions {
@@ -783,5 +796,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         throw error;
       }
     },
+    artifactPullChunk: (req) => artifactPullChunk(req),
+    artifactWriteWorkspace: (req) => artifactWriteWorkspace(req),
   };
 }

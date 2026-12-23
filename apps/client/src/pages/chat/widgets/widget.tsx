@@ -12,8 +12,12 @@ import {
   row,
   SkeletonBar,
 } from "../../../components";
-import { space } from "../../../components/tokens";
+import { space, control, icon } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
+import { showToast } from "../../../components/toast";
+import { useHost } from "../../../services/host";
+import { problemText } from "../../../services/problem-text";
+import type { OpenArtifactInput } from "../../../services/artifacts";
 import { widgetDocument } from "./widget-document";
 
 const MAX_CODE = 60_000;
@@ -47,10 +51,71 @@ export function widgetFrom(block: RunBlock) {
 
 export function Widget(props: {
   value: NonNullable<ReturnType<typeof widgetFrom>>;
+  conversationId?: string | undefined;
+  messageId?: string | undefined;
   onDraft?: (text: string) => void;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
 }) {
+  const host = useHost();
   const c = colors();
   const fonts = Fonts();
+  const savingArtifact = signal(false);
+  const savedArtifact = signal<
+    { artifactId: string; title: string; version: number } | undefined
+  >(undefined);
+  const canSaveArtifact = () =>
+    !props.value.streaming &&
+    Boolean(props.conversationId && props.messageId) &&
+    host.can("artifacts.createFromWidget");
+
+  async function saveAsArtifact(openAfter = false) {
+    if (savingArtifact() || !props.conversationId || !props.messageId) return;
+    const existing = savedArtifact();
+    if (existing) {
+      props.onOpenArtifact?.({
+        artifactId: existing.artifactId,
+        title: existing.title,
+        kind: "html",
+        version: existing.version,
+        mode: "preview",
+      });
+      return;
+    }
+    savingArtifact.set(true);
+    try {
+      const result = await host.call("artifacts", "createFromWidget", {
+        conversationId: props.conversationId,
+        messageId: props.messageId,
+        blockId: props.value.id,
+        title: props.value.title,
+        fallbackCode: props.value.code,
+      });
+      const created = {
+        artifactId: result.artifact.id,
+        title: result.artifact.title,
+        version: result.version.version,
+      };
+      savedArtifact.set(created);
+      showToast({ title: uiText("artifactSavedFromWidget") });
+      if (openAfter) {
+        props.onOpenArtifact?.({
+          artifactId: created.artifactId,
+          title: created.title,
+          kind: "html",
+          version: created.version,
+          mode: "preview",
+        });
+      }
+    } catch (error) {
+      showToast({
+        title: uiText("artifactSaveFailed"),
+        body: problemText(error),
+        tone: "red",
+      });
+    } finally {
+      savingArtifact.set(false);
+    }
+  }
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
@@ -179,6 +244,57 @@ export function Widget(props: {
 
   return (
     <View style={{ alignSelf: "stretch", minWidth: 0, gap: space[4] }}>
+      <If when={canSaveArtifact()}>
+        <View
+          testID="widget-artifact-bar"
+          style={{
+            ...row,
+            justifyContent: "flex-end",
+            gap: space[4],
+          }}
+        >
+          <If
+            when={savedArtifact()}
+            else={
+              <Button
+                label={
+                  savingArtifact()
+                    ? uiText("artifactSavingFromWidget")
+                    : uiText("artifactSaveFromWidget")
+                }
+                icon="artifact"
+                tone="ghost"
+                size={control.sm}
+                iconSize={icon.sm}
+                labelVariant="caption"
+                busy={savingArtifact()}
+                disabled={savingArtifact()}
+                onPress={() => void saveAsArtifact(false)}
+              />
+            }
+          >
+            {(saved) => (
+              <Button
+                label={uiText("artifactOpenInTab")}
+                icon="artifact"
+                tone="ghost"
+                size={control.sm}
+                iconSize={icon.sm}
+                labelVariant="caption"
+                onPress={() =>
+                  props.onOpenArtifact?.({
+                    artifactId: saved().artifactId,
+                    title: saved().title,
+                    kind: "html",
+                    version: saved().version,
+                    mode: "preview",
+                  })
+                }
+              />
+            )}
+          </If>
+        </View>
+      </If>
       <If when={problem()}>
         <View
           style={{

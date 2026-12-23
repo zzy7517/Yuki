@@ -40,18 +40,22 @@ import type {
   InputOrigin,
   UserQuestionAnswer,
 } from "@botiverse/oar";
-import type {
-  ChatAnswer,
-  ChatAsk,
-  InboxResponse,
-  InteractionView,
-  MessageStatus,
-  MessageView,
-  SendResult,
+import {
+  isPictureType,
+  messageArtifactCitationsOf,
+  type ChatAnswer,
+  type ChatAsk,
+  type InboxResponse,
+  type InteractionView,
+  type MessageArtifactCitation,
+  type MessageStatus,
+  type MessageView,
+  type SendResult,
 } from "@yuki/client-contracts";
 import type { ProjectWorkspace } from "@yuki/reposcan";
 import { basename } from "node:path";
-import type { Attachments } from "../attachments";
+import { fileSize, MAX_IMAGES, type Attachments } from "../attachments";
+import type { Artifacts } from "../artifacts";
 import { AgentFiles } from "../agent-files";
 import { Agents, type AgentSnapshot } from "../agents";
 import { hasPendingRequestFrom } from "../collab";
@@ -188,6 +192,8 @@ interface SendInput {
   clientId?: string | undefined;
   blocks?: readonly (readonly [number, number])[] | undefined;
   attachments?: readonly string[] | undefined;
+  /** Optional `@artifact` citations attached via the composer menu. */
+  artifactRefs?: readonly MessageArtifactCitation[] | undefined;
   /**
    * Set when a chat platform wrote this message. Kept on the row so the reply that answers it
    * can be sent back to that person (`channels/`).
@@ -219,6 +225,16 @@ interface EngineDeps {
   sessions: Sessions;
   /** The files a message carries: what it claims, and what its readers are told of them. */
   attachments: Attachments;
+  /** Persistent artifacts store for expanding `@artifact` citations into turn briefings. */
+  artifacts?: Artifacts | undefined;
+  /** Push cited binary/image artifacts to an SSH remote machine's cache directory. */
+  pushArtifactToRemote?:
+    | ((
+        machineId: string,
+        cacheFilename: string,
+        bytes: Buffer,
+      ) => Promise<string | undefined>)
+    | undefined;
   warn: (message: string) => void;
   /** What a runtime is called in a sentence (a failed reply names it), as the machine it runs on says of it. */
   label: (runtimeId: string, machineId?: string | null) => string;
@@ -344,6 +360,8 @@ export class Engine {
   readonly #projects: Projects;
   readonly #sessions: Sessions;
   readonly #attachments: Attachments;
+  readonly #artifacts: Artifacts | undefined;
+  readonly #pushArtifactToRemote: EngineDeps["pushArtifactToRemote"];
   readonly #warn: (message: string) => void;
   readonly #label: (runtimeId: string, machineId?: string | null) => string;
   readonly #elsewhere: (machineId?: string | null) => string | null;
@@ -430,6 +448,8 @@ export class Engine {
     this.#projects = deps.projects;
     this.#sessions = deps.sessions;
     this.#attachments = deps.attachments;
+    this.#artifacts = deps.artifacts;
+    this.#pushArtifactToRemote = deps.pushArtifactToRemote;
     this.#warn = deps.warn;
     this.#label = deps.label;
     this.#elsewhere = deps.elsewhere ?? (() => null);
@@ -887,10 +907,11 @@ export class Engine {
     const conversation =
       draft?.chat ?? this.#conversations.require(input.conversationId!);
     const files = input.attachments ?? [];
-    // Absent and blank are the same complaint: there is nothing to say. Files alone are something
-    // to say, though: a screenshot with no words is a message.
+    const artifactRefs = input.artifactRefs ?? [];
+    // Absent and blank are the same complaint: there is nothing to say. Files or artifact
+    // citations alone are something to say, though.
     const text = (input.text ?? "").trim();
-    if (text === "" && files.length === 0)
+    if (text === "" && files.length === 0 && artifactRefs.length === 0)
       throw new Refusal("empty", "there is nothing in the message to send");
     this.#wakeThere(conversation);
     if (input.clientId !== undefined) {
@@ -1003,6 +1024,8 @@ export class Engine {
             : { joinedReplies: plannedReplies }),
           // The files it carries, as the page draws them and as its readers are told.
           ...(carried.length === 0 ? {} : { attachments: carried }),
+          // Persistent `@artifact` citations attached to the message.
+          ...(artifactRefs.length === 0 ? {} : { artifactRefs }),
           // Where the sender's folded pastes sit in `text`, kept as sent and never read.
           ...(blocks.length === 0 ? {} : { blocks }),
           // Activity consumers use the original client correlation id when supplied.
@@ -3249,22 +3272,107 @@ export class Engine {
   ) {
     const handed = new Map<
       string,
-      { lines: readonly string[]; images: readonly InputImage[] }
+      {
+        lines: readonly string[];
+        artifactLines: readonly string[];
+        images: readonly InputImage[];
+      }
     >();
     let handing;
     for (const row of shown) {
       const files = filesOfRow(row);
-      if (files.length === 0) continue;
+      const citations = messageArtifactCitationsOf(row.data);
+      if (files.length === 0 && citations.length === 0) continue;
       handing ??= await this.#files.handedTo(me, options);
-      handed.set(
-        row.id,
-        await this.#attachments.tell(
-          this.attachmentOwner(conversation),
-          files,
-          handing.onThisMachine,
-          { machineId: me.machineId, images: handing.images },
-        ),
-      );
+      const told =
+        files.length > 0
+          ? await this.#attachments.tell(
+              this.attachmentOwner(conversation),
+              files,
+              handing.onThisMachine,
+              { machineId: me.machineId, images: handing.images },
+            )
+          : { lines: [] as string[], images: [] as InputImage[] };
+
+      const artifactLines: string[] = [];
+      const images: InputImage[] = [...told.images];
+      if (citations.length > 0 && this.#artifacts !== undefined) {
+        for (const cite of citations) {
+          const detail = this.#artifacts.get(cite.artifactId);
+          if (detail === undefined) {
+            artifactLines.push(
+              `- Artifact ${cite.artifactId}: deleted or unavailable`,
+            );
+            continue;
+          }
+          const targetVer = cite.version ?? detail.currentVersion;
+          const ver =
+            detail.versions.find((entry) => entry.version === targetVer) ??
+            detail.versions[0];
+          if (ver === undefined) {
+            artifactLines.push(
+              `- Artifact "${detail.title}" (${detail.id}): version v${targetVer} unavailable`,
+            );
+            continue;
+          }
+          const baseMime = (ver.contentType.split(";")[0] ?? "")
+            .trim()
+            .toLowerCase();
+          const isRasterImage =
+            isPictureType(baseMime) && baseMime !== "image/svg+xml";
+          if (isRasterImage) {
+            let placedPath: string | undefined;
+            if (handing.onThisMachine) {
+              placedPath = this.#artifacts.filePathOf(
+                detail.id,
+                ver.version,
+                ver.filename,
+              );
+            } else if (
+              me.machineId != null &&
+              this.#pushArtifactToRemote !== undefined
+            ) {
+              try {
+                const { bytes } = await this.#artifacts.readBytes(
+                  detail.id,
+                  ver.version,
+                );
+                placedPath = await this.#pushArtifactToRemote(
+                  me.machineId,
+                  `${detail.id}-v${ver.version}-${ver.filename}`,
+                  bytes,
+                );
+              } catch {
+                placedPath = undefined;
+              }
+            }
+            if (
+              placedPath !== undefined &&
+              handing.images &&
+              images.length < MAX_IMAGES
+            ) {
+              images.push({ path: placedPath, mediaType: baseMime });
+              artifactLines.push(
+                `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)}): image attached and readable at ${placedPath}`,
+              );
+            } else {
+              artifactLines.push(
+                `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)})${placedPath ? `: open at ${placedPath}` : ""}. Call read_artifact(artifact_id="${detail.id}", version=${ver.version}) if needed.`,
+              );
+            }
+          } else {
+            artifactLines.push(
+              `- Artifact "${detail.title}" (artifact_id: ${detail.id}, v${ver.version}, ${detail.kind}, ${ver.filename}, ${fileSize(ver.size)}). Call read_artifact(artifact_id="${detail.id}", version=${ver.version}) to read its content.`,
+            );
+          }
+        }
+      }
+
+      handed.set(row.id, {
+        lines: told.lines,
+        artifactLines,
+        images,
+      });
     }
     return handed;
   }
@@ -3309,7 +3417,13 @@ export class Engine {
         await this.#filesFor(conversation, [trigger], me, options)
       ).get(trigger.id);
       return {
-        text: background + [trigger.text, ...(files?.lines ?? [])].join("\n"),
+        text:
+          background +
+          [
+            trigger.text,
+            ...(files?.lines ?? []),
+            ...(files?.artifactLines ?? []),
+          ].join("\n"),
         seen: trigger.seq,
         images: files?.images ?? [],
       };
@@ -3392,6 +3506,7 @@ export class Engine {
           this.#agents.get(agentId)?.name ?? "another agent",
         // Its own machine's paths, or the ones pushed onto another (`Attachments.tell`).
         filesOf: (message) => handed.get(message.id)?.lines ?? [],
+        artifactsOf: (message) => handed.get(message.id)?.artifactLines ?? [],
         // A member holding no session is about to open one; one whose mark is back at the start
         // had its side rebuilt (`retireAgent`, `#replace`, a clearing, a rewind). Either way the
         // session that answers has none of the conversation in it, so it is told all of it again.

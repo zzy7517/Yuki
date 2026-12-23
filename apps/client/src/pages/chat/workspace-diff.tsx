@@ -54,6 +54,7 @@ import { uiText } from "../../i18n";
 import {
   isRowInSelection,
   lineAnnotateLabel,
+  type DiffSelection,
   type DiffSideChoice,
 } from "./workspace-annotation";
 import { countsOf } from "./workspace-tree";
@@ -62,19 +63,19 @@ export type FileViewState = Pick<
   WorkspaceState,
   "opened" | "place" | "rememberPlace"
 >;
-export type DiffState = FileViewState &
+export type DiffState = Pick<WorkspaceState, "place" | "rememberPlace"> &
   Pick<
     WorkspaceState,
-    | "activeStatus"
     | "annotateCurrent"
-    | "annotation"
     | "canAnnotateDiff"
     | "change"
-    | "edit"
     | "pickDiffLine"
     | "split"
     | "wrap"
-  >;
+  > &
+  Partial<Pick<WorkspaceState, "opened" | "activeStatus" | "edit">> & {
+    annotation: () => { selection: DiffSelection } | undefined;
+  };
 
 /*
  * One file's diff, as the workspace panel shows it: a line of the file to a row, with the old and
@@ -337,7 +338,7 @@ export function WorkspaceDiff(props: {
     wide() && state.split() ? "split" : state.wrap() ? "wrap" : "normal";
   const deleted = () =>
     view().change === "deleted" ||
-    state.activeStatus()?.changes.find((one) => one.path === view().path)
+    state.activeStatus?.()?.changes.find((one) => one.path === view().path)
       ?.change === "deleted";
   const split = () => mode() === "split";
   const wrap = () => mode() !== "normal";
@@ -428,7 +429,7 @@ export function WorkspaceDiff(props: {
       <If when={!view().binary && !count() && !deleted() && !view().truncated}>
         <More
           text={uiText(
-            state.opened()?.committed
+            state.opened?.()?.committed
               ? "workspaceMetadata"
               : "workspaceNoChange",
           )}
@@ -525,7 +526,7 @@ export function WorkspaceDiff(props: {
               onPress={() => state.annotateCurrent(current(), split())}
             />
           </If>
-          <If when={!deleted()}>
+          <If when={!deleted() && state.edit !== undefined}>
             <Button
               label={uiText("workspaceOpen")}
               icon="file"
@@ -534,7 +535,7 @@ export function WorkspaceDiff(props: {
               size={control.md}
               iconTestID="workspace-edit"
               onPress={() =>
-                void state.edit(
+                void state.edit?.(
                   view().path,
                   unified().rows.find(
                     (row) => row.pair?.anchor && row.pair.stop === current(),
@@ -573,7 +574,7 @@ export function WorkspaceDiff(props: {
  * time the view is opened, and given to the list it is drawn in as the row it opens at.
  */
 function keeper(
-  state: FileViewState | undefined,
+  state: Pick<WorkspaceState, "place" | "rememberPlace"> | undefined,
   kind: () => WorkspacePlaceKind,
 ) {
   let list: ListRef | undefined;
@@ -706,10 +707,12 @@ function Lines(props: {
                     {(pair) => {
                       const canAnnotate = state.canAnnotateDiff();
                       const canEdit = () =>
-                        !props.deleted() && !props.view().binary;
+                        state.edit !== undefined &&
+                        !props.deleted() &&
+                        !props.view().binary;
                       const editAt = (targetLine: number) => {
                         state.change.set(Math.max(0, pair().stop));
-                        void state.edit(props.view().path, targetLine);
+                        void state.edit?.(props.view().path, targetLine);
                       };
                       const pickRow = (one: Row, side: DiffSideChoice) => {
                         if (one.hunk === undefined || one.row === undefined)

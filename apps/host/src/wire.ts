@@ -150,6 +150,11 @@ export class Args<A = unknown> {
     return this.#string(key);
   }
 
+  /** Read an optional untyped extension field (for forward-compatible wire additions). */
+  extra(key: string): unknown {
+    return this.#field(key);
+  }
+
   /** A string, or `null` to clear it, or `undefined` for "leave it". */
   nullableString<K extends string & ArgKey<A, string | null | undefined>>(
     key: K,
