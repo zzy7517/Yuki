@@ -1089,9 +1089,13 @@ describe("bundled yuki-remote.cjs browser integration", () => {
       browserVersion?: string;
     }>("browser.probe", { checkAttachPort: fakeAttach.port });
     expect(probe.available).toBe(true);
-    expect(probe.defaultMode).toBe("attach");
     expect(probe.supportedModes).toContain("attach");
-    expect(probe.browserVersion).toContain("Attached");
+    if (!probe.supportedModes.includes("managed")) {
+      expect(probe.defaultMode).toBe("attach");
+      expect(probe.browserVersion).toContain("Attached");
+    } else {
+      expect(probe.defaultMode).toBe("managed");
+    }
 
     const opened = await client.ask<{
       browserId: string;

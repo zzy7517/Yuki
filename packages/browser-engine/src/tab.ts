@@ -525,7 +525,15 @@ export class BrowserTab {
           this.#currentActionLoadError = errorText;
           loadWaiter.cancel();
         } else if (isSameDoc) {
-          // Same-document #hash navigations do not fire loadEventFired.
+          // Same-document #hash navigations do not fire loadEventFired, but when the target URL
+          // differs from the current URL Chromium emits Page.navigatedWithinDocument
+          // asynchronously. Wait briefly so the committed URL settles before #refreshPageMeta().
+          if (this.#url !== safeUrl) {
+            await Promise.race([
+              loadWaiter.promise,
+              this.#cancellableSleep(500),
+            ]);
+          }
           loadWaiter.cancel();
         } else {
           const outcome = await loadWaiter.promise;

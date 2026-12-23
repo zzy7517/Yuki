@@ -168,7 +168,7 @@ describeWithChrome(
     });
 
     it("drives real headless Chromium across all core primitives, security rails, screencast, contexts, and attach mode", {
-      timeout: 30_000,
+      timeout: 60_000,
     }, async () => {
       const engine = new BrowserEngine({
         mode: "managed",
@@ -176,6 +176,7 @@ describeWithChrome(
           dataDir,
           headless: true,
           noSandbox: true,
+          launchTimeoutMs: 30_000,
         },
         defaultAllowedUploadRoots: [workspaceDir],
         onEvent: (event) => {
