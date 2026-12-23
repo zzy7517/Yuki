@@ -271,6 +271,7 @@ interface Ready {
   probe: string[];
   marker: string | null;
   sshClient: string | null;
+  pnpmVerifyDeps: string | null;
   path0: string;
   /** What a login shell keeps a coding CLI signed in and pointed at its model by. */
   login: {
@@ -2791,6 +2792,62 @@ describe("the daemon", { timeout: 90_000 }, () => {
     for (const name of Object.keys(values)) expect(said).toContain(name);
     for (const value of Object.values(values))
       expect(said).not.toContain(value);
+    client.end();
+  });
+
+  it("injects pnpm_config_verify_deps_before_run=warn for LayerFS sessions without overriding user config", async () => {
+    // Strip any pnpm_config_verify_deps_before_run inherited from `pnpm exec vitest`.
+    const one = await daemon({
+      env: {
+        pnpm_config_verify_deps_before_run: undefined,
+        PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: undefined,
+      },
+    });
+    const client = await Client.open(one.paths.socket);
+    const layerDir = join(one.dir, "layer-worktree");
+    mkdirSync(join(layerDir, ".git"), { recursive: true });
+    writeFileSync(join(layerDir, ".git", "yuki-layerfs"), "w1234");
+    const plainDir = join(one.dir, "plain-worktree");
+    mkdirSync(plainDir, { recursive: true });
+
+    // LayerFS workspace without user override -> guarded with warn.
+    const guarded = await client.ask<{ sessionId: string }>("session.start", {
+      ...sessionStart(one, "task-layer-default"),
+      options: { cwd: layerDir },
+    });
+    await until(
+      () => readyIn(client, guarded.sessionId) !== undefined,
+      "guarded ready",
+    );
+    expect(readyIn(client, guarded.sessionId)?.pnpmVerifyDeps).toBe("warn");
+
+    // LayerFS workspace with explicit user override -> preserved untouched.
+    const overridden = await client.ask<{ sessionId: string }>(
+      "session.start",
+      {
+        ...sessionStart(one, "task-layer-override"),
+        options: {
+          cwd: layerDir,
+          env: { pnpm_config_verify_deps_before_run: "error" },
+        },
+      },
+    );
+    await until(
+      () => readyIn(client, overridden.sessionId) !== undefined,
+      "overridden ready",
+    );
+    expect(readyIn(client, overridden.sessionId)?.pnpmVerifyDeps).toBe("error");
+
+    // Non-LayerFS directory -> no guard injected.
+    const plain = await client.ask<{ sessionId: string }>("session.start", {
+      ...sessionStart(one, "task-plain"),
+      options: { cwd: plainDir },
+    });
+    await until(
+      () => readyIn(client, plain.sessionId) !== undefined,
+      "plain ready",
+    );
+    expect(readyIn(client, plain.sessionId)?.pnpmVerifyDeps).toBeNull();
     client.end();
   });
 });

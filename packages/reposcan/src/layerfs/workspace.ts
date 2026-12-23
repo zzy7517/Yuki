@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { promisify } from "node:util";
 import {
   lstat,
@@ -23,6 +24,7 @@ import {
 import type { TakingInput, WorktreeTaking } from "../cleanup";
 import {
   BUILT_FROM,
+  DEPS_CACHE_VERSION,
   depsRoot,
   INSTALLS,
   listCachedDeps,
@@ -91,17 +93,31 @@ export async function isBrokenMount(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Resolve symlinks on the parent directory while preserving the mountpoint basename so
+ * `fusermount3 -uz` / `umount -f` receive the canonical mount table path even when the leaf
+ * itself returns `EIO` (making `realpath(path)` fail).
+ */
+async function canonicalMountPath(path: string): Promise<string> {
+  const resolved = resolve(path);
+  const parent = await realpath(dirname(resolved)).catch(() =>
+    dirname(resolved),
+  );
+  return join(parent, basename(resolved));
+}
+
 async function lazyUnmount(path: string): Promise<void> {
+  const target = await canonicalMountPath(path);
   if (process.platform === "darwin") {
-    await run("umount", ["-f", path], { timeout: 15_000 });
+    await run("umount", ["-f", target], { timeout: 15_000 });
     return;
   }
   if (process.platform === "linux") {
     try {
-      await run("fusermount3", ["-uz", path], { timeout: 15_000 });
+      await run("fusermount3", ["-uz", target], { timeout: 15_000 });
     } catch (error) {
       if (missing(error)) {
-        await run("fusermount", ["-uz", path], { timeout: 15_000 });
+        await run("fusermount", ["-uz", target], { timeout: 15_000 });
         return;
       }
       throw error;
@@ -383,6 +399,51 @@ export async function hasLayer(path: string): Promise<boolean> {
   if (await read(path)) return true;
   await checkOrphan(path);
   return false;
+}
+
+const PNPM_VERIFY_DEPS_ENV = "pnpm_config_verify_deps_before_run";
+
+/** True when `cwd` itself or an ancestor directory is a mounted LayerFS task workspace. */
+function insideLayerWorkspace(cwd: string): boolean {
+  let current = resolve(cwd);
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      const info = lstatSync(marker(current), { throwIfNoEntry: false });
+      if (info?.isFile() === true) return true;
+    } catch {
+      // Unreadable or broken mount; stop probing this level and continue up.
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
+/**
+ * Default session environment guards for LayerFS workspaces.
+ *
+ * pnpm v12 enables `verifyDepsBeforeRun=install` by default; on a LayerFS FUSE mount, an
+ * implicit pre-script reinstall hits cross-device `storeDir` fallback and concurrently deletes
+ * `node_modules/.pnpm`, which can latch LayerFS v2.0.0 FUSE `EIO`. Setting `"warn"` prevents
+ * destructive implicit purges while still warning loudly when dependencies drift, and never
+ * overrides an explicit user-configured `pnpm_config_verify_deps_before_run` value.
+ */
+export function layerfsSessionEnv(
+  cwd: string,
+  existingEnv: Readonly<Record<string, string | null | undefined>> = {},
+): Readonly<Record<string, string>> | undefined {
+  if (!insideLayerWorkspace(cwd)) return undefined;
+  for (const [key, value] of Object.entries(existingEnv)) {
+    if (
+      key.toLowerCase() === PNPM_VERIFY_DEPS_ENV &&
+      value !== undefined &&
+      value !== ""
+    ) {
+      return undefined;
+    }
+  }
+  return { [PNPM_VERIFY_DEPS_ENV]: "warn" };
 }
 
 /** Git can only enumerate linked worktrees. Include active independent task directories too. */
@@ -780,7 +841,7 @@ async function depsSignature(
       directory,
       matched.lockfile,
       oids,
-      hit ? "cached" : "uncached",
+      hit ? `cached:v${String(DEPS_CACHE_VERSION)}` : "uncached",
     ]);
   }
   return parts.length === 0 ? "" : hash(JSON.stringify(parts));

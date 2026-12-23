@@ -75,6 +75,7 @@ import type {
 } from "@yuki/client-contracts";
 import { UNATTENDED_SESSION_MS } from "@yuki/remote/protocol";
 import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
+import { layerfsSessionEnv } from "@yuki/reposcan";
 import type { ProjectRustResolution } from "../rust-acceleration";
 import type { AgentSnapshot } from "../agents";
 import type { Wire } from "../pipe/wire-service";
@@ -4572,8 +4573,9 @@ export class Sessions {
     /** Whether a prompt on this runtime may carry images, if declared before open. */
     images: boolean | undefined;
     initialRustActivation: RustSessionActivation;
-    /** Whether `env` was added solely for optional Rust acceleration (safe to drop on refusal). */
-    canDropRustEnv: boolean;
+    hasLocalRustEnv: boolean;
+    /** Whether `env` was added solely for optional host guards/acceleration (safe to drop on refusal). */
+    canDropOptionalEnv: boolean;
   } {
     const refused = refusalsOf(runtime, installation);
     // A task's session that would be opened without its tools could never report: it is not opened.
@@ -4646,11 +4648,20 @@ export class Sessions {
         }
       }
     }
+    const localLayerEnv =
+      !isSshRuntime && !leader && refused.env === undefined
+        ? layerfsSessionEnv(record.cwd, process.env)
+        : undefined;
+    const localOptionalEnv =
+      localLayerEnv !== undefined || localRustEnv !== undefined
+        ? { ...(localLayerEnv ?? {}), ...(localRustEnv ?? {}) }
+        : undefined;
     return {
       instructed,
       images: declaredImages(runtime, installation),
       initialRustActivation,
-      canDropRustEnv: localRustEnv !== undefined && !leader,
+      hasLocalRustEnv: localRustEnv !== undefined,
+      canDropOptionalEnv: localOptionalEnv !== undefined && !leader,
       build: (kept) => {
         const model = modelForLaunch(record.model, agent.model);
         // Pending native `toApp` requests are tracked by the daemon and replayed on reattach.
@@ -4664,8 +4675,8 @@ export class Sessions {
           ? leaderOptions(record.runtime, refused, asks)
           : undefined;
         const env =
-          kept.env && localRustEnv !== undefined
-            ? { ...localRustEnv, ...(leaderExtra?.env ?? {}) }
+          kept.env && localOptionalEnv !== undefined
+            ? { ...localOptionalEnv, ...(leaderExtra?.env ?? {}) }
             : leaderExtra?.env;
         const systemParts = [
           ...(kept.appendSystemPrompt && instructed ? [instructions] : []),
@@ -4738,7 +4749,8 @@ export class Sessions {
       /** Whether the instructions were this open's to give at all. */
       instructed: boolean;
       initialRustActivation: RustSessionActivation;
-      canDropRustEnv: boolean;
+      hasLocalRustEnv: boolean;
+      canDropOptionalEnv: boolean;
     },
     effort: string | undefined,
     record: SessionRecord,
@@ -4803,20 +4815,24 @@ export class Sessions {
       } catch (error) {
         // The runtime does not accept session-level env overrides: fall back to the default
         // toolchain cleanly without failing the session, and record the refusal honestly.
-        // Never drop `env` when it carries mandatory Leader launch restrictions (`!canDropRustEnv`).
+        // Never drop `env` when it carries mandatory Leader launch restrictions (`!canDropOptionalEnv`).
         const refusedEnv =
-          options.canDropRustEnv &&
+          options.canDropOptionalEnv &&
           kept.env &&
           error instanceof UnsupportedOptionError &&
           error.option === "env";
         if (refusedEnv) {
           kept.env = false;
-          rustActivation = {
-            status: "runtime_unsupported",
-            reason: error.message,
-          };
+          if (options.hasLocalRustEnv) {
+            rustActivation = {
+              status: "runtime_unsupported",
+              reason: error.message,
+            };
+          }
           this.#warn(
-            `[sessions] ${record.runtime} refused session env; opening without Rust build acceleration`,
+            options.hasLocalRustEnv
+              ? `[sessions] ${record.runtime} refused session env; opening without Rust build acceleration`
+              : `[sessions] ${record.runtime} refused session env; opening without LayerFS env guards`,
           );
           continue;
         }

@@ -2,9 +2,12 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,8 +21,26 @@ let lazyUnmountClears = true;
 function brokenErrorFor(target: unknown): NodeJS.ErrnoException | undefined {
   if (typeof target !== "string") return undefined;
   const resolved = resolve(target);
+  const canonicalParent = (() => {
+    try {
+      return realpathSync(join(resolved, ".."));
+    } catch {
+      return undefined;
+    }
+  })();
+  const candidates =
+    canonicalParent === undefined
+      ? [resolved]
+      : [
+          resolved,
+          join(canonicalParent, resolved.slice(resolved.lastIndexOf("/") + 1)),
+        ];
   for (const [mount, code] of brokenMounts) {
-    if (resolved === mount || resolved.startsWith(`${mount}/`)) {
+    if (
+      candidates.some(
+        (candidate) => candidate === mount || candidate.startsWith(`${mount}/`),
+      )
+    ) {
       const error = new Error(
         `${code}: ${code === "EIO" ? "i/o error" : "socket is not connected"}, stat '${target}'`,
       ) as NodeJS.ErrnoException;
@@ -120,6 +141,7 @@ import {
   checkpointWorkspace,
   gitEnv,
   inspectWorktree,
+  leftoverWorktrees,
   listWorktrees,
   prepareWorktree,
   removeDeadWorktree,
@@ -338,6 +360,52 @@ describe.skipIf(process.platform === "win32")(
         ),
       });
       expect(lazyUnmounts).toContain(resolve(first.path));
+    }, 20000);
+
+    it("surfaces broken EIO LayerFS mounts in leftoverWorktrees instead of hiding them", async () => {
+      const first = await make(1);
+      const second = await make(2);
+      brokenMounts.set(resolve(first.path), "EIO");
+
+      const leftovers = await leftoverWorktrees(root(), [second.path]);
+      expect(leftovers).toEqual([
+        { path: first.path, projectId: "", number: 1 },
+      ]);
+    }, 20000);
+
+    it("canonicalizes symlinked worktree roots before calling lazy unmount on a broken EIO mount", async () => {
+      const realRoot = join(dir, "real-worktrees");
+      const linkRoot = join(dir, "linked-worktrees");
+      mkdirSync(realRoot, { recursive: true });
+      symlinkSync(realRoot, linkRoot);
+
+      const first = await prepareWorktree(runner, {
+        projectPath: project(),
+        root: linkRoot,
+        projectId: "alpha",
+        number: 1,
+      });
+      expect(await checkpointWorkspace(first.path, linkRoot)).toBe(true);
+
+      // Poison the canonical mountpoint (just like Linux VFS when accessing through a symlinked parent).
+      const canonicalPath = join(realpathSync(realRoot), "task-1");
+      brokenMounts.set(canonicalPath, "EIO");
+      writeFileSync(
+        join(linkRoot, ".layerfs", "runtime", "fail-force-unmount"),
+        "",
+      );
+
+      const prevLen = lazyUnmounts.length;
+      const reopened = await prepareWorktree(runner, {
+        projectPath: project(),
+        root: linkRoot,
+        projectId: "alpha",
+        number: 1,
+      });
+      expect(reopened.created).toBe(true);
+      const calledTargets = lazyUnmounts.slice(prevLen);
+      expect(calledTargets).toContain(canonicalPath);
+      expect(calledTargets).not.toContain(resolve(first.path));
     }, 20000);
   },
 );

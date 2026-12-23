@@ -161,7 +161,7 @@ const MARKER = ".yuki-deps.json";
  * - v3 also captures workspace sub-package `node_modules` directories and strips in-tree
  *   `.pnpm-store` caches so monorepo clones do not trigger `verifyDepsBeforeRun` reinstalls.
  */
-const COPY_VERSION = 3;
+export const DEPS_CACHE_VERSION = 3;
 
 /** Subdirectory under a cache entry holding cloned workspace sub-package `node_modules`. */
 const WORKSPACE_MODULES = "workspaces";
@@ -265,7 +265,32 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
     // Something is already there: the executor made it, or an earlier run of this task did. Left
     // alone, and kept if it is not kept yet — it cost what it cost, and the next task can have it.
     if (occupied(target)) {
-      if (input.cachedOnly !== true) await relocatePnpmWorkspaceState(at);
+      if (input.cachedOnly !== true) {
+        const ready = await readKeptMarker(entry, point);
+        if (
+          ready !== null &&
+          hasMissingWorkspaceDirs(ready.workspaceDirs, at) &&
+          (await compatibleWorkspaceRoot(entry, at))
+        ) {
+          await release(entry);
+          try {
+            const added = await cloneMissingWorkspaceDirs(
+              entry,
+              ready.workspaceDirs,
+              at,
+            );
+            if (added.length > 0) {
+              await touchMarker(entry);
+              cloned += 1;
+            }
+          } catch (error) {
+            input.warn(
+              `[deps] could not backfill workspace dependencies of ${point.directory}: ${said(error)}`,
+            );
+          }
+        }
+        await relocatePnpmWorkspaceState(at);
+      }
       // An existing worktree may itself be a copy of an old, damaged entry.
       if (input.cachedOnly || occupied(join(entry, MARKER))) continue;
       if (await keepIfNoOneElseIs(input, point, entry)) kept += 1;
@@ -438,7 +463,7 @@ export interface CachedDepEntry {
   readonly key: string;
 }
 
-/** Completed v2 dependency cache entries currently stored for `projectId`. */
+/** Completed dependency cache entries at `DEPS_CACHE_VERSION` currently stored for `projectId`. */
 export async function listCachedDeps(
   cacheRoot: string,
   projectId: string,
@@ -457,7 +482,7 @@ export async function listCachedDeps(
     if (splitAt < 0) continue;
     const marker = await readMarker(join(projectDir, item.name));
     if (
-      marker?.version !== COPY_VERSION ||
+      marker?.version !== DEPS_CACHE_VERSION ||
       typeof marker.directory !== "string" ||
       typeof marker.lockfile !== "string" ||
       parseWorkspaceDirs(marker.workspaceDirs) === null
@@ -575,7 +600,7 @@ async function readKeptMarker(
 ): Promise<ValidKeptMarker | null> {
   const marker = await readMarker(entry);
   if (
-    marker?.version !== COPY_VERSION ||
+    marker?.version !== DEPS_CACHE_VERSION ||
     marker.directory !== point.directory ||
     marker.lockfile !== point.lockfile
   )
@@ -648,6 +673,98 @@ async function sameFilesystem(left: string, right: string): Promise<boolean> {
   }
 }
 
+type PnpmLockfileState =
+  | "missing"
+  | "unreadable"
+  | { readonly lockfile: string | undefined };
+
+/** Read pnpm's recorded lockfile digest from `.pnpm-workspace-state-v1.json`. */
+async function readPnpmLockfileDigest(
+  installRoot: string,
+): Promise<PnpmLockfileState> {
+  const statePath = join(installRoot, DEPENDENCIES, PNPM_WORKSPACE_STATE);
+  let raw: string;
+  try {
+    raw = await readFile(statePath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+    return "unreadable";
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "unreadable";
+  }
+  if (!isRecord(parsed)) return "unreadable";
+  const lockfile =
+    isRecord(parsed.validation) &&
+    typeof parsed.validation.lockfile === "string"
+      ? parsed.validation.lockfile
+      : undefined;
+  return { lockfile };
+}
+
+/**
+ * Verify that an existing root `node_modules` tree matches the cached entry's pnpm lockfile
+ * digest before backfilling missing workspace sub-package `node_modules` directories.
+ */
+async function compatibleWorkspaceRoot(
+  entry: string,
+  installRoot: string,
+): Promise<boolean> {
+  const worktreeState = await readPnpmLockfileDigest(installRoot);
+  if (worktreeState === "unreadable") return false;
+  if (worktreeState === "missing") return true;
+  const entryState = await readPnpmLockfileDigest(entry);
+  if (entryState === "unreadable") return false;
+  if (
+    entryState !== "missing" &&
+    entryState.lockfile !== undefined &&
+    worktreeState.lockfile !== undefined
+  ) {
+    return entryState.lockfile === worktreeState.lockfile;
+  }
+  return true;
+}
+
+/** Determine the previous workspace root prefix stored in pnpm's workspace state JSON. */
+function inferPnpmOldRoot(
+  projects: Record<string, unknown>,
+  validationFiles: Record<string, unknown> | undefined,
+): string | undefined {
+  const projectKeys = Object.keys(projects);
+  const [firstKey, ...restKeys] = projectKeys;
+  if (firstKey === undefined || firstKey === "") return undefined;
+  const isPrefixOfAll = (candidate: string): boolean =>
+    candidate !== "" &&
+    projectKeys.every(
+      (key) =>
+        key === candidate ||
+        key.startsWith(`${candidate}/`) ||
+        key.startsWith(`${candidate}\\`),
+    );
+  let shortest = firstKey;
+  for (const key of restKeys) {
+    if (key.length < shortest.length) shortest = key;
+  }
+  if (isPrefixOfAll(shortest)) return shortest;
+  if (validationFiles !== undefined) {
+    for (const fileKey of Object.keys(validationFiles)) {
+      const suffix =
+        fileKey.endsWith("/pnpm-lock.yaml") ||
+        fileKey.endsWith("\\pnpm-lock.yaml")
+          ? "/pnpm-lock.yaml".length
+          : 0;
+      if (suffix === 0) continue;
+      const candidate = fileKey.slice(0, fileKey.length - suffix);
+      if (isPrefixOfAll(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
 /** Rewrite absolute worktree root keys in pnpm's workspace state file to match `installRoot`. */
 async function relocatePnpmWorkspaceState(installRoot: string): Promise<void> {
   const statePath = join(installRoot, DEPENDENCIES, PNPM_WORKSPACE_STATE);
@@ -664,18 +781,12 @@ async function relocatePnpmWorkspaceState(installRoot: string): Promise<void> {
     return;
   }
   if (!isRecord(parsed) || !isRecord(parsed.projects)) return;
-  const projectKeys = Object.keys(parsed.projects);
-  const [firstKey, ...restKeys] = projectKeys;
-  if (firstKey === undefined || firstKey === "") return;
-  let oldRoot = firstKey;
-  for (const key of restKeys) {
-    if (key.length < oldRoot.length) oldRoot = key;
-  }
-  const hasOldPrefix = (key: string): boolean =>
-    key === oldRoot ||
-    key.startsWith(`${oldRoot}/`) ||
-    key.startsWith(`${oldRoot}\\`);
-  if (!projectKeys.every(hasOldPrefix)) return;
+  const validationFiles =
+    isRecord(parsed.validation) && isRecord(parsed.validation.files)
+      ? parsed.validation.files
+      : undefined;
+  const oldRoot = inferPnpmOldRoot(parsed.projects, validationFiles);
+  if (oldRoot === undefined) return;
 
   const newRoot = await realpath(installRoot).catch(() => resolve(installRoot));
   if (oldRoot === newRoot) return;
@@ -703,10 +814,10 @@ async function relocatePnpmWorkspaceState(installRoot: string): Promise<void> {
     ...parsed,
     projects: remapKeys(parsed.projects),
   };
-  if (isRecord(parsed.validation) && isRecord(parsed.validation.files)) {
+  if (isRecord(parsed.validation) && validationFiles !== undefined) {
     updated.validation = {
       ...parsed.validation,
-      files: remapKeys(parsed.validation.files),
+      files: remapKeys(validationFiles),
     };
   }
   const dir = dirname(statePath);
@@ -733,6 +844,52 @@ async function discardSeeded(trees: readonly SeededTree[]): Promise<void> {
   }
 }
 
+/** Cheap check whether any recorded workspace sub-package directory exists without `node_modules`. */
+function hasMissingWorkspaceDirs(
+  workspaceDirs: readonly string[],
+  installRoot: string,
+): boolean {
+  for (const subDir of workspaceDirs) {
+    const subRel = join(...subDir.split("/"));
+    if (!insideWorktree(installRoot, subRel)) continue;
+    const pkgDir = join(installRoot, subRel);
+    const pkgInfo = lstatSync(pkgDir, { throwIfNoEntry: false });
+    if (pkgInfo?.isDirectory() !== true) continue;
+    if (!occupied(join(pkgDir, DEPENDENCIES))) return true;
+  }
+  return false;
+}
+
+/**
+ * Clone any missing workspace sub-package `node_modules` directories from `entry` into
+ * `installRoot`, rolling back newly created sub-package trees if any clone fails.
+ */
+async function cloneMissingWorkspaceDirs(
+  entry: string,
+  workspaceDirs: readonly string[],
+  installRoot: string,
+): Promise<SeededTree[]> {
+  const created: SeededTree[] = [];
+  try {
+    for (const subDir of workspaceDirs) {
+      const subRel = join(...subDir.split("/"));
+      if (!insideWorktree(installRoot, subRel)) continue;
+      const pkgDir = join(installRoot, subRel);
+      const pkgInfo = await lstat(pkgDir).catch(() => undefined);
+      if (pkgInfo?.isDirectory() !== true) continue;
+      const subTarget = join(pkgDir, DEPENDENCIES);
+      if (occupied(subTarget)) continue;
+      const subSource = join(entry, WORKSPACE_MODULES, subRel, DEPENDENCIES);
+      const subStats = await cloneTree(subSource, subTarget);
+      created.push({ path: subTarget, dev: subStats.dev, ino: subStats.ino });
+    }
+    return created;
+  } catch (error) {
+    await discardSeeded(created);
+    throw error;
+  }
+}
+
 /**
  * Clone a kept cache entry (root `node_modules` plus every recorded workspace sub-package
  * `node_modules`) into `installRoot`, rolling back newly created trees if any step fails.
@@ -747,18 +904,12 @@ async function cloneEntry(
   try {
     const rootStats = await cloneTree(join(entry, DEPENDENCIES), rootTarget);
     created.push({ path: rootTarget, dev: rootStats.dev, ino: rootStats.ino });
-    for (const subDir of workspaceDirs) {
-      const subRel = join(...subDir.split("/"));
-      if (!insideWorktree(installRoot, subRel)) continue;
-      const pkgDir = join(installRoot, subRel);
-      const pkgInfo = await lstat(pkgDir).catch(() => undefined);
-      if (pkgInfo?.isDirectory() !== true) continue;
-      const subTarget = join(pkgDir, DEPENDENCIES);
-      if (occupied(subTarget)) continue;
-      const subSource = join(entry, WORKSPACE_MODULES, subRel, DEPENDENCIES);
-      const subStats = await cloneTree(subSource, subTarget);
-      created.push({ path: subTarget, dev: subStats.dev, ino: subStats.ino });
-    }
+    const subTrees = await cloneMissingWorkspaceDirs(
+      entry,
+      workspaceDirs,
+      installRoot,
+    );
+    created.push(...subTrees);
     await relocatePnpmWorkspaceState(installRoot);
     return created;
   } catch (error) {
@@ -890,7 +1041,7 @@ async function keep(
       join(entry, MARKER),
       `${JSON.stringify(
         {
-          version: COPY_VERSION,
+          version: DEPS_CACHE_VERSION,
           directory: point.directory,
           command: point.command,
           lockfile: point.lockfile,

@@ -39,6 +39,7 @@ export {
 export {
   type DepsInput,
   type DepsOutcome,
+  DEPS_CACHE_VERSION,
   DEPS_INSTALL_TIMEOUT_MS,
   DepsTidy,
   depsRoot,
@@ -154,6 +155,7 @@ export {
   createLayerGuard,
   GIT_BLOB_TIMEOUT_MS,
   LAYERFS_VERSION,
+  layerfsSessionEnv,
   layerGuide,
   layerPackageDir,
   layerPackages,

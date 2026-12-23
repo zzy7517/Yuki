@@ -1388,4 +1388,182 @@ EOF
       join(thirdReal, "pnpm-lock.yaml"),
     ]);
   });
+
+  it("backfills missing workspace sub-package node_modules on an occupied root when v3 cache lockfile matches, and skips on mismatch or unreadable state", async () => {
+    const first = workspaceProject("ws-backfill-first");
+    const preUpgrade = workspaceProject("ws-backfill-pre");
+    const mismatched = workspaceProject("ws-backfill-mismatch");
+    const corrupt = workspaceProject("ws-backfill-corrupt");
+    const cache = somewhere("ws-backfill-cache");
+    scriptPnpm(`
+mkdir -p node_modules apps/client/node_modules packages/shared/node_modules
+printf 'root-v3' > node_modules/root.txt
+printf 'client-v3' > apps/client/node_modules/client.txt
+printf 'shared-v3' > packages/shared/node_modules/shared.txt
+cat > node_modules/.pnpm-workspace-state-v1.json <<EOF
+{
+  "projects": {
+    "$PWD": { "name": "root" },
+    "$PWD/apps/client": { "name": "@app/client" },
+    "$PWD/packages/shared": { "name": "@app/shared" }
+  },
+  "validation": {
+    "lockfile": "digest-match",
+    "files": {
+      "$PWD/pnpm-lock.yaml": { "size": 10, "digest": "digest-match" }
+    }
+  }
+}
+EOF
+`);
+    expect(
+      await prepareDeps({
+        projectPath: first,
+        worktreePath: first,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "installed", directories: 1 });
+
+    // Simulate a pre-upgrade v2 LayerFS task worktree: root node_modules exists with the same
+    // lockfile digest, but workspace sub-package node_modules directories are missing.
+    mkdirSync(join(preUpgrade, "node_modules"), { recursive: true });
+    writeFileSync(join(preUpgrade, "node_modules", "root.txt"), "root-v2");
+    writeFileSync(
+      join(preUpgrade, "node_modules", ".pnpm-workspace-state-v1.json"),
+      JSON.stringify({
+        projects: {
+          "/old/task-240": { name: "root" },
+          "/old/task-240/apps/client": { name: "@app/client" },
+          "/old/task-240/packages/shared": { name: "@app/shared" },
+        },
+        validation: {
+          lockfile: "digest-match",
+          files: {
+            "/old/task-240/pnpm-lock.yaml": {
+              size: 10,
+              digest: "digest-match",
+            },
+          },
+        },
+      }),
+    );
+    expect(
+      await prepareDeps({
+        projectPath: preUpgrade,
+        worktreePath: preUpgrade,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "cloned", directories: 1 });
+    expect(
+      readFileSync(join(preUpgrade, "node_modules", "root.txt"), "utf8"),
+    ).toBe("root-v2");
+    expect(
+      readFileSync(
+        join(preUpgrade, "apps", "client", "node_modules", "client.txt"),
+        "utf8",
+      ),
+    ).toBe("client-v3");
+    expect(
+      readFileSync(
+        join(preUpgrade, "packages", "shared", "node_modules", "shared.txt"),
+        "utf8",
+      ),
+    ).toBe("shared-v3");
+    const preState = JSON.parse(
+      readFileSync(
+        join(preUpgrade, "node_modules", ".pnpm-workspace-state-v1.json"),
+        "utf8",
+      ),
+    ) as { projects: Record<string, unknown> };
+    expect(Object.keys(preState.projects)).toContain(realpathSync(preUpgrade));
+
+    // Lockfile digest mismatch: must NOT mix sub-package node_modules from a different lockfile.
+    mkdirSync(join(mismatched, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(mismatched, "node_modules", ".pnpm-workspace-state-v1.json"),
+      JSON.stringify({
+        projects: { "/old/other": { name: "root" } },
+        validation: { lockfile: "digest-different" },
+      }),
+    );
+    expect(
+      await prepareDeps({
+        projectPath: mismatched,
+        worktreePath: mismatched,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(existsSync(join(mismatched, "apps", "client", "node_modules"))).toBe(
+      false,
+    );
+
+    // Unreadable/corrupt workspace state JSON means unknown: must NOT backfill blindly.
+    mkdirSync(join(corrupt, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(corrupt, "node_modules", ".pnpm-workspace-state-v1.json"),
+      "{not-valid-json",
+    );
+    expect(
+      await prepareDeps({
+        projectPath: corrupt,
+        worktreePath: corrupt,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(existsSync(join(corrupt, "apps", "client", "node_modules"))).toBe(
+      false,
+    );
+  });
+
+  it("relocates rootless pnpm workspace state paths using validation.files lockfile key", async () => {
+    const wt = workspaceProject("ws-rootless");
+    const cache = somewhere("ws-rootless-cache");
+    mkdirSync(join(wt, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(wt, "node_modules", ".pnpm-workspace-state-v1.json"),
+      JSON.stringify({
+        projects: {
+          "/old/root/apps/client": { name: "@app/client" },
+          "/old/root/packages/shared": { name: "@app/shared" },
+        },
+        validation: {
+          files: {
+            "/old/root/pnpm-lock.yaml": { size: 10, digest: "abc" },
+          },
+        },
+      }),
+    );
+    await prepareDeps({
+      projectPath: wt,
+      worktreePath: wt,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    const relocated = JSON.parse(
+      readFileSync(
+        join(wt, "node_modules", ".pnpm-workspace-state-v1.json"),
+        "utf8",
+      ),
+    ) as {
+      projects: Record<string, unknown>;
+      validation: { files: Record<string, unknown> };
+    };
+    const wtReal = realpathSync(wt);
+    expect(Object.keys(relocated.projects).sort()).toEqual([
+      join(wtReal, "apps", "client"),
+      join(wtReal, "packages", "shared"),
+    ]);
+    expect(Object.keys(relocated.validation.files)).toEqual([
+      join(wtReal, "pnpm-lock.yaml"),
+    ]);
+  });
 });
