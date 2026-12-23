@@ -1100,10 +1100,11 @@ export function SubscriptionBar(props: {
                   height: props.phone ? control.md : control.sm,
                   paddingHorizontal: space[8],
                   borderWidth: border.hair,
-                  borderColor: overviewOpen() ? c().ink : c().border,
+                  borderColor: overviewOpen() ? c().ink : "transparent",
                   borderRadius: radius.md,
-                  backgroundColor: overviewOpen() ? c().selected : c().canvas,
-                  boxShadow: overviewOpen() ? undefined : shadow().control,
+                  backgroundColor: overviewOpen()
+                    ? c().selected
+                    : "transparent",
                   cursor: "pointer",
                   ...hoverFade(),
                 }}
