@@ -1,16 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { hostLayout } from "./mac-desktop-host.mjs";
 import { releaseConfig } from "./mac-release-config.mjs";
-import { stage } from "./mac-release.mjs";
+import {
+  NODE_RUNTIME_ENTITLEMENTS,
+  resignBundle,
+  resolveOptions,
+  stage,
+} from "./mac-release.mjs";
+
+const MACH_O_64_LE = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]);
 
 const root = resolve(import.meta.dirname, "..");
 const repository = "example/yuki-downloads";
@@ -122,4 +132,159 @@ test("nsh stages a release and signs the exact platform paths, refusing a differ
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Developer ID re-signing applies hardened runtime, Node JIT entitlements, and seals Yuki.app last", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-release-sign-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bundle = join(dir, "build", "Yuki.app");
+  const layout = hostLayout(join(bundle, "Contents", "Resources"));
+  const armNode = layout.node("arm64");
+  const x64Node = layout.node("x64");
+  const esbuild = join(
+    layout.runtime,
+    "node_modules/.pnpm/@esbuild+darwin-arm64@0.28.2/node_modules/@esbuild/darwin-arm64/bin/esbuild",
+  );
+  const libsql = join(
+    layout.runtime,
+    "node_modules/.pnpm/@libsql+darwin-x64@0.5.29/node_modules/@libsql/darwin-x64/index.node",
+  );
+  for (const file of [armNode, x64Node, esbuild, libsql]) {
+    mkdirSync(resolve(file, ".."), { recursive: true });
+    writeFileSync(file, MACH_O_64_LE);
+  }
+
+  const identity = "Developer ID Application: Example Corp (TEAM123456)";
+  const calls = [];
+  resignBundle({
+    bundle,
+    identity,
+    entitlementsDir: dir,
+    exec: (cmd, ...args) => calls.push([cmd, ...args]),
+  });
+
+  const plistPath = join(dir, "node-entitlements.plist");
+  assert.equal(existsSync(plistPath), true);
+  assert.equal(readFileSync(plistPath, "utf8"), NODE_RUNTIME_ENTITLEMENTS);
+  assert.match(
+    NODE_RUNTIME_ENTITLEMENTS,
+    /com\.apple\.security\.cs\.allow-jit/,
+  );
+  assert.match(
+    NODE_RUNTIME_ENTITLEMENTS,
+    /com\.apple\.security\.cs\.allow-unsigned-executable-memory/,
+  );
+  assert.match(
+    NODE_RUNTIME_ENTITLEMENTS,
+    /com\.apple\.security\.cs\.disable-library-validation/,
+  );
+
+  assert.deepEqual(calls, [
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      identity,
+      esbuild,
+    ],
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      identity,
+      libsql,
+    ],
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--entitlements",
+      plistPath,
+      "--sign",
+      identity,
+      armNode,
+    ],
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--entitlements",
+      plistPath,
+      "--sign",
+      identity,
+      x64Node,
+    ],
+    [
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--preserve-metadata=entitlements",
+      "--sign",
+      identity,
+      bundle,
+    ],
+  ]);
+});
+
+test("resolveOptions validates smoke and Developer ID release environments", (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "yuki-opts-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  writeFileSync(join(temp, "yuki.secret"), "secret-key\n");
+  writeFileSync(join(temp, "yuki.pub"), "public-key\n");
+
+  const smoke = resolveOptions(commit, {
+    argv: ["node", "scripts/mac-release.mjs", "--smoke"],
+    env: {
+      RUNNER_TEMP: temp,
+      VERSION: "0.0.0",
+      BUILD: "1",
+      YUKI_MAC_RELEASE_REPO: repository,
+    },
+  });
+  assert.equal(smoke.smoke, true);
+  assert.equal(smoke.identity, undefined);
+  assert.equal(smoke.temp, temp);
+
+  const release = resolveOptions(commit, {
+    argv: ["node", "scripts/mac-release.mjs"],
+    env: {
+      RUNNER_TEMP: temp,
+      VERSION: version,
+      BUILD: String(build),
+      YUKI_MAC_RELEASE_REPO: repository,
+      YUKI_MAC_IDENTITY: "Developer ID Application: Example Corp (TEAM123456)",
+    },
+  });
+  assert.equal(release.smoke, false);
+  assert.equal(
+    release.identity,
+    "Developer ID Application: Example Corp (TEAM123456)",
+  );
+
+  assert.throws(
+    () =>
+      resolveOptions(commit, {
+        argv: ["node", "scripts/mac-release.mjs"],
+        env: {
+          RUNNER_TEMP: temp,
+          VERSION: version,
+          BUILD: String(build),
+          YUKI_MAC_RELEASE_REPO: repository,
+          YUKI_MAC_IDENTITY: "Apple Development: Someone",
+        },
+      }),
+    /Developer ID Application/u,
+  );
 });

@@ -2,7 +2,9 @@
 // Build on the GitHub macOS runner. Publishing the result is a separate step.
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   copyFileSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,12 +14,18 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RELEASES, VERSION, installArchiveToCache } from "./nsh.mjs";
 import { releaseConfig, stableVersion } from "./mac-release-config.mjs";
 import { writeAssets } from "./client-assets.mjs";
-import { assertEmbedded, embedDesktopHost } from "./mac-desktop-host.mjs";
+import {
+  assertEmbedded,
+  embedDesktopHost,
+  findMachOBinaries,
+  hostLayout,
+} from "./mac-desktop-host.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -65,14 +73,6 @@ function universalTools(dir) {
     });
 }
 
-function required(name) {
-  const value = process.env[name]?.trim();
-  if (!value) {
-    throw new Error(`Missing ${name}`);
-  }
-  return value;
-}
-
 export async function stage(dir, commit, config) {
   const app = join(dir, "apps/client");
   const tar = join(dir, "source.tar");
@@ -112,11 +112,100 @@ export function adhocConfig(version, build) {
   };
 }
 
-function options(commit) {
-  if (process.argv[2] === "--adhoc") {
-    return adhocConfig(process.env.VERSION, Number(process.env.BUILD));
+/** Hardened Runtime entitlements required by the embedded Node 24 binaries. */
+export const NODE_RUNTIME_ENTITLEMENTS = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>
+`;
+
+function ensureOwnerWritable(filePath) {
+  const mode = lstatSync(filePath).mode & 0o777;
+  if ((mode & 0o200) === 0) {
+    chmodSync(filePath, mode | 0o200);
   }
-  const temp = required("RUNNER_TEMP");
+}
+
+/**
+ * Re-sign `Yuki.app` from the inside out after embedding Node and `@yuki/host`,
+ * preserving any entitlements `nsh package` attached to the outer app bundle.
+ */
+export function resignBundle({
+  bundle,
+  identity,
+  entitlementsDir,
+  exec = run,
+}) {
+  const resources = join(bundle, "Contents", "Resources");
+  const layout = hostLayout(resources);
+  const nodeBinaries = new Set([layout.node("arm64"), layout.node("x64")]);
+  const embedded = findMachOBinaries(resources);
+  if (embedded.length === 0) {
+    throw new Error(`No embedded Mach-O binaries found under ${resources}`);
+  }
+
+  const signIdentity = identity ?? "-";
+  let nodeEntitlementsPath;
+  if (identity) {
+    if (!entitlementsDir) {
+      throw new Error("Missing entitlementsDir for Developer ID re-signing");
+    }
+    nodeEntitlementsPath = join(entitlementsDir, "node-entitlements.plist");
+    writeFileSync(nodeEntitlementsPath, NODE_RUNTIME_ENTITLEMENTS);
+  }
+
+  for (const binary of embedded) {
+    ensureOwnerWritable(binary);
+    const args = ["--force"];
+    if (identity) {
+      args.push("--options", "runtime", "--timestamp");
+      if (nodeBinaries.has(binary)) {
+        args.push("--entitlements", nodeEntitlementsPath);
+      }
+    }
+    args.push("--sign", signIdentity, binary);
+    exec("codesign", ...args);
+  }
+
+  const bundleArgs = ["--force"];
+  if (identity) {
+    bundleArgs.push("--options", "runtime", "--timestamp");
+  }
+  bundleArgs.push(
+    "--preserve-metadata=entitlements",
+    "--sign",
+    signIdentity,
+    bundle,
+  );
+  exec("codesign", ...bundleArgs);
+}
+
+export function resolveOptions(
+  commit,
+  { argv = process.argv, env = process.env } = {},
+) {
+  const req = (name) => {
+    const value = env[name]?.trim();
+    if (!value) {
+      throw new Error(`Missing ${name}`);
+    }
+    return value;
+  };
+  if (argv[2] === "--adhoc") {
+    return {
+      temp: env.RUNNER_TEMP?.trim() || tmpdir(),
+      ...adhocConfig(env.VERSION, Number(env.BUILD)),
+    };
+  }
+  const temp = req("RUNNER_TEMP");
   const key = realpathSync(join(temp, "yuki.secret"));
   if (key.startsWith(root + sep)) {
     throw new Error("Keep the signing key outside the checkout");
@@ -125,8 +214,8 @@ function options(commit) {
   if (publicKey === readFileSync(key, "utf8").trim()) {
     throw new Error("The public and private keys must be different");
   }
-  const smoke = process.argv[2] === "--smoke";
-  const identity = smoke ? undefined : required("YUKI_MAC_IDENTITY");
+  const smoke = argv[2] === "--smoke";
+  const identity = smoke ? undefined : req("YUKI_MAC_IDENTITY");
   if (identity && !identity.startsWith("Developer ID Application: ")) {
     throw new Error("Use a Developer ID Application identity");
   }
@@ -136,10 +225,10 @@ function options(commit) {
     identity,
     smoke,
     ...releaseConfig({
-      version: process.env.VERSION,
-      build: Number(process.env.BUILD),
+      version: env.VERSION,
+      build: Number(env.BUILD),
       commit,
-      repository: process.env.YUKI_MAC_RELEASE_REPO,
+      repository: env.YUKI_MAC_RELEASE_REPO,
       publicKey,
     }),
   };
@@ -156,7 +245,7 @@ async function main() {
   }
   const commit = git("rev-parse", "HEAD");
   const { tag, assets, config, archives, zip, identity, temp, key, smoke } =
-    options(commit);
+    resolveOptions(commit);
   const out = join(root, "apps/client/dist-macos");
   mkdirSync(out, { recursive: true });
   const dir = mkdtempSync(join(out, ".stage-"));
@@ -190,6 +279,8 @@ async function main() {
       cacheDir: join(temp, "yuki-node-runtime"),
     });
     assertEmbedded(bundle);
+    resignBundle({ bundle, identity, entitlementsDir: dir });
+    run("codesign", "--verify", "--deep", "--strict", bundle);
     if (identity) {
       const submission = join(dir, "Yuki.zip");
       run("ditto", "-c", "-k", "--keepParent", bundle, submission);
@@ -206,8 +297,8 @@ async function main() {
       );
       run("xcrun", "stapler", "staple", bundle);
       run("xcrun", "stapler", "validate", bundle);
+      run("codesign", "--verify", "--deep", "--strict", bundle);
     }
-    run("codesign", "--verify", "--deep", "--strict", bundle);
     // nsh made archives before stapling. Only ship the stapled bytes.
     const dist = join(dir, "release");
     mkdirSync(dist);

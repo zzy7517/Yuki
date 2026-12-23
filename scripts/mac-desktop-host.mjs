@@ -12,15 +12,27 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
+  readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+
+const THIN_MACH_O_MAGICS = new Set([
+  0xfeedface, // MH_MAGIC (32-bit BE)
+  0xcefaedfe, // MH_CIGAM (32-bit LE)
+  0xfeedfacf, // MH_MAGIC_64 (64-bit BE)
+  0xcffaedfe, // MH_CIGAM_64 (64-bit LE)
+]);
 
 export const NODE_VERSION = "24.22.3";
 export const NODE_DIST = `https://nodejs.org/dist/v${NODE_VERSION}`;
@@ -121,10 +133,138 @@ export function unpackNode(archive, pin, dest) {
   return unpacked;
 }
 
+/**
+ * pnpm deploy arguments that install production dependencies for both Apple
+ * Silicon and Intel macOS so a universal Yuki.app runs on either architecture.
+ * Uses `--flag=value` so pnpm's variadic `--cpu` option never swallows `dest`.
+ */
+export function deployHostArgs(dest) {
+  return [
+    "--filter",
+    "@yuki/host",
+    "deploy",
+    "--prod",
+    "--frozen-lockfile",
+    "--ignore-scripts",
+    "--os=darwin",
+    "--cpu=arm64",
+    "--cpu=x64",
+    dest,
+  ];
+}
+
+export function isMachOHeader(header, fileSize = header.length) {
+  if (header.length < 4 || fileSize < 4) return false;
+  const magic = header.readUInt32BE(0);
+  if (THIN_MACH_O_MAGICS.has(magic)) return true;
+  if (header.length < 8) return false;
+  // Universal Mach-O shares 0xcafebabe with Java .class files (whose bytes 4..7
+  // encode minor/major version with major >= 45). Mach-O fat headers store a
+  // small positive architecture count in bytes 4..7.
+  if (magic === 0xcafebabe || magic === 0xcafebabf) {
+    const archCount = header.readUInt32BE(4);
+    const entrySize = magic === 0xcafebabf ? 32 : 20;
+    return (
+      archCount >= 1 && archCount <= 32 && fileSize >= 8 + archCount * entrySize
+    );
+  }
+  if (magic === 0xbebafeca || magic === 0xbfbafeca) {
+    const archCount = header.readUInt32LE(4);
+    const entrySize = magic === 0xbfbafeca ? 32 : 20;
+    return (
+      archCount >= 1 && archCount <= 32 && fileSize >= 8 + archCount * entrySize
+    );
+  }
+  return false;
+}
+
+export function isMachOFile(filePath) {
+  let fd;
+  try {
+    const stats = lstatSync(filePath);
+    if (!stats.isFile() || stats.size < 4) return false;
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(Math.min(8, stats.size));
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    return isMachOHeader(buf.subarray(0, bytesRead), stats.size);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Find every Mach-O binary under `rootDir` without following symlinks, sorted
+ * deepest-first for inside-out code signing.
+ */
+export function findMachOBinaries(rootDir) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && isMachOFile(full)) {
+        found.push(full);
+      }
+    }
+  };
+  if (existsSync(rootDir)) {
+    walk(rootDir);
+  }
+  return found.sort((a, b) => {
+    const depthDiff = b.split(sep).length - a.split(sep).length;
+    return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+  });
+}
+
+/**
+ * Verify that deployed `@yuki/host` carries symmetric `darwin-arm64` and
+ * `darwin-x64` optional native packages in its `.pnpm` store.
+ */
+export function assertUniversalRuntime(runtimeDir) {
+  const pnpmDir = join(runtimeDir, "node_modules", ".pnpm");
+  if (!existsSync(pnpmDir)) {
+    throw new Error(
+      `Deployed host is missing native dependency store at ${pnpmDir}`,
+    );
+  }
+  const arm64 = new Set();
+  const x64 = new Set();
+  for (const entry of readdirSync(pnpmDir)) {
+    if (entry.includes("darwin-arm64")) {
+      arm64.add(entry.replaceAll("darwin-arm64", "darwin-<arch>"));
+    }
+    if (entry.includes("darwin-x64")) {
+      x64.add(entry.replaceAll("darwin-x64", "darwin-<arch>"));
+    }
+  }
+  if (arm64.size === 0 || x64.size === 0) {
+    throw new Error(
+      `Deployed host is missing Darwin native packages (arm64: ${arm64.size}, x64: ${x64.size})`,
+    );
+  }
+  const missingX64 = [...arm64].filter((pkg) => !x64.has(pkg)).sort();
+  const missingArm64 = [...x64].filter((pkg) => !arm64.has(pkg)).sort();
+  if (missingX64.length > 0 || missingArm64.length > 0) {
+    const details = [
+      missingX64.length > 0 ? `missing x64: ${missingX64.join(", ")}` : "",
+      missingArm64.length > 0
+        ? `missing arm64: ${missingArm64.join(", ")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("; ");
+    throw new Error(
+      `Deployed host has asymmetric Darwin native packages (${details})`,
+    );
+  }
+}
+
 export function deployHost(root, dest) {
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
-  run("pnpm", ["--filter", "@yuki/host", "deploy", "--prod", dest], root);
+  run("pnpm", deployHostArgs(dest), root);
   copyFileSync(
     join(root, "apps/host/desktop-launch.mjs"),
     join(dest, "desktop-launch.mjs"),
@@ -133,6 +273,7 @@ export function deployHost(root, dest) {
   if (!existsSync(join(dest, "supervisor.mjs"))) {
     throw new Error("Deployed host is missing supervisor.mjs");
   }
+  assertUniversalRuntime(dest);
 }
 
 export async function embedDesktopHost({ root, bundle, cacheDir }) {
@@ -175,5 +316,6 @@ export function assertEmbedded(bundle) {
   ]) {
     if (!existsSync(path)) throw new Error(`Packaged host is missing ${path}`);
   }
+  assertUniversalRuntime(layout.runtime);
   return layout;
 }
