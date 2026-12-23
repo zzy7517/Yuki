@@ -23,6 +23,7 @@ export * from "./operations";
 export * from "./places";
 export * from "./product";
 export * from "./providers";
+export * from "./quick-messages";
 export * from "./routines";
 export * from "./run";
 export * from "./runtime-inventory";

@@ -4,6 +4,7 @@ import type {
   HostPluginView,
   MachineView,
   McpServerView,
+  QuickMessageView,
   RelayStatusView,
   SkillView,
   UpgradeCheckView,
@@ -31,6 +32,7 @@ export const sections = [
   ["Messaging", "chat", "channels"],
   ["Remote access", "globe", "remoteAccess"],
   ["Chats", "chat", "chats"],
+  ["Quick messages", "lightning", "quickMessages"],
   ["Memory", "book", "memoryTitle"],
   ["MCP servers", "plug", "mcpServers"],
   ["Skills", "book", "skills"],
@@ -58,6 +60,7 @@ export const settingSectionsOf = (
     Features,
     | "logs"
     | "memory"
+    | "quickMessages"
     | "mcp"
     | "skills"
     | "plugins"
@@ -86,6 +89,8 @@ export const settingSectionsOf = (
         return features.logs();
       case "Memory":
         return features.memory();
+      case "Quick messages":
+        return features.quickMessages();
       case "MCP servers":
         return features.mcp();
       case "Skills":
@@ -172,6 +177,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
   follow(() => (features.relay() ? "relay" : undefined));
+  follow(() => (features.quickMessages() ? "quickMessages" : undefined));
   const runtimes = createRuntimeListing();
   const chosen = signal<string>();
   const choices = computed(() =>
@@ -289,6 +295,10 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "Chats":
       case "Usage":
         return { text: "" };
+      case "Quick messages": {
+        const count = host.list<QuickMessageView>("quickMessages").length;
+        return { text: count > 0 ? String(count) : "" };
+      }
       case "Workspaces": {
         const id = selected()?.id;
         const list =

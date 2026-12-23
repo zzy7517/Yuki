@@ -41,6 +41,7 @@ import type {
   UpgradeResults,
 } from "./product";
 import type { PlacesResults } from "./places";
+import type { QuickMessageArgs, QuickMessageResults } from "./quick-messages";
 import type {
   RustAccelerationArgs,
   RustAccelerationResults,
@@ -226,6 +227,7 @@ export const OPERATION_ACTIONS = {
     "installTask",
     "installChat",
   ],
+  quickMessages: ["list", "create", "update", "delete", "reorder"],
   relay: [
     "status",
     "devices",
@@ -426,6 +428,7 @@ export interface OperationResults extends UnknownResults {
     installTask: LayerTaskResult;
     installChat: LayerChatResult;
   };
+  quickMessages: QuickMessageResults;
   relay: RelayResults;
   rustAcceleration: RustAccelerationResults;
   schedules: ScheduleResults;
@@ -531,6 +534,7 @@ export interface OperationArgs extends UnknownArgs {
       locale?: "en" | "zh";
     };
   };
+  quickMessages: QuickMessageArgs;
   relay: RelayArgs;
   rustAcceleration: RustAccelerationArgs;
   schedules: ScheduleArgs;

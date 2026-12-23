@@ -96,6 +96,7 @@ import { Dictation } from "./dictation";
 import { ComposerRecipients } from "./composer-recipients";
 import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
+import { QuickMessagesPicker } from "./quick-messages-picker";
 
 import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
 import { extractArtifactCitations } from "./artifact-annotation";
@@ -921,6 +922,103 @@ function ComposerBody(
     flush();
     editor.focus();
   }
+  const canSendQuickNow = () =>
+    !blocked() && !routingBlocked() && !store.rewinding();
+  /** Insert a quick message into the editor, appending after any existing draft. */
+  function insertQuickMessage(value: string) {
+    if (blocked() || editor.composing()) return;
+    const nodes = blocksOf(
+      chatText.read({ text: value, mentions: mentionRefs() }),
+    );
+    if (nodes.length === 0) return;
+    if (isBlankDoc(editor.doc())) {
+      editor.setDoc({ type: DOC_NODES.doc, content: nodes });
+    } else {
+      const existing = editor.doc().content ?? [];
+      editor.setDoc({
+        type: DOC_NODES.doc,
+        content: [...existing, ...nodes],
+      });
+    }
+    editor.session.run(focus("end"));
+    editor.focus();
+  }
+  /** Send a quick message immediately without disturbing any unsent draft in the editor. */
+  function sendQuickMessage(value: string) {
+    if (!canSendQuickNow()) return;
+    const trimmed = value.trim();
+    if (trimmed === "") return;
+    const parsedDoc = chatText.read({ text: value, mentions: mentionRefs() });
+    const quickAddressed = namedOnly()
+      ? addressedIn(parsedDoc, addressable())
+      : undefined;
+    if (quickAddressed && quickAddressed.nameless.length > 0) {
+      insertQuickMessage(value);
+      return;
+    }
+    const slash = trimmed.toLowerCase();
+    if (controlGoal(slash)) return;
+    if (slash === "/clear" || slash === "/new") {
+      if (isPendingMainChat(conversationId)) {
+        showToast({ title: uiText("nothingToClearYet") });
+        return;
+      }
+      if (
+        props.onResetContext ||
+        (props.group &&
+          (host.state().ops.length === 0 ||
+            host.can("conversations.resetContext")))
+      ) {
+        void runSlashReset();
+        return;
+      }
+    }
+    const quickMentions = (() => {
+      if (!props.group) return undefined;
+      if (quickAddressed) {
+        return quickAddressed.ids.length > 0 ? quickAddressed.ids : kept();
+      }
+      return composerTarget({
+        text: value,
+        members: addressable(),
+        sticky: store.value().sticky,
+        steward: leader(),
+      }).mentions;
+    })();
+    const artifactRefs = extractArtifactCitations(value, artifactsList.items());
+    edit({
+      outgoing: [
+        ...outgoing(),
+        placeOutgoing(
+          {
+            id: crypto.randomUUID(),
+            text: value,
+            ...((props.agentPicker === "project" ||
+              props.agentPicker === "task") &&
+            props.leader
+              ? { expectedAgentId: props.leader }
+              : {}),
+            blocks: [],
+            mentions: quickMentions,
+            attachments: [],
+            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
+            at: Date.now(),
+            mode: sendMode(),
+          },
+          {
+            kind: props.kind ?? "group",
+            members: props.members,
+            addressable: props.group
+              ? addressable().map((agent) => agent.id)
+              : undefined,
+            steward: props.leader,
+          },
+        ),
+      ],
+    });
+    flush();
+    editor.focus();
+  }
   /** A failed send back in the box to edit, above what is there. */
   function restore(message: Outgoing) {
     store.remember(message.attachments);
@@ -1399,6 +1497,16 @@ function ComposerBody(
             onSend={send}
             onStop={props.writing ? stopConversation : undefined}
           >
+            <QuickMessagesPicker
+              phone={props.phone}
+              disabled={blocked() || editor.composing()}
+              canSendNow={canSendQuickNow()}
+              onInsert={insertQuickMessage}
+              onSendNow={sendQuickMessage}
+              onRestoreFocus={() => {
+                if (canFocus()) editor.focus();
+              }}
+            />
             <If when={props.agentPicker}>
               <StewardMenu
                 appearance="composer"

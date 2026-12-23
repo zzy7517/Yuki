@@ -52,6 +52,7 @@ import { projectsOf } from "../services/bindings";
 import { hasProjectChats, singleLeader } from "../services/project-chats";
 import { ChatList } from "../navigation/chat-list";
 import { setChatOpener } from "../services/chat-opener";
+import { setSettingsOpener } from "../services/settings-opener";
 import {
   clearAcceptedConversationDraft,
   isKnownConversationDraft,
@@ -751,6 +752,7 @@ export function Workspace(props: {
   follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
+  follow(() => (features.quickMessages() ? "quickMessages" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
   if (platform.os === "web")
     cleanup(
@@ -884,6 +886,9 @@ export function Workspace(props: {
     link(next);
   }
   setChatOpener(open);
+  setSettingsOpener((section) =>
+    showSettings((section as SettingsSection | undefined) ?? "Agents"),
+  );
   const activeId = () => conversation();
   /**
    * The agent creator, opened for the global Leader: the home's own chat, where there is nobody

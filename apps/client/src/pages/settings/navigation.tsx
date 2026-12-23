@@ -34,6 +34,7 @@ const groups = {
   Messaging: "settingsConnections",
   "Remote access": "settingsConnections",
   Chats: "settingsWork",
+  "Quick messages": "settingsWork",
   Memory: "settingsWork",
   Tasks: "settingsWork",
   Workspaces: "settingsWork",

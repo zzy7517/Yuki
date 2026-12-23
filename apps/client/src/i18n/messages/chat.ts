@@ -591,4 +591,22 @@ export const chatMessages = {
   ],
   composerGoalPill: ["Goal", "目标"],
   composerInspectAgent: ["Inspect session", "查看会话详情"],
+  composerQuickMessages: ["Quick messages", "快捷消息"],
+  composerQuickMessagesSearch: ["Search quick messages", "搜索快捷消息"],
+  composerQuickMessagesEmpty: ["No quick messages yet", "还没有快捷消息"],
+  composerQuickMessagesNoMatches: [
+    "No quick messages match",
+    "没有匹配的快捷消息",
+  ],
+  composerQuickMessagesManage: ["Manage quick messages", "管理快捷消息"],
+  composerQuickMessagesOpenSettings: ["Configure in Settings", "前往设置配置"],
+  composerQuickMessagesSendNow: ["Send now", "直接发送"],
+  composerQuickMessagesSendNowItem: [
+    "Send “{{title}}” now",
+    "直接发送「{{title}}」",
+  ],
+  composerQuickMessagesShortcutHint: [
+    "Enter inserts · Shift+Enter sends",
+    "回车填入 · Shift+回车直发",
+  ],
 } as const;

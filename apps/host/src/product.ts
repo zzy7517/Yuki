@@ -66,6 +66,7 @@ import {
   chatArchiveSettings,
   registerChatArchive,
 } from "./conversations/archive";
+import { registerQuickMessages } from "./quick-messages";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import type { AgentRequestEnd, AgentRequestView } from "@yuki/client-contracts";
 import { AgentCollaboration, type AgentRequest } from "./collab";
@@ -1392,6 +1393,11 @@ export function registerProduct(deps: ProductDeps): Product {
         wire.pushNow("projects");
         wire.pushNow("channels");
       },
+    }),
+    registerQuickMessages({
+      wire,
+      store,
+      now: deps.now,
     }),
   );
   sessions.showAll();

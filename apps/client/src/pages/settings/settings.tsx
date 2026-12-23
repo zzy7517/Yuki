@@ -37,6 +37,7 @@ import { Machines } from "./machines/machines";
 import { MachineLibrary } from "./library/machine-library";
 import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
+import { QuickMessagesSettings } from "./quick-messages";
 import { SettingsHostPicker } from "./host-picker";
 import {
   settingsGroup,
@@ -116,7 +117,8 @@ export function Settings(
     name === "Logs" ||
     name === "Messaging" ||
     name === "MCP servers" ||
-    name === "Skills";
+    name === "Skills" ||
+    name === "Quick messages";
   /** The phone and the tablet page draw the section header's row and buttons 28px tall. */
   const tall = () => phone() || props.layout === "tablet";
   const actionSize = () => (tall() ? 28 : undefined);
@@ -314,6 +316,12 @@ export function Settings(
               </If>
               <If when={current() === "Chats"}>
                 <ChatSettings />
+              </If>
+              <If when={current() === "Quick messages"}>
+                <QuickMessagesSettings
+                  layout={props.layout}
+                  onBack={() => section.set(undefined)}
+                />
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings

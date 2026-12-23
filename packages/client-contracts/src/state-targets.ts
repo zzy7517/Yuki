@@ -24,6 +24,7 @@ import type { HostPluginView } from "./host-plugins";
 import type { InboxSections } from "./inbox";
 import type { McpServerView, McpUnreadFile } from "./mcp";
 import type { CloneView, RecentPlace } from "./places/types";
+import type { QuickMessageView } from "./quick-messages";
 import type {
   AgentView,
   ChatArchiveSettings,
@@ -101,6 +102,7 @@ export const STATE_TARGET_SECTIONS = {
   places: ["recent", "clones"],
   plugins: ["list"],
   projects: ["singleLeader", "list", "deleted"],
+  quickMessages: ["list"],
   relay: ["status", "devices"],
   rustAcceleration: ["hosts"],
   schedules: ["list"],
@@ -262,6 +264,9 @@ export interface StaticStateSectionPayloads {
     singleLeader: boolean;
     list: ProjectView[];
     deleted: DeletedProjectView[];
+  };
+  quickMessages: {
+    list: QuickMessageView[];
   };
   relay: {
     status: RelayStatusView;

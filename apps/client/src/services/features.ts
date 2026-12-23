@@ -33,6 +33,8 @@ export interface Features {
   mcp: () => boolean;
   /** Persistent multi-version artifacts (`artifacts.list`). */
   artifacts: () => boolean;
+  /** User-configured quick messages (`quickMessages.list` / `quickMessages.create`). */
+  quickMessages: () => boolean;
   /** A message can carry files (`conversations.attach`). */
   attachments: () => boolean;
   /**
@@ -78,6 +80,8 @@ export function useFeatures(): Features {
     plugins: () => host.can("plugins.setEnabled"),
     mcp: served("mcp"),
     artifacts: () => host.can("artifacts.list"),
+    quickMessages: () =>
+      host.can("quickMessages.list") && host.can("quickMessages.create"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
     upgrade: () => !host.everConnected() || host.can("upgrade.check"),
