@@ -5,6 +5,7 @@
  */
 import {
   isArtifactKind,
+  isShowWidgetTool,
   messageArtifactsOf,
   type AgentMessage,
   type ArtifactActor,
@@ -172,7 +173,7 @@ function extractWidgetFromSessionTranscript(
         if (
           part.type === "toolCall" &&
           part.id === blockId &&
-          part.name === "show_widget"
+          isShowWidgetTool(part.name)
         ) {
           const args = isObject(part.arguments) ? part.arguments : undefined;
           if (

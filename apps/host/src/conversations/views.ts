@@ -4,6 +4,7 @@
  *
  */
 import {
+  isShowWidgetTool,
   taskMessageMeta,
   type ChatAbilities,
   type ConversationArgs,
@@ -65,7 +66,7 @@ function foldTaskProcess(row: MessageView) {
         name,
         status,
         input: label,
-        ...(name === "show_widget" ? { details } : {}),
+        ...(isShowWidgetTool(name) ? { details } : {}),
       };
     });
 }

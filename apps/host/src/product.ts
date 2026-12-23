@@ -15,6 +15,7 @@
  * whose own target `sshHosts` is registered here); and the repositories inside a folder are
  * looked for, to add several at once (`projects.scanNested`, `nested.ts`).
  */
+import type { HostTool } from "@botiverse/oar/mcp";
 import type {
   AgentFields,
   ConversationArgs,
@@ -125,7 +126,13 @@ import { structuredRequest } from "./sessions/structured";
 import { RuntimeBindings } from "./runtime-bindings";
 import { Settings } from "./settings";
 import type { LeaderMemory } from "./memory";
-import type { HostPluginManager } from "./plugins";
+import {
+  GENERATIVE_UI_PLUGIN_ID,
+  GenerativeUiPlugin,
+  HostPluginManager,
+  registerPluginsWire,
+  type SessionConversationId,
+} from "./plugins";
 import type { MemoryLogPlugin } from "./plugins/memory-log";
 import { registerProjectUpdate } from "./project-update";
 import { productMemory } from "./memory/product";
@@ -692,12 +699,17 @@ export function registerProduct(deps: ProductDeps): Product {
       : null;
   };
 
+  const plugins = new HostPluginManager({
+    dataDir: deps.dataDir,
+    warn: deps.warn,
+  });
+  plugins.register(new GenerativeUiPlugin());
+
   const {
     memory,
-    plugins,
     memoryLog,
     memoryNote,
-    sessionMemoryTools,
+    sessionMemoryScope,
     executionMemorySession,
     registerMemory,
     disposeMemory,
@@ -713,8 +725,37 @@ export function registerProduct(deps: ProductDeps): Product {
     ssh,
     primaryId: primary.id,
     dataDir: deps.dataDir,
+    plugins,
     warn: deps.warn,
   });
+
+  const sessionPluginTools = (context: {
+    agentId: string;
+    conversationId: SessionConversationId;
+    projectId?: string;
+    taskId?: string;
+  }): { tools: readonly HostTool[]; instructions?: string } => {
+    const resolveMemoryScope = () => sessionMemoryScope(context);
+    const initialScope = resolveMemoryScope();
+    const bundle = plugins.sessionToolBundle({
+      agentId: context.agentId,
+      conversationId: context.conversationId,
+      ...(context.projectId === undefined
+        ? {}
+        : { projectId: context.projectId }),
+      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
+      ...(initialScope === undefined
+        ? {}
+        : { memoryScope: initialScope, resolveMemoryScope }),
+    });
+    if (bundle.tools.length === 0) return { tools: [] };
+    return {
+      tools: bundle.tools,
+      ...(bundle.instructions.length === 0
+        ? {}
+        : { instructions: bundle.instructions.join("\n\n") }),
+    };
+  };
   sessions.useLeaderPolicy((record) => {
     if (record.taskId !== null) return false;
     const chat = record.conversationId
@@ -928,7 +969,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // What a Leader's tools and turns need of the rest of the host (`ADR-0004`).
     globalLeader,
     occupied: () => engine.occupancies(),
-    sessionTools: sessionMemoryTools,
+    sessionTools: sessionPluginTools,
     executionMemorySession,
     // Agents asking other agents (`collab/`): made after the board, since its tools read it.
     collaboration: (who) =>
@@ -3827,6 +3868,13 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks.register(),
     ssh.register(),
     schedules.register(),
+    registerPluginsWire({
+      wire,
+      plugins,
+      settings,
+      defaultEnabled: { [GENERATIVE_UI_PLUGIN_ID]: true },
+      warn: deps.warn,
+    }),
     registerArtifactsWire({
       wire,
       store,
@@ -3852,6 +3900,7 @@ export function registerProduct(deps: ProductDeps): Product {
   // board is told of both.
   offs.push(
     tasks.board.onChange(({ taskId, kind }) => {
+      plugins.emitEvent({ type: "task.activity", taskId, kind });
       // Paced, not at once: every move on the board is read over the whole task table for the
       // projects, and a burst of them is one change to a page.
       wire.push("projects");
@@ -3978,6 +4027,7 @@ export function registerProduct(deps: ProductDeps): Product {
     memoryLog,
     dispose(): void {
       disposeMemory();
+      void plugins.stop();
       channels.dispose();
       for (const off of offs.reverse()) off();
     },

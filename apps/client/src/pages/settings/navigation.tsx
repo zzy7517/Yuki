@@ -27,6 +27,7 @@ const groups = {
   "Custom agents": "settingsExecution",
   "MCP servers": "settingsExecution",
   Skills: "settingsExecution",
+  Plugins: "settingsExecution",
   Machines: "settingsConnections",
   Logs: "settingsConnections",
   Runtimes: "settingsConnections",

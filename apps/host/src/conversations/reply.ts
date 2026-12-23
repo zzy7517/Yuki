@@ -15,7 +15,7 @@ import type {
   RunBlock,
   ToolActivity,
 } from "@yuki/client-contracts";
-import { splitReply } from "@yuki/client-contracts";
+import { isShowWidgetTool, splitReply } from "@yuki/client-contracts";
 
 /** A tool result's text: its text parts joined. */
 const MAX_OUTPUT = 4_000;
@@ -100,7 +100,7 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
             blocks.push({ type: "text", id: `step${at++}`, text: part.text });
         } else {
           // A call the run ended before the result of stays failed (see `fold.ts`).
-          if (part.name === "show_widget") {
+          if (isShowWidgetTool(part.name)) {
             const rawWidget = widgetDetailsOf(part.arguments as JsonValue);
             if (rawWidget !== undefined) widgetInputs.set(part.id, rawWidget);
           }
@@ -129,11 +129,10 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     if (output !== "") call.output = output.slice(0, MAX_OUTPUT);
     call.status = row.isError ? "failed" : "completed";
     const exitCode = exitCodeOf(row.details);
-    const widgetDetails =
-      call.name === "show_widget"
-        ? (widgetDetailsOf(row.details) ??
-          (row.isError ? undefined : widgetInputs.get(call.id)))
-        : undefined;
+    const widgetDetails = isShowWidgetTool(call.name)
+      ? (widgetDetailsOf(row.details) ??
+        (row.isError ? undefined : widgetInputs.get(call.id)))
+      : undefined;
     if (exitCode !== undefined || widgetDetails !== undefined) {
       call.details = {
         ...(widgetDetails ?? {}),

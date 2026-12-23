@@ -34,6 +34,8 @@ interface MemoryHost {
   ssh: Pick<SshHosts, "online">;
   primaryId: string;
   dataDir: string;
+  /** Shared host plugin manager; falls back to a local instance in isolated unit tests. */
+  plugins?: HostPluginManager;
   warn: (line: string) => void;
 }
 
@@ -55,12 +57,19 @@ export function productMemory({
   ssh,
   primaryId,
   dataDir,
+  plugins: sharedPlugins,
   warn,
 }: MemoryHost): {
   memory: LeaderMemory;
   plugins: HostPluginManager;
   memoryLog: MemoryLogPlugin;
   memoryNote: Engine["memoryNote"];
+  sessionMemoryScope: (context: {
+    agentId: string;
+    conversationId: SessionConversationId;
+    projectId?: string;
+    taskId?: string;
+  }) => SessionMemoryScope | undefined;
   sessionMemoryTools: (context: {
     agentId: string;
     conversationId: SessionConversationId;
@@ -83,7 +92,7 @@ export function productMemory({
   registerMemory: () => (() => void)[];
   disposeMemory: () => void;
 } {
-  const plugins = new HostPluginManager({ dataDir, warn });
+  const plugins = sharedPlugins ?? new HostPluginManager({ dataDir, warn });
 
   const allActiveProjectScopes = (): string[] =>
     projects
@@ -376,7 +385,7 @@ export function productMemory({
         }),
       onStateChange: syncPluginActivation,
       stop: () => {
-        void plugins.stop();
+        void plugins.disable(MEMORY_LOG_PLUGIN_ID);
       },
     },
   });
@@ -675,6 +684,7 @@ export function productMemory({
     plugins,
     memoryLog,
     memoryNote,
+    sessionMemoryScope,
     sessionMemoryTools,
     executionMemorySession,
     registerMemory,
