@@ -40,7 +40,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.MAC_RELEASE_MODE != 'adhoc'
     needs: source
     environment: mac-release
-    runs-on: macos-15
+    # macos-15 (arm64) frequently hits 15-minute queue cancellations under GitHub arm64 capacity limits;
+    # mac-release.mjs builds the same universal arm64+x86_64 bundle and dual-arch host on Intel.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.source.outputs.version }}
@@ -123,7 +125,8 @@ jobs:
       !cancelled() && (
         (github.event_name == 'workflow_dispatch' && inputs.version != '' && github.ref_type == 'branch') ||
         (github.event_name == 'push' && needs.source.result == 'success' && vars.MAC_RELEASE_MODE == 'adhoc'))
-    runs-on: macos-15
+    # Same arm64 runner capacity mitigation as the signed release job.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.source.outputs.version || inputs.version }}
