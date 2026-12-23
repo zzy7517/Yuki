@@ -7,6 +7,8 @@ export interface NshRelease {
 
 export const RELEASES: Record<string, NshRelease>;
 
+export const HEAVY_COMMANDS: ReadonlySet<string>;
+
 export function resolveToolsDir(options: {
   root: string;
   env?: NodeJS.ProcessEnv;
@@ -31,10 +33,53 @@ export function installArchiveToCache(options: {
   removeArchive?: boolean;
 }): string;
 
+export interface DefaultTestJobsOptions {
+  readonly totalMemBytes?: number;
+  readonly cpuCount?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export function defaultTestJobs(options?: DefaultTestJobsOptions): number;
+
+export interface NshArgsOptions extends DefaultTestJobsOptions {
+  readonly platform?: NodeJS.Platform;
+}
+
 export function nshArgsFor(
   argv: readonly string[],
-  platform?: NodeJS.Platform,
+  options?: NodeJS.Platform | NshArgsOptions,
 ): string[];
+
+export function nshLockPath(toolsDir: string): string;
+
+export function needsNshLock(
+  argv: readonly string[],
+  env?: NodeJS.ProcessEnv,
+): boolean;
+
+export interface NshLockHandle {
+  readonly lockPath: string;
+  readonly backend: "flock" | "lockfile";
+  readonly waited: boolean;
+  release(): void;
+}
+
+export interface AcquireNshLockOptions {
+  readonly toolsDir: string;
+  readonly command?: string;
+  readonly cwd?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly backend?: "auto" | "flock" | "lockfile";
+  readonly flockBin?: string;
+  readonly pollIntervalMs?: number;
+  readonly corruptGraceMs?: number;
+  readonly signal?: AbortSignal;
+  readonly log?: (message: string) => void;
+}
+
+export function acquireNshLock(
+  options: AcquireNshLockOptions,
+): Promise<NshLockHandle>;
 
 export function dockerArgsFor(options: {
   repoRoot: string;
