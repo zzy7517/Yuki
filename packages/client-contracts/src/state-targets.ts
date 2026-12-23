@@ -1,11 +1,76 @@
 /**
- * Authoritative catalog of wire state targets and section keys published by the host
- * (`publish(wire, target, sections)` and `wire.stateOf(target, ...)`).
+ * Authoritative catalog of wire state targets, section keys, and section payload types
+ * published by the host (`publish(wire, target, sections)` and `wire.stateOf(target, ...)`).
  *
- * Mirrors `OPERATION_ACTIONS` (`./operations.ts`) for the state-push half of the protocol so
- * renaming a target or section fails at compile time and in contract parity tests rather than
- * silently yielding `undefined` on clients.
+ * Mirrors `OPERATION_ACTIONS` / `OperationResults` (`./operations.ts`) for the state-push half of
+ * the protocol so renaming a target, section, or payload shape fails at compile time on both host
+ * and client and in contract parity tests rather than silently yielding `undefined` or bad casts.
  */
+import type { ChannelView } from "./channels";
+import type { AgentRequestView } from "./collaboration";
+import type {
+  ContextReading,
+  GenerationRate,
+  MemberSpend,
+} from "./context-usage";
+import type { StoredTask, Usage } from "./data";
+import type { InboxSections } from "./inbox";
+import type { McpServerView } from "./mcp";
+import type { CloneView, RecentPlace } from "./places/types";
+import type {
+  AgentView,
+  ChatArchiveSettings,
+  ChatNamingSettings,
+  ConversationInfo,
+  ConversationSummary,
+  DeletedAgentView,
+  DeletedProjectView,
+  GlobalLeaderView,
+  MachineView,
+  MemberView,
+  MemorySettings,
+  OccupancyView,
+  ProjectView,
+  RelayDeviceView,
+  RelayStatusView,
+  SshCredentialPrompt,
+  SshHostView,
+  TimelineSection,
+} from "./product";
+import type {
+  ChildView,
+  NativeChildDetailMeta,
+  NativeChildStep,
+  NativeChildView,
+} from "./runtime-inventory";
+import type { RustAccelerationSections } from "./rust-acceleration";
+import type { ScheduleSections } from "./schedules";
+import type {
+  ProjectSkillView,
+  SkillRootsView,
+  SkillView,
+} from "./skill-library";
+import type { SubscriptionMachine } from "./subscription-usage";
+import type {
+  BoardTaskDetail,
+  BoardTaskView,
+  TaskActivityView,
+  TaskBoardSettings,
+  TaskUsageView,
+} from "./tasks";
+import type { SessionViewSections, TranscriptSection, ViewCore } from "./types";
+import type {
+  AgentUsage,
+  ConversationUsage,
+  CustomModelPrice,
+  DayUsage,
+  ModelUsage,
+  ProviderUsage,
+  RoutineUsage,
+  UsageHourBucket,
+  UsagePricingStatus,
+} from "./usage";
+import type { WorkspaceSections } from "./workspaces";
 
 export const STATE_TARGET_SECTIONS = {
   agents: ["list", "deleted"],
@@ -70,9 +135,208 @@ export const DYNAMIC_STATE_TARGET_SECTIONS = {
   "taskWorkspace.terminals.*": ["status"],
 } as const satisfies Record<string, readonly string[]>;
 
+/** Runtime-reported native goal published on `sessions.<id>.nativeGoal`. */
+export interface SessionNativeGoalView {
+  objective: string;
+  status: string;
+  tokenBudget?: number | null;
+}
+
+/** OAR token totals inside `SessionLedgerView.usage`. */
+export interface SessionLedgerTokenTotals {
+  readonly input: number;
+  readonly output: number;
+  readonly reasoning?: number;
+  readonly cacheRead?: number;
+  readonly cacheWrite?: number;
+}
+
+/** OAR session usage fold inside `SessionLedgerView`. */
+export interface SessionLedgerUsage {
+  readonly total: SessionLedgerTokenTotals | null;
+  readonly byAgent?: readonly {
+    readonly agentPath: readonly string[];
+    readonly tokens: SessionLedgerTokenTotals;
+  }[];
+  readonly unattributed?: SessionLedgerTokenTotals;
+  readonly withChildren?: SessionLedgerTokenTotals;
+}
+
+/** OAR live context reading inside `SessionLedgerView`. */
+export interface SessionLedgerContext {
+  readonly tokens: number | null;
+  readonly contextWindow: number | null;
+  readonly percent: number | null;
+}
+
+/** Live runtime ledger published on `sessions.<id>.ledger` (`null` when no process is open). */
+export interface SessionLedgerView {
+  usage: SessionLedgerUsage;
+  context: SessionLedgerContext | null;
+  children: number;
+  canWithdraw: boolean;
+}
+
+/** Live runtime capabilities and effort/tier facts published on `sessions.<id>.liveFacts`. */
+export interface SessionLiveFactsView {
+  effort: string | null;
+  serviceTier: string | null;
+  goals: boolean;
+  attribution: "none" | "opaque" | "attributed" | "nested";
+}
+
+/** Process status published on `taskWorkspace.terminals.<terminalId>.status`. */
+export interface WorkspaceTerminalStatusView {
+  open: boolean;
+  code: number | null;
+}
+
+/** Authoritative `(target, section) -> payload` map for every static state target. */
+export interface StaticStateSectionPayloads {
+  agents: {
+    list: AgentView[];
+    deleted: DeletedAgentView[];
+  };
+  archivedConversations: {
+    list: ConversationSummary[];
+  };
+  channels: {
+    list: ChannelView[];
+  };
+  collaboration: {
+    list: AgentRequestView[];
+  };
+  conversations: {
+    list: ConversationSummary[];
+    archiveCounts: { chat: number; group: number };
+    archiveSettings: ChatArchiveSettings;
+    settings: ChatNamingSettings;
+    leaderInstructions: string;
+    memory: MemorySettings;
+    globalLeader: GlobalLeaderView | null;
+    occupied: OccupancyView[];
+  };
+  inbox: InboxSections;
+  machines: {
+    list: MachineView[];
+  };
+  mcp: {
+    list: McpServerView[];
+  };
+  places: {
+    recent: RecentPlace[];
+    clones: CloneView[];
+  };
+  projects: {
+    singleLeader: boolean;
+    list: ProjectView[];
+    deleted: DeletedProjectView[];
+  };
+  relay: {
+    status: RelayStatusView;
+    devices: RelayDeviceView[];
+  };
+  rustAcceleration: RustAccelerationSections;
+  schedules: ScheduleSections;
+  skills: {
+    list: SkillView[];
+    roots: SkillRootsView;
+    projects: Record<string, ProjectSkillView[]>;
+  };
+  sshHosts: {
+    list: SshHostView[];
+    prompt: SshCredentialPrompt | null;
+  };
+  subscription: {
+    list: SubscriptionMachine[];
+  };
+  tasks: {
+    list: BoardTaskView[];
+    archived: BoardTaskView[];
+    settings: TaskBoardSettings;
+  };
+  usage: {
+    agents: AgentUsage[];
+    days: DayUsage[];
+    providers: ProviderUsage[];
+    models: ModelUsage[];
+    routines: RoutineUsage[];
+    hourly: UsageHourBucket[];
+    since: number | null;
+    customPrices: CustomModelPrice[];
+    pricing: UsagePricingStatus;
+  };
+  workspaces: WorkspaceSections;
+}
+
+/** Authoritative `(target pattern, section) -> payload` map for every dynamic state target. */
+export interface DynamicStateSectionPayloads {
+  "conversations.*": {
+    info: ConversationInfo | null;
+    members: MemberView[];
+    timeline: TimelineSection;
+    usage: ConversationUsage | null;
+  };
+  "tasks.*": {
+    task: BoardTaskDetail;
+    timeline: TimelineSection;
+    activity: TaskActivityView[];
+    usage: TaskUsageView;
+  };
+  "sessions.*": {
+    core: ViewCore;
+    transcript: TranscriptSection;
+    usage: Usage;
+    model: SessionViewSections["model"];
+    context: ContextReading;
+    spend: MemberSpend;
+    rate: GenerationRate | null;
+    tasks: StoredTask[];
+    nativeChildren: NativeChildView[];
+    subagents: ChildView[];
+    nativeGoal: SessionNativeGoalView | null;
+    ledger: SessionLedgerView | null;
+    liveFacts: SessionLiveFactsView | null;
+  };
+  "sessions.*.nativeChild.*": {
+    meta: NativeChildDetailMeta;
+    committed: NativeChildStep[];
+    tail: NativeChildStep[];
+  };
+  "taskWorkspace.terminals.*": {
+    status: WorkspaceTerminalStatusView;
+  };
+}
+
 export type StaticStateTarget = keyof typeof STATE_TARGET_SECTIONS;
 export type DynamicStateTargetPattern =
   keyof typeof DYNAMIC_STATE_TARGET_SECTIONS;
+
+type _AssertExactKeys<Actual, Expected extends PropertyKey> = [
+  Exclude<keyof Actual, Expected>,
+  Exclude<Expected, keyof Actual>,
+] extends [never, never]
+  ? true
+  : never;
+
+type _StaticPayloadsMatchCatalog = {
+  [T in StaticStateTarget]: _AssertExactKeys<
+    StaticStateSectionPayloads[T],
+    (typeof STATE_TARGET_SECTIONS)[T][number]
+  >;
+};
+
+type _DynamicPayloadsMatchCatalog = {
+  [P in DynamicStateTargetPattern]: _AssertExactKeys<
+    DynamicStateSectionPayloads[P],
+    (typeof DYNAMIC_STATE_TARGET_SECTIONS)[P][number]
+  >;
+};
+
+export const _statePayloadCatalogCheck: [
+  _StaticPayloadsMatchCatalog[StaticStateTarget],
+  _DynamicPayloadsMatchCatalog[DynamicStateTargetPattern],
+] = [true, true];
 
 export type DynamicStateTarget =
   | `conversations.${string}`
@@ -83,20 +347,66 @@ export type DynamicStateTarget =
 
 export type KnownStateTarget = StaticStateTarget | DynamicStateTarget;
 
-export type StateSectionNameOf<T extends KnownStateTarget> =
+export type StateSectionPayloadMapOf<T extends KnownStateTarget> =
   T extends StaticStateTarget
-    ? (typeof STATE_TARGET_SECTIONS)[T][number]
+    ? StaticStateSectionPayloads[T]
     : T extends `sessions.${string}.nativeChild.${string}`
-      ? (typeof DYNAMIC_STATE_TARGET_SECTIONS)["sessions.*.nativeChild.*"][number]
+      ? DynamicStateSectionPayloads["sessions.*.nativeChild.*"]
       : T extends `sessions.${string}`
-        ? (typeof DYNAMIC_STATE_TARGET_SECTIONS)["sessions.*"][number]
+        ? DynamicStateSectionPayloads["sessions.*"]
         : T extends `conversations.${string}`
-          ? (typeof DYNAMIC_STATE_TARGET_SECTIONS)["conversations.*"][number]
+          ? DynamicStateSectionPayloads["conversations.*"]
           : T extends `tasks.${string}`
-            ? (typeof DYNAMIC_STATE_TARGET_SECTIONS)["tasks.*"][number]
+            ? DynamicStateSectionPayloads["tasks.*"]
             : T extends `taskWorkspace.terminals.${string}`
-              ? (typeof DYNAMIC_STATE_TARGET_SECTIONS)["taskWorkspace.terminals.*"][number]
+              ? DynamicStateSectionPayloads["taskWorkspace.terminals.*"]
               : never;
+
+export type StateSectionNameOf<T extends KnownStateTarget> =
+  T extends KnownStateTarget
+    ? Extract<keyof StateSectionPayloadMapOf<T>, string>
+    : never;
+
+export type StateSectionPayloadOf<
+  T extends KnownStateTarget,
+  S extends StateSectionNameOf<T>,
+> = T extends KnownStateTarget
+  ? S extends keyof StateSectionPayloadMapOf<T>
+    ? StateSectionPayloadMapOf<T>[S]
+    : never
+  : never;
+
+/** Subset of section names on `T` whose payload is an array (`host.list`). */
+export type ArrayStateSectionNameOf<T extends KnownStateTarget> =
+  T extends KnownStateTarget
+    ? {
+        [S in StateSectionNameOf<T>]: StateSectionPayloadOf<
+          T,
+          S
+        > extends readonly unknown[]
+          ? S
+          : never;
+      }[StateSectionNameOf<T>]
+    : never;
+
+/** Element type of an array section on `T` (`host.list(target, section)`). */
+export type StateListItemOf<
+  T extends KnownStateTarget,
+  S extends ArrayStateSectionNameOf<T>,
+> = T extends KnownStateTarget
+  ? S extends ArrayStateSectionNameOf<T>
+    ? StateSectionPayloadOf<T, S> extends readonly (infer Item)[]
+      ? Item
+      : never
+    : never
+  : never;
+
+/** Known state targets that carry a default `"list"` array section (`host.list(target)`). */
+export type DefaultListStateTarget = {
+  [T in StaticStateTarget]: "list" extends ArrayStateSectionNameOf<T>
+    ? T
+    : never;
+}[StaticStateTarget];
 
 /** Optional sections on dynamic targets (`tasks.<id>.timeline` is omitted once a task chat exists). */
 type OptionalSectionOf<T extends KnownStateTarget> = T extends `tasks.${string}`
@@ -107,10 +417,10 @@ export type StateSectionReaders<T extends KnownStateTarget> = {
   readonly [K in Exclude<
     StateSectionNameOf<T>,
     OptionalSectionOf<T>
-  >]: () => unknown;
+  >]: () => StateSectionPayloadOf<T, K>;
 } & {
   readonly [K in Extract<StateSectionNameOf<T>, OptionalSectionOf<T>>]?:
-    | (() => unknown)
+    | (() => StateSectionPayloadOf<T, K>)
     | undefined;
 };
 

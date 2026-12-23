@@ -1,16 +1,17 @@
 import type {
   AgentView,
+  ArrayStateSectionNameOf,
   BoardTaskView,
   CaptainIdentitySection,
   ConversationSummary,
-  DeletedAgentView,
-  DeletedProjectView,
-  InteractionView,
+  DefaultListStateTarget,
+  KnownStateTarget,
   MachineView,
   OperationArgsOf,
   OperationResultOf,
-  ProjectView,
-  SshHostView,
+  StateListItemOf,
+  StateSectionNameOf,
+  StateSectionPayloadOf,
   UpgradeCheckView,
   UpgradeStatusView,
 } from "@yuki/client-contracts";
@@ -595,8 +596,13 @@ export function createHost(options: HostOptions = {}) {
       : value;
   }
 
-  function section<T>(target: string, key: string): T | undefined {
-    return withAhead(state().targets[target]?.sections[key]) as T | undefined;
+  function section<T extends KnownStateTarget, S extends StateSectionNameOf<T>>(
+    target: T,
+    key: S,
+  ): StateSectionPayloadOf<T, S> | undefined;
+  function section<T>(target: string, key: string): T | undefined;
+  function section(target: string, key: string): unknown {
+    return withAhead(state().targets[target]?.sections[key]);
   }
 
   /** Each change ahead of the host by row, so an older one's answer does not undo a newer one. */
@@ -660,8 +666,21 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
-  function list<T>(target: string, key = "list"): T[] {
-    return section<T[]>(target, key) ?? [];
+  function list<
+    T extends KnownStateTarget,
+    S extends ArrayStateSectionNameOf<T>,
+  >(target: T, key: S): StateListItemOf<T, S>[];
+  function list<Given = never, Target extends string = string>(
+    target: Target &
+      ([Given] extends [never] ? DefaultListStateTarget : string),
+    ...rest: [Given] extends [never] ? [] : [key?: string]
+  ): ([Given] extends [never]
+    ? Target extends DefaultListStateTarget
+      ? StateListItemOf<Target, "list" & ArrayStateSectionNameOf<Target>>
+      : never
+    : Given)[];
+  function list(target: string, key = "list"): unknown[] {
+    return section<unknown[]>(target, key) ?? [];
   }
 
   /**
@@ -690,7 +709,7 @@ export function createHost(options: HostOptions = {}) {
 
   /** This computer, as the machines list names it by id. */
   const primaryId = () =>
-    list<MachineView>("machines").find((one) => one.kind === "primary")?.id;
+    list("machines").find((one) => one.kind === "primary")?.id;
   /**
    * The names the third phase's refusals are said with, from the client's own lists, read as one
    * is worded (an agent by the agents list, a machine by the machines list; this computer as the
@@ -699,7 +718,7 @@ export function createHost(options: HostOptions = {}) {
   const names: RefusalNames = {
     agent: (id) =>
       untracked(() => {
-        const one = list<AgentView>("agents").find((agent) => agent.id === id);
+        const one = list("agents").find((agent) => agent.id === id);
         return one
           ? { name: one.name, machineId: machineOfAgent(one, primaryId()) }
           : undefined;
@@ -708,15 +727,12 @@ export function createHost(options: HostOptions = {}) {
       untracked(() => {
         if (id === primaryId()) return uiText("sshHostThisComputer");
         return (
-          list<MachineView>("machines").find((one) => one.id === id)?.name ??
-          list<SshHostView>("sshHosts").find((one) => one.machineId === id)
-            ?.name
+          list("machines").find((one) => one.id === id)?.name ??
+          list("sshHosts").find((one) => one.machineId === id)?.name
         );
       }),
     project: (id) =>
-      untracked(
-        () => list<ProjectView>("projects").find((one) => one.id === id)?.name,
-      ),
+      untracked(() => list("projects").find((one) => one.id === id)?.name),
     conversation: (id) =>
       untracked(() => conversations().find((one) => one.id === id)?.name),
   };
@@ -790,14 +806,10 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
-  const archiveCounts = () =>
-    section<{ chat: number; group: number }>("conversations", "archiveCounts");
+  const archiveCounts = () => section("conversations", "archiveCounts");
   const conversations = () => {
-    const live =
-      section<ConversationSummary[]>("conversations", "list") ??
-      cache?.list() ??
-      [];
-    const archived = list<ConversationSummary>("archivedConversations");
+    const live = section("conversations", "list") ?? cache?.list() ?? [];
+    const archived = list("archivedConversations");
     if (!archived.length) return live;
     // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
     const ids = new Set(live.map((item) => item.id));
@@ -868,33 +880,27 @@ export function createHost(options: HostOptions = {}) {
     wake: () => wire?.wake(),
     can: (op: string) => state().ops.includes(op),
     names,
-    agents: () => list<AgentView>("agents"),
+    agents: () => list("agents"),
     primaryId,
-    people: () =>
-      list<AgentView>("agents").filter((agent) => !agent.systemRole),
+    people: () => list("agents").filter((agent) => !agent.systemRole),
     captain: () =>
-      list<AgentView>("agents").find((agent) => agent.systemRole === "captain"),
+      list("agents").find((agent) => agent.systemRole === "captain"),
     agent: (id: string | null | undefined) =>
-      list<AgentView>("agents").find((agent) => agent.id === id),
+      list("agents").find((agent) => agent.id === id),
     deletedAgent: (id: string | null | undefined) =>
       id
-        ? section<DeletedAgentView[]>("agents", "deleted")?.find(
-            (agent) => agent.id === id,
-          )
+        ? section("agents", "deleted")?.find((agent) => agent.id === id)
         : undefined,
     /** Display info for active or soft-deleted agents, for historical timelines, tasks, and usage. */
     agentDisplay: (id: string | null | undefined) => {
       if (!id) return undefined;
       return api.agent(id) ?? api.deletedAgent(id);
     },
-    projects: () => list<ProjectView>("projects"),
-    deletedProjects: () =>
-      section<DeletedProjectView[]>("projects", "deleted") ?? [],
+    projects: () => list("projects"),
+    deletedProjects: () => section("projects", "deleted") ?? [],
     deletedProject: (id: string | null | undefined) =>
       id
-        ? section<DeletedProjectView[]>("projects", "deleted")?.find(
-            (project) => project.id === id,
-          )
+        ? section("projects", "deleted")?.find((project) => project.id === id)
         : undefined,
     /** Display info for active or soft-deleted projects, for historical tasks, chats, and messages. */
     projectDisplay: (id: string | null | undefined) => {
@@ -918,13 +924,10 @@ export function createHost(options: HostOptions = {}) {
         : undefined,
     /** The tasks, less one archived ahead of the host (`optimistic`), as the host will send them. */
     tasks: () =>
-      list<BoardTaskView>("tasks").filter(
+      list("tasks").filter(
         (task) => !(task.archivedAt && ahead()[task.id]?.archivedAt),
       ),
-    pending: () =>
-      list<InteractionView>("inbox").filter(
-        (item) => item.status === "pending",
-      ),
+    pending: () => list("inbox").filter((item) => item.status === "pending"),
   };
   return api;
 }

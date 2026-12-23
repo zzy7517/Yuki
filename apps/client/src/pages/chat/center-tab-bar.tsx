@@ -1,8 +1,3 @@
-import type {
-  ConversationInfo,
-  MemberView,
-  NativeChildView,
-} from "@yuki/client-contracts";
 import { effect, keymap, platform, Scroll, signal, View } from "nsh";
 import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { FocusAreas } from "../../app/focus-areas";
@@ -113,18 +108,12 @@ export function CenterTabBar(props: {
 
   const sessionRunning = (conversationId: string) => {
     const members =
-      host.section<MemberView[]>(
-        `conversations.${conversationId}`,
-        "members",
-      ) ?? [];
+      host.section(`conversations.${conversationId}`, "members") ?? [];
     return members.some((member) => activeReply(member.status));
   };
 
   const sessionDisplayName = (tab: Extract<CenterTab, { kind: "session" }>) => {
-    const info = host.section<ConversationInfo>(
-      `conversations.${tab.conversationId}`,
-      "info",
-    );
+    const info = host.section(`conversations.${tab.conversationId}`, "info");
     return taskSessionLabel(
       host,
       info ? { ...tab, name: info.name, nameSource: info.nameSource } : tab,
@@ -132,19 +121,13 @@ export function CenterTabBar(props: {
   };
 
   const sessionAgentId = (tab: Extract<CenterTab, { kind: "session" }>) => {
-    const info = host.section<ConversationInfo>(
-      `conversations.${tab.conversationId}`,
-      "info",
-    );
+    const info = host.section(`conversations.${tab.conversationId}`, "info");
     return info?.stewardId ?? info?.leaderId ?? undefined;
   };
 
   const subagentView = (tab: CenterSubagentTab) => {
     const list =
-      host.section<NativeChildView[]>(
-        `sessions.${tab.sessionId}`,
-        "nativeChildren",
-      ) ?? [];
+      host.section(`sessions.${tab.sessionId}`, "nativeChildren") ?? [];
     return list.find((item) => item.id === tab.childKey);
   };
 
