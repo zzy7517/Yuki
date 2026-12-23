@@ -1,6 +1,16 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { machineLibrary } from "../src/daemon/library";
 import {
@@ -39,6 +49,10 @@ it("isolates same-name servers and skill placements across machines, including a
         { command: machineId },
       ]);
       expect(await machine.servers("claude")).toEqual([]);
+      // Native Codex config on each machine received the server.
+      expect(
+        readFileSync(join(root, machineId, ".codex", "config.toml"), "utf8"),
+      ).toContain("[mcp_servers.docs]");
     }
     const created = await a.request({
       machineId: "a",
@@ -67,6 +81,114 @@ it("isolates same-name servers and skill placements across machines, including a
     ).toMatchObject([{ agents: ["runtime:codex"] }]);
   } finally {
     await Promise.all([a.stop(), b.stop()]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("upgrades a legacy v1 remote catalog without losing records or secrets, and supports native cross-runtime sync", async () => {
+  const root = mkdtempSync(join(tmpdir(), "machine-library-upgrade-"));
+  const home = join(root, "home");
+  const libDir = join(root, "state", "library");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(libDir, { recursive: true });
+
+  // Simulate an existing v1 database with a saved MCP server + secret env.
+  const dbPath = join(libDir, "catalog.sqlite");
+  const legacyDb = new DatabaseSync(dbPath);
+  for (const name of [
+    "0025-mcp-catalog",
+    "0026-skill-library",
+    "0034-mcp-about",
+  ]) {
+    legacyDb.exec(
+      readFileSync(
+        new URL(`../../host/src/migrations/${name}.sql`, import.meta.url),
+        "utf8",
+      ),
+    );
+  }
+  legacyDb
+    .prepare(
+      `INSERT INTO mcp_server (
+        id, name, enabled, direct, transport, command, args, env, url, headers,
+        agents, disabled_tools, auth_required, auth, created_at, updated_at, about
+      ) VALUES (?, ?, 1, 0, 'stdio', 'legacy-bin', '[]', ?, NULL, '{}', '["runtime:claude"]', '[]', 0, NULL, 1, 1, 'kept')`,
+    )
+    .run("legacy-1", "legacy", JSON.stringify({ API_KEY: "secret-v1-token" }));
+  legacyDb.exec("PRAGMA user_version=1");
+  legacyDb.close();
+
+  // Also pre-populate a native skill in `~/.agents/skills/shared-skill`.
+  const sharedSkill = join(home, ".agents", "skills", "shared-skill");
+  mkdirSync(sharedSkill, { recursive: true });
+  writeFileSync(
+    join(sharedSkill, "SKILL.md"),
+    "---\nname: shared-skill\ndescription: shared on remote\n---\n",
+  );
+
+  const machine = machineLibrary(join(root, "state"), () => {}, home, {});
+  try {
+    const mcpSnap = await machine.request({
+      machineId: "remote-1",
+      target: "mcp",
+    });
+    const servers = mcpSnap.sections.list as {
+      id: string;
+      name: string;
+      envNames: string[];
+    }[];
+    expect(servers).toMatchObject([
+      { id: "legacy-1", name: "legacy", envNames: ["API_KEY"] },
+    ]);
+
+    // Syncing the legacy server to Codex writes its secret into Codex's config natively.
+    await machine.request({
+      machineId: "remote-1",
+      target: "mcp",
+      action: "update",
+      input: {
+        id: "legacy-1",
+        agents: ["runtime:claude", "runtime:codex"],
+      },
+    });
+    const codexToml = readFileSync(join(home, ".codex", "config.toml"), "utf8");
+    expect(codexToml).toContain("[mcp_servers.legacy]");
+    expect(codexToml).toContain("secret-v1-token");
+
+    // Skills unified list shows the `~/.agents/skills/shared-skill` with Codex deduplicated and Claude linkable.
+    const skillSnap = await machine.request({
+      machineId: "remote-1",
+      target: "skills",
+    });
+    const skills = skillSnap.sections.list as {
+      id: string;
+      name: string;
+      origin?: string;
+      sharedRuntimes?: string[];
+    }[];
+    const found = skills.find((s) => s.name === "shared-skill")!;
+    expect(found.origin).toBe("native");
+    expect(found.sharedRuntimes).toContain("codex");
+    await machine.request({
+      machineId: "remote-1",
+      target: "skills",
+      action: "setAgents",
+      input: { id: found.id, agents: ["runtime:claude", "runtime:codex"] },
+    });
+    expect(
+      lstatSync(
+        join(home, ".claude", "skills", "shared-skill"),
+      ).isSymbolicLink(),
+    ).toBe(true);
+    expect(realpathSync(join(home, ".claude", "skills", "shared-skill"))).toBe(
+      realpathSync(sharedSkill),
+    );
+    // Codex already reads `~/.agents/skills`: no duplicate symlink created.
+    expect(existsSync(join(home, ".codex", "skills", "shared-skill"))).toBe(
+      false,
+    );
+  } finally {
+    await machine.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

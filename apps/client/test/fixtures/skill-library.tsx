@@ -5,7 +5,6 @@ import type {
   PlaceListing,
   ProjectSkillView,
   ProjectView,
-  SkillFoundView,
   SkillLibraryArgs,
   SkillMarketView,
   SkillSource,
@@ -132,9 +131,18 @@ const group: ConversationSummary = {
 
 const roots: SkillRootsView = {
   machineId: "m1",
+  sharedDirectory: "/home/dev/.agents/skills",
   runtimes: [
-    { runtime: "claude", directory: "/home/dev/.claude/skills" },
-    { runtime: "codex", directory: "/home/dev/.codex/skills" },
+    {
+      runtime: "claude",
+      directory: "/home/dev/.claude/skills",
+      readsShared: false,
+    },
+    {
+      runtime: "codex",
+      directory: "/home/dev/.codex/skills",
+      readsShared: true,
+    },
   ],
 };
 
@@ -179,6 +187,11 @@ const skill = (
   update: null,
   placements: [],
   projects: [],
+  origin: "catalog",
+  nativePlaces: [],
+  nativeRuntimes: [],
+  sharedRuntimes: [],
+  syncedRuntimes: [],
   ...extra,
 });
 
@@ -270,6 +283,36 @@ function initialSkills(variant: string): SkillView[] {
         ],
       },
     ),
+    // Native skills discovered on disk, merged directly into the unified single list.
+    skill(
+      "native:pdf",
+      "pdf",
+      "Read PDFs and answer questions about them",
+      { kind: "folder", path: "/home/dev/.claude/skills/pdf" },
+      {
+        origin: "native",
+        agents: ["ada", "lin", "bob"],
+        nativePlaces: [
+          { where: "claude", path: "/home/dev/.claude/skills/pdf" },
+          { where: "codex", path: "/home/dev/.codex/skills/pdf" },
+        ],
+        nativeRuntimes: ["claude", "codex"],
+      },
+    ),
+    skill(
+      "native:lint",
+      "lint",
+      "Lint files across runtimes",
+      { kind: "folder", path: "/home/dev/.agents/skills/lint" },
+      {
+        origin: "native",
+        agents: ["bob"],
+        nativePlaces: [
+          { where: "agents", path: "/home/dev/.agents/skills/lint" },
+        ],
+        sharedRuntimes: ["codex"],
+      },
+    ),
   ];
 }
 
@@ -311,35 +354,13 @@ const initialProjects = (
         ],
       };
 
-/** Skills in the agents' own skills folders, which the library does not have. */
-const foundSkills: SkillFoundView[] = [
-  {
-    key: "/home/dev/.claude/skills/pdf",
-    name: "pdf",
-    description: "Read PDFs and answer questions about them",
-    in: [
-      { where: "claude", path: "/home/dev/.claude/skills/pdf" },
-      { where: "codex", path: "/home/dev/.codex/skills/pdf" },
-    ],
-    // Read where it is by every agent of a runtime whose folder it is in, on this computer:
-    // Ada and Lin (Claude Code) and Bob (Codex). Zoe's Claude Code is on another computer.
-    has: ["ada", "lin", "bob"],
-  },
-  {
-    key: "/home/dev/.agents/skills/lint",
-    name: "lint",
-    description: "",
-    in: [{ where: "agents", path: "/home/dev/.agents/skills/lint" }],
-    // No runtime's own folder: nobody is said to read it.
-    has: [],
-  },
-];
-
-/** `SKILL.md` as the library keeps it, by skill. */
+/** `SKILL.md` as the library keeps it, by skill (including native skills on disk). */
 const initialFiles = (): Record<string, string> => ({
   "s-notes":
     "---\nname: release-notes\ndescription: Write release notes\n---\n\n# Release notes\n\nList the commits.",
   "s-tidy": "---\nname: tidy\n---\nTidy.",
+  "native:pdf": "---\nname: pdf\ndescription: Read PDFs\n---\n# PDF reader",
+  "native:lint": "---\nname: lint\n---\n# Lint",
 });
 
 /** What a look at a repository found, by the fixture's variant (`check-failed`, `check-gone`, `check-current`); an update waits otherwise. */
@@ -461,8 +482,6 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           : [
               "skills.probe",
               "skills.install",
-              "skills.found",
-              "skills.importSkill",
               "skills.create",
               "skills.files",
               "skills.readFile",
@@ -614,13 +633,17 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           files[id] = text;
           return put({ ...one(), edited: true });
         }
-        case "setAgents":
+        case "setAgents": {
           if (variant === "fail-write")
             return refuse(
               "unavailable",
               "the skill's folder could not be linked",
             );
-          return put({ ...one(), agents: input.agents as string[] });
+          const cur = one();
+          if (variant === "stubborn" && cur.id === "native:lint")
+            return refuse("unavailable", "lint's folder could not be linked");
+          return put({ ...cur, agents: input.agents as string[] });
+        }
         case "resolve": {
           const state: SkillPlacementState =
             input.choice === "library" ? "linked" : "kept";
@@ -891,44 +914,6 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           }
           draw();
           return { skills: made, failed: missed } as T;
-        }
-        case "found":
-          return {
-            skills: foundSkills.filter(
-              (one) => !skills.some((item) => item.name === one.name),
-            ),
-          } as T;
-        case "importSkill": {
-          const one = foundSkills.find((it) => it.key === input.key);
-          if (!one)
-            return refuse(
-              "notFound",
-              "that skill is not in the agents' folders now",
-            );
-          // In `stubborn`, the one in `~/.agents/skills` cannot be brought in.
-          if (variant === "stubborn" && one.name === "lint")
-            return refuse("unavailable", "lint's folder could not be read");
-          // As the host does: those that already read it are ticked, and those asked for.
-          const made = skill(
-            `s-${one.name}`,
-            one.name,
-            one.description,
-            {
-              kind: "folder",
-              path: one.key,
-            },
-            {
-              agents: [
-                ...new Set([
-                  ...one.has,
-                  ...((input.agents as string[] | undefined) ?? []),
-                ]),
-              ],
-            },
-          );
-          skills = [...skills, made];
-          draw();
-          return { skill: made } as T;
         }
         case "create": {
           const name = String(input.name ?? "");

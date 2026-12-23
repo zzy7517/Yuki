@@ -3,17 +3,18 @@ import { testThemes, themeStorage } from "./theme-storage";
 import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the Skills pane looks, never what it says (docs/DESIGN.md §3): every
-// theme lists the same skills in the master list, opens the same inline detail pane with
-// placement choices and agent switches, opens the same Bring in picker, and opens the two add
-// dialogs with the same content.
+// theme lists the same unified skills (catalog + native) in the single master list with inline
+// runtime chips, opens the same inline detail pane with placement choices and agent switches, and
+// opens the two add dialogs with the same content.
 
 const fixture = "./fixtures/skill-library.tsx";
 
 test("both themes show the same skills, details and add dialogs", async () => {
   const lists: Record<string, string[]> = {};
   const details: Record<string, string[]> = {};
+  const nativeDetails: Record<string, string[]> = {};
   const adders: Record<string, string[]> = {};
-  const pickers: Record<string, unknown[]> = {};
+  const chips: Record<string, unknown[]> = {};
   for (const skin of testThemes) {
     const app = await open(fixture, {
       platform: "linux",
@@ -38,25 +39,22 @@ test("both themes show the same skills, details and add dialogs", async () => {
     expect(app.enabled("id:skill-chip-s-deploy-rex")).toBe(false);
     details[skin] = app.texts().slice(2);
 
-    // Who already reads what the agents have of their own, and the picker "Bring in" opens.
-    await app.waitFor("label:Bring in");
-    pickers[skin] = [
+    // Select a native-only skill in the same unified list and verify its chips and detail.
+    await app.press("id:skill-row-native:lint");
+    await app.waitFor("text:Shared folder");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("# Lint")),
+    );
+    nativeDetails[skin] = app.texts().slice(2);
+    chips[skin] = [
       app.accessibility("id:skill-row-s-notes")?.name,
       app.accessibility("id:skill-row-s-deploy")?.name,
+      app.accessibility("id:skill-row-native:lint")?.name,
+      app.accessibility("id:skill-row-chip-native:lint-ada"),
+      app.accessibility("id:skill-row-chip-native:lint-bob"),
+      app.enabled("id:skill-row-chip-native:lint-ada"),
+      app.enabled("id:skill-row-chip-native:lint-bob"),
     ];
-    await app.press("label:Bring in >> nth=0");
-    await app.waitFor("role:menu");
-    const opened = app.texts();
-    pickers[skin].push(
-      ...opened.slice(opened.indexOf("Who gets it")),
-      app.accessibility("role:menu >> label:Ada"),
-      app.accessibility("role:menu >> label:Lin"),
-      app.accessibility("role:menu >> label:Rex"),
-      app.accessibility("role:menu >> label:Zoe"),
-      app.layout("role:menu >> label:Bob")?.height,
-    );
-    await app.keyboard.press("escape");
-    await app.waitUntil(() => !app.shows("role:menu"));
 
     const page = app.texts();
     await app.press("label:Add skill");
@@ -73,7 +71,8 @@ test("both themes show the same skills, details and add dialogs", async () => {
   for (const skin of testThemes) {
     expect(lists[skin]).toEqual(lists[first]);
     expect(details[skin]).toEqual(details[first]);
+    expect(nativeDetails[skin]).toEqual(nativeDetails[first]);
     expect(adders[skin]).toEqual(adders[first]);
-    expect(pickers[skin]).toEqual(pickers[first]);
+    expect(chips[skin]).toEqual(chips[first]);
   }
 });

@@ -5,6 +5,7 @@
  * what skills.sh lists.
  */
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -15,7 +16,6 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stampOf } from "../src/skills/backups";
 import {
   agent,
   file,
@@ -51,14 +51,6 @@ interface Candidate {
 interface Probe {
   from: Record<string, unknown>;
   candidates: Candidate[];
-}
-
-interface Found {
-  key: string;
-  name: string;
-  description: string;
-  in: { where: string; path: string }[];
-  has: string[];
 }
 
 /** Run a test on a world of its own, and take the world away after it. */
@@ -300,15 +292,15 @@ describe("looking for skills", () => {
     }));
 });
 
-describe("the skills the agents already have", () => {
-  it("are listed where they are, without this host's own; brought in, the library holds the skill, a link stands where it was, and the agents that read it are ticked", async () =>
+describe("native cross-runtime skills sharing and ~/.agents/skills deduplication", () => {
+  it("lists native skills directly in the unified list, shares via symlinks without moving originals, and unchecks cleanly", async () =>
     on(async (w) => {
       w.agents.push(
         agent("ada", "claude"),
         agent("bob", "codex"),
         agent("rex", "vibe"),
       );
-      // Of their own: a folder in Claude's, a link to it in Codex's, and one in `~/.agents/skills`.
+      // Native skill owned by Claude + a user symlink in Codex, plus one in `~/.agents/skills`.
       const own = skillFolder(join(w.root("claude"), "pdf"), {
         name: "pdf",
         description: "read pdfs",
@@ -319,145 +311,121 @@ describe("the skills the agents already have", () => {
         name: "deploy",
         description: "ship it",
       });
-      // This host's own: a skill of the library, placed for Ada. And something of its name
-      // that is somebody else's, in Rex's folder: in the way of it, not a skill found.
+      // A catalog skill placed for Ada, plus a same-name user skill in Rex's folder (treated as conflict, not duplicate native entry).
       const notes = await add(w, "notes");
       await w.client().call("setAgents", { id: notes.id, agents: ["ada"] });
       await tick();
       skillFolder(join(w.root("vibe"), "notes"), { name: "notes" });
-      const client = w.client();
-      const found = await client.call<{ skills: Found[] }>("found");
-      expect(found.skills).toEqual([
-        {
-          key: own,
-          name: "pdf",
-          description: "read pdfs",
-          in: [
-            { where: "claude", path: join(w.root("claude"), "pdf") },
-            { where: "codex", path: join(w.root("codex"), "pdf") },
-          ],
-          // Ada reads Claude's folder and Bob Codex's; Rex's is elsewhere.
-          has: ["ada", "bob"],
-        },
-        {
-          key: join(w.home, ".agents", "skills", "deploy"),
-          name: "deploy",
-          description: "ship it",
-          in: [
-            {
-              where: "agents",
-              path: join(w.home, ".agents", "skills", "deploy"),
-            },
-          ],
-          // No runtime's own folder: nobody is said to read it.
-          has: [],
-        },
-      ]);
-      const got = await client.call<{ skill: Skill }>("importSkill", {
-        key: own,
-      });
-      expect(got.skill).toMatchObject({
+
+      const listed = w.list() as unknown as Skill[];
+      expect(listed.map((s) => s.name)).toEqual(["deploy", "notes", "pdf"]);
+
+      const pdf = listed.find((s) => s.name === "pdf")!;
+      expect(pdf).toMatchObject({
+        origin: "native",
         name: "pdf",
         description: "read pdfs",
-        agents: ["ada", "bob"],
-        source: { kind: "folder", path: own },
-        placements: [
-          { where: "user:claude", state: "linked", agents: ["ada"] },
-          { where: "user:codex", state: "linked", agents: ["bob"] },
-        ],
+        nativeRuntimes: ["claude", "codex"],
+        sharedRuntimes: [],
+        syncedRuntimes: [],
       });
-      // Where it was, in each folder, a link to the library's copy stands now.
-      for (const path of [
-        join(w.root("claude"), "pdf"),
-        join(w.root("codex"), "pdf"),
-      ]) {
-        expect(lstatSync(path).isSymbolicLink()).toBe(true);
-        expect(realpathSync(path)).toBe(realpathSync(w.library(got.skill.id)));
-      }
-      // The folder of their own is kept as it was, under the originals, with a note of where it came from.
-      expect(stampOf(Date.UTC(2026, 11, 20, 12, 34, 56, 789))).toBe(
-        "20261220T123456789Z",
+      expect(pdf.agents).toEqual(
+        expect.arrayContaining([
+          "runtime:claude",
+          "runtime:codex",
+          "ada",
+          "bob",
+        ]),
       );
-      expect(w.origins()).toEqual([
-        expect.stringMatching(/^\d{8}T\d{9}Z-claude-pdf$/),
-      ]);
-      const kept = join(w.dataDir, "skill-origins", w.origins()[0]!);
-      expect(readFileSync(join(kept, "FROM.txt"), "utf8")).toContain(
-        `pdf was at ${join(w.root("claude"), "pdf")}`,
-      );
-      expect(readFileSync(join(kept, "pdf", "SKILL.md"), "utf8")).toContain(
-        "name: pdf",
-      );
-      // Rex's `notes` is not the library's, and is left where it is.
-      expect(
-        readFileSync(join(w.root("vibe"), "notes", "SKILL.md"), "utf8"),
-      ).toContain("name: notes");
-      // What is not in any of their folders now is refused by name.
-      expect(
-        (
-          await refused(
-            client.call("importSkill", { key: join(w.dir, "elsewhere") }),
-          )
-        ).code,
-      ).toBe("notFound");
-      // And it is no longer found: it is the library's now.
-      expect(
-        (await client.call<{ skills: Found[] }>("found")).skills.map(
-          (one) => one.name,
-        ),
-      ).toEqual(["deploy"]);
-    }));
 
-  it("taken from `~/.agents/skills`, a link stands there for whatever reads that folder, and nobody is ticked", async () =>
-    on(async (w) => {
-      w.agents.push(agent("ada", "claude"));
-      const at = skillFolder(join(w.home, ".agents", "skills", "lint"), {
-        name: "lint",
-      });
-      const got = await w.client().call<{ skill: Skill }>("importSkill", {
-        key: at,
-      });
-      expect(got.skill.agents).toEqual([]);
-      expect(realpathSync(at)).toBe(realpathSync(w.library(got.skill.id)));
-    }));
-
-  it("says which agents already read each; brought in, those are always ticked, and the agents asked for with them", async () =>
-    on(async (w) => {
-      w.agents.push(
-        agent("ada", "claude"),
-        // Lin's Claude is on another computer: it does not read this one's folders.
-        agent("lin", "claude", "m-lab"),
-        agent("bob", "codex"),
-        agent("rex", "vibe"),
-      );
-      const sheet = skillFolder(join(w.root("claude"), "sheet"), {
-        name: "sheet",
-        description: "spreadsheets",
-      });
-      const chart = skillFolder(join(w.root("claude"), "chart"), {
-        name: "chart",
-      });
+      // Native skills can be previewed directly via read / files / readFile without importing!
       const client = w.client();
-      const found = await client.call<{ skills: Found[] }>("found");
-      expect(found.skills.find((one) => one.name === "sheet")?.has).toEqual([
-        "ada",
-      ]);
-      // Rex is asked for: he is ticked, and Ada, who read it, stays ticked.
-      const some = await client.call<{ skill: Skill }>("importSkill", {
-        key: sheet,
-        agents: ["rex", "lin"],
+      const preview = await client.call<{ text: string }>("read", {
+        id: pdf.id,
       });
-      expect(some.skill.agents).toEqual(["ada", "rex", "lin"]);
-      // Where it was, the link stands: Claude Code, which read it, goes on reading it.
-      expect(realpathSync(sheet)).toBe(realpathSync(w.library(some.skill.id)));
-      expect(w.origins()).toEqual([expect.stringMatching(/-claude-sheet$/)]);
-      // Asked for nobody else: only Ada, who read it. Her link stands all the same.
-      const none = await client.call<{ skill: Skill }>("importSkill", {
-        key: chart,
-        agents: [],
+      expect(preview.text).toContain("name: pdf");
+      const fileList = await client.call<{ files: { path: string }[] }>(
+        "files",
+        {
+          id: pdf.id,
+        },
+      );
+      expect(fileList.files.map((f) => f.path)).toEqual(["SKILL.md"]);
+
+      // Toggle Vibe on for `pdf`: symlinks directly to Claude's original without moving or copying into skill-origins!
+      const shared = await client.call<{ skill: Skill }>("setAgents", {
+        id: pdf.id,
+        agents: ["runtime:claude", "runtime:codex", "runtime:vibe"],
       });
-      expect(none.skill.agents).toEqual(["ada"]);
-      expect(realpathSync(chart)).toBe(realpathSync(w.library(none.skill.id)));
+      expect(shared.skill.syncedRuntimes).toEqual(["vibe"]);
+      const vibeLink = join(w.root("vibe"), "pdf");
+      expect(lstatSync(vibeLink).isSymbolicLink()).toBe(true);
+      expect(realpathSync(vibeLink)).toBe(realpathSync(own));
+      expect(lstatSync(own).isDirectory()).toBe(true);
+      expect(lstatSync(own).isSymbolicLink()).toBe(false);
+      expect(w.origins()).toEqual([]);
+
+      // Uncheck Vibe: removes ONLY the Yuki-created symlink; Claude's original & Codex's user link stay untouched!
+      const unshared = await client.call<{ skill: Skill }>("setAgents", {
+        id: pdf.id,
+        agents: ["runtime:claude", "runtime:codex"],
+      });
+      expect(unshared.skill.syncedRuntimes).toEqual([]);
+      expect(existsSync(vibeLink)).toBe(false);
+      expect(existsSync(join(own, "SKILL.md"))).toBe(true);
+      expect(lstatSync(join(w.root("codex"), "pdf")).isSymbolicLink()).toBe(
+        true,
+      );
+
+      // Attempting to remove a native skill is refused so originals are never deleted.
+      expect((await refused(client.call("remove", { id: pdf.id }))).code).toBe(
+        "nativeOwned",
+      );
+      expect(existsSync(join(own, "SKILL.md"))).toBe(true);
+    }));
+
+  it("deduplicates ~/.agents/skills so readsShared runtimes get no duplicate symlink while non-shared runtimes link cleanly", async () =>
+    on(async (w) => {
+      w.agents.push(agent("ada", "claude"), agent("bob", "codex"));
+      const sharedPath = skillFolder(
+        join(w.home, ".agents", "skills", "lint"),
+        {
+          name: "lint",
+          description: "lint everything",
+        },
+      );
+      const listed = w.list() as unknown as Skill[];
+      const lint = listed.find((s) => s.name === "lint")!;
+      expect(lint.origin).toBe("native");
+      // Codex reads ~/.agents/skills natively; Claude does not.
+      expect(lint.sharedRuntimes).toContain("codex");
+      expect(lint.sharedRuntimes).not.toContain("claude");
+      expect(lint.agents).toContain("runtime:codex");
+      expect(lint.agents).not.toContain("runtime:claude");
+
+      const client = w.client();
+      // Share with both Claude and Codex: Claude gets a symlink, Codex gets NO duplicate link!
+      const after = await client.call<{ skill: Skill }>("setAgents", {
+        id: lint.id,
+        agents: ["runtime:claude", "runtime:codex"],
+      });
+      expect(after.skill.syncedRuntimes).toEqual(["claude"]);
+      expect(lstatSync(join(w.root("claude"), "lint")).isSymbolicLink()).toBe(
+        true,
+      );
+      expect(realpathSync(join(w.root("claude"), "lint"))).toBe(
+        realpathSync(sharedPath),
+      );
+      expect(existsSync(join(w.root("codex"), "lint"))).toBe(false);
+
+      // Uncheck Claude: Claude's symlink goes away; original in ~/.agents/skills stays untouched.
+      const back = await client.call<{ skill: Skill }>("setAgents", {
+        id: lint.id,
+        agents: ["runtime:codex"],
+      });
+      expect(back.skill.syncedRuntimes).toEqual([]);
+      expect(existsSync(join(w.root("claude"), "lint"))).toBe(false);
+      expect(existsSync(join(sharedPath, "SKILL.md"))).toBe(true);
     }));
 });
 

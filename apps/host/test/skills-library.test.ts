@@ -141,6 +141,11 @@ describe("a skill added from a folder", () => {
         update: null,
         placements: [],
         projects: [],
+        origin: "catalog",
+        nativePlaces: [],
+        nativeRuntimes: [],
+        sharedRuntimes: [],
+        syncedRuntimes: [],
       });
       const library = w.library(skill.id);
       expect(readdirSync(library).sort()).toEqual([
@@ -426,9 +431,11 @@ describe("where a skill is placed", () => {
       });
       expect(w.section("roots")).toEqual({
         machineId: "primary",
+        sharedDirectory: join(w.home, ".agents", "skills"),
         runtimes: SKILL_ROOTS.map((root) => ({
           runtime: root.runtime,
           directory: w.root(root.runtime),
+          readsShared: root.readsShared,
         })),
       });
     });
@@ -436,14 +443,34 @@ describe("where a skill is placed", () => {
       async (w) => {
         // A variable that is empty is one that is not set.
         const { runtimes } = w.section<{
-          runtimes: { runtime: string; directory: string }[];
+          runtimes: {
+            runtime: string;
+            directory: string;
+            readsShared: boolean;
+          }[];
         }>("roots");
         expect(runtimes).toEqual(
           expect.arrayContaining([
-            { runtime: "claude", directory: "/elsewhere/claude/skills" },
-            { runtime: "codex", directory: "/codex-home/skills" },
-            { runtime: "vibe", directory: join(w.home, ".vibe", "skills") },
-            { runtime: "opencode", directory: "/xdg/opencode/skills" },
+            {
+              runtime: "claude",
+              directory: "/elsewhere/claude/skills",
+              readsShared: false,
+            },
+            {
+              runtime: "codex",
+              directory: "/codex-home/skills",
+              readsShared: true,
+            },
+            {
+              runtime: "vibe",
+              directory: join(w.home, ".vibe", "skills"),
+              readsShared: true,
+            },
+            {
+              runtime: "opencode",
+              directory: "/xdg/opencode/skills",
+              readsShared: true,
+            },
           ]),
         );
       },
@@ -931,8 +958,6 @@ describe("what the library shows", () => {
         "skills.checkUpdates",
         "skills.create",
         "skills.files",
-        "skills.found",
-        "skills.importSkill",
         "skills.install",
         "skills.market",
         "skills.probe",

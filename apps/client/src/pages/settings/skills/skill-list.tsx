@@ -1,6 +1,4 @@
-import { createFoundSelection } from "../library/found-selection";
 import {
-  createLatestRequest,
   createLibrarySelection,
   createPendingReconciler,
   sameStringSet,
@@ -8,7 +6,6 @@ import {
 import type {
   AgentRuntimeInfo,
   MachineView,
-  SkillFoundView,
   SkillMarketView,
   SkillRootsView,
   SkillView,
@@ -16,11 +13,10 @@ import type {
 import type { JSX } from "nsh";
 import type { Layout } from "../../../components";
 import { effect, signal, untracked, View } from "nsh";
-import { colors, grow, row } from "../../../components";
+import { grow, row } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
-import { touchScreen } from "../../../components/menu";
 import { showToast } from "../../../components/toast";
-import { control, space, weight } from "../../../components/tokens";
+import { control, space } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { runtimeName } from "../../../services/machine-refusal";
 import { follow, useHost } from "../../../services/host";
@@ -28,20 +24,22 @@ import { useLoadState } from "../../../services/load-status";
 import {
   Button,
   Card,
-  CheckControl,
   Empty,
   Label,
   SearchField,
   Selectable,
-  WarningLine,
 } from "../../../ui";
-import { assignedTo, type ChipAgent } from "../library/agent-chips";
+import {
+  assignedTo,
+  type ChipAgent,
+  type ShareTargetState,
+  withoutTarget,
+} from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
 import {
-  AgentFaces,
   AgentFilter,
-  BringInMenu,
-  PickBar,
+  BatchShareBar,
+  createBatchSelection,
 } from "../library/found";
 import {
   LibraryListRow,
@@ -49,7 +47,7 @@ import {
   ProblemPill,
   useSplitMode,
 } from "../library/master-detail";
-import { emptyStyle, LetterBox } from "../section";
+import { emptyStyle } from "../section";
 import { AddSkillDialog } from "./add-skill-dialog";
 import { skillFailure } from "./failure";
 import {
@@ -78,20 +76,22 @@ const cardOf = (one: SkillMarketView): MarketCard => ({
   by: one.by,
 });
 
-/** The skills folders a found skill is in, as their names: a runtime's, or `~/.agents/skills`. */
-const placesOf = (one: SkillFoundView): string =>
-  one.in
-    .map((place) =>
-      place.where === "agents" ? "~/.agents/skills" : runtimeName(place.where),
-    )
-    .join(", ");
+function runtimeOfTarget(
+  target: ChipAgent,
+  hostAgent: (id: string) => { runtime: string } | undefined,
+): string | undefined {
+  if (target.id.startsWith("runtime:")) return target.id.slice(8);
+  if (target.runtime !== undefined) return target.runtime;
+  return hostAgent(target.id)?.runtime;
+}
 
 /**
- * Settings › Skills: master-detail split view.
- * Left column (~30%): compact list of skills with book glyph, source, enabled agent icons, and
- * status badge, plus search/filter, batch git update check, unimported local skills, and Discover.
- * Right column (~70%): selected skill header, Check/Update/Edit/Remove actions, SKILL.md preview
- * & folder files, Runtimes/Agents switches, and placement/project conflict resolution.
+ * Settings › Skills: unified single-list master-detail view.
+ * Left column (~30%): single merged list of Yuki-managed skills and skills discovered in runtime
+ * folders / `~/.agents/skills`, with direct clickable runtime sharing chips under every row,
+ * search, runtime filter, batch sharing, batch git update check, and Discover.
+ * Right column (~70%): selected skill detail, SKILL.md preview & folder files, per-runtime
+ * symlink sharing switches with original & shared-directory protection, placements, and projects.
  */
 export function SkillSettings(props: {
   machineId?: string | undefined;
@@ -119,9 +119,6 @@ export function SkillSettings(props: {
   const looking = signal(false);
   const updating = signal(false);
   const notUpdated = signal<{ id: string; why: string }[]>([]);
-  const found = signal<SkillFoundView[]>([]);
-  const foundFailure = signal<string | undefined>(undefined);
-  const foundRequest = createLatestRequest();
   const taking = signal<readonly string[]>([]);
 
   const skills = () => host.list<SkillView>("skills");
@@ -157,7 +154,14 @@ export function SkillSettings(props: {
 
   const search = () => query().trim().toLowerCase();
   const matches = (one: SkillView): boolean =>
-    [one.name, one.description, sourceShort(one.source)]
+    [
+      one.name,
+      one.description,
+      sourceShort(one.source),
+      ...(one.nativePlaces?.map((p) =>
+        p.where === "agents" ? "~/.agents/skills" : runtimeName(p.where),
+      ) ?? []),
+    ]
       .join("\n")
       .toLowerCase()
       .includes(search());
@@ -195,47 +199,27 @@ export function SkillSettings(props: {
     }
   }
 
-  effect(() => {
-    if (!host.can("skills.found")) return;
-    void skills()
-      .map((one) => `${one.id}:${one.agents.join("+")}:${one.name}`)
-      .join(",");
-    const token = foundRequest.next();
-    untracked(
-      () =>
-        void host.call("skills", "found", {}).then(
-          (result) => {
-            if (!foundRequest.isLatest(token)) return;
-            foundFailure.set(undefined);
-            found.set(
-              props.targets
-                ? result.skills.map((one) => ({
-                    ...one,
-                    has: one.in
-                      .filter((place) => place.where !== "agents")
-                      .map((place) => "runtime:" + place.where),
-                  }))
-                : result.skills,
-            );
-          },
-          (problem: unknown) => {
-            if (!foundRequest.isLatest(token)) return;
-            foundFailure.set(skillFailure(problem).text);
-          },
-        ),
-    );
-  });
-
   const whose = signal<string | undefined>(undefined);
-  const theirs = (ids: readonly string[]): boolean =>
-    whose() === undefined ||
-    assignedTo(
-      agents().find((target) => target.id === whose()),
-      ids,
+  const activeForTarget = (
+    one: SkillView,
+    target: LibraryTarget | undefined,
+  ): boolean => {
+    if (target === undefined) return true;
+    if (assignedTo(target, one.agents)) return true;
+    const rt = runtimeOfTarget(target, host.agent);
+    if (rt === undefined) return false;
+    return (
+      one.nativeRuntimes?.includes(rt) === true ||
+      one.sharedRuntimes?.includes(rt) === true
     );
-  const shown = () =>
-    skills().filter((one) => matches(one) && theirs(one.agents));
-  const foundShown = () => found().filter((one) => theirs(one.has));
+  };
+  const theirs = (one: SkillView): boolean =>
+    whose() === undefined ||
+    activeForTarget(
+      one,
+      agents().find((target) => target.id === whose()),
+    );
+  const shown = () => skills().filter((one) => matches(one) && theirs(one));
 
   effect(() => {
     const ids = agents().map((one) => one.id);
@@ -259,18 +243,14 @@ export function SkillSettings(props: {
     split,
   });
 
-  const whoseOf = (): number =>
-    skills().filter((one) => theirs(one.agents)).length;
-  const rowsOf = (id: string | undefined): number =>
-    skills().filter(
-      (one) =>
-        id === undefined ||
-        assignedTo(
-          agents().find((target) => target.id === id),
-          one.agents,
-        ),
-    ).length +
-    found().filter((one) => id === undefined || one.has.includes(id)).length;
+  const batch = createBatchSelection(skills, shown);
+
+  const whoseOf = (): number => skills().filter(theirs).length;
+  const rowsOf = (id: string | undefined): number => {
+    if (id === undefined) return skills().length;
+    const target = agents().find((t) => t.id === id);
+    return skills().filter((one) => activeForTarget(one, target)).length;
+  };
   const nothing = (): string =>
     search() !== ""
       ? uiText("librarySearchNothing")
@@ -278,68 +258,109 @@ export function SkillSettings(props: {
           agent: agents().find((one) => one.id === whose())?.name ?? "",
         });
 
-  const names = (ids: readonly string[]): string =>
-    agents()
-      .filter((one) => ids.includes(one.id))
-      .map((one) => one.name)
-      .join(", ");
-  const said = (name: string, givenAgents: readonly string[]): void => {
-    const who = names(givenAgents);
-    showToast({
-      title:
-        who === ""
-          ? uiText("libraryBrought", { name })
-          : uiText("libraryBroughtFor", { name, agents: who }),
-    });
-  };
-  const importOne = (one: SkillFoundView, givenAgents?: string[]) =>
-    host.call("skills", "importSkill", {
-      key: one.key,
-      ...(props.targets
-        ? { agents: [...new Set([...one.has, ...(givenAgents ?? [])])] }
-        : givenAgents === undefined
-          ? {}
-          : { agents: givenAgents }),
-    });
-  const bring = async (
-    one: SkillFoundView,
-    givenAgents?: string[],
-  ): Promise<void> => {
-    try {
-      const { skill } = await importOne(one, givenAgents);
-      selectedId.set(skill.id);
-      detailMode.set("item");
-      said(skill.name, skill.agents);
-    } catch (problem: unknown) {
-      say(problem);
-    }
-  };
-  const bringMany = async (ones: readonly SkillFoundView[]): Promise<void> => {
-    const taken = await Promise.allSettled(ones.map((one) => importOne(one)));
-    for (const one of taken) if (one.status === "rejected") say(one.reason);
-    const fulfilled = taken.flatMap((one) =>
-      one.status === "fulfilled" ? [one.value.skill] : [],
-    );
-    if (fulfilled[0]) {
-      selectedId.set(fulfilled[0].id);
-      detailMode.set("item");
-    }
-    if (fulfilled.length > 0)
-      showToast({
-        title: uiText("libraryBroughtSome", { count: fulfilled.length }),
-      });
+  const whyBlocked = (id: string): string | undefined => {
+    const agent = agents().find((one) => one.id === id);
+    if (agent === undefined) return undefined;
+    const why = tickBlocked(agent, roots(), primaryId());
+    return why === undefined ? undefined : uiText(why);
   };
 
-  const {
-    picking,
-    picked,
-    bringing,
-    toggle,
-    pickAll,
-    endPicking,
-    bringPicked,
-    allShownPicked,
-  } = createFoundSelection(found, foundShown, bringMany);
+  const shareStateOf = (
+    one: SkillView,
+    target: ChipAgent,
+  ): ShareTargetState => {
+    const rt = runtimeOfTarget(target, host.agent);
+    const blocked = one.missing
+      ? uiText("libraryMarkMissing")
+      : whyBlocked(target.id);
+    const isNative =
+      rt !== undefined && one.nativeRuntimes?.includes(rt) === true;
+    const isShared =
+      rt !== undefined && one.sharedRuntimes?.includes(rt) === true;
+    const placement =
+      rt !== undefined
+        ? one.placements.find((p) => p.scope === "user" && p.runtime === rt)
+        : undefined;
+    const active = isNative || isShared || assignedTo(target, tickedOf(one));
+    return {
+      active,
+      locked: isNative ? "native" : isShared ? "shared" : undefined,
+      blocked: isNative || isShared ? undefined : blocked,
+      error:
+        placement?.state === "error"
+          ? (placement.detail ?? uiText("libraryStateError"))
+          : undefined,
+    };
+  };
+
+  const toggleTargetOnSkill = (
+    one: SkillView,
+    target: ChipAgent,
+    checked: boolean,
+  ): void => {
+    if (!canWrite() || one.missing) return;
+    const current = tickedOf(one);
+    const next = checked
+      ? assignedTo(target, current)
+        ? [...current]
+        : [...current, target.id]
+      : withoutTarget(target, current);
+    void writeAgents(one.id, next).catch(say);
+  };
+
+  const notifyLocked = (target: ChipAgent, kind: "native" | "shared"): void => {
+    showToast({
+      title: uiText(
+        kind === "shared"
+          ? "librarySharedCannotRemove"
+          : "libraryOwnCannotRemove",
+        { runtime: target.name },
+      ),
+    });
+  };
+
+  const batchShare = async (target: ChipAgent, on: boolean): Promise<void> => {
+    const selected = batch.selectedItems();
+    if (selected.length === 0 || !canWrite()) return;
+    batch.busy.set(true);
+    let updated = 0;
+    try {
+      const rt = runtimeOfTarget(target, host.agent);
+      for (const one of selected) {
+        if (one.missing) continue;
+        if (
+          !on &&
+          rt !== undefined &&
+          (one.nativeRuntimes?.includes(rt) === true ||
+            one.sharedRuntimes?.includes(rt) === true)
+        ) {
+          continue;
+        }
+        const current = tickedOf(one);
+        const already = assignedTo(target, current);
+        if (on === already) continue;
+        const next = on
+          ? [...current, target.id]
+          : withoutTarget(target, current);
+        try {
+          await writeAgents(one.id, next);
+          updated += 1;
+        } catch (problem) {
+          say(problem);
+        }
+      }
+      if (updated > 0) {
+        showToast({
+          title: uiText(on ? "libraryBatchShared" : "libraryBatchUnshared", {
+            count: updated,
+            runtime: target.name,
+          }),
+        });
+      }
+    } finally {
+      batch.busy.set(false);
+    }
+  };
 
   const featured = signal<readonly MarketCard[]>([]);
   const find = (words: string): Promise<readonly MarketCard[]> =>
@@ -378,13 +399,6 @@ export function SkillSettings(props: {
       .finally(() => taking.set(taking().filter((id) => id !== one.id)));
   };
 
-  const whyBlocked = (id: string): string | undefined => {
-    const agent = agents().find((one) => one.id === id);
-    if (agent === undefined) return undefined;
-    const why = tickBlocked(agent, roots(), primaryId());
-    return why === undefined ? undefined : uiText(why);
-  };
-
   const checked = (): boolean =>
     fromGit() &&
     skills().every((one) => one.source.kind !== "git" || one.update !== null);
@@ -396,6 +410,21 @@ export function SkillSettings(props: {
     );
     if (urgent) return <ProblemPill label={markLabel(urgent)} />;
     return undefined;
+  };
+
+  const rowSourceText = (one: SkillView): string => {
+    if (one.origin === "native" && (one.nativePlaces?.length ?? 0) > 0) {
+      return [
+        ...new Set(
+          one.nativePlaces!.map((place) =>
+            place.where === "agents"
+              ? uiText("librarySourceShared")
+              : runtimeName(place.where),
+          ),
+        ),
+      ].join(", ");
+    }
+    return sourceShort(one.source);
   };
 
   const discoverView = () => (
@@ -441,6 +470,9 @@ export function SkillSettings(props: {
   const hasToolbar = () =>
     skills().length > 0 || query().trim() !== "" || agents().length > 1;
 
+  const hasSubHeader = () =>
+    batch.picking() || (fromGit() && host.can("skills.checkUpdates"));
+
   return (
     <View style={grow}>
       <LibraryMasterDetail
@@ -460,7 +492,10 @@ export function SkillSettings(props: {
             : activeSkill()?.name
         }
         detailHeaderActions={
-          !split() && detailMode() === "item" && activeSkill() ? (
+          !split() &&
+          detailMode() === "item" &&
+          activeSkill() &&
+          activeSkill()!.origin !== "native" ? (
             <Button
               label={uiText("edit")}
               size={control.md}
@@ -472,6 +507,26 @@ export function SkillSettings(props: {
         onCloseDetail={closeMobileDetail}
         listActions={
           <>
+            <If when={shown().length > 0 && agents().length > 0 && canWrite()}>
+              <If
+                when={batch.picking()}
+                else={
+                  <Button
+                    label={uiText("libraryPick")}
+                    tone="ghost"
+                    size={control.sm}
+                    onPress={() => batch.picking.set(true)}
+                  />
+                }
+              >
+                <Button
+                  label={uiText("done")}
+                  tone="plain"
+                  size={control.sm}
+                  onPress={batch.endPicking}
+                />
+              </If>
+            </If>
             <If when={host.can("skills.market")}>
               <Button
                 label={uiText("mcpDiscover")}
@@ -533,240 +588,165 @@ export function SkillSettings(props: {
           ) : undefined
         }
         subHeader={
-          fromGit() && host.can("skills.checkUpdates") ? (
-            <View style={{ gap: space[4] }}>
-              <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
-                <Label
-                  variant="caption"
-                  tone={waiting().length > 0 ? "ink" : "muted"}
-                  style={{ flex: 1, minWidth: 0 }}
-                  lines={1}
-                >
-                  {waiting().length > 0
-                    ? uiText("libraryUpdatesReady", { count: waiting().length })
-                    : checked()
-                      ? uiText("libraryUpToDate")
-                      : uiText("libraryNotCheckedAll")}
-                </Label>
-                <Button
-                  label={uiText("libraryCheckAll")}
-                  icon="refreshAll"
-                  size={control.sm}
-                  busy={looking()}
-                  disabled={updating()}
-                  onPress={() => void checkAll()}
+          hasSubHeader() ? (
+            <View style={{ gap: space[8] }}>
+              <If when={batch.picking()}>
+                <BatchShareBar
+                  picked={batch.picked().size}
+                  allShownPicked={batch.allShownPicked()}
+                  agents={agents()}
+                  blocked={whyBlocked}
+                  busy={batch.busy()}
+                  disabled={!canWrite()}
+                  onAll={batch.pickAll}
+                  onShare={(target, on) => void batchShare(target, on)}
                 />
-                <If when={waiting().length > 0}>
-                  <Button
-                    label={uiText("libraryUpdateAll", {
-                      count: waiting().length,
-                    })}
-                    size={control.sm}
-                    busy={updating()}
-                    disabled={looking()}
-                    onPress={() => void updateAll()}
-                  />
-                </If>
-              </View>
-              <If when={notUpdated().length > 0}>
-                <View style={{ gap: space[2] }}>
-                  <Each of={notUpdated()} key={(one) => one.id}>
-                    {(one) => (
-                      <Selectable>
-                        <Label variant="caption" tone="red" lines={2}>
-                          {`${skills().find((mine) => mine.id === one().id)?.name ?? one().id}: ${one().why}`}
-                        </Label>
-                      </Selectable>
-                    )}
-                  </Each>
-                  <Label variant="caption" tone="muted">
-                    {uiText("libraryNotUpdatedNote")}
-                  </Label>
+              </If>
+              <If when={fromGit() && host.can("skills.checkUpdates")}>
+                <View style={{ gap: space[4] }}>
+                  <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+                    <Label
+                      variant="caption"
+                      tone={waiting().length > 0 ? "ink" : "muted"}
+                      style={{ flex: 1, minWidth: 0 }}
+                      lines={1}
+                    >
+                      {waiting().length > 0
+                        ? uiText("libraryUpdatesReady", {
+                            count: waiting().length,
+                          })
+                        : checked()
+                          ? uiText("libraryUpToDate")
+                          : uiText("libraryNotCheckedAll")}
+                    </Label>
+                    <Button
+                      label={uiText("libraryCheckAll")}
+                      icon="refreshAll"
+                      size={control.sm}
+                      busy={looking()}
+                      disabled={updating()}
+                      onPress={() => void checkAll()}
+                    />
+                    <If when={waiting().length > 0}>
+                      <Button
+                        label={uiText("libraryUpdateAll", {
+                          count: waiting().length,
+                        })}
+                        size={control.sm}
+                        busy={updating()}
+                        disabled={looking()}
+                        onPress={() => void updateAll()}
+                      />
+                    </If>
+                  </View>
+                  <If when={notUpdated().length > 0}>
+                    <View style={{ gap: space[2] }}>
+                      <Each of={notUpdated()} key={(one) => one.id}>
+                        {(one) => (
+                          <Selectable>
+                            <Label variant="caption" tone="red" lines={2}>
+                              {`${skills().find((mine) => mine.id === one().id)?.name ?? one().id}: ${one().why}`}
+                            </Label>
+                          </Selectable>
+                        )}
+                      </Each>
+                      <Label variant="caption" tone="muted">
+                        {uiText("libraryNotUpdatedNote")}
+                      </Label>
+                    </View>
+                  </If>
                 </View>
               </If>
             </View>
           ) : undefined
         }
         listContent={
-          <>
+          <If
+            when={skills().length > 0}
+            else={
+              <View style={{ paddingVertical: space[16] }}>
+                <EmptyState
+                  size="page"
+                  width="narrow"
+                  status={load.shown()}
+                  loading={<Label>{uiText("libraryLoading")}</Label>}
+                  error={{
+                    title: uiText("libraryDidNotLoad"),
+                    description: load.why(),
+                    retry: load.retry,
+                    retrying: load.retrying(),
+                  }}
+                  empty={{
+                    title: uiText("libraryEmptyTitle"),
+                    description: uiText(
+                      host.can("agents.library")
+                        ? "libraryEmptyHintRuntime"
+                        : "libraryEmptyHint",
+                    ),
+                  }}
+                />
+              </View>
+            }
+          >
             <If
-              when={skills().length > 0}
+              when={shown().length > 0}
               else={
-                <View style={{ paddingVertical: space[16] }}>
-                  <EmptyState
-                    size="page"
-                    width="narrow"
-                    status={load.shown()}
-                    loading={<Label>{uiText("libraryLoading")}</Label>}
-                    error={{
-                      title: uiText("libraryDidNotLoad"),
-                      description: load.why(),
-                      retry: load.retry,
-                      retrying: load.retrying(),
-                    }}
-                    empty={{
-                      title: uiText("libraryEmptyTitle"),
-                      description: uiText(
-                        host.can("agents.library")
-                          ? "libraryEmptyHintRuntime"
-                          : "libraryEmptyHint",
-                      ),
-                    }}
-                  />
-                </View>
+                <Card padding={space[16]}>
+                  <Label variant="small" tone="muted">
+                    {nothing()}
+                  </Label>
+                </Card>
               }
             >
-              <If
-                when={shown().length > 0}
-                else={
-                  <Card padding={space[16]}>
-                    <Label variant="small" tone="muted">
-                      {nothing()}
-                    </Label>
-                  </Card>
-                }
+              <View
+                captureKeys={roving.captureKeys}
+                onKeyDown={roving.onKeyDown}
+                style={{ gap: space[8] }}
               >
-                <View
-                  captureKeys={roving.captureKeys}
-                  onKeyDown={roving.onKeyDown}
-                  style={{ gap: space[8] }}
-                >
-                  <Each of={shown()} key={(item) => item.id}>
-                    {(item) => (
-                      <LibraryListRow
-                        id={item().id}
-                        testID={`skill-row-${item().id}`}
-                        title={item().name}
-                        monoTitle
-                        titleTone={item().missing ? "muted" : "ink"}
-                        glyph="book"
-                        trailing={rowBadge(item())}
-                        kindText={sourceShort(item().source)}
-                        agents={agents()}
-                        ticked={tickedOf(item())}
-                        unenabledLabel={uiText("mcpUnenabled")}
-                        selected={
-                          detailMode() === "item" &&
-                          (split()
-                            ? activeSkill()?.id === item().id
-                            : selectedId() === item().id)
-                        }
-                        narrow={!split()}
-                        roving={roving}
-                        onSelect={() => selectSkill(item().id)}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </If>
-
-            <If when={foundShown().length > 0}>
-              <View style={{ paddingTop: space[12], gap: space[8] }}>
-                <View
-                  style={{
-                    ...row,
-                    flexWrap: "wrap",
-                    gap: space[8],
-                    paddingHorizontal: space[4],
-                  }}
-                >
-                  <View style={{ ...row, gap: space[8], flex: 1, minWidth: 0 }}>
-                    <Label variant="small" weight={weight.strong} lines={1}>
-                      {uiText(
-                        host.can("agents.library")
-                          ? "libraryInAgentsRuntime"
-                          : "libraryInAgents",
-                      )}
-                    </Label>
-                    <Label variant="caption" tone="muted">
-                      {String(foundShown().length)}
-                    </Label>
-                  </View>
-                  <View style={{ ...row, gap: space[4] }}>
-                    <If
-                      when={picking()}
-                      else={
-                        <>
-                          <If when={host.can("skills.importSkill")}>
-                            <Button
-                              label={uiText("libraryPick")}
-                              size={control.sm}
-                              onPress={() => picking.set(true)}
-                            />
-                          </If>
-                          <Button
-                            label={uiText("libraryBringAllIn")}
-                            size={control.sm}
-                            disabled={!host.can("skills.importSkill")}
-                            onPress={() => void bringMany(foundShown())}
-                          />
-                        </>
+                <Each of={shown()} key={(item) => item.id}>
+                  {(item) => (
+                    <LibraryListRow
+                      id={item().id}
+                      testID={`skill-row-${item().id}`}
+                      title={item().name}
+                      monoTitle
+                      titleTone={item().missing ? "muted" : "ink"}
+                      glyph="book"
+                      trailing={rowBadge(item())}
+                      kindText={rowSourceText(item())}
+                      agents={agents()}
+                      shareStateOf={(target) => shareStateOf(item(), target)}
+                      shareDisabled={!canWrite() || item().missing}
+                      shareTestID={(agentId) =>
+                        `skill-row-chip-${item().id}-${agentId}`
                       }
-                    >
-                      <Button
-                        label={uiText("done")}
-                        size={control.sm}
-                        onPress={endPicking}
-                      />
-                    </If>
-                  </View>
-                </View>
-                <Label
-                  variant="caption"
-                  tone="muted"
-                  style={{ paddingHorizontal: space[4] }}
-                >
-                  {uiText(
-                    host.can("agents.library")
-                      ? "libraryInAgentsHintRuntime"
-                      : "libraryInAgentsHint",
-                  )}
-                </Label>
-                <Card>
-                  <If when={picking()}>
-                    <PickBar
-                      picked={picked().size}
-                      allShownPicked={allShownPicked()}
-                      label={uiText("libraryBringIn")}
-                      busy={bringing()}
-                      disabled={!host.can("skills.importSkill")}
-                      onAll={pickAll}
-                      onBring={() => void bringPicked()}
+                      onShareToggle={(target, next) =>
+                        toggleTargetOnSkill(item(), target, next)
+                      }
+                      onShareLocked={notifyLocked}
+                      picking={
+                        batch.picking()
+                          ? {
+                              checked: batch.picked().has(item().id),
+                              onToggle: () => batch.toggle(item().id),
+                            }
+                          : undefined
+                      }
+                      selected={
+                        detailMode() === "item" &&
+                        (split()
+                          ? activeSkill()?.id === item().id
+                          : selectedId() === item().id)
+                      }
+                      narrow={!split()}
+                      roving={roving}
+                      onSelect={() => selectSkill(item().id)}
                     />
-                  </If>
-                  <Each of={foundShown()} key={(one) => one.key}>
-                    {(one) => (
-                      <FoundRow
-                        item={one()}
-                        agents={agents()}
-                        whyBlocked={whyBlocked}
-                        picking={
-                          picking()
-                            ? {
-                                checked: picked().has(one().key),
-                                onToggle: () => toggle(one().key),
-                              }
-                            : undefined
-                        }
-                        last={
-                          foundShown()[foundShown().length - 1]?.key ===
-                          one().key
-                        }
-                        disabled={!host.can("skills.importSkill")}
-                        onBring={(givenAgents) =>
-                          void bring(one(), givenAgents)
-                        }
-                      />
-                    )}
-                  </Each>
-                </Card>
+                  )}
+                </Each>
               </View>
             </If>
-            <If when={foundFailure()}>
-              {(why) => <WarningLine text={why()} />}
-            </If>
-          </>
+          </If>
         }
         detailContent={
           <If when={detailMode() !== "discover"} else={discoverView()}>
@@ -810,7 +790,9 @@ export function SkillSettings(props: {
                       projects={host.projects()}
                       previewRevision={previewRevision()}
                       canWrite={canWrite()}
-                      canRemove={host.can("skills.remove")}
+                      canRemove={
+                        host.can("skills.remove") && one().origin !== "native"
+                      }
                       onWriteAgents={(nextAgents) =>
                         writeAgents(one().id, nextAgents)
                       }
@@ -866,94 +848,6 @@ export function SkillSettings(props: {
             onClose={() => reading.set(undefined)}
           />
         )}
-      </If>
-    </View>
-  );
-}
-
-/**
- * A skill the agents have in a skills folder of their own, to be brought into the library.
- */
-function FoundRow(props: {
-  item: SkillFoundView;
-  agents: readonly ChipAgent[];
-  whyBlocked: (id: string) => string | undefined;
-  picking?: { checked: boolean; onToggle: () => void } | undefined;
-  last: boolean;
-  disabled: boolean;
-  onBring: (agents: string[] | undefined) => void;
-}) {
-  const c = colors();
-  const item = () => props.item;
-  return (
-    <View
-      style={{
-        ...row,
-        alignItems: "flex-start",
-        gap: space[8],
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-        borderBottomWidth: props.last ? 0 : 1,
-        borderColor: c().border,
-      }}
-    >
-      <If when={props.picking} else={<LetterBox name={item().name} />}>
-        {(picking) => (
-          <View
-            style={{
-              width: space[24],
-              height: space[24],
-              flexShrink: 0,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <CheckControl
-              label={item().name}
-              checked={picking().checked}
-              size={touchScreen ? control.md : space[24]}
-              onChange={() => picking().onToggle()}
-            />
-          </View>
-        )}
-      </If>
-      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-        <Label mono weight={weight.medium} lines={1}>
-          {item().name}
-        </Label>
-        <If when={item().description !== ""}>
-          <Label variant="caption" tone="mutedInk" lines={2}>
-            {item().description}
-          </Label>
-        </If>
-        <Label variant="caption" tone="muted" lines={1}>
-          {uiText("mcpFoundIn", { agents: placesOf(item()) })}
-        </Label>
-        <Selectable>
-          <Label variant="caption" mono tone="muted" lines={1}>
-            {item().key}
-          </Label>
-        </Selectable>
-        <If when={props.agents.length > 0}>
-          <AgentFaces
-            agents={props.agents}
-            has={item().has}
-            testID={(id) => `skill-has-${item().name}-${id}`}
-          />
-        </If>
-      </View>
-      <If when={!props.picking}>
-        <BringInMenu
-          label={uiText("libraryBringIn")}
-          agents={props.agents}
-          has={item().has}
-          ticked={[]}
-          blocked={props.whyBlocked}
-          how={() => uiText("libraryReadsIt")}
-          disabled={props.disabled}
-          testID={(id) => `skill-pick-${item().name}-${id}`}
-          onBring={props.onBring}
-        />
       </If>
     </View>
   );

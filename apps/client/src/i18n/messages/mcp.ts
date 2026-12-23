@@ -1,19 +1,17 @@
-// Settings › MCP servers: the host's catalog as one library (docs/DESIGN.md §17). What a row
-// says of its server, the editor, the servers the runtimes keep of their own, and Discover.
+// Settings › MCP servers: unified cross-runtime server sharing and host router settings.
 export const mcpMessages = {
   // The pane.
-  mcpInLibrary: ["In the library", "资源库里的"],
   mcpFilesUnread: [
     "These configuration files could not be read to the end, so a server of theirs may be missing:",
     "这些配置文件没读到头，里面的服务器可能没列全：",
   ],
   mcpServersHintRuntime: [
-    "Choose which runtimes can use each server in new sessions",
-    "选择哪些运行时可以在新会话中使用服务器",
+    "Click runtime icons on any server to share it across runtimes on this machine",
+    "点击任意服务器下方的运行时图标，即可跨运行时直接共享配置",
   ],
   mcpServersHint: [
-    "A command or a URL on this host, ticked for the agents whose new sessions receive it. One command runs once.",
-    "主机上的一条命令或一个地址，勾给哪些智能体，它们的新会话就能用。同一条命令只跑一份。",
+    "Click agent icons on any server to share it across runtimes on this host",
+    "点击任意服务器下方的智能体图标，即可跨运行时共享",
   ],
   mcpSearchServers: ["Search servers", "搜索服务器"],
   mcpSearchNothing: ["No server matches", "没有相符的服务器"],
@@ -39,11 +37,11 @@ export const mcpMessages = {
     "已在 {{count}} 个智能体中启用",
   ],
   mcpEnabledInRuntimeCount: [
-    "Enabled in {{count}} runtimes",
+    "Shared with {{count}} runtimes",
     "已在 {{count}} 个运行时中启用",
   ],
   mcpEnabledInRuntimeOne: [
-    "Enabled in {{count}} runtime",
+    "Shared with {{count}} runtime",
     "已在 {{count}} 个运行时中启用",
   ],
   mcpSharedRouter: [
@@ -54,21 +52,35 @@ export const mcpMessages = {
     "Started directly in each session's project directory",
     "在新会话的项目目录直接启动",
   ],
-  mcpOwnConfigAt: [
-    "In its own configuration · {{file}}",
-    "已有自有配置 · {{file}}",
+  mcpNativeSource: ["Own config", "自有配置"],
+  mcpSynced: ["Synced", "已同步"],
+  mcpSyncFailed: ["Sync failed", "同步失败"],
+  mcpOwnConfigAt: ["Native config · {{file}}", "原生自有配置 · {{file}}"],
+  mcpSyncedConfig: ["Synced natively by Yuki", "已由 Yuki 写入原生配置"],
+  mcpOwnCannotRemove: [
+    "Configured natively in {{runtime}}; Yuki keeps original files untouched",
+    "这是 {{runtime}} 自己的原生配置，Yuki 不会删除原配置",
+  ],
+  mcpNativeOriginLabel: ["Source", "来源"],
+  mcpNativeRemoveHint: [
+    "Original configurations stay untouched; only Yuki-synced entries are removed",
+    "原有原生配置保持不动，仅移除 Yuki 同步写入的条目",
+  ],
+  mcpToolsNeedSave: [
+    "Share this server to another runtime or save it to inspect its tools",
+    "共享给其他运行时或保存后，可在此检查与管理它的工具",
   ],
   libraryMoreCount: ["+{{count}}", "+{{count}}"],
   mcpEmptyTitle: ["No MCP servers yet", "还没有 MCP 服务器"],
   loadingMcpServers: ["Loading MCP servers…", "正在读取 MCP 服务器…"],
   mcpDidNotLoad: ["MCP servers didn't load", "MCP 服务器没加载出来"],
   mcpEmptyHintRuntime: [
-    "Add a command or URL, paste JSON or import from this machine",
-    "添加命令或网址、粘贴 JSON，或从这台主机导入",
+    "Add a command or URL, paste JSON, or discover servers to share across runtimes",
+    "添加命令或地址、粘贴 JSON，或从「发现」挑选服务器并在运行时之间共享",
   ],
   mcpEmptyHint: [
-    "Add one here, paste its JSON, bring in one your agents already have, or take one from Discover below",
-    "在这里添加一个、粘贴它的 JSON、带进智能体本来就有的，或者从下面的「发现」里挑一个",
+    "Add one here, paste its JSON, or take one from Discover",
+    "在这里添加一个、粘贴它的 JSON，或者从「发现」里挑一个",
   ],
   // A row's status, and why where it could not be asked.
   mcpCheck: ["Check", "检查"],
@@ -96,25 +108,6 @@ export const mcpMessages = {
   mcpWhyUnreachable: ["Can't reach it", "连不上"],
   mcpWhyProtocol: ["Not an MCP server", "不是 MCP 服务器"],
   mcpWhyStopped: ["Interrupted", "被打断"],
-  // In your agents.
-  mcpInAgentsRuntime: ["Configured on this machine", "主机上已有的服务器"],
-  mcpInAgents: ["In your agents", "智能体自己就有的"],
-  mcpInAgentsHintRuntime: [
-    "Import a copy and keep the original runtime configuration",
-    "导入副本，保留运行时的原始配置",
-  ],
-  mcpInAgentsHint: [
-    "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
-    "在各智能体自己的配置里找到的。带进来后这里留一份副本，不改它们的文件；本来就有的智能体默认不勾",
-  ],
-  mcpFoundIn: ["In {{agents}}", "来自 {{agents}}"],
-  mcpBringIn: ["Bring in", "带进来"],
-  mcpBringAll: ["Bring all in", "全部带进来"],
-  // Said in the picker of an agent that already has it: its own runtime's file has it.
-  mcpHasOwn: [
-    "Already in {{runtime}}'s own configuration",
-    "{{runtime}} 自己的配置里就有",
-  ],
   mcpNoneForAgent: ["{{agent}} has no server", "{{agent}} 没有服务器"],
   // Discover.
   mcpDiscover: ["Discover", "发现"],
@@ -181,7 +174,7 @@ export const mcpMessages = {
     "这个会话在自己的项目目录里启动这条命令",
   ],
   mcpEnabled: ["On", "开着"],
-  mcpAgents: ["Given to", "勾给"],
+  mcpAgents: ["Shared with", "共享给"],
   mcpAbout: ["What it is for", "它是做什么的"],
   mcpAboutPlaceholder: [
     "One line, said to the models that reach it",
@@ -194,8 +187,8 @@ export const mcpMessages = {
   mcpRemove: ["Remove server", "移除服务器"],
   mcpRemoveTitle: ["Remove {{name}}?", "移除 {{name}}？"],
   mcpRemoveBody: [
-    "New sessions will not receive it, and a process it started is stopped",
-    "新会话不再带上它，已经拉起来的进程会停掉",
+    "Removes Yuki's record and synced config entries. User-owned runtime configs stay untouched",
+    "将移除 Yuki 中的记录与同步写入的配置条目。运行时原本自有的配置不会受影响",
   ],
   // The sign-in.
   mcpSignIn: ["Sign in", "登录"],
@@ -222,22 +215,26 @@ export const mcpMessages = {
     "This signs out every agent using this server",
     "使用这个服务器的所有智能体都会退出登录",
   ],
-  // The library's own: shared by Skills.
+  // Shared by Skills and MCP unified single-list controls.
   libraryEveryAgent: ["All", "全部"],
-  // What the agents already have (`settings/library/found.tsx`): who gets it as it is brought in.
-  libraryBringFor: ["Who gets it", "给谁用"],
-  libraryHasAgents: ["Already has it: {{agents}}", "已经有它：{{agents}}"],
-  libraryBrought: ["{{name}} is in the library now", "{{name}} 已带进来"],
-  libraryBroughtFor: [
-    "{{name}} is in the library now, for {{agents}}",
-    "{{name}} 已带进来，给 {{agents}}",
-  ],
-  libraryBroughtSome: ["{{count}} brought in", "带进来 {{count}} 个"],
-  // Picking several to bring in together.
-  libraryPick: ["Select", "选择"],
+  libraryPick: ["Batch", "批量"],
   libraryPickAll: ["Select all", "全选"],
-  libraryPicked: ["{{count}} picked", "已选 {{count}} 项"],
-  // Whose rows the page shows.
+  libraryPicked: ["{{count}} selected", "已选 {{count}} 项"],
+  libraryBatchShareTo: ["Share to", "共享给"],
+  libraryBatchUnshareFrom: ["Unshare", "取消共享"],
+  libraryBatchShared: [
+    "Shared {{count}} items with {{runtime}}",
+    "已将 {{count}} 项共享给 {{runtime}}",
+  ],
+  libraryBatchUnshared: [
+    "Removed {{runtime}} sharing from {{count}} items",
+    "已从 {{count}} 项取消 {{runtime}} 共享",
+  ],
+  libraryShareChipNative: ["{{name}} (own config)", "{{name}}（自有配置）"],
+  libraryShareChipShared: [
+    "{{name}} (via ~/.agents/skills)",
+    "{{name}}（共享目录）",
+  ],
   libraryAgentFilterRuntime: ["All runtimes", "全部运行时"],
   libraryAgentFilter: ["All agents", "全部 Agent"],
   libraryAgentFilterMenuRuntime: ["Filter by runtime", "按运行时筛选"],

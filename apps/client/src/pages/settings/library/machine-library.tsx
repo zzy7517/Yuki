@@ -196,12 +196,7 @@ function Connected(props: Props & { machine: MachineView }) {
       { machineId, target, ...(action ? { action, input } : {}) },
       { timeoutMs: 125000 },
     );
-    if (
-      active &&
-      action !== "found" &&
-      action !== "market" &&
-      reply.sequence > serial
-    ) {
+    if (active && action !== "market" && reply.sequence > serial) {
       serial = reply.sequence;
       snapshot.set(reply.sections);
     }

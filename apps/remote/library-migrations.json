@@ -1,1 +1,6 @@
-["0025-mcp-catalog", "0026-skill-library", "0034-mcp-about"]
+[
+  "0025-mcp-catalog",
+  "0026-skill-library",
+  "0034-mcp-about",
+  "0062-library-sync-applied"
+]

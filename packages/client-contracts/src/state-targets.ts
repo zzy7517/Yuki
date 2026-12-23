@@ -24,7 +24,7 @@ export const STATE_TARGET_SECTIONS = {
   ],
   inbox: ["list", "approvals", "items"],
   machines: ["list"],
-  mcp: ["list"],
+  mcp: ["list", "unread"],
   places: ["recent", "clones"],
   projects: ["singleLeader", "list", "deleted"],
   relay: ["status", "devices"],

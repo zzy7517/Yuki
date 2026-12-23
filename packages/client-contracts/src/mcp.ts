@@ -1,16 +1,15 @@
 /**
- * The `mcp` target: the host's own catalog of MCP servers, as the settings page sees it.
+ * The `mcp` target: unified cross-runtime MCP server sharing and host router view.
  *
- * A server is a command (stdio) or a URL (http or sse), on or off, ticked for the agents whose
- * new sessions receive it. Header values, environment values and OAuth tokens stay on the host:
- * a view names them and says whether anyone has signed in, and nothing more.
+ * One unified list merges servers discovered in each runtime's native configuration with servers
+ * added in Yuki. Toggling a runtime directly syncs the server to or from that runtime's native
+ * configuration (tracking Yuki's own writes so unchecking removes only Yuki-written entries and
+ * never deletes user-owned original configurations). Header values, environment values and OAuth
+ * tokens stay on the host: a view names them and says whether anyone has signed in, and nothing more.
  *
  * A server is checked by being asked for its tools, as a session asks it: the view carries how
  * that went and how many tools it has, and its tools are read one server at a time.
- *
- * The catalog does not read or write what the runtimes keep for themselves, but it can look at
- * their configuration files to list the servers they already have (`found`), and bring one of
- * those in (`import`). The MCP Registry is searched for servers to add (`market`).
+ * The MCP Registry is searched for servers to add (`market`).
  */
 
 export type McpTransport = "stdio" | "http" | "sse";
@@ -67,6 +66,19 @@ export type McpHealth =
       at: number;
     };
 
+/** One runtime configuration file that originally owns this server (not written by Yuki). */
+export interface McpNativeOrigin {
+  runtime: string;
+  file: string;
+  name: string;
+}
+
+/** A native configuration file that exists on disk and could not be read to the end. */
+export interface McpUnreadFile {
+  runtime: string;
+  file: string;
+}
+
 export interface McpServerView {
   id: string;
   name: string;
@@ -103,6 +115,17 @@ export interface McpServerView {
   signIn: McpSignIn | null;
   /** When the row was last written (ms since the epoch): the page asks a server it has not asked since. */
   updatedAt: number;
+  /**
+   * `native`: discovered directly from a runtime's own configuration and not yet stored in Yuki's
+   * catalog table; `catalog`: stored in Yuki's catalog (added in Yuki or shared to other runtimes).
+   */
+  origin?: "catalog" | "native";
+  /** Runtimes whose own native config originally defines this server (never deleted by Yuki). */
+  nativeRuntimes?: McpNativeOrigin[];
+  /** Runtimes into whose native config Yuki currently synced this server (tracked in `mcp_applied`). */
+  syncedRuntimes?: string[];
+  /** Per-runtime native sync errors (conflict, unreadable file, unsupported format, etc.). */
+  syncErrors?: Record<string, string>;
 }
 
 /** One tool of a server, as its row's list shows it. */
@@ -112,29 +135,6 @@ export interface McpToolView {
   description: string;
   /** Turned off: the router neither lists nor runs it. */
   off: boolean;
-}
-
-/**
- * A server one of the runtimes has in its own configuration, which the catalog does not. The
- * values of its variables and headers are read by the host when it is brought in, and never sent.
- */
-export interface McpFoundView {
-  /** Passed back to `import` as it came. */
-  key: string;
-  name: string;
-  transport: McpTransport;
-  command: string | null;
-  args: string[];
-  url: string | null;
-  envNames: string[];
-  headerNames: string[];
-  /** The runtimes that have it, and the file each keeps it in. */
-  from: { runtime: string; file: string }[];
-  /**
-   * The agents that already have it through their own runtime, which keeps one of those files.
-   * They are the ones left unticked when it is brought in, unless `agents` says otherwise.
-   */
-  has: string[];
 }
 
 /** A value a server from the MCP Registry is started with: one to fill in where it has none. */
@@ -163,7 +163,7 @@ export interface McpMarketView {
   env: McpMarketInput[];
   headers: McpMarketInput[];
   repository: string | null;
-  /** A server that starts the same thing or lives at the same address is in the catalog: its name. Null when none is. */
+  /** A server that starts the same thing or lives at the same address is already listed: its name. Null when none is. */
   have: string | null;
   /** One of the few the host names itself, before anything is searched. */
   featured: boolean;
@@ -181,16 +181,6 @@ export interface McpResults {
   tools: { tools: McpToolView[]; health: McpHealth | null };
   /** The server was started again and its tools asked for again. */
   reconnect: { health: McpHealth | null };
-  /**
-   * The servers found in the runtimes' own files, and the files that are there and could not be
-   * read to the end (a server written past the trouble is not among the former). `unread` is
-   * absent from an older host.
-   */
-  found: {
-    servers: McpFoundView[];
-    unread?: { runtime: string; file: string }[];
-  };
-  import: { server: McpServerView };
   /** `error` says why the Registry's part of the answer is missing; the host's own few are there whatever it says. */
   market: { servers: McpMarketView[]; error: string | null };
 }
@@ -238,9 +228,6 @@ export interface McpArgs {
   check: { ids?: string[] };
   tools: { id: string };
   reconnect: { id: string };
-  found: Record<string, never>;
-  /** `agents` left out: every agent whose runtime does not already have it of its own. */
-  import: { key: string; agents?: string[] };
   /** `query` left out or blank: the host's own few. */
   market: { query?: string };
 }

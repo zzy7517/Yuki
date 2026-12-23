@@ -1,20 +1,66 @@
 /*
- * What is read out of the runtimes' own configuration files where a file is not whole: one cut
- * off part-way, as a disk that filled or a process that died while saving it leaves it; one that
- * is not what its name says it is; one that cannot be read at all. What was read before the
- * trouble is listed, the file is said to be unread, and the reading ends there.
+ * Native MCP configuration reading, fault tolerance, cross-runtime native syncing, and ownership
+ * protection (`mcp_applied`).
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import type { McpRow } from "../src/mcp/catalog";
 import { foundServers, toml } from "../src/mcp/found";
+import {
+  McpAppliedStore,
+  removeServerNative,
+  syncServerNative,
+} from "../src/mcp/native-sync";
+import { Store } from "../src/store";
+
+const migrations = fileURLToPath(
+  new URL("../src/migrations/", import.meta.url),
+);
 
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0))
     rmSync(dir, { recursive: true, force: true });
 });
+
+function makeStore(): Store {
+  const db = openDatabase(":memory:");
+  applyMigrations(db, loadMigrations(migrations));
+  return new Store(db);
+}
+
+function rowOf(overrides: Partial<McpRow>): McpRow {
+  return {
+    id: "srv-1",
+    name: "github",
+    enabled: true,
+    direct: false,
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "@modelcontextprotocol/server-github"],
+    env: { GITHUB_TOKEN: "ghp_secret_value_1234" },
+    url: null,
+    headers: {},
+    agents: [],
+    disabledTools: [],
+    authRequired: false,
+    auth: null,
+    about: null,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
 
 it("a TOML file cut off inside a list ends the reading there, at once, keeping what came before", () => {
   const problems: string[] = [];
@@ -43,7 +89,6 @@ it("a TOML file cut off inside a list ends the reading there, at once, keeping w
 it("a file that is there and cannot be read to the end is said, and what was read of it before that is listed", () => {
   const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
   dirs.push(home);
-  // Codex's, cut off part-way: the server written before that is still listed.
   const codex = join(home, ".codex", "config.toml");
   mkdirSync(join(home, ".codex"));
   writeFileSync(
@@ -58,22 +103,17 @@ it("a file that is there and cannot be read to the end is said, and what was rea
       'args = ["unterminated',
     ].join("\n"),
   );
-  // Gemini's, not JSON any more.
   const gemini = join(home, ".gemini", "settings.json");
   mkdirSync(join(home, ".gemini"));
   writeFileSync(gemini, '{"mcpServers": {"linear": {"command": "npx"');
-  // Cursor's, which cannot be read at all: a directory where the file should be.
   const cursor = join(home, ".cursor", "mcp.json");
   mkdirSync(cursor, { recursive: true });
-  // Vibe's is as it should be: nothing is said of it. Nor of the files that are not there.
   const vibe = join(home, ".vibe", "config.toml");
   mkdirSync(join(home, ".vibe"));
   writeFileSync(
     vibe,
     '[[mcp_servers]]\nname = "notes"\ncommand = "notes-mcp"\n',
   );
-  // `cut` had its command read and not its arguments, which is another server: it is not
-  // listed. `whole`, written before the trouble, is.
   const { servers, unread } = foundServers(home, {});
   expect(servers.map((one) => one.name)).toEqual(["whole", "notes"]);
   expect(unread).toEqual([
@@ -81,7 +121,6 @@ it("a file that is there and cannot be read to the end is said, and what was rea
     { runtime: "cursor", file: cursor },
     { runtime: "antigravity", file: gemini },
   ]);
-  // Vibe's too, later: cut off in its second server, the first is still listed.
   writeFileSync(
     vibe,
     [
@@ -102,4 +141,234 @@ it("a file that is there and cannot be read to the end is said, and what was rea
     "antigravity",
     "vibe",
   ]);
+});
+
+it("syncs MCP servers in each runtime's native format, preserves unrelated config, and unchecking deletes only Yuki-written entries", () => {
+  const home = mkdtempSync(join(tmpdir(), "yuki-mcp-sync-"));
+  dirs.push(home);
+  const store = makeStore();
+  const applied = new McpAppliedStore(store);
+
+  // Pre-existing user config in Claude (unrelated top-level keys + another unmanaged server + user-owned `github`).
+  const claudeFile = join(home, ".claude.json");
+  const claudeOriginal = {
+    numStartups: 42,
+    mcpServers: {
+      github: {
+        type: "stdio",
+        command: "npx",
+        args: ["-y", "@modelcontextprotocol/server-github"],
+        env: { GITHUB_TOKEN: "ghp_secret_value_1234" },
+        customUserFlag: true,
+      },
+      personal: {
+        type: "stdio",
+        command: "my-personal-mcp",
+        args: [],
+      },
+    },
+  };
+  writeFileSync(claudeFile, `${JSON.stringify(claudeOriginal, null, 2)}\n`);
+
+  // Pre-existing Codex TOML with user comments and another unmanaged server.
+  const codexDir = join(home, ".codex");
+  mkdirSync(codexDir, { recursive: true });
+  const codexFile = join(codexDir, "config.toml");
+  writeFileSync(
+    codexFile,
+    [
+      "# User's own Codex configuration",
+      'model = "gpt-5"',
+      "",
+      "[mcp_servers.existing_codex]",
+      'command = "existing-cmd"',
+      "",
+    ].join("\n"),
+  );
+
+  // Pre-existing OpenCode JSON with another setting.
+  const opencodeDir = join(home, ".config", "opencode");
+  mkdirSync(opencodeDir, { recursive: true });
+  const opencodeFile = join(opencodeDir, "opencode.json");
+  writeFileSync(
+    opencodeFile,
+    JSON.stringify(
+      { theme: "dark", mcp: { own: { type: "local", command: ["own-bin"] } } },
+      null,
+      2,
+    ),
+  );
+
+  const server = rowOf({ name: "github" });
+  const first = syncServerNative({
+    row: server,
+    wantedRuntimes: new Set([
+      "claude",
+      "codex",
+      "opencode",
+      "antigravity",
+      "qwen",
+    ]),
+    nativeOwnedRuntimes: new Set(["claude"]),
+    home,
+    env: {},
+    applied,
+  });
+  expect(first.errors).toEqual({});
+
+  // Claude already owned `github`: untouched and NOT recorded in `mcp_applied`.
+  expect(applied.has("claude", "github")).toBe(false);
+  expect(JSON.parse(readFileSync(claudeFile, "utf8"))).toEqual(claudeOriginal);
+
+  // Codex got a TOML `[mcp_servers.github]` section while preserving comments & existing server.
+  const codexAfter = readFileSync(codexFile, "utf8");
+  expect(codexAfter).toContain("# User's own Codex configuration");
+  expect(codexAfter).toContain("[mcp_servers.existing_codex]");
+  expect(codexAfter).toContain("[mcp_servers.github]");
+  expect(codexAfter).toContain('command = "npx"');
+  expect(applied.has("codex", "github")).toBe(true);
+
+  // OpenCode got `mcp.github` in OpenCode's native format while keeping `theme` and `mcp.own`.
+  const opencodeAfter = JSON.parse(readFileSync(opencodeFile, "utf8"));
+  expect(opencodeAfter.theme).toBe("dark");
+  expect(opencodeAfter.mcp.own).toEqual({
+    type: "local",
+    command: ["own-bin"],
+  });
+  expect(opencodeAfter.mcp.github).toMatchObject({
+    type: "local",
+    command: ["npx", "-y", "@modelcontextprotocol/server-github"],
+    environment: { GITHUB_TOKEN: "ghp_secret_value_1234" },
+    enabled: true,
+  });
+
+  // Antigravity & Qwen got their native JSON configs.
+  const agyFile = join(home, ".gemini", "config", "mcp_config.json");
+  expect(
+    JSON.parse(readFileSync(agyFile, "utf8")).mcpServers.github,
+  ).toMatchObject({
+    command: "npx",
+    args: ["-y", "@modelcontextprotocol/server-github"],
+  });
+  const qwenFile = join(home, ".qwen", "settings.json");
+  expect(
+    JSON.parse(readFileSync(qwenFile, "utf8")).mcpServers.github,
+  ).toMatchObject({
+    command: "npx",
+  });
+
+  // Now uncheck codex and opencode (and even omit claude from wanted):
+  // Codex & OpenCode entries written by Yuki are removed cleanly; user's Claude original & other entries stay intact!
+  const second = syncServerNative({
+    row: server,
+    wantedRuntimes: new Set(["antigravity"]),
+    nativeOwnedRuntimes: new Set(["claude"]),
+    home,
+    env: {},
+    applied,
+  });
+  expect(second.errors).toEqual({});
+  expect(applied.has("codex", "github")).toBe(false);
+  expect(applied.has("opencode", "github")).toBe(false);
+  expect(applied.has("qwen", "github")).toBe(false);
+  expect(applied.has("antigravity", "github")).toBe(true);
+
+  const codexCleaned = readFileSync(codexFile, "utf8");
+  expect(codexCleaned).toContain("# User's own Codex configuration");
+  expect(codexCleaned).toContain("[mcp_servers.existing_codex]");
+  expect(codexCleaned).not.toContain("[mcp_servers.github]");
+
+  const opencodeCleaned = JSON.parse(readFileSync(opencodeFile, "utf8"));
+  expect(opencodeCleaned.theme).toBe("dark");
+  expect(opencodeCleaned.mcp.own).toEqual({
+    type: "local",
+    command: ["own-bin"],
+  });
+  expect(opencodeCleaned.mcp.github).toBeUndefined();
+
+  // Claude original is STILL completely untouched.
+  expect(JSON.parse(readFileSync(claudeFile, "utf8"))).toEqual(claudeOriginal);
+
+  // Removing the server removes remaining Yuki-applied antigravity entry, leaving Claude untouched.
+  const removed = removeServerNative({
+    serverId: server.id,
+    home,
+    env: {},
+    applied,
+  });
+  expect(removed.errors).toEqual({});
+  expect(
+    JSON.parse(readFileSync(agyFile, "utf8")).mcpServers.github,
+  ).toBeUndefined();
+  expect(JSON.parse(readFileSync(claudeFile, "utf8"))).toEqual(claudeOriginal);
+});
+
+it("refuses to overwrite conflicting user entries or corrupted config files", () => {
+  const home = mkdtempSync(join(tmpdir(), "yuki-mcp-guard-"));
+  dirs.push(home);
+  const store = makeStore();
+  const applied = new McpAppliedStore(store);
+
+  // Cursor already has a DIFFERENT server named `docs` (not in `mcp_applied`).
+  mkdirSync(join(home, ".cursor"), { recursive: true });
+  const cursorFile = join(home, ".cursor", "mcp.json");
+  const cursorBefore = JSON.stringify(
+    { mcpServers: { docs: { command: "user-docs-bin", args: [] } } },
+    null,
+    2,
+  );
+  writeFileSync(cursorFile, cursorBefore);
+
+  // Codex has corrupted TOML: must never be overwritten.
+  mkdirSync(join(home, ".codex"), { recursive: true });
+  const codexFile = join(home, ".codex", "config.toml");
+  const brokenToml = '[mcp_servers.broken]\nargs = ["unterminated\n';
+  writeFileSync(codexFile, brokenToml);
+
+  const server = rowOf({
+    id: "srv-docs",
+    name: "docs",
+    transport: "http",
+    command: null,
+    args: [],
+    env: {},
+    url: "https://docs.example.com/mcp",
+    headers: { Authorization: "Bearer tok-12345678" },
+  });
+
+  const outcome = syncServerNative({
+    row: server,
+    wantedRuntimes: new Set(["cursor", "codex", "antigravity", "qwen"]),
+    nativeOwnedRuntimes: new Set(),
+    home,
+    env: {},
+    applied,
+  });
+
+  // Conflict on Cursor & parse error on Codex reported clearly; neither file modified.
+  expect(outcome.errors.cursor).toContain("already exists");
+  expect(outcome.errors.codex).toBeDefined();
+  expect(readFileSync(cursorFile, "utf8")).toBe(cursorBefore);
+  expect(readFileSync(codexFile, "utf8")).toBe(brokenToml);
+  expect(applied.has("cursor", "docs")).toBe(false);
+  expect(applied.has("codex", "docs")).toBe(false);
+
+  // Antigravity (`serverUrl`) and Qwen (`httpUrl`) still succeeded cleanly.
+  expect(outcome.errors.antigravity).toBeUndefined();
+  expect(outcome.errors.qwen).toBeUndefined();
+  expect(
+    JSON.parse(
+      readFileSync(join(home, ".gemini", "config", "mcp_config.json"), "utf8"),
+    ).mcpServers.docs,
+  ).toMatchObject({
+    serverUrl: "https://docs.example.com/mcp",
+    headers: { Authorization: "Bearer tok-12345678" },
+  });
+  expect(
+    JSON.parse(readFileSync(join(home, ".qwen", "settings.json"), "utf8"))
+      .mcpServers.docs,
+  ).toMatchObject({
+    httpUrl: "https://docs.example.com/mcp",
+    headers: { Authorization: "Bearer tok-12345678" },
+  });
 });

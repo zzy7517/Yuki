@@ -7,6 +7,7 @@ import { canHover, touchScreen } from "../../../components/menu";
 import { colors, row } from "../../../components/theme";
 import {
   avatar,
+  border,
   control,
   opacity,
   radius,
@@ -35,64 +36,6 @@ export function TargetFace(props: { id: string; size?: number }) {
   );
 }
 
-/** Max agent icons drawn inline on a compact list row before collapsing the rest into +N. */
-const MAX_INLINE_FACES = 5;
-
-/**
- * Compact inline agent icons for a library list row: shows small logos/avatars of enabled
- * agents/runtimes, caps overflow with `+N`, or shows `emptyLabel` when none are enabled.
- */
-export function AssignedAgentIcons(props: {
-  agents: readonly ChipAgent[];
-  ticked: readonly string[];
-  emptyLabel: string;
-  testID?: string;
-}): JSX.Element {
-  const enabled = () =>
-    props.agents.filter((agent) => assignedTo(agent, props.ticked));
-  const visible = () => enabled().slice(0, MAX_INLINE_FACES);
-  const extra = () => Math.max(0, enabled().length - MAX_INLINE_FACES);
-  return (
-    <If
-      when={enabled().length > 0}
-      else={
-        <Label variant="caption" tone="muted" lines={1}>
-          {props.emptyLabel}
-        </Label>
-      }
-    >
-      <View
-        testID={props.testID}
-        role="text"
-        accessible
-        accessibilityLabel={enabled()
-          .map((one) => one.name)
-          .join(", ")}
-        style={{
-          ...row,
-          gap: space[4],
-          minWidth: 0,
-          flexShrink: 1,
-          overflow: "hidden",
-        }}
-      >
-        <Each of={visible()} key={(agent) => agent.id}>
-          {(agent) => (
-            <View style={{ flexShrink: 0 }}>
-              <TargetFace id={agent().id} size={avatar.sm} />
-            </View>
-          )}
-        </Each>
-        <If when={extra() > 0}>
-          <Label variant="caption" tone="muted" lines={1}>
-            {uiText("libraryMoreCount", { count: extra() })}
-          </Label>
-        </If>
-      </View>
-    </If>
-  );
-}
-
 /** Preserve existing per-agent grants until the user explicitly changes that runtime. */
 export function assignedTo(
   target: ChipAgent | undefined,
@@ -104,16 +47,154 @@ export function assignedTo(
       target.legacy?.some((id) => ids.includes(id)) === true)
   );
 }
+
 export function withoutTarget(
   target: ChipAgent,
   ids: readonly string[],
 ): string[] {
   return ids.filter((id) => id !== target.id && !target.legacy?.includes(id));
 }
+
 export interface ChipAgent {
   legacy?: readonly string[];
   id: string;
   name: string;
+  runtime?: string;
+}
+
+/** Per-target sharing metadata for inline clickable runtime chips. */
+export interface ShareTargetState {
+  /** Lit because this runtime owns the original config/skill, shares `~/.agents/skills`, or Yuki synced it. */
+  active: boolean;
+  /** Cannot be turned off from Yuki (native owner or `~/.agents/skills` reader): clicking explains why. */
+  locked?: "native" | "shared" | undefined;
+  /** Cannot be toggled at all (not installed, no skills folder, remote machine, etc.). */
+  blocked?: string | undefined;
+  /** Sync failed for this runtime (conflict, unreadable file, etc.). */
+  error?: string | undefined;
+}
+
+/**
+ * Direct clickable runtime/agent sharing chips rendered underneath each unified list row.
+ * Every chip is an active control: native/shared runtimes start lit with clear source semantics,
+ * and clicking any other runtime toggles sharing immediately without any intermediate "Bring in" step.
+ */
+export function RuntimeShareChips(props: {
+  agents: readonly ChipAgent[];
+  stateOf: (agent: ChipAgent) => ShareTargetState;
+  disabled?: boolean | undefined;
+  testID?: ((id: string) => string) | undefined;
+  onToggle: (agent: ChipAgent, next: boolean) => void;
+  onLocked?:
+    | ((agent: ChipAgent, kind: "native" | "shared") => void)
+    | undefined;
+}): JSX.Element {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: space[4],
+      }}
+    >
+      <Each of={props.agents} key={(agent) => agent.id}>
+        {(agent) => (
+          <ShareChip
+            agent={agent()}
+            state={props.stateOf(agent())}
+            disabled={props.disabled}
+            testID={props.testID?.(agent().id)}
+            onPress={() => {
+              const st = props.stateOf(agent());
+              if (st.blocked !== undefined || props.disabled) return;
+              if (st.locked !== undefined) {
+                props.onLocked?.(agent(), st.locked);
+                return;
+              }
+              props.onToggle(agent(), !st.active);
+            }}
+          />
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function ShareChip(props: {
+  agent: ChipAgent;
+  state: ShareTargetState;
+  disabled?: boolean | undefined;
+  testID?: string | undefined;
+  onPress: () => void;
+}): JSX.Element {
+  const c = colors();
+  const blocked = () =>
+    props.disabled === true || props.state.blocked !== undefined;
+  const label = (): string => {
+    const base = props.agent.name;
+    if (props.state.blocked !== undefined) {
+      return `${base}: ${props.state.blocked}`;
+    }
+    if (props.state.error !== undefined) {
+      return `${base}: ${props.state.error}`;
+    }
+    if (props.state.locked === "native") {
+      return uiText("libraryShareChipNative", { name: base });
+    }
+    if (props.state.locked === "shared") {
+      return uiText("libraryShareChipShared", { name: base });
+    }
+    return base;
+  };
+  const press = createPressable({
+    label,
+    disabled: blocked,
+    selected: () => props.state.active,
+    hoverBackground: () => (props.state.active ? undefined : c().selected),
+    onPress: props.onPress,
+  });
+  return (
+    <View
+      testID={props.testID}
+      role="button"
+      accessibilityLabel={label()}
+      accessibilityState={press.accessibilityState()}
+      onMouseEnter={press.onMouseEnter}
+      onMouseLeave={press.onMouseLeave}
+      onPress={press.press}
+      hoverStyle={press.hoverStyle()}
+      focusVisibleStyle={press.focusVisibleStyle()}
+      hitSlop={touchScreen ? (control.touch - space[24]) / 2 : undefined}
+      style={{
+        width: space[24],
+        height: space[24],
+        alignItems: "center",
+        justifyContent: "center",
+        borderWidth: border.hair,
+        borderColor:
+          props.state.error !== undefined
+            ? c().red
+            : props.state.active
+              ? c().ink
+              : c().strong,
+        borderRadius: radius.sm,
+        backgroundColor: props.state.active ? c().selected : c().surface,
+        opacity: blocked() ? opacity.disabled : 1,
+        cursor: blocked() ? "default" : "pointer",
+        flexShrink: 0,
+        ...(canHover ? press.fade() : {}),
+      }}
+    >
+      <View
+        style={{
+          opacity: props.state.active ? 1 : opacity.disabled,
+        }}
+      >
+        <TargetFace id={props.agent.id} size={avatar.sm} />
+      </View>
+    </View>
+  );
 }
 
 /**
@@ -137,7 +218,6 @@ export function AgentChip(props: {
     label: () => (props.why ? `${props.label}: ${props.why}` : props.label),
     disabled: blocked,
     selected: () => props.selected,
-    // It is already lit: a hover darkens nothing but its line.
     hoverBackground: () => (props.selected ? undefined : c().selected),
     onPress: props.onPress,
   });
@@ -152,7 +232,6 @@ export function AgentChip(props: {
       onPress={press.press}
       hoverStyle={press.hoverStyle()}
       focusVisibleStyle={press.focusVisibleStyle()}
-      // A finger gets 44 though the chip is 24.
       hitSlop={touchScreen ? (control.touch - space[24]) / 2 : undefined}
       style={{
         ...row,
@@ -201,24 +280,20 @@ export function AgentChip(props: {
 }
 
 /**
- * The agents a thing is given to, one chip each, ticking in place: what a row's list and an
- * editor both show instead of a checkbox a dialog away. `all` puts a chip first that gives it to
- * every agent or takes it from all.
+ * The agents a thing is given to, one chip each, ticking in place: used inside the server editor
+ * dialog and similar forms.
  */
 export function AgentChips(props: {
   compact?: boolean;
   agents: readonly ChipAgent[];
   ticked: readonly string[];
-  /** Why an agent cannot be ticked, where it cannot; undefined where it can. */
   blocked?: ((id: string) => string | undefined) | undefined;
   disabled?: boolean;
   all?: boolean;
-  /** The id of each chip, for a test: the agent's, or `all`. */
   id?: ((agent: string) => string) | undefined;
   onChange: (ticked: string[]) => void;
 }): JSX.Element {
   const expanded = signal(false);
-  // Give a quick click time to land before spreading the icons under the pointer.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const collapse = () => {
     clearTimeout(timer);
@@ -226,7 +301,6 @@ export function AgentChips(props: {
   };
   cleanup(() => clearTimeout(timer));
 
-  /** Those that can be ticked: "All" gives it to them, and to nobody who cannot. */
   const able = () =>
     props.agents.filter((agent) => props.blocked?.(agent.id) === undefined);
   const everyone = () =>

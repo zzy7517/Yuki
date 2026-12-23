@@ -254,6 +254,12 @@ const ROOTS: Record<string, string[]> = {
   qwen: [".qwen", "skills"],
   cursor: [".cursor", "skills"],
   vibe: [".vibe", "skills"],
+  codebuddy: [".codebuddy", "skills"],
+  devin: [".config", "devin", "skills"],
+  dsh: [".dsh", "skills"],
+  factory: [".factory", "skills"],
+  kimi: [".kimi-code", "skills"],
+  qoder: [".qoder", "skills"],
 };
 
 export async function world(options: WorldOptions = {}): Promise<World> {

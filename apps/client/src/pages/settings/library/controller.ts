@@ -10,9 +10,9 @@ export function sameStringSet(
 }
 
 /**
- * Monotonic request generation guard for async library reads (`mcp.found`,
- * `skills.found`, `skills.read`, `skills.readFile`). Discards out-of-order
- * responses and any responses resolving after component cleanup.
+ * Monotonic request generation guard for async library reads (`skills.read`,
+ * `skills.readFile`). Discards out-of-order responses and any responses
+ * resolving after component cleanup.
  */
 export function createLatestRequest() {
   let seq = 0;

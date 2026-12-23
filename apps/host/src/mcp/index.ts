@@ -1,29 +1,30 @@
 /**
- * The host's MCP catalog and the router in front of it.
+ * The host's unified MCP server manager: cross-runtime native configuration sync + session router.
  *
- * One list, edited from Settings: a name, a command or a URL, whether it is on, and which agents
- * it is ticked for. A new session of a ticked agent is given one router entry (`yuki-mcp`) beside
- * the task tools, plus any direct command, which that session starts in its project directory.
- * The same stdio command is one process. Tokens stay on the row; the view and the session entry
- * do not carry them.
+ * One unified list merges servers discovered in each runtime's native configuration files with
+ * servers added in Yuki. Toggling a runtime writes or removes that runtime's own native config
+ * entry while recording ownership in `mcp_applied`, so unchecking removes only what Yuki wrote
+ * and never deletes user-owned native entries.
  *
- * Nothing here writes a runtime's own MCP configuration. The files are read, to list what the
- * runtimes already have and bring one of those into the catalog (`found.ts`), and the official
- * MCP Registry is searched for servers to add (`market.ts`). Each server is checked by being
- * asked for its tools (`check.ts`), and what a model is told of it is what its row says it is for.
+ * Tokens, header values and environment values stay on the host: views carry only names and auth
+ * state. Each server can also be checked for its tools (`check.ts`), searched via the official
+ * MCP Registry (`market.ts`), and served through the shared router (`yuki-mcp`) or direct launch.
  */
 import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import type { McpServer } from "@botiverse/oar";
 import type {
-  McpFoundView,
+  McpNativeOrigin,
   McpServerView,
   McpTransport,
+  McpUnreadFile,
 } from "@yuki/client-contracts";
+import { nativeMcpFiles } from "@yuki/runtimes";
 import type { AgentRecord } from "../agents";
 import type { Wire } from "../pipe/wire-service";
 import type { Store } from "../store";
-import { type Args, op, publish } from "../wire";
+import { type Args, op, publish, Refusal } from "../wire";
 import {
   type Clock,
   type Spawner,
@@ -35,16 +36,15 @@ import {
 } from "./backend";
 import { Catalog, viewOf, type McpDraft, type McpRow } from "./catalog";
 import { Checks } from "./check";
-import {
-  type Found,
-  foundServers,
-  requireFound,
-  sameLaunch,
-  viewOf as foundView,
-} from "./found";
+import { type Found, foundServers, sameLaunch } from "./found";
 import { listenHub } from "./hub";
 import { Market } from "./market";
 import { sanitize } from "./names";
+import {
+  McpAppliedStore,
+  removeServerNative,
+  syncServerNative,
+} from "./native-sync";
 import { OAuth } from "./oauth";
 import type { SessionMcp } from "./session";
 
@@ -52,6 +52,8 @@ export type { SessionMcp } from "./session";
 export { mergeMcpServers } from "./session";
 export { HUB_NAME } from "./hub";
 export { IDLE_MS } from "./backend";
+
+const NATIVE_PREFIX = "native:";
 
 interface McpDeps {
   primary?: string;
@@ -67,7 +69,7 @@ interface McpDeps {
   /** The user's home and environment, as the runtimes' own configuration files are found from them. */
   home?: string | undefined;
   env?: Record<string, string | undefined> | undefined;
-  /** The agents, to know which runtimes are at work when a server is brought in. */
+  /** The agents, to resolve legacy agent ids to runtimes on the primary machine. */
   agents?:
     | {
         get?(
@@ -132,7 +134,6 @@ function draftOf(args: Args, creating: boolean): McpDraft {
     args.raw("direct") === undefined
       ? undefined
       : args.optionalBoolean("direct");
-  // A line, or `null` to clear it; left out, it stays as it was.
   const said = args.raw("about");
   if (said !== undefined && said !== null && typeof said !== "string")
     throw new TypeError("mcp: about must be a line of text, or null");
@@ -159,8 +160,8 @@ export interface McpService extends SessionMcp {
 }
 
 /**
- * Publish the catalog and answer its calls, and listen for sessions on a loopback port.
- * `serversFor` is what a session is opened with, read at that moment.
+ * Publish the unified MCP list and answer its calls, sync native runtime config files with
+ * ownership tracking, and listen for sessions on a loopback port.
  */
 export async function startMcp(deps: McpDeps): Promise<McpService> {
   const now = deps.now ?? Date.now;
@@ -174,6 +175,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       ? "runtime:" + one.runtime
       : undefined;
   });
+  const applied = new McpAppliedStore(deps.store, now);
   const oauth = new OAuth(fetchImpl, now);
   const pool = new BackendPool({
     catalog,
@@ -193,62 +195,367 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
   });
   const secret = randomBytes(32).toString("hex");
   const hub = await listenHub({ catalog, pool, checks, secret });
+
+  /** Last per-server native sync errors, cleared on next successful sync of that server. */
+  const syncErrorsByServer = new Map<string, Record<string, string>>();
+
+  /**
+   * Fingerprint native MCP files (mtime + size + applied table) so repeated view reads do not
+   * re-parse untouched JSON/TOML files unnecessarily.
+   */
+  let scanCache:
+    | {
+        stamp: string;
+        result: { servers: Found[]; unread: McpUnreadFile[] };
+      }
+    | undefined;
+
+  const nativeFingerprint = (appliedKeys: readonly string[]): string => {
+    const parts: string[] = [appliedKeys.join(",")];
+    for (const file of nativeMcpFiles(home, env)) {
+      try {
+        const st = statSync(file.path);
+        parts.push(`${file.path}:${st.mtimeMs}:${st.size}`);
+      } catch {
+        parts.push(`${file.path}:-`);
+      }
+    }
+    return parts.join("|");
+  };
+
+  /** Scan native configs excluding entries Yuki itself wrote (`mcp_applied`). */
+  const scanNativeOwn = (): { servers: Found[]; unread: McpUnreadFile[] } => {
+    const appliedList = applied.list();
+    const appliedSet = new Set(
+      appliedList.map((rec) => `${rec.runtime}\u0000${rec.serverName}`),
+    );
+    const stamp = nativeFingerprint([...appliedSet].sort());
+    if (scanCache !== undefined && scanCache.stamp === stamp) {
+      return scanCache.result;
+    }
+    const result = foundServers(home, env, (runtime, name) =>
+      appliedSet.has(`${runtime}\u0000${name}`),
+    );
+    scanCache = { stamp, result };
+    return result;
+  };
+
+  /** Resolve a list of `runtime:<id>` and legacy agent ids to the primary machine's runtimes. */
+  const runtimesFromTargets = (targets: readonly string[]): Set<string> => {
+    const out = new Set<string>();
+    for (const id of targets) {
+      if (id.startsWith("runtime:")) {
+        const rt = id.slice(8);
+        if (rt !== "") out.add(rt);
+        continue;
+      }
+      const agent = deps.agents?.get?.(id);
+      if (
+        agent !== undefined &&
+        (agent.machineId ?? deps.primary) === deps.primary
+      ) {
+        out.add(agent.runtime);
+      }
+    }
+    return out;
+  };
+
+  /**
+   * Agents/runtime keys that already have a server natively through their runtime's own config.
+   * Includes `runtime:<rt>` plus any primary-machine agent running on `<rt>` so legacy agent
+   * views also display the native owner as lit.
+   */
+  const nativeAgentKeys = (origins: readonly McpNativeOrigin[]): string[] => {
+    const runtimes = new Set(origins.map((one) => one.runtime));
+    const keys = new Set<string>();
+    for (const rt of runtimes) keys.add(`runtime:${rt}`);
+    for (const agent of deps.agents?.list() ?? []) {
+      if (
+        (agent.machineId ?? deps.primary) === deps.primary &&
+        runtimes.has(agent.runtime)
+      ) {
+        keys.add(agent.id);
+      }
+    }
+    return [...keys];
+  };
+
+  const syncRow = (row: McpRow): void => {
+    scanCache = undefined;
+    const native = scanNativeOwn().servers.find((one) => sameLaunch(row, one));
+    const nativeOwned = new Set(native?.from.map((place) => place.runtime));
+    const wanted = runtimesFromTargets(row.agents);
+    const { errors } = syncServerNative({
+      row,
+      wantedRuntimes: wanted,
+      nativeOwnedRuntimes: nativeOwned,
+      home,
+      env,
+      applied,
+    });
+    if (Object.keys(errors).length > 0) {
+      syncErrorsByServer.set(row.id, errors);
+      for (const [rt, err] of Object.entries(errors)) {
+        warn(`[mcp] could not sync ${row.name} to ${rt}: ${err}`);
+      }
+    } else {
+      syncErrorsByServer.delete(row.id);
+    }
+    scanCache = undefined;
+  };
+
   const changed = (): void => {
+    scanCache = undefined;
     pool.retain(catalog.liveKeys());
     deps.wire.pushNow("mcp");
   };
   checks.moved = changed;
   oauth.moved = changed;
 
-  /** A row as the page sees it: what it says, and how its server was last checked. */
-  const view = (row: McpRow): McpServerView => ({
-    ...viewOf(row),
-    ...checks.state(row),
-    signIn: oauth.signInOf(row.id),
-  });
-  const views = (): McpServerView[] => catalog.rows().map(view);
-  /**
-   * The agents that already have a found server of their own: each through its runtime, which
-   * keeps a file it was found in. A page shows them as the ones that have it, and they are left
-   * unticked when it is brought in, so that the agent is not given the same tools twice. Only
-   * an agent of the machine the files were read on has it that way: the same runtime on another
-   * machine keeps its own files there.
-   */
-  const havers = (one: Found): string[] => {
-    const runtimes = new Set(one.from.map((place) => place.runtime));
-    return (deps.agents ?? { list: () => [] })
-      .list()
-      .filter(
-        (agent) =>
-          (agent.machineId ?? deps.primary) === deps.primary &&
-          runtimes.has(agent.runtime),
-      )
-      .map((agent) => agent.id);
+  /** Build the view of one catalog row enriched with native origins, synced runtimes and errors. */
+  const catalogView = (
+    row: McpRow,
+    nativeMatch: Found | undefined,
+    appliedRecords: readonly { runtime: string }[],
+  ): McpServerView => {
+    const nativeRuntimes: McpNativeOrigin[] =
+      nativeMatch?.from.map((place) => ({
+        runtime: place.runtime,
+        file: place.file,
+        name: place.name,
+      })) ?? [];
+    const syncedRuntimes = [
+      ...new Set(appliedRecords.map((rec) => rec.runtime)),
+    ];
+    const errors = syncErrorsByServer.get(row.id);
+    // Keep native owners naturally lit in `agents` so the unified list never shows an owned
+    // runtime as off.
+    const mergedAgents =
+      nativeRuntimes.length === 0
+        ? row.agents
+        : [...new Set([...row.agents, ...nativeAgentKeys(nativeRuntimes)])];
+    return {
+      ...viewOf(row),
+      agents: mergedAgents,
+      ...checks.state(row),
+      signIn: oauth.signInOf(row.id),
+      origin: "catalog",
+      nativeRuntimes,
+      syncedRuntimes,
+      ...(errors !== undefined ? { syncErrors: { ...errors } } : {}),
+    };
   };
-  /** A found server as the page sees it, with the agents that already have it. */
-  const foundShown = (one: Found): McpFoundView => ({
-    ...foundView(one),
-    has: havers(one),
-  });
+
+  /** Build a unified view for a purely native server not yet stored in `mcp_server`. */
+  const nativeView = (one: Found): McpServerView => {
+    const nativeRuntimes: McpNativeOrigin[] = one.from.map((place) => ({
+      runtime: place.runtime,
+      file: place.file,
+      name: place.name,
+    }));
+    return {
+      id: `${NATIVE_PREFIX}${one.key}`,
+      name: one.name,
+      enabled: true,
+      direct: false,
+      transport: one.transport,
+      command: one.transport === "stdio" ? one.command : null,
+      args: one.transport === "stdio" ? one.args : [],
+      hasEnv: one.transport === "stdio" && Object.keys(one.env).length > 0,
+      envNames: one.transport === "stdio" ? Object.keys(one.env) : [],
+      url: one.transport === "stdio" ? null : one.url,
+      headerNames: one.transport === "stdio" ? [] : Object.keys(one.headers),
+      agents: nativeAgentKeys(nativeRuntimes),
+      disabledTools: [],
+      auth: "none",
+      about: null,
+      health: null,
+      checking: false,
+      running: false,
+      retryAt: null,
+      signIn: null,
+      updatedAt: 0,
+      origin: "native",
+      nativeRuntimes,
+      syncedRuntimes: [],
+    };
+  };
+
+  /** Unified single list: catalog rows (enriched with native origins) + native-only servers. */
+  const views = (): McpServerView[] => {
+    const rows = catalog.rows();
+    const { servers: nativeOwn } = scanNativeOwn();
+    const appliedByServer = new Map<string, { runtime: string }[]>();
+    for (const rec of applied.list()) {
+      const list = appliedByServer.get(rec.serverId) ?? [];
+      list.push(rec);
+      appliedByServer.set(rec.serverId, list);
+    }
+    const matchedKeys = new Set<string>();
+    const out: McpServerView[] = rows.map((row) => {
+      const nativeMatch = nativeOwn.find((one) => sameLaunch(row, one));
+      if (nativeMatch !== undefined) matchedKeys.add(nativeMatch.key);
+      return catalogView(row, nativeMatch, appliedByServer.get(row.id) ?? []);
+    });
+    for (const one of nativeOwn) {
+      if (matchedKeys.has(one.key)) continue;
+      out.push(nativeView(one));
+    }
+    return out;
+  };
+
+  const unreadFiles = (): McpUnreadFile[] => scanNativeOwn().unread;
+
+  const viewForRow = (row: McpRow): McpServerView => {
+    const { servers: nativeOwn } = scanNativeOwn();
+    const nativeMatch = nativeOwn.find((one) => sameLaunch(row, one));
+    return catalogView(row, nativeMatch, applied.forServer(row.id));
+  };
+
+  /**
+   * Promote a native-only server (`native:<key>`) into the catalog table when the user toggles
+   * sharing to another runtime or edits it. Original native files are never overwritten.
+   */
+  const promoteNative = (
+    key: string,
+    draft: McpDraft,
+  ): { row: McpRow; alreadyMatched: boolean } => {
+    scanCache = undefined;
+    const { servers: nativeOwn } = scanNativeOwn();
+    const one = nativeOwn.find((item) => item.key === key);
+    if (one === undefined) {
+      throw new Refusal(
+        "notFound",
+        "no runtime's configuration has that server any more",
+        { key },
+      );
+    }
+    const existing = catalog.rows().find((row) => sameLaunch(row, one));
+    if (existing !== undefined) {
+      catalog.update(existing.id, draft);
+      return { row: catalog.require(existing.id), alreadyMatched: true };
+    }
+    const taken = new Set(catalog.rows().map((row) => row.name));
+    const requestedName = draft.name?.trim();
+    const base = sanitize(requestedName || one.name) || "server";
+    let name = base;
+    for (let n = 2; taken.has(name); n += 1) name = `${base}-${n}`;
+    const envMerged: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(one.env)) envMerged[k] = v;
+    if (draft.env !== undefined) {
+      for (const k of Object.keys(envMerged)) {
+        if (!(k in draft.env)) delete envMerged[k];
+      }
+      for (const [k, v] of Object.entries(draft.env)) {
+        if (v !== null) envMerged[k] = v;
+      }
+    }
+    const headersMerged: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(one.headers)) headersMerged[k] = v;
+    if (draft.headers !== undefined) {
+      for (const k of Object.keys(headersMerged)) {
+        if (!(k in draft.headers)) delete headersMerged[k];
+      }
+      for (const [k, v] of Object.entries(draft.headers)) {
+        if (v !== null) headersMerged[k] = v;
+      }
+    }
+    const added = catalog.add({
+      name,
+      transport: draft.transport ?? one.transport,
+      ...(draft.command !== undefined
+        ? { command: draft.command }
+        : one.command === null
+          ? {}
+          : { command: one.command }),
+      args: draft.args ?? one.args,
+      ...(Object.keys(envMerged).length === 0 ? {} : { env: envMerged }),
+      ...(draft.url !== undefined
+        ? { url: draft.url }
+        : one.url === null
+          ? {}
+          : { url: one.url }),
+      ...(Object.keys(headersMerged).length === 0
+        ? {}
+        : { headers: headersMerged }),
+      agents: draft.agents ?? nativeAgentKeys(one.from),
+      ...(draft.enabled === undefined ? {} : { enabled: draft.enabled }),
+      ...(draft.direct === undefined ? {} : { direct: draft.direct }),
+      ...(draft.disabledTools === undefined
+        ? {}
+        : { disabledTools: draft.disabledTools }),
+      ...(draft.about === undefined ? {} : { about: draft.about }),
+    });
+    return { row: catalog.require(added.id), alreadyMatched: false };
+  };
+
+  /** All servers known on this machine (catalog + native) for Registry `have` deduplication. */
+  const allKnownLaunches = () => {
+    const rows = catalog.rows();
+    const { servers: nativeOwn } = scanNativeOwn();
+    const merged: {
+      name: string;
+      transport: McpTransport;
+      command: string | null;
+      args: string[];
+      url: string | null;
+    }[] = [...rows];
+    for (const one of nativeOwn) {
+      if (!rows.some((row) => sameLaunch(row, one))) merged.push(one);
+    }
+    return merged;
+  };
 
   const offs = [
-    publish(deps.wire, "mcp", { list: views }, { eager: true }),
+    publish(
+      deps.wire,
+      "mcp",
+      { list: views, unread: unreadFiles },
+      { eager: true },
+    ),
     op(deps.wire, "mcp", "add", (args) => {
-      const row = catalog.add(draftOf(args, true));
+      const added = catalog.add(draftOf(args, true));
+      const row = catalog.require(added.id);
+      syncRow(row);
       changed();
-      return { server: view(catalog.require(row.id)) };
+      return { server: viewForRow(catalog.require(row.id)) };
     }),
     op(deps.wire, "mcp", "update", (args) => {
       const id = args.string("id");
-      // What was found of the server is kept while it starts the same way: `Checks` compares.
-      const row = catalog.update(id, draftOf(args, false));
+      const draft = draftOf(args, false);
+      const row = id.startsWith(NATIVE_PREFIX)
+        ? promoteNative(id.slice(NATIVE_PREFIX.length), draft).row
+        : (() => {
+            catalog.update(id, draft);
+            return catalog.require(id);
+          })();
+      syncRow(row);
       changed();
-      return { server: view(catalog.require(row.id)) };
+      return { server: viewForRow(catalog.require(row.id)) };
     }),
     op(deps.wire, "mcp", "remove", (args) => {
       const id = args.string("id");
+      if (id.startsWith(NATIVE_PREFIX)) {
+        throw new Refusal(
+          "nativeOwned",
+          "this server lives in a runtime's own configuration; Yuki does not delete original files",
+          { id },
+        );
+      }
+      const { errors } = removeServerNative({
+        serverId: id,
+        home,
+        env,
+        applied,
+      });
+      for (const [rt, err] of Object.entries(errors)) {
+        warn(
+          `[mcp] could not remove synced entry for ${id} from ${rt}: ${err}`,
+        );
+      }
       catalog.remove(id);
       checks.forget(id);
+      syncErrorsByServer.delete(id);
       changed();
       return { id };
     }),
@@ -267,16 +574,18 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       changed();
       return {};
     }),
-    // Asks servers, which may start them: a read that can take as long as a server is slow to.
     op(
       deps.wire,
       "mcp",
       "check",
       async (args) => {
         const ids =
-          args.raw("ids") === undefined ? undefined : args.strings("ids");
+          args.raw("ids") === undefined
+            ? undefined
+            : args.strings("ids").filter((id) => !id.startsWith(NATIVE_PREFIX));
+        if (ids !== undefined && ids.length === 0) return { servers: [] };
         const rows = await checks.check(ids);
-        return { servers: rows.map(view) };
+        return { servers: rows.map(viewForRow) };
       },
       { unordered: true },
     ),
@@ -285,7 +594,15 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       "mcp",
       "tools",
       async (args) => {
-        const row = catalog.require(args.string("id"));
+        const id = args.string("id");
+        if (id.startsWith(NATIVE_PREFIX)) {
+          throw new Refusal(
+            "nativeOnly",
+            "share or save this server before inspecting its tools",
+            { id },
+          );
+        }
+        const row = catalog.require(id);
         return await checks.tools(row);
       },
       { unordered: true },
@@ -295,55 +612,19 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       "mcp",
       "reconnect",
       async (args) => {
-        const row = catalog.require(args.string("id"));
+        const id = args.string("id");
+        if (id.startsWith(NATIVE_PREFIX)) {
+          throw new Refusal(
+            "nativeOnly",
+            "share or save this server before reconnecting",
+            { id },
+          );
+        }
+        const row = catalog.require(id);
         return { health: await checks.reconnect(row) };
       },
       { unordered: true },
     ),
-    op(deps.wire, "mcp", "found", () => {
-      const rows = catalog.rows();
-      const read = foundServers(home, env);
-      return {
-        servers: read.servers
-          .filter((one) => !rows.some((row) => sameLaunch(row, one)))
-          .map(foundShown),
-        // Said, for a server written past the trouble is not in the list.
-        unread: read.unread,
-      };
-    }),
-    op(deps.wire, "mcp", "import", (args) => {
-      const key = args.string("key");
-      const one = requireFound(foundServers(home, env).servers, key);
-      const asked =
-        args.raw("agents") === undefined ? undefined : args.strings("agents");
-      // Not asked: every agent but those that already have it of their own.
-      const already = new Set(havers(one));
-      const agents =
-        asked ??
-        (deps.agents ?? { list: () => [] })
-          .list()
-          .map((agent) => agent.id)
-          .filter((id) => !already.has(id));
-      // Its name as the catalog may write it, and no other server's.
-      const taken = new Set(catalog.rows().map((row) => row.name));
-      const base = sanitize(one.name) || "server";
-      let name = base;
-      for (let n = 2; taken.has(name); n += 1) name = `${base}-${n}`;
-      const row = catalog.add({
-        name,
-        transport: one.transport,
-        ...(one.command === null ? {} : { command: one.command }),
-        args: one.args,
-        ...(Object.keys(one.env).length === 0 ? {} : { env: one.env }),
-        ...(one.url === null ? {} : { url: one.url }),
-        ...(Object.keys(one.headers).length === 0
-          ? {}
-          : { headers: one.headers }),
-        agents,
-      });
-      changed();
-      return { server: view(catalog.require(row.id)) };
-    }),
     op(
       deps.wire,
       "mcp",
@@ -351,7 +632,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       async (args) => ({
         ...(await market.search(
           args.optionalString("query") ?? "",
-          catalog.rows(),
+          allKnownLaunches(),
         )),
       }),
       { unordered: true },
