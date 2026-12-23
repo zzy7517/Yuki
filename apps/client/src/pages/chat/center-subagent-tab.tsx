@@ -95,40 +95,45 @@ export function projectNativeChildMessages(input: {
   const conversationId = `subagent:${sessionId}:${childKey}`;
   const senderName = (child?.name ?? fallbackName).trim() || childKey;
 
-  if (steps.length === 0) {
+  const summaryMessage = (
+    seq: number,
+    fallbackAt: number,
+    skipSummary = false,
+  ): MessageView | undefined => {
     const parts: string[] = [];
-    if (child?.summary?.trim()) parts.push(child.summary.trim());
-    if (
-      child?.output?.trim() &&
-      child.output.trim() !== child.summary?.trim()
-    ) {
+    const trimmedSummary = child?.summary?.trim();
+    if (!skipSummary && trimmedSummary) parts.push(trimmedSummary);
+    if (child?.output?.trim() && child.output.trim() !== trimmedSummary) {
       parts.push(child.output.trim());
     }
-    if (parts.length === 0) return [];
-    const at = child?.startedAt ?? 0;
-    return [
-      {
-        id: `${conversationId}:summary`,
-        conversationId,
-        seq: 1,
-        revision: 0,
-        author: "agent",
-        agentId: null,
-        kind: "message",
-        text: parts.join("\n\n"),
-        thinking: "",
-        mentions: [],
-        status: child?.status === "failed" ? "failed" : "done",
-        replyToId: null,
-        rootMessageId: null,
-        data: {
-          nativeChild: true,
-          senderName,
-        },
-        createdAt: at,
-        updatedAt: child?.updatedAt ?? at,
+    if (parts.length === 0) return undefined;
+    const at = child?.startedAt ?? fallbackAt;
+    return {
+      id: `${conversationId}:summary`,
+      conversationId,
+      seq,
+      revision: 0,
+      author: "agent",
+      agentId: null,
+      kind: "message",
+      text: parts.join("\n\n"),
+      thinking: "",
+      mentions: [],
+      status: child?.status === "failed" ? "failed" : "done",
+      replyToId: null,
+      rootMessageId: null,
+      data: {
+        nativeChild: true,
+        senderName,
       },
-    ];
+      createdAt: at,
+      updatedAt: child?.updatedAt ?? at,
+    };
+  };
+
+  if (steps.length === 0) {
+    const only = summaryMessage(1, 0);
+    return only ? [only] : [];
   }
 
   // Group steps by round while preserving chronological round order.
@@ -147,6 +152,30 @@ export function projectNativeChildMessages(input: {
   const totalRounds = Math.max(child?.rounds ?? 1, groups.length);
   const rows: MessageView[] = [];
   let seq = 1;
+
+  // Preserve the initial task summary for summary_only children whose only
+  // recorded steps are lifecycle status transitions (e.g. stopped/failed).
+  const hasWorkSteps = steps.some(
+    (step) => step.kind === "text" || step.kind === "tool",
+  );
+  if (!hasWorkSteps) {
+    const trimmedSummary = child?.summary?.trim();
+    const duplicatedInStatus =
+      trimmedSummary !== undefined &&
+      steps.some(
+        (step) =>
+          step.kind === "status" && step.summary?.trim() === trimmedSummary,
+      );
+    const preserved = summaryMessage(
+      seq,
+      steps[0]?.at ?? 0,
+      duplicatedInStatus,
+    );
+    if (preserved) {
+      seq += 1;
+      rows.push(preserved);
+    }
+  }
 
   for (const group of groups) {
     const firstAt = group.items[0]?.at ?? child?.startedAt ?? 0;

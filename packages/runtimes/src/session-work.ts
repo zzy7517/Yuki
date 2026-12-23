@@ -36,6 +36,10 @@ export class SessionWork {
   }
 
   see(event: Event): Event {
+    // Antigravity ACP never forwards child completion events (`noTerminalEvent`).
+    // Holding its spawns in `#active` would pin `hasTasks` / `busy()` forever,
+    // leaking idle CLI processes and blocking draining SessionBroker generations.
+    if (this.runtime === "antigravity") return event;
     if (
       event.kind !== "task_started" &&
       event.kind !== "task_updated" &&

@@ -561,6 +561,55 @@ function Fixture() {
     syncState();
   }
 
+  function pushAntigravityChildren() {
+    const runningChild: NativeChildView = {
+      id: '["native-208","call_agy_1"]',
+      name: "Pipe Relay Client Auditor",
+      status: "running",
+      background: true,
+      runtime: "antigravity",
+      capability: "summary_only",
+      noTerminalEvent: true,
+      depth: 0,
+      rounds: 1,
+      stepCount: 0,
+      summary: "[research] Audit Pipe/Wire transport invariants",
+      startedAt: now + 40,
+      updatedAt: now + 40,
+    };
+    const stoppedChild: NativeChildView = {
+      id: '["native-208","call_agy_2"]',
+      name: "Tasks LayerFS Auditor",
+      status: "stopped",
+      background: true,
+      model: "flash",
+      runtime: "antigravity",
+      capability: "summary_only",
+      noTerminalEvent: true,
+      depth: 0,
+      rounds: 1,
+      stepCount: 1,
+      summary: "[self] Audit LayerFS snapshot invariants",
+      startedAt: now + 45,
+      updatedAt: now + 55,
+    };
+    childrenByKey.set(runningChild.id, runningChild);
+    childrenByKey.set(stoppedChild.id, stoppedChild);
+    stepsByKey.set(runningChild.id, []);
+    stepsByKey.set(stoppedChild.id, [
+      {
+        seq: 2,
+        round: 1,
+        at: now + 55,
+        kind: "status",
+        status: "stopped",
+      },
+    ]);
+    seqByKey.set(runningChild.id, 1);
+    seqByKey.set(stoppedChild.id, 2);
+    syncState();
+  }
+
   const layout = () => layoutOf(windowSize().width);
   const colors = () => palette(colorScheme(), "default");
   const areas = createFocusAreas();
@@ -603,6 +652,11 @@ function Fixture() {
                   onPress={() => setStatus("in_progress", false)}
                 />
                 <Button label="Toggle cap" tone="ghost" onPress={toggleCap} />
+                <Button
+                  label="Push Antigravity"
+                  tone="ghost"
+                  onPress={pushAntigravityChildren}
+                />
                 <Text>{`Sent:${sent().join(" | ")}`}</Text>
                 <Text>{`Subs:${subs().join(" | ")}`}</Text>
               </View>

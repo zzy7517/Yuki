@@ -94,6 +94,13 @@ describe("what a process offers", () => {
         command: "vibe-acp",
       }).taskEventTypes,
     ).toEqual(["agent"]);
+    expect(
+      host.seats.get("antigravity")?.runtime.sessionCapabilities?.({
+        kind: "available",
+        via: "executable",
+        command: "agy",
+      }).taskEventTypes,
+    ).toEqual(["agent"]);
   });
 
   // The one rule the two builds differ by, and the sentence a refusal gives for it.
