@@ -28,10 +28,24 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            list: [
-              { id: "local", kind: "primary", name: "Home", status: "online" },
-              { id: "ssh", kind: "ssh", name: "Remote", status: "online" },
-            ],
+            list: polling
+              ? [
+                  {
+                    id: "local",
+                    kind: "primary",
+                    name: "Home",
+                    status: "online",
+                  },
+                ]
+              : [
+                  {
+                    id: "local",
+                    kind: "primary",
+                    name: "Home",
+                    status: "online",
+                  },
+                  { id: "ssh", kind: "ssh", name: "Remote", status: "online" },
+                ],
           },
         },
         projects: {
@@ -42,7 +56,7 @@ function Fixture() {
         subscription: {
           version: 1,
           revisions: {},
-          sections: { list: [local, ssh] },
+          sections: { list: polling ? [local] : [local, ssh] },
         },
       },
     }));

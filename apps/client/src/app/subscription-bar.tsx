@@ -1,5 +1,4 @@
 import {
-  SUBSCRIPTION_SOURCES,
   SUBSCRIPTION_STANDS_MS,
   subscriptionIsStale,
   type MachineView,
@@ -7,25 +6,51 @@ import {
   type SubscriptionReading,
   type SubscriptionSource,
   type SubscriptionWindow,
-  type SubscriptionPool,
 } from "@yuki/client-contracts";
 import {
   cleanup,
   computed,
   effect,
   Image,
+  reduceMotion,
   Scroll,
   signal,
   untracked,
   View,
   windowSize,
+  type ViewStyle,
 } from "nsh";
-import { colors, focusRing, grow, row, SmoothScroll } from "../components";
-import { touchSlop } from "../components/menu";
+import { HoverCard } from "nsh/base";
+import {
+  colors,
+  Compact,
+  focusRing,
+  grow,
+  Icon,
+  row,
+  SmoothScroll,
+} from "../components";
+import { canHover, touchSlop } from "../components/menu";
 import { logoSource } from "../components/model-logos";
+import {
+  curve,
+  hoverFade,
+  motion,
+  passing,
+  pressFade,
+} from "../components/motion";
 import { runtimeLogo } from "../components/runtime-logos";
+import { StatusDot } from "../components/status-dot";
 import { showToast } from "../components/toast";
-import { border, control, icon, space, weight } from "../components/tokens";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../components/tokens";
 import { uiText } from "../i18n";
 import { localTime, percentText } from "../pages/settings/quota";
 import { follow, useHost } from "../services/host";
@@ -39,107 +64,65 @@ import {
   SettingRow,
   ToggleSwitch,
 } from "../ui";
-import { createPressable } from "../ui/behaviors";
+import { createDismissable, createPressable } from "../ui/behaviors";
+import {
+  nextCarouselMachineId,
+  orderSubscriptionHosts,
+  poolName,
+  readingProblem,
+  resolvePreferredSubscriptionMachine,
+  subscriptionNames,
+  windowName,
+  windowUsedRatio,
+  type SubscriptionHostEntry,
+  type SubscriptionSummary,
+} from "./subscription-machines";
 
-const names = {
-  antigravity: "Antigravity",
-  cursor: "Cursor",
-  codex: "Codex",
-  claude: "Claude Code",
-  vibe: "Mistral Vibe",
-};
-const hour = 3600000;
-const timeoutMs = 40000;
+const timeoutMs = 40_000;
+const carouselIntervalMs = 9_000;
 const fullWidth = 880;
 const valueWidth = 56;
 const resetWidth = 104;
+const hostNameWidth = 96;
+const overviewWidth = 360;
+const overviewMaxHeight = 360;
 const unknown = "--";
 
-function duration(w: SubscriptionWindow) {
-  const ms = w.durationMs;
-  if (!ms) return w.label;
-  if (ms === 168 * hour) return uiText("subWeek");
-  if (ms % (24 * hour) === 0) return uiText("subDays", { n: ms / (24 * hour) });
-  if (ms % hour === 0) return uiText("subHours", { n: ms / hour });
-  return uiText("subMinutes", { n: Math.round(ms / 60000) });
-}
-
-function poolName(pool: SubscriptionPool) {
-  const name = pool.name ?? "";
-  if (/^gemini( models)?$/i.test(name)) return "Gemini";
-  if (/claude.*gpt/i.test(name)) return "Claude/GPT";
-  if (name === "Cursor Models") return uiText("subCursor");
-  return name;
-}
-
-function value(w: SubscriptionWindow, now: number) {
-  if (w.resetsAt !== undefined && w.resetsAt <= now) return undefined;
-  return Number.isFinite(w.usedRatio) && w.usedRatio >= 0 && w.usedRatio <= 1
-    ? w.usedRatio
-    : undefined;
-}
-function percentage(ratio: number | undefined) {
+function percentage(ratio: number | undefined): string {
   return ratio === undefined ? unknown : percentText(ratio * 100);
 }
-function problem(reading: SubscriptionReading) {
-  switch (reading.reason) {
-    case "machine_offline":
-      return uiText("subOffline");
-    case "not_installed":
-      return uiText("subNotInstalled");
-    case "credentials_rejected":
-    case "credentials_expired":
-    case "not_signed_in":
-    case "credentials_missing":
-      return uiText("subSignIn");
-    case "no_subscription":
-      return uiText("subNoPlan");
-    case "rate_limited":
-      return uiText("subLimit");
-    case "timeout":
-      return uiText("subTimeout");
-    case "usage_unsupported":
-    case "scope_missing":
-      return uiText("subUnsupported");
-    default:
-      return uiText(reading.status === "error" ? "subFailed" : "subNoData");
-  }
-}
-function windowName(
-  source: SubscriptionSource,
-  pool: SubscriptionPool,
-  w: SubscriptionWindow,
-) {
-  if (source === "cursor") return uiText("subBilling");
-  if (source === "vibe") {
-    return `Vibe ${uiText("subBilling")}`;
-  }
-  return pool.scope === "unknown" ? w.label : duration(w);
+
+function overviewMotion(reduced: boolean) {
+  if (reduced) return { style: {}, starting: undefined, ending: undefined };
+  const away: ViewStyle = {
+    opacity: 0,
+    transform: [{ translateY: space[4] }, { scale: motion.menuScale }],
+  };
+  return {
+    style: {
+      transformOrigin: "bottom left",
+      transitionProperty: "opacity, transform",
+      transitionDuration: motion.menuIn,
+      transitionTimingFunction: curve(motion.open),
+    } satisfies ViewStyle,
+    starting: away,
+    ending: {
+      ...away,
+      transitionDuration: motion.menuOut,
+      transitionTimingFunction: curve(motion.close),
+    } satisfies ViewStyle,
+  };
 }
 
-interface Summary {
-  reading: SubscriptionReading;
-  peak: number;
-  label: string;
-}
-
-function summary(
-  reading: SubscriptionReading,
-  now: number,
-): Summary | undefined {
-  let peak: number | undefined;
-  let label = "";
-  for (const pool of reading.pools) {
-    for (const w of pool.windows) {
-      const used = value(w, now);
-      if (used === undefined || (peak !== undefined && used <= peak)) continue;
-      peak = used;
-      label = [poolName(pool), windowName(reading.source, pool, w)]
-        .filter(Boolean)
-        .join(" ");
-    }
+function hostEmptyText(entry: SubscriptionHostEntry): string {
+  if (!entry.online) {
+    return uiText(entry.pending ? "machinePending" : "subOffline");
   }
-  return peak === undefined ? undefined : { reading, peak, label };
+  const readings = entry.subscription?.readings ?? [];
+  const firstProblem = readings.find(
+    (r) => r.status === "error" || r.status === "unavailable",
+  );
+  return firstProblem ? readingProblem(firstProblem) : uiText("subNoData");
 }
 
 function Mark(props: { source: SubscriptionSource }) {
@@ -147,28 +130,31 @@ function Mark(props: { source: SubscriptionSource }) {
   return (
     <Image
       fadeDuration={0}
-      src={logoSource(runtimeLogo(props.source, names[props.source])!, c().ink)}
+      src={logoSource(
+        runtimeLogo(props.source, subscriptionNames[props.source])!,
+        c().ink,
+      )}
       style={{ width: icon.md, height: icon.md }}
     />
   );
 }
 
 function Segment(props: {
-  data: Summary;
+  data: SubscriptionSummary;
   now: number;
   compact: boolean;
   phone: boolean;
   open: () => void;
 }) {
   const c = colors();
-  const data = (): Summary => props.data;
+  const data = (): SubscriptionSummary => props.data;
   const title = () =>
     [
-      names[data().reading.source],
+      subscriptionNames[data().reading.source],
       data().label,
       percentage(data().peak),
       subscriptionIsStale(data().reading, props.now) ? uiText("subStale") : "",
-      data().reading.status === "ok" ? "" : problem(data().reading),
+      data().reading.status === "ok" ? "" : readingProblem(data().reading),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -234,6 +220,197 @@ function Segment(props: {
   );
 }
 
+function OverviewHostCard(props: {
+  entry: SubscriptionHostEntry;
+  current: boolean;
+  first: boolean;
+  onSelect: (machineId: string) => void;
+}) {
+  const c = colors();
+  const entry = () => props.entry;
+  const selectable = () => entry().summaries.length > 0;
+  const statusLabel = () =>
+    entry().online
+      ? uiText("machineOnline")
+      : entry().pending
+        ? uiText("machinePending")
+        : uiText("machineOffline");
+  const statusColor = () =>
+    entry().online ? c().green : entry().pending ? c().blue : c().faint;
+  const body = () => (
+    <>
+      <View style={{ ...row, gap: space[8] }}>
+        <StatusDot color={statusColor()} running={entry().pending} />
+        <Label
+          variant="small"
+          weight={props.current ? weight.strong : weight.medium}
+          lines={1}
+          style={grow}
+        >
+          {entry().machine.name}
+        </Label>
+        <Label variant="caption" tone={entry().online ? "muted" : "faint"}>
+          {statusLabel()}
+        </Label>
+        <If when={props.current}>
+          <Icon name="check" size={icon.sm} tone="ink" />
+        </If>
+      </View>
+      <If
+        when={entry().summaries.length > 0}
+        else={
+          <Label
+            variant="caption"
+            tone="muted"
+            style={{ paddingLeft: space[16] }}
+          >
+            {hostEmptyText(entry())}
+          </Label>
+        }
+      >
+        <View style={{ gap: space[4], paddingLeft: space[16] }}>
+          <Each of={entry().summaries} key={(item) => item.reading.source}>
+            {(item) => (
+              <View style={{ ...row, gap: space[8], minHeight: control.sm }}>
+                <Mark source={item().reading.source} />
+                <Label variant="caption" tone="mutedInk" lines={1} style={grow}>
+                  {[subscriptionNames[item().reading.source], item().label]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Label>
+                <View style={{ width: space[48] }}>
+                  <Meter
+                    linear
+                    value={item().peak}
+                    max={1}
+                    tone={item().peak === 1 ? "warningInk" : "mutedInk"}
+                  />
+                </View>
+                <Label
+                  variant="caption"
+                  weight={weight.medium}
+                  tone={item().peak === 1 ? "warningInk" : "ink"}
+                  mono
+                  style={{ width: space[40], textAlign: "right" }}
+                >
+                  {percentage(item().peak)}
+                </Label>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </>
+  );
+  const frameStyle = (): ViewStyle => ({
+    paddingHorizontal: space[12],
+    paddingVertical: space[8],
+    gap: space[4],
+    borderTopWidth: props.first ? 0 : border.hair,
+    borderColor: c().border,
+  });
+  return (
+    <If
+      when={selectable()}
+      else={
+        <View
+          testID={`subscription-overview-host-${entry().machine.id}`}
+          style={frameStyle()}
+        >
+          {body()}
+        </View>
+      }
+    >
+      <View
+        testID={`subscription-overview-host-${entry().machine.id}`}
+        role="button"
+        accessibilityLabel={[
+          uiText("subSwitchHost", { name: entry().machine.name }),
+          statusLabel(),
+        ].join(" · ")}
+        accessibilityState={{ selected: props.current }}
+        onPress={() => props.onSelect(entry().machine.id)}
+        hoverStyle={
+          canHover ? { backgroundColor: c().selectedSoft } : undefined
+        }
+        activeStyle={pressFade({ backgroundColor: c().selected })}
+        focusVisibleStyle={focusRing(c(), "inset")}
+        style={{
+          ...frameStyle(),
+          cursor: "pointer",
+          ...hoverFade(),
+        }}
+      >
+        {body()}
+      </View>
+    </If>
+  );
+}
+
+function AllHostsOverview(props: {
+  entries: SubscriptionHostEntry[];
+  currentMachineId: string | undefined;
+  onSelect: (machineId: string) => void;
+  onClose: () => void;
+}) {
+  const c = colors();
+  createDismissable({ onDismiss: props.onClose });
+  const onlineCount = () =>
+    props.entries.filter((entry) => entry.online).length;
+  return (
+    <Compact>
+      <View testID="subscription-overview">
+        <View
+          style={{
+            ...row,
+            gap: space[8],
+            minHeight: control.lg,
+            paddingLeft: space[12],
+            paddingRight: canHover ? space[12] : space[4],
+            borderBottomWidth: border.hair,
+            borderColor: c().border,
+            backgroundColor: c().surface,
+          }}
+        >
+          <Label variant="small" weight={weight.strong} lines={1} style={grow}>
+            {uiText("subOverviewTitle")}
+          </Label>
+          <Label variant="caption" tone="muted" mono>
+            {uiText("machinesOnlineCount", { count: onlineCount() })}
+          </Label>
+          <If when={!canHover}>
+            <Button
+              label={uiText("close")}
+              icon="close"
+              iconOnly
+              tone="ghost"
+              size={control.sm}
+              labelTone="muted"
+              exit
+              onPress={props.onClose}
+            />
+          </If>
+        </View>
+        <SmoothScroll
+          style={{ maxHeight: overviewMaxHeight }}
+          scrollbar={false}
+        >
+          <Each of={props.entries} key={(entry) => entry.machine.id}>
+            {(entry, index) => (
+              <OverviewHostCard
+                entry={entry()}
+                current={entry().machine.id === props.currentMachineId}
+                first={index() === 0}
+                onSelect={props.onSelect}
+              />
+            )}
+          </Each>
+        </SmoothScroll>
+      </View>
+    </Compact>
+  );
+}
+
 function shortReset(at: number, now: number) {
   const date = new Date(at);
   const day =
@@ -256,7 +433,7 @@ function WindowRow(props: {
 }) {
   const c = colors();
   const expanded = signal(false);
-  const used = () => value(props.window, props.now);
+  const used = () => windowUsedRatio(props.window, props.now);
   const at = () => props.window.resetsAt;
   const reset = () => {
     const time = at();
@@ -356,7 +533,7 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
       <View style={{ ...row, gap: space[8] }}>
         <Mark source={reading().source} />
         <Label weight={weight.strong} style={grow}>
-          {names[reading().source]}
+          {subscriptionNames[reading().source]}
         </Label>
         <If when={reading().pools.length > 0}>
           <Label
@@ -377,7 +554,7 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
       </View>
       <If when={reading().status !== "ok" || !reading().pools.length}>
         <Label variant="small" tone="mutedInk">
-          {problem(reading())}
+          {readingProblem(reading())}
         </Label>
       </If>
       <Each of={reading().pools} key={(pool) => pool.id}>
@@ -421,6 +598,8 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
 }
 
 export function SubscriptionBar(props: {
+  taskId?: string | null | undefined;
+  conversationId?: string | null | undefined;
   projectId?: string | null | undefined;
   phone: boolean;
   hidden: boolean;
@@ -428,131 +607,339 @@ export function SubscriptionBar(props: {
   const host = useHost();
   const c = colors();
   follow(() => "subscription");
-  const machine = computed(() => {
-    const id = props.projectId
-      ? host.projects().find((p) => p.id === props.projectId)?.machineId
-      : host.primaryId();
-    return host.list<MachineView>("machines").find((m) => m.id === id);
-  });
-  const online = () =>
-    host.state().status === "open" && machine()?.status === "online";
-  const current = () =>
-    host
-      .list<SubscriptionMachine>("subscription")
-      .find((m) => m.machineId === machine()?.id);
+
   const now = signal(Date.now());
-  const visible = computed(() => {
-    const readings = current()?.readings;
-    return SUBSCRIPTION_SOURCES.flatMap((source) => {
-      const reading = readings?.find((r) => r.source === source);
-      if (
-        !reading ||
-        reading.status === "idle" ||
-        reading.status === "unavailable"
-      ) {
-        return [];
-      }
-      return summary(reading, now()) ?? [];
-    });
-  });
+  const barHovered = signal(false);
+  const overviewOpen = signal(false);
+  const displayedMachineId = signal<string | undefined>(undefined);
   const selected = signal<SubscriptionSource | null>(null);
   const busy = signal<SubscriptionSource[]>([]);
   const failed = signal<SubscriptionSource | null>(null);
+  const stripMotion = passing();
+
+  const hostOpen = () => host.state().status === "open";
+  const allHosts = computed(() =>
+    orderSubscriptionHosts(
+      host.list<MachineView>("machines"),
+      host.list<SubscriptionMachine>("subscription"),
+      hostOpen(),
+      now(),
+    ),
+  );
+  const carouselHosts = computed(() =>
+    allHosts().filter((entry) => entry.summaries.length > 0),
+  );
+  const eligibleIds = computed(
+    () => new Set(carouselHosts().map((entry) => entry.machine.id)),
+  );
+  const preferredMachineId = computed(() =>
+    resolvePreferredSubscriptionMachine({
+      taskId: props.taskId,
+      conversationId: props.conversationId,
+      projectId: props.projectId,
+      primaryId: host.primaryId(),
+      tasks: host.tasks(),
+      conversations: host.conversations(),
+      projects: host.projects(),
+      agents: host.agents(),
+      machines: host.list<MachineView>("machines"),
+      eligibleMachineIds: eligibleIds(),
+      hostOpen: hostOpen(),
+    }),
+  );
+
+  const displayedEntry = computed(() => {
+    const id = displayedMachineId();
+    return id
+      ? carouselHosts().find((entry) => entry.machine.id === id)
+      : undefined;
+  });
+  const machine = () => displayedEntry()?.machine;
+  const online = () => displayedEntry()?.online ?? false;
+  const visible = () => displayedEntry()?.summaries ?? [];
   const detail = computed(
     () => visible().find((item) => item.reading.source === selected())?.reading,
   );
+  const carouselIndex = computed(() => {
+    const id = displayedMachineId();
+    if (!id) return -1;
+    return carouselHosts().findIndex((entry) => entry.machine.id === id);
+  });
+
+  // Track per-machine generation counters so late forced-refresh errors never bleed across
+  // host switches or post-login invalidations.
+  const generations = new Map<string, number>();
+  const generationOf = (machineId: string) => generations.get(machineId) ?? 0;
+  const bumpGeneration = (machineId: string) => {
+    generations.set(machineId, generationOf(machineId) + 1);
+  };
+
+  let lastPreferred: string | undefined;
+  let alignedPreferred = false;
+  let manualChoice = false;
+  let previousDisplayedId: string | undefined;
+
+  function switchDisplayed(
+    nextId: string | undefined,
+    animate: boolean,
+    direction: 1 | -1 = 1,
+  ) {
+    const prevId = untracked(displayedMachineId);
+    if (nextId === prevId) return;
+    displayedMachineId.set(nextId);
+    if (animate && nextId && prevId && !reduceMotion()) {
+      void stripMotion.play({
+        keyframes: {
+          opacity: [0, 1],
+          translateY: [direction * space[12], 0],
+        },
+        duration: motion.pageSwap,
+        easing: motion.open,
+      });
+    }
+  }
+
+  effect(() => {
+    const eligible = carouselHosts();
+    const ids = eligible.map((entry) => entry.machine.id);
+    const preferred = preferredMachineId();
+    if (preferred !== lastPreferred) {
+      lastPreferred = preferred;
+      alignedPreferred = false;
+      manualChoice = false;
+    }
+    if (ids.length === 0) {
+      switchDisplayed(undefined, false);
+      return;
+    }
+    const currentId = untracked(displayedMachineId);
+    if (
+      !alignedPreferred &&
+      !manualChoice &&
+      preferred &&
+      ids.includes(preferred)
+    ) {
+      alignedPreferred = true;
+      switchDisplayed(preferred, false);
+      return;
+    }
+    if (!currentId || !ids.includes(currentId)) {
+      const primary = host.primaryId();
+      const fallback =
+        preferred && ids.includes(preferred)
+          ? preferred
+          : primary && ids.includes(primary)
+            ? primary
+            : ids[0];
+      if (fallback === preferred) alignedPreferred = true;
+      switchDisplayed(fallback, false);
+    }
+  });
+
+  effect(() => {
+    const id = displayedMachineId();
+    if (id === previousDisplayedId) return;
+    if (previousDisplayedId) bumpGeneration(previousDisplayedId);
+    previousDisplayedId = id;
+    selected.set(null);
+    busy.set([]);
+    failed.set(null);
+  });
+
   effect(() => {
     if (selected() && !detail()) {
       selected.set(null);
     }
   });
+
+  effect(() => {
+    if (props.hidden || carouselHosts().length === 0) {
+      overviewOpen.set(false);
+    }
+  });
+
   const compact = () => windowSize().width < fullWidth;
   const tick = setInterval(() => now.set(Date.now()), 30_000);
   cleanup(() => clearInterval(tick));
-  let generation = 0;
-  async function refresh(source?: SubscriptionSource): Promise<void> {
-    const machineId = machine()?.id;
-    if (!machineId || !online() || (source && busy().includes(source))) {
-      return;
+
+  async function refreshMachine(machineId: string): Promise<void> {
+    const machineRow = host
+      .list<MachineView>("machines")
+      .find((m) => m.id === machineId);
+    if (!hostOpen() || machineRow?.status !== "online") return;
+    const request = generationOf(machineId);
+    try {
+      await host.call(
+        "subscription",
+        "refresh",
+        { machineId, force: false },
+        { timeoutMs },
+      );
+      if (request !== generationOf(machineId)) return;
+      if (untracked(displayedMachineId) === machineId) {
+        failed.set(null);
+      }
+      now.set(Date.now());
+    } catch {
+      // A transport failure doesn't replace any of the host's samples.
     }
-    const request = generation;
-    const before = current()?.readings.find((r) => r.source === source);
-    if (source) {
-      busy.update((sources) => [...sources, source]);
-    }
+  }
+
+  async function refreshSource(source: SubscriptionSource): Promise<void> {
+    const machineId = displayedMachineId();
+    if (!machineId || !online() || busy().includes(source)) return;
+    const request = generationOf(machineId);
+    const before = displayedEntry()?.subscription?.readings.find(
+      (r) => r.source === source,
+    );
+    busy.update((sources) => [...sources, source]);
     try {
       const result = await host.call(
         "subscription",
         "refresh",
-        source
-          ? { machineId, source, force: true }
-          : { machineId, force: false },
+        { machineId, source, force: true },
         { timeoutMs },
       );
-      if (request !== generation) return;
-      if (!source || failed() === source) {
-        failed.set(null);
+      if (
+        request !== generationOf(machineId) ||
+        untracked(displayedMachineId) !== machineId
+      ) {
+        return;
       }
+      if (failed() === source) failed.set(null);
       now.set(Date.now());
       if (
-        source &&
         selected() === source &&
         before &&
         result.readings.find((r) => r.source === source)?.readAt ===
           before.readAt
-      )
+      ) {
         showToast({ title: uiText("subCached") });
+      }
     } catch {
-      // A transport failure doesn't replace any of the host's samples.
-      if (source && request === generation) {
+      if (
+        request === generationOf(machineId) &&
+        untracked(displayedMachineId) === machineId
+      ) {
         failed.set(source);
       }
     } finally {
-      if (source && request === generation) {
+      if (
+        request === generationOf(machineId) &&
+        untracked(displayedMachineId) === machineId
+      ) {
         busy.update((sources) => sources.filter((s) => s !== source));
       }
     }
   }
-  const active = computed(() => (online() ? machine()?.id : undefined));
+
+  // Poll every online machine tracked by the host's subscription target independently of
+  // carousel rotation, so rotating hosts or switching projects/chats never spams RPCs.
+  const pollTargets = computed(() => {
+    if (!hostOpen()) return [];
+    const onlineIds = new Set(
+      host
+        .list<MachineView>("machines")
+        .filter((m) => m.status === "online")
+        .map((m) => m.id),
+    );
+    return host
+      .list<SubscriptionMachine>("subscription")
+      .map((m) => m.machineId)
+      .filter((id) => onlineIds.has(id));
+  });
+
+  const pollers = new Map<string, ReturnType<typeof setInterval>>();
   cleanup(() => {
-    generation++;
+    for (const timer of pollers.values()) clearInterval(timer);
+    pollers.clear();
+    for (const id of generations.keys()) bumpGeneration(id);
   });
+
   effect(() => {
-    const id = active();
-    selected.set(null);
-    generation++;
-    busy.set([]);
-    failed.set(null);
-    if (!id) return;
-    untracked(() => void refresh());
-    const timer = setInterval(() => void refresh(), SUBSCRIPTION_STANDS_MS);
-    cleanup(() => clearInterval(timer));
-  });
-  // A completed login discards the previous account's sample on the host.
-  // Request the newly idle source even if the machine itself didn't change.
-  let previous: SubscriptionMachine | undefined;
-  effect(() => {
-    const next = current();
-    const old = previous;
-    previous = next;
-    if (!old || old.machineId !== next?.machineId || !active()) return;
-    if (
-      next.readings.some(
-        (r) =>
-          r.status === "idle" &&
-          old.readings.some(
-            (prev) => prev.source === r.source && prev.status !== "idle",
-          ),
-      )
-    ) {
-      // Invalidate the old account's in-flight UI state too. Only the host
-      // subscription publishes readings, never a late RPC return value.
-      generation++;
-      busy.set([]);
-      failed.set(null);
-      untracked(() => void refresh());
+    const targets = new Set(pollTargets());
+    for (const [id, timer] of pollers) {
+      if (!targets.has(id)) {
+        clearInterval(timer);
+        pollers.delete(id);
+      }
+    }
+    for (const id of targets) {
+      if (pollers.has(id)) continue;
+      untracked(() => void refreshMachine(id));
+      const timer = setInterval(() => {
+        void refreshMachine(id);
+      }, SUBSCRIPTION_STANDS_MS);
+      pollers.set(id, timer);
     }
   });
+
+  // A completed login discards the previous account's sample on the host.
+  // Request the newly idle source on whichever online machine reset it.
+  const previousSubs = new Map<string, SubscriptionMachine>();
+  effect(() => {
+    const subs = host.list<SubscriptionMachine>("subscription");
+    const onlineTargets = new Set(pollTargets());
+    const seen = new Set<string>();
+    for (const next of subs) {
+      seen.add(next.machineId);
+      const old = previousSubs.get(next.machineId);
+      previousSubs.set(next.machineId, next);
+      if (!old || !onlineTargets.has(next.machineId)) continue;
+      if (
+        next.readings.some(
+          (r) =>
+            r.status === "idle" &&
+            old.readings.some(
+              (prev) => prev.source === r.source && prev.status !== "idle",
+            ),
+        )
+      ) {
+        bumpGeneration(next.machineId);
+        if (untracked(displayedMachineId) === next.machineId) {
+          busy.set([]);
+          failed.set(null);
+        }
+        untracked(() => void refreshMachine(next.machineId));
+      }
+    }
+    for (const id of previousSubs.keys()) {
+      if (!seen.has(id)) previousSubs.delete(id);
+    }
+  });
+
+  // Rotate across eligible machines every 9s; pause immediately on hover, open overview,
+  // open single-source modal, hidden bar, or when fewer than 2 hosts have valid readings.
+  effect(() => {
+    if (
+      props.hidden ||
+      carouselHosts().length < 2 ||
+      barHovered() ||
+      overviewOpen() ||
+      selected() !== null
+    ) {
+      return;
+    }
+    displayedMachineId();
+    const timer = setInterval(() => {
+      const ids = untracked(carouselHosts).map((entry) => entry.machine.id);
+      const nextId = nextCarouselMachineId(ids, untracked(displayedMachineId));
+      if (nextId) switchDisplayed(nextId, true, 1);
+    }, carouselIntervalMs);
+    cleanup(() => clearInterval(timer));
+  });
+
+  function selectHostFromOverview(machineId: string) {
+    const ids = carouselHosts().map((entry) => entry.machine.id);
+    if (!ids.includes(machineId)) return;
+    const prevIdx = ids.indexOf(displayedMachineId() ?? "");
+    const nextIdx = ids.indexOf(machineId);
+    const direction: 1 | -1 = prevIdx >= 0 && nextIdx < prevIdx ? -1 : 1;
+    manualChoice = true;
+    switchDisplayed(machineId, true, direction);
+    overviewOpen.set(false);
+  }
+
   const status = (source?: SubscriptionSource): string => {
     if (!online()) {
       return uiText("subOffline");
@@ -562,11 +949,21 @@ export function SubscriptionBar(props: {
     }
     return uiText(source || compact() ? "subUsed" : "subPeak");
   };
+
+  const triggerLabel = () =>
+    [status(), machine()?.name, uiText("subOverviewTrigger")]
+      .filter(Boolean)
+      .join(" · ");
+
+  const rise = () => overviewMotion(reduceMotion());
+
   return (
     <>
       <If when={!props.hidden && visible().length > 0}>
         <View
           testID="subscription-bar"
+          onMouseEnter={() => barHovered.set(true)}
+          onMouseLeave={() => barHovered.set(false)}
           style={{
             ...row,
             height: props.phone ? control.touch : control.lg,
@@ -578,19 +975,97 @@ export function SubscriptionBar(props: {
             backgroundColor: c().canvas,
           }}
         >
-          <Label variant="small" tone="muted" lines={1}>
-            {status()}
-          </Label>
-          <If when={machine()?.kind === "ssh"}>
-            <Label
-              variant="caption"
-              tone="muted"
-              lines={1}
-              style={{ maxWidth: space[64] }}
-            >
-              {machine()?.name}
-            </Label>
-          </If>
+          <HoverCard
+            open={overviewOpen() && selected() === null}
+            placement="top"
+            align="start"
+            offset={space[4]}
+            openDelay={motion.menuIn}
+            closeDelay={motion.menuIn}
+            margin={space[8]}
+            popupStyle={{
+              width: Math.min(overviewWidth, windowSize().width - space[16]),
+              borderWidth: border.hair,
+              borderColor: c().border,
+              borderRadius: radius.lg,
+              backgroundColor: c().canvas,
+              overflow: "hidden",
+              boxShadow: shadow().popover,
+              ...rise().style,
+            }}
+            popupStartingStyle={rise().starting}
+            popupEndingStyle={rise().ending}
+            onOpenChange={(event) => {
+              if (event.reason !== "triggerPress") {
+                overviewOpen.set(event.open);
+              }
+            }}
+            trigger={
+              <View
+                testID="subscription-host-trigger"
+                role="button"
+                accessibilityLabel={triggerLabel()}
+                accessibilityState={{ expanded: overviewOpen() }}
+                hitSlop={touchSlop(control.md)}
+                onPress={(event) => {
+                  if (!canHover || event.clickCount === 0) {
+                    overviewOpen.set(!overviewOpen());
+                  } else if (!overviewOpen()) {
+                    overviewOpen.set(true);
+                  }
+                }}
+                hoverStyle={
+                  canHover ? { backgroundColor: c().selected } : undefined
+                }
+                activeStyle={pressFade({ backgroundColor: c().selected })}
+                focusVisibleStyle={focusRing(c(), "inset")}
+                style={{
+                  ...row,
+                  flexShrink: 0,
+                  height: props.phone ? control.touch : control.md,
+                  paddingHorizontal: space[8],
+                  gap: space[4],
+                  borderRadius: radius.sm,
+                  backgroundColor: overviewOpen() ? c().selected : undefined,
+                  cursor: "pointer",
+                  ...hoverFade(),
+                }}
+              >
+                <Label variant="small" tone="muted" lines={1}>
+                  {status()}
+                </Label>
+                <If when={machine()?.name}>
+                  <View style={{ overflow: "hidden", flexShrink: 1 }}>
+                    <View style={stripMotion.style()}>
+                      <Label
+                        variant="caption"
+                        weight={weight.medium}
+                        tone="mutedInk"
+                        lines={1}
+                        style={{
+                          maxWidth: compact() ? space[64] : hostNameWidth,
+                        }}
+                      >
+                        {machine()?.name}
+                      </Label>
+                    </View>
+                  </View>
+                </If>
+                <If when={carouselHosts().length > 1 && !props.phone}>
+                  <Label variant="caption" tone="faint" mono>
+                    {`${carouselIndex() + 1}/${carouselHosts().length}`}
+                  </Label>
+                </If>
+              </View>
+            }
+          >
+            <AllHostsOverview
+              entries={allHosts()}
+              currentMachineId={displayedMachineId()}
+              onSelect={selectHostFromOverview}
+              onClose={() => overviewOpen.set(false)}
+            />
+          </HoverCard>
           <Scroll
             horizontal
             scrollbar={false}
@@ -598,9 +1073,10 @@ export function SubscriptionBar(props: {
               flexShrink: 1,
               minWidth: 0,
               height: props.phone ? control.touch : control.md,
+              overflow: "hidden",
             }}
           >
-            <View style={row}>
+            <View style={{ ...row, ...stripMotion.style() }}>
               <Each of={visible()} key={(item) => item.reading.source}>
                 {(r) => (
                   <Segment
@@ -608,7 +1084,10 @@ export function SubscriptionBar(props: {
                     compact={compact()}
                     phone={props.phone}
                     now={now()}
-                    open={() => selected.set(r().reading.source)}
+                    open={() => {
+                      overviewOpen.set(false);
+                      selected.set(r().reading.source);
+                    }}
                   />
                 )}
               </Each>
@@ -634,7 +1113,7 @@ export function SubscriptionBar(props: {
                 busy={busy().includes(source())}
                 spinIcon
                 disabled={!online()}
-                onPress={() => void refresh(source())}
+                onPress={() => void refreshSource(source())}
               />
             }
             modalFocus

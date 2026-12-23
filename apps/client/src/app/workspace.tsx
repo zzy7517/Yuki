@@ -1371,6 +1371,12 @@ export function Workspace(props: {
               <SubscriptionBar
                 phone={phone()}
                 hidden={phone() && keyboardShown()}
+                taskId={task() || undefined}
+                conversationId={
+                  !task() && page() === "chat" && (!phone() || mobileOpen())
+                    ? shownChat() || undefined
+                    : undefined
+                }
                 projectId={
                   task()
                     ? host.tasks().find((one) => one.id === task())?.projectId
