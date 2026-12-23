@@ -98,6 +98,7 @@ import {
   type JsonRpcRequest,
   type MethodName,
   type NotificationName,
+  type SessionAlreadyExistsData,
   type WorktreeMethod,
 } from "../protocol";
 import { loginShellEnvironment, type LoginShellCapture } from "../login-env";
@@ -990,12 +991,18 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const existing = [...entries.values()].find(
       (entry) => entry.hostId === hostId && !entry.dead,
     );
-    if (existing !== undefined)
+    if (existing !== undefined) {
       throw new Refused(
         ErrorCode.already_exists,
         `a session for ${hostId} is already open`,
-        { sessionId: existing.sessionId },
+        {
+          sessionId: existing.sessionId,
+          restricted: existing.restricted,
+          runtimeId: existing.runtimeId,
+          cwd: existing.cwd,
+        } satisfies SessionAlreadyExistsData,
       );
+    }
     if (startingHostIds.has(hostId))
       throw new Refused(
         ErrorCode.already_exists,

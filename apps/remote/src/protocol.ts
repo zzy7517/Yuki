@@ -899,6 +899,15 @@ export interface Started {
   readonly rustAcceleration?: RustSessionActivation;
 }
 
+/** Error data carried by `session.start` (`ErrorCode.already_exists`) when a live session for `hostId` already exists. */
+export interface SessionAlreadyExistsData {
+  readonly sessionId: string;
+  /** Whether the live session was launched in restricted Leader mode (`isLeaderLaunch`). */
+  readonly restricted?: boolean;
+  readonly runtimeId?: string;
+  readonly cwd?: string | null;
+}
+
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
 export interface Attached {
   /** Preserve the launch settings used to decide whether the process can be reused. */

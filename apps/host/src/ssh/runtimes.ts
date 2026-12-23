@@ -104,6 +104,7 @@ import {
   type ParamsOf,
   type RemoteSessionStatus,
   type ReplyOf,
+  type SessionAlreadyExistsData,
   type Started,
 } from "@yuki/remote/protocol";
 import {
@@ -131,6 +132,38 @@ class GapError extends Error {
     );
     this.name = "GapError";
   }
+}
+
+/** Parse structured `ErrorCode.already_exists` error data from `session.start` without unsafe casts. */
+function parseAlreadyExists(
+  error: unknown,
+): SessionAlreadyExistsData | undefined {
+  if (
+    !(error instanceof RemoteRefusal) ||
+    error.remoteCode !== ErrorCode.already_exists ||
+    typeof error.data !== "object" ||
+    error.data === null
+  ) {
+    return undefined;
+  }
+  const data: Record<string, unknown> = Object.fromEntries(
+    Object.entries(error.data),
+  );
+  if (typeof data.sessionId !== "string") {
+    return undefined;
+  }
+  return {
+    sessionId: data.sessionId,
+    ...(typeof data.restricted === "boolean"
+      ? { restricted: data.restricted }
+      : {}),
+    ...(typeof data.runtimeId === "string"
+      ? { runtimeId: data.runtimeId }
+      : {}),
+    ...(typeof data.cwd === "string" || data.cwd === null
+      ? { cwd: data.cwd }
+      : {}),
+  };
 }
 
 /** The machine is not to be asked: it is not linked right now, or its remote program is not running (`machine_offline`). */
@@ -1224,7 +1257,8 @@ export class RemoteRuntimes {
     // stdio MCP server for the CLI there.
     const bridges: { name: string; bridgeId: string }[] = [];
     const forwarded: McpServer[] = [];
-    const allowedServers = isLeaderLaunch(given)
+    const leader = isLeaderLaunch(given);
+    const allowedServers = leader
       ? filterLeaderMcpServers(given.mcpServers ?? [])
       : (given.mcpServers ?? []);
     for (const server of allowedServers) {
@@ -1267,26 +1301,43 @@ export class RemoteRuntimes {
       for (const { bridgeId } of bridges) this.#bridge.forget(bridgeId);
       // The machine still has the session this record names (a host that stopped before it could
       // write the id down, or one that let an idle session go on there): it is taken up, not begun.
-      const open =
-        error instanceof RemoteRefusal &&
-        error.remoteCode === ErrorCode.already_exists
-          ? (error.data as { sessionId?: unknown } | undefined)?.sessionId
-          : undefined;
-      if (typeof open !== "string") throw error;
-      if (isLeaderLaunch(given))
+      const already = parseAlreadyExists(error);
+      if (already === undefined) {
+        throw error;
+      }
+      if (leader) {
+        const expectedCwd = typeof given.cwd === "string" ? given.cwd : null;
+        if (
+          already.restricted !== true ||
+          already.runtimeId !== runtime.id ||
+          already.cwd !== expectedCwd
+        ) {
+          throw new Error(
+            "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+            { cause: error },
+          );
+        }
+      } else if (already.restricted === true) {
         throw new Error(
-          "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+          "Existing SSH process is restricted to Leader permissions. Close that session and retry.",
+          { cause: error },
         );
+      }
       const named = new Map<
         string,
         { url: string; headers: Readonly<Record<string, string>> }
       >();
-      for (const server of given.mcpServers ?? []) {
+      for (const server of allowedServers) {
         const one = this.#bridge.served(server);
         if (one !== null) named.set(server.name, one);
       }
-      return (await this.resume(open, named.get(YUKI_MCP_BRIDGE_NAME), named))
-        .session;
+      return (
+        await this.resume(
+          already.sessionId,
+          named.get(YUKI_MCP_BRIDGE_NAME),
+          named,
+        )
+      ).session;
     }
     // The answer is a new stream, numbered from its first record. Under an id the host kept a
     // stream by already it is one begun again (the CLI on the machine ended, and the conversation
@@ -1332,6 +1383,14 @@ export class RemoteRuntimes {
   /** Install the replay boundary before attaching: records can precede the RPC answer. */
   async #replay(sessionId: string, claimBridges = false) {
     const program = this.require();
+    const existing = this.#mirrors.get(sessionId);
+    if (
+      existing !== undefined &&
+      (existing.closed !== null || existing.gap !== null)
+    ) {
+      program.forget(sessionId);
+      this.#mirrors.set(sessionId, new Mirror(sessionId, 0));
+    }
     const attach = async (afterSeq: number): Promise<Attached> =>
       await this.rpc(
         "session.attach",

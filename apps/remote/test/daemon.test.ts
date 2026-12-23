@@ -1515,7 +1515,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
       sessionStart(one, "task-1"),
     );
     expect(twice.code).toBe(ErrorCode.already_exists);
-    expect(twice.data).toEqual({ sessionId: started.sessionId });
+    expect(twice.data).toEqual({
+      sessionId: started.sessionId,
+      restricted: false,
+      runtimeId: "scripted",
+      cwd: one.dir,
+    });
     // Attaching from the last record the host applied: what came since is replayed, then the rest.
     const attached = await watcher.ask<{
       fromSeq: number;
@@ -3027,6 +3032,32 @@ describe("the daemon", { timeout: 90_000 }, () => {
     } finally {
       reader.end();
       owner.end();
+    }
+  }, 30_000);
+
+  it("reports restricted, runtimeId, and cwd in already_exists for a live Leader session", async () => {
+    const one = await daemon({ idleMs: 60_000 });
+    const first = await Client.open(one.paths.socket);
+    const second = await Client.open(one.paths.socket);
+    try {
+      const started = await first.ask<{ sessionId: string }>(
+        "session.start",
+        sessionStart(one, "leader-1", { YUKI_LEADER: "1" }),
+      );
+      const dup = await second.refuse(
+        "session.start",
+        sessionStart(one, "leader-1", { YUKI_LEADER: "1" }),
+      );
+      expect(dup.code).toBe(ErrorCode.already_exists);
+      expect(dup.data).toEqual({
+        sessionId: started.sessionId,
+        restricted: true,
+        runtimeId: "scripted",
+        cwd: one.dir,
+      });
+    } finally {
+      second.end();
+      first.end();
     }
   }, 30_000);
 });

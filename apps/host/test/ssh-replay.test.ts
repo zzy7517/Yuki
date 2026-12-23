@@ -1,9 +1,11 @@
-import { assert, expect, it } from "vitest";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { assert, describe, expect, it } from "vitest";
 import { RemoteRefusal, type RemoteProgram } from "../src/ssh/remote";
 import { ErrorCode } from "@yuki/remote/protocol";
-import { Mirror, RemoteRuntimes } from "../src/ssh/runtimes";
+import { Mirror, RemoteRuntimes, ThinRuntime } from "../src/ssh/runtimes";
 import { Ring } from "../../remote/src/daemon/records";
-import type { RawEvent } from "@botiverse/oar";
+import type { AvailableInstallation, RawEvent } from "@botiverse/oar";
 
 it("accepts a replay starting at the daemon's first retained seq", async () => {
   const ring = new Ring(1);
@@ -98,4 +100,354 @@ it("installs the retained cursor before the resume reply arrives", async () => {
   const taken = await remote.resume("s");
   expect(cursors).toEqual([-1, 16]);
   expect(taken.session.records().map((record) => record.seq)).toEqual([17]);
+});
+
+const INSTALLATION: AvailableInstallation = {
+  kind: "available",
+  via: "executable",
+  command: process.execPath,
+  version: "0.0.0-test",
+};
+
+function startStubMcpServer(label: string) {
+  const calls: string[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      calls.push(body);
+      const parsed = JSON.parse(body) as { id?: number | string };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: parsed.id ?? null,
+          result: { from: label },
+        }),
+      );
+    });
+  });
+  return new Promise<{
+    url: string;
+    calls: string[];
+    close: () => Promise<void>;
+  }>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as AddressInfo;
+      resolve({
+        url: `http://127.0.0.1:${addr.port}/mcp`,
+        calls,
+        close: () =>
+          new Promise<void>((done) => {
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+describe("RemoteRuntimes.open already_exists Leader verification", () => {
+  function setupMockRemote(
+    runtimeId: string,
+    alreadyData: unknown,
+    bridges: readonly { bridgeId: string; name: string }[] = [
+      { bridgeId: "b-yuki", name: "yuki" },
+    ],
+  ) {
+    const remote = new RemoteRuntimes("ssh-machine", {
+      warn: () => undefined,
+    });
+    const handlers = new Map<
+      string,
+      Set<(params: Record<string, unknown>) => void>
+    >();
+    const requests: { method: string; params: Record<string, unknown> }[] = [];
+    const notifications: { method: string; params: Record<string, unknown> }[] =
+      [];
+    const emit = (method: string, params: Record<string, unknown>) => {
+      for (const fn of handlers.get(method) ?? []) fn(params);
+    };
+    const program = {
+      hello: { runtimes: [runtimeId] },
+      on: (name: string, fn: (params: Record<string, unknown>) => void) => {
+        const set = handlers.get(name) ?? new Set();
+        set.add(fn);
+        handlers.set(name, set);
+        return () => set.delete(fn);
+      },
+      onEnd: () => () => undefined,
+      adopt: () => undefined,
+      forget: () => undefined,
+      held: () => false,
+      notify: (method: string, params: Record<string, unknown>) => {
+        notifications.push({ method, params });
+      },
+      request: async (method: string, params: Record<string, unknown>) => {
+        requests.push({ method, params });
+        if (method === "session.start") {
+          throw new RemoteRefusal(
+            ErrorCode.already_exists,
+            `a session for ${String(params.hostId)} is already open`,
+            alreadyData,
+          );
+        }
+        if (method === "session.attach") {
+          const sessionId = String(params.sessionId);
+          emit("session.record", {
+            sessionId,
+            record: {
+              sessionId,
+              seq: 0,
+              agentPath: [],
+              receivedAt: 100,
+              kind: "frame",
+              body: { type: "demo", native: {}, events: [] },
+            },
+          });
+          return {
+            sessionId,
+            hostId: "host-leader-1",
+            runtimeId,
+            capabilities: {},
+            placement: "shared",
+            members: {
+              steer: false,
+              withdraw: false,
+              stopTask: false,
+              compact: false,
+              answerQuestion: false,
+              resources: false,
+              contextBreakdown: false,
+              nativeSessionFile: false,
+              lastModelRequest: false,
+            },
+            fromSeq: -1,
+            toSeq: 0,
+            replayed: 1,
+            dead: false,
+            reason: null,
+            bridges,
+          };
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    };
+    remote.joinedBy(program as unknown as RemoteProgram);
+    const runtime = remote.get(runtimeId) as ThinRuntime;
+    assert.isDefined(runtime);
+    return { remote, runtime, requests, notifications, emit };
+  }
+
+  it("resumes a verified restricted Leader process and filters MCP bridges strictly through filterLeaderMcpServers", async () => {
+    const yukiServer = await startStubMcpServer("yuki");
+    const browserServer = await startStubMcpServer("yuki-browser");
+    try {
+      const cwd = "/home/user/.yuki-remote/agents/leader-1";
+      const { remote, runtime, requests, notifications, emit } =
+        setupMockRemote(
+          "antigravity",
+          {
+            sessionId: "s-leader",
+            restricted: true,
+            runtimeId: "antigravity",
+            cwd,
+          },
+          [
+            { bridgeId: "b-yuki", name: "yuki" },
+            { bridgeId: "b-browser", name: "yuki-browser" },
+          ],
+        );
+
+      const session = await remote.open(
+        runtime,
+        INSTALLATION,
+        {
+          cwd,
+          env: { YUKI_LEADER: "1" },
+          mcpServers: [
+            {
+              name: "yuki",
+              type: "http",
+              url: yukiServer.url,
+              headers: { authorization: "Bearer leader-token" },
+            },
+            {
+              name: "yuki-browser",
+              type: "http",
+              url: browserServer.url,
+              headers: { authorization: "Bearer browser-token" },
+            },
+          ],
+        },
+        "host-leader-1",
+      );
+
+      expect(session.id).toBe("s-leader");
+      expect(requests.map((r) => r.method)).toEqual([
+        "session.start",
+        "session.attach",
+      ]);
+      expect(requests[1]?.params).toEqual({
+        sessionId: "s-leader",
+        afterSeq: -1,
+        claimBridges: true,
+      });
+      expect(notifications).toContainEqual({
+        method: "mcp.claim",
+        params: { sessionId: "s-leader" },
+      });
+
+      // Traffic on the `yuki` bridge reaches the host's `yuki` MCP server.
+      emit("mcp.write", {
+        bridgeId: "b-yuki",
+        data: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      // Traffic on a non-Leader bridge (`yuki-browser`) must NEVER reach `browserServer`.
+      emit("mcp.write", {
+        bridgeId: "b-browser",
+        data: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(yukiServer.calls).toHaveLength(1);
+      expect(browserServer.calls).toHaveLength(0);
+      const yukiReply = notifications.find(
+        (n) => n.method === "mcp.write" && n.params.bridgeId === "b-yuki",
+      );
+      expect(yukiReply).toBeDefined();
+      expect(JSON.parse(String(yukiReply!.params.data))).toMatchObject({
+        id: 1,
+        result: { from: "yuki" },
+      });
+      const browserReply = notifications.find(
+        (n) => n.method === "mcp.write" && n.params.bridgeId === "b-browser",
+      );
+      expect(browserReply).toBeDefined();
+      expect(JSON.parse(String(browserReply!.params.data))).toMatchObject({
+        id: 2,
+        error: { code: ErrorCode.unknown_bridge },
+      });
+    } finally {
+      await Promise.all([yukiServer.close(), browserServer.close()]);
+    }
+  });
+
+  it("refuses to reuse an unrestricted SSH process as Leader", async () => {
+    const cwd = "/home/user/.yuki-remote/agents/leader-1";
+    const { remote, runtime, requests } = setupMockRemote("antigravity", {
+      sessionId: "s-unrestricted",
+      restricted: false,
+      runtimeId: "antigravity",
+      cwd,
+    });
+    await expect(
+      remote.open(
+        runtime,
+        INSTALLATION,
+        { cwd, env: { YUKI_LEADER: "1" } },
+        "host-leader-1",
+      ),
+    ).rejects.toThrow(
+      "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+    );
+    expect(requests.map((r) => r.method)).toEqual(["session.start"]);
+  });
+
+  it("refuses to reuse an existing process when an older daemon omits restricted", async () => {
+    const cwd = "/home/user/.yuki-remote/agents/leader-1";
+    const { remote, runtime, requests } = setupMockRemote("antigravity", {
+      sessionId: "s-legacy",
+    });
+    await expect(
+      remote.open(
+        runtime,
+        INSTALLATION,
+        { cwd, env: { YUKI_LEADER: "1" } },
+        "host-leader-1",
+      ),
+    ).rejects.toThrow(
+      "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+    );
+    expect(requests.map((r) => r.method)).toEqual(["session.start"]);
+  });
+
+  it("refuses Leader reuse when runtimeId or cwd does not match", async () => {
+    const cwd = "/home/user/.yuki-remote/agents/leader-1";
+    const wrongRuntime = setupMockRemote("antigravity", {
+      sessionId: "s-wrong-rt",
+      restricted: true,
+      runtimeId: "claude",
+      cwd,
+    });
+    await expect(
+      wrongRuntime.remote.open(
+        wrongRuntime.runtime,
+        INSTALLATION,
+        { cwd, env: { YUKI_LEADER: "1" } },
+        "host-leader-1",
+      ),
+    ).rejects.toThrow(
+      "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+    );
+    expect(wrongRuntime.requests.map((r) => r.method)).toEqual([
+      "session.start",
+    ]);
+
+    const wrongCwd = setupMockRemote("antigravity", {
+      sessionId: "s-wrong-cwd",
+      restricted: true,
+      runtimeId: "antigravity",
+      cwd: "/home/user/repo",
+    });
+    await expect(
+      wrongCwd.remote.open(
+        wrongCwd.runtime,
+        INSTALLATION,
+        { cwd, env: { YUKI_LEADER: "1" } },
+        "host-leader-1",
+      ),
+    ).rejects.toThrow(
+      "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+    );
+    expect(wrongCwd.requests.map((r) => r.method)).toEqual(["session.start"]);
+  });
+
+  it("refuses an ordinary launch from silently reusing a restricted Leader process", async () => {
+    const cwd = "/home/user/.yuki-remote/agents/leader-1";
+    const { remote, runtime, requests } = setupMockRemote("claude", {
+      sessionId: "s-restricted",
+      restricted: true,
+      runtimeId: "claude",
+      cwd,
+    });
+    await expect(
+      remote.open(runtime, INSTALLATION, { cwd }, "host-ordinary-1"),
+    ).rejects.toThrow(
+      "Existing SSH process is restricted to Leader permissions. Close that session and retry.",
+    );
+    expect(requests.map((r) => r.method)).toEqual(["session.start"]);
+  });
+
+  it("resets a stale closed mirror when resuming a verified live Leader process", async () => {
+    const cwd = "/home/user/.yuki-remote/agents/leader-1";
+    const { remote, runtime } = setupMockRemote("antigravity", {
+      sessionId: "s-stale",
+      restricted: true,
+      runtimeId: "antigravity",
+      cwd,
+    });
+    const stale = remote.hold("s-stale");
+    stale.markClosed("previous connection dropped");
+
+    const session = await remote.open(
+      runtime,
+      INSTALLATION,
+      { cwd, env: { YUKI_LEADER: "1" } },
+      "host-leader-1",
+    );
+    expect(session.id).toBe("s-stale");
+    expect(session.records().map((r) => r.seq)).toEqual([0]);
+  });
 });
