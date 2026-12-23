@@ -55,7 +55,7 @@ import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
 import type { Agents } from "../agents";
 import type { Artifacts } from "../artifacts";
-import { artifactTools } from "../artifacts/tools";
+import { sessionArtifactTools } from "../artifacts/tools";
 import type { Conversations, Timeline } from "../conversations/store";
 import type { MachineOf } from "../machine-work";
 import { resolveAssignee } from "./assignee";
@@ -121,7 +121,9 @@ interface TaskToolDeps extends TaskReadingDeps {
   workerRuntime?: WorkerRuntime;
   artifacts?: Artifacts | undefined;
   machineOf?: MachineOf | undefined;
-  timeline?: Pick<Timeline, "get" | "setData" | "after"> | undefined;
+  timeline?:
+    | Pick<Timeline, "get" | "setData" | "hasArtifactCitation">
+    | undefined;
   pushArtifactToRemote?:
     | ((
         machineId: string,
@@ -1525,81 +1527,6 @@ function runTools(
     },
   };
 
-  const taskArtifactTools = (): HostTool[] => {
-    if (
-      deps.artifacts === undefined ||
-      deps.machineOf === undefined ||
-      deps.projects === undefined ||
-      deps.conversations === undefined ||
-      deps.timeline === undefined ||
-      deps.primary === undefined
-    ) {
-      return [];
-    }
-    return artifactTools(
-      {
-        artifacts: deps.artifacts,
-        primaryId: deps.primary.id,
-        machineOf: deps.machineOf,
-        board: deps.board,
-        runner: deps.runner,
-        projects: deps.projects,
-        conversations: deps.conversations,
-        timeline: deps.timeline,
-        agentOf: deps.agentOf,
-        machineName: deps.machineName,
-        pushToRemoteCache: deps.pushArtifactToRemote,
-        conversationChanged: deps.conversationChanged,
-      },
-      {
-        role: "worker",
-        agentId: who.agentId,
-        taskId: who.taskId,
-        conversationId: () =>
-          deps.conversations?.taskChatId?.(who.taskId) ?? null,
-        project: () => {
-          const t = deps.board.find(who.taskId);
-          return t?.projectId ? deps.projects?.get(t.projectId) : undefined;
-        },
-        replyMessageId: () => {
-          const chatId = deps.conversations?.taskChatId?.(who.taskId);
-          return chatId
-            ? deps.replyMessageOf?.(who.agentId, chatId)
-            : undefined;
-        },
-        runId: () => runner.workingRunOf(who.taskId)?.id,
-        requireGoing: () => {
-          const run = workingRun();
-          runner.requireGoing(run, "the artifact was not written");
-        },
-        workspace: async () => {
-          const t = deps.board.find(who.taskId);
-          if (t === undefined) return undefined;
-          const first = t.workspaces[0];
-          const root = first?.path ?? t.worktreePath;
-          const machineId =
-            t.machineId ??
-            deps.agents?.get(who.agentId)?.machineId ??
-            deps.primary!.id;
-          if (root === null || root === undefined || root === "") {
-            const p = t.projectId ? deps.projects?.get(t.projectId) : undefined;
-            const fallbackDir = p?.directories[0];
-            if (fallbackDir !== undefined) {
-              return {
-                root: fallbackDir.path,
-                machineId: fallbackDir.machineId,
-              };
-            }
-            return undefined;
-          }
-          return { root, machineId };
-        },
-        agentMachineId: () =>
-          deps.agents?.get(who.agentId)?.machineId ?? deps.primary!.id,
-      },
-    );
-  };
-
   return [
     readingTool(deps, who.taskId, undefined, {
       memoryLogSession: deps.memoryLogSession,
@@ -1617,7 +1544,17 @@ function runTools(
     proposal(true),
     ask,
     finish,
-    ...taskArtifactTools(),
+    ...sessionArtifactTools(deps, {
+      role: "worker",
+      agentId: who.agentId,
+      taskId: who.taskId,
+      replyMessageOf: deps.replyMessageOf,
+      runId: () => runner.workingRunOf(who.taskId)?.id,
+      requireGoing: () => {
+        const run = workingRun();
+        runner.requireGoing(run, "the artifact was not written");
+      },
+    }),
   ];
 }
 
@@ -1650,71 +1587,17 @@ function reviewTools(
       }
     },
   };
-  const reviewerArtifactTools = (): HostTool[] => {
-    if (
-      deps.artifacts === undefined ||
-      deps.machineOf === undefined ||
-      deps.projects === undefined ||
-      deps.conversations === undefined ||
-      deps.timeline === undefined ||
-      deps.primary === undefined
-    ) {
-      return [];
-    }
-    return artifactTools(
-      {
-        artifacts: deps.artifacts,
-        primaryId: deps.primary.id,
-        machineOf: deps.machineOf,
-        board: deps.board,
-        runner: deps.runner,
-        projects: deps.projects,
-        conversations: deps.conversations,
-        timeline: deps.timeline,
-        agentOf: deps.agentOf,
-        machineName: deps.machineName,
-        pushToRemoteCache: deps.pushArtifactToRemote,
-        conversationChanged: deps.conversationChanged,
-      },
-      {
-        role: "reviewer",
-        agentId: who.agentId,
-        taskId: who.taskId,
-        conversationId: () =>
-          deps.conversations?.taskChatId?.(who.taskId) ?? null,
-        project: () => {
-          const t = deps.board.find(who.taskId);
-          return t?.projectId ? deps.projects?.get(t.projectId) : undefined;
-        },
-        replyMessageId: () => {
-          const chatId = deps.conversations?.taskChatId?.(who.taskId);
-          return chatId
-            ? deps.replyMessageOf?.(who.agentId, chatId)
-            : undefined;
-        },
-        workspace: async () => {
-          const t = deps.board.find(who.taskId);
-          if (t === undefined) return undefined;
-          const first = t.workspaces[0];
-          const root = first?.path ?? t.worktreePath;
-          const machineId =
-            t.machineId ??
-            deps.agents?.get(who.agentId)?.machineId ??
-            deps.primary!.id;
-          if (!root) return undefined;
-          return { root, machineId };
-        },
-        agentMachineId: () =>
-          deps.agents?.get(who.agentId)?.machineId ?? deps.primary!.id,
-      },
-    );
-  };
   return [
     readingTool(deps, who.taskId, undefined, {
       memoryLogSession: deps.memoryLogSession,
     }),
     answer,
-    ...reviewerArtifactTools(),
+    ...sessionArtifactTools(deps, {
+      role: "reviewer",
+      agentId: who.agentId,
+      taskId: who.taskId,
+      replyMessageOf: deps.replyMessageOf,
+    }),
   ];
 }
 

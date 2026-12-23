@@ -14,6 +14,7 @@
  * has one reader, and the id is the whole of what is asked.
  */
 import type {
+  ArtifactKind,
   ArtifactVersionView,
   AttachmentView,
   UpgradeStatusView,
@@ -117,7 +118,10 @@ export interface SiteArtifacts {
   readFile(
     artifactId: string,
     version?: number,
-  ): Promise<{ version: ArtifactVersionView; path: string } | undefined>;
+  ): Promise<
+    | { kind: ArtifactKind; version: ArtifactVersionView; path: string }
+    | undefined
+  >;
 }
 
 /** Where a file a message carries is asked for: `/attachments/<id>`, and nothing under it. */
@@ -288,9 +292,10 @@ export function createSite(options: {
     if (artifactAsked !== null && options.artifacts !== undefined) {
       let id: string;
       let version: number;
+      let requestedName: string;
       try {
         id = decodeURIComponent(artifactAsked[1] ?? "");
-        decodeURIComponent(artifactAsked[3] ?? "");
+        requestedName = decodeURIComponent(artifactAsked[3] ?? "");
         version = Number(artifactAsked[2]);
       } catch {
         return new Response("not found", { status: 404 });
@@ -299,12 +304,20 @@ export function createSite(options: {
         return new Response("not found", { status: 404 });
       }
       let file: Awaited<ReturnType<SiteArtifacts["readFile"]>>;
-      let bytes: Buffer;
+      let body: Uint8Array | null = null;
+      let byteLength: number;
       try {
         file = await options.artifacts.readFile(id, version);
-        if (file === undefined)
+        if (file === undefined || requestedName !== file.version.filename)
           return new Response("not found", { status: 404 });
-        bytes = await readFile(file.path);
+        if (request.method === "HEAD") {
+          const info = await stat(file.path);
+          byteLength = info.size;
+        } else {
+          const bytes = await readFile(file.path);
+          byteLength = bytes.byteLength;
+          body = new Uint8Array(bytes);
+        }
       } catch (error) {
         if (error instanceof Refusal) {
           if (error.problem.code === "unreadable") {
@@ -321,32 +334,28 @@ export function createSite(options: {
       const baseType = (file.version.contentType.split(";")[0] ?? "")
         .trim()
         .toLowerCase();
-      const inlineRaster = INLINE_ARTIFACT_IMAGE_TYPES.has(baseType);
+      const inlineRaster =
+        file.kind === "image" && INLINE_ARTIFACT_IMAGE_TYPES.has(baseType);
       const crossOrigin = options.allowedOrigin?.(request) !== undefined;
-      return new Response(
-        request.method === "HEAD" ? null : new Uint8Array(bytes),
-        {
-          headers: {
-            "content-type": inlineRaster
-              ? baseType
-              : file.version.contentType || "application/octet-stream",
-            "x-content-type-options": "nosniff",
-            "referrer-policy": "no-referrer",
-            "cache-control": "private, max-age=31536000, immutable",
-            "cross-origin-resource-policy": crossOrigin
-              ? "cross-origin"
-              : "same-origin",
-            ...(crossOrigin ? { vary: "origin" } : {}),
-            ...(inlineRaster
-              ? {}
-              : {
-                  "content-security-policy": "default-src 'none'; sandbox",
-                  "content-disposition": disposition(file.version.filename),
-                }),
-            "content-length": String(bytes.byteLength),
-          },
+      return new Response(body, {
+        headers: {
+          "content-type": inlineRaster ? baseType : "application/octet-stream",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+          "cache-control": "private, max-age=31536000, immutable",
+          "cross-origin-resource-policy": crossOrigin
+            ? "cross-origin"
+            : "same-origin",
+          ...(crossOrigin ? { vary: "origin" } : {}),
+          ...(inlineRaster
+            ? {}
+            : {
+                "content-security-policy": "default-src 'none'; sandbox",
+                "content-disposition": disposition(file.version.filename),
+              }),
+          "content-length": String(byteLength),
         },
-      );
+      });
     }
     // Whether an update is under way, or how the last one ended (`upgrade/status.ts`); nothing
     // to say is an empty answer.

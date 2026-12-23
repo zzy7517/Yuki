@@ -5,32 +5,28 @@
  */
 import type { ArtifactKind, ArtifactSummary } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
-import { computed, effect, signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
   Button,
   colors,
-  focusRing,
   grow,
   Header,
-  Icon,
-  Label,
   row,
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { canHover } from "../../components/menu";
-import { hoverFade } from "../../components/motion";
 import { showToast, undoMs } from "../../components/toast";
-import { border, control, icon, space, weight } from "../../components/tokens";
+import { border, control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { artifactKindLabel } from "../../services/artifacts";
-import { follow, relativeTime, useHost } from "../../services/host";
+import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
+import { relativeTime, useHost } from "../../services/host";
 import { fileSize } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
-import { Badge, LayoutSelect, SearchField, Segmented } from "../../ui";
+import { LayoutSelect, SearchField } from "../../ui";
 import { ArtifactViewer } from "../chat/center-artifact-tab";
+import { ArtifactRow } from "./artifact-row";
 
 type KindFilter = "all" | ArtifactKind;
 
@@ -41,63 +37,32 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
   const host = useHost();
   const c = colors();
   const phone = () => props.layout === "phone";
-
-  follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
+  const list = useArtifactsList(host);
 
   const query = signal("");
   const kindFilter = signal<KindFilter>("all");
   const pinnedOnly = signal(false);
   const projectFilter = signal("");
   const selectedId = signal<string | undefined>(undefined);
-  const fetched = signal<ArtifactSummary[] | undefined>(undefined);
-  const loading = signal(false);
-  const loadError = signal("");
 
-  async function refresh() {
-    if (!host.can("artifacts.list")) return;
-    loading.set(true);
-    loadError.set("");
-    try {
-      const result = await host.call("artifacts", "list", {});
-      fetched.set(result.artifacts);
-    } catch (error) {
-      loadError.set(problemText(error));
-    } finally {
-      loading.set(false);
-    }
-  }
-
-  effect(() => {
-    void refresh();
-  });
-
-  const allArtifacts = computed((): ArtifactSummary[] => {
-    const pushed = host.list<ArtifactSummary>("artifacts", "list");
-    const source = pushed.length > 0 ? pushed : (fetched() ?? []);
-    return source.filter((item) => item.archivedAt === null);
-  });
+  const allArtifacts = list.items;
 
   const filtered = computed((): ArtifactSummary[] => {
     const q = query().trim().toLowerCase();
     const kf = kindFilter();
     const pin = pinnedOnly();
     const proj = projectFilter();
-    return allArtifacts()
-      .filter((item) => {
-        if (kf !== "all" && item.kind !== kf) return false;
-        if (pin && !item.pinned) return false;
-        if (proj && item.projectId !== proj) return false;
-        if (q) {
-          const hay =
-            `${item.title} ${item.filename} ${item.summary}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      })
-      .sort(
-        (a, b) =>
-          Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt,
-      );
+    return allArtifacts().filter((item) => {
+      if (kf !== "all" && item.kind !== kf) return false;
+      if (pin && !item.pinned) return false;
+      if (proj && item.projectId !== proj) return false;
+      if (q) {
+        const hay =
+          `${item.title} ${item.filename} ${item.summary}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
   });
 
   const hasFilters = computed(
@@ -114,6 +79,16 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
     pinnedOnly.set(false);
     projectFilter.set("");
   };
+
+  const kindItems = computed(() => [
+    { value: "all", title: uiText("artifactKindAll") },
+    { value: "markdown", title: uiText("artifactKindMarkdown") },
+    { value: "html", title: uiText("artifactKindHtml") },
+    { value: "mermaid", title: uiText("artifactKindMermaid") },
+    { value: "svg", title: uiText("artifactKindSvg") },
+    { value: "image", title: uiText("artifactKindImage") },
+    { value: "file", title: uiText("artifactKindFile") },
+  ]);
 
   const projectItems = computed(() => [
     { value: "", title: uiText("artifactFilterAllProjects") },
@@ -136,7 +111,7 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
         artifactId: item.id,
         pinned: !item.pinned,
       });
-      void refresh();
+      if (list.liveList() === undefined) void list.refresh();
     } catch (error) {
       showToast({
         title: uiText("saveFailed"),
@@ -160,13 +135,15 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
               onPress: () => {
                 void host
                   .call("artifacts", "restore", { artifactId: item.id })
-                  .then(() => void refresh())
+                  .then(() => {
+                    if (list.liveList() === undefined) void list.refresh();
+                  })
                   .catch(() => {});
               },
             }
           : undefined,
       });
-      void refresh();
+      if (list.liveList() === undefined) void list.refresh();
     } catch (error) {
       showToast({
         title: uiText("saveFailed"),
@@ -192,32 +169,23 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
       testID="artifacts-page"
       style={{ ...grow, minHeight: 0, backgroundColor: c().canvas }}
     >
-      <If
-        when={showingPhoneDetail()}
-        else={
-          <Header
-            title={uiText("artifactLibraryTitle")}
-            layout={props.layout}
-            onBack={props.onBack}
-          >
-            <Button
-              label={uiText("artifactRefresh")}
-              tooltip={uiText("artifactRefresh")}
-              icon="refresh"
-              iconOnly
-              tone="ghost"
-              size={phone() ? control.touch : control.md}
-              iconSize={icon.md}
-              onPress={() => void refresh()}
-            />
-          </Header>
-        }
-      >
+      <If when={!showingPhoneDetail()}>
         <Header
-          title={selectedArtifact()?.title ?? uiText("artifactLibraryTitle")}
+          title={uiText("artifactLibraryTitle")}
           layout={props.layout}
-          onBack={() => selectedId.set(undefined)}
-        />
+          onBack={props.onBack}
+        >
+          <Button
+            label={uiText("artifactRefresh")}
+            tooltip={uiText("artifactRefresh")}
+            icon="refresh"
+            iconOnly
+            tone="ghost"
+            size={phone() ? control.touch : control.md}
+            iconSize={icon.md}
+            onPress={() => void list.refresh()}
+          />
+        </Header>
       </If>
 
       <If
@@ -262,31 +230,18 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                     flexWrap: "wrap",
                   }}
                 >
-                  <Segmented<KindFilter>
+                  <LayoutSelect
+                    accessibilityLabel={uiText("artifactKindFilter")}
+                    items={kindItems()}
                     value={kindFilter()}
-                    height={control.sm}
-                    labelVariant="caption"
-                    options={[
-                      { value: "all", label: uiText("artifactKindAll") },
-                      {
-                        value: "markdown",
-                        label: uiText("artifactKindMarkdown"),
-                      },
-                      { value: "html", label: uiText("artifactKindHtml") },
-                      {
-                        value: "mermaid",
-                        label: uiText("artifactKindMermaid"),
-                      },
-                      { value: "svg", label: uiText("artifactKindSvg") },
-                      { value: "image", label: uiText("artifactKindImage") },
-                      { value: "file", label: uiText("artifactKindFile") },
-                    ]}
-                    onChange={kindFilter.set}
+                    onChange={({ value }) =>
+                      kindFilter.set((value as KindFilter | undefined) ?? "all")
+                    }
                   />
                   <Button
                     label={uiText("artifactFilterPinned")}
                     tone={pinnedOnly() ? "plain" : "ghost"}
-                    size={control.sm}
+                    size={phone() ? control.touch : control.sm}
                     labelVariant="caption"
                     onPress={() => pinnedOnly.update((was) => !was)}
                   />
@@ -308,18 +263,18 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                   <EmptyState
                     size="page"
                     status={
-                      loadError() !== "" && allArtifacts().length === 0
+                      list.error() !== "" && allArtifacts().length === 0
                         ? "error"
-                        : loading() && allArtifacts().length === 0
+                        : list.loading() && allArtifacts().length === 0
                           ? "loading"
                           : "empty"
                     }
                     loading={uiText("artifactLoading")}
                     error={{
                       title: uiText("artifactLoadFailed"),
-                      description: loadError(),
-                      retry: () => void refresh(),
-                      retrying: loading(),
+                      description: list.error(),
+                      retry: () => void list.refresh(),
+                      retrying: list.loading(),
                     }}
                     empty={{
                       title: uiText(
@@ -356,106 +311,36 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                           .filter(Boolean)
                           .join(" · ");
                       return (
-                        <View
+                        <ArtifactRow
                           testID={`artifact-library-row-${item().id}`}
-                          style={{
-                            ...row,
-                            alignItems: "center",
-                            gap: space[8],
-                            minHeight: rowMinHeight,
-                            paddingHorizontal: space[12],
-                            paddingVertical: space[8],
-                            borderTopWidth: index() === 0 ? 0 : border.hair,
-                            borderColor: c().border,
-                            backgroundColor: selected()
-                              ? c().selected
-                              : "transparent",
-                          }}
-                        >
-                          <View
-                            role="button"
-                            accessibilityLabel={`${item().title} ${uiText("artifactVersionTag", { version: item().currentVersion })}`}
-                            accessibilityState={{ selected: selected() }}
-                            onPress={() => selectedId.set(item().id)}
-                            hoverStyle={
-                              canHover && !selected()
-                                ? { backgroundColor: c().selectedSoft }
-                                : undefined
-                            }
-                            focusVisibleStyle={focusRing(c(), "inset")}
-                            style={{
-                              ...row,
-                              alignItems: "center",
-                              gap: space[8],
-                              flex: 1,
-                              minWidth: 0,
-                              cursor: "pointer",
-                              ...hoverFade(),
-                            }}
-                          >
-                            <Icon
-                              name="artifact"
-                              size={icon.md}
-                              tone={selected() ? "ink" : "muted"}
-                            />
-                            <View
-                              style={{ flex: 1, minWidth: 0, gap: space[2] }}
-                            >
-                              <View
-                                style={{
-                                  ...row,
-                                  alignItems: "center",
-                                  gap: space[4],
-                                }}
-                              >
-                                <Label
-                                  variant="small"
-                                  weight={weight.medium}
-                                  lines={1}
-                                  style={{ flex: 1, minWidth: 0 }}
-                                >
-                                  {item().title}
-                                </Label>
-                                <Badge
-                                  size="caption"
-                                  tone="neutral"
-                                  label={uiText("artifactVersionTag", {
-                                    version: item().currentVersion,
-                                  })}
+                          item={item()}
+                          first={index() === 0}
+                          selected={selected()}
+                          meta={meta()}
+                          minHeight={rowMinHeight}
+                          showPinnedBadge
+                          onPress={() => selectedId.set(item().id)}
+                          trailing={
+                            <ActionMenu label={uiText("artifactMoreActions")}>
+                              <If when={host.can("artifacts.updateMeta")}>
+                                <ActionItem
+                                  label={uiText(
+                                    item().pinned
+                                      ? "artifactUnpin"
+                                      : "artifactPin",
+                                  )}
+                                  onSelect={() => void togglePin(item())}
                                 />
-                                <If when={item().pinned}>
-                                  <Badge
-                                    size="caption"
-                                    tone="neutral"
-                                    label={uiText("artifactPinned")}
-                                  />
-                                </If>
-                              </View>
-                              <Label variant="caption" tone="muted" lines={1}>
-                                {meta()}
-                              </Label>
-                            </View>
-                          </View>
-
-                          <ActionMenu label={uiText("artifactMoreActions")}>
-                            <If when={host.can("artifacts.updateMeta")}>
-                              <ActionItem
-                                label={uiText(
-                                  item().pinned
-                                    ? "artifactUnpin"
-                                    : "artifactPin",
-                                )}
-                                onSelect={() => void togglePin(item())}
-                              />
-                            </If>
-                            <If when={host.can("artifacts.delete")}>
-                              <ActionItem
-                                label={uiText("artifactDelete")}
-                                onSelect={() => void removeArtifact(item())}
-                              />
-                            </If>
-                          </ActionMenu>
-                        </View>
+                              </If>
+                              <If when={host.can("artifacts.delete")}>
+                                <ActionItem
+                                  label={uiText("artifactDelete")}
+                                  onSelect={() => void removeArtifact(item())}
+                                />
+                              </If>
+                            </ActionMenu>
+                          }
+                        />
                       );
                     }}
                   </Each>
@@ -475,7 +360,7 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                       taskId={item().taskId ?? undefined}
                       onDeleted={() => {
                         selectedId.set(undefined);
-                        void refresh();
+                        if (list.liveList() === undefined) void list.refresh();
                       }}
                     />
                   )}
@@ -492,9 +377,10 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
               initialTitle={item().title}
               conversationId={item().conversationId ?? undefined}
               taskId={item().taskId ?? undefined}
+              onBack={() => selectedId.set(undefined)}
               onDeleted={() => {
                 selectedId.set(undefined);
-                void refresh();
+                if (list.liveList() === undefined) void list.refresh();
               }}
             />
           )}

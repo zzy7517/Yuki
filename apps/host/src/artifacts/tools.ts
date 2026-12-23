@@ -10,11 +10,11 @@ import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import {
   ARTIFACT_KINDS,
   isArtifactKind,
-  messageArtifactCitationsOf,
   type ArtifactActor,
   type ArtifactDetail,
   type ArtifactKind,
   type ArtifactSummary,
+  type ArtifactVersionView,
   type TaskArtifactEntry,
 } from "@yuki/client-contracts";
 import { fileSize } from "../attachments";
@@ -30,7 +30,11 @@ import { resolveCodeProject, type DiscoveryProjects } from "../tasks/discovery";
 import type { TaskRunner } from "../tasks/runner";
 import type { TaskRecord } from "../tasks/store";
 import { Refusal } from "../wire";
-import type { Artifacts } from "./index";
+import {
+  trimIncompleteUtf8,
+  type ArtifactAccessFilter,
+  type Artifacts,
+} from "./index";
 import { attachMessageArtifactRef } from "./wire";
 import { pullArtifactFromMachine } from "./workspace-io";
 
@@ -75,7 +79,7 @@ export interface ArtifactToolsDeps {
   conversations: Pick<Conversations, "get"> & {
     taskChatId?: Conversations["taskChatId"] | undefined;
   };
-  timeline: Pick<Timeline, "get" | "setData" | "after">;
+  timeline: Pick<Timeline, "get" | "setData" | "hasArtifactCitation">;
   agentOf: (agentId: string) => { name: string } | undefined;
   machineName?: ((machineId: string | null | undefined) => string) | undefined;
   /** Push binary/image artifact bytes to an SSH machine's `~/.yuki-remote/artifacts-cache/`. */
@@ -140,17 +144,12 @@ function authorLabel(
 }
 
 function isExplicitlyCitedInConversation(
-  timeline: Pick<Timeline, "after">,
+  timeline: Pick<Timeline, "hasArtifactCitation">,
   conversationId: string | null | undefined,
   artifactId: string,
 ): boolean {
   if (!conversationId) return false;
-  const rows = timeline.after(conversationId, 0);
-  for (const row of rows) {
-    const cites = messageArtifactCitationsOf(row.data);
-    if (cites.some((cite) => cite.artifactId === artifactId)) return true;
-  }
-  return false;
+  return timeline.hasArtifactCitation(conversationId, artifactId);
 }
 
 function isExplicitlyCitedInTask(
@@ -201,7 +200,18 @@ function canAccessArtifact(
   }
 
   if (ctx.role === "global_leader") {
-    if (artifact.projectId === null) return true;
+    if (artifact.projectId === null) {
+      const convId = ctx.conversationId();
+      if (convId !== null && artifact.conversationId === convId) {
+        return true;
+      }
+      if (forEnum) return false;
+      return isExplicitlyCitedInConversation(
+        deps.timeline,
+        convId,
+        artifact.id,
+      );
+    }
     return isActiveCodeProject(artifactProject);
   }
 
@@ -334,13 +344,58 @@ function checkIteratePermission(
   );
 }
 
+function accessFilterFor(
+  deps: ArtifactToolsDeps,
+  ctx: ArtifactToolContext,
+): ArtifactAccessFilter {
+  const allProjects = deps.projects.list();
+  const activeCodeIds = allProjects
+    .filter((p) => p.kind === "project" && !p.archived)
+    .map((p) => p.id);
+  const archivedIds = allProjects.filter((p) => p.archived).map((p) => p.id);
+
+  if (ctx.role === "global_leader") {
+    const convId = ctx.conversationId();
+    return {
+      projectIds: activeCodeIds,
+      ...(convId === null ? {} : { nullProjectConversationIds: [convId] }),
+      excludeProjectIds: archivedIds,
+    };
+  }
+
+  if (ctx.role === "worker" || ctx.role === "reviewer") {
+    const projectIds = new Set(activeCodeIds);
+    const ownProject = ctx.project();
+    if (ownProject !== undefined && !ownProject.archived) {
+      projectIds.add(ownProject.id);
+    }
+    return {
+      projectIds: [...projectIds],
+      ...(ctx.taskId === undefined ? {} : { taskIds: [ctx.taskId] }),
+      excludeProjectIds: archivedIds,
+    };
+  }
+
+  const convId = ctx.conversationId();
+  const boundProject = ctx.project();
+  const projectIds = isActiveCodeProject(boundProject)
+    ? [boundProject!.id]
+    : [];
+  return {
+    projectIds,
+    ...(convId === null ? {} : { conversationIds: [convId] }),
+    excludeProjectIds: archivedIds,
+  };
+}
+
 function isForeignArtifact(
   ctx: ArtifactToolContext,
-  detail: ArtifactDetail,
+  detail: Pick<ArtifactDetail, "taskId">,
+  versionMeta: Pick<ArtifactVersionView, "createdBy">,
 ): boolean {
   const differentAuthor =
-    detail.createdBy.kind !== "agent" ||
-    detail.createdBy.agentId !== ctx.agentId;
+    versionMeta.createdBy.kind !== "agent" ||
+    versionMeta.createdBy.agentId !== ctx.agentId;
   const differentTask =
     ctx.taskId !== undefined && detail.taskId !== ctx.taskId;
   return differentAuthor || differentTask;
@@ -762,13 +817,13 @@ export function artifactTools(
           selected.length === 1 &&
           Buffer.byteLength(body, "utf8") > MAX_READ_TEXT_BYTES
         ) {
-          body = Buffer.from(body, "utf8")
-            .subarray(0, MAX_READ_TEXT_BYTES)
-            .toString("utf8");
+          body = trimIncompleteUtf8(
+            Buffer.from(body, "utf8").subarray(0, MAX_READ_TEXT_BYTES),
+          ).toString("utf8");
           hitByteCap = true;
         }
 
-        const foreign = isForeignArtifact(ctx, artifact);
+        const foreign = isForeignArtifact(ctx, artifact, versionMeta);
         const wrappedBody = foreign
           ? [
               `<<<ARTIFACT_DATA_START artifact_id="${artifact.id}" version=${versionMeta.version} author="${authorLabel(versionMeta.createdBy, deps.agentOf)}">>>`,
@@ -782,10 +837,11 @@ export function artifactTools(
           readResult?.truncated === true
             ? ` (source truncated at 2 MiB; full size ${fileSize(readResult.size)})`
             : "";
-        const footer =
-          hasMore || hitByteCap
-            ? `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${hitByteCap ? " (32 KiB slice cap reached)" : ""}${truncatedNote}. Next: call read_artifact(artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}, start_line=${endLine + 1}) for more.]`
-            : `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${truncatedNote}.]`;
+        const capNote = hitByteCap ? " (32 KiB slice cap reached)" : "";
+        const nextHint = hasMore
+          ? ` Next: call read_artifact(artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}, start_line=${endLine + 1}) for more.`
+          : "";
+        const footer = `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${capNote}${truncatedNote}.${nextHint}]`;
 
         return `${headerLines.join("\n")}\n\n${wrappedBody}${footer}`;
       } catch (error) {
@@ -919,7 +975,8 @@ export function artifactTools(
           conversationId: filterConversationId,
           kind,
           query,
-          limit: 200,
+          access: accessFilterFor(deps, ctx),
+          limit,
         });
 
         const visible = candidates
@@ -963,4 +1020,151 @@ export function conversationWorkspaceOf(
     return { root: firstDir.path, machineId: firstDir.machineId };
   }
   return undefined;
+}
+
+/** Resolve the primary workspace `{ root, machineId }` of a task, falling back to its project's first directory. */
+export function taskWorkspaceOf(
+  task: TaskRecord | undefined,
+  projects: Pick<DiscoveryProjects, "get">,
+  fallbackMachineId: string,
+): { root: string; machineId: string } | undefined {
+  if (task === undefined) return undefined;
+  const first = task.workspaces[0];
+  const root = first?.path ?? task.worktreePath;
+  const machineId = task.machineId ?? fallbackMachineId;
+  if (root !== null && root !== undefined && root !== "") {
+    return { root, machineId };
+  }
+  const project = task.projectId ? projects.get(task.projectId) : undefined;
+  const fallbackDir = project?.directories[0];
+  if (fallbackDir !== undefined) {
+    return { root: fallbackDir.path, machineId: fallbackDir.machineId };
+  }
+  return undefined;
+}
+
+export interface SessionArtifactToolsDeps {
+  artifacts?: Artifacts | undefined;
+  primary?: { id: string } | undefined;
+  machineOf?: MachineOf | undefined;
+  board: ArtifactToolsDeps["board"];
+  runner?: ArtifactToolsDeps["runner"];
+  projects?:
+    | (ArtifactToolsDeps["projects"] & {
+        directory?: (
+          id: string,
+        ) => { path: string; machineId: string } | undefined;
+      })
+    | undefined;
+  conversations?: ArtifactToolsDeps["conversations"] | undefined;
+  timeline?: ArtifactToolsDeps["timeline"] | undefined;
+  agents?:
+    | { get(id: string): { machineId: string | null } | undefined }
+    | undefined;
+  agentOf: ArtifactToolsDeps["agentOf"];
+  machineName?: ArtifactToolsDeps["machineName"];
+  pushArtifactToRemote?: ArtifactToolsDeps["pushToRemoteCache"];
+  conversationChanged?: ArtifactToolsDeps["conversationChanged"];
+}
+
+export type SessionArtifactToolsTarget =
+  | {
+      role: "worker" | "reviewer";
+      agentId: string;
+      taskId: string;
+      replyMessageOf?:
+        | ((agentId: string, conversationId: string) => string | undefined)
+        | undefined;
+      runId?: (() => string | undefined) | undefined;
+      requireGoing?: (() => void) | undefined;
+    }
+  | {
+      role: "chat" | "global_leader";
+      agentId: string;
+      conversation: () => ConversationRecord | undefined;
+      project: () => ProjectRecord | undefined;
+      replyMessageOf?:
+        | ((agentId: string, conversationId: string) => string | undefined)
+        | undefined;
+    };
+
+/**
+ * Shared builder used by Worker, Reviewer, and Chat/Leader tool factories to mount the
+ * 3 artifact MCP tools whenever the host's artifact subsystem is wired.
+ */
+export function sessionArtifactTools(
+  deps: SessionArtifactToolsDeps,
+  target: SessionArtifactToolsTarget,
+): HostTool[] {
+  if (
+    deps.artifacts === undefined ||
+    deps.machineOf === undefined ||
+    deps.projects === undefined ||
+    deps.conversations === undefined ||
+    deps.timeline === undefined ||
+    deps.primary === undefined
+  ) {
+    return [];
+  }
+  const primaryId = deps.primary.id;
+  const projects = deps.projects;
+  const conversations = deps.conversations;
+  const agentMachineId = (): string =>
+    deps.agents?.get(target.agentId)?.machineId ?? primaryId;
+
+  const toolDeps: ArtifactToolsDeps = {
+    artifacts: deps.artifacts,
+    primaryId,
+    machineOf: deps.machineOf,
+    board: deps.board,
+    runner: deps.runner,
+    projects,
+    conversations,
+    timeline: deps.timeline,
+    agentOf: deps.agentOf,
+    machineName: deps.machineName,
+    pushToRemoteCache: deps.pushArtifactToRemote,
+    conversationChanged: deps.conversationChanged,
+  };
+
+  if ("taskId" in target) {
+    const { taskId, agentId } = target;
+    return artifactTools(toolDeps, {
+      role: target.role,
+      agentId,
+      taskId,
+      conversationId: () => conversations.taskChatId?.(taskId) ?? null,
+      project: () => {
+        const task = deps.board.find(taskId);
+        return task?.projectId ? projects.get(task.projectId) : undefined;
+      },
+      replyMessageId: () => {
+        const chatId = conversations.taskChatId?.(taskId);
+        return chatId ? target.replyMessageOf?.(agentId, chatId) : undefined;
+      },
+      ...(target.runId === undefined ? {} : { runId: target.runId }),
+      ...(target.requireGoing === undefined
+        ? {}
+        : { requireGoing: target.requireGoing }),
+      workspace: async () =>
+        taskWorkspaceOf(deps.board.find(taskId), projects, agentMachineId()),
+      agentMachineId,
+    });
+  }
+
+  return artifactTools(toolDeps, {
+    role: target.role,
+    agentId: target.agentId,
+    conversationId: () => target.conversation()?.id ?? null,
+    project: target.project,
+    replyMessageId: () => {
+      const convId = target.conversation()?.id;
+      return convId
+        ? target.replyMessageOf?.(target.agentId, convId)
+        : undefined;
+    },
+    workspace: async () =>
+      conversationWorkspaceOf(target.conversation(), projects),
+    agentMachineId,
+  });
 }

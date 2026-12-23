@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./remote-git": "./src/remote-git.ts",
+    "./workspace-artifact": "./src/workspace-artifact.ts",
     "./workspace-file": "./src/workspace-file.ts",
     "./workspace-image": "./src/workspace-image.ts",
     "./project-files": "./src/project-files.ts",

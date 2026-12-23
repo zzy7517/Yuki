@@ -4447,7 +4447,9 @@ describe("the host's tools", () => {
         "list_tasks",
         "message_worker",
         "read_artifact",
+        "read_widget_guide",
         "report_to_leader",
+        "show_widget",
         "update_task",
         "write_artifact",
       ]);
@@ -4574,7 +4576,9 @@ describe("the host's tools", () => {
         "list_tasks",
         "mark_inbox_read",
         "read_artifact",
+        "read_widget_guide",
         "request_agent",
+        "show_widget",
         "write_artifact",
       ]);
       expect(world.timeline(conversation.id).at(-1)!.text).toBe("Hello.");

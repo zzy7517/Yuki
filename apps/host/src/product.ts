@@ -2078,7 +2078,7 @@ export function registerProduct(deps: ProductDeps): Product {
         mode,
       });
     const blocks = args.raw("blocks");
-    const rawArtifactRefs = args.extra("artifactRefs");
+    const rawArtifactRefs = args.raw("artifactRefs");
     let artifactRefs: MessageArtifactCitation[] | undefined;
     if (rawArtifactRefs !== undefined) {
       if (!Array.isArray(rawArtifactRefs))

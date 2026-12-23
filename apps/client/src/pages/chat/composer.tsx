@@ -9,7 +9,6 @@ import {
 import { ComposerSessionTray } from "./composer-session-details";
 import { useSessionDetails, type SessionPillKind } from "./session-details";
 import type {
-  ArtifactSummary,
   BusyView,
   ConversationResults,
   ConversationType,
@@ -98,7 +97,7 @@ import { ComposerRecipients } from "./composer-recipients";
 import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
 
-import { artifactKindLabel } from "../../services/artifacts";
+import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
 import { extractArtifactCitations } from "./artifact-annotation";
 import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
@@ -295,9 +294,12 @@ function ComposerBody(
         }
       : undefined;
   const files = signal<string[]>([]);
-  const fetchedArtifacts = signal<ArtifactSummary[]>([]);
+  const artifactsList = useArtifactsList(host, {
+    subscribe: false,
+    eager: false,
+    limit: 40,
+  });
   let filesAsked = false;
-  let artifactsAsked = false;
   function askFiles() {
     if (filesAsked || !props.projectId) return;
     filesAsked = true;
@@ -312,20 +314,11 @@ function ComposerBody(
       });
   }
   function askArtifacts() {
-    if (artifactsAsked || !host.can("artifacts.list")) return;
-    artifactsAsked = true;
-    void host
-      .call("artifacts", "list", { limit: 40 })
-      .then((result) => fetchedArtifacts.set(result.artifacts))
-      .catch(() => {
-        artifactsAsked = false;
-      });
+    artifactsList.request();
   }
   const menuArtifacts = computed((): MenuArtifact[] => {
     if (!host.can("artifacts.list")) return [];
-    const pushed = host.list<ArtifactSummary>("artifacts", "list");
-    const source = pushed.length > 0 ? pushed : fetchedArtifacts();
-    return [...source]
+    return [...artifactsList.items()]
       .sort((a, b) => {
         const aLocal =
           a.conversationId === conversationId ||
@@ -889,10 +882,9 @@ function ComposerBody(
       sent.attachments.map((file) => file.id),
     );
     const mentions = props.group ? targetAtSend.mentions : undefined;
-    const knownArtifacts = host.list<ArtifactSummary>("artifacts", "list");
     const artifactRefs = extractArtifactCitations(
       sent.text,
-      knownArtifacts.length > 0 ? knownArtifacts : fetchedArtifacts(),
+      artifactsList.items(),
     );
     edit({
       sticky: props.group ? targetAtSend.sticky : undefined,

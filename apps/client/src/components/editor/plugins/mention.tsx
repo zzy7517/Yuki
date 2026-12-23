@@ -252,13 +252,13 @@ export function mention(options: {
       setup(handle) {
         editor = handle;
         const stop = handle.session.on("transaction", read);
-        // Rows that arrive later (the project's files) refresh an open list.
+        // Rows that arrive later (project files, artifacts) refresh an open or empty list.
         effect(() => {
           options.files?.();
           options.members?.();
           options.artifacts?.();
           untracked(() => {
-            if (menu()) read();
+            if (menu() || missed()) read();
           });
         });
         return stop;

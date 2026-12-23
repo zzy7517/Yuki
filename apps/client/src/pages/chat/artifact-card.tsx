@@ -66,7 +66,7 @@ export function ArtifactCard(props: {
     canSaveFiles() &&
     host.address() !== null;
 
-  function openPreview(version = props.artifact.version) {
+  function openPreview(version: number | undefined = props.artifact.version) {
     if (props.deleted || !props.onOpen) return;
     props.onOpen({
       artifactId: props.artifact.artifactId,
@@ -193,7 +193,7 @@ export function ArtifactCard(props: {
         </If>
       </View>
 
-      <If when={!props.deleted}>
+      <If when={!props.deleted && !props.streaming}>
         <View
           style={{
             ...row,
@@ -215,7 +215,7 @@ export function ArtifactCard(props: {
                 size={control.sm}
                 labelVariant="caption"
                 labelTone="muted"
-                onPress={() => openPreview(latestVersion())}
+                onPress={() => openPreview(undefined)}
               />
             </If>
           </View>

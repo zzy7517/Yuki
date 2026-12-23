@@ -504,10 +504,10 @@ export interface Methods {
 
 /** Stat identity snapshot carried across `artifact.pullChunk` calls to detect mid-read changes. */
 export interface ArtifactFileStat {
-  readonly dev: number;
-  readonly ino: number;
+  readonly dev: string;
+  readonly ino: string;
   readonly size: number;
-  readonly mtimeMs: number;
+  readonly ctimeNs: string;
 }
 
 export type ArtifactPullChunkRequest = {

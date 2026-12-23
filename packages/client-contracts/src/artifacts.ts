@@ -221,6 +221,7 @@ export interface ArtifactArgs {
   kvGet: { artifactId: string; key: string };
   kvSet: { artifactId: string; key: string; value: unknown };
   kvDelete: { artifactId: string; key: string };
+  kvClear: { artifactId: string };
   kvList: { artifactId: string };
 }
 
@@ -255,6 +256,7 @@ export interface ArtifactResults {
   kvGet: ArtifactKvGetResult;
   kvSet: ArtifactKvSetResult;
   kvDelete: ArtifactKvSetResult;
+  kvClear: ArtifactKvSetResult;
   kvList: ArtifactKvListResult;
 }
 

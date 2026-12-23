@@ -102,11 +102,11 @@ describe("artifact.pullChunk", () => {
 
     await expectRefusedCode(
       artifactPullChunk({ root: workspace, path: "leaf-link.txt" }),
-      "symlink_rejected",
+      "bad_path",
     );
     await expectRefusedCode(
       artifactPullChunk({ root: workspace, path: "dir-link/secret.txt" }),
-      "symlink_rejected",
+      "bad_path",
     );
   });
 
@@ -222,7 +222,7 @@ describe("artifact.writeWorkspace", () => {
         dataBase64: Buffer.from("overwrite-attempt").toString("base64"),
         overwrite: true,
       }),
-      "symlink_rejected",
+      "bad_path",
     );
     await expectRefusedCode(
       artifactWriteWorkspace({
@@ -230,9 +230,45 @@ describe("artifact.writeWorkspace", () => {
         path: "linked-dir/escape.txt",
         dataBase64: Buffer.from("escape-attempt").toString("base64"),
       }),
-      "symlink_rejected",
+      "bad_path",
     );
     expect(readFileSync(target, "utf8")).toBe("outside-content");
+  });
+
+  it("enforces atomic no-overwrite under concurrent writers and pre-checks oversized Base64", async () => {
+    const settled = await Promise.allSettled([
+      artifactWriteWorkspace({
+        root: workspace,
+        path: "race.txt",
+        dataBase64: Buffer.from("writer-A").toString("base64"),
+        overwrite: false,
+      }),
+      artifactWriteWorkspace({
+        root: workspace,
+        path: "race.txt",
+        dataBase64: Buffer.from("writer-B").toString("base64"),
+        overwrite: false,
+      }),
+    ]);
+    const ok = settled.filter((r) => r.status === "fulfilled");
+    const err = settled.filter((r) => r.status === "rejected");
+    expect(ok).toHaveLength(1);
+    expect(err).toHaveLength(1);
+    expect((err[0]!.reason as Refused).shape.data?.code).toBe("file_exists");
+    expect(["writer-A", "writer-B"]).toContain(
+      readFileSync(join(workspace, "race.txt"), "utf8"),
+    );
+
+    // Oversized Base64 string is rejected before Buffer.from allocates decoded bytes.
+    const maxBase64Len = Math.ceil(MAX_BINARY_ARTIFACT_BYTES / 3) * 4 + 4;
+    await expectRefusedCode(
+      artifactWriteWorkspace({
+        root: workspace,
+        path: "too-big.bin",
+        dataBase64: "A".repeat(maxBase64Len + 8),
+      }),
+      "too_large",
+    );
   });
 });
 

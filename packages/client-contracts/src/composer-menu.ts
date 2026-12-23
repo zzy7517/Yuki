@@ -192,11 +192,17 @@ export function buildMenu(input: {
         value: `@${entry.file} `,
         label: entry.file,
       }));
+    const isArtifactPrefix =
+      query.startsWith("artifact:") ||
+      query.startsWith("art:") ||
+      (query.length >= 2 && "artifact:".startsWith(query));
     const artifactQuery = query.startsWith("artifact:")
       ? query.slice("artifact:".length)
       : query.startsWith("art:")
         ? query.slice("art:".length)
-        : query;
+        : isArtifactPrefix
+          ? ""
+          : query;
     const artifacts: MenuItem[] = (input.artifacts ?? [])
       .map((artifact) => ({
         artifact,
@@ -220,10 +226,9 @@ export function buildMenu(input: {
         artifactKind: artifact.kind,
         version: artifact.version,
       }));
-    const items =
-      query.startsWith("artifact:") || query.startsWith("art:")
-        ? [...artifacts, ...members, ...files]
-        : [...members, ...files, ...artifacts];
+    const items = isArtifactPrefix
+      ? [...artifacts, ...members, ...files]
+      : [...members, ...files, ...artifacts];
     return items.length === 0
       ? null
       : { kind: "at", query: mention.query, start: mention.start, items };
