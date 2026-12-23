@@ -1,9 +1,11 @@
 import type {
+  BrowserNodeView,
   ConversationResults,
   ConversationSummary,
+  WorkspaceBrowserInfo,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { cleanup, signal, View } from "nsh";
+import { cleanup, signal, View, type ViewStyle } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
 import {
   canHover,
@@ -11,9 +13,11 @@ import {
   MenuFrame,
   MenuRow,
   MenuRule,
+  MenuSub,
   touchRow,
   touchScreen,
   touchSlop,
+  useMenu,
 } from "../../components/menu";
 import { control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -22,6 +26,7 @@ import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { hint } from "../../ui";
+import { browserProblem, browserTabDisplayTitle } from "./browser-session";
 import {
   sessionInputFromConversation,
   targetKey,
@@ -47,19 +52,149 @@ export function CenterAddMenu(props: {
   const c = colors();
   const addOpen = signal(false);
   const creating = signal(false);
+  const browserNodes = signal<readonly BrowserNodeView[]>([]);
+  const defaultBrowserNodeId = signal<string | null>(null);
+  const openBrowsers = signal<readonly WorkspaceBrowserInfo[]>([]);
   const banner = props.controller.banner;
+  let browserProbeSeq = 0;
 
   const canTerminal = () =>
     Boolean(props.target()) && host.can("taskWorkspace.terminalOpen");
+  const canBrowser = () =>
+    Boolean(props.target()) && host.can("taskWorkspace.browserOpen");
+  const canBrowserNodes = () =>
+    canBrowser() && host.can("taskWorkspace.browserNodes");
+  const canBrowserList = () =>
+    canBrowser() && host.can("taskWorkspace.browserList");
   const usesUnifiedCreate = () =>
     host.can("conversations.discardDraft") && host.can("conversations.create");
   const canFreeChat = () =>
     Boolean(props.target()?.taskId) &&
     (usesUnifiedCreate() || host.can("taskWorkspace.sessionCreate"));
-  const showAddMenu = () => canTerminal() || canFreeChat();
+  const showAddMenu = () => canTerminal() || canFreeChat() || canBrowser();
   // When opening a terminal is the only possible action, click directly instead of showing a
   // single-item popup menu.
-  const directTerminal = () => canTerminal() && !canFreeChat();
+  const directTerminal = () => canTerminal() && !canFreeChat() && !canBrowser();
+
+  function loadBrowserChoices() {
+    const target = props.target();
+    if (!target) return;
+    const seq = ++browserProbeSeq;
+    const origin = hostIdentity(host.address());
+    const key = targetKey(target);
+    if (canBrowserNodes()) {
+      void host
+        .call("taskWorkspace", "browserNodes", target)
+        .then((reply) => {
+          const current = !disposed && props.target();
+          if (
+            seq !== browserProbeSeq ||
+            hostIdentity(host.address()) !== origin ||
+            !current ||
+            targetKey(current) !== key
+          ) {
+            return;
+          }
+          browserNodes.set(reply.nodes);
+          defaultBrowserNodeId.set(reply.defaultNodeId);
+        })
+        .catch(() => {
+          // Node discovery is advisory; users can still open on the workspace default.
+        });
+    }
+    if (canBrowserList()) {
+      void host
+        .call("taskWorkspace", "browserList", target)
+        .then((reply) => {
+          const current = !disposed && props.target();
+          if (
+            seq !== browserProbeSeq ||
+            hostIdentity(host.address()) !== origin ||
+            !current ||
+            targetKey(current) !== key
+          ) {
+            return;
+          }
+          openBrowsers.set(reply.browsers.filter((one) => one.open));
+        })
+        .catch(() => {});
+    }
+  }
+
+  async function openNewBrowser(nodeId?: string) {
+    const target = props.target();
+    if (!target || !canBrowser() || creating()) return;
+    const origin = hostIdentity(host.address());
+    creating.set(true);
+    banner.set("");
+    try {
+      const opened = await host.call("taskWorkspace", "browserOpen", {
+        ...target,
+        ...(nodeId ? { node: nodeId } : {}),
+      });
+      if (hostIdentity(host.address()) !== origin) return;
+      const current = !disposed && props.target();
+      if (!current || targetKey(target) !== targetKey(current)) {
+        if (host.can("taskWorkspace.browserClose")) {
+          void host
+            .call("taskWorkspace", "browserClose", {
+              ...target,
+              browserId: opened.browser.browserId,
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      props.controller.openBrowser({
+        target,
+        browser: opened.browser,
+      });
+    } catch (error) {
+      logProblem(error);
+      banner.set(browserProblem(error));
+    } finally {
+      creating.set(false);
+    }
+  }
+
+  const detachedBrowsers = (): WorkspaceBrowserInfo[] => {
+    if (!canBrowser()) return [];
+    const mountedIds = new Set(
+      props.controller
+        .tabs()
+        .filter((one) => one.kind === "browser")
+        .map((one) => one.browserId),
+    );
+    return openBrowsers().filter(
+      (one) => one.open && !mountedIds.has(one.browserId),
+    );
+  };
+
+  const defaultBrowserNode = () => {
+    const nodes = browserNodes();
+    const preferred = defaultBrowserNodeId();
+    return (
+      nodes.find((one) => one.nodeId === preferred) ??
+      nodes.find((one) => one.isWorkspaceDefault)
+    );
+  };
+
+  const nodeDetail = (node: BrowserNodeView): string => {
+    if (node.status === "offline") return uiText("browserNodeOffline");
+    if (node.status === "unavailable") return uiText("browserNodeUnavailable");
+    const parts: string[] = [];
+    if (node.isWorkspaceDefault || node.nodeId === defaultBrowserNodeId()) {
+      parts.push(uiText("centerAddBrowserDefault"));
+    }
+    if (node.defaultMode === "attach") {
+      parts.push(uiText("browserNodeAttach"));
+    } else if (node.kind === "client") {
+      parts.push(uiText("browserNodeClient"));
+    } else {
+      parts.push(uiText("browserNodeHeadless"));
+    }
+    return parts.join(" · ");
+  };
 
   async function openNewTerminal() {
     const target = props.target();
@@ -254,9 +389,17 @@ export function CenterAddMenu(props: {
           offset={space[4]}
           margin={space[8]}
           disabled={creating()}
-          onOpenChange={addOpen.set}
+          onOpenChange={(next) => {
+            addOpen.set(next);
+            if (next) loadBrowserChoices();
+          }}
           popupStyle={{
-            width: detachedChats().length > 0 ? addMenuWideWidth : addMenuWidth,
+            width:
+              detachedChats().length > 0 ||
+              detachedBrowsers().length > 0 ||
+              browserNodes().length > 1
+                ? addMenuWideWidth
+                : addMenuWidth,
             paddingVertical: space[4],
           }}
           trigger={
@@ -304,6 +447,74 @@ export function CenterAddMenu(props: {
               </Label>
             </MenuRow>
           </If>
+          <If when={canBrowser()}>
+            <MenuRow
+              label={uiText("centerAddBrowser")}
+              style={menuRowStyle()}
+              onSelect={() => void openNewBrowser()}
+            >
+              <Icon name="globe" size={icon.sm} tone="muted" />
+              <Label variant="small" style={{ flex: 1 }}>
+                {uiText("centerAddBrowser")}
+              </Label>
+              <If when={defaultBrowserNode()}>
+                {(node) => (
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    lines={1}
+                    style={{ flexShrink: 1 }}
+                  >
+                    {node().label}
+                  </Label>
+                )}
+              </If>
+            </MenuRow>
+          </If>
+          <If when={canBrowser() && browserNodes().length > 1}>
+            <BrowserNodeSubmenu
+              nodes={browserNodes}
+              menuRowStyle={menuRowStyle}
+              nodeDetail={nodeDetail}
+              onSelectNode={(nodeId) => void openNewBrowser(nodeId)}
+            />
+          </If>
+          <If when={detachedBrowsers().length > 0}>
+            <MenuRule
+              style={{
+                height: 1,
+                marginVertical: space[4],
+                backgroundColor: c().border,
+              }}
+            />
+            <Each of={detachedBrowsers()} key={(item) => item.browserId}>
+              {(item) => {
+                const title = () => browserTabDisplayTitle(item(), 1);
+                const text = () =>
+                  uiText("centerReopenBrowser", { title: title() });
+                return (
+                  <MenuRow
+                    label={text()}
+                    style={menuRowStyle()}
+                    onSelect={() => {
+                      const target = props.target();
+                      if (target) {
+                        props.controller.openBrowser({
+                          target,
+                          browser: item(),
+                        });
+                      }
+                    }}
+                  >
+                    <Icon name="globe" size={icon.sm} tone="muted" />
+                    <Label variant="small" lines={1} style={{ flex: 1 }}>
+                      {text()}
+                    </Label>
+                  </MenuRow>
+                );
+              }}
+            </Each>
+          </If>
           <If when={detachedChats().length > 0}>
             <MenuRule
               style={{
@@ -341,5 +552,74 @@ export function CenterAddMenu(props: {
         </MenuFrame>
       </If>
     </If>
+  );
+}
+
+function BrowserNodeSubmenu(props: {
+  nodes: () => readonly BrowserNodeView[];
+  menuRowStyle: () => ViewStyle;
+  nodeDetail: (node: BrowserNodeView) => string;
+  onSelectNode: (nodeId: string) => void;
+}) {
+  const menu = useMenu();
+  const title = uiText("centerAddBrowserNode");
+  return (
+    <MenuSub
+      id="browser-nodes"
+      title={title}
+      trigger={
+        <MenuRow
+          label={title}
+          closeOnSelect={false}
+          style={props.menuRowStyle()}
+          onSelect={() => menu.push("browser-nodes")}
+        >
+          <Icon name="hardDrives" size={icon.sm} tone="muted" />
+          <Label variant="small" lines={1} style={{ flex: 1 }}>
+            {title}
+          </Label>
+          <Icon name="right" size={icon.sm} tone="muted" />
+        </MenuRow>
+      }
+    >
+      <Each of={props.nodes()} key={(node) => node.nodeId}>
+        {(node) => {
+          const disabled = () => node().status !== "ready";
+          const detail = () => props.nodeDetail(node());
+          return (
+            <MenuRow
+              label={node().label}
+              description={detail()}
+              disabled={disabled()}
+              style={props.menuRowStyle()}
+              onSelect={() => props.onSelectNode(node().nodeId)}
+            >
+              <Icon
+                name={
+                  node().kind === "client"
+                    ? "monitor"
+                    : node().kind === "ssh"
+                      ? "hardDrives"
+                      : "globe"
+                }
+                size={icon.sm}
+                tone="muted"
+              />
+              <Label
+                variant="small"
+                tone={disabled() ? "muted" : "ink"}
+                lines={1}
+                style={{ flex: 1 }}
+              >
+                {node().label}
+              </Label>
+              <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
+                {detail()}
+              </Label>
+            </MenuRow>
+          );
+        }}
+      </Each>
+    </MenuSub>
   );
 }

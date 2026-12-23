@@ -21,6 +21,7 @@ import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
 
 import {
+  browserTabLabel,
   changesTabLabel,
   fileTabLabel,
   joinDisplayPath,
@@ -84,6 +85,10 @@ export function CenterTabBar(props: {
       void props.controller.closeTerminal(tab);
       return;
     }
+    if (tab.kind === "browser") {
+      void props.controller.closeBrowser(tab);
+      return;
+    }
     // Closing a temporary session or read-only subagent tab closes only the view.
     props.controller.remove(tab.id);
   }
@@ -138,6 +143,8 @@ export function CenterTabBar(props: {
       return changesTabLabel(tab, props.controller.tabs());
     if (tab.kind === "terminal")
       return uiText("centerTerminalName", { index: tab.number });
+    if (tab.kind === "browser")
+      return browserTabLabel(tab, props.controller.browserState(tab.id));
     if (tab.kind === "subagent") {
       return subagentTabLabel(
         tab,
@@ -264,6 +271,17 @@ export function CenterTabBar(props: {
                       return [label(), item.baseline, item.rootPath]
                         .filter(Boolean)
                         .join(" · ");
+                    if (item.kind === "browser") {
+                      const live = props.controller.browserState(item.id);
+                      const url = live?.url ?? item.initialState.url;
+                      return [
+                        label(),
+                        url && url !== "about:blank" ? url : undefined,
+                        item.nodeLabel,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                    }
                     return item.kind === "terminal" ? item.rootPath : label();
                   };
                   const dirty = () =>
@@ -281,6 +299,14 @@ export function CenterTabBar(props: {
                     const current = tab();
                     if (current.kind !== "subagent") return undefined;
                     return subagentView(current)?.status;
+                  };
+                  const browserLive = () => {
+                    const current = tab();
+                    if (current.kind !== "browser") return undefined;
+                    return (
+                      props.controller.browserState(current.id) ??
+                      current.initialState
+                    );
                   };
                   return (
                     <View
@@ -343,6 +369,13 @@ export function CenterTabBar(props: {
                         <If when={tab().kind === "terminal"}>
                           <Icon
                             name="terminal"
+                            size={icon.sm}
+                            tone={active() ? "ink" : "muted"}
+                          />
+                        </If>
+                        <If when={tab().kind === "browser"}>
+                          <Icon
+                            name="globe"
                             size={icon.sm}
                             tone={active() ? "ink" : "muted"}
                           />
@@ -415,6 +448,22 @@ export function CenterTabBar(props: {
                               subagentStatus() === "failed" ? c().red : c().blue
                             }
                           />
+                        </If>
+                        <If
+                          when={
+                            browserLive()?.control === "agent" ||
+                            browserLive()?.loading === true
+                          }
+                        >
+                          <StatusDot running color={c().blue} />
+                        </If>
+                        <If
+                          when={
+                            browserLive()?.secretTaint === true &&
+                            browserLive()?.loading !== true
+                          }
+                        >
+                          <StatusDot color={c().warning} />
                         </If>
                       </View>
                       <View

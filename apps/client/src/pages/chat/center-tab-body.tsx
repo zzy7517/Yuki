@@ -6,11 +6,13 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { grow } from "../../components";
+import { CenterBrowserTabView } from "./center-browser-tab";
 import { CenterChangesTabView } from "./center-changes-tab";
 import { CenterFileTabView } from "./center-file-tab";
 import { CenterSubagentTabView } from "./center-subagent-tab";
 import { CenterTerminalTabView } from "./center-terminal-tab";
 import type {
+  CenterBrowserTab,
   CenterSessionTab,
   CenterSubagentTab,
   CenterTabsController,
@@ -74,6 +76,15 @@ export function CenterTabBody(props: {
                   />
                 );
               }}
+            </If>
+            <If when={tab().kind === "browser"}>
+              {() => (
+                <CenterBrowserTabView
+                  tab={tab() as CenterBrowserTab}
+                  controller={props.controller}
+                  active={active}
+                />
+              )}
             </If>
             <If when={tab().kind === "session" && Boolean(props.renderSession)}>
               {() => props.renderSession!(tab() as CenterSessionTab, active)}
