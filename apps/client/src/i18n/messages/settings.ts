@@ -635,4 +635,14 @@ export const settingsMessages = {
     "该设备会立即断开连接，之后需要重新扫描配对二维码才能再次接入",
   ],
   relayRevokeConfirmAction: ["Revoke device", "撤销设备"],
+  hostPluginsHint: [
+    "Built-in host plugins extending agent sessions; changes apply to newly opened sessions",
+    "内置宿主插件，修改后对新开启的会话生效",
+  ],
+  pluginsEmpty: ["No host plugins registered", "暂未注册宿主插件"],
+  pluginsDidNotLoad: ["Plugins didn't load", "插件列表没加载出来"],
+  pluginsManagedInMemory: ["Managed in Memory", "在「记忆」中管理"],
+  pluginsManagedElsewhere: ["Managed separately", "独立管理"],
+  pluginsToggleFailed: ["Couldn't update plugin", "无法切换插件状态"],
+  pluginsActiveCount: ["{{enabled}}/{{total}}", "{{enabled}}/{{total}}"],
 } as const;

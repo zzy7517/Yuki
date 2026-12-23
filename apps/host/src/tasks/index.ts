@@ -1528,8 +1528,11 @@ export class Tasks {
             request: () => scope?.request() ?? null,
           },
         );
+    const builtInNames = new Set(tools.map((tool) => tool.name));
+    const pluginTools =
+      extra?.tools.filter((tool) => !builtInNames.has(tool.name)) ?? [];
     const allTools =
-      extra && extra.tools.length > 0 ? [...tools, ...extra.tools] : tools;
+      pluginTools.length > 0 ? [...tools, ...pluginTools] : tools;
     const instructionsParts = [
       ...(taskId
         ? this.#deps.artifacts !== undefined

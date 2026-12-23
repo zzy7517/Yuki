@@ -21,6 +21,7 @@ import type { CallFrame } from "@yuki/client-wire-proto";
 import type { ArtifactArgs, ArtifactResults } from "./artifacts";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
+import type { HostPluginsArgs, HostPluginsResults } from "./host-plugins";
 import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
@@ -190,6 +191,7 @@ export const OPERATION_ACTIONS = {
     "remember",
     "importRecent",
   ],
+  plugins: ["list", "setEnabled"],
   projects: [
     "create",
     "add",
@@ -376,6 +378,7 @@ export interface OperationResults extends UnknownResults {
   inbox: InboxResults;
   mcp: McpResults;
   places: PlacesResults;
+  plugins: HostPluginsResults;
   projects: ProjectResults;
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
@@ -469,6 +472,7 @@ export interface OperationArgs extends UnknownArgs {
   inbox: InboxArgs;
   mcp: McpArgs;
   places: PlaceArgs;
+  plugins: HostPluginsArgs;
   projects: ProjectArgs;
   layerfs: Record<LayerAction | "guide", { machineId: string }> & {
     installTask: {

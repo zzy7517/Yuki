@@ -1,4 +1,4 @@
-import type { RunBlock } from "@yuki/client-contracts";
+import { isShowWidgetTool, type RunBlock } from "@yuki/client-contracts";
 import type { WebViewRef } from "nsh";
 import { cleanup, colorScheme, effect, signal, View, WebView } from "nsh";
 import {
@@ -28,22 +28,32 @@ const widgetMinHeight = 160;
 export function widgetFrom(block: RunBlock) {
   if (
     block.type !== "tool" ||
-    block.name !== "show_widget" ||
+    !isShowWidgetTool(block.name) ||
     block.status === "failed"
   )
     return undefined;
-  const source = (block.status === "completed" ? block.details : block.input) as
+  const details = block.details as
     | { widget_code?: unknown; title?: unknown }
     | undefined;
+  const input = block.input as
+    | { widget_code?: unknown; title?: unknown }
+    | undefined;
+  const source =
+    block.status === "completed" && typeof details?.widget_code === "string"
+      ? details
+      : input;
   const code = source?.widget_code;
   if (typeof code !== "string" || code.length > MAX_CODE || !code.trim())
     return undefined;
+  const title =
+    typeof source?.title === "string" && source.title.trim()
+      ? source.title
+      : typeof input?.title === "string" && input.title.trim()
+        ? input.title
+        : uiText("defaultWidgetTitle");
   return {
     id: block.id,
-    title:
-      typeof source?.title === "string" && source.title.trim()
-        ? source.title
-        : uiText("defaultWidgetTitle"),
+    title,
     code,
     streaming: block.status === "running",
   };

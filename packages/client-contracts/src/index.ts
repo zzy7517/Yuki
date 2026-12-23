@@ -13,6 +13,7 @@ export * from "./collaboration";
 export * from "./context-usage";
 export type * from "./data";
 export * from "./host-launcher";
+export * from "./host-plugins";
 export * from "./inbox";
 export * from "./link";
 export * from "./mcp";

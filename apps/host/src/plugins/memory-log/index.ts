@@ -17,7 +17,7 @@ import {
   type ReadWindowResult,
   type SessionSummaryRow,
 } from "./store";
-import { buildMemoryLogTools } from "./tools";
+import { buildMemoryLogTools, MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 
 export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
@@ -88,36 +88,39 @@ export class MemoryLogPlugin implements HostPlugin {
       );
     }
 
-    ctx.registerSessionTools((sessionCtx) => {
-      if (!this.#active) return [];
-      const resolveScope =
-        sessionCtx.resolveMemoryScope ??
-        (sessionCtx.memoryScope ? () => sessionCtx.memoryScope : undefined);
-      if (!resolveScope) return [];
-      return buildMemoryLogTools({
-        isActive: () => this.#active,
-        store: () => {
-          if (!this.#active) {
-            throw new Error("Memory log plugin is inactive");
-          }
-          return this.#ensureStore();
-        },
-        sync: () => {
-          if (!this.#active) {
-            throw new Error("Memory log plugin is inactive");
-          }
-          this.sync();
-        },
-        scope: resolveScope,
-        currentSessionId: () => {
-          const convId =
-            typeof sessionCtx.conversationId === "function"
-              ? sessionCtx.conversationId()
-              : sessionCtx.conversationId;
-          return convId ? this.conversationSessionId(convId) : null;
-        },
-      });
-    });
+    ctx.registerSessionTools(
+      (sessionCtx) => {
+        if (!this.#active) return [];
+        const resolveScope =
+          sessionCtx.resolveMemoryScope ??
+          (sessionCtx.memoryScope ? () => sessionCtx.memoryScope : undefined);
+        if (!resolveScope || !resolveScope()) return [];
+        return buildMemoryLogTools({
+          isActive: () => this.#active,
+          store: () => {
+            if (!this.#active) {
+              throw new Error("Memory log plugin is inactive");
+            }
+            return this.#ensureStore();
+          },
+          sync: () => {
+            if (!this.#active) {
+              throw new Error("Memory log plugin is inactive");
+            }
+            this.sync();
+          },
+          scope: resolveScope,
+          currentSessionId: () => {
+            const convId =
+              typeof sessionCtx.conversationId === "function"
+                ? sessionCtx.conversationId()
+                : sessionCtx.conversationId;
+            return convId ? this.conversationSessionId(convId) : null;
+          },
+        });
+      },
+      { instructions: MEMORY_LOG_TOOL_INSTRUCTIONS },
+    );
 
     ctx.registerPromptNote((scope) => {
       if (!this.#active) return "";

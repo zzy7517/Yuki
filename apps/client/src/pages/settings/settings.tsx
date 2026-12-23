@@ -44,6 +44,7 @@ import {
   useSectionTitle,
 } from "./navigation";
 import { NotificationSettings } from "./notifications";
+import { PluginsSettings } from "./plugins";
 import { RemoteAccessSettings } from "./remote-access";
 import { RuntimeList } from "./runtimes/runtime-list";
 import { ChannelsSettings } from "./channels/channels";
@@ -106,6 +107,7 @@ export function Settings(
   const sectionHint = (name: SettingsSection) => {
     if (name === "Runtimes") return uiText("runtimesHint");
     if (name === "Remote access") return uiText("relayDescription");
+    if (name === "Plugins") return uiText("hostPluginsHint");
     return undefined;
   };
   /** Panes that draw their own header instead of the section header. */
@@ -291,6 +293,9 @@ export function Settings(
                   layout={props.layout}
                   onBack={() => section.set(undefined)}
                 />
+              </If>
+              <If when={current() === "Plugins"}>
+                <PluginsSettings />
               </If>
               <If when={current() === "Runtimes"}>
                 <SmoothScroll style={grow} scrollbar={false}>
