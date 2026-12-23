@@ -52,7 +52,7 @@
 
 1. **一条没有这次改动就会失败的测试。** 把旧代码放回去，跑新测试。它必须给出点名那个行为的失败。编译错误或跳过的测试不算。写明哪条测试失败、失败时说了什么。然后把改动放回来，确认测试通过。
 2. **测试不碰活的数据目录。** 根 vitest 和客户端 nsh 测试使用临时目录。不读不写活的 `~/.yuki`。
-3. **提交门（Commit gate）。** 由 GitHub Actions `Commit gate`（`.github/workflows/check.yml`，汇总检查 `pnpm run check`）自动执行：类型检查（主机、远端程序、各个包、客户端 `nsh check`）、`dprint check`、`pnpm lint:client`、根 `pnpm test`（4 分片）和 `pnpm test:client`。**已在 `Commit gate` 覆盖的测试不需要在本机重复跑**，以 PR 上 CI `Commit gate` 全部变绿为准；本地只需跑开发验证用的定向检查，以及不在 `Commit gate` 里的项。`pnpm lint`（`oxlint --type-aware --deny-warnings`）已经装上，现有树还过不了，所以这道门先不跑它；验收里写成没跑。树清完后再接进 `pnpm run check`。详见 [development.md](development.md) 的 oxlint 一节。Windows 与 macOS 专有行为要在会编译并运行那些测试的环境里跑；只做交叉编译不算。Setsuna 的 CI 提交门跑在 ubuntu 上，没有单独的 Windows / macOS 测试机。碰了对应系统专有路径却没在那个系统上跑，就写成没跑。
+3. **提交门（Commit gate）。** 由 GitHub Actions `Commit gate`（`.github/workflows/check.yml`，汇总检查 `pnpm run check`）自动执行：类型检查（主机、远端程序、各个包、客户端 `nsh check`）、`dprint check`、`pnpm lint:client`、根 `pnpm test`（4 分片）和 `pnpm test:client`（4 分片）。**已在 `Commit gate` 覆盖的测试不需要在本机重复跑**，以 PR 上 CI `Commit gate` 全部变绿为准；本地只需跑开发验证用的定向检查，以及不在 `Commit gate` 里的项。`pnpm lint`（`oxlint --type-aware --deny-warnings`）已经装上，现有树还过不了，所以这道门先不跑它；验收里写成没跑。树清完后再接进 `pnpm run check`。详见 [development.md](development.md) 的 oxlint 一节。Windows 与 macOS 专有行为要在会编译并运行那些测试的环境里跑；只做交叉编译不算。Setsuna 的 CI 提交门跑在 ubuntu 上，没有单独的 Windows / macOS 测试机。碰了对应系统专有路径却没在那个系统上跑，就写成没跑。
 4. **界面规则。** 改了客户端的设计值或用户可见文案时跑 `pnpm lint:client`。
 5. **能对着真实的东西核对就核对。** 改了某个运行时或 SSH 路径时，能在沙箱数据目录里对着真实安装或实验 sshd 看的，就看。不要碰正在跑的活主机或活的 `~/.yuki`。做不到就写明没试。没对着真实的东西试过的，不要在那之上继续建，也不要告诉用户它已经能用。平台报告在那个平台上核对。只做类型检查不是测试。
 6. **界面条文**见 [GUI](#gui)。设计值来自 token，文案对齐 `docs/DESIGN.md`，由 `client:lint` 执行。

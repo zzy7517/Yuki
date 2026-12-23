@@ -69,14 +69,18 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Run Vitest shard
-        run: pnpm exec vitest run --shard=${{ matrix.shard }}/4
+        run: node scripts/ci-test-shard.mjs host ${{ matrix.shard }}/4
         env:
           CI: "1"
 
   test-client:
-    name: Client tests
+    name: Client tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,10 +96,12 @@ jobs:
           key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs') }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Run client tests
-        run: pnpm test:client
+      - name: Run client tests shard
+        run: node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/4
         env:
           CI: "1"
+          YUKI_NSH_TEST_JOBS: "4"
+          YUKI_NSH_NO_LOCK: "1"
 
   check:
     name: pnpm run check
