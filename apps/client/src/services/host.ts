@@ -29,6 +29,7 @@ import {
 } from "@yuki/client-contracts/wire";
 import {
   appInfo,
+  batch,
   cleanup,
   context,
   effect,
@@ -985,10 +986,12 @@ function dropKept(wire: Wire): void {
   const pools = keptReleases.get(wire);
   if (!pools) return;
   keptReleases.delete(wire);
-  for (const pool of Object.values(pools)) {
-    for (const drop of pool.values()) drop();
-    pool.clear();
-  }
+  batch(() => {
+    for (const pool of Object.values(pools)) {
+      for (const drop of pool.values()) drop();
+      pool.clear();
+    }
+  });
 }
 
 /** The tasks that came to be done in `next`: their rows light once (`services/completed`). */

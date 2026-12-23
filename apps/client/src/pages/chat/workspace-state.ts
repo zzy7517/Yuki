@@ -4,7 +4,6 @@ import type {
   ConversationResults,
   MemberView,
   MessageView,
-  TaskWorkspaceTreeResult,
   TranscriptSection,
   WorkspaceTarget,
   WorkspaceDiffView,
@@ -302,27 +301,18 @@ export interface WorkspaceTreeSnapshot {
 
 interface WorkspaceTreeViewState {
   folders: Map<string, boolean>;
-  offset: number;
+  path?: string | undefined;
 }
 
 const readings = new WeakMap<object, Map<string, Reading>>();
 /** Where the reader's eyes were in each view: the row at the top of its list. */
 const places = new WeakMap<object, Map<string, PlaceEntry>>();
-/** Last status, tree and tree-UI snapshots per (host, origin, target) so switching tasks paints immediately. */
+/** Last status, tree and folder-expansion snapshots per (host, origin, target) so switching tasks paints immediately. */
 const statusCache = new WeakMap<object, Map<string, WorkspaceStatusView>>();
 const treeCache = new WeakMap<object, Map<string, WorkspaceTreeSnapshot>>();
 const treeViewCache = new WeakMap<
   object,
   Map<string, WorkspaceTreeViewState>
->();
-/** Active read flights per (host, origin, target) so rapid task switching avoids duplicate RPCs. */
-const inFlightStatus = new WeakMap<
-  object,
-  Map<string, Promise<WorkspaceStatusView>>
->();
-const inFlightTree = new WeakMap<
-  object,
-  Map<string, Promise<TaskWorkspaceTreeResult>>
 >();
 const SNAPSHOT_CACHE_MAX = 32;
 const PREFETCH_CONCURRENCY = 2;
@@ -546,18 +536,6 @@ function clearWorkspaceTreeView(
   treeViewCache.get(host)?.delete(workspaceSnapshotKey(address, target));
 }
 
-function dropInFlightWorkspaceReads(
-  host: object,
-  address: string | undefined,
-  target: WorkspaceTarget,
-  which: "status" | "tree" | "both" = "both",
-): void {
-  const key = workspaceSnapshotKey(address, target);
-  if (which === "status" || which === "both")
-    inFlightStatus.get(host)?.delete(key);
-  if (which === "tree" || which === "both") inFlightTree.get(host)?.delete(key);
-}
-
 function readingCheckoutKey(
   address: string | undefined,
   target: WorkspaceTarget,
@@ -740,27 +718,33 @@ export function createWorkspaceState(
       rawSeededTree.path === expectedTreePath)
       ? rawSeededTree
       : undefined;
-  const savedTreeView = seededTree
-    ? (() => {
-        const map = treeViewCache.get(host);
-        return map ? getLru(map, defaultSnapshotKey) : undefined;
-      })()
-    : undefined;
+  const rawSavedTreeView = (() => {
+    const map = treeViewCache.get(host);
+    return map ? getLru(map, defaultSnapshotKey) : undefined;
+  })();
+  const savedTreeView =
+    rawSavedTreeView &&
+    (!expectedTreePath ||
+      !rawSavedTreeView.path ||
+      rawSavedTreeView.path === expectedTreePath)
+      ? rawSavedTreeView
+      : undefined;
   const files = signal<string[] | undefined>(seededTree?.files);
   const partial = signal(seededTree?.truncated ?? false);
-  const offsets = { files: savedTreeView?.offset ?? 0, changes: 0 };
+  const offsets = { files: 0, changes: 0 };
   const changeFolders = signal(new Map<string, boolean>());
   const folders = signal(new Map<string, boolean>(savedTreeView?.folders));
   const searching = signal(new Map<string, boolean>());
   const query = signal("");
-  function persistTreeView() {
+  function persistTreeFolders() {
     if (options.skipInitialRead) return;
+    const path = untracked(status)?.path ?? options.initialRootPath;
     setLru(
       mapOf(treeViewCache, host),
       defaultSnapshotKey,
       {
         folders: new Map(untracked(folders)),
-        offset: offsets.files,
+        ...(path ? { path } : {}),
       },
       SNAPSHOT_CACHE_MAX,
     );
@@ -768,7 +752,6 @@ export function createWorkspaceState(
   const offset = (kind: WorkspaceTab): number => offsets[kind];
   const setOffset = (kind: WorkspaceTab, y: number): void => {
     offsets[kind] = y;
-    if (kind === "files" && untracked(query).trim() === "") persistTreeView();
   };
   const expansion = () =>
     tab() === "changes" ? changeFolders : query().trim() ? searching : folders;
@@ -780,7 +763,7 @@ export function createWorkspaceState(
   function toggle(path: string, open: boolean) {
     const targetMap = expansion();
     targetMap.update((map) => new Map(map).set(path, open));
-    if (targetMap === folders) persistTreeView();
+    if (targetMap === folders) persistTreeFolders();
   }
   let seenQuery = "";
   effect(() => {
@@ -942,41 +925,23 @@ export function createWorkspaceState(
           if (request && previous && !sameTarget(request.target, repo.target))
             return { skipped: true, fallback: previous };
           try {
-            let answer: WorkspaceStatusView;
-            if (request && "branch" in request) {
-              dropInFlightWorkspaceReads(host, address, repo.target, "status");
-              answer = await host.call("taskWorkspace", "setComparison", {
-                ...repo.target,
-                ...(request.branch ? { branch: request.branch } : {}),
-              });
-            } else if (isFetch) {
-              dropInFlightWorkspaceReads(host, address, repo.target, "status");
-              answer = await host.call(
-                "taskWorkspace",
-                "status",
-                {
-                  ...repo.target,
-                  refreshRemote: true,
-                },
-                { timeoutMs: FETCH_REMOTE_TIMEOUT_MS },
-              );
-            } else {
-              const flights = mapOf(inFlightStatus, host);
-              const key = workspaceSnapshotKey(address, repo.target);
-              let flight = flights.get(key);
-              if (!flight) {
-                flight = host.call("taskWorkspace", "status", {
-                  ...repo.target,
-                });
-                flights.set(key, flight);
-                const created = flight;
-                const clear = () => {
-                  if (flights.get(key) === created) flights.delete(key);
-                };
-                flight.then(clear, clear);
-              }
-              answer = await flight;
-            }
+            const answer =
+              request && "branch" in request
+                ? await host.call("taskWorkspace", "setComparison", {
+                    ...repo.target,
+                    ...(request.branch ? { branch: request.branch } : {}),
+                  })
+                : await host.call(
+                    "taskWorkspace",
+                    "status",
+                    {
+                      ...repo.target,
+                      ...(isFetch ? { refreshRemote: true } : {}),
+                    },
+                    isFetch
+                      ? { timeoutMs: FETCH_REMOTE_TIMEOUT_MS }
+                      : undefined,
+                  );
             if (!Array.isArray(answer?.changes))
               throw new Error(uiText("workspaceFailed"));
             return {
@@ -1070,16 +1035,24 @@ export function createWorkspaceState(
         cachedTree?.path !== undefined &&
         cachedTree.path !== "" &&
         cachedTree.path !== selected.answer.path;
+      const cachedTreeView = treeViewCache
+        .get(host)
+        ?.get(workspaceSnapshotKey(address, defaultTarget));
+      const staleTreeViewPath =
+        cachedTreeView?.path !== undefined &&
+        cachedTreeView.path !== "" &&
+        cachedTreeView.path !== selected.answer.path;
       if (pathChanged) {
         forgetCheckout(checkoutOf(defaultTarget, previousPath));
         back();
+      }
+      if (pathChanged || staleCachedTreePath || staleTreeViewPath) {
         clearWorkspaceTreeView(host, address, defaultTarget);
         folders.set(new Map());
         offsets.files = 0;
       }
       if (pathChanged || staleCachedTreePath) {
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
-        dropInFlightWorkspaceReads(host, address, defaultTarget, "tree");
         files.set(undefined);
         partial.set(false);
         ++treeRequestId;
@@ -1106,7 +1079,6 @@ export function createWorkspaceState(
 
   async function fetchRemote(target: WorkspaceTarget) {
     setSyncNotice(target, undefined);
-    dropInFlightWorkspaceReads(host, address, target, "both");
     const done = await read({ target, fetch: true });
     if (done === undefined) return;
     if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
@@ -1148,7 +1120,6 @@ export function createWorkspaceState(
       if (result.outcome === "synced") {
         clearWorkspaceStatusSnapshot(host, address, target);
         clearWorkspaceTreeSnapshot(host, address, target);
-        dropInFlightWorkspaceReads(host, address, target, "both");
         forgetCheckout(checkoutOf(target, previousPath ?? ""));
         forgetCheckout(checkoutOf(target, ""));
       }
@@ -1216,19 +1187,7 @@ export function createWorkspaceState(
     filesAsked = true;
     const requestId = ++treeRequestId;
     try {
-      const flights = mapOf(inFlightTree, host);
-      let flight = flights.get(defaultSnapshotKey);
-      if (!flight) {
-        flight = host.call("taskWorkspace", "tree", defaultTarget);
-        flights.set(defaultSnapshotKey, flight);
-        const created = flight;
-        const clear = () => {
-          if (flights.get(defaultSnapshotKey) === created)
-            flights.delete(defaultSnapshotKey);
-        };
-        flight.then(clear, clear);
-      }
-      const answer = await flight;
+      const answer = await host.call("taskWorkspace", "tree", defaultTarget);
       if (requestId !== treeRequestId) return;
       const path = status()?.path ?? options.initialRootPath;
       setWorkspaceTreeSnapshot(host, address, defaultTarget, {
@@ -1467,7 +1426,6 @@ export function createWorkspaceState(
       // What was read before the write is not what is on disk now.
       forget(path, checkoutKey());
       clearWorkspaceTreeSnapshot(host, address, savedTarget);
-      dropInFlightWorkspaceReads(host, address, savedTarget, "both");
       if (sameTarget(savedTarget, defaultTarget)) ++treeRequestId;
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) {
@@ -1512,20 +1470,10 @@ export function createWorkspaceState(
 
   async function refresh(refreshOptions?: { includeFiles?: boolean }) {
     const requestId = openedRequestId;
+    const readingStatus = read();
     const shouldRefreshFiles =
       refreshOptions?.includeFiles === true ||
       (!options.skipInitialRead && refreshOptions?.includeFiles !== false);
-    for (const repo of scopeRepos) {
-      dropInFlightWorkspaceReads(
-        host,
-        address,
-        repo.target,
-        shouldRefreshFiles && sameTarget(repo.target, defaultTarget)
-          ? "both"
-          : "status",
-      );
-    }
-    const readingStatus = read();
     if (shouldRefreshFiles) {
       if (filesAsked) void readFiles();
       else {
@@ -1574,14 +1522,12 @@ export function createWorkspaceState(
       if (!alive) {
         clearWorkspaceStatusSnapshot(host, address, defaultTarget);
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
-        dropInFlightWorkspaceReads(host, address, defaultTarget, "both");
         return;
       }
       words.set("");
       // HEAD moved: drop cached diffs, tree snapshot and places for this checkout only.
       clearWorkspaceStatusSnapshot(host, address, defaultTarget);
       clearWorkspaceTreeSnapshot(host, address, defaultTarget);
-      dropInFlightWorkspaceReads(host, address, defaultTarget, "both");
       ++treeRequestId;
       if (!filesAsked) {
         files.set(undefined);

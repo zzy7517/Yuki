@@ -198,25 +198,6 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
   await app.waitFor("label:src/gamma.ts");
   await app.press("label:Toggle hold tree");
 
-  // Rapid switch A -> B -> A while t1's tree RPC is still in flight coalesces into a single RPC.
-  await app.press("label:Task t2");
-  await app.waitFor("label:src/beta.ts");
-  await app.press("label:Toggle hold tree");
-  await app.press("label:Clear calls");
-  await app.press("label:Task t1");
-  await app.waitFor("label:src/gamma.ts");
-  await app.press("label:Task t2");
-  await app.waitFor("label:src/beta.ts");
-  await app.press("label:Task t1");
-  await app.waitFor("label:src/gamma.ts");
-  await app.wait(40);
-  expect(
-    logItems(app, "CALLS").filter((c) => c === "http://host-a.invalid:tree:t1")
-      .length,
-  ).toBe(1);
-  await app.press("label:Resolve tree");
-  await app.press("label:Toggle hold tree");
-
   // Folder collapse state in Files tab is preserved across task switches.
   await app.press("label:src/");
   await app.waitUntil(() => !app.shows("label:src/gamma.ts"));

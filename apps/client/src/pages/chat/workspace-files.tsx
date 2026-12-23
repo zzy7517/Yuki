@@ -3,7 +3,7 @@
  * typed to narrow them. It needs no git: a plain folder's files are listed as a repository's,
  * and each opens on its words (`workspace-state.ts`'s `open`).
  */
-import { cleanup, computed, View } from "nsh";
+import { cleanup, computed, effect, View } from "nsh";
 import { colors, focusRing, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { icon, space } from "../../components/tokens";
@@ -47,11 +47,17 @@ function PathRow(props: {
   const schedulePrefetch = () => {
     if (!props.onPrefetch) return;
     cancelPrefetch();
+    const targetPath = props.path;
     timer = setTimeout(() => {
       timer = undefined;
-      props.onPrefetch?.(props.path);
+      props.onPrefetch?.(targetPath);
     }, PREFETCH_HOVER_MS);
   };
+  // Recycled List cells swap `props.path` in place; cancel any hover timer from the prior row.
+  effect(() => {
+    props.path;
+    cancelPrefetch();
+  });
   cleanup(cancelPrefetch);
   return (
     <View
@@ -167,6 +173,7 @@ export function FilesPane(props: {
           state={state}
           tab="files"
           nodes={tree()}
+          query={state.query}
           render={(node, depth) => (
             <PathRow
               path={node().path}

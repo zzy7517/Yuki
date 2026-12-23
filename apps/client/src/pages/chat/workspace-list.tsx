@@ -1,4 +1,13 @@
-import { cleanup, computed, type JSX, List, type ListRef, View } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  type JSX,
+  List,
+  type ListRef,
+  untracked,
+  View,
+} from "nsh";
 import { onWindows } from "../../app/platform";
 import { grow, Icon, Label, row } from "../../components";
 import { wheelScroll } from "../../components/scroll-follow";
@@ -86,25 +95,43 @@ export function WorkspaceList<T extends { path: string }>(props: {
   state: ListState;
   tab: WorkspaceTab;
   nodes: readonly TreeNode<T>[];
+  query?: () => string;
   render: (node: () => T, depth: () => number) => JSX.Element;
 }) {
   const { state, tab } = props;
   const rows = computed(() =>
     flattenVisibleTree(props.nodes, (path) => state.expanded(path)),
   );
-  const startIndex = Math.max(0, state.offset(tab));
+  const startIndex = Math.min(
+    Math.max(0, state.offset(tab)),
+    Math.max(0, untracked(rows).length - 1),
+  );
   let listNode: ListRef | undefined;
   let alive = true;
+  let scrollGen = 0;
+  let seenQuery = props.query ? untracked(props.query) : "";
+  effect(() => {
+    if (!props.query) return;
+    const next = props.query();
+    if (next === seenQuery) return;
+    seenQuery = next;
+    ++scrollGen;
+    listNode?.scrollToOffset({ offset: 0, animated: false });
+  });
   cleanup(() => {
     alive = false;
+    ++scrollGen;
   });
-  const glide = wheelScroll(() => listNode);
+  const glide = wheelScroll((offset, animated) =>
+    listNode?.scrollToOffset({ offset, animated }),
+  );
   return (
     <List
       each={rows()}
       keyExtractor={(entry) => entry.key}
       initialScrollIndex={startIndex}
       estimatedItemSize={space[32]}
+      scrollbar={false}
       testID="workspace-files-list"
       ref={(node) => {
         listNode = node;
@@ -112,27 +139,39 @@ export function WorkspaceList<T extends { path: string }>(props: {
       scrollEventThrottle={onWindows ? 16 : undefined}
       onScroll={onWindows ? glide.onScroll : undefined}
       onScrollEnd={() => {
+        const gen = scrollGen;
+        const filtering = props.query
+          ? untracked(props.query).trim() !== ""
+          : false;
         void listNode?.measureScrollPosition().then((at) => {
-          if (alive && at) state.setOffset(tab, at.index);
+          if (!alive || gen !== scrollGen || filtering || !at) return;
+          state.setOffset(tab, at.index);
         });
       }}
       style={{ ...grow, minHeight: 0 }}
     >
-      {(entry) => (
-        <>
-          <If when={folderOf(entry())}>
-            {(folder) => <FolderRow row={folder()} onToggle={state.toggle} />}
-          </If>
-          <If when={fileOf(entry())}>
-            {(file) =>
-              props.render(
-                () => file().node,
-                () => file().depth,
-              )
-            }
-          </If>
-        </>
-      )}
+      {(entry) => {
+        const rowView = (
+          <>
+            <If when={folderOf(entry())}>
+              {(folder) => <FolderRow row={folder()} onToggle={state.toggle} />}
+            </If>
+            <If when={fileOf(entry())}>
+              {(file) =>
+                props.render(
+                  () => file().node,
+                  () => file().depth,
+                )
+              }
+            </If>
+          </>
+        );
+        return onWindows ? (
+          <View onWheel={glide.onWheel}>{rowView}</View>
+        ) : (
+          rowView
+        );
+      }}
     </List>
   );
 }
