@@ -1,4 +1,4 @@
-import type { LlmModel } from "@yuki/client-contracts";
+import type { ProvidersView } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { Screen } from "../../src/components/theme";
 import { createHost, Host } from "../../src/services/host";
@@ -28,22 +28,22 @@ const skillChoices = [
   { value: "linux-box", title: "Linux Box" },
 ];
 
-const models: LlmModel[] = [
-  {
-    id: "claude-sonnet",
-    connector: "anthropic",
-    name: "Claude Sonnet",
-    status: "available",
-    available: true,
-  },
-  {
-    id: "gpt-5",
-    connector: "openai",
-    name: "GPT-5",
-    status: "available",
-    available: true,
-  },
-];
+const providersConfig: ProvidersView = {
+  revision: "r1",
+  providers: [
+    {
+      id: "llm",
+      name: "Gateway",
+      kind: "openai-compatible",
+      baseUrl: "",
+      hasApiKey: true,
+      models: [
+        { id: "claude-sonnet", name: "Claude Sonnet" },
+        { id: "gpt-5", name: "GPT-5" },
+      ],
+    },
+  ],
+};
 
 function App() {
   const host = createHost();
@@ -52,10 +52,10 @@ function App() {
     status: "open",
     targets: {
       ...state.targets,
-      llm: {
+      providers: {
         version: 1,
         revisions: {},
-        sections: { models },
+        sections: { config: providersConfig },
       },
     },
   }));

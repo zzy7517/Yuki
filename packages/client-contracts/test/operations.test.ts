@@ -4,7 +4,7 @@
  * the catalog has has to be one the host registers. The two are read here as text, because the
  * host does its registration at runtime and a client cannot import it.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -242,4 +242,26 @@ it("declares unified free-chat draft and workspaceTask contracts", () => {
   expect(discardRes.discarded).toBe(true);
   expect(forkDraft.draft).toBe(true);
   expect(workspaceTask.number).toBe(12);
+});
+
+it("keeps a single MCP transport vocabulary and omits dead plugins/llm contract modules", () => {
+  const contractsSrc = fileURLToPath(new URL("../src", import.meta.url));
+  expect(existsSync(join(contractsSrc, "plugins.ts"))).toBe(false);
+  expect(existsSync(join(contractsSrc, "plugin-fields.ts"))).toBe(false);
+  expect(existsSync(join(contractsSrc, "llm.ts"))).toBe(false);
+  const pkg = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL("../package.json", import.meta.url)),
+      "utf8",
+    ),
+  ) as { exports: Record<string, string> };
+  expect(pkg.exports).not.toHaveProperty("./plugin-fields");
+
+  type Transport = import("../src/index").McpTransport;
+  const transports: Record<Transport, true> = {
+    stdio: true,
+    http: true,
+    sse: true,
+  };
+  expect(Object.keys(transports).sort()).toEqual(["http", "sse", "stdio"]);
 });
