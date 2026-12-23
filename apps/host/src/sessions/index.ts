@@ -3821,6 +3821,24 @@ export class Sessions {
   }
 
   /**
+   * Release idle chat processes for one conversation so the next turn reopens with
+   * updated static instructions (`appendSystemPrompt`) without interrupting an active turn
+   * or retiring the persisted native session.
+   */
+  async releaseIdleConversation(conversationId: string): Promise<void> {
+    await Promise.all(
+      [...this.#live.values()]
+        .filter(
+          (one) =>
+            one.record.conversationId === conversationId &&
+            one.record.purpose === "chat" &&
+            !one.running,
+        )
+        .map((one) => this.#letGo(one)),
+    );
+  }
+
+  /**
    * Release any open runtime processes belonging to a soft-deleted project (shared project
    * contexts, project chats, or tasks of the project), keeping persisted session rows intact.
    */

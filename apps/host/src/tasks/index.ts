@@ -1292,6 +1292,29 @@ export class Tasks {
         rows,
         (one) => one.run === "failed" || one.run === "interrupted",
       );
+      const statusParts = (
+        [
+          ["in_progress", "in progress"],
+          ["in_review", "in review"],
+          ["blocked", "blocked"],
+          ["todo", "to do"],
+          ["backlog", "backlog"],
+        ] as const
+      )
+        .map(([status, label]) => {
+          const n = byStatus(status);
+          return n === 0 ? "" : `${label} ${n}`;
+        })
+        .filter((part) => part !== "");
+      const runParts = (
+        [
+          [running, "runs under way"],
+          [queued, "queued"],
+          [failed, "last run failed or interrupted"],
+        ] as const
+      )
+        .map(([n, label]) => (n === 0 ? "" : `${label} ${n}`))
+        .filter((part) => part !== "");
       // What the person's inbox rows of a kind are called: one, and more than one.
       const inboxSaid = [
         ["question", "question", "questions"],
@@ -1307,15 +1330,18 @@ export class Tasks {
         })
         .filter((part) => part !== "");
       if (total === 0 && inboxSaid.length === 0) return "";
-      return [
-        total === 0
-          ? "no open tasks"
-          : `${total} open: in progress ${byStatus("in_progress")}, in review ${byStatus("in_review")}, blocked ${byStatus("blocked")}, to do ${byStatus("todo")}, backlog ${byStatus("backlog")}`,
-        `runs under way ${running}, queued ${queued}, last run failed or interrupted ${failed}`,
-        inboxSaid.length === 0
-          ? "the person's inbox holds nothing of this project's"
-          : `in the person's inbox: ${inboxSaid.join(", ")}`,
-      ].join("; ");
+      const parts: string[] = [];
+      if (total > 0) {
+        parts.push(
+          statusParts.length > 0
+            ? `${total} open: ${statusParts.join(", ")}`
+            : `${total} open`,
+        );
+      }
+      if (runParts.length > 0) parts.push(runParts.join(", "));
+      if (inboxSaid.length > 0)
+        parts.push(`in the person's inbox: ${inboxSaid.join(", ")}`);
+      return parts.join("; ");
     };
     const projects = this.#deps.projects
       .list()
@@ -1344,14 +1370,35 @@ export class Tasks {
     // The door's line is said even where nothing is open: it is also what tells the global
     // Leader, in this turn, that it is one.
     const shown = lines.slice(0, 10);
-    return [
-      `[projects — you are the global Leader in this chat, and see every project's tasks. ${shown
-        .map((row) => `"${row.one.name}": ${row.said}`)
-        .join(
-          " | ",
-        )}${lines.length > shown.length ? ` | and ${lines.length - shown.length} more projects with open tasks` : ""}${loose > 0 ? ` | ${loose} open with no project` : ""}${lines.length === 0 && loose === 0 ? "nothing is open anywhere" : `. In all: ${totals} open, ${running} running; the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`}]`,
-      'These are summary counts only; task lists, run histories, timelines, and native agent session locations are not loaded here. Drill down only as needed: call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), get_task for one task (detail "summary" for compact run index), and locate_task_session for a specific task/run\'s native session location (metadata only, no transcript). Never treat unloaded data as non-existent; distinguish unloaded, not_found, forbidden, and unavailable.',
-    ].join("\n");
+    const bodyParts = shown.map((row) => `"${row.one.name}": ${row.said}`);
+    if (lines.length > shown.length)
+      bodyParts.push(
+        `and ${lines.length - shown.length} more projects with open tasks`,
+      );
+    if (loose > 0) bodyParts.push(`${loose} open with no project`);
+    const summaryParts: string[] = [];
+    if (totals > 0) summaryParts.push(`${totals} open`);
+    if (running > 0) summaryParts.push(`${running} running`);
+    const inboxSummary =
+      inboxTotal > 0
+        ? `the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`
+        : "";
+    const tail =
+      bodyParts.length === 0
+        ? inboxSummary === ""
+          ? "nothing is open anywhere"
+          : `nothing is open anywhere; ${inboxSummary}`
+        : [
+            summaryParts.length > 0 ? `In all: ${summaryParts.join(", ")}` : "",
+            inboxSummary,
+          ]
+            .filter((part) => part !== "")
+            .join("; ");
+    return `[projects — you are the global Leader in this chat, and see every project's tasks. ${
+      bodyParts.length === 0
+        ? tail
+        : `${bodyParts.join(" | ")}${tail === "" ? "" : `. ${tail}`}`
+    }]`;
   }
 
   /** One OAR server per session. The conversation determines tool scope

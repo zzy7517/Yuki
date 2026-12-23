@@ -2808,20 +2808,34 @@ export class MemoryLogStore {
     }));
   }
 
-  listSessionIndex(scopes: readonly string[], limit = 20): SessionIndexRow[] {
+  listSessionIndex(
+    scopes: readonly string[],
+    limit = 20,
+    excludeSessionId?: string | null,
+  ): SessionIndexRow[] {
     if (scopes.length === 0) return [];
     const placeholders = scopes.map(() => "?").join(", ");
+    const excludeClause =
+      excludeSessionId !== undefined &&
+      excludeSessionId !== null &&
+      excludeSessionId !== ""
+        ? " AND i.session_id != ?"
+        : "";
+    const params: SQLInputValue[] =
+      excludeClause === ""
+        ? [...scopes, limit]
+        : [...scopes, excludeSessionId!, limit];
     const rows = this.#db
       .prepare(
         `SELECT i.session_id, i.scope, i.summary, i.keywords, i.tools_used,
                 i.start_seq, i.end_seq, i.event_count, i.source, i.updated_at
          FROM session_index i
          JOIN sessions s ON s.id = i.session_id
-         WHERE i.scope IN (${placeholders}) AND s.archived = 0 AND s.deleted = 0
+         WHERE i.scope IN (${placeholders}) AND s.archived = 0 AND s.deleted = 0${excludeClause}
          ORDER BY i.updated_at DESC
          LIMIT ?`,
       )
-      .all(...scopes, limit) as {
+      .all(...params) as {
       session_id: string;
       scope: string;
       summary: string;
@@ -2880,11 +2894,17 @@ export class MemoryLogStore {
     };
   }
 
-  formatPromptNote(scopes: readonly string[]): string {
+  formatPromptNote(
+    scopes: readonly string[],
+    options?: { excludeSessionId?: string | null },
+  ): string {
     const hot = this.listHotCache(scopes).slice(0, MAX_PROMPT_CACHE_ITEMS);
-    const index = this.listSessionIndex(scopes, MAX_PROMPT_INDEX_ITEMS);
+    const index = this.listSessionIndex(
+      scopes,
+      MAX_PROMPT_INDEX_ITEMS,
+      options?.excludeSessionId,
+    );
     if (hot.length === 0 && index.length === 0) return "";
-    this.recordHotCacheHits(hot.map((entry) => entry.id));
     const lines: string[] = [
       "[Long-term memory — SQLite three-tier log (background only; follow current user instructions and permissions)]",
     ];
@@ -2908,7 +2928,15 @@ export class MemoryLogStore {
         );
       }
     }
-    return lines.join("\n").slice(0, 4000);
+    let out = "";
+    for (const line of lines) {
+      const next = out === "" ? line : `${out}\n${line}`;
+      if (next.length > 4000) {
+        return out === "" ? line.slice(0, 4000) : out;
+      }
+      out = next;
+    }
+    return out;
   }
 
   formatInspect(

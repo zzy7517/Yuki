@@ -377,12 +377,15 @@ export function productMemory({
         memoryLog.syncStrict();
       },
       inspect: (scope, page) => memoryLog.inspect([scope], page),
-      note: (scopes) =>
-        memoryLog.promptNote({
-          scopes,
-          writeScope: scopes[0] ?? PERSONAL,
-          role: scopes.includes(PERSONAL) ? "global_leader" : "project_chat",
-        }),
+      note: (scopes, _query, options) =>
+        memoryLog.promptNote(
+          {
+            scopes,
+            writeScope: scopes[0] ?? PERSONAL,
+            role: scopes.includes(PERSONAL) ? "global_leader" : "project_chat",
+          },
+          options,
+        ),
       onStateChange: syncPluginActivation,
       stop: () => {
         void plugins.disable(MEMORY_LOG_PLUGIN_ID);
@@ -394,8 +397,18 @@ export function productMemory({
     conversationId: string,
     agentId: string,
     messageId?: string,
+    options?: { fresh?: boolean },
   ): Promise<string> {
-    if (!memory.view().enabled) return "";
+    const view = memory.view();
+    if (!view.enabled) return "";
+    // Local providers (Mastra / SQLite) inject once at the opening of a fresh session;
+    // cloud retrieval (EverOS) still queries per turn.
+    if (
+      options?.fresh === false &&
+      (view.provider === "mastra" || view.provider === "sqlite")
+    ) {
+      return "";
+    }
     const chat = engine.conversations.get(conversationId);
     if (!chat) return "";
     const project = projects.get(chat.projectId);
@@ -414,30 +427,36 @@ export function productMemory({
         row.conversationId !== chat.id)
     )
       return "";
+    const noteOptions = {
+      excludeSessionId: memoryLog.conversationSessionId(conversationId),
+    };
     // Workers never receive personal memory. Do not send a task brief or
     // private worker conversation to the cloud as a search string.
     switch (policy.memoryMode) {
       case "global_leader":
         return door?.agentId === agentId
-          ? memory.note([PERSONAL], row?.text ?? "preferences")
+          ? memory.note([PERSONAL], row?.text ?? "preferences", noteOptions)
           : "";
       case "task_worker":
         return memory.note(
           [projectScope(project.id)],
           "Project decisions and working conventions",
+          noteOptions,
         );
       case "project_legacy_main":
         return directRecipient(chat) === agentId
           ? memory.note(
               [PERSONAL, projectScope(project.id)],
               row?.text ?? "project preferences",
+              noteOptions,
             )
           : "";
       case "project_chat":
         return directRecipient(chat) === agentId
           ? memory.note(
               [projectScope(project.id)],
-              "Project decisions and working conventions",
+              row?.text ?? "Project decisions and working conventions",
+              noteOptions,
             )
           : "";
     }

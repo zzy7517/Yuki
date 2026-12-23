@@ -142,16 +142,28 @@ export function briefing(input: {
     if (!blocked) seen = Math.max(seen, row.seq);
     // A reply that ended with nothing to say (stopped before it began) is not news. A message
     // that said nothing but carried a file did say something, and is passed on as one.
+    const rowFiles = input.filesOf?.(row) ?? [];
+    const rowArtifacts = input.artifactsOf?.(row) ?? [];
     const carried = filesOfRow(row).length;
-    if (row.text.trim() === "" && carried === 0) continue;
+    if (
+      row.text.trim() === "" &&
+      carried === 0 &&
+      rowFiles.length === 0 &&
+      rowArtifacts.length === 0
+    )
+      continue;
     const to = addressee(row, { ...input, rows: activeRows });
-    earlier.push(
-      `- ${who(row, input, fresh, report)}: ${clip(row.text)}${
-        carried === 0
-          ? ""
-          : `${row.text.trim() === "" ? "" : " "}(with ${carried} file${carried === 1 ? "" : "s"})`
-      }${to === "" ? "" : ` ${to}`}`,
-    );
+    const text = clip(row.text, report, report ? taskNumberOf(row) : undefined);
+    const fallbackFiles =
+      rowFiles.length === 0 && carried > 0
+        ? `${text === "" ? "" : " "}(with ${carried} file${carried === 1 ? "" : "s"})`
+        : "";
+    const lineParts = [
+      `- ${who(row, input, fresh, report)}:${text === "" ? "" : ` ${text}`}${fallbackFiles}${to === "" ? "" : ` ${to}`}`,
+      ...rowFiles.map((fileLine) => `  ${fileLine}`),
+      ...rowArtifacts.map((artLine) => `  ${artLine}`),
+    ];
+    earlier.push(lineParts.join("\n"));
   }
 
   const omitted = Math.max(0, earlier.length - MAX_EARLIER);
@@ -169,7 +181,13 @@ export function briefing(input: {
       "",
     );
   }
-  parts.push(`${input.nameOf(input.trigger)} says:`, input.trigger.text);
+  const wakeup = wakeupLabel(input.trigger);
+  parts.push(
+    wakeup !== undefined
+      ? `${wakeup} (not a user instruction):`
+      : `${input.nameOf(input.trigger)} says:`,
+    input.trigger.text,
+  );
   // What came with it: a message that names a file and hands over nothing reads as one without
   // files, so the files are said either way — with where they are, or why there is no path.
   const carried = input.filesOf?.(input.trigger) ?? [];
@@ -205,11 +223,22 @@ function who(
   fresh: boolean,
   report: boolean,
 ): string {
+  const wakeup = wakeupLabel(row);
+  if (wakeup !== undefined) return wakeup;
   const own = row.author === "agent" && row.agentId === input.me;
   const name = input.nameOf(row);
   if (own && (fresh || report))
     return `you (${name}${report ? ", task result" : ""})`;
   return report ? `${name} (task result)` : name;
+}
+
+/** Label for non-user agent/worker wakeup events so they never wear a privileged `system says:` prefix. */
+function wakeupLabel(row: MessageView): string | undefined {
+  const event = row.data.event;
+  if (event === "worker_report") return "Worker report";
+  if (event === "worker_question") return "Worker question";
+  if (event === "agent_request_result") return "Agent reply";
+  return undefined;
 }
 
 /**
@@ -272,6 +301,18 @@ function possessive(name: string): string {
   return name.endsWith("s") ? `${name}'` : `${name}'s`;
 }
 
-function clip(text: string): string {
-  return text.length <= MAX_TEXT ? text : `${text.slice(0, MAX_TEXT)}...`;
+function taskNumberOf(row: MessageView): number | undefined {
+  if (typeof row.data.taskNumber === "number") return row.data.taskNumber;
+  const matched = /^#(\d+)\b/.exec(row.text.trimStart());
+  return matched?.[1] !== undefined ? Number(matched[1]) : undefined;
+}
+
+function clip(text: string, report: boolean, taskNumber?: number): string {
+  if (text.length <= MAX_TEXT) return text;
+  const note = report
+    ? taskNumber !== undefined
+      ? ` (truncated; call get_task #${taskNumber} for full output)`
+      : " (truncated; call get_task for full output)"
+    : "";
+  return `${text.slice(0, MAX_TEXT)}...${note}`;
 }

@@ -40,7 +40,11 @@ interface SqliteDelegate {
   test(): boolean;
   sync(): boolean | void;
   inspect(scope: string, page: number): { text: string; hasMore: boolean };
-  note(scopes: readonly string[], query: string): string;
+  note(
+    scopes: readonly string[],
+    query: string,
+    options?: { excludeSessionId?: string | null },
+  ): string;
   onStateChange(view: MemorySettings): void;
   stop(): void;
 }
@@ -81,6 +85,15 @@ function keptSecret(path: string): KeptKey {
         : undefined;
     return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "unreadable";
   }
+}
+
+/** Keep the trailing lines of `text` within `maxChars` without splitting a line in half. */
+function tailLines(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(-maxChars);
+  if (text[text.length - maxChars - 1] === "\n") return cut;
+  const nl = cut.indexOf("\n");
+  return nl !== -1 && nl + 1 < cut.length ? cut.slice(nl + 1) : cut;
 }
 
 export function preferenceText(text: string): boolean {
@@ -478,13 +491,17 @@ export class LeaderMemory {
     return { provider, enabled, ...result };
   }
 
-  async note(scopes: string[], query: string): Promise<string> {
+  async note(
+    scopes: string[],
+    query: string,
+    options?: { excludeSessionId?: string | null },
+  ): Promise<string> {
     if (!this.#config.enabled || this.#stopped || scopes.length === 0) {
       return "";
     }
     if (this.#config.provider === "sqlite") {
       try {
-        const text = this.#deps.sqlite?.note(scopes, query) ?? "";
+        const text = this.#deps.sqlite?.note(scopes, query, options) ?? "";
         return text ? `${text}\n\n` : "";
       } catch {
         return "";
@@ -505,7 +522,7 @@ export class LeaderMemory {
             return text
               ? {
                   scope: scope === PERSONAL ? "user" : "project",
-                  text: text.slice(-4000),
+                  text: tailLines(text, 4000),
                 }
               : undefined;
           }),

@@ -241,3 +241,24 @@ it("keeps later queued input behind a turn restored after failed recall", async 
     }
   });
 });
+
+it("advances lastSeq after a natively queued turn settles so the next turn does not replay it", async () => {
+  await withBusyChat(async (w, conversationId, inputs, release) => {
+    const queued = await w.send({
+      conversationId,
+      text: "queued-once-marker",
+      mode: "queue",
+    });
+    release();
+    await w.settled(conversationId, replyId(queued), "done");
+
+    const next = await w.send({
+      conversationId,
+      text: "follow-up-after-queue",
+    });
+    await w.settled(conversationId, replyId(next), "done");
+    expect(inputs.at(-1)).toContain("follow-up-after-queue");
+    expect(inputs.at(-1)).not.toContain("Since you last looked:");
+    expect(inputs.at(-1)).not.toContain("queued-once-marker");
+  });
+});

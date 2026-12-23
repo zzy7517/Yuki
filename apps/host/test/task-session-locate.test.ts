@@ -263,22 +263,18 @@ describe("on-demand task session location and progressive disclosure", () => {
       "locate_task_session",
     );
 
-    // Global Leader sees locate_task_session in its door.
-    expect(await askIn(world, door, "TOOLS")).toContain("locate_task_session");
+    // Global Leader sees locate_task_session in its door, and never receives inspect_repository.
+    const doorTools = await askIn(world, door, "TOOLS");
+    expect(doorTools).toContain("locate_task_session");
+    expect(doorTools).not.toContain("inspect_repository");
 
-    // L0: Default overview header has counts + layered guidance, no session ids or file paths.
+    // L0: Default overview header has compact non-zero counts only (progressive disclosure lives in appendSystemPrompt), no session ids or file paths.
     const rawPrompt = await askIn(world, door, "RAW");
-    expect(rawPrompt).toContain("These are summary counts only");
-    expect(rawPrompt).toContain("locate_task_session");
-    expect(rawPrompt).toContain(
-      "distinguish unloaded, not_found, forbidden, and unavailable",
-    );
+    expect(rawPrompt).toContain("[projects — you are the global Leader");
+    expect(rawPrompt).not.toContain("These are summary counts only");
     expect(rawPrompt).not.toContain("rollout-");
     expect(rawPrompt).not.toContain(SECRET_TRANSCRIPT);
-    expect(DISPATCH_INSTRUCTIONS).toContain("locate_task_session");
-    expect(DISPATCH_INSTRUCTIONS).toContain(
-      "Never guess file paths from a nativeId",
-    );
+    expect(DISPATCH_INSTRUCTIONS).not.toContain("locate_task_session");
 
     // L1: list_tasks has layered footer and never leaks session ids or paths.
     const listed = await askIn(
@@ -341,18 +337,6 @@ describe("on-demand task session location and progressive disclosure", () => {
     );
     expect(codexLive.access.contentReadGranted).toBe(false);
     expect(JSON.stringify(codexLive)).not.toContain(SECRET_TRANSCRIPT);
-
-    // Locating a native session file must not grant inspect_repository access to read it.
-    const readAttempt = await askIn(
-      world,
-      door,
-      `CALL inspect_repository ${JSON.stringify({
-        operation: "read",
-        project: project.id,
-        path: codexLive.nativeLocation.path,
-      })}`,
-    );
-    expect(readAttempt).toMatch(/Invalid|No readable/);
 
     // L3 (live claude): no nativeSessionFile -> id_only, never fabricates a path.
     const claudeLoc = JSON.parse(

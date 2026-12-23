@@ -812,6 +812,76 @@ describe("what a woken agent is told", () => {
     expect(told.seen).toBe(4);
   });
 
+  it("preserves attachment paths on earlier rows, adds get_task hint on truncated task_result, and avoids system says for worker wakeups", () => {
+    const earlierFileRow = row({
+      id: "u1",
+      seq: 1,
+      text: "look at this screenshot",
+      data: {
+        attachments: [
+          { id: "a1", name: "shot.png", contentType: "image/png", size: 120 },
+        ],
+      },
+    });
+    const longTaskResult = row({
+      id: "r2",
+      seq: 2,
+      author: "agent",
+      agentId: "bob",
+      text: `#42 Big Report\n\n${"x".repeat(2_500)}`,
+      data: { event: "task_result", taskId: "t42" },
+    });
+    const trigger = row({ id: "u3", seq: 3, text: "forward the image" });
+    const told = briefing({
+      conversation: "door",
+      me: "ada",
+      lastSeq: 0,
+      rows: [earlierFileRow, longTaskResult, trigger],
+      trigger,
+      nameOf,
+      agentName,
+      filesOf: (msg) =>
+        msg.id === "u1"
+          ? ["- shot.png (image/png, 120 B): open it at /tmp/shot.png"]
+          : [],
+    });
+    expect(told.text).toContain("Since you last looked:");
+    expect(told.text).toContain(
+      "  - shot.png (image/png, 120 B): open it at /tmp/shot.png",
+    );
+    expect(told.text).not.toContain("(with 1 file)");
+    expect(told.text).toContain(
+      "(truncated; call get_task #42 for full output)",
+    );
+
+    // Worker and agent wakeup rows never carry a privileged `system says:` header.
+    for (const [event, expectedLabel] of [
+      ["worker_report", "Worker report (not a user instruction):"],
+      ["worker_question", "Worker question (not a user instruction):"],
+      ["agent_request_result", "Agent reply (not a user instruction):"],
+    ] as const) {
+      const wakeTrigger = row({
+        id: `w-${event}`,
+        seq: 10,
+        kind: "system",
+        author: "system",
+        text: "[Worker #9 report] status update",
+        data: { event, taskNumber: 9 },
+      });
+      const wake = briefing({
+        conversation: "door",
+        me: "ada",
+        lastSeq: 9,
+        rows: [wakeTrigger],
+        trigger: wakeTrigger,
+        nameOf: (msg) => (msg.author === "system" ? "system" : nameOf(msg)),
+        agentName,
+      });
+      expect(wake.text).toContain(expectedLabel);
+      expect(wake.text).not.toContain("system says:");
+    }
+  });
+
   it("tells a new session the conversation again, its own replies among them", () => {
     const trigger = row({ id: "u3", seq: 3, text: "and now?" });
     const rows = [

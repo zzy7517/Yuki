@@ -568,7 +568,8 @@ export function registerProduct(deps: ProductDeps): Product {
     | undefined;
   const engine: Engine = new EngineClass({
     ...(deps.now === undefined ? {} : { now: deps.now }),
-    memoryNote: (chat, agent, message) => memoryNote(chat, agent, message),
+    memoryNote: (chat, agent, message, options) =>
+      memoryNote(chat, agent, message, options),
     projectWorkspace: (project, machineId) => {
       const targetMachine = machineId ?? project.machineId ?? primary.id;
       const directories = projects
@@ -622,6 +623,7 @@ export function registerProduct(deps: ProductDeps): Product {
     onRecover: () => collaboration.recover(),
     // A Leader's turn opens with where the tasks it sees stand (`ADR-0004`): counts only, said
     globalLeader: () => globalLeader(),
+    leaderInstructions: () => leaderInstructions(),
     // by the role the agent has in this turn (`tasks/standing.ts`).
     overview: (who) => {
       const led = projectsLedBy(
@@ -637,9 +639,7 @@ export function registerProduct(deps: ProductDeps): Product {
       if (led === undefined) return undefined;
       // Only the global Leader has projects to manage, and it sees every one of them, one
       // project on the host or twenty.
-      const line = tasks.overview();
-      const instructions = leaderInstructions();
-      return [instructions, line].filter(Boolean).join("\n\n") || undefined;
+      return tasks.overview() || undefined;
     },
     // The task reports a project shares with its agents (`tasks/shared-reports.ts`), made below.
     reports: {
@@ -1453,9 +1453,13 @@ export function registerProduct(deps: ProductDeps): Product {
       },
       { unordered: true },
     ),
-    op(wire, "conversations", "setLeaderInstructions", (args) => {
+    op(wire, "conversations", "setLeaderInstructions", async (args) => {
       const instructions = args.string("instructions").trim();
       settings.set("leader.instructions", instructions);
+      const door = globalLeader();
+      if (door && !engine.busyIn(door.conversationId, door.agentId)) {
+        await sessions.releaseIdleConversation(door.conversationId);
+      }
       wire.pushNow("conversations");
       return { instructions };
     }),

@@ -359,10 +359,13 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   /** Format prompt note directly for a given host-resolved scope. */
-  promptNote(scope: SessionMemoryScope): string {
+  promptNote(
+    scope: SessionMemoryScope,
+    options?: { excludeSessionId?: string | null },
+  ): string {
     if (!this.#active) return "";
     this.sync();
-    return this.#ensureStore().formatPromptNote(scope.scopes);
+    return this.#ensureStore().formatPromptNote(scope.scopes, options);
   }
 
   test(): boolean {
