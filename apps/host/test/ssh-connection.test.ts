@@ -1085,7 +1085,23 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         () => pids.every((pid) => !living(pid)),
         "the killed host's masters to be gone",
       );
-      for (const socket of masters) expect(existsSync(socket)).toBe(false);
+      for (const socket of masters) {
+        expect(
+          ssh
+            .checks()
+            .some(
+              (args) =>
+                args.includes(socket) &&
+                args.includes("-O") &&
+                args.includes("exit"),
+            ),
+        ).toBe(true);
+        // `ssh.resume()` immediately reconnects the kept host on the same deterministic
+        // control socket path, so the path may already belong to the replacement master.
+        if (existsSync(socket)) {
+          expect(pids).not.toContain(Number(readFileSync(socket, "utf8")));
+        }
+      }
       const held = readdirSync(own(world))
         .filter((name) => name.startsWith("m-"))
         .map((socket) =>
