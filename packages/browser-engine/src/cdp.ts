@@ -210,7 +210,7 @@ export class CdpConnection {
     this.#unsubError = socket.onError((error) => {
       this.#handleDisconnect(`CDP socket error: ${error.message}`);
       try {
-        this.#socket.close(1006, "socket_error");
+        this.#socket.close();
       } catch {
         // Ignore already-closed socket
       }

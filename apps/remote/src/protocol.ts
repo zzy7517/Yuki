@@ -729,34 +729,6 @@ export type RemoteBrowserOpenParams = WirePayload<
   }
 >;
 
-/** @deprecated Use `ParamsOf<"browser.probe">` or `BrowserNodeProbeParams` directly. */
-export type RemoteBrowserProbeParams = WirePayload<BrowserNodeProbeParams>;
-/** @deprecated Use `ReplyOf<"browser.probe">` or `BrowserNodeProbeReply` directly. */
-export type RemoteBrowserProbeReply = BrowserNodeProbeReply;
-/** @deprecated Use `ReplyOf<"browser.open">` or `BrowserNodeOpenReply` directly. */
-export type RemoteBrowserOpenReply = BrowserNodeOpenReply;
-/** @deprecated Use `ParamsOf<"browser.close">` or `BrowserNodeCloseParams` directly. */
-export type RemoteBrowserCloseParams = WirePayload<BrowserNodeCloseParams>;
-/** @deprecated Use `ReplyOf<"browser.close">` or `BrowserNodeCloseReply` directly. */
-export type RemoteBrowserCloseReply = BrowserNodeCloseReply;
-/** @deprecated Use `ParamsOf<"browser.command">` or `BrowserNodeCommandParams` directly. */
-export type RemoteBrowserCommandParams = WirePayload<BrowserNodeCommandParams>;
-/** @deprecated Use `ParamsOf<"browser.streamAttach">` or `BrowserNodeStreamAttachParams` directly. */
-export type RemoteBrowserStreamAttachParams =
-  WirePayload<BrowserNodeStreamAttachParams>;
-/** @deprecated Use `ReplyOf<"browser.streamAttach">` or `BrowserNodeStreamAttachReply` directly. */
-export type RemoteBrowserStreamAttachReply = BrowserNodeStreamAttachReply;
-/** @deprecated Use `ParamsOf<"browser.streamDetach">` or `BrowserNodeStreamDetachParams` directly. */
-export type RemoteBrowserStreamDetachParams =
-  WirePayload<BrowserNodeStreamDetachParams>;
-/** @deprecated Use `ReplyOf<"browser.streamDetach">` or `BrowserNodeStreamDetachReply` directly. */
-export type RemoteBrowserStreamDetachReply = BrowserNodeStreamDetachReply;
-/** @deprecated Use `ParamsOf<"browser.streamAck">` or `BrowserNodeStreamAckParams` directly. */
-export type RemoteBrowserStreamAckParams =
-  WirePayload<BrowserNodeStreamAckParams>;
-/** @deprecated Use `ReplyOf<"browser.streamAck">` or `BrowserNodeStreamAckReply` directly. */
-export type RemoteBrowserStreamAckReply = BrowserNodeStreamAckReply;
-
 /** Daemon -> host notification emitted when a popup tab (`window.open` / `target="_blank"`) is adopted on the remote node. */
 export type RemoteBrowserOpenedNotification = WirePayload<
   BrowserNodeOpenReply & {

@@ -260,11 +260,12 @@ export function createBrowserHostCompanion(
       if (supportedModes.length === 0) {
         supportedModes.push("managed", "attach");
       }
-      const chosenDefault: BrowserBackendMode = supportedModes.includes(
-        preferredMode,
-      )
-        ? preferredMode
-        : probed.defaultMode;
+      let chosenDefault: BrowserBackendMode = supportedModes[0] ?? "attach";
+      if (supportedModes.includes(preferredMode)) {
+        chosenDefault = preferredMode;
+      } else if (supportedModes.includes(probed.defaultMode)) {
+        chosenDefault = probed.defaultMode;
+      }
       const diagnostics: BrowserDiagnostic[] = [...probed.diagnostics];
       return {
         label,

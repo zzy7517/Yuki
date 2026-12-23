@@ -25,11 +25,19 @@ test("desktop browser node starts OFF by default, registers when toggled ON, tun
   expect(logLine(app)).toContain(
     "spawn#1:env yuki-bootstrap --browser-agent --mode managed",
   );
+  expect(logLine(app)).not.toContain("--label");
   expect(logLine(app)).toContain("browserHost.register:managed:MacBook-NAT");
   expect(logLine(app)).toContain(
     "wire.subscribe:browserHost.commands.client-mac-test",
   );
   expect(app.texts().join(" ")).toContain("Chrome 136");
+
+  // Unrelated host.state() mutations must NOT respawn the companion or re-register (P0-1 regression).
+  await app.press("label:Mutate host state");
+  await app.press("label:Mutate host state");
+  await app.waitUntil(() => logLine(app).includes("host.state.mutated"));
+  expect(logLine(app)).not.toContain("spawn#2");
+  expect(app.texts().join(" ")).toContain("已注册");
 
   // Reverse command pushed from remote host tunnels into companion stdin and replies via browserHost.reply.
   await app.press("label:Send reverse cmd");

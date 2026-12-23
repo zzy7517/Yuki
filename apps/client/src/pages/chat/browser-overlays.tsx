@@ -272,7 +272,13 @@ export function BrowserSelectPopup(props: {
         }}
       >
         <SmoothScroll
-          style={{ maxHeight: selectPopupMaxHeight }}
+          style={{
+            flexShrink: 1,
+            minHeight: 0,
+            maxHeight: props.popup().multiple
+              ? selectPopupMaxHeight - 44
+              : selectPopupMaxHeight,
+          }}
           scrollbar={false}
         >
           <View style={{ paddingVertical: space[4] }}>
@@ -364,6 +370,7 @@ export function BrowserSelectPopup(props: {
           <View
             style={{
               ...row,
+              flexShrink: 0,
               justifyContent: "flex-end",
               gap: space[4],
               paddingHorizontal: space[8],

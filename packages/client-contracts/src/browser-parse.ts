@@ -893,6 +893,13 @@ export function parseBrowserInputEvent(
       if (!text.ok) {
         return text;
       }
+      if (
+        text.value !== undefined &&
+        options?.maxTextLength !== undefined &&
+        text.value.length > options.maxTextLength
+      ) {
+        return fail("clipboard text exceeds maximum length");
+      }
       return ok({
         kind: "clipboard",
         action: action.value,
@@ -973,8 +980,8 @@ export function parseBrowserCommand(
       if (!timeoutMs.ok) {
         return timeoutMs;
       }
-      if (timeoutMs.value !== undefined && timeoutMs.value < 0) {
-        return fail("navigate.timeoutMs must be non-negative");
+      if (timeoutMs.value !== undefined && timeoutMs.value <= 0) {
+        return fail("navigate.timeoutMs must be positive");
       }
       return ok({
         kind: "navigate",
@@ -1124,9 +1131,9 @@ export function parseBrowserCommand(
       if (!y.ok) {
         return y;
       }
-      let button: BrowserMouseButton | undefined = undefined;
+      let button: "left" | "middle" | "right" | undefined = undefined;
       if (raw.button !== undefined) {
-        const parsedBtn = parseBrowserMouseButton(raw.button);
+        const parsedBtn = parseBrowserClickButton(raw.button);
         if (!parsedBtn.ok) {
           return parsedBtn;
         }
@@ -1261,8 +1268,8 @@ export function parseBrowserCommand(
       if (!timeoutMs.ok) {
         return timeoutMs;
       }
-      if (timeoutMs.value !== undefined && timeoutMs.value < 0) {
-        return fail("wait.timeoutMs must be non-negative");
+      if (timeoutMs.value !== undefined && timeoutMs.value <= 0) {
+        return fail("wait.timeoutMs must be positive");
       }
       return ok({
         kind: "wait",
@@ -1971,7 +1978,7 @@ export function parseBrowserCommandResult(
         raw.width <= 0 ||
         !isFiniteNumber(raw.height) ||
         raw.height <= 0 ||
-        typeof raw.dataBase64 !== "string"
+        !fitsBase64Bytes(raw.dataBase64, 16 * 1024 * 1024)
       ) {
         return fail("invalid screenshot command result");
       }

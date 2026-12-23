@@ -283,7 +283,7 @@ interface ManagedTab {
   readonly profile: BrowserProfileView;
   readonly startedAt: number;
   readonly viewers: Map<string, ViewerRecord>;
-  readonly offTarget: () => void;
+  offTarget: () => void;
   open: boolean;
   control: BrowserControlState;
   activeAgentOps: number;
@@ -904,9 +904,13 @@ export class TaskBrowsers {
       now: this.#now,
       commandTimeoutMs: this.#clientCommandTimeoutMs,
     });
+    const commandTarget = browserHostCommandTarget(node.nodeId);
+    if (socketId !== undefined) {
+      this.#deps.wire.subscribe(socketId, commandTarget);
+    }
     return {
       nodeId: node.nodeId,
-      commandTarget: browserHostCommandTarget(node.nodeId),
+      commandTarget,
       maxFrameBytes: node.capabilities().maxFrameBytes,
       ackWindow: BROWSER_STREAM_ACK_WINDOW,
     };
@@ -1341,9 +1345,9 @@ export class TaskBrowsers {
         }),
       },
     );
-    const registered: ManagedTab = { ...tab, offTarget };
-    this.#tabs.set(registered.browserId, registered);
-    return registered;
+    tab.offTarget = offTarget;
+    this.#tabs.set(tab.browserId, tab);
+    return tab;
   }
 
   async #closeTab(

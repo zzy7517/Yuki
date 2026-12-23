@@ -185,6 +185,15 @@ function Fixture() {
     },
   });
 
+  function mutateHostState() {
+    const prev = host.state();
+    host.state.set({
+      ...prev,
+      targets: { ...prev.targets, ping: { at: Date.now() } } as never,
+    });
+    record("host.state.mutated");
+  }
+
   function sendReverseCommand() {
     if (!registeredNodeId) return;
     const target = browserHostCommandTarget(registeredNodeId);
@@ -217,6 +226,7 @@ function Fixture() {
               }}
             >
               <Button label="Send reverse cmd" onPress={sendReverseCommand} />
+              <Button label="Mutate host state" onPress={mutateHostState} />
               <Text testID="bridge-log">{`Log: ${log().join(" | ")}`}</Text>
               <DesktopBrowserNodeCard phone={false} />
             </View>

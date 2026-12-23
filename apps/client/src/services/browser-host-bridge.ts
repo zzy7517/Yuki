@@ -35,10 +35,13 @@ import { packagedBrowserAgentCommand } from "../../packaged-host-bootstrap";
 import { uiText } from "../i18n";
 import { isFlatpak } from "./flatpak";
 import type { useHost } from "./host";
+import { hostIdentity } from "./host-storage-key";
 import { logProblem, problemText } from "./problem-text";
 import { readStored } from "./stored";
 
 const STORAGE_KEY = "yuki.desktopBrowserNode";
+const DEFAULT_HOST_KEY = "__default__";
+const DROP_ACK_CMD_PREFIX = "__bridge_drop_ack_";
 const DEFAULT_ATTACH_PORT = 9222;
 const SHUTDOWN_KILL_GRACE_MS = 1_500;
 const STARTUP_TIMEOUT_MS = 20_000;
@@ -56,6 +59,13 @@ export interface DesktopBrowserNodeConfig {
   readonly label: string;
 }
 
+interface PersistedDesktopBrowserNodeState {
+  readonly enabledHosts: readonly string[];
+  readonly mode: BrowserBackendMode;
+  readonly attachPort: number;
+  readonly label: string;
+}
+
 export interface BrowserHostBridgeOptions {
   readonly canRun?: boolean;
   readonly command?: () => DesktopHostCommand | undefined;
@@ -68,8 +78,8 @@ export interface BrowserHostBridgeOptions {
   readonly saveStored?: (raw: string) => Promise<void>;
 }
 
-const DEFAULT_CONFIG: DesktopBrowserNodeConfig = {
-  enabled: false,
+const DEFAULT_PERSISTED_STATE: PersistedDesktopBrowserNodeState = {
+  enabledHosts: [],
   mode: "managed",
   attachPort: DEFAULT_ATTACH_PORT,
   label: "",
@@ -79,14 +89,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function parseDesktopBrowserNodeConfig(
+function parsePersistedDesktopBrowserNodeState(
   raw: string | null | undefined,
-): DesktopBrowserNodeConfig {
-  if (!raw) return DEFAULT_CONFIG;
+): PersistedDesktopBrowserNodeState {
+  if (!raw) return DEFAULT_PERSISTED_STATE;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return DEFAULT_CONFIG;
-    const enabled = parsed.enabled === true;
+    if (!isRecord(parsed)) return DEFAULT_PERSISTED_STATE;
+    const enabledHosts = Array.isArray(parsed.enabledHosts)
+      ? [
+          ...new Set(
+            parsed.enabledHosts.filter(
+              (item): item is string =>
+                typeof item === "string" && item.trim().length > 0,
+            ),
+          ),
+        ]
+      : parsed.enabled === true
+        ? [DEFAULT_HOST_KEY]
+        : [];
     const mode: BrowserBackendMode =
       parsed.mode === "attach" ? "attach" : "managed";
     const rawPort =
@@ -98,10 +119,23 @@ export function parseDesktopBrowserNodeConfig(
       : DEFAULT_ATTACH_PORT;
     const label =
       typeof parsed.label === "string" ? parsed.label.trim().slice(0, 64) : "";
-    return { enabled, mode, attachPort, label };
+    return { enabledHosts, mode, attachPort, label };
   } catch {
-    return DEFAULT_CONFIG;
+    return DEFAULT_PERSISTED_STATE;
   }
+}
+
+export function parseDesktopBrowserNodeConfig(
+  raw: string | null | undefined,
+  hostKey = DEFAULT_HOST_KEY,
+): DesktopBrowserNodeConfig {
+  const persisted = parsePersistedDesktopBrowserNodeState(raw);
+  return {
+    enabled: persisted.enabledHosts.includes(hostKey),
+    mode: persisted.mode,
+    attachPort: persisted.attachPort,
+    label: persisted.label,
+  };
 }
 
 type CompanionFrame =
@@ -173,7 +207,9 @@ export function createBrowserHostBridge(
   host: Pick<
     ReturnType<typeof useHost>,
     "state" | "can" | "call" | "onEvent" | "subscriptionWire"
-  >,
+  > & {
+    address?: ReturnType<typeof useHost>["address"];
+  },
   options: BrowserHostBridgeOptions = {},
 ) {
   const isDesktop = ["macos", "linux", "windows"].includes(platform.os);
@@ -185,13 +221,27 @@ export function createBrowserHostBridge(
     options.saveStored ??
     ((raw: string) => Storage.setItem(STORAGE_KEY, raw).catch(() => {}));
 
-  const config = signal<DesktopBrowserNodeConfig>(DEFAULT_CONFIG);
+  const persisted = signal<PersistedDesktopBrowserNodeState>(
+    DEFAULT_PERSISTED_STATE,
+  );
   const status = signal<DesktopBrowserNodeStatus>("off");
   const nodeId = signal<string | undefined>(undefined);
   const browserVersion = signal<string | undefined>(undefined);
   const diagnostics = signal<readonly BrowserDiagnostic[]>([]);
   const error = signal("");
   const revision = signal(0);
+
+  const currentHostKey = () =>
+    hostIdentity(host.address?.()) ?? DEFAULT_HOST_KEY;
+  const config = (): DesktopBrowserNodeConfig => {
+    const state = persisted();
+    return {
+      enabled: state.enabledHosts.includes(currentHostKey()),
+      mode: state.mode,
+      attachPort: state.attachPort,
+      label: state.label,
+    };
+  };
 
   let disposed = false;
   let sessionSeq = 0;
@@ -201,11 +251,13 @@ export function createBrowserHostBridge(
   let offTargetSub: (() => void) | undefined;
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
   let hydrated = false;
+  let lastSessionKey: string | null = null;
+  let lastWire: ReturnType<typeof host.subscriptionWire> = undefined;
 
   const canEnable = () => canRun && host.can("browserHost.register");
 
-  function persist(next: DesktopBrowserNodeConfig) {
-    config.set(next);
+  function saveState(next: PersistedDesktopBrowserNodeState) {
+    persisted.set(next);
     void saveStored(JSON.stringify(next));
   }
 
@@ -291,7 +343,6 @@ export function createBrowserHostBridge(
       ...(cfg.mode === "attach"
         ? ["--attach-port", String(cfg.attachPort)]
         : []),
-      ...(cfg.label ? ["--label", cfg.label] : []),
     ];
 
     status.set("starting");
@@ -328,6 +379,7 @@ export function createBrowserHostBridge(
       if (disposed || mine !== sessionSeq) return;
       const wasActive = activeChild === child;
       if (!wasActive) return;
+      activeChild = undefined;
       stopSession(true);
       status.set("error");
       error.set(
@@ -422,6 +474,9 @@ export function createBrowserHostBridge(
       if (!currentNodeId) return;
 
       if (frame.type === "result") {
+        if (frame.commandId.startsWith(DROP_ACK_CMD_PREFIX)) {
+          return;
+        }
         const reply: BrowserHostArgs["reply"] = frame.ok
           ? {
               kind: "result",
@@ -442,24 +497,57 @@ export function createBrowserHostBridge(
       }
 
       if (frame.type === "event") {
+        const sendCompensatingAck = () => {
+          if (
+            disposed ||
+            mine !== sessionSeq ||
+            activeChild !== child ||
+            frame.event.kind !== "frame"
+          ) {
+            return;
+          }
+          try {
+            child.write(
+              `${JSON.stringify({
+                type: "command",
+                commandId: `${DROP_ACK_CMD_PREFIX}${frame.event.seq}`,
+                command: {
+                  kind: "streamAck",
+                  browserId: frame.event.browserId,
+                  viewerId: frame.event.viewerId,
+                  seq: frame.event.seq,
+                },
+              })}\n`,
+            );
+          } catch {
+            // Companion process exited; exit handler will surface error.
+          }
+        };
         void host
           .call("browserHost", "reply", {
             kind: "event",
             nodeId: currentNodeId,
             event: frame.event,
           })
-          .catch(() => {});
+          .then((res) => {
+            if (!res.accepted) {
+              sendCompensatingAck();
+            }
+          })
+          .catch(() => {
+            sendCompensatingAck();
+          });
       }
     });
   }
 
-  // Hydrate persisted preference once; remains OFF unless user previously opted in.
+  // Hydrate persisted preference once; remains OFF unless user previously opted in for this host.
   if (canRun) {
     void loadStored()
       .then((raw) => {
         if (disposed || hydrated) return;
         hydrated = true;
-        config.set(parseDesktopBrowserNodeConfig(raw));
+        persisted.set(parsePersistedDesktopBrowserNodeState(raw));
       })
       .catch(() => {
         hydrated = true;
@@ -467,42 +555,66 @@ export function createBrowserHostBridge(
   }
 
   // Synchronize companion & host registration with explicit toggle, host status, wire epoch, and config.
+  // Deduplicates on the effective session key so unrelated `host.state()` updates never restart the companion.
   effect(() => {
+    const hostKey = currentHostKey();
     const cfg = config();
     const online = host.state().status === "open";
     const supported = canEnable();
     // Subscribe to wire instance changes so reconnects re-register cleanly.
     const wire = host.subscriptionWire();
-    void revision();
+    const rev = revision();
 
     if (!canRun || !cfg.enabled) {
-      untracked(() => {
-        stopSession(true);
-        status.set("off");
-        error.set("");
-        diagnostics.set([]);
-      });
+      if (lastSessionKey !== null || lastWire !== undefined) {
+        lastSessionKey = null;
+        lastWire = undefined;
+        untracked(() => {
+          stopSession(true);
+          status.set("off");
+          error.set("");
+          diagnostics.set([]);
+        });
+      }
       return;
     }
     if (!online || !supported || !wire) {
-      untracked(() => {
-        stopSession(false);
-        status.set("off");
-      });
+      if (lastSessionKey !== null || lastWire !== undefined) {
+        lastSessionKey = null;
+        lastWire = undefined;
+        untracked(() => {
+          stopSession(false);
+          status.set("off");
+        });
+      }
       return;
     }
+    const nextKey = JSON.stringify([
+      hostKey,
+      cfg.mode,
+      cfg.mode === "attach" ? cfg.attachPort : 0,
+      cfg.label,
+      rev,
+    ]);
+    if (nextKey === lastSessionKey && wire === lastWire) {
+      return;
+    }
+    lastSessionKey = nextKey;
+    lastWire = wire;
     untracked(() => startSession(cfg));
   });
 
   cleanup(() => {
     disposed = true;
+    lastSessionKey = null;
+    lastWire = undefined;
     stopSession(true, true);
   });
 
   return {
     canRun,
     canEnable,
-    config: () => config(),
+    config,
     enabled: () => config().enabled,
     mode: () => config().mode,
     attachPort: () => config().attachPort,
@@ -514,7 +626,15 @@ export function createBrowserHostBridge(
     error: () => error(),
     setEnabled(enabled: boolean) {
       hydrated = true;
-      persist({ ...untracked(config), enabled });
+      const prev = untracked(persisted);
+      const hostKey = untracked(currentHostKey);
+      const nextHosts = enabled
+        ? [...new Set([...prev.enabledHosts, hostKey])]
+        : prev.enabledHosts.filter((item) => item !== hostKey);
+      saveState({
+        ...prev,
+        enabledHosts: nextHosts,
+      });
     },
     updateConfig(
       patch: Partial<
@@ -522,7 +642,7 @@ export function createBrowserHostBridge(
       >,
     ) {
       hydrated = true;
-      const prev = untracked(config);
+      const prev = untracked(persisted);
       const nextPort =
         patch.attachPort !== undefined && isValidLoopbackPort(patch.attachPort)
           ? patch.attachPort
@@ -531,8 +651,8 @@ export function createBrowserHostBridge(
         patch.label !== undefined
           ? patch.label.trim().slice(0, 64)
           : prev.label;
-      persist({
-        enabled: prev.enabled,
+      saveState({
+        enabledHosts: prev.enabledHosts,
         mode: patch.mode ?? prev.mode,
         attachPort: nextPort,
         label: nextLabel,

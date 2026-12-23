@@ -275,6 +275,7 @@ export class BrowserTab {
     maxItems: MAX_OPENED_TAB_HISTORY,
   });
   readonly #refMap = new Map<string, SnapshotRefEntry>();
+  readonly #frameIds = new Set<string>();
   readonly #unsubscribers: (() => void)[] = [];
   readonly #activeWaitCancels = new Set<() => void>();
   readonly #activeLoadCancels = new Set<() => void>();
@@ -351,11 +352,14 @@ export class BrowserTab {
     try {
       const frameTree = await this.#session.send("Page.getFrameTree");
       const rootTree = readRecord(frameTree, "frameTree");
-      const frame =
-        rootTree !== undefined ? readRecord(rootTree, "frame") : undefined;
-      const frameId = frame !== undefined ? readString(frame, "id") : undefined;
-      if (frameId !== undefined) {
-        this.#mainFrameId = frameId;
+      if (rootTree !== undefined) {
+        const frame = readRecord(rootTree, "frame");
+        const frameId =
+          frame !== undefined ? readString(frame, "id") : undefined;
+        if (frameId !== undefined) {
+          this.#mainFrameId = frameId;
+        }
+        this.#recordFrameTree(rootTree);
       }
     } catch {
       // Optional on minimal mock CDP servers
@@ -413,6 +417,10 @@ export class BrowserTab {
 
   public mainFrameId(): string | undefined {
     return this.#mainFrameId;
+  }
+
+  public ownsFrame(frameId: string): boolean {
+    return this.#mainFrameId === frameId || this.#frameIds.has(frameId);
   }
 
   public allowedUploadRoots(): readonly string[] {
@@ -1711,6 +1719,9 @@ export class BrowserTab {
           };
         }`,
       });
+      if (this.isDisposed()) {
+        return;
+      }
       const detailObj = readRecord(details, "result");
       const value =
         detailObj !== undefined ? readRecord(detailObj, "value") : undefined;
@@ -1774,6 +1785,22 @@ export class BrowserTab {
     }
   }
 
+  #recordFrameTree(node: Record<string, unknown>): void {
+    const frame = readRecord(node, "frame");
+    const frameId = frame !== undefined ? readString(frame, "id") : undefined;
+    if (frameId !== undefined) {
+      this.#frameIds.add(frameId);
+    }
+    const children = readArray(node, "childFrames");
+    if (children !== undefined) {
+      for (const child of children) {
+        if (isRecord(child)) {
+          this.#recordFrameTree(child);
+        }
+      }
+    }
+  }
+
   #bindCdpEvents(): void {
     // Non-blocking JavaScript dialog handler: runs out-of-band via `sendBypass`
     // so alert/confirm/prompt/beforeunload never deadlocks the serialized command queue.
@@ -1824,16 +1851,37 @@ export class BrowserTab {
     );
 
     this.#unsubscribers.push(
+      this.#session.onEvent("Page.frameAttached", (params) => {
+        const frameId = readString(params, "frameId");
+        if (frameId !== undefined) {
+          this.#frameIds.add(frameId);
+        }
+      }),
+    );
+
+    this.#unsubscribers.push(
+      this.#session.onEvent("Page.frameDetached", (params) => {
+        const frameId = readString(params, "frameId");
+        if (frameId !== undefined && frameId !== this.#mainFrameId) {
+          this.#frameIds.delete(frameId);
+        }
+      }),
+    );
+
+    this.#unsubscribers.push(
       this.#session.onEvent("Page.frameNavigated", (params) => {
         const frame = readRecord(params, "frame");
         if (frame === undefined) {
           return;
         }
+        const frameId = readString(frame, "id");
+        if (frameId !== undefined) {
+          this.#frameIds.add(frameId);
+        }
         // Only track top-level frame URL changes.
         if (readString(frame, "parentId") !== undefined) {
           return;
         }
-        const frameId = readString(frame, "id");
         if (frameId !== undefined) {
           this.#mainFrameId = frameId;
         }

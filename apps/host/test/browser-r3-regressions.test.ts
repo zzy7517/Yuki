@@ -346,7 +346,8 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
       10,
     );
 
-    // Socket 99 spies on commandTarget while Socket 10 is NOT subscribed -> MUST refuse and NEVER leak to 99!
+    // Socket 99 spies on commandTarget while Socket 10 unsubscribes -> MUST refuse and NEVER leak to 99!
+    wire.unsubscribe(10, reg.commandTarget);
     wire.subscribe(99, reg.commandTarget);
     await expect(
       browsers.open("task-a", undefined, { node: "client-hijack" }),
@@ -709,5 +710,140 @@ describe("R3 Host embedded browser P0/P1 regressions", () => {
     expect(detachCalls).toContain("viewer-drop-midflight");
     const afterDrop = await browsers.list("task-a", undefined);
     expect(afterDrop.browsers[0]?.viewerCount).toBe(0);
+  });
+
+  it("P1-1 + P1-6: wire.snapshot reflects live tab state mutations and registerClientHost pre-subscribes owner socket", async () => {
+    const wire = createWire();
+    const sentFrames: {
+      readonly socketId?: number;
+      readonly target?: string;
+      readonly frame: unknown;
+    }[] = [];
+    wire.attachSink((addressed) => {
+      sentFrames.push({
+        ...(addressed.socketId !== undefined
+          ? { socketId: addressed.socketId }
+          : {}),
+        ...(addressed.target !== undefined ? { target: addressed.target } : {}),
+        frame: addressed.frame,
+      });
+    });
+
+    const dataDir = mkdtempSync(join(tmpdir(), "yuki-r4-host-"));
+    const browsers = new TaskBrowsers({
+      wire,
+      workspace: {
+        where: async (owner): Promise<BrowserWorkspaceBinding> => ({
+          scope: ownerScope(owner),
+          path: dataDir,
+          machineId: "primary-1",
+          local: true,
+        }),
+      },
+      primary: { id: "primary-1", name: "Primary" },
+      dataDir,
+      warn: () => {},
+      timer: false,
+    });
+    cleanups.push(async () => {
+      await browsers.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    // Register a reverse client browser node on socket 42 WITHOUT calling wire.subscribe first (P1-6).
+    const registered = browsers.registerClientHost(
+      {
+        nodeId: "client-presub-test",
+        label: "MacBook Pro",
+        platform: "darwin",
+        arch: "arm64",
+        defaultMode: "managed",
+        supportedModes: ["managed"],
+        capabilities: {
+          managed: true,
+          attach: false,
+          headless: true,
+          persistentProfiles: true,
+          maxTabs: 8,
+          maxFrameBytes: BROWSER_MAX_FRAME_BYTES,
+        },
+      },
+      42,
+    );
+
+    // Immediately dispatch a reverse `open` on this node; owner socket 42 receives the command frame!
+    const openPromise = browsers.open("task-snap", undefined, {
+      node: registered.nodeId,
+      url: "https://initial.test",
+    });
+    await tick(10);
+    const cmdFrame = sentFrames.find(
+      (entry) =>
+        entry.socketId === 42 &&
+        entry.target === registered.commandTarget &&
+        typeof entry.frame === "object" &&
+        entry.frame !== null &&
+        "type" in entry.frame &&
+        (entry.frame as { type?: unknown }).type === "event" &&
+        (entry.frame as { name?: unknown }).name === "command",
+    );
+    expect(cmdFrame).toBeDefined();
+    const cmdData = (
+      cmdFrame?.frame as {
+        data?: { commandId?: string };
+      }
+    )?.data;
+    expect(typeof cmdData?.commandId).toBe("string");
+
+    browsers.handleClientHostReply(
+      {
+        kind: "result",
+        nodeId: registered.nodeId,
+        commandId: cmdData?.commandId ?? "",
+        ok: true,
+        result: {
+          kind: "open",
+          browserId: "tab-live-snap",
+          mode: "managed",
+          profile: { kind: "named", name: "default" },
+          state: {
+            ...makeState("tab-live-snap"),
+            url: "https://initial.test",
+            title: "Initial",
+          },
+          startedAt: Date.now(),
+        },
+      },
+      42,
+    );
+    const opened = await openPromise;
+    expect(opened.browser.browserId).toBe("tab-live-snap");
+
+    // Push a state event updating URL/title/secretTaint via client host reply and check wire.snapshot (P1-1).
+    browsers.handleClientHostReply(
+      {
+        kind: "event",
+        nodeId: registered.nodeId,
+        event: {
+          kind: "state",
+          state: {
+            ...makeState("tab-live-snap", { control: "secretTaint" }),
+            url: "https://updated.test/vault",
+            title: "Vault",
+          },
+        },
+      },
+      42,
+    );
+
+    const snapshot = wire.snapshot(browserEventTarget("tab-live-snap"));
+    expect(snapshot).toBeDefined();
+    const stateSection = snapshot?.sections.state as
+      | BrowserTabState
+      | undefined;
+    expect(stateSection?.url).toBe("https://updated.test/vault");
+    expect(stateSection?.title).toBe("Vault");
+    expect(stateSection?.control).toBe("secretTaint");
+    expect(stateSection?.secretTaint).toBe(true);
   });
 });

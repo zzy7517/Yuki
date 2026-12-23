@@ -585,13 +585,13 @@ export function createSshBrowserNode(
       params?: BrowserNodeProbeParams,
     ): Promise<BrowserNodeProbeReply> {
       requireOnline();
-      const reply = await client.request("browser.probe", params ?? {}, 15_000);
+      const reply = await client.request("browser.probe", params ?? {});
       lastProbe = reply;
       return reply;
     },
     async open(params: BrowserNodeOpenInput): Promise<BrowserNodeOpenReply> {
       requireOnline();
-      const reply = await client.request("browser.open", params, 30_000);
+      const reply = await client.request("browser.open", params);
       tabs.add(reply.browserId);
       return reply;
     },
@@ -602,33 +602,25 @@ export function createSshBrowserNode(
       if (!client.isOnline()) {
         return { closed: false };
       }
-      const reply = await client.request("browser.close", params, 15_000);
+      const reply = await client.request("browser.close", params);
       return reply;
     },
     async command(
       params: BrowserNodeCommandParams & { readonly workspaceRoot?: string },
     ): Promise<BrowserCommandResult> {
       requireOnline();
-      const reply = await client.request(
-        "browser.command",
-        {
-          browserId: params.browserId,
-          command: params.command,
-          actor: params.actor,
-        },
-        60_000,
-      );
+      const reply = await client.request("browser.command", {
+        browserId: params.browserId,
+        command: params.command,
+        actor: params.actor,
+      });
       return reply;
     },
     async streamAttach(
       params: BrowserNodeStreamAttachParams,
     ): Promise<BrowserNodeStreamAttachReply> {
       requireOnline();
-      const reply = await client.request(
-        "browser.streamAttach",
-        params,
-        15_000,
-      );
+      const reply = await client.request("browser.streamAttach", params);
       return reply;
     },
     async streamDetach(
@@ -637,18 +629,14 @@ export function createSshBrowserNode(
       if (!client.isOnline()) {
         return { detached: false };
       }
-      const reply = await client.request(
-        "browser.streamDetach",
-        params,
-        15_000,
-      );
+      const reply = await client.request("browser.streamDetach", params);
       return reply;
     },
     async streamAck(
       params: BrowserNodeStreamAckParams,
     ): Promise<BrowserNodeStreamAckReply> {
       requireOnline();
-      const reply = await client.request("browser.streamAck", params, 10_000);
+      const reply = await client.request("browser.streamAck", params);
       return reply;
     },
     dispose(): void {

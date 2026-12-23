@@ -353,7 +353,6 @@ interface ViewerRecord {
   readonly viewerId: string;
   readonly ownerId: string | number | undefined;
   readonly maxFrameBytes: number;
-  viewport: BrowserViewport;
   lastSentSeq: number;
   awaitingAckSeq: number | null;
   deferredFrame: ScreencastFrame | null;
@@ -378,8 +377,28 @@ interface TrackedTab {
   readonly workspaceRoot: string | undefined;
   readonly startedAt: number;
   readonly viewers: Map<string, ViewerRecord>;
-  viewport: BrowserViewport;
   pendingCloseReason: BrowserCloseReason | null;
+}
+
+function viewportOf(tracked: TrackedTab): BrowserViewport {
+  try {
+    return tracked.engineEntry.engine
+      .getTab(tracked.browserId)
+      .currentViewport();
+  } catch {
+    return BROWSER_DEFAULT_VIEWPORT;
+  }
+}
+
+async function closeTabQuietly(
+  engine: BrowserEngine,
+  tabId: string,
+): Promise<void> {
+  try {
+    await engine.closeTab(tabId);
+  } catch {
+    // Ignore concurrent close error
+  }
 }
 
 function modifierBitmask(modifiers: BrowserInputModifiers | undefined): number {
@@ -645,7 +664,7 @@ export function createBrowserNodeRunner(
   };
 
   const emitStateForTracked = (tracked: TrackedTab, info: TabInfo): void => {
-    const state = toBrowserTabState(info, tracked.viewport, now());
+    const state = toBrowserTabState(info, viewportOf(tracked), now());
     options.onState({ browserId: tracked.browserId, state });
   };
 
@@ -657,8 +676,36 @@ export function createBrowserNodeRunner(
         if (event.isPopup === false || tabs.has(event.tab.tabId)) {
           return;
         }
+        const scopeTabs = [...tabs.values()].filter(
+          (t) => t.scope === event.tab.scope,
+        );
+        const evictPopupRoom = (
+          candidates: readonly TrackedTab[],
+        ): TrackedTab | null => {
+          const victim = pickEvictionVictim(candidates);
+          if (victim === null) {
+            return null;
+          }
+          victim.pendingCloseReason = "evicted_lru";
+          tabs.delete(victim.browserId);
+          void closeTabQuietly(victim.engineEntry.engine, victim.browserId);
+          return victim;
+        };
+        if (
+          scopeTabs.length >= maxTabsPerScope &&
+          evictPopupRoom(scopeTabs) === null
+        ) {
+          void closeTabQuietly(entry.engine, event.tab.tabId);
+          return;
+        }
+        if (
+          tabs.size >= maxTotalTabs &&
+          evictPopupRoom([...tabs.values()]) === null
+        ) {
+          void closeTabQuietly(entry.engine, event.tab.tabId);
+          return;
+        }
         const profile = derivePopupProfile(event.tab.contextKey, entry);
-        const viewport = BROWSER_DEFAULT_VIEWPORT;
         const startedAt = now();
         const tracked: TrackedTab = {
           browserId: event.tab.tabId,
@@ -669,12 +716,15 @@ export function createBrowserNodeRunner(
           workspaceRoot: undefined,
           startedAt,
           viewers: new Map(),
-          viewport,
           pendingCloseReason: null,
         };
         tabs.set(tracked.browserId, tracked);
         entry.lastActiveAt = startedAt;
-        const state = toBrowserTabState(event.tab, viewport, startedAt);
+        const state = toBrowserTabState(
+          event.tab,
+          viewportOf(tracked),
+          startedAt,
+        );
         options.onPopupOpened?.({
           browserId: tracked.browserId,
           scope: tracked.scope,
@@ -968,7 +1018,6 @@ export function createBrowserNodeRunner(
   };
 
   const executeInputEvent = async (
-    tracked: TrackedTab,
     tab: BrowserTab,
     event: BrowserInputEvent,
   ): Promise<BrowserCommandResult> => {
@@ -982,14 +1031,18 @@ export function createBrowserNodeRunner(
                 : await tab.forward({ actor: "human" });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(nav.effects),
             };
           }
           const info = tab.info();
           return {
             kind: "action",
-            state: toBrowserTabState(info, tracked.viewport, now()),
+            state: toBrowserTabState(info, tab.currentViewport(), now()),
             effects: emptyEffects(info.url, info.title),
           };
         }
@@ -1007,7 +1060,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
         };
       }
@@ -1023,7 +1076,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
         };
       }
@@ -1046,7 +1099,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
         };
       }
@@ -1058,7 +1111,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
         };
       }
@@ -1070,7 +1123,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
           ...(clipboardText !== undefined ? { clipboardText } : {}),
         };
@@ -1080,7 +1133,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
         };
       }
@@ -1088,7 +1141,7 @@ export function createBrowserNodeRunner(
         const info = tab.info();
         return {
           kind: "action",
-          state: toBrowserTabState(info, tracked.viewport, now()),
+          state: toBrowserTabState(info, tab.currentViewport(), now()),
           effects: emptyEffects(info.url, info.title),
         };
       }
@@ -1196,8 +1249,9 @@ export function createBrowserNodeRunner(
         supportedModes.push("attach");
       }
       const available = managedAvailable || attachReachable;
-      const defaultMode: BrowserBackendMode =
-        !managedAvailable && attachReachable ? "attach" : "managed";
+      const defaultMode: BrowserBackendMode = managedAvailable
+        ? "managed"
+        : (supportedModes[0] ?? "attach");
       const browserVersion =
         sanitizeVersionDisplay(doctor.version) ?? attachVersion;
 
@@ -1316,6 +1370,23 @@ export function createBrowserNodeRunner(
             : {}),
         });
 
+        if (isDisposed()) {
+          await closeTabQuietly(entry.engine, tabInfo.tabId);
+          throw new BrowserNodeRunnerError(
+            "browser_unavailable",
+            "BrowserNodeRunner has been disposed.",
+          );
+        }
+        let openedTab: BrowserTab | null = null;
+        try {
+          openedTab = entry.engine.getTab(tabInfo.tabId);
+        } catch {
+          throw new BrowserNodeRunnerError(
+            "browser_unavailable",
+            `Browser tab "${tabInfo.tabId}" closed before open completed.`,
+          );
+        }
+
         const startedAt = now();
         entry.lastActiveAt = startedAt;
         const tracked: TrackedTab = {
@@ -1327,12 +1398,15 @@ export function createBrowserNodeRunner(
           workspaceRoot,
           startedAt,
           viewers: new Map(),
-          viewport,
           pendingCloseReason: null,
         };
         tabs.set(tracked.browserId, tracked);
 
-        const state = toBrowserTabState(tabInfo, viewport, startedAt);
+        const state = toBrowserTabState(
+          tabInfo,
+          openedTab.currentViewport(),
+          startedAt,
+        );
         return {
           browserId: tracked.browserId,
           mode,
@@ -1400,7 +1474,11 @@ export function createBrowserNodeRunner(
             });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1408,7 +1486,11 @@ export function createBrowserNodeRunner(
             const res = await tab.back({ actor });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1416,7 +1498,11 @@ export function createBrowserNodeRunner(
             const res = await tab.forward({ actor });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1429,7 +1515,11 @@ export function createBrowserNodeRunner(
             });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1437,7 +1527,11 @@ export function createBrowserNodeRunner(
             const res = await tab.stop({ actor });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1583,7 +1677,11 @@ export function createBrowserNodeRunner(
             });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1591,7 +1689,11 @@ export function createBrowserNodeRunner(
             const res = await tab.fill(cmd.ref, cmd.value, { actor });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1607,7 +1709,11 @@ export function createBrowserNodeRunner(
             }
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects,
             };
           }
@@ -1618,7 +1724,11 @@ export function createBrowserNodeRunner(
             });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1626,7 +1736,11 @@ export function createBrowserNodeRunner(
             const res = await tab.select(cmd.ref, cmd.values, { actor });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1639,7 +1753,11 @@ export function createBrowserNodeRunner(
             });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1675,7 +1793,11 @@ export function createBrowserNodeRunner(
             });
             return {
               kind: "action",
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1702,7 +1824,11 @@ export function createBrowserNodeRunner(
             return {
               kind: "wait",
               matched: true,
-              state: toBrowserTabState(tab.info(), tracked.viewport, now()),
+              state: toBrowserTabState(
+                tab.info(),
+                tab.currentViewport(),
+                now(),
+              ),
               effects: toContractEffects(res.effects),
             };
           }
@@ -1723,9 +1849,21 @@ export function createBrowserNodeRunner(
             return { kind: "evaluate", value: res.value };
           }
           case "input": {
-            return await executeInputEvent(tracked, tab, cmd.event);
+            if (actor !== "human") {
+              throw new BrowserNodeRunnerError(
+                "browser_policy_denied",
+                "Direct browser input events require a human actor.",
+              );
+            }
+            return await executeInputEvent(tab, cmd.event);
           }
           case "control": {
+            if (actor !== "human") {
+              throw new BrowserNodeRunnerError(
+                "browser_policy_denied",
+                "Browser takeover and secretTaint controls require a human actor.",
+              );
+            }
             const action = cmd.action;
             switch (action.kind) {
               case "takeover": {
@@ -1756,30 +1894,54 @@ export function createBrowserNodeRunner(
             const info = tab.info();
             return {
               kind: "action",
-              state: toBrowserTabState(info, tracked.viewport, now()),
+              state: toBrowserTabState(info, tab.currentViewport(), now()),
               effects: emptyEffects(info.url, info.title),
             };
           }
           case "setViewport": {
+            if (actor === "agent") {
+              if (tab.secretTaint()) {
+                throw new BrowserNodeRunnerError(
+                  "browser_policy_denied",
+                  "Agent cannot change viewport while secret taint is active.",
+                );
+              }
+              if (tab.controller() === "human") {
+                throw new BrowserNodeRunnerError(
+                  "browser_control_conflict",
+                  "Agent cannot change viewport while human is in control.",
+                );
+              }
+            }
             if (!fitsBrowserViewport(cmd.viewport)) {
               throw new BrowserNodeRunnerError(
                 "bad_request",
                 "Viewport dimensions or dpr exceed allowed bounds.",
               );
             }
-            tracked.viewport = cmd.viewport;
-            for (const viewer of tracked.viewers.values()) {
-              viewer.viewport = cmd.viewport;
-            }
             await tab.setViewport(cmd.viewport);
             const info = tab.info();
             return {
               kind: "action",
-              state: toBrowserTabState(info, tracked.viewport, now()),
+              state: toBrowserTabState(info, tab.currentViewport(), now()),
               effects: emptyEffects(info.url, info.title),
             };
           }
           case "readDownload": {
+            if (actor === "agent") {
+              if (tab.secretTaint()) {
+                throw new BrowserNodeRunnerError(
+                  "browser_policy_denied",
+                  "Agent cannot read downloads while secret taint is active.",
+                );
+              }
+              if (tab.controller() === "human") {
+                throw new BrowserNodeRunnerError(
+                  "browser_control_conflict",
+                  "Agent cannot read downloads while human is in control.",
+                );
+              }
+            }
             const clampedMax = Math.max(
               1,
               Math.min(BROWSER_DOWNLOAD_CHUNK_BYTES, Math.floor(cmd.maxBytes)),
@@ -1789,6 +1951,7 @@ export function createBrowserNodeRunner(
               cmd.offset,
               clampedMax,
               cmd.discardOnEof === true,
+              { expectedTabId: tracked.browserId, actor },
             );
             return {
               kind: "downloadChunk",
@@ -1799,11 +1962,27 @@ export function createBrowserNodeRunner(
             };
           }
           case "discardDownload": {
-            await tracked.engineEntry.engine.discardDownload(cmd.downloadId);
+            if (actor === "agent") {
+              if (tab.secretTaint()) {
+                throw new BrowserNodeRunnerError(
+                  "browser_policy_denied",
+                  "Agent cannot discard downloads while secret taint is active.",
+                );
+              }
+              if (tab.controller() === "human") {
+                throw new BrowserNodeRunnerError(
+                  "browser_control_conflict",
+                  "Agent cannot discard downloads while human is in control.",
+                );
+              }
+            }
+            await tracked.engineEntry.engine.discardDownload(cmd.downloadId, {
+              expectedTabId: tracked.browserId,
+            });
             const info = tab.info();
             return {
               kind: "action",
-              state: toBrowserTabState(info, tracked.viewport, now()),
+              state: toBrowserTabState(info, tab.currentViewport(), now()),
               effects: emptyEffects(info.url, info.title),
             };
           }
@@ -1853,13 +2032,11 @@ export function createBrowserNodeRunner(
         viewerId: params.viewerId,
         ownerId: params.ownerId,
         maxFrameBytes,
-        viewport: params.viewport,
         lastSentSeq: 0,
         awaitingAckSeq: null,
         deferredFrame: null,
       };
       tracked.viewers.set(params.viewerId, viewer);
-      tracked.viewport = params.viewport;
       tracked.engineEntry.lastActiveAt = now();
       unattendedSince = null;
 
@@ -1878,12 +2055,14 @@ export function createBrowserNodeRunner(
       }
 
       // If viewer was detached (e.g. client disconnected) while attachScreencast was in flight,
-      // immediately stop screencast for it so no background encoder leaks.
+      // stop screencast only when no newer attach replaced this viewerId.
       if (tracked.viewers.get(params.viewerId) !== viewer) {
-        try {
-          await tab.detachScreencast(params.viewerId);
-        } catch {
-          // Ignore detach race
+        if (!tracked.viewers.has(params.viewerId)) {
+          try {
+            await tab.detachScreencast(params.viewerId);
+          } catch {
+            // Ignore detach race
+          }
         }
         throw new BrowserNodeRunnerError(
           "browser_unavailable",
@@ -1891,7 +2070,7 @@ export function createBrowserNodeRunner(
         );
       }
 
-      const state = toBrowserTabState(tab.info(), tracked.viewport, now());
+      const state = toBrowserTabState(tab.info(), tab.currentViewport(), now());
       return {
         state,
         lastSeq: viewer.lastSentSeq,

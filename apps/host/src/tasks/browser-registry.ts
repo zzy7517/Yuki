@@ -22,7 +22,7 @@ export type BrowserWorkspaceBinding = Pick<
   "scope" | "path" | "machineId" | "local"
 >;
 
-const CLIENT_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const CLIENT_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 
 export class BrowserNodeRegistry {
   readonly #nodes = new Map<string, BrowserNodeAdapter>();

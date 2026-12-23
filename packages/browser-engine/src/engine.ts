@@ -61,9 +61,11 @@ interface TrackedDownloadRecord {
   readonly filename: string;
   readonly url: string;
   readonly filePath: string | null;
+  readonly tainted: boolean;
   state: DownloadEventState;
   receivedBytes: number;
   totalBytes: number;
+  completedEmitted: boolean;
 }
 
 export class BrowserEngine {
@@ -349,11 +351,42 @@ export class BrowserEngine {
     offset: number,
     maxBytes: number,
     discardOnEof = false,
+    options?: {
+      readonly expectedTabId?: string;
+      readonly actor?: "human" | "agent";
+    },
   ): Promise<DownloadChunk> {
     this.#assertNotClosed();
     const record = this.#downloads.get(downloadId);
+    if (record === undefined) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        `Download "${downloadId}" is not available to read.`,
+        { details: { downloadId } },
+      );
+    }
     if (
-      record === undefined ||
+      options?.expectedTabId !== undefined &&
+      record.tabId !== options.expectedTabId
+    ) {
+      throw new BrowserEngineError(
+        "TAB_NOT_FOUND",
+        `Download "${downloadId}" does not belong to browser tab "${options.expectedTabId}".`,
+        { details: { downloadId, tabId: options.expectedTabId } },
+      );
+    }
+    const ownerTab = this.#tabs.get(record.tabId);
+    if (
+      options?.actor === "agent" &&
+      (record.tainted || ownerTab?.secretTaint() === true)
+    ) {
+      throw new BrowserEngineError(
+        "SECRET_TAINT_BLOCKED",
+        "Agent cannot read downloads captured while secret taint is active.",
+        { details: { downloadId } },
+      );
+    }
+    if (
       record.state !== "completed" ||
       record.filePath === null ||
       this.#downloadPath === null
@@ -381,7 +414,7 @@ export class BrowserEngine {
       maxBytes: clampedMax,
     });
     if (chunk.eof && discardOnEof) {
-      await this.discardDownload(downloadId);
+      await this.discardDownload(downloadId, { expectedTabId: record.tabId });
     }
     return {
       downloadId,
@@ -392,14 +425,30 @@ export class BrowserEngine {
   }
 
   /** Delete one staged download file and forget its metadata. */
-  public async discardDownload(downloadId: string): Promise<boolean> {
+  public async discardDownload(
+    downloadId: string,
+    options?: { readonly expectedTabId?: string },
+  ): Promise<boolean> {
     const record = this.#downloads.get(downloadId);
     if (record === undefined) {
       return false;
     }
+    if (
+      options?.expectedTabId !== undefined &&
+      record.tabId !== options.expectedTabId
+    ) {
+      throw new BrowserEngineError(
+        "TAB_NOT_FOUND",
+        `Download "${downloadId}" does not belong to browser tab "${options.expectedTabId}".`,
+        { details: { downloadId, tabId: options.expectedTabId } },
+      );
+    }
     this.#downloads.delete(downloadId);
     if (record.filePath !== null) {
-      await removeStagedDownloadFile(record.filePath);
+      await removeStagedDownloadFile(
+        record.filePath,
+        this.#downloadPath ?? undefined,
+      );
     }
     return true;
   }
@@ -690,28 +739,42 @@ export class BrowserEngine {
         }
         const frameId = readString(params, "frameId");
         const tabId = this.#resolveDownloadTabId(frameId);
+        let filePath: string | null = null;
+        if (this.#downloadPath !== null) {
+          try {
+            filePath = stagedDownloadFilePath(this.#downloadPath, guid);
+          } catch {
+            return;
+          }
+        }
         if (tabId === undefined) {
+          // Fail closed: never attribute an unidentifiable download to another tab/workspace.
+          if (filePath !== null) {
+            void removeStagedDownloadFile(
+              filePath,
+              this.#downloadPath ?? undefined,
+            );
+          }
           return;
         }
+        const ownerTab = this.#tabs.get(tabId);
         const rawFilename = readString(params, "suggestedFilename")?.trim();
         const filename =
           rawFilename !== undefined && rawFilename.length > 0
             ? rawFilename
             : "download";
         const url = readString(params, "url") ?? "";
-        const filePath =
-          this.#downloadPath !== null
-            ? stagedDownloadFilePath(this.#downloadPath, guid)
-            : null;
         const record: TrackedDownloadRecord = {
           downloadId: guid,
           tabId,
           filename,
           url,
           filePath,
+          tainted: ownerTab?.secretTaint() === true,
           state: "started",
           receivedBytes: 0,
           totalBytes: 0,
+          completedEmitted: false,
         };
         this.#downloads.set(guid, record);
         this.#emit({
@@ -753,13 +816,19 @@ export class BrowserEngine {
         }
         const rawState = readString(params, "state");
         if (rawState === "completed") {
+          if (record.state === "completed") {
+            return;
+          }
           record.state = "completed";
           void this.#finalizeCompletedDownload(record);
         } else if (rawState === "canceled") {
           record.state = "canceled";
           this.#downloads.delete(guid);
           if (record.filePath !== null) {
-            void removeStagedDownloadFile(record.filePath);
+            void removeStagedDownloadFile(
+              record.filePath,
+              this.#downloadPath ?? undefined,
+            );
           }
           this.#emit({
             type: "download",
@@ -781,21 +850,17 @@ export class BrowserEngine {
   #resolveDownloadTabId(frameId: string | undefined): string | undefined {
     if (frameId !== undefined) {
       for (const tab of this.#tabs.values()) {
-        if (tab.mainFrameId() === frameId) {
+        if (tab.ownsFrame(frameId)) {
           return tab.tabId;
         }
       }
     }
-    let latest: BrowserTab | undefined = undefined;
-    for (const tab of this.#tabs.values()) {
-      if (
-        latest === undefined ||
-        tab.lastActivityAt() > latest.lastActivityAt()
-      ) {
-        latest = tab;
-      }
+    // Only fall back when there is unambiguously a single live tab; never cross-attribute across tabs/scopes.
+    if (this.#tabs.size === 1) {
+      const onlyTab = this.#tabs.values().next().value;
+      return onlyTab?.tabId;
     }
-    return latest?.tabId;
+    return undefined;
   }
 
   async #finalizeCompletedDownload(
@@ -810,9 +875,14 @@ export class BrowserEngine {
         }
       }
     }
-    if (this.#closed) {
+    if (
+      this.#closed ||
+      this.#downloads.get(record.downloadId) !== record ||
+      record.completedEmitted
+    ) {
       return;
     }
+    record.completedEmitted = true;
     this.#emit({
       type: "download",
       tabId: record.tabId,
@@ -1291,6 +1361,19 @@ export class BrowserEngine {
     this.#tabIdByTargetId.delete(targetId);
     this.#contextKeyByTabId.delete(tabId);
     tab.dispose();
+
+    for (const [downloadId, record] of this.#downloads.entries()) {
+      if (record.tabId !== tabId) {
+        continue;
+      }
+      this.#downloads.delete(downloadId);
+      if (record.filePath !== null) {
+        void removeStagedDownloadFile(
+          record.filePath,
+          this.#downloadPath ?? undefined,
+        );
+      }
+    }
 
     if (
       options.closeCdpTarget &&

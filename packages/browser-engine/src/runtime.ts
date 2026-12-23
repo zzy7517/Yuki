@@ -15,7 +15,14 @@ import {
 } from "node:fs";
 import { open as openFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, posix, resolve as resolvePath, sep, win32 } from "node:path";
+import {
+  dirname,
+  join,
+  posix,
+  resolve as resolvePath,
+  sep,
+  win32,
+} from "node:path";
 import process from "node:process";
 import { BrowserEngineError } from "./errors";
 import { isRecord, readString } from "./json-guards";
@@ -1013,10 +1020,36 @@ export async function resolveAttachEndpoint(
   }
 }
 
+function isStrictlyWithinRoot(
+  rootReal: string,
+  candidateReal: string,
+): boolean {
+  if (rootReal.endsWith(sep)) {
+    return (
+      candidateReal.startsWith(rootReal) &&
+      candidateReal.length > rootReal.length
+    );
+  }
+  return candidateReal.startsWith(`${rootReal}${sep}`);
+}
+
 export function stagedDownloadFilePath(
   downloadDir: string,
   downloadId: string,
 ): string {
+  if (
+    downloadId.length === 0 ||
+    downloadId === "." ||
+    downloadId === ".." ||
+    downloadId.includes("/") ||
+    downloadId.includes("\\") ||
+    downloadId.includes("\0")
+  ) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      `Invalid staged download identifier "${downloadId}".`,
+    );
+  }
   return join(downloadDir, downloadId);
 }
 
@@ -1025,7 +1058,7 @@ export async function statStagedDownloadSize(
 ): Promise<number | null> {
   try {
     const info = await stat(filePath);
-    return info.size;
+    return info.isFile() ? info.size : null;
   } catch {
     return null;
   }
@@ -1033,8 +1066,19 @@ export async function statStagedDownloadSize(
 
 export async function removeStagedDownloadFile(
   filePath: string,
+  downloadRoot?: string,
 ): Promise<void> {
   try {
+    if (downloadRoot !== undefined) {
+      const rootReal = await realpath(downloadRoot);
+      const parentReal = await realpath(dirname(filePath));
+      if (
+        parentReal !== rootReal &&
+        !isStrictlyWithinRoot(rootReal, parentReal)
+      ) {
+        return;
+      }
+    }
     await rm(filePath, { force: true });
   } catch {
     // Ignore already-deleted staged download files.
@@ -1053,13 +1097,19 @@ export async function readStagedDownloadChunk(options: {
 }> {
   const rootReal = await realpath(options.downloadRoot);
   const fileReal = await realpath(options.filePath);
-  if (fileReal !== rootReal && !fileReal.startsWith(`${rootReal}${sep}`)) {
+  if (!isStrictlyWithinRoot(rootReal, fileReal)) {
     throw new BrowserEngineError(
       "UPLOAD_PATH_BLOCKED",
       "Download staging file escaped isolated download directory.",
     );
   }
   const info = await stat(fileReal);
+  if (!info.isFile()) {
+    throw new BrowserEngineError(
+      "ACTION_FAILED",
+      "Staged download path is not a regular file.",
+    );
+  }
   const totalBytes = info.size;
   if (options.offset >= totalBytes) {
     return {

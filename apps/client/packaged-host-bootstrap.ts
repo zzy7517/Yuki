@@ -1,4 +1,4 @@
-import { platform } from "nsh";
+import { appInfo, platform } from "nsh";
 import {
   desktopBrowserAgentCommand,
   desktopHostLauncherPath,
@@ -13,14 +13,16 @@ export function packagedHostBootstrap(): string | undefined {
 
 /**
  * Command to launch the local desktop browser-host companion (`@yuki/browser-engine`).
- * Uses `YUKI_BROWSER_AGENT_PATH` in dev when provided, otherwise the packaged launcher's
- * `--browser-agent` subcommand.
+ * Uses `YUKI_BROWSER_AGENT_PATH` in dev builds only when provided, otherwise the packaged
+ * launcher's `--browser-agent` subcommand.
  */
 export function packagedBrowserAgentCommand(): DesktopHostCommand | undefined {
-  // eslint-disable-next-line node/prefer-global/process
-  const devScript = globalThis.process?.env?.YUKI_BROWSER_AGENT_PATH?.trim();
-  if (devScript) {
-    return devBrowserAgentCommand(platform.os, devScript);
+  if (appInfo().development) {
+    // eslint-disable-next-line node/prefer-global/process
+    const devScript = globalThis.process?.env?.YUKI_BROWSER_AGENT_PATH?.trim();
+    if (devScript) {
+      return devBrowserAgentCommand(platform.os, devScript);
+    }
   }
   const launcher = packagedHostBootstrap();
   return launcher
