@@ -7,11 +7,14 @@ import {
   type ConversationInfo,
   type ConversationResults,
   type MemberView,
+  type WorkspaceDiffView,
+  type WorkspaceStatusView,
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
+import { hostIdentity } from "../../services/host-storage-key";
 import {
   cachedReviewReport,
   isPluginActionActive,
@@ -32,26 +35,55 @@ export type FinishingTouchKind =
   | "sync_conflicts"
   | "simplify";
 
-/** Shared checked finding IDs across single-file Diff and "View all" Finishing Touches. */
-export const selectedReviewFindingIds = signal<ReadonlySet<string>>(new Set());
+/** Shared checked finding keys (`${hostId}\0${findingId}`) isolated per host. */
+const selectedKeys = signal<ReadonlySet<string>>(new Set());
 
-export function toggleReviewFindingSelected(id: string): void {
-  selectedReviewFindingIds.update((prev) => {
+function hostKey(host: ClientHost): string {
+  return hostIdentity(host.address()) ?? "default";
+}
+
+function selectionKey(host: ClientHost, findingId: string): string {
+  return `${hostKey(host)}\0${findingId}`;
+}
+
+export function isReviewFindingSelected(
+  host: ClientHost,
+  findingId: string,
+): boolean {
+  return selectedKeys().has(selectionKey(host, findingId));
+}
+
+export function toggleReviewFindingSelected(
+  host: ClientHost,
+  findingId: string,
+): void {
+  const key = selectionKey(host, findingId);
+  selectedKeys.update((prev) => {
     const next = new Set(prev);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
     return next;
   });
 }
 
-export function clearSelectedReviewFindings(ids?: readonly string[]): void {
+export function clearSelectedReviewFindings(
+  host: ClientHost,
+  ids?: readonly string[],
+): void {
+  const prefix = `${hostKey(host)}\0`;
   if (!ids) {
-    selectedReviewFindingIds.set(new Set());
+    selectedKeys.update((prev) => {
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (!k.startsWith(prefix)) next.add(k);
+      }
+      return next;
+    });
     return;
   }
-  selectedReviewFindingIds.update((prev) => {
+  selectedKeys.update((prev) => {
     const next = new Set(prev);
-    for (const id of ids) next.delete(id);
+    for (const id of ids) next.delete(selectionKey(host, id));
     return next;
   });
 }
@@ -124,7 +156,7 @@ export async function loadTaskReviewReport(
       },
     );
     if (reply.report) {
-      rememberReviewReport(reply.report);
+      rememberReviewReport(host, reply.report);
       return reply.report;
     }
     return null;
@@ -144,8 +176,8 @@ export async function dismissReviewFinding(
       findingId,
       status: "dismissed",
     });
-    clearSelectedReviewFindings([findingId]);
-    rememberReviewReport({
+    clearSelectedReviewFindings(host, [findingId]);
+    rememberReviewReport(host, {
       ...report,
       findings: report.findings.map((f) =>
         f.id === findingId ? { ...f, status: "dismissed" } : f,
@@ -158,6 +190,83 @@ export async function dismissReviewFinding(
       tone: "red",
     });
   }
+}
+
+/** Check whether a finding's target line still exists in the live diff hunks. */
+export function diffContainsFindingLine(
+  diff: WorkspaceDiffView,
+  finding: Pick<CodeReviewFinding, "lineStart" | "side">,
+): boolean {
+  if (diff.binary) return false;
+  for (const hunk of diff.hunks) {
+    let oldLine = hunk.oldStart;
+    let newLine = hunk.newStart;
+    for (const line of hunk.lines) {
+      if (finding.side === "old") {
+        if (line.kind !== "add" && oldLine === finding.lineStart) return true;
+      } else {
+        if (line.kind !== "del" && newLine === finding.lineStart) return true;
+      }
+      if (line.kind !== "add") oldLine += 1;
+      if (line.kind !== "del") newLine += 1;
+    }
+  }
+  return false;
+}
+
+/** Verify both HEAD/base commit freshness and live file-level diff freshness before sending. */
+export function isReviewBaselineFresh(
+  report: Pick<CodeReviewReport, "baseRef" | "headSha">,
+  fresh: WorkspaceStatusView,
+  findings: readonly CodeReviewFinding[],
+): { fresh: boolean; committedSnapshot?: string } {
+  const isWorkingReview = report.headSha.includes("+wt:");
+  const reportHeadBase = report.headSha.split("+wt:")[0] ?? "";
+  const committedInfo = fresh.comparison?.committed;
+  const parsedFresh = parseComparisonSnapshot(committedInfo?.snapshot);
+  const freshHead = parsedFresh?.head;
+
+  if (
+    reportHeadBase !== "" &&
+    reportHeadBase !== "HEAD" &&
+    freshHead !== undefined &&
+    freshHead !== "" &&
+    reportHeadBase !== freshHead &&
+    !reportHeadBase.startsWith(freshHead) &&
+    !freshHead.startsWith(reportHeadBase)
+  ) {
+    return { fresh: false };
+  }
+
+  if (isWorkingReview) {
+    const workingPaths = new Set(fresh.changes.map((c) => c.path));
+    for (const f of findings) {
+      if (!workingPaths.has(f.filePath)) return { fresh: false };
+    }
+    return { fresh: true };
+  }
+
+  if (
+    fresh.comparison?.target &&
+    report.baseRef !== "HEAD" &&
+    fresh.comparison.target !== report.baseRef
+  ) {
+    return { fresh: false };
+  }
+  const committedPaths = new Set(
+    (committedInfo?.changes ?? []).map((c) => c.path),
+  );
+  for (const f of findings) {
+    if (committedPaths.size > 0 && !committedPaths.has(f.filePath)) {
+      return { fresh: false };
+    }
+  }
+  return {
+    fresh: true,
+    ...(committedInfo?.snapshot
+      ? { committedSnapshot: committedInfo.snapshot }
+      : {}),
+  };
 }
 
 function formatReviewFindingsMessage(
@@ -183,7 +292,7 @@ function formatReviewFindingsMessage(
 
 /**
  * Send checked review findings to the task Worker via `conversations.send`,
- * verifying HEAD/Diff freshness first just like line annotations.
+ * verifying BOTH HEAD/comparison status AND per-file live diff hunks first.
  */
 export async function sendSelectedReviewFindings(
   host: ClientHost,
@@ -205,24 +314,45 @@ export async function sendSelectedReviewFindings(
     return false;
   }
   try {
-    // Re-read workspace status to verify HEAD has not drifted since the review was generated.
     const fresh = await host.call("taskWorkspace", "status", input.target);
-    const parsedFresh = parseComparisonSnapshot(
-      fresh.comparison?.committed?.snapshot,
-    );
-    const reportHeadBase = input.report.headSha.split("+wt:")[0] ?? "";
-    const freshHead = parsedFresh?.head ?? fresh.branch ?? "HEAD";
-    if (
-      reportHeadBase !== "" &&
-      freshHead !== "" &&
-      reportHeadBase !== freshHead &&
-      !input.report.headSha.startsWith(freshHead)
-    ) {
+    const baseline = isReviewBaselineFresh(input.report, fresh, input.findings);
+    if (!baseline.fresh) {
       showToast({
         title: uiText("reviewStaleError"),
         tone: "warning",
       });
       return false;
+    }
+
+    // Re-read each affected file's live diff to verify target lines still exist in the current diff.
+    const byFile = new Map<string, CodeReviewFinding[]>();
+    for (const f of input.findings) {
+      const list = byFile.get(f.filePath);
+      if (list) list.push(f);
+      else byFile.set(f.filePath, [f]);
+    }
+    for (const [filePath, fileFindings] of byFile.entries()) {
+      const liveDiff = await host.call("taskWorkspace", "diff", {
+        ...input.target,
+        path: filePath,
+        ...(baseline.committedSnapshot
+          ? { committed: baseline.committedSnapshot }
+          : {}),
+      });
+      if (liveDiff.hunks.length > 0) {
+        for (const finding of fileFindings) {
+          if (
+            finding.lineStart > 1 &&
+            !diffContainsFindingLine(liveDiff, finding)
+          ) {
+            showToast({
+              title: uiText("reviewStaleError"),
+              tone: "warning",
+            });
+            return false;
+          }
+        }
+      }
     }
 
     const text = formatReviewFindingsMessage(input.report, input.findings);
@@ -235,7 +365,7 @@ export async function sendSelectedReviewFindings(
     });
 
     const appliedIds = input.findings.map((f) => f.id);
-    clearSelectedReviewFindings(appliedIds);
+    clearSelectedReviewFindings(host, appliedIds);
     for (const id of appliedIds) {
       await host
         .call("codeReview", "setFindingStatus", {
@@ -244,8 +374,10 @@ export async function sendSelectedReviewFindings(
         })
         .catch(() => undefined);
     }
-    const latest = cachedReviewReport(input.taskId) ?? input.report;
-    rememberReviewReport({
+    const latest =
+      cachedReviewReport(host, input.taskId, input.report.directoryId) ??
+      input.report;
+    rememberReviewReport(host, {
       ...latest,
       findings: latest.findings.map((f) =>
         appliedIds.includes(f.id) ? { ...f, status: "applied" } : f,
@@ -281,11 +413,11 @@ export async function sendFinishingTouch(
   },
 ): Promise<boolean> {
   if (input.kind === "fix_selected") {
-    const report = cachedReviewReport(input.taskId);
+    const dirId = directoryIdOfTarget(input.target);
+    const report = cachedReviewReport(host, input.taskId, dirId);
     if (!report) return false;
-    const chosen = selectedReviewFindingIds();
     const findings = report.findings.filter(
-      (f) => f.status === "open" && chosen.has(f.id),
+      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
     );
     return await sendSelectedReviewFindings(host, {
       taskId: input.taskId,

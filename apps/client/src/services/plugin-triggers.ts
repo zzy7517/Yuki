@@ -11,6 +11,7 @@ import { signal } from "nsh";
 import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
 import type { createHost } from "./host";
+import { hostIdentity } from "./host-storage-key";
 import { problemText } from "./problem-text";
 
 export type ClientHost = ReturnType<typeof createHost>;
@@ -21,40 +22,104 @@ export interface ActivePluginReport {
   readonly result: PluginActionResult;
 }
 
+const MAX_CACHED_REPORTS = 48;
+
 /** Currently open read-only report modal (from Cmd+K, slash commands, or Triage/Review triggers). */
 export const activePluginReport = signal<ActivePluginReport | null>(null);
 
-/** Reactive per-task caches so actions triggered from chat, banner, or Cmd+K update diff views immediately. */
+/**
+ * Reactive caches isolated by `(hostIdentity, taskId, directoryId)` so switching hosts
+ * or multi-directory task workspaces can never leak stale findings or walkthrough layers.
+ */
 const reviewReports = signal<Record<string, CodeReviewReport>>({});
 const explainReports = signal<Record<string, DiffExplainReport>>({});
-const triageReport = signal<TriageReport | null>(null);
+const triageReports = signal<Record<string, TriageReport>>({});
 
-export function cachedReviewReport(
-  taskId: string,
-): CodeReviewReport | undefined {
-  return reviewReports()[taskId];
+function hostKey(host: ClientHost): string {
+  return hostIdentity(host.address()) ?? "default";
 }
 
-export function rememberReviewReport(report: CodeReviewReport): void {
-  reviewReports.update((prev) => ({ ...prev, [report.taskId]: report }));
+function scopeKey(
+  host: ClientHost,
+  taskId: string,
+  directoryId?: string,
+): string {
+  return `${hostKey(host)}\0${taskId}\0${directoryId ?? ""}`;
+}
+
+function withBoundedEntry<T>(
+  prev: Record<string, T>,
+  key: string,
+  value: T,
+): Record<string, T> {
+  const entries = Object.entries(prev).filter(([k]) => k !== key);
+  entries.push([key, value]);
+  while (entries.length > MAX_CACHED_REPORTS) entries.shift();
+  return Object.fromEntries(entries);
+}
+
+export function cachedReviewReport(
+  host: ClientHost,
+  taskId: string,
+  directoryId?: string,
+): CodeReviewReport | undefined {
+  const map = reviewReports();
+  const exact = map[scopeKey(host, taskId, directoryId)];
+  if (exact) return exact;
+  if (directoryId) {
+    return map[scopeKey(host, taskId, "")];
+  }
+  const prefix = `${hostKey(host)}\0${taskId}\0`;
+  for (const [k, value] of Object.entries(map)) {
+    if (k.startsWith(prefix)) return value;
+  }
+  return undefined;
+}
+
+export function rememberReviewReport(
+  host: ClientHost,
+  report: CodeReviewReport,
+): void {
+  const key = scopeKey(host, report.taskId, report.directoryId);
+  reviewReports.update((prev) => withBoundedEntry(prev, key, report));
 }
 
 export function cachedExplainReport(
+  host: ClientHost,
   taskId: string,
+  directoryId?: string,
 ): DiffExplainReport | undefined {
-  return explainReports()[taskId];
+  const map = explainReports();
+  const exact = map[scopeKey(host, taskId, directoryId)];
+  if (exact) return exact;
+  if (directoryId) {
+    return map[scopeKey(host, taskId, "")];
+  }
+  const prefix = `${hostKey(host)}\0${taskId}\0`;
+  for (const [k, value] of Object.entries(map)) {
+    if (k.startsWith(prefix)) return value;
+  }
+  return undefined;
 }
 
-export function rememberExplainReport(report: DiffExplainReport): void {
-  explainReports.update((prev) => ({ ...prev, [report.taskId]: report }));
+export function rememberExplainReport(
+  host: ClientHost,
+  report: DiffExplainReport,
+): void {
+  const key = scopeKey(host, report.taskId, report.directoryId);
+  explainReports.update((prev) => withBoundedEntry(prev, key, report));
 }
 
-export function cachedTriageReport(): TriageReport | null {
-  return triageReport();
+export function cachedTriageReport(host: ClientHost): TriageReport | null {
+  return triageReports()[hostKey(host)] ?? null;
 }
 
-export function rememberTriageReport(report: TriageReport): void {
-  triageReport.set(report);
+export function rememberTriageReport(
+  host: ClientHost,
+  report: TriageReport,
+): void {
+  const key = hostKey(host);
+  triageReports.update((prev) => withBoundedEntry(prev, key, report));
 }
 
 /** Return all active plugin actions from the host when it supports `plugins.invokeAction`. */
@@ -70,10 +135,22 @@ export function isPluginActionActive(
   return pluginActionsOf(host).some((action) => action.id === actionId);
 }
 
-/** Look up an active host-intercepted plugin slash command matching `text` (without leading `/`). */
+/** Whether a plugin action is scoped exclusively to task/workspace/diff contexts. */
+export function isTaskOnlyPluginAction(action: PluginActionView): boolean {
+  const scopes = action.scopes;
+  if (!scopes || scopes.length === 0) return false;
+  return !scopes.includes("inbox") && !scopes.includes("tasks");
+}
+
+/**
+ * Look up an active host-intercepted plugin slash command matching `text`.
+ * Task-only plugin slashes (`/review`, `/explain`) only intercept inside task chats so
+ * ordinary direct chats keep native runtime slash commands intact.
+ */
 export function matchPluginSlash(
   host: ClientHost,
   text: string,
+  options: { isTaskChat?: boolean } = {},
 ): { action: PluginActionView; command: string } | undefined {
   if (!host.can("plugins.runSlash")) return undefined;
   const trimmed = text.trim();
@@ -82,28 +159,33 @@ export function matchPluginSlash(
   if (!match) return undefined;
   const name = match[1]!.toLowerCase();
   const action = pluginActionsOf(host).find(
-    (item) => item.slash?.toLowerCase() === name,
+    (item) =>
+      item.slash?.toLowerCase() === name &&
+      (options.isTaskChat === true || !isTaskOnlyPluginAction(item)),
   );
   if (!action) return undefined;
   return { action, command: trimmed };
 }
 
-function cacheResultPayload(result: PluginActionResult): void {
+function cacheResultPayload(
+  host: ClientHost,
+  result: PluginActionResult,
+): void {
   if (!result.data || typeof result.data !== "object") return;
   if (result.kind === "diff_annotations") {
     const report = result.data as CodeReviewReport;
     if (typeof report.taskId === "string" && Array.isArray(report.findings)) {
-      rememberReviewReport(report);
+      rememberReviewReport(host, report);
     }
   } else if (result.kind === "diff_groups") {
     const report = result.data as DiffExplainReport;
     if (typeof report.taskId === "string" && Array.isArray(report.layers)) {
-      rememberExplainReport(report);
+      rememberExplainReport(host, report);
     }
   } else if (result.uiHint === "show_triage") {
     const report = result.data as TriageReport;
     if (Array.isArray(report.candidates)) {
-      rememberTriageReport(report);
+      rememberTriageReport(host, report);
     }
   }
 }
@@ -148,7 +230,7 @@ export function isLocalExplainResult(
   );
 }
 
-/** Invoke a declarative host plugin action and update local reactive caches. */
+/** Invoke a declarative host plugin action and update host-scoped reactive caches. */
 export async function invokePluginAction(
   host: ClientHost,
   actionId: string,
@@ -161,7 +243,7 @@ export async function invokePluginAction(
       actionId,
       context,
     });
-    cacheResultPayload(result);
+    cacheResultPayload(host, result);
     if (options.openReport) {
       activePluginReport.set({
         title: result.title ?? uiText("pluginReportTitle"),
@@ -192,7 +274,7 @@ export async function invokePluginSlash(
       command,
       context,
     });
-    cacheResultPayload(result);
+    cacheResultPayload(host, result);
     activePluginReport.set({
       title: result.title ?? uiText("pluginReportTitle"),
       ...(result.summary === undefined ? {} : { summary: result.summary }),

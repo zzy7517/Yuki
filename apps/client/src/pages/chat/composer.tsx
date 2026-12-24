@@ -86,6 +86,7 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import {
   invokePluginSlash,
+  isTaskOnlyPluginAction,
   matchPluginSlash,
   pluginActionsOf,
 } from "../../services/plugin-triggers";
@@ -629,12 +630,17 @@ function ComposerBody(
       props.members[0]
     );
   };
+  const isTaskChat = () => props.agentPicker === "task";
   const pluginSlashEntries = computed<
     ConversationResults["commands"]["commands"]
   >(() =>
     host.can("plugins.runSlash")
       ? pluginActionsOf(host)
-          .filter((action) => Boolean(action.slash))
+          .filter(
+            (action) =>
+              Boolean(action.slash) &&
+              (isTaskChat() || !isTaskOnlyPluginAction(action)),
+          )
           .map((action) => ({
             name: action.slash!,
             ...(action.description === undefined
@@ -891,7 +897,7 @@ function ComposerBody(
       sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
     const matchedPluginSlash =
       sent.attachments.length === 0
-        ? matchPluginSlash(host, sent.text)
+        ? matchPluginSlash(host, sent.text, { isTaskChat: isTaskChat() })
         : undefined;
     if (matchedPluginSlash) {
       editor.clear();

@@ -25,8 +25,8 @@ import {
 import { CheckControl } from "../../ui/selection-controls";
 import {
   directoryIdOfTarget,
+  isReviewFindingSelected,
   resolveReviewTaskAccess,
-  selectedReviewFindingIds,
   sendFinishingTouch,
   taskIdOfTarget,
 } from "./workspace-review-bridge";
@@ -232,16 +232,17 @@ export function CenterChangesTabView(props: {
     isPluginActionActive(host, "yuki.diff-explain:run");
   const explainReport = (): DiffExplainReport | undefined => {
     const id = taskId();
-    return id && explainEnabled() ? cachedExplainReport(id) : undefined;
+    return id && explainEnabled()
+      ? cachedExplainReport(host, id, directoryId())
+      : undefined;
   };
   const viewedSet = computed(() => new Set(explainReport()?.viewedFiles ?? []));
   const selectedReviewCount = computed(() => {
     const id = taskId();
-    const report = id ? cachedReviewReport(id) : undefined;
+    const report = id ? cachedReviewReport(host, id, directoryId()) : undefined;
     if (!report) return 0;
-    const chosen = selectedReviewFindingIds();
     return report.findings.filter(
-      (f) => f.status === "open" && chosen.has(f.id),
+      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
     ).length;
   });
   const canFinish = () => {
@@ -252,7 +253,7 @@ export function CenterChangesTabView(props: {
   async function ensureExplainReport(force = false) {
     const id = taskId();
     if (!id || !explainEnabled() || loadingExplain()) return;
-    if (!force && cachedExplainReport(id)) return;
+    if (!force && cachedExplainReport(host, id, directoryId())) return;
     loadingExplain.set(true);
     try {
       const result = await invokePluginAction(host, "yuki.diff-explain:run", {
@@ -262,7 +263,7 @@ export function CenterChangesTabView(props: {
         ...(force ? { force: true } : {}),
       });
       if (result && isDiffExplainReport(result.data)) {
-        rememberExplainReport(result.data);
+        rememberExplainReport(host, result.data);
       }
     } finally {
       loadingExplain.set(false);
@@ -285,7 +286,7 @@ export function CenterChangesTabView(props: {
           viewed: nextViewed,
         },
       );
-      rememberExplainReport({
+      rememberExplainReport(host, {
         ...report,
         viewedFiles: reply.viewedFiles,
       });
@@ -1148,6 +1149,11 @@ export function CenterChangesTabView(props: {
             subtle
             boldActive
           />
+          <If when={viewMode() === "layers" && loadingExplain()}>
+            <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
+              {uiText("diffExplainGenerating")}
+            </Label>
+          </If>
           <If when={viewMode() === "layers" && explainReport() !== undefined}>
             <Label
               variant="caption"
@@ -1175,9 +1181,9 @@ export function CenterChangesTabView(props: {
             })}
             onResult={(result) => {
               if (isCodeReviewReport(result.data)) {
-                rememberReviewReport(result.data);
+                rememberReviewReport(host, result.data);
               } else if (isDiffExplainReport(result.data)) {
-                rememberExplainReport(result.data);
+                rememberExplainReport(host, result.data);
                 viewMode.set("layers");
               }
             }}
@@ -1577,6 +1583,18 @@ export function CenterChangesTabView(props: {
                               {(item().from ? `${item().from} → ` : "") +
                                 item().path}
                             </Label>
+                            <If when={header().role}>
+                              {(role) => (
+                                <Label
+                                  variant="caption"
+                                  tone="muted"
+                                  lines={1}
+                                  style={{ flexShrink: 1 }}
+                                >
+                                  {role()}
+                                </Label>
+                              )}
+                            </If>
                             <If when={item().staged}>
                               <Label variant="caption" tone="muted">
                                 {stage()}

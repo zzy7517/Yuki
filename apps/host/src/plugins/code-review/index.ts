@@ -262,6 +262,7 @@ export class CodeReviewPlugin implements HostPlugin {
         summary: "No changed files to review in the current workspace diff.",
         standardsUsed,
         findings: [],
+        ...(input.path === undefined ? {} : { replaceFilePath: input.path }),
       });
     }
 
@@ -305,6 +306,7 @@ export class CodeReviewPlugin implements HostPlugin {
       summary: evaluated.summary,
       standardsUsed,
       findings: evaluated.findings,
+      ...(input.path === undefined ? {} : { replaceFilePath: input.path }),
     });
   }
 }

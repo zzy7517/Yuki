@@ -193,6 +193,8 @@ export class CodeReviewStore {
     summary: string;
     standardsUsed: readonly string[];
     findings: readonly NewCodeReviewFinding[];
+    /** When reviewing a single file, replace only findings for this path and keep other files intact. */
+    replaceFilePath?: string;
     now?: number;
   }): CodeReviewReport {
     const now = input.now ?? Date.now();
@@ -238,9 +240,17 @@ export class CodeReviewStore {
           now,
         );
 
-      this.#db
-        .prepare("DELETE FROM code_review_findings WHERE report_id = ?")
-        .run(reportId);
+      if (input.replaceFilePath !== undefined) {
+        this.#db
+          .prepare(
+            "DELETE FROM code_review_findings WHERE report_id = ? AND file_path = ?",
+          )
+          .run(reportId, input.replaceFilePath);
+      } else {
+        this.#db
+          .prepare("DELETE FROM code_review_findings WHERE report_id = ?")
+          .run(reportId);
+      }
 
       const insertFinding = this.#db.prepare(
         `INSERT INTO code_review_findings (

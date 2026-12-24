@@ -3,7 +3,7 @@ import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
 import type { OpenArtifactInput } from "../../services/artifacts";
-import { cleanup, computed, signal, View } from "nsh";
+import { cleanup, computed, effect, signal, View } from "nsh";
 import { paneLimits } from "../../app/pane-width";
 import { workspacesOf } from "../../services/bindings";
 import {
@@ -24,8 +24,10 @@ import { StatusDot } from "../../components/status-dot";
 import { PluginActionSlot } from "../../components/plugin-action-slot";
 import {
   cachedReviewReport,
+  isPluginActionActive,
   pluginActionsOf,
 } from "../../services/plugin-triggers";
+import { loadTaskReviewReport } from "../chat/workspace-review-bridge";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
@@ -375,7 +377,14 @@ export function TaskChatLayout(props: {
         }
       >
         {() => {
-          const report = () => cachedReviewReport(props.id);
+          effect(() => {
+            const dirId = selected()?.id;
+            if (!isPluginActionActive(host, "yuki.code-review:run")) return;
+            if (cachedReviewReport(host, props.id, dirId)) return;
+            void loadTaskReviewReport(host, props.id, dirId);
+          });
+          const report = () =>
+            cachedReviewReport(host, props.id, selected()?.id);
           const openCount = () =>
             report()?.findings.filter((f) => f.status === "open").length ?? 0;
           return (

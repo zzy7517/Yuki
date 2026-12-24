@@ -217,6 +217,31 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
     });
     const reviewerRuntime = runtimeOf("codex", (turn) => {
       reviewerPrompts.push(turn.input);
+      if (
+        turn.input.includes("src/other.ts") &&
+        !turn.input.includes("src/index.ts")
+      ) {
+        turn.say(
+          JSON.stringify({
+            summary: "Found one issue in src/other.ts.",
+            findings: [
+              {
+                filePath: "src/other.ts",
+                lineStart: 1,
+                lineEnd: 1,
+                side: "new",
+                severity: "medium",
+                category: "correctness",
+                title: "Empty catch block",
+                body: "Do not swallow errors per LESSONS.md.",
+                suggestion: "Log or rethrow the error.",
+                ruleRef: "LESSONS.md",
+              },
+            ],
+          }),
+        );
+        return;
+      }
       turn.say(
         JSON.stringify({
           summary: "Found one explicit any violation in src/index.ts.",
@@ -277,6 +302,10 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
         join(wtDir, "src", "index.ts"),
         "export function greet(name: string): string {\n  return `Hello ${name}`;\n}\nexport function raw(x: any) {\n  return x;\n}\n",
       );
+      writeFileSync(
+        join(wtDir, "src", "other.ts"),
+        "export function swallow() {\n  try { return 1; } catch {}\n}\n",
+      );
       const directoryId = task.directoryIds?.[0] ?? project.id;
       world.host.product.tasks.board.setWorktree(
         task.id,
@@ -332,6 +361,24 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
         taskId: task.id,
       })) as { report: CodeReviewReport | null };
       expect(fetched.report?.findings[0]?.status).toBe("dismissed");
+
+      // Single-file review merges into the same (taskId, directoryId, baseRef, headSha)
+      // report without wiping findings from other files
+      const singleFileRes = (await world.call("codeReview", "run", {
+        taskId: task.id,
+        path: "src/other.ts",
+      })) as { report: CodeReviewReport };
+      expect(singleFileRes.report.cached).toBe(false);
+      expect(
+        singleFileRes.report.findings.some(
+          (f) => f.filePath === "src/index.ts" && f.status === "dismissed",
+        ),
+      ).toBe(true);
+      expect(
+        singleFileRes.report.findings.some(
+          (f) => f.filePath === "src/other.ts" && f.status === "open",
+        ),
+      ).toBe(true);
 
       // Phase 3: Diff Explain caches logical layers + tracks per-file viewed state + local selection explain
       const explainRes = (await world.call("plugins", "invokeAction", {

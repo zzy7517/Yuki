@@ -13,10 +13,11 @@ import {
 } from "../../services/plugin-triggers";
 import { ReviewFindingCard } from "./review-finding-card";
 import {
+  diffContainsFindingLine,
   directoryIdOfTarget,
   dismissReviewFinding,
+  isReviewFindingSelected,
   loadTaskReviewReport,
-  selectedReviewFindingIds,
   sendSelectedReviewFindings,
   taskIdOfTarget,
   toggleReviewFindingSelected,
@@ -367,13 +368,15 @@ export function WorkspaceDiff(props: {
   effect(() => {
     const taskId = reviewTaskId();
     if (!taskId || !reviewEnabled()) return;
-    if (cachedReviewReport(taskId)) return;
+    if (cachedReviewReport(host, taskId, reviewDirId())) return;
     void loadTaskReviewReport(host, taskId, reviewDirId());
   });
 
   const fileReviewReport = () => {
     const taskId = reviewTaskId();
-    return taskId && reviewEnabled() ? cachedReviewReport(taskId) : undefined;
+    return taskId && reviewEnabled()
+      ? cachedReviewReport(host, taskId, reviewDirId())
+      : undefined;
   };
   const fileFindings = computed<CodeReviewFinding[]>(() => {
     const report = fileReviewReport();
@@ -382,12 +385,23 @@ export function WorkspaceDiff(props: {
       (f) => f.filePath === view().path && f.status !== "dismissed",
     );
   });
-  const checkedFileFindings = computed<CodeReviewFinding[]>(() => {
-    const chosen = selectedReviewFindingIds();
-    return fileFindings().filter(
-      (f) => f.status === "open" && chosen.has(f.id),
+  const inlineFindings = computed<CodeReviewFinding[]>(() => {
+    const currentView = view();
+    return fileFindings().filter((f) =>
+      diffContainsFindingLine(currentView, f),
     );
   });
+  const unmatchedFindings = computed<CodeReviewFinding[]>(() => {
+    const currentView = view();
+    return fileFindings().filter(
+      (f) => !diffContainsFindingLine(currentView, f),
+    );
+  });
+  const checkedFileFindings = computed<CodeReviewFinding[]>(() =>
+    fileFindings().filter(
+      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
+    ),
+  );
   async function sendCheckedToWorker() {
     const taskId = reviewTaskId();
     const report = fileReviewReport();
@@ -614,7 +628,7 @@ export function WorkspaceDiff(props: {
               })}
               onResult={(result) => {
                 if (isCodeReviewReport(result.data)) {
-                  rememberReviewReport(result.data);
+                  rememberReviewReport(host, result.data);
                 }
               }}
             />
@@ -672,6 +686,37 @@ export function WorkspaceDiff(props: {
             />
           </View>
         </If>
+        <If when={unmatchedFindings().length > 0}>
+          <View
+            testID="diff-review-file-findings"
+            style={{
+              paddingHorizontal: space[8],
+              paddingVertical: space[4],
+              gap: space[4],
+              borderBottomWidth: border.hair,
+              borderColor: c().border,
+              flexShrink: 0,
+            }}
+          >
+            <Each of={unmatchedFindings()} key={(f) => f.id}>
+              {(finding) => (
+                <ReviewFindingCard
+                  finding={finding()}
+                  selected={isReviewFindingSelected(host, finding().id)}
+                  onToggle={() =>
+                    toggleReviewFindingSelected(host, finding().id)
+                  }
+                  onDismiss={() => {
+                    const report = fileReviewReport();
+                    if (report) {
+                      void dismissReviewFinding(host, report, finding().id);
+                    }
+                  }}
+                />
+              )}
+            </Each>
+          </View>
+        </If>
         <Each of={[mode() + "#" + made()]} key={(key) => key}>
           {() => (
             <Lines
@@ -688,7 +733,9 @@ export function WorkspaceDiff(props: {
               place={place}
               opening={openingFor()}
               deleted={deleted}
-              findings={fileFindings}
+              findings={inlineFindings}
+              isFindingSelected={(id) => isReviewFindingSelected(host, id)}
+              onToggleFinding={(id) => toggleReviewFindingSelected(host, id)}
               onDismissFinding={(finding) => {
                 const report = fileReviewReport();
                 if (report) void dismissReviewFinding(host, report, finding.id);
@@ -753,6 +800,8 @@ function Lines(props: {
   opening: number;
   deleted: () => boolean;
   findings?: () => readonly CodeReviewFinding[];
+  isFindingSelected?: (id: string) => boolean;
+  onToggleFinding?: (id: string) => void;
   onDismissFinding?: (finding: CodeReviewFinding) => void;
 }) {
   const { state, split, wrap, place } = props;
@@ -873,8 +922,9 @@ function Lines(props: {
                       const rowFindings = (): CodeReviewFinding[] => {
                         const list = props.findings?.() ?? [];
                         if (list.length === 0) return [];
-                        const newLine =
-                          pair().right?.new ?? pair().left?.new ?? null;
+                        const newLine = split
+                          ? (pair().right?.new ?? null)
+                          : (pair().left?.new ?? null);
                         const oldLine = pair().left?.old ?? null;
                         return list.filter((f) =>
                           f.side === "old"
@@ -1017,11 +1067,12 @@ function Lines(props: {
                               {(finding) => (
                                 <ReviewFindingCard
                                   finding={finding()}
-                                  selected={selectedReviewFindingIds().has(
-                                    finding().id,
-                                  )}
+                                  selected={
+                                    props.isFindingSelected?.(finding().id) ??
+                                    false
+                                  }
                                   onToggle={() =>
-                                    toggleReviewFindingSelected(finding().id)
+                                    props.onToggleFinding?.(finding().id)
                                   }
                                   onDismiss={() =>
                                     props.onDismissFinding?.(finding())
