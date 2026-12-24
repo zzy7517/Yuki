@@ -30,6 +30,9 @@ test("opens from Leader, goes straight to review and returns to the same queue",
   await app.press("label:打开任务总览");
   await app.waitFor("id:task-overview");
   expect(app.accessibility("label:总览")?.selected).toBe(true);
+  expect(app.shows("label:列表")).toBe(true);
+  expect(app.shows("label:看板")).toBe(false);
+  expect(app.shows("label:计划")).toBe(false);
   await app.press("label:待我处理 · 3");
   expect(app.shows("id:overview-row-t-191")).toBe(false);
   await app.press("id:overview-row-t-182");
@@ -99,7 +102,7 @@ test("follows real run, review and acceptance changes without losing the last cl
   expect(app.shows("id:overview-row-t-101")).toBe(false);
 });
 
-test("keeps Board, List, Plan and Archived available", async () => {
+test("keeps only Overview, List and Archived available without Board or Plan", async () => {
   const app = await open(workspaceFixture, {
     width: 1440,
     height: 900,
@@ -108,13 +111,17 @@ test("keeps Board, List, Plan and Archived available", async () => {
     urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
   });
   await app.waitFor("id:task-overview");
-  // Board, List, Plan, and Archived remain intact.
-  await app.press("label:Board");
-  await app.waitFor("label:In progress · 4");
+  // Board and Plan views are removed; Overview, List, and Archived remain intact.
+  expect(app.shows("label:Overview")).toBe(true);
+  expect(app.shows("label:List")).toBe(true);
+  expect(app.shows("label:Board")).toBe(false);
+  expect(app.shows("label:Plan")).toBe(false);
   await app.press("label:List");
   await app.waitFor("text:Not part of anything");
-  await app.press("label:Plan");
-  await app.waitFor("text:#180 · 2 steps to go");
+  await app.press("label:Archived 1");
+  await app.waitFor("text:Initial task board prototype");
+  await app.press("label:Back to list");
+  await app.waitFor("text:Not part of anything");
   await app.press("label:Overview");
   await app.waitFor("id:task-overview");
   await app.press("id:overview-running");

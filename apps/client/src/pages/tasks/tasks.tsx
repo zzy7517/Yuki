@@ -1,9 +1,5 @@
 import { executorOf } from "@yuki/client-contracts";
-import type {
-  AgentView,
-  BoardTaskStatus,
-  BoardTaskView,
-} from "@yuki/client-contracts";
+import type { AgentView, BoardTaskView } from "@yuki/client-contracts";
 import type { JSX, Signal } from "nsh";
 import type { Layout } from "../../components";
 import type { EmptyAction } from "../../components/empty-state";
@@ -29,7 +25,6 @@ import { uiText } from "../../i18n";
 import { projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
-import { taskDropZones } from "./drag";
 import { PhoneTaskList, TabletTaskList } from "./list";
 import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
 import { Segmented } from "../../ui/tabs";
@@ -38,16 +33,13 @@ import { PluginActionSlot } from "../../plugins";
 import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
-import { TaskWorkspaceBoard } from "./workspace-board";
 import { TaskWorkspaceList } from "./workspace-list";
 import { TaskWorkspaceOverview } from "./workspace-overview";
 import { type OverviewFilter, taskMatcher } from "./overview-model";
 
 const taskViews = {
   Overview: "overviewView",
-  Board: "boardView",
   List: "listView",
-  Plan: "plan",
 } as const;
 
 /** The header's search box; the Project, Part of and Executor filter menus; the archive's column. */
@@ -79,33 +71,12 @@ export function Tasks(props: {
   const c = colors();
   follow(() => "tasks");
   const canCreate = () => props.canCreate !== false;
-  const foldedColumns = signal<BoardTaskStatus[]>([]);
-  const boardDrag = taskDropZones<BoardTaskStatus>((id, status) => {
-    const task = host.tasks().find((item) => item.id === id);
-    if (task && !task.subtasks && task.status !== status) {
-      if (foldedColumns().includes(status))
-        foldedColumns.update((cols) =>
-          cols.filter((column) => column !== status),
-        );
-      // The card lands in its column at once (#380); a refused move puts it back.
-      void host.action(() =>
-        host.optimistic(id, { status }, () =>
-          host.call("tasks", "update", {
-            taskId: id,
-            status,
-            // Drag only moves leaves. Refuse if a child was added in flight.
-            ...(status === "cancelled" ? { expectedCancelledIds: [] } : {}),
-          }),
-        ),
-      );
-    }
-  });
   const hasOverview = () => !props.projectId && !props.condensed;
   const view = signal<keyof typeof taskViews>(
-    !props.projectId && !props.condensed ? "Overview" : "Board",
+    !props.projectId && !props.condensed ? "Overview" : "List",
   );
   const shownView = (): keyof typeof taskViews =>
-    !hasOverview() && view() === "Overview" ? "Board" : view();
+    !hasOverview() && view() === "Overview" ? "List" : view();
   const overview = () =>
     hasOverview() && !archive() && (phone() || shownView() === "Overview");
   const listGrouping = signal<"Part of" | "Status">("Part of");
@@ -540,12 +511,9 @@ export function Tasks(props: {
                   </Each>
                 </ActionMenu>
               </If>
-              <If when={!archive()}>
+              <If when={!archive() && hasOverview()}>
                 <Segmented
-                  options={(hasOverview()
-                    ? (["Overview", "Board", "List", "Plan"] as const)
-                    : (["Board", "List", "Plan"] as const)
-                  ).map((mode) => ({
+                  options={(["Overview", "List"] as const).map((mode) => ({
                     value: mode,
                     label: uiText(taskViews[mode]),
                   }))}
@@ -668,38 +636,15 @@ export function Tasks(props: {
                       </If>
                     }
                   >
-                    <If
-                      when={shownView() === "Board" && !archive()}
-                      else={
-                        <TaskWorkspaceList
-                          layout={props.layout}
-                          view={shownView()}
-                          items={filtered()}
-                          groupByParent={groupByParent()}
-                          foldedParents={foldedParents}
-                          expanded={expanded()}
-                          onFoldStatus={collapse}
-                          onOpen={props.onOpen}
-                        />
-                      }
-                    >
-                      <TaskWorkspaceBoard
-                        folded={foldedColumns()}
-                        onToggle={(status) => {
-                          foldNext();
-                          foldedColumns.update((cols) =>
-                            cols.includes(status)
-                              ? cols.filter((id) => id !== status)
-                              : [...cols, status],
-                          );
-                        }}
-                        selected={props.selected}
-                        items={filtered()}
-                        drag={boardDrag}
-                        layout={props.layout}
-                        onOpen={props.onOpen}
-                      />
-                    </If>
+                    <TaskWorkspaceList
+                      layout={props.layout}
+                      items={filtered()}
+                      groupByParent={groupByParent()}
+                      foldedParents={foldedParents}
+                      expanded={expanded()}
+                      onFoldStatus={collapse}
+                      onOpen={props.onOpen}
+                    />
                   </If>
                 </If>
               </>
@@ -737,7 +682,7 @@ export function Tasks(props: {
           query={archiveQuery()}
           onQuery={archiveQuery.set}
           backLabel={uiText(
-            shownView() === "Overview" ? "overviewBack" : "backToBoard",
+            shownView() === "Overview" ? "overviewBack" : "backToList",
           )}
           expanded={expanded()}
           foldedParents={foldedParents}
@@ -947,7 +892,6 @@ function ArchivedTasks(props: {
         >
           <TaskWorkspaceList
             layout={props.layout}
-            view="List"
             items={props.items}
             groupByParent={false}
             foldedParents={props.foldedParents}

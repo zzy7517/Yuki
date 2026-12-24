@@ -183,7 +183,7 @@ function ActivityStrip(props: {
               accessibilityLabel={
                 unavailable()
                   ? uiText("overviewNoTime")
-                  : uiText("kanbanColumn", {
+                  : uiText("overviewStageCount", {
                       name: filterName(stage()),
                       count: count(),
                     })
