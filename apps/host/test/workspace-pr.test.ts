@@ -1,0 +1,418 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
+import type {
+  HostedReviewRequest,
+  HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
+import type { Machine } from "../src/machine-work";
+import { TaskWorkspace } from "../src/tasks/task-workspace";
+import { gitHere } from "../src/tasks/workspace";
+
+let root: string;
+let work: string;
+let remote: string;
+const gitAt = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+const git = (...args: string[]) => gitAt(work, ...args);
+const pr = {
+  number: 32,
+  url: "https://github.com/team/demo/pull/32",
+  state: "open" as const,
+};
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "yuki-pr-"));
+  work = join(root, "checkout");
+  remote = join(root, "origin.git");
+  gitAt(root, "init", "--bare", "-b", "main", remote);
+  gitAt(root, "init", "-b", "main", work);
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.org");
+  git("remote", "add", "origin", remote);
+  mkdirSync(join(work, ".github"));
+  writeFileSync(join(work, ".github/pull_request_template.md"), "## Test plan");
+  writeFileSync(join(work, "file"), "first\n");
+  git("add", ".");
+  git("commit", "-m", "Initial");
+  git("push", "origin", "main");
+  git("checkout", "-b", "topic");
+  writeFileSync(join(work, "file"), "second\n");
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+function panel(machineId = "local") {
+  const ask = gitHere("git").ask;
+  const calls: string[][] = [];
+  const run = vi.fn(
+    async (input: HostedReviewRequest): Promise<HostedReviewReply> => ({
+      pullRequest: input.create ? pr : null,
+    }),
+  );
+  const generate = vi.fn(
+    async (_prompt: string): Promise<string | undefined> => undefined,
+  );
+  const checkpoint = vi.fn(async () => undefined);
+  const badge = vi.fn(async () => ({ pullRequest: null }));
+  const machine = {
+    git: (
+      args: readonly string[],
+      cwd: string,
+      what: string,
+      timeout?: number,
+    ) => {
+      calls.push([...args]);
+      // The hosted identity is synthetic. Every git network operation uses the local bare remote.
+      if (args.includes("get-url"))
+        return Promise.resolve({
+          ok: true,
+          stdout: "git@github.com:team/demo.git\n",
+        });
+      return ask(args, cwd, what, timeout);
+    },
+    hostedReview: run,
+    checkpoint,
+    workspacePullRequest: badge,
+  } as unknown as Machine;
+  const workspace = new TaskWorkspace({
+    primaryId: "local",
+    machineOf: (id) => {
+      expect(id).toBe(machineId);
+      return machine;
+    },
+    warn: () => undefined,
+    tasks: () => [
+      {
+        id: "task",
+        projectId: "p",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "dir", path: work }],
+      },
+    ],
+    projects: () => [
+      {
+        id: "p",
+        machineId,
+        directories: [{ id: "dir", path: work, machineId }],
+      },
+    ],
+    reviewContext: () => ({
+      title: "Update file",
+      description: "Goal and acceptance",
+      report: "Verified",
+      review: "Review summary",
+      generate,
+    }),
+  });
+  const create = () =>
+    workspace.createPullRequest("task", "dir", {
+      autoCommit: true,
+      draft: true,
+    });
+  return { workspace, create, run, calls, checkpoint, generate, badge };
+}
+
+it.each(["local", "ssh-1"])(
+  "commits, sets upstream and binds the recovered PR without a second write on %s",
+  async (id) => {
+    const { workspace, run, create, generate, checkpoint } = panel(id);
+    await workspace.pullRequest("task", "dir", { branch: "topic" });
+    run
+      .mockResolvedValueOnce({ pullRequest: null })
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce({ pullRequest: pr });
+    expect(await create()).toMatchObject({ pullRequest: pr, branch: "topic" });
+    expect(git("log", "-1", "--format=%s")).toBe("Update file");
+    expect(git("rev-parse", "--abbrev-ref", "@{u}")).toBe("origin/topic");
+    expect(gitAt(remote, "rev-parse", "topic")).toBe(git("rev-parse", "HEAD"));
+    expect(checkpoint).toHaveBeenCalledOnce();
+    expect(run.mock.calls.map(([r]) => Boolean(r.create))).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    expect(run.mock.calls[1]?.[0]).toMatchObject({
+      root: work,
+      repo: "github.com/team/demo",
+      create: {
+        title: "Update file",
+        draft: true,
+        body: expect.stringContaining("## Test plan"),
+      },
+    });
+    for (const word of [
+      "Goal and acceptance",
+      "Verified",
+      "Review summary",
+      "+second",
+      "Update file",
+    ])
+      expect(generate.mock.calls[0]?.[0]).toContain(word);
+    expect(
+      (await workspace.pullRequest("task", "dir", { branch: "topic" }))
+        .pullRequest,
+    ).toEqual(pr);
+  },
+);
+it("fails closed on lookup failure, binds existing before mutations, and refuses implicit commit", async () => {
+  const { workspace, create, run, calls } = panel();
+  run
+    .mockResolvedValueOnce({ error: "gh_auth" })
+    .mockResolvedValueOnce({ pullRequest: pr });
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "gh_auth" },
+  });
+  expect(await create()).toMatchObject({ existing: true, pullRequest: pr });
+  await expect(
+    workspace.createPullRequest("task", "dir"),
+  ).rejects.toMatchObject({ problem: { code: "dirty_workspace" } });
+  expect(
+    calls.some((args) => args.includes("push") || args.includes("add")),
+  ).toBe(false);
+  expect(git("status", "--porcelain")).toBe("M file");
+});
+it("refuses default branches, detached HEAD, conflicts, stale panels and unsafe bases", async () => {
+  const { workspace, create, run } = panel();
+  await expect(
+    workspace.createPullRequest("task", "dir", { branch: "old" }),
+  ).rejects.toMatchObject({ problem: { code: "branch_changed" } });
+  await expect(
+    workspace.createPullRequest("task", "dir", { base: "--all" }),
+  ).rejects.toMatchObject({ problem: { code: "bad_args" } });
+  git("commit", "-am", "topic");
+  git("checkout", "--detach");
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "detached_head" },
+  });
+  git("checkout", "main");
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "default_branch" },
+  });
+  writeFileSync(join(work, "file"), "different\n");
+  git("commit", "-am", "other");
+  git("checkout", "topic");
+  expect(() => git("merge", "main")).toThrow();
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "unresolved_conflicts" },
+  });
+  expect(run).not.toHaveBeenCalled();
+});
+it("never forces a rewritten branch or creates a PR after push rejection", async () => {
+  const { workspace, create, run, calls } = panel();
+  git("commit", "-am", "before");
+  await workspace.push("task", "dir");
+  const remoteHead = gitAt(remote, "rev-parse", "topic");
+  git("commit", "--amend", "-m", "after");
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "needs_force_push" },
+  });
+  expect(gitAt(remote, "rev-parse", "topic")).toBe(remoteHead);
+  expect(
+    calls
+      .flat()
+      .some((arg) => arg.startsWith("--force") || arg.startsWith("+refs")),
+  ).toBe(false);
+  expect(run).toHaveBeenCalledOnce();
+});
+it("previews without writes, preserves edits and serializes concurrent calls", async () => {
+  const { workspace, run, generate, create } = panel();
+  generate.mockResolvedValueOnce(
+    JSON.stringify({ title: "Model", body: "Tested" }),
+  );
+  expect(await workspace.previewPullRequest("task", "dir", {})).toMatchObject({
+    title: "Model",
+    body: "Tested",
+    base: "main",
+  });
+  expect(git("rev-parse", "HEAD")).toBe(git("rev-parse", "main"));
+  expect(run).not.toHaveBeenCalled();
+  let release!: () => void;
+  const hold = new Promise<void>((done) => {
+    release = done;
+  });
+  run.mockImplementationOnce(async () => {
+    await hold;
+    return { pullRequest: null };
+  });
+  const pending = workspace.createPullRequest("task", "dir", {
+    title: "Edited",
+    body: "My text",
+    autoCommit: true,
+  });
+  try {
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    expect(await workspace.pullRequestProgress("task", "dir")).toEqual({
+      stage: "checking",
+    });
+    await expect(create()).rejects.toMatchObject({
+      problem: { code: "git_in_progress" },
+    });
+  } finally {
+    release();
+    await pending;
+  }
+  expect(run.mock.calls[1]?.[0].create).toMatchObject({
+    title: "Edited",
+    body: "My text",
+  });
+  expect(await workspace.pullRequestProgress("task", "dir")).toEqual({
+    stage: null,
+  });
+});
+
+it("discards an in-flight stale badge reply, including concurrent cache readers", async () => {
+  const { workspace, badge, create } = panel();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  badge.mockImplementationOnce(async () => {
+    await pending;
+    return { pullRequest: null };
+  });
+  const read = () => workspace.pullRequest("task", "dir", { branch: "topic" });
+  const before = [read(), read()];
+  try {
+    await create();
+  } finally {
+    release();
+  }
+  expect(await Promise.all(before)).toEqual([
+    { pullRequest: pr },
+    { pullRequest: pr },
+  ]);
+  expect(await read()).toEqual({ pullRequest: pr });
+  expect(badge).toHaveBeenCalledOnce();
+});
+
+it("does not replay an uncertain create when recovery also fails", async () => {
+  const { run, create } = panel();
+  run
+    .mockResolvedValueOnce({ pullRequest: null })
+    .mockResolvedValueOnce({ error: "pr_create_failed" })
+    .mockResolvedValueOnce({ error: "pr_lookup_failed" });
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "pr_create_failed" },
+  });
+  expect(run.mock.calls.map(([r]) => Boolean(r.create))).toEqual([
+    false,
+    true,
+    false,
+  ]);
+  expect(gitAt(remote, "rev-parse", "topic")).toBe(git("rev-parse", "HEAD"));
+});
+
+it("blocks a nonstandard remote default even with a different requested base", async () => {
+  const { workspace, run } = panel();
+  git("push", "origin", "topic");
+  gitAt(remote, "symbolic-ref", "HEAD", "refs/heads/topic");
+  await expect(
+    workspace.createPullRequest("task", "dir", {
+      base: "main",
+      autoCommit: true,
+    }),
+  ).rejects.toMatchObject({ problem: { code: "default_branch" } });
+  expect(run).not.toHaveBeenCalled();
+  expect(git("status", "--porcelain")).toBe("M file");
+});
+
+it("requires a new confirmation when files are added after preview", async () => {
+  const { workspace, calls } = panel();
+  const preview = await workspace.previewPullRequest("task", "dir", {});
+  expect(preview.paths).toEqual(["file"]);
+  writeFileSync(join(work, "unexpected"), "new\n");
+  await expect(
+    workspace.createPullRequest("task", "dir", {
+      autoCommit: true,
+      previewVersion: preview.version,
+    }),
+  ).rejects.toMatchObject({ problem: { code: "branch_changed" } });
+  expect(calls.flat()).not.toContain("add");
+});
+
+it.skipIf(process.platform === "win32")(
+  "routes preview to the simple tier and includes the stored code review for this checkout",
+  async () => {
+    const { World, registryOf, runtimeOf } = await import("./world");
+    const tool = join(root, "git-test");
+    writeFileSync(
+      tool,
+      `#!/bin/sh
+case " $* " in
+  *" remote get-url "*) echo git@github.com:team/demo.git ;;
+  *) exec git "$@" ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const prompts: string[] = [];
+    const simple = runtimeOf("claude", (turn) => {
+      prompts.push(turn.input);
+      turn.say(
+        JSON.stringify({ title: "Generated", body: "Check the changes" }),
+      );
+    });
+    const reviewer = runtimeOf("codex", (turn) =>
+      turn.say(
+        JSON.stringify({ summary: "Review of this change", findings: [] }),
+      ),
+    );
+    const world = await World.start({
+      git: tool,
+      runtimes: registryOf(simple, reviewer),
+      taskRuns: false,
+    });
+    try {
+      await world.call("tasks", "setSettings", {
+        dispatchTiers: { simple: [{ runtime: "claude", model: "tiny" }] },
+      });
+      const worker = await world.agent("Worker", "claude");
+      await world.agent("Reviewer", "codex");
+      const { project } = await world.project(work);
+      const { tasks } = await world.call<
+        import("@yuki/client-contracts").TaskResults["create"]
+      >("tasks", "create", {
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Update",
+            description: "Goal and acceptance",
+            assignee: worker.id,
+          },
+        ],
+      });
+      const task = tasks[0];
+      assert.isDefined(task);
+      const taskId = task.id;
+      const directoryId = task.directoryIds?.[0] ?? project.id;
+      world.host.product.tasks.board.setWorktree(
+        taskId,
+        directoryId,
+        work,
+        "topic",
+      );
+      await world.call("codeReview", "run", { taskId, directoryId });
+      const preview = await world.call("taskWorkspace", "previewPullRequest", {
+        taskId,
+        directoryId,
+      });
+      expect(preview).toMatchObject({
+        title: "Generated",
+        body: "Check the changes",
+      });
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("Goal and acceptance");
+      expect(prompts[0]).toContain("Review of this change");
+      expect(prompts[0]).toContain("## Test plan");
+    } finally {
+      await world.stop();
+    }
+  },
+  30_000,
+);

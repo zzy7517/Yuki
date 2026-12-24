@@ -34,6 +34,7 @@ import { useHost } from "../../services/host";
 import { LayoutSelect, SearchField } from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
+import { CreateReview, canCreateReview } from "./workspace-create-review";
 import { branchWords } from "./workspace-policy";
 import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
@@ -64,7 +65,12 @@ export type ChangesState = Pick<
   Partial<
     Pick<
       WorkspaceState,
-      "prefetchDiff" | "syncBranch" | "syncNotice" | "syncing"
+      | "refreshReview"
+      | "createPullRequest"
+      | "prefetchDiff"
+      | "syncBranch"
+      | "syncNotice"
+      | "syncing"
     >
   >;
 
@@ -856,6 +862,9 @@ function Repository(props: {
                 (section().answer ? "HEAD" : uiText("workspaceUnavailable"))}
             </Label>
           </View>
+          <If when={canCreateReview(props.state, section())}>
+            <CreateReview state={props.state} section={section()} />
+          </If>
           <PullRequestBadge
             pr={props.state.pullRequest(section().repo.target)}
           />
@@ -938,7 +947,14 @@ export function ChangesPane(props: {
       .sections()
       .some((s) => s.answer?.comparison || s.working.length || !s.answer);
   const showSearch = () => !props.state.gitless() && hasEntries();
+  const createSection = () => {
+    const section = props.state.sections()[0];
+    return section && canCreateReview(props.state, section)
+      ? section
+      : undefined;
+  };
   const hasBranchActions = () =>
+    Boolean(createSection()) ||
     (!props.state.plain() && props.state.pullRequest() !== null) ||
     showSearch();
   const anyMatches = () => {
@@ -991,6 +1007,11 @@ export function ChangesPane(props: {
               }}
             >
               <If when={!props.state.plain()}>
+                <If when={createSection()}>
+                  {(section) => (
+                    <CreateReview state={props.state} section={section()} />
+                  )}
+                </If>
                 <PullRequestBadge pr={props.state.pullRequest()} />
               </If>
               <If when={showSearch()}>

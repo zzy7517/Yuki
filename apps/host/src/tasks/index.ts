@@ -395,6 +395,7 @@ function indexesOf(value: unknown, what: string): number[] | undefined {
 }
 
 interface TasksDeps {
+  latestReview?: (taskId: string, directoryId: string) => string | undefined;
   bindings: RuntimeBindings;
   hostRuntimes: HostRuntimesReader;
   engine: Engine;
@@ -491,6 +492,7 @@ interface TasksDeps {
   now?: (() => number) | undefined;
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
   sessions: RunSessions &
+    Partial<Pick<Sessions, "oneshot">> &
     Pick<
       Sessions,
       | "refusedOf"
@@ -595,6 +597,19 @@ export class Tasks {
   /** Host-level rate and ping-pong loop guardrails for Worker-to-Worker messages. */
   readonly #messageGuard: WorkerMessageGuard;
 
+  #workerRuntime() {
+    return workerRuntime(
+      this.#deps.bindings,
+      this.#deps.agents,
+      this.#deps.projects,
+      this.#deps.primary.id,
+      {
+        read: () => this.#dispatchTiers,
+        hostRuntimes: this.#deps.hostRuntimes,
+      },
+    );
+  }
+
   constructor(deps: TasksDeps) {
     this.#deps = deps;
     this.#dispatchTiers = dispatchTiers(deps.settings);
@@ -696,6 +711,60 @@ export class Tasks {
       machineForAgent: (id) => {
         const agent = deps.agents.get(id);
         return agent ? (agent.machineId ?? deps.primary.id) : undefined;
+      },
+      reviewContext: (id, where) => {
+        const task = tasks.get(id);
+        const context = {
+          title: task?.title ?? "",
+          description: task?.description ?? "",
+        };
+        if (
+          !task ||
+          !this.#dispatchTiers.simple?.length ||
+          !deps.sessions.oneshot
+        )
+          return context;
+        const chat = this.#chats.id(id);
+        const report = chat
+          ? deps.store.get<{ text: string }>(
+              `SELECT text FROM message
+            WHERE conversation_id = ? AND kind = 'message' AND author = 'agent'
+              AND status = 'done' AND json_valid(data)
+              AND json_extract(data, '$.taskReport') = 1
+              AND coalesce(json_extract(data, '$.taskRole'), 'executor') = 'executor'
+            ORDER BY seq DESC LIMIT 1`,
+              chat,
+            )?.text
+          : undefined;
+        return {
+          ...context,
+          report: report ?? "",
+          review: deps.latestReview?.(id, where.directoryId) ?? "",
+          generate: async (prompt: string) => {
+            const selection = await this.#workerRuntime()(
+              { tier: "simple" },
+              task.projectId,
+              executorOf(task) ?? "",
+              undefined,
+              where.machineId,
+            );
+            if (!selection) return;
+            const agent = deps.agents.require(selection.id);
+            if ((agent.machineId ?? deps.primary.id) !== where.machineId)
+              return;
+            const result = await deps.sessions.oneshot?.(agent, {
+              restricted: true,
+              conversationId: null,
+              cwd: where.path,
+              prompt,
+              name: "Pull request",
+              timeoutMs: 30_000,
+            });
+            return result?.end.status === "completed" && !result.timedOut
+              ? result.text
+              : undefined;
+          },
+        };
       },
       tasks: () => tasks.list(),
       projects: () => deps.projects.list(),
@@ -1586,16 +1655,7 @@ export class Tasks {
       return this.#deps.executionMemorySession?.(toolContext, detail);
     };
     const shared = {
-      workerRuntime: workerRuntime(
-        this.#deps.bindings,
-        this.#deps.agents,
-        this.#deps.projects,
-        this.#deps.primary.id,
-        {
-          read: () => this.#dispatchTiers,
-          hostRuntimes: this.#deps.hostRuntimes,
-        },
-      ),
+      workerRuntime: this.#workerRuntime(),
       board: this.board,
       agents: this.#deps.agents,
       projects: this.#deps.projects,
@@ -3100,6 +3160,64 @@ export class Tasks {
         { unordered: true },
       ),
 
+      op(
+        wire,
+        "taskWorkspace",
+        "pullRequestProgress",
+        (args) =>
+          this.#workspacePanel.pullRequestProgress(
+            args.string("taskId"),
+            panelDirectory(args),
+          ),
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "taskWorkspace",
+        "push",
+        (args) =>
+          this.#workspacePanel.push(
+            args.string("taskId"),
+            panelDirectory(args),
+            args.optionalString("branch"),
+          ),
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "taskWorkspace",
+        "previewPullRequest",
+        (args) =>
+          this.#workspacePanel.previewPullRequest(
+            args.string("taskId"),
+            panelDirectory(args),
+            {
+              branch: args.optionalString("branch"),
+              base: args.optionalString("base"),
+            },
+          ),
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "taskWorkspace",
+        "createPullRequest",
+        (args) =>
+          this.#workspacePanel.createPullRequest(
+            args.string("taskId"),
+            panelDirectory(args),
+            {
+              branch: args.optionalString("branch"),
+              base: args.optionalString("base"),
+              title: args.optionalString("title"),
+              body: args.optionalString("body"),
+              draft: args.optionalBoolean("draft"),
+              previewVersion: args.optionalString("previewVersion"),
+              autoCommit: args.optionalBoolean("autoCommit"),
+            },
+          ),
+        { unordered: true },
+      ),
       op(
         wire,
         "taskWorkspace",

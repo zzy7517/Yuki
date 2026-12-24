@@ -9,6 +9,7 @@ import type {
   WorkspaceDiffView,
   WorkspaceChangeView,
   WorkspaceFileView,
+  WorkspacePrOptions,
   WorkspacePullRequestView,
   WorkspaceStatusView,
   WorkspaceSyncStrategy,
@@ -1645,6 +1646,54 @@ export function createWorkspaceState(
     }
   }
 
+  async function createPullRequest(
+    target: WorkspaceTarget,
+    branch: string,
+    options: WorkspacePrOptions,
+  ) {
+    if (!alive || !target.taskId) return;
+    const key = workspaceTargetKey(target);
+    try {
+      const result = await host.call(
+        "taskWorkspace",
+        "createPullRequest",
+        { ...target, ...options, branch },
+        { timeoutMs: 240_000 },
+      );
+      prSeq.set(key, (prSeq.get(key) ?? 0) + 1);
+      setCachedPullRequest(
+        host,
+        address,
+        target,
+        result.branch,
+        result.pullRequest,
+      );
+      if (
+        alive &&
+        checkouts().find((one) => sameTarget(one.repo.target, target))?.answer
+          ?.branch === result.branch
+      ) {
+        setPullRequestEntry(key, result.pullRequest);
+        if (result.existing)
+          showToast({ title: uiText("workspacePrExisting") });
+      }
+    } finally {
+      // A commit may have succeeded even when a later push or create failed.
+      clearWorkspaceStatusSnapshot(host, address, target);
+      clearWorkspaceTreeSnapshot(host, address, target);
+      if (alive) {
+        const path = checkouts().find((one) =>
+          sameTarget(one.repo.target, target),
+        )?.answer?.path;
+        forgetCheckout(checkoutOf(target, path ?? ""));
+        forgetCheckout(checkoutOf(target, ""));
+        void read({ target });
+        if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
+      }
+      notifyWorkspaceMutated(host, target, instanceId);
+    }
+  }
+
   async function commit() {
     const message = words().trim();
     if (!defaultTarget.taskId || !message || committing()) return;
@@ -2246,6 +2295,12 @@ export function createWorkspaceState(
     files,
     query,
     changesQuery,
+    refreshReview: (target: WorkspaceTarget, branch: string) => {
+      prAsked.delete(workspaceTargetKey(target));
+      void readPullRequest(target, branch);
+      void read({ target });
+    },
+    createPullRequest,
     pullRequest,
     words,
     committing,

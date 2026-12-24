@@ -1034,6 +1034,61 @@ test("hides redundant absolute paths in favor of the concise repository name and
   await app.waitFor("label:src/login.ts");
 });
 
+test("reopening Changes observes a running PR and binds its result without issuing another write", async () => {
+  const app = await openAt("pr-create-resume");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Pushing branch…");
+  await app.waitFor("id:workspace-pr-open");
+  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
+});
+
+test("creates from a clean branch in one call and replaces the action with its PR", async () => {
+  const app = await openAt("pr-create-clean");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Create PR");
+  await app.press("label:Create PR");
+  await app.waitFor("id:workspace-pr-open");
+  expect(sent(app)).toContain("yuki/task-2/false");
+  expect(sent(app)).not.toContain("previewPullRequest");
+  expect(app.shows("label:Create PR")).toBe(false);
+});
+
+test("dirty PR creation requires confirmation, passes edits and draft choice to the host", async () => {
+  const app = await openAt("pr-create-dirty");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Create PR");
+  await app.press("label:Create PR");
+  await app.waitFor("label:Commit, push and create PR");
+  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
+  expect(app.texts().join(" ")).toContain(
+    "All 4 changed files will be committed",
+  );
+  await app.press("label:Create as draft");
+  await app.type("label:PR title", "Edited");
+  await app.press("label:Commit, push and create PR");
+  await app.waitFor("id:workspace-pr-draft");
+  expect(sent(app)).toContain("yuki/task-2/true/true/");
+  expect(sent(app)).toContain("Edited/Verify login");
+});
+
+test("a rejected push keeps the PR preview and directs the user to check remote history", async () => {
+  const app = await openAt("pr-create-force");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Edit PR or create draft");
+  await app.press("label:Edit PR or create draft");
+  await app.waitFor("label:Commit, push and create PR");
+  await app.press("label:Commit, push and create PR");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("Check remote commits")),
+  );
+  expect(app.shows("label:PR title")).toBe(true);
+  expect(sent(app).split("taskWorkspace.createPullRequest").length).toBe(2);
+});
+
 test("distinguishes Open, Draft, and Merged PR badges with distinct icons and opens external URLs", async () => {
   // Open PR
   const openPr = await openAt("pr-open");

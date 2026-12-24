@@ -184,6 +184,86 @@ export const taskWorkspaceMessages = {
   workspaceSearchChanges: ["Search changes", "搜索更改"],
   workspaceRefresh: ["Refresh workspace", "刷新工作区"],
   workspacePrNumber: ["PR #{{number}}", "PR #{{number}}"],
+  workspacePrCreate: ["Create PR", "创建 PR"],
+  workspacePrOptions: ["Edit PR or create draft", "编辑 PR 或创建草稿"],
+  workspacePrConfirm: ["Commit, push and create PR", "提交、推送并创建 PR"],
+  workspacePrPush: ["Push and create PR", "推送并创建 PR"],
+  workspacePrCount: [
+    "All {{count}} changed files will be committed, including untracked files",
+    "将提交全部 {{count}} 个更改的文件，包括未跟踪文件",
+  ],
+  workspacePrScope: [
+    "All changes in {{branch}} will be committed, including untracked files",
+    "将提交 {{branch}} 的全部更改，包括未跟踪文件",
+  ],
+  workspacePrTarget: [
+    "{{branch}} into {{base}}",
+    "从 {{branch}} 合入 {{base}}",
+  ],
+  workspacePrTitle: ["PR title", "PR 标题"],
+  workspacePrBody: ["PR description", "PR 正文"],
+  workspacePrMakeDraft: ["Create as draft", "创建为草稿"],
+  workspacePrChecking: ["Checking branch…", "正在检查分支…"],
+  workspacePrCommitting: ["Committing changes…", "正在提交更改…"],
+  workspacePrPushing: ["Pushing branch…", "正在推送分支…"],
+  workspacePrGenerating: ["Writing description…", "正在生成描述…"],
+  workspacePrCreating: ["Creating PR…", "正在创建 PR…"],
+  workspacePrExisting: [
+    "Linked existing PR. No changes pushed",
+    "已关联已有 PR，未推送更改",
+  ],
+  workspacePrGh: [
+    "Check GitHub CLI and run gh auth login on the workspace machine",
+    "在工作区所在机器上检查 GitHub CLI 并运行 gh auth login",
+  ],
+  workspacePrGlab: [
+    "Check GitLab CLI and run glab auth login on the workspace machine",
+    "在工作区所在机器上检查 GitLab CLI 并运行 glab auth login",
+  ],
+  workspacePrForce: [
+    "Push rejected. Check remote commits and sync, or explicitly confirm a force push in the terminal",
+    "推送被拒绝。请核对远端提交并同步，如需强推请在终端确认",
+  ],
+  workspacePrLookup: [
+    "Could not verify existing PRs. Check CLI access and the remote repository",
+    "无法核实已有 PR。请检查命令行工具的权限和远端仓库",
+  ],
+  workspacePrFetch: [
+    "Fetch the remote branch before previewing this PR",
+    "请先刷新远端分支再预览 PR",
+  ],
+  workspacePrRemote: [
+    "Check the remote repository, default branch and push URL",
+    "请检查远端仓库、默认分支和推送地址",
+  ],
+  workspacePrPushFailed: [
+    "Push failed. Check the network and remote write access",
+    "推送失败。请检查网络和远端写入权限",
+  ],
+  workspacePrUnconfirmed: [
+    "Branch pushed. Check the remote for a PR before trying again",
+    "分支已推送。请先到远端查看是否已有 PR",
+  ],
+  workspacePrUpgrade: [
+    "Reconnect to upgrade the remote program",
+    "请重新连接以升级远端程序",
+  ],
+  workspacePrStale: [
+    "Workspace changed. Check the branch and changes again",
+    "工作区已变化。请重新核对分支和更改",
+  ],
+  workspacePrConflicts: [
+    "Resolve conflicts before creating a PR",
+    "请先解决冲突再创建 PR",
+  ],
+  workspacePrDefault: [
+    "Switch to a feature branch before creating a PR",
+    "请切换到开发分支再创建 PR",
+  ],
+  workspacePrEmpty: [
+    "No new commits for this base branch",
+    "相对目标分支没有新提交",
+  ],
   workspacePrOpen: ["Open", "未合入"],
   workspacePrDraft: ["Draft", "草稿"],
   workspacePrMerged: ["Merged", "已合入"],

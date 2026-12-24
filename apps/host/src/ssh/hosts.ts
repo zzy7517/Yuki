@@ -26,6 +26,10 @@
  * What that asks of this file is that a call which waited re-reads its host before it writes
  * (`test`, `#askFacts`): another client may have changed or forgotten it meanwhile.
  */
+import {
+  type HostedReviewRequest,
+  type HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
 import type {
   MachinePlaceOp,
   MachinePlaceReply,
@@ -913,6 +917,27 @@ export class SshHosts {
       return undefined;
     try {
       return await program.request("workspace.diffBatch", req);
+    } catch (error) {
+      throw this.#unreached(error);
+    }
+  }
+
+  async hostedReview(
+    machineId: string,
+    req: HostedReviewRequest,
+  ): Promise<HostedReviewReply> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.hostedReview"))
+      throw new Refusal(
+        "remote_upgrade",
+        "Reconnect to upgrade the remote program",
+      );
+    try {
+      return await program.request(
+        "workspace.hostedReview",
+        req,
+        req.create ? 50_000 : 20_000,
+      );
     } catch (error) {
       throw this.#unreached(error);
     }

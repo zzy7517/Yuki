@@ -352,6 +352,8 @@ function Fixture(props: {
     new Promise<void>((done) => {
       pendingChanges.push(done);
     });
+  let prResumed = false;
+  const prCreate = scenario.startsWith("pr-create");
   const prScenario = scenario.startsWith("pr-");
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
@@ -412,6 +414,13 @@ function Fixture(props: {
               ]
             : []),
       ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
+      ...(prCreate
+        ? [
+            "taskWorkspace.createPullRequest",
+            "taskWorkspace.previewPullRequest",
+            "taskWorkspace.pullRequestProgress",
+          ]
+        : []),
       ...(prScenario ? ["taskWorkspace.pullRequest"] : []),
       // The terminal action is drawn only where the host declared its ops.
       ...(scenario.endsWith("terminal")
@@ -930,6 +939,73 @@ function Fixture(props: {
           },
         },
       } satisfies WorkspaceStatusView;
+    }
+    if (prCreate) {
+      if (action === "status" && scenario === "pr-create-clean")
+        return { ...status, changes: [] };
+      if (action === "previewPullRequest")
+        return {
+          changeCount: status.changes.length,
+          paths: status.changes.map((change) => change.path),
+          version: "current",
+          title: "Login update",
+          body: "Verify login",
+          base: "main",
+          branch: status.branch,
+        };
+      if (action === "pullRequestProgress") {
+        if (scenario === "pr-create-resume" && !prResumed) {
+          prResumed = true;
+          return { stage: "pushing" };
+        }
+        return { stage: null };
+      }
+      if (
+        action === "pullRequest" &&
+        prResumed &&
+        sent().filter((call) =>
+          call.startsWith("taskWorkspace.pullRequestProgress"),
+        ).length > 1
+      )
+        return {
+          pullRequest: {
+            number: 31,
+            url: "https://github.com/acme/portal/pull/31",
+            state: "open",
+          },
+        };
+
+      if (action === "createPullRequest") {
+        if (scenario === "pr-create-force")
+          throw new WireError("server", "Rejected", {
+            code: "needs_force_push",
+          });
+        const options = args as {
+          autoCommit: boolean;
+          draft?: boolean;
+          title?: string;
+          body?: string;
+        };
+        sent.set([
+          ...sent(),
+          [
+            scope.branch,
+            String(options.autoCommit),
+            String(options.draft),
+            options.title,
+            options.body,
+          ].join("/"),
+        ]);
+        return {
+          branch: status.branch,
+          existing: false,
+          pullRequest: {
+            number: 31,
+            url: "https://github.com/acme/portal/pull/31",
+            state: options.draft ? "draft" : "open",
+          },
+        };
+      }
     }
     if (action === "pullRequest") {
       if (scenario === "pr-slow") {

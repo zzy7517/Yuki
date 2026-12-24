@@ -2444,6 +2444,35 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         }),
       );
     },
+    "workspace.hostedReview": async (client, id, params) => {
+      const input = params.create as Record<string, unknown> | undefined;
+      if (
+        input !== undefined &&
+        (!input ||
+          typeof input.body !== "string" ||
+          typeof input.draft !== "boolean")
+      )
+        throw badRequest("invalid review options");
+      respond(
+        client,
+        id,
+        await services.hostedReview({
+          root: text(params, "root"),
+          repo: text(params, "repo"),
+          branch: text(params, "branch"),
+          ...(input
+            ? {
+                create: {
+                  base: text(input, "base"),
+                  title: text(input, "title"),
+                  body: String(input.body),
+                  draft: input.draft === true,
+                },
+              }
+            : {}),
+        }),
+      );
+    },
     "workspace.pullRequest": async (client, id, params) =>
       respond(
         client,

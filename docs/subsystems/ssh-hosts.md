@@ -22,6 +22,8 @@
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
+[任务分支创建 PR 或 MR](../workspace/README.md) 时，Git 操作沿用 `git.run`。[SshHosts.hostedReview](../../apps/host/src/ssh/hosts.ts) 只向声明 `workspace.hostedReview` 的守护进程发出查重和建单请求。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
+
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 
 `worktree.leftovers` 在扫描工作区时可附带按路径索引的写入层占用，`worktree.layerGuide` 可附带该执行机的数据库占用汇总。两者均由执行机[读取文件元数据](../../packages/reposcan/src/layerfs/storage.ts)，不传回登记表内容。旧程序省略可选字段时沿用目录大小和环境检查。详见[任务工作空间](tasks.md#layerfs-工作空间)。

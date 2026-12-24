@@ -397,8 +397,50 @@ export interface TaskWorkspaceDiffBatchResult {
   truncated?: boolean;
 }
 
+export type WorkspacePrStage =
+  | "checking"
+  | "committing"
+  | "pushing"
+  | "generating"
+  | "creating";
+
+export interface WorkspacePrOptions {
+  /** Reject a stale panel if the checkout changed branches. */
+  branch?: string | undefined;
+  base?: string | undefined;
+  title?: string | undefined;
+  body?: string | undefined;
+  draft?: boolean | undefined;
+  /** Bind confirmation to the previewed repository, branch tips and Git status entries. */
+  previewVersion?: string | undefined;
+  /** Explicit consent to stage and commit the entire checkout. */
+  autoCommit?: boolean | undefined;
+}
+
+export type WorkspacePrTarget = {
+  taskId: string;
+  directoryId?: string;
+  projectId?: string;
+  branch?: string | undefined;
+};
+export type WorkspacePrPreview = {
+  version: string;
+  /** All status entries count, including untracked files. Only the first few names are shown. */
+  changeCount: number;
+  paths: string[];
+  title: string;
+  body: string;
+  base: string;
+  branch: string;
+};
+
 export interface TaskWorkspaceArgs {
   status: WorkspaceTarget & { refreshRemote?: boolean };
+  /** Completion includes an existing review when an authoritative lookup matched. */
+  createPullRequest: WorkspacePrTarget & WorkspacePrOptions;
+  previewPullRequest: WorkspacePrTarget & { base?: string };
+  pullRequestProgress: WorkspacePrTarget;
+  push: WorkspacePrTarget;
   /** Non-blocking lookup of the PR/MR associated with the current branch (cached, degrades silently). */
   pullRequest: WorkspaceTarget & { branch?: string; refresh?: boolean };
   /** Omit branch to reset to the automatic baseline. */
@@ -520,6 +562,15 @@ export interface TaskWorkspaceArgs {
 /** What the `taskWorkspace` calls answer. */
 export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
+  createPullRequest: {
+    pullRequest: WorkspacePullRequestView;
+    branch: string;
+    /** Matched before any local write. A recovered create has already pushed. */
+    existing: boolean;
+  };
+  previewPullRequest: WorkspacePrPreview;
+  pullRequestProgress: { stage: WorkspacePrStage | null };
+  push: { branch: string };
   pullRequest: TaskWorkspacePullRequestResult;
   setComparison: WorkspaceStatusView;
   syncBranch: TaskWorkspaceSyncBranchResult;

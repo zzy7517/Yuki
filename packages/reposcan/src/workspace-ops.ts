@@ -19,6 +19,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { gitEnv } from "./git";
 import { isValidBranchRef } from "./remote-git";
 import { validWorkspacePath, workspaceFile } from "./workspace-file";
 
@@ -104,7 +105,14 @@ export type WorkspacePullRequestReply = {
   readonly pullRequest: WorkspacePullRequestView | null;
 };
 
+export interface WorkspaceExecOptions {
+  timeoutMs?: number;
+  maxBuffer?: number;
+  stdin?: string;
+}
+
 export interface WorkspaceExecResult {
+  readonly failure?: "auth" | "missing" | "failed";
   readonly ok: boolean;
   readonly stdout: string;
 }
@@ -126,7 +134,7 @@ export interface WorkspaceOpsDeps {
     command: string,
     args: readonly string[],
     cwd: string,
-    options?: { timeoutMs?: number; maxBuffer?: number },
+    options?: WorkspaceExecOptions,
   ) => Promise<WorkspaceExecResult>;
   readonly warn?: (message: string) => void;
 }
@@ -1690,14 +1698,15 @@ export async function workspaceDiffBatch(
 const PR_CLI_TIMEOUT_MS = 5_000;
 const PR_CLI_MAX_BUFFER = 256 * 1024;
 
-function defaultExec(
+export function defaultExec(
   command: string,
   args: readonly string[],
   cwd: string,
-  options: { timeoutMs?: number; maxBuffer?: number } = {},
+  options: WorkspaceExecOptions = {},
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<WorkspaceExecResult> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       command,
       [...args],
       {
@@ -1706,15 +1715,23 @@ function defaultExec(
         maxBuffer: options.maxBuffer ?? PR_CLI_MAX_BUFFER,
         windowsHide: true,
         env: {
-          ...process.env,
+          ...gitEnv(environment),
           GH_PROMPT_DISABLED: "1",
           GLAB_NO_PROMPT: "1",
           GIT_TERMINAL_PROMPT: "0",
         },
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (error) {
-          resolve({ ok: false, stdout: "" });
+          const failure =
+            error.code === "ENOENT"
+              ? "missing"
+              : /auth login|not logged in|authentication|HTTP 401|bad credentials/i.test(
+                    stderr,
+                  )
+                ? "auth"
+                : "failed";
+          resolve({ ok: false, stdout: "", failure });
           return;
         }
         resolve({
@@ -1723,6 +1740,9 @@ function defaultExec(
         });
       },
     );
+    // A CLI may exit before consuming stdin (e.g. old glab, missing authentication).
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(options.stdin);
   });
 }
 

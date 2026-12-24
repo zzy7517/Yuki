@@ -11,6 +11,11 @@
  * dependencies a worktree is given. The SSH adapter delegates to `ssh/hosts.ts` (and through it
  * `ssh/remote.ts`); this machine answers with its own place ops and its own git, run here.
  */
+import {
+  hostedReview,
+  type HostedReviewRequest,
+  type HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
 import type {
   ArtifactPullChunkReply,
   ArtifactPullChunkRequest,
@@ -105,6 +110,7 @@ export interface Machine {
   workspaceDiffBatch?(
     req: WorkspaceDiffBatchRequest,
   ): Promise<WorkspaceDiffBatchReply | undefined>;
+  hostedReview?(req: HostedReviewRequest): Promise<HostedReviewReply>;
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined>;
@@ -239,6 +245,7 @@ function here(deps: MachineDeps): Machine {
     workspaceStatus: (req) => workspaceStatus(req, localWorkspaceOps),
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
+    hostedReview: (req) => hostedReview(req),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
     artifactReadLocal: (root, relPath) => readLocalArtifact(root, relPath),
     artifactPullChunk: (req) => pullLocalArtifactChunk(req),
@@ -336,6 +343,7 @@ function there(
     workspaceStatus: (req) => ssh.workspaceStatus(machineId, req),
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
+    hostedReview: (req) => ssh.hostedReview(machineId, req),
     workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
     artifactPullChunk: (req, timeoutMs) =>
       ssh.artifactPullChunk(machineId, req, timeoutMs),

@@ -9,6 +9,8 @@ import {
   type WorkspaceOpError,
 } from "@yuki/reposcan/workspace-ops";
 import type {
+  WorkspacePrOptions,
+  WorkspacePrStage,
   TaskWorkspaceCommitResult,
   TaskWorkspaceDiffBatchEntry,
   TaskWorkspaceDiffBatchItem,
@@ -32,6 +34,7 @@ import {
   refreshComparisonRemote,
   remoteRefs,
 } from "./workspace-comparison";
+import { WorkspaceReview, type ReviewContext } from "./workspace-pr";
 import { syncCheckoutBranch } from "./workspace-sync";
 import type { MachineOf } from "../machine-work";
 import { sanitizeSecretText } from "../redact";
@@ -97,6 +100,7 @@ interface ProjectOnMachine {
 }
 
 export type BoundCheckout = Checkout & {
+  remoteName?: string;
   key: string;
   base: string | null;
   /** Project/directory configured default branch name, if any. */
@@ -170,6 +174,7 @@ export interface TaskWorkspaceDeps {
   settings?: Pick<Settings, "get" | "set">;
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
+  reviewContext?: (taskId: string, where: BoundCheckout) => ReviewContext;
   tasks: () => TaskWithWorkspaces[];
   projects: () => ProjectOnMachine[];
   /** The machine a workspace is on, as every rule asks of it. */
@@ -192,7 +197,8 @@ const PR_CACHE_MAX = 64;
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
   readonly #warn: (message: string) => void;
-  readonly #syncingWorkspaces = new Set<string>();
+  readonly #prProgress = new Map<string, WorkspacePrStage>();
+  readonly #busyWorkspaces = new Set<string>();
   readonly #prCache = new Map<
     string,
     { value: WorkspacePullRequestView | null; expiresAt: number }
@@ -220,6 +226,19 @@ export class TaskWorkspace {
     return this.#statusFast(where, refreshRemote);
   }
 
+  #rememberPr(key: string, value: WorkspacePullRequestView | null) {
+    this.#prCache.delete(key);
+    this.#prCache.set(key, {
+      value,
+      expiresAt: Date.now() + (value ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS),
+    });
+    while (this.#prCache.size > PR_CACHE_MAX) {
+      const oldest = this.#prCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.#prCache.delete(oldest);
+    }
+  }
+
   /**
    * Non-blocking, TTL-cached lookup of the PR/MR for the workspace's current branch.
    * Never throws on missing CLI/network/remote capability; returns `{ pullRequest: null }`.
@@ -243,7 +262,8 @@ export class TaskWorkspace {
       }
       const pending = this.#prInFlight.get(cacheKey);
       if (pending) {
-        return { pullRequest: await pending };
+        const value = await pending;
+        return { pullRequest: this.#prCache.get(cacheKey)?.value ?? value };
       }
     }
     const lookup = where.machine
@@ -257,23 +277,103 @@ export class TaskWorkspace {
     this.#prInFlight.set(cacheKey, lookup);
     try {
       const value = await lookup;
-      this.#prCache.delete(cacheKey);
-      this.#prCache.set(cacheKey, {
-        value,
-        expiresAt:
-          Date.now() + (value ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS),
-      });
-      while (this.#prCache.size > PR_CACHE_MAX) {
-        const oldest = this.#prCache.keys().next().value;
-        if (oldest === undefined) break;
-        this.#prCache.delete(oldest);
-      }
+      if (this.#prInFlight.get(cacheKey) !== lookup)
+        return { pullRequest: this.#prCache.get(cacheKey)?.value ?? value };
+      this.#rememberPr(cacheKey, value);
       return { pullRequest: value };
     } finally {
       if (this.#prInFlight.get(cacheKey) === lookup) {
         this.#prInFlight.delete(cacheKey);
       }
     }
+  }
+
+  async pullRequestProgress(taskId: string, directoryId?: string) {
+    if (!this.#prProgress.size) return { stage: null };
+    const where = await this.#where(taskId, directoryId, { probe: false });
+    return { stage: this.#prProgress.get(where.scope) ?? null };
+  }
+
+  async #exclusive<T>(where: BoundCheckout, work: () => Promise<T>) {
+    const key = JSON.stringify([where.machineId, where.path]);
+    if (this.#busyWorkspaces.has(key))
+      throw new Refusal(
+        "git_in_progress",
+        "Workspace Git operation in progress",
+      );
+    this.#busyWorkspaces.add(key);
+    try {
+      return await work();
+    } finally {
+      this.#busyWorkspaces.delete(key);
+      this.#prProgress.delete(where.scope);
+    }
+  }
+
+  async push(taskId: string, directoryId?: string, branch?: string) {
+    const where = await this.#where(taskId, directoryId);
+    return this.#exclusive(where, async () => {
+      const review = new WorkspaceReview(
+        where,
+        { branch },
+        { title: "", description: "" },
+        () => {},
+      );
+      const source = await review.inspect();
+      return review.push(source);
+    });
+  }
+
+  #review(taskId: string, where: BoundCheckout, options: WorkspacePrOptions) {
+    this.#prProgress.set(where.scope, "checking");
+    return new WorkspaceReview(
+      where,
+      options,
+      this.#deps.reviewContext?.(taskId, where) ?? {
+        title: "",
+        description: "",
+      },
+      (stage) => this.#prProgress.set(where.scope, stage),
+    );
+  }
+
+  async previewPullRequest(
+    taskId: string,
+    directoryId: string | undefined,
+    options: WorkspacePrOptions,
+  ) {
+    const where = await this.#where(taskId, directoryId);
+    return this.#exclusive(where, async () => {
+      const review = this.#review(taskId, where, options);
+      const source = await review.inspect();
+      return review.preview(
+        source,
+        await review.repo(source.remote),
+        await review.loadBase(source, false),
+      );
+    });
+  }
+
+  async createPullRequest(
+    taskId: string,
+    directoryId: string | undefined,
+    options: WorkspacePrOptions = {},
+  ) {
+    const where = await this.#where(taskId, directoryId);
+    return this.#exclusive(where, async () => {
+      const result = await this.#review(taskId, where, options).create(
+        async (message) => {
+          await this.#commit(where, taskId, message);
+        },
+      );
+      for (const branch of ["", result.branch]) {
+        const key = JSON.stringify([where.machineId, where.path, branch]);
+        this.#prInFlight.delete(key);
+        this.#prCache.delete(key);
+        if (branch) this.#rememberPr(key, result.pullRequest);
+      }
+      return result;
+    });
   }
 
   async setComparison(owner: Owner, directoryId?: string, branch?: string) {
@@ -303,15 +403,7 @@ export class TaskWorkspace {
     const where = await this.#where(owner, options.directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
-    const lockKey = JSON.stringify([where.machineId, where.path]);
-    if (this.#syncingWorkspaces.has(lockKey)) {
-      throw new Refusal(
-        "git_in_progress",
-        "Another Git sync is already in progress in this workspace",
-      );
-    }
-    this.#syncingWorkspaces.add(lockKey);
-    try {
+    return this.#exclusive(where, async () => {
       const saved = this.#deps.settings?.get(where.key);
       const result = await syncCheckoutBranch(where, {
         strategy,
@@ -342,9 +434,7 @@ export class TaskWorkspace {
         status.comparison = { ...status.comparison, freshness: "fetched" };
       }
       return { ...result, status };
-    } finally {
-      this.#syncingWorkspaces.delete(lockKey);
-    }
+    });
   }
 
   async #statusFast(
@@ -702,6 +792,10 @@ export class TaskWorkspace {
     const where = await this.#where(taskId, directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
+    return this.#exclusive(where, () => this.#commit(where, taskId, words));
+  }
+
+  async #commit(where: BoundCheckout, taskId: string, words: string) {
     const commit = await commitAll(where, words);
     if (
       this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
@@ -892,6 +986,7 @@ export class TaskWorkspace {
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: BoundCheckout = {
+      remoteName: checkoutRemote,
       key: "workspace.compare." + JSON.stringify([project.id, directory.id]),
       base,
       defaultBranch,

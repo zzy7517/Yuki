@@ -41,11 +41,21 @@
 
 ## 和远端分支比较与同步
 
-「更改」页签顶部的「比较分支」选一个远端分支，[主机](../../apps/host/src/tasks/workspace-comparison.ts)与[远端工作区服务](../../apps/remote/src/workspace-ops.ts)共用 `selectAutomaticComparisonTarget` 决定自动比较基准：除用户显式指定非任务基线分支外，优先对齐项目配置的默认分支、`origin/HEAD`、其他远端 `HEAD`、`origin/main`、`origin/master`（不被 `yuki/task-*` 等旧任务分支带偏），再拿它的远端跟踪快照和 HEAD 比，并返回 `ahead` / `behind` 提交计数。常态下同行右侧仅以紧凑的 `↑N ↓M` 展示领先/落后提交数，不再在下方展示本地快照 OID 或常态比较结论长句；仅在手动点「刷新远端」失败时提示「刷新失败 · 远端状态未知」（已读到的改动留着），或在存在阻断对比的异常状态（远端引用不可用、尚无 HEAD 提交、找不到共同祖先、共同祖先不止一个、无法比较分支）时在下方给出简短提示。只有手动点「刷新远端」才访问网络。
+「更改」页签顶部的「比较分支」选一个远端分支，[主机](../../apps/host/src/tasks/workspace-comparison.ts)与[远端工作区服务](../../apps/remote/src/workspace-ops.ts)共用 `selectAutomaticComparisonTarget` 决定自动比较基准：除用户显式指定非任务基线分支外，优先对齐项目配置的默认分支、`origin/HEAD`、其他远端 `HEAD`、`origin/main`、`origin/master`（不被 `yuki/task-*` 等旧任务分支带偏），再拿它的远端跟踪快照和 HEAD 比，并返回 `ahead` / `behind` 提交计数。常态下同行右侧仅以紧凑的 `↑N ↓M` 展示领先/落后提交数，不再在下方展示本地快照 OID 或常态比较结论长句；仅在手动点「刷新远端」失败时提示「刷新失败 · 远端状态未知」（已读到的改动留着），或在存在阻断对比的异常状态（远端引用不可用、尚无 HEAD 提交、找不到共同祖先、共同祖先不止一个、无法比较分支）时在下方给出简短提示。分支比较只有手动点「刷新远端」才访问网络。
 
 工作区面板在「文件」页签头部保留紧凑的手动刷新按钮，并继续随面板打开、切回前台（`lifecycle() === "active"`）、重连恢复、智能体运行或工具步骤结束、保存文件、提交、刷新远端与分支同步自动刷新。
 
-「更改」页签顶部展示清爽的分支行（分支名 + 右侧 PR 标识与折叠式更改筛选搜索图标按钮；多仓模式搜索图标位于面板顶部工具位，点击按需展开/收起搜索框，不再单独占行显示「所有更改」汇总行）。当主机声明 `taskWorkspace.pullRequest` 时，客户端在打开「更改」页签后通过独立无序的 `taskWorkspace.pullRequest` 异步查询当前分支关联的 PR/MR（本机直接执行、SSH 远端经守护进程 `workspace.pullRequest` 执行，主机按 `(machineId, path, branch)` 缓存 60 秒并合并并发请求，缺失 CLI/认证失败/超时/旧远端守护进程均静默降级为 `null`，不阻塞 `taskWorkspace.status` 或 `tree`）：有 PR 时在分支行右侧展示外部链接标识，并用不同图标与状态色区分未合入（Open 为绿色 `gitPullRequest`、Draft 为中性 `gitPullRequest`）与已合入（Merged 为紫色 `gitMerge`）；无 PR 时不占位。
+「更改」页签顶部展示清爽的分支行（分支名 + 右侧 PR 标识与折叠式更改筛选搜索图标按钮；多仓模式搜索图标位于面板顶部工具位，点击按需展开/收起搜索框，不再单独占行显示「所有更改」汇总行）。当主机声明 `taskWorkspace.pullRequest` 时，客户端在打开「更改」页签后通过独立无序的 `taskWorkspace.pullRequest` 异步查询当前分支关联的 PR/MR（本机直接执行、SSH 远端经守护进程 `workspace.pullRequest` 执行，主机按 `(machineId, path, branch)` 缓存 60 秒并合并并发请求，缺失 CLI/认证失败/超时/旧远端守护进程均静默降级为 `null`，不阻塞 `taskWorkspace.status` 或 `tree`）：有 PR 时在分支行右侧展示外部链接标识，并用不同图标与状态色区分未合入（Open 为绿色 `gitPullRequest`、Draft 为中性 `gitPullRequest`）与已合入（Merged 为紫色 `gitMerge`）。没有关联的 PR 时，任务分支可在同一位置发起创建。
+
+[创建 PR](../../apps/client/src/pages/chat/workspace-create-review.tsx) 只在任务工作区开放，按目录分别操作。主机声明 `taskWorkspace.createPullRequest` 和 `previewPullRequest` 后，干净分支点击「创建 PR」直接推送并建单。旁边的下拉按钮可预览和编辑标题、正文，或勾选草稿。有未提交更改时先预览，确认后才会暂存并提交整个工作区，包括未跟踪且未被忽略的文件。本地缺少目标提交时，预览提示先刷新远端。预览显示文件总数和前几个路径，确认时复核仓库、两端提交和 Git 状态列表，不锁定文件内容。普通聊天、旧主机、游离 HEAD、已知冲突和已有 PR 不显示创建入口。
+
+[TaskWorkspace](../../apps/host/src/tasks/task-workspace.ts) 在主机上把同一份检出的提交、同步、推送和建单串行保护。关掉页面不会取消已经开始的操作。`pullRequestProgress` 只读取阶段，重新打开面板可继续观察。[WorkspaceReview](../../apps/host/src/tasks/workspace-pr.ts) 拒绝默认分支、游离 HEAD、冲突和进行中的 Git 操作。目标仓库使用项目检出的远端（缺省为 `origin`），目标分支按显式 `base`、项目默认分支、远端 HEAD 的顺序选择。独立的 `push` 只推当前分支并设置上游。非快进时返回 `needs_force_push`，用户需自行核对并同步或在终端明确强推。后续步骤失败会保留已经完成的提交和推送。
+
+[建单前的查重](../../packages/reposcan/src/hosted-review.ts) 不使用徽章缓存。通过执行机的 `gh` 或 `glab` 查询同仓库、同源分支的开放 PR 或 MR，已有则直接关联，查询失败就停止。SSH 通过 [workspace.hostedReview](../../apps/remote/src/daemon/daemon.ts) 执行，旧守护进程需重连升级。创建超时、重复或回执不明时，只反查一次，不重放写入。绑定后直接更新徽章并丢弃过期查询。
+
+描述生成读取 HEAD 树中的常用 GitHub 或 GitLab 模板，只按普通文件的 Git 对象 ID 读内容，不会经过工作区的软链。配置了 [simple 档](../subsystems/tasks.md) 时，主机在工作区所在机器上发起一次受限会话，提供任务说明、最近汇报、[代码评审插件](../../apps/host/src/plugins/code-review/index.ts)已存的同任务同目录评审摘要、提交列表和截断后的差异。没有可用模型或结果不可用时，用任务标题、模板、提交和差异统计生成。两种 CLI 均从标准输入读取正文。
+
+验证用 `pnpm exec vitest run apps/host/test/workspace-pr.test.ts packages/reposcan/test/hosted-review.test.ts apps/remote/test/workspace-ops.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
 
 当主机声明 `taskWorkspace.syncBranch` 且当前分支落后于目标或与目标分叉（含 PR squash merge 后旧提交仍留在「已提交」列表）时，比较分支下方提供安全的同步操作（[`workspace-sync.ts`](../../apps/host/src/tasks/workspace-sync.ts)）：仅落后时提供「快进同步」，分叉或文件树相同时提供「变基更新」（`rebase`）与「合并更新」（`merge`）。执行前强制检查工作区完全干净（含未跟踪文件，不自动 stash、不丢弃任何未提交改动）且无游离 HEAD 或进行中的 Git 操作；同步前先单分支拉取目标远端引用；遇到冲突立即执行 `rebase --abort` / `merge --abort` 完整回滚到原 HEAD 并提示冲突文件列表。LayerFS 工作区同步成功后会立即记录检查点。
 

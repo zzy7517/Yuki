@@ -517,10 +517,17 @@ describe("daemon workspace RPC capabilities", () => {
         expect.arrayContaining([
           "workspace.status",
           "workspace.diff",
+          "workspace.hostedReview",
           "workspace.diffBatch",
         ]),
       );
 
+      const review = await call("workspace.hostedReview", {
+        root: work,
+        repo: "github.com/team/project",
+        branch: "--invalid",
+      });
+      expect(review).toEqual({ error: "pr_lookup_failed" });
       writeFileSync(join(work, "a.ts"), "edited\nline2\n");
       const status = (await call("workspace.status", {
         root: work,

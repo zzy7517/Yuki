@@ -1,3 +1,7 @@
+import {
+  type HostedReviewRequest,
+  type HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
 import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import type {
   WorkspaceDiffBatchReply,
@@ -409,6 +413,10 @@ export interface Methods extends BrowserMethods {
     WorkspaceDiffBatchReply
   >;
   /** Non-blocking lookup of the PR/MR associated with the checkout's current branch. */
+  readonly "workspace.hostedReview": Method<
+    HostedReviewRequest,
+    HostedReviewReply
+  >;
   readonly "workspace.pullRequest": Method<
     WorkspacePullRequestRequest,
     WorkspacePullRequestReply

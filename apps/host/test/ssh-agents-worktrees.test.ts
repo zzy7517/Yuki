@@ -24,6 +24,100 @@ import { repository, usual, yard } from "./sshyard";
 import { until } from "./world";
 
 describe("SSH agent worktrees", { timeout: 180_000 }, () => {
+  it("creates a PR over the SSH workspace wire with the remote CLI and its stdin", async () => {
+    const lab = await yard({ runs: true }, usual);
+    const { world, home } = lab;
+    try {
+      const bin = join(lab.dir, "bin");
+      mkdirSync(bin);
+      // Keep git transport local, presenting a hosted project only to the URL probe.
+      writeFileSync(
+        join(bin, "git"),
+        `#!/bin/sh
+case " $* " in
+  *" remote get-url "*) echo git@github.com:team/demo.git ;;
+  *) exec "${execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim()}" "$@" ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(bin, "gh"),
+        `#!/bin/sh
+case "$1 $2" in
+  "pr list") echo '[]' ;;
+  "pr create") pwd > "$HOME/where"; cat > "$HOME/body"; echo https://github.com/team/demo/pull/47 ;;
+  *) exit 1 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      lab.ssh.plan({ path: `${bin}:${process.env.PATH}` });
+      const repo = join(home, "repo");
+      const bare = join(home, "remote.git");
+      execFileSync("git", ["clone", "--quiet", "--bare", repo, bare]);
+      execFileSync("git", ["-C", repo, "remote", "add", "origin", bare]);
+      execFileSync("git", ["-C", repo, "config", "user.name", "Test"]);
+      execFileSync("git", [
+        "-C",
+        repo,
+        "config",
+        "user.email",
+        "test@example.org",
+      ]);
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await lab.addProject(host.machineId, "~/repo");
+      const agent = await farAgent(world, host.machineId);
+      const result = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Remote change",
+              description: "Greet.",
+              assignee: agent.id,
+            },
+          ],
+        },
+      );
+      const taskId = result.tasks[0]!.id;
+      await runIs(world, taskId, "completed");
+      const checkout = join(home, ".yuki-remote", "worktrees", "task-1");
+      writeFileSync(join(checkout, "new.txt"), "remote change\n");
+      const body = "Remote body\n$HOME";
+      const created = await world.call<
+        TaskWorkspaceResults["createPullRequest"]
+      >("taskWorkspace", "createPullRequest", {
+        taskId,
+        autoCommit: true,
+        body,
+        title: "Remote PR",
+      });
+      expect(created.pullRequest.number).toBe(47);
+      expect(readFileSync(join(home, "where"), "utf8").trim()).toBe(
+        realpathSync(checkout),
+      );
+      expect(readFileSync(join(home, "body"), "utf8")).toBe(body);
+      expect(
+        execFileSync("git", ["-C", bare, "show", created.branch + ":new.txt"], {
+          encoding: "utf8",
+        }),
+      ).toBe("remote change\n");
+      expect(
+        await world.call("taskWorkspace", "pullRequest", {
+          taskId,
+          branch: created.branch,
+        }),
+      ).toEqual({ pullRequest: created.pullRequest });
+    } finally {
+      await lab.close();
+    }
+  });
+
   it("makes a worktree in each remote directory of a task, and takes each away there", async () => {
     const lab = await yard({ runs: true }, (home) => {
       usual(home);

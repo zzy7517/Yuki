@@ -1,5 +1,11 @@
+import {
+  hostedReview,
+  type HostedReviewRequest,
+  type HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
 import { workspaceFile, type WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import {
+  defaultExec,
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
@@ -161,6 +167,7 @@ export interface Services {
   workspaceDiffBatch(
     req: WorkspaceDiffBatchRequest,
   ): Promise<WorkspaceDiffBatchReply>;
+  hostedReview(req: HostedReviewRequest): Promise<HostedReviewReply>;
   workspacePullRequest(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply>;
@@ -356,6 +363,8 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   };
 
   const workspaceOpsDeps: WorkspaceOpsDeps = {
+    exec: (command, args, cwd, config) =>
+      defaultExec(command, args, directory(cwd, "cwd"), config, daemonEnv),
     async git(args, cwd, what, opts) {
       const limit =
         opts?.limitMs === undefined
@@ -494,6 +503,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     workspaceStatus: (req) => workspaceStatus(req, workspaceOpsDeps),
     workspaceDiff: (req) => workspaceDiff(req, workspaceOpsDeps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, workspaceOpsDeps),
+    hostedReview: (req) => hostedReview(req, workspaceOpsDeps.exec),
     workspacePullRequest: (req) => workspacePullRequest(req, workspaceOpsDeps),
     async worktree(method, params) {
       const root =
