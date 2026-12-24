@@ -352,8 +352,8 @@ export const settingsMessages = {
   taskDraftTimeout: ["Task drafts", "任务草稿"],
   createTasksDirectly: ["Create tasks directly", "直接创建任务"],
   createTasksDirectlyHint: [
-    "Agents skip the draft and put the task on the board, starting per its status",
-    "智能体不经草稿确认，直接创建到看板并按状态开始",
+    "Agents skip the draft and create the task directly, starting per its status",
+    "智能体不经草稿确认，直接创建任务并按状态开始",
   ],
   draftTimeoutEnabled: [
     "Handle unanswered drafts automatically",

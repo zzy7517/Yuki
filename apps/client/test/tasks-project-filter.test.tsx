@@ -8,8 +8,8 @@ test("the Project filter keeps one project's tasks; the search and the archive's
     height: 800,
     locale: "en-US",
   });
-  await app.waitFor("label:Board");
-  await app.press("label:Board");
+  await app.waitFor("label:List");
+  await app.press("label:List");
   await app.waitFor("text:Write the notes");
   expect(app.shows("text:Ship the site")).toBe(true);
   expect(app.shows("text:Orphan")).toBe(true);
@@ -31,7 +31,7 @@ test("the Project filter keeps one project's tasks; the search and the archive's
     "Write the notes",
   );
   expect(app.shows("text:Ship the site")).toBe(false);
-  await app.press("label:Board");
+  await app.press("label:List");
   await app.waitFor("text:Write the notes");
 
   // The search is within the project; together they can hide every task. The empty state has one
@@ -45,9 +45,8 @@ test("the Project filter keeps one project's tasks; the search and the archive's
   expect(app.shows("label:Project: Notes")).toBe(true);
   expect(app.value("label:Search tasks")).toBe("");
 
-  // Another project: its tasks alone. The archive is not the board's: it counts and lists every
-  // project's, as it does with the executor's and the part-of's filters, whose triggers it does
-  // not draw either.
+  // Another project: its tasks alone. The archive counts and lists every project's, as it does
+  // with the executor's and the part-of's filters, whose triggers it does not draw either.
   await app.press("label:Project: Notes");
   await app.press("label:Site");
   await app.waitFor("label:Project: Site");
@@ -58,7 +57,7 @@ test("the Project filter keeps one project's tasks; the search and the archive's
   await app.press("label:Archived 1");
   await app.waitFor("text:Old notes");
   expect(app.shows("text:No archived tasks")).toBe(false);
-  await app.press("label:Back to board");
+  await app.press("label:Back to list");
   await app.waitFor("text:Ship the site");
 
   // Back to every project's.
@@ -75,8 +74,8 @@ test("the filter keeps saying which project is chosen when its last task leaves 
     height: 800,
     locale: "en-US",
   });
-  await app.waitFor("label:Board");
-  await app.press("label:Board");
+  await app.waitFor("label:List");
+  await app.press("label:List");
   await app.waitFor("text:Write the notes");
   await app.press("label:Project: All projects");
   await app.waitFor("label:Site");
@@ -100,8 +99,8 @@ test("a task of several projects is under each of them", async () => {
     height: 800,
     locale: "en-US",
   });
-  await app.waitFor("label:Board");
-  await app.press("label:Board");
+  await app.waitFor("label:List");
+  await app.press("label:List");
   await app.waitFor("text:Write the notes");
   await app.press("label:Project: All projects");
   await app.waitFor("label:Notes");
@@ -121,8 +120,8 @@ test("the filter says it in Chinese", async () => {
     height: 800,
     locale: "zh-CN",
   });
-  await app.waitFor("label:看板");
-  await app.press("label:看板");
+  await app.waitFor("label:列表");
+  await app.press("label:列表");
   await app.waitFor("text:Write the notes");
   await app.press("label:项目：全部项目");
   await app.waitFor("text:项目");
@@ -144,20 +143,23 @@ test("on a phone the Project filter is a folder in the header", async () => {
   expect(app.shows("text:Orphan")).toBe(false);
 });
 
-test("a board column folds independently and the project chip removes only that facet", async () => {
+test("a status group folds independently and the project chip removes only that facet", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 800,
     locale: "en-US",
   });
-  await app.waitFor("label:Board");
-  await app.press("label:Board");
+  await app.waitFor("label:List");
+  await app.press("label:List");
   await app.waitFor("text:Write the notes");
-  const column = "label:To do · 4";
-  await app.press(column);
+  await app.press("label:Group tasks by");
+  await app.press("label:Status");
+  const group = "label:To do 4";
+  await app.waitFor(group);
+  await app.press(group);
   expect(app.shows("text:Write the notes")).toBe(false);
   expect(app.shows("text:Tidy the notes")).toBe(true);
-  await app.press(column);
+  await app.press(group);
   await app.waitFor("text:Write the notes");
   await app.press("label:Project: All projects");
   await app.press("label:Notes");
