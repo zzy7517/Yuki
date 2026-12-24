@@ -246,7 +246,16 @@ export function CenterBrowserTabView(props: {
   };
 
   function focusPlayer() {
-    if (disposed || !props.active() || !playerReady()) return;
+    if (
+      disposed ||
+      !props.active() ||
+      !playerReady() ||
+      consoleOpen() ||
+      newProfileOpen() ||
+      pendingDialog() ||
+      pendingSelectPopup()
+    )
+      return;
     if (addressFocused()) addressInput?.blur();
     webView?.focus();
     postToPlayer({ kind: "focus" });
@@ -469,9 +478,11 @@ export function CenterBrowserTabView(props: {
 
   // Attach only once the canvas player is ready and healthy; detach when hidden, offline,
   // failed, or ended, and re-attach automatically if the underlying Wire rotates.
+  let focusOnActivation = true;
   let wasWantingStream = false;
   let attachedWire: Wire | undefined;
   effect(() => {
+    if (!props.active()) focusOnActivation = true;
     const isOnline = streamOnline();
     const currentWire = host.subscriptionWire();
     const wantStream =
@@ -489,7 +500,8 @@ export function CenterBrowserTabView(props: {
       attachedWire = currentWire;
       untracked(() => {
         attach();
-        if (!addressFocused()) focusPlayer();
+        if (focusOnActivation && !addressFocused()) focusPlayer();
+        focusOnActivation = false;
       });
     } else if (!wantStream && wasWantingStream) {
       attachedWire = undefined;
@@ -545,6 +557,11 @@ export function CenterBrowserTabView(props: {
 
   async function sendNavigation(action: BrowserNavigateAction) {
     if (!canNavigate()) return;
+    const viewer = currentViewerId;
+    const sameDraft = () =>
+      action.kind === "url" &&
+      viewer === currentViewerId &&
+      addressDraft() === action.url;
     navigating.set(true);
     addressError.set("");
     problem.set("");
@@ -554,11 +571,15 @@ export function CenterBrowserTabView(props: {
         browserId,
         action,
       });
-      if (!disposed) applyState(reply.state);
+      if (disposed) return;
+      applyState(reply.state);
+      if (sameDraft() && addressFocused()) focusPlayer();
     } catch (error) {
       logProblem(error);
-      if (action.kind === "url") addressError.set(browserProblem(error));
-      else props.controller.banner.set(browserProblem(error));
+      if (disposed) return;
+      if (sameDraft()) addressError.set(browserProblem(error));
+      else if (action.kind !== "url")
+        props.controller.banner.set(browserProblem(error));
     } finally {
       if (!disposed) navigating.set(false);
     }
@@ -573,11 +594,11 @@ export function CenterBrowserTabView(props: {
     }
     addressDraft.set(normalized);
     void sendNavigation({ kind: "url", url: normalized });
-    focusPlayer();
   }
 
   async function sendControl(action: BrowserControlAction) {
     if (!canControl()) return;
+    const viewer = currentViewerId;
     controlling.set(true);
     try {
       const reply = await host.call("taskWorkspace", "browserControl", {
@@ -585,8 +606,14 @@ export function CenterBrowserTabView(props: {
         browserId,
         action,
       });
-      if (!disposed) applyState(reply.state);
-      if (action.kind !== "release") focusPlayer();
+      if (disposed) return;
+      applyState(reply.state);
+      if (
+        viewer === currentViewerId &&
+        action.kind !== "release" &&
+        !addressFocused()
+      )
+        focusPlayer();
     } catch (error) {
       logProblem(error);
       props.controller.banner.set(browserProblem(error));

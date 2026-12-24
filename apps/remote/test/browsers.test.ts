@@ -35,6 +35,7 @@ import {
 import { createRemoteBrowsers } from "../src/daemon/browsers";
 import {
   BROWSER_FRAME_MAX_BYTES,
+  MAX_FRAME,
   ErrorCode,
   type RemoteBrowserClosedNotification,
   type RemoteBrowserFrameNotification,
@@ -761,6 +762,28 @@ describe("createRemoteBrowsers unit behavior", () => {
     expect(opened.profile).toEqual({ kind: "named", name: "default" });
     // Zero screencast started without a viewer.
     expect(fakeState.screencastStarts()).toBe(0);
+
+    // Cap page-controlled text before encoding a human console reply over SSH.
+    const longText = "字".repeat(120_000);
+    for (let i = 0; i < 20; i++)
+      cdp.emitEvent(
+        "Log.entryAdded",
+        {
+          entry: {
+            level: "error",
+            text: longText,
+            url: "https://example.com/" + longText,
+          },
+        },
+        fakeState.sessionId(),
+      );
+    const errors = await manager.command({
+      browserId: opened.browserId,
+      actor: "human",
+      command: { kind: "console", level: "error", limit: 20 },
+    });
+    expect(Buffer.byteLength(JSON.stringify(errors))).toBeLessThan(MAX_FRAME);
+    expect(errors.kind === "console" && errors.entries.length).toBe(20);
 
     // Commands: snapshot, evaluate, control takeover & secretTaint guards.
     const snap = await manager.command({

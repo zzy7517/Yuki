@@ -1892,6 +1892,7 @@ export class BrowserTab {
         const url = readString(frame, "url");
         if (url !== undefined) {
           this.#url = url;
+          this.#screencast.onNavigation();
           this.#inFlightRequests.clear();
           this.#resetSnapshotAndRefs();
           this.#emitState();

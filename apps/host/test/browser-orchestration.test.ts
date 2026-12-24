@@ -927,6 +927,18 @@ describe("Multi-client viewing, disconnect survival, HITL state machine, and gua
       });
     const control = async () =>
       (await h.browsers.list("task-a", undefined)).browsers[0]?.control;
+    for (const key of ["Meta", "Control", "Shift", "Alt"]) {
+      await h.browsers.input("task-a", undefined, browser.browserId, {
+        kind: "key",
+        key,
+        action: "down",
+      });
+      await h.browsers.input("task-a", undefined, browser.browserId, {
+        kind: "key",
+        key,
+        action: "up",
+      });
+    }
     await pointer("move");
     expect(await control()).toBe("idle");
     await pointer("down");

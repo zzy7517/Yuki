@@ -359,6 +359,95 @@ describe("Ack-gated ScreencastController", () => {
     conn.close();
   });
 
+  it("rolls back a rejected first attach and stops an in-flight start on disposal", async () => {
+    const server = new FakeCdpServer();
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "startup");
+    const sc = new ScreencastController(session);
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    server.onCommand("Page.startScreencast", () => {
+      throw new Error("start failed");
+    });
+    await expect(
+      sc.attachViewer("failed", { onFrame: () => {} }),
+    ).rejects.toThrow("start failed");
+    expect(sc.viewerCount()).toBe(0);
+    server.onCommand("Page.startScreencast", async () => {
+      started.resolve();
+      await gate.promise;
+      return {};
+    });
+    const attach = sc.attachViewer("retry", { onFrame: () => {} });
+    await started.promise;
+    sc.dispose();
+    gate.resolve();
+    await attach;
+    session.dispose();
+    conn.close();
+    expect(server.calls.at(-1)?.method).toBe("Page.stopScreencast");
+    expect(sc.stats().running).toBe(false);
+  });
+
+  it("restores the last encoder if a quality switch fails and stops before session disposal", async () => {
+    vi.useFakeTimers();
+    const server = new FakeCdpServer();
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "restore");
+    server.onCommand("Page.startScreencast", ({ params }) => {
+      if (params?.quality === 55) throw new Error("quality switch failed");
+      return {};
+    });
+    const sc = new ScreencastController(session);
+    await sc.attachViewer("viewer", { onFrame: () => {} });
+    sc.notifyMotionActivity();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sc.stats()).toMatchObject({ running: true, currentQuality: 85 });
+    sc.dispose();
+    session.dispose();
+    expect(
+      server.calls
+        .filter((c) => c.method === "Page.startScreencast")
+        .map((c) => c.params?.quality),
+    ).toEqual([85, 55, 85]);
+    expect(server.calls.at(-1)?.method).toBe("Page.stopScreencast");
+    conn.close();
+  });
+
+  it("acks every oversized frame but only steps down once per encoder", async () => {
+    vi.useFakeTimers();
+    const server = new FakeCdpServer();
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "burst");
+    const sc = new ScreencastController(session, { maxFrameBytes: 16 });
+    await sc.attachViewer("viewer", {
+      viewport: { width: 800, height: 600, dpr: 2 },
+      onFrame: () => {},
+    });
+    for (let i = 0; i < 6; i++)
+      server.emitEvent(
+        "Page.screencastFrame",
+        { data: "A".repeat(32), sessionId: i },
+        "burst",
+      );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(
+      server.calls.filter((c) => c.method === "Page.screencastFrameAck"),
+    ).toHaveLength(6);
+    expect(
+      server.calls
+        .filter((c) => c.method === "Page.startScreencast")
+        .map((c) => c.params?.quality),
+    ).toEqual([85, 70]);
+    expect(sc.stats().currentQuality).toBe(70);
+    sc.onNavigation();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(server.calls.at(-1)?.params?.quality).toBe(85);
+    sc.dispose();
+    session.dispose();
+    conn.close();
+  });
+
   it("falls back to CSS resolution only when even minimum quality exceeds the frame budget", async () => {
     const server = new FakeCdpServer();
     const conn = new CdpConnection(server.createSocket());

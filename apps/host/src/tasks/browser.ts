@@ -213,8 +213,12 @@ function isSecretTaintBlockedForAgent(command: BrowserCommand): boolean {
 function isActiveHumanTakeoverInput(event: BrowserInputEvent): boolean {
   switch (event.kind) {
     case "mouse":
-    case "key":
       return event.action === "down";
+    case "key":
+      return (
+        event.action === "down" &&
+        !["Meta", "Control", "Alt", "Shift", "AltGraph"].includes(event.key)
+      );
     case "insertText":
     case "clipboard":
       return true;

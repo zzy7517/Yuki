@@ -100,6 +100,7 @@ test("hidden tab immediately detaches, returning re-attaches, queued frame backp
   );
 
   // Host disconnect shows offline state; reconnect automatically re-attaches.
+  const beforeReconnect = sent(app);
   await app.press("label:Drop host");
   await app.waitFor("text:与主机的连接已断开");
   const attachCountWhileDown = sent(app).split(
@@ -111,6 +112,7 @@ test("hidden tab immediately detaches, returning re-attaches, queued frame backp
       sent(app).split("taskWorkspace.browserAttach:br-1").length >
       attachCountWhileDown,
   );
+  expect(sent(app).slice(beforeReconnect.length)).not.toContain("player:focus");
 });
 
 test("player startup timeout shows error state and allows retry", async () => {
@@ -147,6 +149,15 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   await app.keyboard.press("enter");
   await app.waitFor("id:browser-address-error");
   expect(sent(app)).not.toContain("browserNavigate");
+
+  // A rejected navigation leaves the draft editable and never focuses the old page.
+  const beforeFailure = sent(app);
+  await app.clear("label:地址栏");
+  await app.type("label:地址栏", "localhost:3000/fail");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:browser-address-error");
+  expect(sent(app).slice(beforeFailure.length)).not.toContain("player:focus");
+  expect(app.value("label:地址栏")).toBe("http://localhost:3000/fail");
 
   // Valid bare loopback URL normalizes to http:// and navigates.
   await app.clear("label:地址栏");

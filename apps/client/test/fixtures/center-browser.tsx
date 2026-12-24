@@ -341,6 +341,8 @@ function Fixture(props: { scenario: BrowserScenario }) {
           : `taskWorkspace.browserNavigate:${nav.kind}`,
       );
       if (nav.kind === "url") {
+        if (nav.url === "http://localhost:3000/fail")
+          throw new WireError("server", "Navigation failed");
         const next = updateTab(browserId, {
           url: nav.url,
           title: "App Preview",
