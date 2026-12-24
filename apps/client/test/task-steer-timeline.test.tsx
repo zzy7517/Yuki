@@ -43,6 +43,24 @@ test("Leader steer stays in chronological place while streaming, user inserts (t
   await app.waitFor(img2Label);
   await app.waitFor(imgMixLabel);
 
+  const expectAbove = (upper: string, lower: string) => {
+    const top = app.layout(upper);
+    const bottom = app.layout(lower);
+    expect(top).not.toBeNull();
+    expect(bottom).not.toBeNull();
+    if (top && bottom) expect(top.y + top.height).toBeLessThanOrEqual(bottom.y);
+  };
+  const checkLiveProcess = () => {
+    expect(app.count("label:View more")).toBe(1);
+    expect(app.shows("id:process-window >> label:Stop")).toBe(true);
+    expectAbove("id:process-window", "label:View more");
+  };
+
+  // The timeline can receive all three inserts before the session records their steers.
+  checkLiveProcess();
+  expectAbove("label:View more", "text:First inserted text");
+
+  await app.press("label:Sync transcript");
   // Verify strict vertical chronological ordering:
   // Leader (21:46) < user text 1 (21:57) < pure images (21:57) < mixed text+image (21:57) < live process ("View all")
   const checkOrder = () => {
@@ -58,10 +76,10 @@ test("Leader steer stays in chronological place while streaming, user inserts (t
     return { leaderY, text1Y, img1Y, mixedTextY, imgMixY };
   };
 
-  const livePos = checkOrder();
-  // Live running process sits below the latest user insert, NOT above Leader.
-  const viewMoreY = app.layout("label:View more")!.y;
-  expect(livePos.imgMixY).toBeLessThan(viewMoreY);
+  checkOrder();
+  // Once the transcript catches up, the active process follows the last insert.
+  expectAbove(imgMixLabel, "id:process-window");
+  checkLiveProcess();
 
   // Pure-image insert is not an empty bubble: both chips have non-zero size.
   expect(app.layout(img1Label)!.width).toBeGreaterThan(20);
