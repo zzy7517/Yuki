@@ -343,24 +343,19 @@ export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
   if (
     input.enabled !== true ||
     Object.keys(input).some(
-      (k) =>
-        ![
-          "enabled",
-          "assignee",
-          "tier",
-          "runtime",
-          "model",
-          "thinkingLevel",
-          "maxRounds",
-          "max_rounds",
-        ].includes(k),
+      (key) =>
+        key !== "maxRounds" &&
+        key !== "tier" &&
+        !Object.hasOwn(bugReviewProperty.properties, key),
     )
   )
     throw new Error(
       "Expected bug_review with enabled: true and an optional executor",
     );
   const { assignee, tier, runtime, model, thinkingLevel } = input;
-  const maxRounds = input.maxRounds ?? input.max_rounds ?? 2;
+  if (input.maxRounds !== undefined && input.max_rounds !== undefined)
+    throw new Error("Specify the round limit once");
+  const { max_rounds: rounds = 2, maxRounds = rounds } = input;
   if (maxRounds !== 1 && maxRounds !== 2)
     throw new Error("Choose one or two review rounds");
   const spec: TaskBugReviewSpec = { enabled: true, maxRounds };

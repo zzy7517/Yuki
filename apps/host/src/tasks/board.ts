@@ -1100,7 +1100,13 @@ export class TaskBoard {
     let message!: MessageRecord;
     this.#commit(id, "changed", () => {
       message = write();
-      this.#deps.tasks.record(id, "comment", actor, { messageId: message.id });
+      this.#deps.tasks.record(id, "comment", actor, {
+        messageId: message.id,
+        // A restore may finish after the user has archived the task.
+        keepArchived:
+          actor.kind === "system" &&
+          message.data.code === "bug_review_write_reverted",
+      });
     });
     return message;
   }
@@ -1278,7 +1284,7 @@ export class TaskBoard {
     this.#write(() => {
       for (const t of tree)
         this.#commit(t.id, "changed", () => {
-          this.#deps.reviews?.stop(t.id, false);
+          this.#deps.reviews?.stop(t.id, "cancel");
           this.#deps.tasks.archive(t.id, by, actor, {
             reason: "manual",
             // A queued run ended as it was stopped; only one that was going ends later.

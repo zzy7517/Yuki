@@ -217,32 +217,59 @@ export class BugReviews {
     )
       throw new Error("This review already ended");
   }
-  stop(id: string, reset: boolean): void {
-    this.store.run(
-      reset
-        ? "UPDATE task_bug_review SET phase='idle',round=0,previous_json=NULL,last_verdict=NULL,last_summary=NULL,last_findings_json='[]',fixed_count=0,updated_at=? WHERE task_id=? AND phase='reviewing'"
-        : "UPDATE task_bug_review SET phase='cancelled',updated_at=? WHERE task_id=? AND phase IN ('idle','reviewing','waiting_fix')",
-      Date.now(),
-      id,
+  /** Only an explicit skip during review still owes the user a submission.
+   * Keep it until the run has drained and the workspace has been checked. */
+  stop(id: string, reason: "steer" | "skip" | "cancel"): boolean {
+    if (reason === "steer")
+      return (
+        this.store.run(
+          `UPDATE task_bug_review SET phase='idle',round=0,submission=NULL,previous_json=NULL,
+           last_verdict=NULL,last_summary=NULL,last_findings_json='[]',fixed_count=0,updated_at=?
+         WHERE task_id=? AND phase='reviewing'`,
+          Date.now(),
+          id,
+        ).changes > 0
+      );
+    return (
+      this.store.run(
+        `UPDATE task_bug_review SET phase='cancelled',previous_json=NULL,
+         submission=CASE WHEN ?='skip' AND phase='reviewing' THEN submission END,updated_at=?
+       WHERE task_id=? AND phase IN ('idle','reviewing','waiting_fix')`,
+        reason,
+        Date.now(),
+        id,
+      ).changes > 0
     );
   }
-  settle(id: string, error?: string): TaskBugReviewView | undefined {
-    const review = this.view(id);
-    if (!review || review.phase !== "reviewing") return;
-    const phase = reviewPhase(
-      review.round,
-      review.maxRounds,
-      review.verdict,
-      !!error,
-    );
+
+  /** Consume the executor report once, in the same transaction as the handoff. */
+  settle(id: string, error?: string) {
+    const r = this.row(id);
+    if (!r?.submission || (r.phase !== "reviewing" && r.phase !== "cancelled"))
+      return;
+    const skipped = r.phase === "cancelled";
+    const phase = skipped
+      ? "cancelled"
+      : reviewPhase(r.round, r.max_rounds, r.last_verdict, !!error);
+    const warning = skipped
+      ? null
+      : (error ??
+        (!r.last_verdict ? "Bug Review ended without a verdict." : null));
     this.store.run(
-      "UPDATE task_bug_review SET phase=?,warning=COALESCE(?,warning),updated_at=? WHERE task_id=?",
+      `UPDATE task_bug_review SET phase=?,submission=NULL,warning=COALESCE(?,warning),
+         previous_json=CASE WHEN ?='waiting_fix' THEN previous_json END,updated_at=?
+       WHERE task_id=?`,
       phase,
-      error ?? (!review.verdict ? "Bug Review ended without a verdict." : null),
+      warning,
+      phase,
       Date.now(),
       id,
     );
-    return this.view(id);
+    return {
+      phase,
+      summary: r.submission,
+      findings: JSON.parse(r.last_findings_json) as BugReviewFinding[],
+    };
   }
   warn(id: string, warning: string): void {
     this.store.run(
@@ -263,13 +290,14 @@ export class BugReviews {
   pending(): string[] {
     return this.store
       .all<{ task_id: string }>(
-        "SELECT task_id FROM task_bug_review WHERE snapshot_json IS NOT NULL OR phase='reviewing'",
+        "SELECT task_id FROM task_bug_review WHERE snapshot_json IS NOT NULL OR (submission IS NOT NULL AND phase IN ('reviewing','cancelled'))",
       )
       .map((r) => r.task_id);
   }
   async prepare(
     task: TaskRecord,
     run: RunRecord,
+    cwd: string,
     machineOf: MachineOf,
   ): Promise<string> {
     const r = this.row(task.id);
@@ -298,6 +326,17 @@ export class BugReviews {
       if (!ws.path) throw new Error("The executor workspace is missing");
       const path = ws.path;
       const snapshot = await machine.captureSnapshot(path);
+      // A project can start in a subdirectory. Check the actual checkout on
+      // its machine, including symlinks, before opening a reviewer session.
+      if (guard.paths.length === 0 && cwd !== path) {
+        const index = await machine.git(
+          ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+          cwd,
+          "verify review workspace",
+        );
+        if (!index.ok || index.stdout.trim() !== snapshot.indexPath)
+          throw new Error("The executor workspace has changed");
+      }
       guard.paths.push({ path, snapshot });
       const base =
         previous?.paths.find((p) => p.path === path)?.snapshot.treeOid ??

@@ -10,6 +10,8 @@ export interface WorkspaceSnapshot {
   headSha: string;
   ref: string | null;
   treeOid: string;
+  /** Linked checkouts share objects and refs, but each has a private index. */
+  indexPath: string;
   indexOid: string;
   capturedAt: number;
   layer: boolean;
@@ -28,6 +30,8 @@ export function isWorkspaceSnapshot(
     ) &&
     (v.ref === null ||
       (typeof v.ref === "string" && v.ref.startsWith("refs/heads/"))) &&
+    typeof v.indexPath === "string" &&
+    v.indexPath.length > 0 &&
     typeof v.capturedAt === "number" &&
     typeof v.layer === "boolean"
   );
@@ -58,6 +62,9 @@ async function inspect(
     const file = async (name: string) =>
       git("rev-parse", "--path-format=absolute", "--git-path", name);
     const index = await file("index");
+    if (saved && saved.indexPath !== index)
+      throw new Error("This snapshot belongs to a different worktree");
+    if (saved?.ref) await git("check-ref-format", saved.ref);
     const headSha = await git("rev-parse", "--verify", "HEAD");
     const ref = await git("rev-parse", "--symbolic-full-name", "HEAD");
     const indexOid = await git("hash-object", "-w", "--no-filters", index);
@@ -112,6 +119,7 @@ async function inspect(
     const snapshot = {
       headSha,
       ref: ref === "HEAD" ? null : ref,
+      indexPath: index,
       indexOid,
       treeOid: modified ?? treeOid,
       capturedAt: Date.now(),
@@ -122,7 +130,6 @@ async function inspect(
         await raw("read-tree", "--reset", "-u", saved.treeOid);
       if (snapshot.ref !== saved.ref || headSha !== saved.headSha) {
         if (saved.ref) {
-          await git("check-ref-format", saved.ref);
           await git("update-ref", saved.ref, saved.headSha);
           await git("symbolic-ref", "HEAD", saved.ref);
         } else await git("update-ref", "--no-deref", "HEAD", saved.headSha);
@@ -152,6 +159,7 @@ function matches(a: WorkspaceSnapshot, b: WorkspaceSnapshot): boolean {
     a.headSha === b.headSha &&
     a.ref === b.ref &&
     a.treeOid === b.treeOid &&
+    a.indexPath === b.indexPath &&
     a.indexOid === b.indexOid
   );
 }

@@ -52,6 +52,16 @@ it("restores HEAD, staged and raw worktree bytes, retaining untracked files and 
     write("new", "untracked");
     const before = await captureSnapshot(path);
     expect(await verifyAndRestoreIfMutated(path, before)).toBe(false);
+    // Siblings share the same Git object store. Even a valid tree and index
+    // from another linked checkout must not be applied to this one.
+    const other = join(repo, "sibling");
+    git("worktree", "add", "-qb", "other", other);
+    writeFileSync(join(other, "keep"), "independent");
+    await expect(verifyAndRestoreIfMutated(other, before)).rejects.toThrow(
+      /different worktree/,
+    );
+    expect(readFileSync(join(other, "keep"), "utf8")).toBe("independent");
+    expect(git("-C", other, "branch", "--show-current")).toBe("other");
     git("switch", "-qc", "elsewhere");
     write("a.txt", "changed");
     rmSync(join(path, "new"));

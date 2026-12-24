@@ -9176,6 +9176,43 @@ describe("attached Bug Review", () => {
       }
     },
   );
+  it.each(["subdirectory", "other checkout"])(
+    "checks the session directory against the snapshot before launch (%s)",
+    async (location) => {
+      const inside = location === "subdirectory";
+      const worker = model(
+        async (turn, tools) => {
+          await finishes("submitted")(turn, tools);
+          const nested = join(turn.options.cwd, "nested");
+          mkdirSync(nested);
+          world.host.store.run(
+            "UPDATE task_run SET workspace=? WHERE role='executor'",
+            inside ? nested : repo,
+          );
+        },
+        review("clean", []),
+      );
+      const { world, task, repo } = await yard({
+        runtimes: [runtimeOf("claude", worker.turn)],
+      });
+      try {
+        const made = await task({
+          title: "stale checkout",
+          bugReview: { enabled: true, assignee: "Ada" },
+        });
+        await page(world, made.id);
+        const done = await taskIs(world, made.id, "in_review");
+        const root = done.workspace.path!;
+        expect(worker.told.map((t) => t.cwd)).toEqual(
+          inside ? [root, join(root, "nested")] : [root],
+        );
+        expect(done.bugReview?.phase).toBe(inside ? "passed" : "escalated");
+        expect(!!done.bugReview?.conversationId).toBe(inside);
+      } finally {
+        await world.stop();
+      }
+    },
+  );
   it("escalates an expired review instead of wedging the task", async () => {
     const worker = model(finishes("submitted"), holds);
     const { world, task } = await yard({
@@ -9204,52 +9241,64 @@ describe("attached Bug Review", () => {
       await world.stop();
     }
   });
-  it("recovers a stale workspace snapshot before handing a restarted review to the user", async () => {
-    const worker = model(finishes("submitted"), async (turn, tools) => {
-      writeFileSync(join(turn.options.cwd, "unwanted"), "x");
-      await holds(turn, tools);
-    });
-    const runtimes = [runtimeOf("claude", worker.turn)];
-    const before = await yard({ runtimes });
-    try {
-      const made = await before.task({
-        title: "restart",
-        bugReview: { enabled: true, assignee: "Ada" },
+  it.each(["reviewing", "cancelled"])(
+    "restores a %s review before handing a restarted task to the user",
+    async (phase) => {
+      const worker = model(finishes("submitted"), async (turn, tools) => {
+        writeFileSync(join(turn.options.cwd, "unwanted"), "x");
+        await holds(turn, tools);
       });
-      const junk = () => join(worker.told[1]?.cwd ?? "", "unwanted");
-      await before.world.follow("inbox");
-      await page(before.world, made.id);
-      await until(
-        () => worker.told.length === 2 && existsSync(junk()),
-        "in review",
-      );
-      expect(
-        inboxItems(before.world).filter((row) => row.taskId === made.id),
-      ).toEqual([]);
-      before.world.client.close();
-      const after = await yard({
-        runtimes,
-        dataDir: before.world.dataDir,
-        name: "Bob",
-      });
+      const runtimes = [runtimeOf("claude", worker.turn)];
+      const before = await yard({ runtimes });
       try {
-        await page(after.world, made.id);
-        const done = await taskIs(after.world, made.id, "in_review");
-        expect(done.bugReview?.phase).toBe("escalated");
-        expect(existsSync(junk())).toBe(false);
+        const made = await before.task({
+          title: "restart",
+          bugReview: { enabled: true, assignee: "Ada" },
+        });
+        const junk = () => join(worker.told[1]?.cwd ?? "", "unwanted");
+        await before.world.follow("inbox");
+        await page(before.world, made.id);
+        await until(
+          () => worker.told.length === 2 && existsSync(junk()),
+          "in review",
+        );
         expect(
-          after.world.host.store.value(
-            "SELECT snapshot_json FROM task_bug_review",
-          ),
-        ).toBeNull();
+          inboxItems(before.world).filter((row) => row.taskId === made.id),
+        ).toEqual([]);
+        // Simulate losing the host after the skip request was persisted but
+        // before the run could drain and release its pending submission.
+        if (phase === "cancelled")
+          before.world.host.store.run(
+            "UPDATE task_bug_review SET phase='cancelled' WHERE task_id=?",
+            made.id,
+          );
+        before.world.client.close();
+        const after = await yard({
+          runtimes,
+          dataDir: before.world.dataDir,
+          name: "Bob",
+        });
+        try {
+          await page(after.world, made.id);
+          const done = await taskIs(after.world, made.id, "in_review");
+          expect(done.bugReview?.phase).toBe(
+            phase === "cancelled" ? "cancelled" : "escalated",
+          );
+          expect(existsSync(junk())).toBe(false);
+          expect(
+            after.world.host.store.value(
+              "SELECT snapshot_json FROM task_bug_review",
+            ),
+          ).toBeNull();
+        } finally {
+          await after.world.halt();
+        }
       } finally {
-        await after.world.halt();
+        await before.world.halt();
+        rmSync(before.world.dataDir, { recursive: true, force: true });
       }
-    } finally {
-      await before.world.halt();
-      rmSync(before.world.dataDir, { recursive: true, force: true });
-    }
-  });
+    },
+  );
   it.each(["steer", "skip", "done", "cancelled", "archive"])(
     "drains and restores before %s",
     async (action) => {

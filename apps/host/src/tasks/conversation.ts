@@ -72,7 +72,8 @@ interface Dependencies {
 }
 
 type Start =
-  | { reviewPrompt?: string; where: Where[]; started: () => void }
+  | { where: Where[]; started: () => void }
+  | { reviewPrompt: string; cwd: string; started: () => void }
   | { resume: true };
 
 /** Pi can end normally after a reasoning block without writing an answer. */
@@ -223,7 +224,7 @@ export class TaskConversation {
         inputIds: string[];
         through: number | undefined;
       }> => {
-        if (source.reviewPrompt)
+        if ("reviewPrompt" in source)
           return {
             prompt: source.reviewPrompt,
             images: [],
@@ -326,7 +327,7 @@ export class TaskConversation {
     const record = sessions.ensure(
       agent,
       conversationId,
-      source.where[0]!.cwd,
+      "cwd" in source ? source.cwd : source.where[0]!.cwd,
       previous,
     );
     const live = await sessions.open(record, agent, name, {

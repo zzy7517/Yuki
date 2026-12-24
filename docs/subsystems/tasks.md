@@ -74,8 +74,8 @@ Leader 或创建者可在 `draft_task`、`create_subtask` 或新建任务时开�
 [附属记录](../../apps/host/src/migrations/0066-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
 
 - [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均转入主任务待验收，保留结论或告警。
-- 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。
-- [宿主快照](../../packages/reposcan/src/workspace-guard.ts)用临时 Git 索引保存 HEAD、分支、原索引、工作区字节和未忽略的新文件，LayerFS 在前后保存检查点。发现改写时还原并向主任务写入系统告警。忽略的缓存、工作区外的文件与外部服务不在还原范围内。
+- 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到主任务转入待验收或修复请求入队，两者与评审状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。
+- [宿主快照](../../packages/reposcan/src/workspace-guard.ts)用临时 Git 索引保存 HEAD、分支、原索引、工作区字节和未忽略的新文件，LayerFS 在前后保存检查点。启动与还原都核对工作树专用的 Git 索引路径，允许仓库内的项目子目录，拒绝同仓库的另一棵工作树。发现改写时还原并向主任务写入系统告警。忽略的缓存、工作区外的文件与外部服务不在还原范围内。
 
 定向验证可运行 `pnpm exec vitest run apps/host/test/bug-review.test.ts apps/host/test/task-runs.test.ts apps/host/test/ssh-agents-worktrees.test.ts packages/reposcan/test/workspace-guard.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
 

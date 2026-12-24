@@ -31,6 +31,8 @@ it("rejects ambiguous routing, unconfigured tiers and excess rounds", () => {
     { assignee: "Ada", runtime: "codex" },
     { tier: "simple" },
     { max_rounds: 3 },
+    { maxRounds: null },
+    { max_rounds: 1, maxRounds: 2 },
     { model: "m" },
     { runtime: "codex", model: "claude:m" },
   ]) {
