@@ -7,7 +7,7 @@ import type {
   MachineView,
 } from "@yuki/client-contracts";
 import { CHAT_NAMING_MODES } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { signal, View, type JSX } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -16,6 +16,7 @@ import {
   Label,
   row,
   Screen,
+  SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { space } from "../../components/tokens";
@@ -23,6 +24,7 @@ import { localizedText, uiText } from "../../i18n";
 import { machineOfAgent } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
+import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
 
 /**
@@ -30,7 +32,9 @@ import { emptyStyle } from "./section";
  * on the host). The title from the first message is free; an agent that tidies it is the user's
  * choice, and the agent it is sent to may not be on this machine at all.
  */
-export function ChatSettings() {
+export function ChatSettings(
+  props: { phone?: boolean; header?: JSX.Element } = {},
+) {
   const host = useHost();
   const saving = signal(false);
   const trying = signal(false);
@@ -130,148 +134,146 @@ export function ChatSettings() {
   };
   // On a phone the button and what it said stand under the name, across the row.
   const layout = Screen();
+  const phone = () => props.phone ?? layout() === "phone";
   return (
-    <View style={grow}>
-      <If when={!supported()}>
-        <EmptyState
-          size="page"
-          width="narrow"
-          style={emptyStyle}
-          status={host.state().ops.length ? "error" : "loading"}
-          loading={uiText("loadingEllipsis")}
-          error={{
-            title: uiText("chatsUnsupported"),
-            description: uiText("loadFailedUnsupported"),
-          }}
-          empty={{ title: uiText("chatsUnsupported") }}
-        />
-      </If>
-      <If when={supported()}>
-        <SettingGroup title={uiText("chatNaming")}>
-          <SettingRow
-            wide
-            name={uiText("chatNamingMode")}
-            hint={uiText("chatNamingModeHint")}
-          >
-            <ActionMenu
-              label={uiText("chatNamingMode")}
-              value={modeLabel(mode())}
-              triggerStyle={settingTriggerStyle()}
+    <SmoothScroll style={grow} scrollbar={false}>
+      <SettingsPageContainer phone={phone()}>
+        {props.header}
+        <If when={!supported()}>
+          <EmptyState
+            size="page"
+            width="narrow"
+            style={emptyStyle}
+            status={host.state().ops.length ? "error" : "loading"}
+            loading={uiText("loadingEllipsis")}
+            error={{
+              title: uiText("chatsUnsupported"),
+              description: uiText("loadFailedUnsupported"),
+            }}
+            empty={{ title: uiText("chatsUnsupported") }}
+          />
+        </If>
+        <If when={supported()}>
+          <SettingGroup title={uiText("chatNaming")}>
+            <SettingRow
+              wide
+              name={uiText("chatNamingMode")}
+              hint={uiText("chatNamingModeHint")}
             >
-              <Each of={[...CHAT_NAMING_MODES]}>
-                {(choice) => (
-                  <ActionItem
-                    label={modeLabel(choice())}
-                    checked={choice() === mode()}
-                    onSelect={() => {
-                      if (choice() !== mode()) void save({ mode: choice() });
-                    }}
-                  />
-                )}
-              </Each>
-            </ActionMenu>
-          </SettingRow>
-          <SettingRow
-            wide
-            name={
-              host.can("agents.resolveRuntime")
-                ? localizedText("Title runtime", "标题生成配置")
-                : uiText("chatNamingAgent")
-            }
-            hint={
-              mode() === "session"
-                ? uiText("chatNamingFallbackHint")
-                : uiText("chatNamingAgentHint")
-            }
-          >
-            <If
-              when={host.can("agents.resolveRuntime")}
-              else={
-                <ActionMenu
-                  label={uiText("chatNamingAgent")}
-                  value={
-                    chosenAgent()
-                      ? agentLabel(chosenAgent()!)
-                      : uiText("chatNamingAgentNone")
-                  }
-                  triggerStyle={settingTriggerStyle()}
-                >
-                  <ActionItem
-                    label={uiText("chatNamingAgentNone")}
-                    checked={naming().agentId === null}
-                    onSelect={() => {
-                      if (naming().agentId !== null)
-                        void save({ agentId: null });
-                    }}
-                  />
-                  <Each of={agents()}>
-                    {(agent) => (
-                      <ActionItem
-                        label={agentLabel(agent())}
-                        checked={agent().id === naming().agentId}
-                        onSelect={() => {
-                          if (agent().id !== naming().agentId)
-                            void save({ agentId: agent().id });
-                        }}
-                      />
-                    )}
-                  </Each>
-                </ActionMenu>
+              <ActionMenu
+                label={uiText("chatNamingMode")}
+                value={modeLabel(mode())}
+                triggerStyle={settingTriggerStyle()}
+              >
+                <Each of={[...CHAT_NAMING_MODES]}>
+                  {(choice) => (
+                    <ActionItem
+                      label={modeLabel(choice())}
+                      checked={choice() === mode()}
+                      onSelect={() => {
+                        if (choice() !== mode()) void save({ mode: choice() });
+                      }}
+                    />
+                  )}
+                </Each>
+              </ActionMenu>
+            </SettingRow>
+            <SettingRow
+              wide
+              name={
+                host.can("agents.resolveRuntime")
+                  ? localizedText("Title runtime", "标题生成配置")
+                  : uiText("chatNamingAgent")
+              }
+              hint={
+                mode() === "session"
+                  ? uiText("chatNamingFallbackHint")
+                  : uiText("chatNamingAgentHint")
               }
             >
-              <View style={{ ...row }}>
-                <RuntimeButton
-                  current={naming().agentId}
-                  phone={layout() === "phone"}
-                  disabled={saving()}
-                  onSelect={(agentId) => void save({ agentId })}
-                />
-                <If when={naming().agentId}>
-                  <Button
-                    tone="ghost"
-                    label={uiText("chatNamingAgentNone")}
+              <If
+                when={host.can("agents.resolveRuntime")}
+                else={
+                  <ActionMenu
+                    label={uiText("chatNamingAgent")}
+                    value={
+                      chosenAgent()
+                        ? agentLabel(chosenAgent()!)
+                        : uiText("chatNamingAgentNone")
+                    }
+                    triggerStyle={settingTriggerStyle()}
+                  >
+                    <ActionItem
+                      label={uiText("chatNamingAgentNone")}
+                      checked={naming().agentId === null}
+                      onSelect={() => {
+                        if (naming().agentId !== null)
+                          void save({ agentId: null });
+                      }}
+                    />
+                    <Each of={agents()}>
+                      {(agent) => (
+                        <ActionItem
+                          label={agentLabel(agent())}
+                          checked={agent().id === naming().agentId}
+                          onSelect={() => {
+                            if (agent().id !== naming().agentId)
+                              void save({ agentId: agent().id });
+                          }}
+                        />
+                      )}
+                    </Each>
+                  </ActionMenu>
+                }
+              >
+                <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+                  <RuntimeButton
+                    current={naming().agentId}
+                    phone={phone()}
                     disabled={saving()}
-                    onPress={() => void save({ agentId: null })}
+                    onSelect={(agentId) => void save({ agentId })}
                   />
+                  <If when={naming().agentId}>
+                    <Button
+                      tone="ghost"
+                      label={uiText("chatNamingAgentNone")}
+                      disabled={saving()}
+                      onPress={() => void save({ agentId: null })}
+                    />
+                  </If>
+                </View>
+              </If>
+            </SettingRow>
+            <SettingRow
+              wide
+              name={uiText("chatNamingTry")}
+              hint={uiText("chatNamingTryHint")}
+              error={triedWhy()}
+            >
+              <View style={{ ...row, gap: space[12], flexWrap: "wrap" }}>
+                <Button
+                  label={
+                    trying()
+                      ? uiText("chatNamingTrying")
+                      : uiText("chatNamingTry")
+                  }
+                  tone="plain"
+                  busy={trying()}
+                  disabled={chosenAgent() === undefined}
+                  onPress={() => void tryOnce()}
+                />
+                <If when={triedLabel()}>
+                  {(outcome) => (
+                    <Label variant="small" tone={outcome().tone} lines={1}>
+                      {outcome().text}
+                    </Label>
+                  )}
                 </If>
               </View>
-            </If>
-          </SettingRow>
-          <SettingRow
-            wide
-            name={uiText("chatNamingTry")}
-            hint={uiText("chatNamingTryHint")}
-            error={triedWhy()}
-          >
-            <View
-              style={
-                layout() === "phone"
-                  ? { ...row, gap: space[12], flexWrap: "wrap" }
-                  : { ...row, gap: space[12] }
-              }
-            >
-              <Button
-                label={
-                  trying()
-                    ? uiText("chatNamingTrying")
-                    : uiText("chatNamingTry")
-                }
-                tone="plain"
-                busy={trying()}
-                disabled={chosenAgent() === undefined}
-                onPress={() => void tryOnce()}
-              />
-              <If when={triedLabel()}>
-                {(outcome) => (
-                  <Label variant="small" tone={outcome().tone} lines={1}>
-                    {outcome().text}
-                  </Label>
-                )}
-              </If>
-            </View>
-          </SettingRow>
-        </SettingGroup>
-      </If>
-    </View>
+            </SettingRow>
+          </SettingGroup>
+        </If>
+      </SettingsPageContainer>
+    </SmoothScroll>
   );
 }

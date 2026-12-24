@@ -10,12 +10,11 @@ import {
   DEFAULT_TASK_ARCHIVE_DAYS,
   TASK_ARCHIVE_DAYS,
 } from "@yuki/client-contracts";
-import { computed, signal, View } from "nsh";
+import { computed, signal, View, type JSX } from "nsh";
 import {
   ActionItem,
   ActionMenu,
   Button,
-  colors,
   grow,
   Icon,
   Label,
@@ -37,11 +36,13 @@ import { TaskGlyph } from "../tasks/status";
 import {
   CheckControl,
   ConfirmDialog,
+  SettingCell,
   SettingGroup,
   SettingRow,
   settingTriggerStyle,
 } from "../../ui";
-import { EntityRow, SectionHeader } from "./section";
+import { SettingsPageContainer } from "./layout";
+import { EntityRow } from "./section";
 
 function ChatRetention() {
   const host = useHost();
@@ -105,7 +106,10 @@ function archivedOn(chat: ConversationSummary) {
       });
 }
 
-export function ArchiveSettings(props: { phone?: boolean }) {
+export function ArchiveSettings(props: {
+  phone?: boolean;
+  header?: JSX.Element;
+}) {
   const host = useHost();
   const saving = signal(false);
   const days = () => {
@@ -229,212 +233,231 @@ export function ArchiveSettings(props: { phone?: boolean }) {
         });
       });
   };
+  const archivedChatsTitle = () => {
+    const count = props.phone && allPicked() ? 0 : conversations().length;
+    return count > 0
+      ? `${uiText("archivedChats")} · ${count}`
+      : uiText("archivedChats");
+  };
+  const archivedTasksTitle = () =>
+    tasks().length > 0
+      ? `${uiText("archivedTasks")} · ${tasks().length}`
+      : uiText("archivedTasks");
   return (
     <View style={grow}>
-      <If
-        when={
-          host.can("conversations.setArchiveSettings") ||
-          host.can("tasks.setSettings")
-        }
-      >
-        <SettingGroup>
-          <If when={host.can("conversations.setArchiveSettings")}>
-            <ChatRetention />
-          </If>
-          <If when={host.can("tasks.setSettings")}>
-            <SettingRow
-              wide
-              name={uiText("autoArchive")}
-              hint={uiText("autoArchiveHint")}
-            >
-              <ActionMenu
-                label={uiText("autoArchive")}
-                value={
-                  saving() ? uiText("autoArchiveSaving") : dayLabel(days())
-                }
-                triggerStyle={settingTriggerStyle()}
-              >
-                <Each of={[...TASK_ARCHIVE_DAYS, null]}>
-                  {(choice) => (
-                    <ActionItem
-                      label={dayLabel(choice())}
-                      checked={choice() === days()}
-                      onSelect={() => void setDays(choice())}
-                    />
-                  )}
-                </Each>
-              </ActionMenu>
-            </SettingRow>
-          </If>
-        </SettingGroup>
-      </If>
       <SmoothScroll style={grow} scrollbar={false}>
-        <SectionHeader
-          title={uiText("archivedChats")}
-          count={
-            props.phone && allPicked()
-              ? undefined
-              : conversations().length || undefined
-          }
-          phone={props.phone}
-        >
-          <If when={canDelete() && conversations().length}>
-            <Button
-              label={uiText(
-                allPicked() ? "deselectAllChats" : "selectAllChats",
-              )}
-              size={props.phone ? control.md : control.sm}
-              style={actionStyle()}
-              tone="ghost"
-              disabled={deleting()}
-              onPress={toggleAll}
-            />
-            <Button
-              label={uiText("deleteSelectedChats", {
-                count: selected().length,
-              })}
-              size={props.phone ? control.md : control.sm}
-              style={actionStyle()}
-              disabled={!selected().length || deleting()}
-              onPress={() => confirming.set(selected())}
-            />
-          </If>
-        </SectionHeader>
-        <If
-          when={conversations().length}
-          else={
-            <EmptyState
-              size="row"
-              status={conversationsLoad.shown()}
-              loading={uiText("loadingConversations")}
-              error={{
-                title: uiText("conversationsDidNotLoad"),
-                retry: conversationsLoad.retry,
-                retrying: conversationsLoad.retrying(),
-              }}
-              empty={{ title: uiText("archivedConversationsEmpty") }}
-              style={{
-                paddingHorizontal: space[16],
-                paddingVertical: space[12],
-              }}
-            />
-          }
-        >
-          <Each
-            of={conversations()}
-            key={(item: ConversationSummary) => item.id}
+        <SettingsPageContainer phone={props.phone}>
+          {props.header}
+          <If
+            when={
+              host.can("conversations.setArchiveSettings") ||
+              host.can("tasks.setSettings")
+            }
           >
-            {(item) => (
-              <EntityRow
-                title={item().name}
-                leading={
-                  canDelete() ? (
-                    <CheckControl
-                      label={uiText("selectArchivedChat", {
-                        name: item().name,
-                      })}
-                      checked={picked().has(item().id)}
-                      disabled={deleting()}
-                      size={space[16]}
-                      style={{
-                        width: control.touch,
-                        height: control.touch,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                      onChange={(checked) => pick(item().id, checked)}
+            <SettingGroup title={uiText("archivedRetentionGroup")}>
+              <If when={host.can("conversations.setArchiveSettings")}>
+                <ChatRetention />
+              </If>
+              <If when={host.can("tasks.setSettings")}>
+                <SettingRow
+                  wide
+                  name={uiText("autoArchive")}
+                  hint={uiText("autoArchiveHint")}
+                >
+                  <ActionMenu
+                    label={uiText("autoArchive")}
+                    value={
+                      saving() ? uiText("autoArchiveSaving") : dayLabel(days())
+                    }
+                    triggerStyle={settingTriggerStyle()}
+                  >
+                    <Each of={[...TASK_ARCHIVE_DAYS, null]}>
+                      {(choice) => (
+                        <ActionItem
+                          label={dayLabel(choice())}
+                          checked={choice() === days()}
+                          onSelect={() => void setDays(choice())}
+                        />
+                      )}
+                    </Each>
+                  </ActionMenu>
+                </SettingRow>
+              </If>
+            </SettingGroup>
+          </If>
+
+          <SettingGroup
+            title={archivedChatsTitle()}
+            actions={
+              <If when={canDelete() && conversations().length}>
+                <Button
+                  label={uiText(
+                    allPicked() ? "deselectAllChats" : "selectAllChats",
+                  )}
+                  size={props.phone ? control.md : control.sm}
+                  style={actionStyle()}
+                  tone="ghost"
+                  disabled={deleting()}
+                  onPress={toggleAll}
+                />
+                <Button
+                  label={uiText("deleteSelectedChats", {
+                    count: selected().length,
+                  })}
+                  size={props.phone ? control.md : control.sm}
+                  style={actionStyle()}
+                  disabled={!selected().length || deleting()}
+                  onPress={() => confirming.set(selected())}
+                />
+              </If>
+            }
+          >
+            <If
+              when={conversations().length}
+              else={
+                <SettingCell>
+                  <EmptyState
+                    size="row"
+                    status={conversationsLoad.shown()}
+                    loading={uiText("loadingConversations")}
+                    error={{
+                      title: uiText("conversationsDidNotLoad"),
+                      retry: conversationsLoad.retry,
+                      retrying: conversationsLoad.retrying(),
+                    }}
+                    empty={{ title: uiText("archivedConversationsEmpty") }}
+                    style={{
+                      paddingHorizontal: space[16],
+                      paddingVertical: space[12],
+                    }}
+                  />
+                </SettingCell>
+              }
+            >
+              <Each
+                of={conversations()}
+                key={(item: ConversationSummary) => item.id}
+              >
+                {(item) => (
+                  <SettingCell>
+                    <EntityRow
+                      grouped
+                      title={item().name}
+                      leading={
+                        canDelete() ? (
+                          <CheckControl
+                            label={uiText("selectArchivedChat", {
+                              name: item().name,
+                            })}
+                            checked={picked().has(item().id)}
+                            disabled={deleting()}
+                            size={space[16]}
+                            style={{
+                              width: control.touch,
+                              height: control.touch,
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                            onChange={(checked) => pick(item().id, checked)}
+                          />
+                        ) : props.phone ? undefined : (
+                          <Icon name="archive" size={icon.md} tone="muted" />
+                        )
+                      }
+                      meta={
+                        props.phone ? (
+                          <Label variant="small" tone="muted" lines={2}>
+                            {[
+                              item().workspaceTask
+                                ? `#${item().workspaceTask!.number} ${item().workspaceTask!.title}`.trim()
+                                : undefined,
+                              archivedOn(item()) ??
+                                messageTime(
+                                  item().lastMessageAt ?? item().updatedAt,
+                                  false,
+                                ),
+                              item().preview,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </Label>
+                        ) : (
+                          [
+                            item().workspaceTask
+                              ? `#${item().workspaceTask!.number} ${item().workspaceTask!.title}`.trim()
+                              : (conversationProjectNames(
+                                  item(),
+                                  host.projects(),
+                                  host.deletedProjects(),
+                                ) ?? uiText("generalChatSubtitle")),
+                            archivedOn(item()),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        )
+                      }
+                      lane={false}
+                      menuLabel={item().name}
+                      menuDisabled={deleting()}
+                      menu={
+                        <>
+                          <ActionItem
+                            label={uiText("restore")}
+                            onSelect={() => restoreConversation(item().id)}
+                          />
+                          <If when={canDelete()}>
+                            <ActionItem
+                              label={uiText("deleteChat")}
+                              onSelect={() => confirming.set([item().id])}
+                            />
+                          </If>
+                        </>
+                      }
                     />
-                  ) : props.phone ? undefined : (
-                    <Icon name="archive" size={icon.md} tone="muted" />
-                  )
-                }
-                meta={
-                  props.phone ? (
-                    <Label variant="small" tone="muted" lines={2}>
-                      {[
-                        item().workspaceTask
-                          ? `#${item().workspaceTask!.number} ${item().workspaceTask!.title}`.trim()
-                          : undefined,
-                        archivedOn(item()) ??
-                          messageTime(
-                            item().lastMessageAt ?? item().updatedAt,
-                            false,
-                          ),
-                        item().preview,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </Label>
-                  ) : (
-                    [
-                      item().workspaceTask
-                        ? `#${item().workspaceTask!.number} ${item().workspaceTask!.title}`.trim()
-                        : (conversationProjectNames(
-                            item(),
-                            host.projects(),
-                            host.deletedProjects(),
-                          ) ?? uiText("generalChatSubtitle")),
-                      archivedOn(item()),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")
-                  )
-                }
-                lane={false}
-                menuLabel={item().name}
-                menuDisabled={deleting()}
-                menu={
-                  <>
-                    <ActionItem
-                      label={uiText("restore")}
-                      onSelect={() => restoreConversation(item().id)}
-                    />
-                    <If when={canDelete()}>
-                      <ActionItem
-                        label={uiText("deleteChat")}
-                        onSelect={() => confirming.set([item().id])}
-                      />
-                    </If>
-                  </>
-                }
-              />
-            )}
-          </Each>
-        </If>
-        <SectionHeader
-          title={uiText("archivedTasks")}
-          count={tasks().length || undefined}
-          phone={props.phone}
-        />
-        <If
-          when={tasks().length}
-          else={
-            <EmptyState
-              size="card"
-              status={tasksLoad.shown()}
-              loading={uiText("loadingTasks")}
-              error={{
-                title: uiText("tasksDidNotLoad"),
-                retry: tasksLoad.retry,
-                retrying: tasksLoad.retrying(),
-              }}
-              empty={{
-                title: uiText("archivedTasksEmpty"),
-                description: uiText("archivedTasksEmptyHint"),
-              }}
-              style={{ paddingHorizontal: space[16] }}
-            />
-          }
-        >
-          <Each of={tasks()} key={(item) => item.id}>
-            {(item) => (
-              <ArchivedTaskRow
-                task={item()}
-                onRestore={() => restoreTask(item().id)}
-              />
-            )}
-          </Each>
-        </If>
+                  </SettingCell>
+                )}
+              </Each>
+            </If>
+          </SettingGroup>
+
+          <SettingGroup title={archivedTasksTitle()}>
+            <If
+              when={tasks().length}
+              else={
+                <SettingCell
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingVertical: space[12],
+                  }}
+                >
+                  <EmptyState
+                    size="row"
+                    status={tasksLoad.shown()}
+                    loading={uiText("loadingTasks")}
+                    error={{
+                      title: uiText("tasksDidNotLoad"),
+                      retry: tasksLoad.retry,
+                      retrying: tasksLoad.retrying(),
+                    }}
+                    empty={{
+                      title: uiText("archivedTasksEmpty"),
+                      description: uiText("archivedTasksEmptyHint"),
+                    }}
+                  />
+                </SettingCell>
+              }
+            >
+              <Each of={tasks()} key={(item) => item.id}>
+                {(item) => (
+                  <ArchivedTaskRow
+                    task={item()}
+                    onRestore={() => restoreTask(item().id)}
+                  />
+                )}
+              </Each>
+            </If>
+          </SettingGroup>
+        </SettingsPageContainer>
       </SmoothScroll>
       <If when={canDelete() && confirming().length}>
         <ConfirmDialog
@@ -464,7 +487,6 @@ function ArchivedTaskRow(props: {
   onRestore: () => void;
 }) {
   const host = useHost();
-  const c = colors();
   const by = () => {
     const who = props.task.archivedBy;
     if (who === "auto") return uiText("archivedByAuto");
@@ -473,16 +495,14 @@ function ArchivedTaskRow(props: {
   };
   const when = () => shortDate(props.task.archivedAt ?? props.task.updatedAt);
   return (
-    <View
+    <SettingCell
       style={{
         ...row,
         minHeight: space[40],
         flexShrink: 0,
         gap: space[8],
         paddingHorizontal: space[16],
-        paddingVertical: space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
+        paddingVertical: space[12],
       }}
     >
       <View
@@ -516,6 +536,6 @@ function ArchivedTaskRow(props: {
         style={{ flexShrink: 0, paddingHorizontal: space[8] }}
         onPress={props.onRestore}
       />
-    </View>
+    </SettingCell>
   );
 }

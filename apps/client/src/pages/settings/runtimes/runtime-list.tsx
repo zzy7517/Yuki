@@ -18,12 +18,13 @@ import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
 import { localTime, percentText } from "../quota";
+import { SettingCell, SettingGroup } from "../../../ui";
+import { SettingsPageContainer } from "../layout";
 import {
   emptyStyle,
   EntityRow,
   leadingBoxWidth,
   LetterBox,
-  SectionHeader,
   WarningLine,
 } from "../section";
 import { useMachineUsage } from "../machine-usage";
@@ -234,9 +235,10 @@ function RuntimeDetail(props: {
         paddingLeft:
           space[16] + (props.phone ? control.md : space[24]) + space[8],
         paddingRight: space[16],
-        paddingTop: space[2],
+        paddingTop: space[8],
         paddingBottom: space[12],
-        borderBottomWidth: 1,
+        backgroundColor: c().surface,
+        borderTopWidth: 1,
         borderColor: c().border,
       }}
     >
@@ -344,8 +346,9 @@ function RuntimeRow(props: {
       .filter(Boolean)
       .join(" · ");
   return (
-    <View>
+    <SettingCell>
       <EntityRow
+        grouped
         title={props.runtime.label}
         accessibilityLabel={`${props.runtime.label}, ${uiText(
           reason() ? reasonText[reason()!] : "runtimeAvailable",
@@ -381,7 +384,7 @@ function RuntimeRow(props: {
           phone={props.phone}
         />
       </If>
-    </View>
+    </SettingCell>
   );
 }
 
@@ -413,30 +416,54 @@ function MachineRuntimes(props: {
       .join(" · ");
   };
   const notice = (text: string) => (
-    <View
+    <SettingCell
       style={{
         ...row,
         gap: space[8],
         paddingHorizontal: space[16],
-        paddingVertical: space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
+        paddingVertical: space[12],
       }}
     >
       <StatusDot color={c().strong} />
       <Label variant="small" tone="muted" style={{ flex: 1, minWidth: 0 }}>
         {text}
       </Label>
-    </View>
+    </SettingCell>
   );
   return (
     <>
-      <SectionHeader
-        title={props.machine.name}
-        count={count() || undefined}
-        muted={!online()}
-        phone={props.phone}
+      <View
+        style={{
+          ...row,
+          paddingHorizontal: space[16],
+          paddingTop: space[12],
+          paddingBottom: space[8],
+          gap: space[8],
+        }}
       >
+        <View
+          style={{
+            ...row,
+            alignItems: "baseline",
+            flex: 1,
+            minWidth: 0,
+            gap: space[8],
+          }}
+        >
+          <Label
+            variant="small"
+            weight={weight.medium}
+            tone={online() ? "mutedInk" : "muted"}
+            lines={1}
+          >
+            {props.machine.name}
+          </Label>
+          <If when={count() !== ""}>
+            <Label variant="caption" tone="muted" lines={1}>
+              {count()}
+            </Label>
+          </If>
+        </View>
         <If when={online()}>
           <Button
             label={uiText("runtimesCheckAgain")}
@@ -447,57 +474,59 @@ function MachineRuntimes(props: {
             spinIcon
             iconSize={icon.sm}
             busy={props.listing.probing(props.machine)}
-            style={{ paddingHorizontal: 0 }}
+            style={{ paddingHorizontal: space[4] }}
             onPress={() => void props.listing.refresh(props.machine)}
           />
         </If>
-      </SectionHeader>
-      <If when={props.listing.error(props.machine)}>
-        {(error) => notice(problemText(error()))}
-      </If>
-      <If
-        when={online()}
-        else={notice(uiText("runtimesOffline", { name: props.machine.name }))}
-      >
+      </View>
+      <SettingGroup>
+        <If when={props.listing.error(props.machine)}>
+          {(error) => notice(problemText(error()))}
+        </If>
         <If
-          when={runtimes()}
-          else={
-            <If
-              when={runtimes() === null || !host.can("agents.runtimes")}
-              else={notice(uiText("modelReadLoading"))}
-            >
-              {notice(
-                host.can("agents.runtimes")
-                  ? uiText("runtimesMachineUnreachable", {
-                      name: props.machine.name,
-                    })
-                  : uiText("runtimesHostUnsupported"),
-              )}
-            </If>
-          }
+          when={online()}
+          else={notice(uiText("runtimesOffline", { name: props.machine.name }))}
         >
-          {(list) => (
-            <>
-              <If when={!list().length}>
+          <If
+            when={runtimes()}
+            else={
+              <If
+                when={runtimes() === null || !host.can("agents.runtimes")}
+                else={notice(uiText("modelReadLoading"))}
+              >
                 {notice(
-                  uiText("runtimesNoneFound", { name: props.machine.name }),
+                  host.can("agents.runtimes")
+                    ? uiText("runtimesMachineUnreachable", {
+                        name: props.machine.name,
+                      })
+                    : uiText("runtimesHostUnsupported"),
                 )}
               </If>
-              <Each of={list()} key={(item) => item.id}>
-                {(item) => (
-                  <RuntimeRow
-                    listing={props.listing}
-                    machine={props.machine}
-                    runtime={item()}
-                    weekUsage={props.usage.get(item().id)}
-                    phone={props.phone}
-                  />
-                )}
-              </Each>
-            </>
-          )}
+            }
+          >
+            {(list) => (
+              <>
+                <If when={!list().length}>
+                  {notice(
+                    uiText("runtimesNoneFound", { name: props.machine.name }),
+                  )}
+                </If>
+                <Each of={list()} key={(item) => item.id}>
+                  {(item) => (
+                    <RuntimeRow
+                      listing={props.listing}
+                      machine={props.machine}
+                      runtime={item()}
+                      weekUsage={props.usage.get(item().id)}
+                      phone={props.phone}
+                    />
+                  )}
+                </Each>
+              </>
+            )}
+          </If>
         </If>
-      </If>
+      </SettingGroup>
     </>
   );
 }
@@ -510,6 +539,7 @@ export function RuntimeList(props: {
   machineId?: string;
   listing: RuntimeListing;
   phone: boolean;
+  header?: JSX.Element;
 }) {
   const host = useHost();
   follow(() => "usage");
@@ -559,7 +589,8 @@ export function RuntimeList(props: {
   };
   const load = useLoadState({ targets: () => ["machines"] });
   return (
-    <>
+    <SettingsPageContainer phone={props.phone}>
+      {props.header}
       <If when={!machines().length}>
         <EmptyState
           size="page"
@@ -589,6 +620,6 @@ export function RuntimeList(props: {
           />
         )}
       </Each>
-    </>
+    </SettingsPageContainer>
   );
 }

@@ -27,7 +27,7 @@ export function SettingTitle(props: {
       style={{
         paddingHorizontal: space[16],
         paddingTop: space[8],
-        paddingBottom: space[12],
+        paddingBottom: space[4],
       }}
     >
       <View
@@ -40,13 +40,24 @@ export function SettingTitle(props: {
         <If
           when={props.selectableTitle}
           else={
-            <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
+            <Label
+              variant="small"
+              tone="mutedInk"
+              weight={weight.medium}
+              lines={1}
+              style={{ flex: 1 }}
+            >
               {props.title}
             </Label>
           }
         >
           <Selectable style={{ flex: 1, minWidth: 0 }}>
-            <Label weight={weight.strong} lines={1}>
+            <Label
+              variant="small"
+              tone="mutedInk"
+              weight={weight.medium}
+              lines={1}
+            >
               {props.title}
             </Label>
           </Selectable>
@@ -94,6 +105,7 @@ export function SettingGroup(props: {
         style={{
           marginHorizontal: space[16],
           marginBottom: space[12],
+          backgroundColor: c().canvas,
           borderWidth: border.hair,
           borderColor: c().border,
           borderRadius: radius.lg,

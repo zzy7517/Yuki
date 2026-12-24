@@ -11,7 +11,14 @@ import {
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { logoSource } from "../../components/model-logos";
 
 export { SectionHeader, WarningLine } from "../../ui";
@@ -106,10 +113,10 @@ export function EntityRow(props: {
   /** The menu opens nothing while one of its actions is under way. */
   menuDisabled?: boolean;
   caret?: boolean;
-  /**
-   * The phone stacks the status under the name instead of a lane; its trailing slot is 28px tall
-   * and only there for a caret.
-   */
+  /** Whether this row sits inside a `SettingGroup` card (so its bottom rule is omitted). */
+  grouped?: boolean;
+  /** The phone stacks the status under the name instead of a lane; its trailing slot is 28px tall
+   * and only there for a caret. */
   stacked?: boolean;
   onPress?: () => void;
   /** The pressable part, e.g. to take focus back when a detail closes. */
@@ -140,12 +147,12 @@ export function EntityRow(props: {
     <View
       hoverStyle={
         props.onPress && canHover
-          ? { backgroundColor: c().selected }
+          ? { backgroundColor: c().selectedSoft }
           : undefined
       }
       style={{
         flexShrink: 0,
-        borderBottomWidth: 1,
+        borderBottomWidth: props.grouped ? 0 : 1,
         borderColor: c().border,
         ...hoverFade(),
       }}
@@ -306,8 +313,10 @@ export function LetterBox(props: {
         flexShrink: 0,
         alignItems: "center",
         justifyContent: "center",
-        borderWidth: props.bare ? 0 : 1,
-        borderColor: c().strong,
+        borderWidth: props.bare ? 0 : border.hair,
+        borderColor: c().border,
+        borderRadius: props.bare ? undefined : radius.sm,
+        backgroundColor: props.bare ? undefined : c().surface,
       }}
     >
       <If

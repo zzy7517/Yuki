@@ -17,7 +17,9 @@ import { useFeatures } from "../../../services/features";
 import { relativeTime } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { useSshHosts } from "../../../services/ssh-hosts";
-import { emptyStyle, EntityRow, SectionHeader } from "../section";
+import { SettingCell, SettingGroup } from "../../../ui";
+import { SettingsPageContainer, SettingsPageHeader } from "../layout";
+import { emptyStyle, EntityRow } from "../section";
 import { SshDetailsDialog } from "../ssh/ssh-details-dialog";
 import { SshHostsSection } from "../ssh/ssh-hosts";
 import { DesktopBrowserNodeCard } from "./desktop-browser-node";
@@ -60,25 +62,28 @@ function MachineRow(props: {
   };
   return (
     <>
-      <EntityRow
-        title={props.item.name}
-        titleTone={props.item.status === "offline" ? "muted" : "ink"}
-        leading={<Icon name="monitor" size={icon.md} tone="muted" />}
-        meta={metadata()}
-        status={{ label: machineStatus(props.item), color: statusColor() }}
-        wideMeta={props.phone}
-        caret={primary()}
-        menuLabel={uiText("machineActions", { name: props.item.name })}
-        menu={
-          primary() ? undefined : (
-            <ActionItem
-              label={uiText("machineMenuRemove")}
-              onSelect={() => removing.set(true)}
-            />
-          )
-        }
-        onPress={props.open}
-      />
+      <SettingCell>
+        <EntityRow
+          grouped
+          title={props.item.name}
+          titleTone={props.item.status === "offline" ? "muted" : "ink"}
+          leading={<Icon name="monitor" size={icon.md} tone="muted" />}
+          meta={metadata()}
+          status={{ label: machineStatus(props.item), color: statusColor() }}
+          wideMeta={props.phone}
+          caret={primary()}
+          menuLabel={uiText("machineActions", { name: props.item.name })}
+          menu={
+            primary() ? undefined : (
+              <ActionItem
+                label={uiText("machineMenuRemove")}
+                onSelect={() => removing.set(true)}
+              />
+            )
+          }
+          onPress={props.open}
+        />
+      </SettingCell>
       <If when={removing()}>
         <RemoveMachine
           item={props.item}
@@ -129,49 +134,60 @@ export function Machines(props: {
           backIconSize={icon.md}
         />
       </If>
-      <SectionHeader title={text("machines")} count={total()} phone={phone()} />
       <SmoothScroll style={grow} scrollbar={false}>
-        <If
-          when={
-            !visible().length &&
-            (load.shown() !== "empty" || !features.sshHosts())
-          }
-        >
-          <EmptyState
-            size="page"
-            width="narrow"
-            style={emptyStyle}
-            status={load.shown()}
-            loading={<ListSkeleton label={uiText("loadingMachines")} />}
-            error={{
-              title: uiText("machinesDidNotLoad"),
-              description: load.why(),
-              retry: load.retry,
-              retrying: load.retrying(),
-            }}
-            empty={{
-              title: uiText("noMachinesYet"),
-              description: uiText("noMachinesYetHint"),
-            }}
+        <SettingsPageContainer phone={phone()}>
+          <SettingsPageHeader
+            title={text("machines")}
+            count={total()}
+            description={uiText("machinesSettingsHint")}
+            phone={phone()}
           />
-        </If>
-        <Each of={visible()} key={(item) => item.id}>
-          {(item) => (
-            <MachineRow
-              item={item()}
-              phone={phone()}
-              open={() => machineId.set(item().id)}
+          <If
+            when={
+              !visible().length &&
+              (load.shown() !== "empty" || !features.sshHosts())
+            }
+          >
+            <EmptyState
+              size="page"
+              width="narrow"
+              style={emptyStyle}
+              status={load.shown()}
+              loading={<ListSkeleton label={uiText("loadingMachines")} />}
+              error={{
+                title: uiText("machinesDidNotLoad"),
+                description: load.why(),
+                retry: load.retry,
+                retrying: load.retrying(),
+              }}
+              empty={{
+                title: uiText("noMachinesYet"),
+                description: uiText("noMachinesYetHint"),
+              }}
             />
-          )}
-        </Each>
-        <If when={features.sshHosts()}>
-          <SshHostsSection
-            onDetails={sshId.set}
-            hosts={sshHosts()}
-            layout={props.layout}
-          />
-        </If>
-        <DesktopBrowserNodeCard phone={phone()} />
+          </If>
+          <If when={visible().length > 0}>
+            <SettingGroup title={uiText("machinesLocalGroup")}>
+              <Each of={visible()} key={(item) => item.id}>
+                {(item) => (
+                  <MachineRow
+                    item={item()}
+                    phone={phone()}
+                    open={() => machineId.set(item().id)}
+                  />
+                )}
+              </Each>
+            </SettingGroup>
+          </If>
+          <If when={features.sshHosts()}>
+            <SshHostsSection
+              onDetails={sshId.set}
+              hosts={sshHosts()}
+              layout={props.layout}
+            />
+          </If>
+          <DesktopBrowserNodeCard phone={phone()} />
+        </SettingsPageContainer>
       </SmoothScroll>
       {/* Keep the details outside the list so wheel events at either end cannot scroll Machines. */}
       <If when={sshHost()}>

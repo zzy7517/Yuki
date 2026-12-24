@@ -14,6 +14,7 @@ import {
   ActionMenu,
   ActionItem,
   Button,
+  colors,
   Field,
   grow,
   Header,
@@ -22,9 +23,10 @@ import {
   Selectable,
   SmoothScroll,
 } from "../../../components";
+import { StatusDot } from "../../../components/status-dot";
 import { showToast } from "../../../components/toast";
-import { space, weight } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
+import { control, icon, space, weight } from "../../../components/tokens";
+import { uiText, useText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
 import { localizedDateTime } from "../../../services/time-format";
@@ -41,6 +43,7 @@ import {
   settingTriggerStyle,
   ToggleSwitch,
 } from "../../../ui";
+import { SettingsPageContainer, SettingsPageHeader } from "../layout";
 import { emptyStyle } from "../section";
 
 const platformLabel = {
@@ -77,6 +80,7 @@ export function ChannelsSettings(props: {
   onConversation?: ((id: string) => void) | undefined;
 }) {
   const host = useHost();
+  const text = useText();
   follow(() => (host.can("channels.add") ? "channels" : undefined));
   const adding = signal(false);
   const editing = signal<ChannelView | undefined>();
@@ -92,67 +96,97 @@ export function ChannelsSettings(props: {
 
   return (
     <View style={grow}>
-      <Header
-        title={uiText("channels")}
-        onBack={props.phone ? props.onBack : undefined}
-      />
-      <SmoothScroll style={grow}>
-        <View style={{ paddingBottom: space[24] }}>
+      <If when={props.phone}>
+        <Header
+          title={text("settings")}
+          layout="phone"
+          onBack={props.onBack}
+          backIconSize={icon.md}
+        />
+      </If>
+      <SmoothScroll style={grow} scrollbar={false}>
+        <SettingsPageContainer phone={props.phone}>
+          <SettingsPageHeader
+            title={uiText("channels")}
+            count={channels().length || undefined}
+            description={uiText("channelsSettingsHint")}
+            phone={props.phone}
+            actions={
+              <Button
+                label={uiText("channelsAdd")}
+                icon="plus"
+                tone="primary"
+                size={props.phone ? control.md : control.sm}
+                disabled={!host.can("channels.add") || !selected()}
+                onPress={() => adding.set(true)}
+              />
+            }
+          />
           <If when={host.can("agents.setDefault")}>
-            <SettingGroup title={uiText("channelsDefault")}>
-              <SettingCell>
-                <View style={{ padding: space[16], gap: space[8] }}>
-                  <ActionMenu
-                    label={uiText("channelsDefault")}
-                    value={
-                      selected()
-                        ? selected()!.name + " · " + selected()!.runtime
-                        : uiText("channelsNone")
-                    }
-                    triggerStyle={settingTriggerStyle()}
-                  >
-                    <ActionItem
-                      label={uiText("channelsNone")}
-                      checked={!selected()}
-                      onSelect={() => choose(null)}
-                    />
-                    <Each of={host.people()} key={(one) => one.id}>
-                      {(one) => (
-                        <ActionItem
-                          label={one().name + " · " + one().runtime}
-                          checked={!!one().isDefault}
-                          onSelect={() => choose(one().id)}
-                        />
-                      )}
-                    </Each>
-                  </ActionMenu>
-                  <Label variant="small" tone="muted">
-                    {uiText(selected() ? "channelsHint" : "channelsChoose")}
-                  </Label>
-                  <View style={{ ...row, gap: space[8] }}>
-                    <If when={selected()}>
-                      {(agent) => (
-                        <Button
-                          label={uiText("channelsRuntime")}
-                          tone="plain"
-                          onPress={() => props.onAgent?.(agent().id)}
-                        />
-                      )}
-                    </If>
+            <SettingGroup>
+              <SettingRow
+                wide
+                name={uiText("channelsDefault")}
+                hint={uiText(selected() ? "channelsHint" : "channelsChoose")}
+              >
+                <ActionMenu
+                  label={uiText("channelsDefault")}
+                  value={
+                    selected()
+                      ? selected()!.name + " · " + selected()!.runtime
+                      : uiText("channelsNone")
+                  }
+                  triggerStyle={settingTriggerStyle()}
+                >
+                  <ActionItem
+                    label={uiText("channelsNone")}
+                    checked={!selected()}
+                    onSelect={() => choose(null)}
+                  />
+                  <Each of={host.people()} key={(one) => one.id}>
+                    {(one) => (
+                      <ActionItem
+                        label={one().name + " · " + one().runtime}
+                        checked={!!one().isDefault}
+                        onSelect={() => choose(one().id)}
+                      />
+                    )}
+                  </Each>
+                </ActionMenu>
+              </SettingRow>
+              <SettingCell
+                style={{
+                  ...row,
+                  gap: space[8],
+                  paddingHorizontal: space[16],
+                  paddingVertical: space[12],
+                  justifyContent: props.phone ? "flex-start" : "flex-end",
+                  flexWrap: "wrap",
+                }}
+              >
+                <If when={selected()}>
+                  {(agent) => (
                     <Button
-                      label={uiText("newAgent")}
+                      label={uiText("channelsRuntime")}
                       tone="plain"
-                      onPress={() => props.onAgent?.("new")}
+                      size={props.phone ? control.md : control.sm}
+                      onPress={() => props.onAgent?.(agent().id)}
                     />
-                  </View>
-                </View>
+                  )}
+                </If>
+                <Button
+                  label={uiText("newAgent")}
+                  tone="plain"
+                  size={props.phone ? control.md : control.sm}
+                  onPress={() => props.onAgent?.("new")}
+                />
               </SettingCell>
             </SettingGroup>
           </If>
           <If
             when={channels().length === 0}
             else={
-              <SettingGroup>
+              <SettingGroup title={uiText("channelsAccountsGroup")}>
                 <Each of={channels()} key={(item) => item.id}>
                   {(item) => (
                     <SettingCell>
@@ -179,19 +213,13 @@ export function ChannelsSettings(props: {
               </SettingGroup>
             }
           >
-            <View style={emptyStyle}>
-              <Empty title={uiText("channelsEmpty")} />
-            </View>
+            <SettingGroup title={uiText("channelsAccountsGroup")}>
+              <SettingCell style={emptyStyle}>
+                <Empty title={uiText("channelsEmpty")} />
+              </SettingCell>
+            </SettingGroup>
           </If>
-          <View style={{ paddingHorizontal: space[16] }}>
-            <Button
-              label={uiText("channelsAdd")}
-              tone="primary"
-              disabled={!host.can("channels.add") || !selected()}
-              onPress={() => adding.set(true)}
-            />
-          </View>
-        </View>
+        </SettingsPageContainer>
       </SmoothScroll>
       <If when={adding()}>
         <ChannelForm
@@ -245,6 +273,7 @@ function ChannelRow(props: {
   onRemove: () => void;
 }) {
   const host = useHost();
+  const c = colors();
   const agent = () => host.agent(props.item.agentId);
   const repair = () => agent() ?? host.people().find((one) => one.isDefault);
   const legacy = () =>
@@ -255,189 +284,253 @@ function ChannelRow(props: {
     props.item.agentId &&
     (!agent() || props.item.chats?.some((chat) => chat.unavailable));
   const time = (stamp: number) => localizedDateTime(stamp);
+  const statusColor = () => {
+    switch (props.item.status) {
+      case "connected":
+        return c().green;
+      case "connecting":
+        return c().blue;
+      case "error":
+      case "needs_reauth":
+      case "target_unavailable":
+        return c().warning;
+      case "disabled":
+        return c().faint;
+    }
+  };
   return (
-    <View style={{ padding: space[16], gap: space[8] }}>
-      <View style={row}>
-        <Label weight={weight.medium} style={{ flex: 1 }} lines={1}>
-          {props.item.name}
-        </Label>
-        <If
-          when={props.item.name !== uiText(platformLabel[props.item.platform])}
-        >
-          <Label tone="muted">
-            {uiText(platformLabel[props.item.platform])}
+    <View style={{ padding: space[16], gap: space[12] }}>
+      <View style={{ ...row, gap: space[12], alignItems: "center" }}>
+        <View style={{ ...row, flex: 1, minWidth: 0, gap: space[8] }}>
+          <Label weight={weight.medium} lines={1} style={{ flexShrink: 1 }}>
+            {props.item.name}
           </Label>
-        </If>
-      </View>
-      <Selectable>
-        <Label
-          tone={
-            props.item.status === "error" ||
-            props.item.status === "needs_reauth"
-              ? "warning"
-              : "muted"
-          }
-        >
-          {uiText(statusLabel[props.item.status])}
-          {props.item.lastError ? ` · ${props.item.lastError}` : ""}
-          {props.item.droppedCount > 0
-            ? ` · ${uiText("channelsDropped", { count: props.item.droppedCount })}`
-            : ""}
-        </Label>
-      </Selectable>
-      <If
-        when={
-          props.item.status === "error" || props.item.status === "needs_reauth"
-        }
-      >
-        <Label tone="warning" variant="small">
-          {uiText("channelsFix")}
-        </Label>
-      </If>
-      <If
-        when={props.item.agentId}
-        else={
-          <Button
-            label={legacy()?.name ?? uiText("channelsStatusTarget")}
-            tone="plain"
-            onPress={() =>
-              legacy()
-                ? props.onConversation?.(props.item.conversationId)
-                : props.onEdit()
+          <If
+            when={
+              props.item.name !== uiText(platformLabel[props.item.platform])
             }
-          />
-        }
-      >
-        <If when={agent()}>
-          {(one) => (
-            <Button
-              label={one().name + " · " + one().runtime}
-              tone="plain"
-              onPress={() => props.onAgent?.(one().id)}
-            />
-          )}
-        </If>
-        <If when={needsRepair()}>
-          <Label tone="warning">
-            {repair()
-              ? uiText("channelsRepairHint", { name: repair()!.name })
-              : uiText("channelsChoose")}
-          </Label>
-          <Button
-            label={uiText("channelsRepair")}
-            disabled={!repair()}
-            onPress={() =>
-              void host
-                .call("channels", "update", {
-                  channelId: props.item.id,
-                  agentId: repair()?.id,
-                })
-                .catch(failed)
-            }
-          />
-        </If>
-        <Each of={props.item.chats ?? []} key={(chat) => chat.senderId}>
-          {(chat) => (
-            <If when={!chat().unavailable}>
-              <Button
-                label={uiText("channelsGroup") + " · " + chat().senderId}
-                tone="plain"
-                onPress={() => props.onConversation?.(chat().conversationId)}
-              />
-            </If>
-          )}
-        </Each>
-        <If when={props.item.status === "connected" && !!agent()}>
-          <If when={props.item.pairing}>
-            {(pair) => (
-              <If
-                when={pair().senderId}
-                else={
-                  <>
-                    <Label variant="small">{uiText("channelsCode")}</Label>
-                    <Selectable>
-                      <Label weight={weight.strong}>{pair().code}</Label>
-                    </Selectable>
-                  </>
-                }
-              >
-                <Button
-                  tone="primary"
-                  label={uiText("channelsApprove", {
-                    id: pair().senderId ?? "",
-                  })}
-                  onPress={() =>
-                    void host
-                      .call("channels", "confirmPair", {
-                        channelId: props.item.id,
-                        code: pair().code,
-                        senderId: pair().senderId!,
-                      })
-                      .catch(failed)
-                  }
-                />
-              </If>
-            )}
-          </If>
-          <Button
-            label={uiText(
-              props.item.pairing ? "channelsNewCode" : "channelsPair",
-            )}
-            tone={
-              props.item.allowedSenders.length || props.item.pairing
-                ? "plain"
-                : "primary"
-            }
-            onPress={() =>
-              void host
-                .call("channels", "pair", { channelId: props.item.id })
-                .catch(failed)
-            }
-          />
-        </If>
-      </If>
-      <Label variant="small" tone="muted">
-        {props.item.lastMessageAt
-          ? uiText("channelsReceived", { time: time(props.item.lastMessageAt) })
-          : uiText("channelsWaiting")}
-      </Label>
-      <Label variant="small" tone="muted">
-        {!props.item.mirror
-          ? uiText("channelsMirror") + " · " + uiText("channelsStatusDisabled")
-          : props.item.lastReplyAt
-            ? uiText("channelsReplied", { time: time(props.item.lastReplyAt) })
-            : uiText("channelsNoReply")}
-      </Label>
-      <If when={props.item.replyError}>
-        {(reason) => (
-          <Selectable>
-            <Label tone="warning">
-              {uiText("channelsFailed", { reason: reason() })}
+          >
+            <Label variant="caption" tone="muted" lines={1}>
+              {uiText(platformLabel[props.item.platform])}
             </Label>
-          </Selectable>
-        )}
-      </If>
-      <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+          </If>
+        </View>
         <ToggleSwitch
           checked={props.item.enabled}
           label={uiText("channelsEnabled")}
           onChange={props.onEnabled}
         />
+      </View>
+      <View style={{ gap: space[4] }}>
+        <View style={{ ...row, gap: space[8], alignItems: "center" }}>
+          <StatusDot
+            color={statusColor()}
+            running={props.item.status === "connecting"}
+            failed={props.item.status === "error"}
+          />
+          <Selectable style={{ flex: 1, minWidth: 0 }}>
+            <Label
+              variant="small"
+              tone={
+                props.item.status === "error" ||
+                props.item.status === "needs_reauth"
+                  ? "warning"
+                  : "mutedInk"
+              }
+            >
+              {uiText(statusLabel[props.item.status])}
+              {props.item.lastError ? ` · ${props.item.lastError}` : ""}
+              {props.item.droppedCount > 0
+                ? ` · ${uiText("channelsDropped", { count: props.item.droppedCount })}`
+                : ""}
+            </Label>
+          </Selectable>
+        </View>
+        <If
+          when={
+            props.item.status === "error" ||
+            props.item.status === "needs_reauth"
+          }
+        >
+          <Label tone="warning" variant="small">
+            {uiText("channelsFix")}
+          </Label>
+        </If>
+        <Label variant="small" tone="muted">
+          {[
+            props.item.lastMessageAt
+              ? uiText("channelsReceived", {
+                  time: time(props.item.lastMessageAt),
+                })
+              : uiText("channelsWaiting"),
+            !props.item.mirror
+              ? uiText("channelsMirror") +
+                " · " +
+                uiText("channelsStatusDisabled")
+              : props.item.lastReplyAt
+                ? uiText("channelsReplied", {
+                    time: time(props.item.lastReplyAt),
+                  })
+                : uiText("channelsNoReply"),
+          ].join(" · ")}
+        </Label>
+        <If when={props.item.replyError}>
+          {(reason) => (
+            <Selectable>
+              <Label variant="small" tone="warning">
+                {uiText("channelsFailed", { reason: reason() })}
+              </Label>
+            </Selectable>
+          )}
+        </If>
+      </View>
+      <If when={needsRepair()}>
+        <View style={{ gap: space[4] }}>
+          <Label variant="small" tone="warning">
+            {repair()
+              ? uiText("channelsRepairHint", { name: repair()!.name })
+              : uiText("channelsChoose")}
+          </Label>
+        </View>
+      </If>
+      <If
+        when={
+          props.item.status === "connected" &&
+          !!agent() &&
+          props.item.pairing &&
+          !props.item.pairing.senderId
+            ? props.item.pairing
+            : undefined
+        }
+      >
+        {(pair) => (
+          <View style={{ gap: space[4] }}>
+            <Label variant="small" tone="muted">
+              {uiText("channelsCode")}
+            </Label>
+            <Selectable>
+              <Label
+                variant="small"
+                mono
+                tracking="code"
+                weight={weight.strong}
+              >
+                {pair().code}
+              </Label>
+            </Selectable>
+          </View>
+        )}
+      </If>
+      <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+        <If
+          when={props.item.agentId}
+          else={
+            <Button
+              label={legacy()?.name ?? uiText("channelsStatusTarget")}
+              tone="plain"
+              size={control.sm}
+              onPress={() =>
+                legacy()
+                  ? props.onConversation?.(props.item.conversationId)
+                  : props.onEdit()
+              }
+            />
+          }
+        >
+          <If when={agent()}>
+            {(one) => (
+              <Button
+                label={one().name + " · " + one().runtime}
+                tone="plain"
+                size={control.sm}
+                onPress={() => props.onAgent?.(one().id)}
+              />
+            )}
+          </If>
+          <If when={needsRepair()}>
+            <Button
+              label={uiText("channelsRepair")}
+              size={control.sm}
+              disabled={!repair()}
+              onPress={() =>
+                void host
+                  .call("channels", "update", {
+                    channelId: props.item.id,
+                    agentId: repair()?.id,
+                  })
+                  .catch(failed)
+              }
+            />
+          </If>
+          <Each of={props.item.chats ?? []} key={(chat) => chat.senderId}>
+            {(chat) => (
+              <If when={!chat().unavailable}>
+                <Button
+                  label={uiText("channelsGroup") + " · " + chat().senderId}
+                  tone="plain"
+                  size={control.sm}
+                  onPress={() => props.onConversation?.(chat().conversationId)}
+                />
+              </If>
+            )}
+          </Each>
+          <If when={props.item.status === "connected" && !!agent()}>
+            <If when={props.item.pairing?.senderId}>
+              {(senderId) => (
+                <Button
+                  tone="primary"
+                  size={control.sm}
+                  label={uiText("channelsApprove", {
+                    id: senderId(),
+                  })}
+                  onPress={() =>
+                    void host
+                      .call("channels", "confirmPair", {
+                        channelId: props.item.id,
+                        code: props.item.pairing!.code,
+                        senderId: senderId(),
+                      })
+                      .catch(failed)
+                  }
+                />
+              )}
+            </If>
+            <Button
+              label={uiText(
+                props.item.pairing ? "channelsNewCode" : "channelsPair",
+              )}
+              size={control.sm}
+              tone={
+                props.item.allowedSenders.length || props.item.pairing
+                  ? "plain"
+                  : "primary"
+              }
+              onPress={() =>
+                void host
+                  .call("channels", "pair", { channelId: props.item.id })
+                  .catch(failed)
+              }
+            />
+          </If>
+        </If>
         <If when={props.item.enabled}>
           <Button
             label={uiText("channelsRetry")}
             tone="plain"
+            size={control.sm}
             onPress={() => props.onEnabled(true)}
           />
         </If>
         <Button
           label={uiText("channelsEdit")}
           tone="plain"
+          size={control.sm}
           onPress={props.onEdit}
         />
         <Button
           label={uiText("channelsRemove")}
-          tone="plain"
+          tone="ghost"
+          size={control.sm}
           onPress={props.onRemove}
         />
       </View>

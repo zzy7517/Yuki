@@ -10,7 +10,7 @@ import {
 } from "../../components";
 import { MenuRow, MenuRule } from "../../components/menu";
 import { StatusDot } from "../../components/status-dot";
-import { control, icon, space } from "../../components/tokens";
+import { border, control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import {
@@ -75,9 +75,14 @@ export function SettingsHostPicker(props: {
         popupWidth={popupWidth}
         triggerStyle={{
           width: props.inline ? phoneTriggerWidth : undefined,
-          height: props.phone ? control.touch : space[32],
-          paddingHorizontal: space[12],
-          borderWidth: props.inline ? 1 : 0,
+          height: props.phone ? control.touch : control.lg,
+          paddingHorizontal:
+            props.phone && !props.inline ? space[16] : space[12],
+          borderWidth: props.phone && !props.inline ? 0 : border.hair,
+          borderColor: c().border,
+          borderRadius: props.phone && !props.inline ? undefined : radius.md,
+          backgroundColor:
+            props.phone && !props.inline ? undefined : c().canvas,
         }}
       >
         <ActionItem

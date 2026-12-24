@@ -18,12 +18,11 @@ import {
   IDLE_DAYS,
   MERGED_DAYS,
 } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { signal, View, type JSX } from "nsh";
 import {
   ActionItem,
   ActionMenu,
   Button,
-  colors,
   grow,
   Label,
   row,
@@ -45,7 +44,8 @@ import {
   SettingRow,
   settingTriggerStyle,
 } from "../../ui";
-import { emptyStyle, SectionHeader } from "./section";
+import { SettingsPageContainer } from "./layout";
+import { emptyStyle } from "./section";
 
 /** The day menus' width: as wide as "30 days" and its chevron. */
 const daysWidth = 108;
@@ -92,6 +92,7 @@ function daysOf(count: number | null) {
 export function WorkspaceSettings(props: {
   phone?: boolean;
   machineId?: string;
+  header?: JSX.Element;
 }) {
   const host = useHost();
   const features = useFeatures();
@@ -144,198 +145,217 @@ export function WorkspaceSettings(props: {
   return (
     <View style={grow}>
       <If when={!host.can("workspaces.setSettings")}>
-        <EmptyState
-          size="page"
-          width="narrow"
-          style={emptyStyle}
-          status={host.state().ops.length ? "error" : "loading"}
-          loading={uiText("loadingEllipsis")}
-          error={{
-            title: uiText("workspacesUnsupported"),
-            description: uiText("loadFailedUnsupported"),
-          }}
-          empty={{ title: uiText("workspacesUnsupported") }}
-        />
-      </If>
-      <If when={host.can("workspaces.setSettings")}>
         <SmoothScroll style={grow} scrollbar={false}>
-          <If
-            when={!props.machineId}
-            else={
-              <Label
-                variant="small"
-                tone="muted"
-                style={{ padding: space[16] }}
-              >
-                {uiText("workspacesAllHostsHint")}
-              </Label>
-            }
-          >
-            <SettingGroup title={uiText("workspacesRules")}>
-              <SettingRow
-                name={uiText("workspacesRuleFinished")}
-                hint={uiText("workspacesRuleFinishedHint")}
-              >
-                <ToggleSwitch
-                  label={uiText("workspacesRuleFinished")}
-                  checked={settings().finished}
-                  disabled={saving()}
-                  onChange={(value) => void save({ finished: value })}
-                />
-              </SettingRow>
-              <SettingRow
-                wide
-                name={uiText("workspacesRuleMerged")}
-                hint={uiText("workspacesRuleMergedHint")}
-              >
-                <DaysMenu
-                  name={uiText("workspacesRuleMerged")}
-                  choices={MERGED_DAYS}
-                  value={settings().merged}
-                  disabled={saving()}
-                  set={(merged) => void save({ merged })}
-                />
-              </SettingRow>
-              <SettingRow
-                wide
-                name={uiText("workspacesRuleIdle")}
-                hint={uiText("workspacesRuleIdleHint")}
-              >
-                <DaysMenu
-                  name={uiText("workspacesRuleIdle")}
-                  choices={IDLE_DAYS}
-                  value={settings().idle}
-                  disabled={saving()}
-                  set={(idle) => void save({ idle })}
-                />
-              </SettingRow>
-              <SettingRow
-                name={uiText("workspacesKeepIgnored")}
-                hint={uiText("workspacesKeepIgnoredHint")}
-              >
-                <ToggleSwitch
-                  label={uiText("workspacesKeepIgnored")}
-                  checked={settings().keepIgnoredFiles}
-                  disabled={saving()}
-                  onChange={(value) => void save({ keepIgnoredFiles: value })}
-                />
-              </SettingRow>
-              <SettingRow
-                name={uiText("workspacesDeleteMergedBranch")}
-                hint={uiText("workspacesDeleteMergedBranchHint")}
-              >
-                <ToggleSwitch
-                  label={uiText("workspacesDeleteMergedBranch")}
-                  checked={settings().deleteMergedBranch}
-                  disabled={saving()}
-                  onChange={(value) => void save({ deleteMergedBranch: value })}
-                />
-              </SettingRow>
-            </SettingGroup>
-          </If>
-
-          <SectionHeader title={uiText("workspacesList")} phone={props.phone}>
-            <If when={!props.machineId}>
-              <Button
-                label={
-                  working()
-                    ? uiText("workspacesLooking")
-                    : uiText("workspacesLookNow")
-                }
-                size={control.sm}
-                disabled={working()}
-                onPress={() => void runNow()}
-              />
-              <Button
-                label={
-                  working()
-                    ? uiText("workspacesScanning")
-                    : uiText("workspacesScan")
-                }
-                size={control.sm}
-                icon="refresh"
-                disabled={working()}
-                onPress={() => void scan()}
-              />
-            </If>
-          </SectionHeader>
-          <If
-            when={list().length === 0}
-            else={
-              <View>
-                <Each of={list()}>
-                  {(entry) => (
-                    <WorkspaceRow
-                      view={entry()}
-                      onRemove={() => picked.set([entry().key])}
-                    />
-                  )}
-                </Each>
-              </View>
-            }
-          >
+          <SettingsPageContainer phone={props.phone}>
+            {props.header}
             <EmptyState
               size="page"
               width="narrow"
               style={emptyStyle}
-              status={unsigned() > 0 ? "loading" : "empty"}
-              loading={uiText("workspacesScanning")}
-              error={null}
-              empty={{
-                title: uiText("workspacesEmpty"),
-                description: uiText("workspacesEmptyHint"),
+              status={host.state().ops.length ? "error" : "loading"}
+              loading={uiText("loadingEllipsis")}
+              error={{
+                title: uiText("workspacesUnsupported"),
+                description: uiText("loadFailedUnsupported"),
               }}
+              empty={{ title: uiText("workspacesUnsupported") }}
             />
-          </If>
+          </SettingsPageContainer>
+        </SmoothScroll>
+      </If>
+      <If when={host.can("workspaces.setSettings")}>
+        <SmoothScroll style={grow} scrollbar={false}>
+          <SettingsPageContainer phone={props.phone}>
+            {props.header}
+            <If
+              when={!props.machineId}
+              else={
+                <Label
+                  variant="small"
+                  tone="muted"
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingBottom: space[12],
+                  }}
+                >
+                  {uiText("workspacesAllHostsHint")}
+                </Label>
+              }
+            >
+              <SettingGroup title={uiText("workspacesRules")}>
+                <SettingRow
+                  name={uiText("workspacesRuleFinished")}
+                  hint={uiText("workspacesRuleFinishedHint")}
+                >
+                  <ToggleSwitch
+                    label={uiText("workspacesRuleFinished")}
+                    checked={settings().finished}
+                    disabled={saving()}
+                    onChange={(value) => void save({ finished: value })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  wide
+                  name={uiText("workspacesRuleMerged")}
+                  hint={uiText("workspacesRuleMergedHint")}
+                >
+                  <DaysMenu
+                    name={uiText("workspacesRuleMerged")}
+                    choices={MERGED_DAYS}
+                    value={settings().merged}
+                    disabled={saving()}
+                    set={(merged) => void save({ merged })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  wide
+                  name={uiText("workspacesRuleIdle")}
+                  hint={uiText("workspacesRuleIdleHint")}
+                >
+                  <DaysMenu
+                    name={uiText("workspacesRuleIdle")}
+                    choices={IDLE_DAYS}
+                    value={settings().idle}
+                    disabled={saving()}
+                    set={(idle) => void save({ idle })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  name={uiText("workspacesKeepIgnored")}
+                  hint={uiText("workspacesKeepIgnoredHint")}
+                >
+                  <ToggleSwitch
+                    label={uiText("workspacesKeepIgnored")}
+                    checked={settings().keepIgnoredFiles}
+                    disabled={saving()}
+                    onChange={(value) => void save({ keepIgnoredFiles: value })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  name={uiText("workspacesDeleteMergedBranch")}
+                  hint={uiText("workspacesDeleteMergedBranchHint")}
+                >
+                  <ToggleSwitch
+                    label={uiText("workspacesDeleteMergedBranch")}
+                    checked={settings().deleteMergedBranch}
+                    disabled={saving()}
+                    onChange={(value) =>
+                      void save({ deleteMergedBranch: value })
+                    }
+                  />
+                </SettingRow>
+              </SettingGroup>
+            </If>
 
-          <If when={!props.machineId}>
             <SettingGroup
-              title={uiText("workspacesReport")}
+              title={uiText("workspacesList")}
               actions={
-                <If when={report()?.runs.length}>
+                <If when={!props.machineId}>
                   <Button
-                    label={uiText("cleanupHistory")}
-                    size={control.md}
-                    tone="ghost"
-                    onPress={() => showHistory.set(true)}
+                    label={
+                      working()
+                        ? uiText("workspacesLooking")
+                        : uiText("workspacesLookNow")
+                    }
+                    size={control.sm}
+                    disabled={working()}
+                    onPress={() => void runNow()}
+                  />
+                  <Button
+                    label={
+                      working()
+                        ? uiText("workspacesScanning")
+                        : uiText("workspacesScan")
+                    }
+                    size={control.sm}
+                    icon="refresh"
+                    disabled={working()}
+                    onPress={() => void scan()}
                   />
                 </If>
               }
             >
-              <SettingCell
-                style={{
-                  paddingHorizontal: space[16],
-                  paddingVertical: space[12],
-                }}
+              <If
+                when={list().length === 0}
+                else={
+                  <Each of={list()}>
+                    {(entry) => (
+                      <WorkspaceRow
+                        view={entry()}
+                        onRemove={() => picked.set([entry().key])}
+                      />
+                    )}
+                  </Each>
+                }
               >
-                <Label variant="small" tone="muted">
-                  <If
-                    when={report()?.runs[0]}
-                    else={uiText("workspacesNoLookYet")}
-                  >
-                    {(run) =>
-                      uiText("workspacesLastLook", {
-                        removed: run().counts.removed,
-                        kept: run().counts.kept,
-                      })
-                    }
-                  </If>
-                </Label>
-                <Label
-                  variant="small"
-                  tone="muted"
-                  style={{ marginTop: space[4] }}
-                >
-                  <If
-                    when={report()?.nextRunAt}
-                    else={uiText("workspacesNoNextLook")}
-                  >
-                    {(at) => uiText("workspacesNextLook", { time: time(at()) })}
-                  </If>
-                </Label>
-              </SettingCell>
+                <SettingCell>
+                  <EmptyState
+                    size="page"
+                    width="narrow"
+                    style={emptyStyle}
+                    status={unsigned() > 0 ? "loading" : "empty"}
+                    loading={uiText("workspacesScanning")}
+                    error={null}
+                    empty={{
+                      title: uiText("workspacesEmpty"),
+                      description: uiText("workspacesEmptyHint"),
+                    }}
+                  />
+                </SettingCell>
+              </If>
             </SettingGroup>
-          </If>
+
+            <If when={!props.machineId}>
+              <SettingGroup
+                title={uiText("workspacesReport")}
+                actions={
+                  <If when={report()?.runs.length}>
+                    <Button
+                      label={uiText("cleanupHistory")}
+                      size={control.sm}
+                      tone="ghost"
+                      onPress={() => showHistory.set(true)}
+                    />
+                  </If>
+                }
+              >
+                <SettingCell
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingVertical: space[12],
+                  }}
+                >
+                  <Label variant="small" tone="muted">
+                    <If
+                      when={report()?.runs[0]}
+                      else={uiText("workspacesNoLookYet")}
+                    >
+                      {(run) =>
+                        uiText("workspacesLastLook", {
+                          removed: run().counts.removed,
+                          kept: run().counts.kept,
+                        })
+                      }
+                    </If>
+                  </Label>
+                  <Label
+                    variant="small"
+                    tone="muted"
+                    style={{ marginTop: space[4] }}
+                  >
+                    <If
+                      when={report()?.nextRunAt}
+                      else={uiText("workspacesNoNextLook")}
+                    >
+                      {(at) =>
+                        uiText("workspacesNextLook", { time: time(at()) })
+                      }
+                    </If>
+                  </Label>
+                </SettingCell>
+              </SettingGroup>
+            </If>
+          </SettingsPageContainer>
         </SmoothScroll>
       </If>
       <If when={showHistory() && report()?.runs.length}>
@@ -359,7 +379,6 @@ export function WorkspaceSettings(props: {
 /** One worktree: the task it is, where it is, what it holds, and what the rules make of it. What
  * machines name — the task's number, the branch, the path — is monospace, as it is everywhere. */
 function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
-  const c = colors();
   const task = () => props.view.kind === "task";
   // What a screen reader says of the row's Remove, since every row has one.
   const name = () =>
@@ -367,14 +386,12 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
       ? `#${props.view.number ?? "?"} ${props.view.title ?? ""}`.trim()
       : uiText("workspacesLeftover");
   return (
-    <View
+    <SettingCell
       style={{
         ...row,
         gap: space[12],
         paddingHorizontal: space[16],
-        paddingVertical: space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
+        paddingVertical: space[12],
         minHeight: space[48],
       }}
     >
@@ -426,6 +443,6 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
         tone="plain"
         onPress={props.onRemove}
       />
-    </View>
+    </SettingCell>
   );
 }
