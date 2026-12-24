@@ -86,6 +86,8 @@ export interface PersistedNativeChild {
 
 interface Entry {
   task: NativeChildView;
+  /** True once `task.name` came from an explicit title (never clobbered by transient progress). */
+  explicitName: boolean;
   address: string;
   call?: string | undefined;
   message?: string | undefined;
@@ -615,6 +617,7 @@ export class NativeChildren {
       };
       this.#entries.set(rec.childKey, {
         task,
+        explicitName: true,
         address: rec.address,
         call: rec.callAddress,
         steps: rec.steps.map((step) => ({ ...step })),
@@ -785,10 +788,9 @@ export class NativeChildren {
       const childAddress = event.childSessionId
         ? address(event.childSessionId, [])
         : call;
+      const explicitDescription = event.description?.trim();
       const name = preview(
-        sanitizeText(
-          event.description?.trim() || event.nativeType || event.taskId,
-        ),
+        sanitizeText(explicitDescription || event.nativeType || event.taskId),
       );
       const launchInfo =
         this.#runtime === "antigravity"
@@ -813,7 +815,10 @@ export class NativeChildren {
         if (event.model) existing.task.model = event.model;
         if (event.background !== undefined)
           existing.task.background = event.background;
-        if (event.description?.trim()) existing.task.name = name;
+        if (explicitDescription) {
+          existing.task.name = name;
+          existing.explicitName = true;
+        }
         if (existing.task.summary === undefined && launchSummary !== undefined)
           existing.task.summary = launchSummary;
         if (parentInfo.parentId !== undefined)
@@ -870,6 +875,7 @@ export class NativeChildren {
           startedAt: at,
           updatedAt: at,
         },
+        explicitName: Boolean(explicitDescription),
         address: childAddress,
         call: event.toolCallId ? call : undefined,
         steps: [],
@@ -916,7 +922,6 @@ export class NativeChildren {
       if (this.#reattaching && event.seq <= entry.sourceSeq) return [];
       this.#checkReplayGap(entry, event.seq);
       entry.sourceSeq = Math.max(entry.sourceSeq, event.seq);
-      entry.updatedAt = Math.max(entry.updatedAt, at);
 
       const task = entry.task;
       if (event.kind === "task_updated") {
@@ -932,24 +937,43 @@ export class NativeChildren {
           entry.terminalOutput = false;
         }
         const prevStatus = task.status;
+        const statusChanged =
+          event.status !== undefined && event.status !== prevStatus;
         if (event.status) task.status = event.status;
+        const backgroundChanged =
+          event.background !== undefined &&
+          event.background !== task.background;
         if (event.background !== undefined) task.background = event.background;
-        if (event.description?.trim())
-          task.name = preview(sanitizeText(event.description));
+        // Transient progress updates (e.g. Claude `system/task_progress` "Running ...")
+        // must not overwrite the stable title established at `task_started`.
+        const cleanDescription = event.description?.trim();
+        let nameChanged = false;
+        if (!entry.explicitName && cleanDescription) {
+          task.name = preview(sanitizeText(cleanDescription));
+          entry.explicitName = true;
+          nameChanged = true;
+        }
         const cleanError = event.error
           ? preview(sanitizeText(event.error))
           : undefined;
         if (cleanError !== undefined) task.summary = cleanError;
         if (
-          reopened ||
-          (event.status && event.status !== prevStatus) ||
-          cleanError
+          !reopened &&
+          !statusChanged &&
+          !backgroundChanged &&
+          !nameChanged &&
+          cleanError === undefined
         ) {
+          return [];
+        }
+        entry.updatedAt = Math.max(entry.updatedAt, at);
+        if (reopened || statusChanged || cleanError !== undefined) {
           this.#appendStatus(entry, task.status, at, cleanError);
         } else {
           entry.seq += 1;
         }
       } else {
+        entry.updatedAt = Math.max(entry.updatedAt, at);
         entry.rawToolInputs.clear();
         task.status = event.status;
         const cleanSummary = event.summary
