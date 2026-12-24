@@ -34,6 +34,7 @@ interface DraftTask {
   number: number;
   title: string;
   status: string;
+  dispatch?: TaskDraftData["dispatch"];
 }
 
 /**
@@ -49,6 +50,7 @@ const cardDataOf = (
   taskNumber: task.number,
   title: task.title,
   status: task.status,
+  ...(task.dispatch ? { dispatch: task.dispatch } : {}),
   ...(turnMessageId === undefined ? {} : { turnMessageId }),
 });
 

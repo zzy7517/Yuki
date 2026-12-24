@@ -11,7 +11,8 @@ import type {
   TaskDraftData,
 } from "@yuki/client-contracts";
 import type { HostTool } from "@botiverse/oar";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { TaskProposals } from "../src/tasks/proposals";
 import type { AgentRecord } from "../src/agents";
 import type { ConversationRecord } from "../src/conversations/store";
 import type { ProjectRecord } from "../src/projects";
@@ -483,6 +484,13 @@ describe("the tools of a chat session", () => {
   it("refuse a second task for the same work, unless it was meant", async () => {
     const tasks = [taskOf({ number: 4, title: "  Wave ", status: "todo" })];
     const deps = depsOf({ tasks });
+    const propose = vi.fn();
+    deps.proposals = new TaskProposals({
+      board: deps.board,
+      directly: () => false,
+      workspaceFor: vi.fn(),
+      drafts: { propose, made: vi.fn() },
+    });
     const tools = conversationTools(deps, who);
     const refused = await call(tools, "draft_task", {
       title: "wave",
@@ -491,7 +499,7 @@ describe("the tools of a chat session", () => {
     });
     expect(refused.refused).toBe(true);
     expect(refused.text).toContain("#4 is already open with this title [todo]");
-    expect(deps.written).toHaveLength(0);
+    expect(propose).not.toHaveBeenCalled();
     const meant = await call(tools, "draft_task", {
       title: "Wave",
       goal: "Say hello again, as another task.",
@@ -499,7 +507,30 @@ describe("the tools of a chat session", () => {
       allow_duplicate: true,
     });
     expect(meant.refused).toBe(false);
-    expect(deps.written).toHaveLength(1);
+    expect(propose).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks duplicates before creating a task after a workspace probe", async () => {
+    const deps = depsOf({});
+    const tasks: BoardTaskView[] = [];
+    const make = vi.fn();
+    deps.proposals = new TaskProposals({
+      board: { ...deps.board, list: () => tasks, make },
+      directly: () => true,
+      workspaceFor: async () => {
+        tasks.push(taskOf({ number: 7, title: "Wave" }));
+        return "local";
+      },
+      drafts: { propose: vi.fn(), made: vi.fn() },
+    });
+    const result = await call(conversationTools(deps, who), "draft_task", {
+      title: "Wave",
+      goal: "Say hello.",
+      acceptance: "It says hello.",
+    });
+    expect(result.refused).toBe(true);
+    expect(result.text).toContain("#7 is already open with this title");
+    expect(make).not.toHaveBeenCalled();
   });
 
   it("comment on any task of the project, with how it reaches the agent", async () => {

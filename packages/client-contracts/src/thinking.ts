@@ -15,7 +15,7 @@ import type {
 } from "./product";
 
 /** Every thinking level an agent can be set to, lowest first. */
-const THINKING_LEVELS = [
+export const THINKING_LEVELS = [
   "off",
   "minimal",
   "low",

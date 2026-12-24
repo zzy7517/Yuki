@@ -144,6 +144,7 @@ const DEFAULTS: TaskBoardSettings = {
   reactToResults: false,
   autoAnswerAsks: false,
   createTasksDirectly: false,
+  dispatchTiers: {},
   draftTimeout: { enabled: false, minutes: 10, action: "discard" },
 };
 
@@ -1574,6 +1575,10 @@ describe("the task board", () => {
           { reactToResults: "yes" },
           /reactToResults is true or false, not "yes"/,
         ],
+        [
+          { dispatchTiers: { simple: [{ runtime: "unknown" }] } },
+          /dispatchTiers/u,
+        ],
         [{ autoAnswerAsks: 1 }, /autoAnswerAsks is true or false, not 1/],
         [
           { createTasksDirectly: "yes" },
@@ -1615,6 +1620,7 @@ describe("the task board", () => {
         archiveAfterDays: 30,
         reactToResults: true,
         autoAnswerAsks: false,
+        dispatchTiers: {},
         createTasksDirectly: true,
         draftTimeout: { enabled: true, minutes: 30, action: "accept" },
       });

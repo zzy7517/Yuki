@@ -9,6 +9,7 @@ import {
   remoteUrlForProtocol,
   sanitizeGitRemote,
   type CloneView,
+  type ConversationResults,
   type ProjectResults,
   type TaskResults,
 } from "@yuki/client-contracts";
@@ -24,7 +25,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { assert, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   classifyRemoteBranchFailure,
   listMachineRemoteBranches,
@@ -34,9 +35,17 @@ import {
 } from "../src/git-remotes";
 import { bundleOf } from "../src/ssh/deploy";
 import { gitHere } from "../src/tasks/workspace";
-import { section, until } from "./client";
+import { toolsAt } from "./tools";
 import { yard } from "./sshyard";
-import { CLAUDE, World, refused, registryOf } from "./world";
+import {
+  CLAUDE,
+  World,
+  refused,
+  registryOf,
+  runtimeOf,
+  section,
+  until,
+} from "./world";
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const git = (cwd: string, ...args: string[]): string =>
@@ -119,6 +128,140 @@ describe("Git remote sanitization and canonical identity", () => {
 });
 
 describe("Git projects host operations", () => {
+  it("checks duplicates on the selected Git machine for tiers, named agents and explicit runtimes", async () => {
+    const runtime = "acp.dispatch";
+    const lab = await yard({
+      runtimes: registryOf(
+        CLAUDE,
+        runtimeOf(runtime, (turn) => {
+          turn.say("Done.");
+        }),
+      ),
+    });
+    const { world } = lab;
+    try {
+      const { host } = await lab.lab({ name: "dev" });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const agent = await world.agent("Ada");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      const path = tempDir("yuki-dispatch-git-");
+      const remoteUrl = "https://127.0.0.1:1/org/dispatch.git";
+      makeRepoWithRemote(path, remoteUrl);
+      const { project } = await world.call<ProjectResults["createGit"]>(
+        "projects",
+        "createGit",
+        { repos: [{ remoteUrl }] },
+      );
+      const { checkout } = await world.call<ProjectResults["bindCheckout"]>(
+        "projects",
+        "bindCheckout",
+        { projectId: project.id, repoId: project.repos?.[0]?.id, path },
+      );
+      // The preferred machine lacks a checkout. An explicit choice must bypass it.
+      const remotePath = join(lab.home, "dispatch");
+      makeRepoWithRemote(remotePath, remoteUrl);
+      const remoteBinding = {
+        projectId: project.id,
+        repoId: project.repos?.[0]?.id,
+        machineId: host.machineId,
+      };
+      await world.call("projects", "bindCheckout", {
+        ...remoteBinding,
+        path: remotePath,
+      });
+      const configured = await world.call<ProjectResults["unbindCheckout"]>(
+        "projects",
+        "unbindCheckout",
+        remoteBinding,
+      );
+      expect(configured.project.machineConfigs?.[0]?.machineId).toBe(
+        host.machineId,
+      );
+      await world.call("tasks", "setSettings", {
+        dispatchTiers: { normal: [{ runtime }] },
+      });
+      const server = await world.host.product.tasks.serveConversationTools(
+        agent.id,
+        globalLeader.conversationId,
+      );
+      assert.isDefined(server);
+      try {
+        const tools = toolsAt(server.server);
+        const args = {
+          title: "Check placement",
+          goal: "Inspect",
+          acceptance: "Verified",
+          status: "backlog",
+          project: project.id,
+        };
+        const remote = await tools.call("draft_task", {
+          ...args,
+          tier: "normal",
+          machine: host.machineId,
+        });
+        expect(remote.refused).toBe(true);
+        expect(remote.text).toContain(
+          `No usable Worker for tier normal on machine ${host.machineId}`,
+        );
+        // Drafts leave last_used_at untouched. Exercise all three choices before
+        // task creation changes the default to the machine with a checkout.
+        for (const selection of [
+          { assignee: "Ada", model: "review" },
+          { runtime, machine: checkout.machineId },
+        ]) {
+          const draft = await tools.call("draft_task", {
+            ...args,
+            ...selection,
+          });
+          expect(draft.refused, draft.text).toBe(false);
+          expect(draft.text).toContain("Drafted");
+        }
+        await world.call("tasks", "setSettings", { createTasksDirectly: true });
+        const local = await tools.call("draft_task", {
+          ...args,
+          tier: "normal",
+          machine: checkout.machineId,
+        });
+        expect(local.text).toContain("tier=normal");
+        expect(local.refused).toBe(false);
+        expect(world.host.product.tasks.board.list()).toMatchObject([
+          {
+            machineId: checkout.machineId,
+            dispatch: {
+              tier: "normal",
+              runtime,
+              model: null,
+              thinkingLevel: null,
+            },
+          },
+        ]);
+        const named = { ...args, assignee: "Ada", model: "review" };
+        const duplicate = await tools.call("draft_task", named);
+        expect(duplicate.refused).toBe(true);
+        expect(duplicate.text).toContain("already open with this title");
+        const allowed = await tools.call("draft_task", {
+          ...named,
+          allow_duplicate: true,
+        });
+        expect(allowed.refused).toBe(false);
+        expect(world.host.product.tasks.board.list()).toContainEqual(
+          expect.objectContaining({
+            machineId: checkout.machineId,
+            assigneeAgentId: agent.id,
+            modelOverride: "claude:review",
+          }),
+        );
+      } finally {
+        await server.close();
+      }
+    } finally {
+      await lab.close();
+    }
+  }, 30_000);
+
   it("creates an unbound Git project, blocks unbound dispatch, discovers & binds matching checkouts, and enforces remote validation", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),

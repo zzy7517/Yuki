@@ -1,18 +1,46 @@
-import { isAgentRuntime, isThinkingLevel } from "@yuki/client-contracts";
+import type { HostTool } from "@botiverse/oar/mcp";
+import type { HostRuntimesReader } from "./discovery";
+import {
+  configuredTiers,
+  type TaskDispatch,
+  type TaskDispatchTier,
+  type TaskDispatchTiersConfig,
+  isAgentRuntime,
+  isThinkingLevel,
+} from "@yuki/client-contracts";
 import { resolveAssignee } from "./assignee";
 import { type Agents, scopedModel } from "../agents";
 import type { Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
 
 type Input = Readonly<Record<string, unknown>>;
+interface WorkerSelection {
+  id: string;
+  modelOverride?: string | undefined;
+  dispatch?: TaskDispatch;
+}
+
 export type WorkerRuntime = (
   input: Input,
   projectId: string | null,
   proposer: string,
   leaderRole?: "global" | "cross_project" | undefined,
   parentMachineId?: string | undefined,
-) => Promise<{ id: string; modelOverride?: string | undefined } | undefined>;
+) => Promise<WorkerSelection | undefined>;
+
+const tierHelp: Record<TaskDispatchTier, string> = {
+  simple: "small edits, log checks or focused tests",
+  normal: "routine features or bounded bug fixes",
+  complex: "cross-module refactors or multi-step investigations",
+  ultra: "critical architecture, concurrency or performance problems",
+};
+
 export const workerProperties = {
+  machine: {
+    type: "string",
+    description:
+      "Optional target machine id for a Git project. Subtasks in the same project inherit the parent machine.",
+  },
   runtime: {
     type: "string",
     description:
@@ -34,6 +62,39 @@ export const workerProperties = {
   },
 };
 
+/** Apply a fresh schema to the original tools, preserving handlers and role checks. */
+export function dispatchToolsFor(
+  tools: readonly HostTool[],
+  tiers: readonly TaskDispatchTier[],
+): readonly HostTool[] {
+  if (tiers.length === 0) {
+    return tools;
+  }
+  const tier = {
+    type: "string",
+    enum: tiers,
+    description: `Choose by task difficulty. Omit assignee, runtime, model and thinkingLevel. ${tiers.map((key) => `${key}: ${tierHelp[key]}`).join(". ")}`,
+  };
+  return tools.map((tool) => {
+    if (tool.name !== "draft_task" && tool.name !== "create_subtask") {
+      return tool;
+    }
+    const { properties } = tool.inputSchema;
+    if (properties === null || typeof properties !== "object") {
+      return tool;
+    }
+    return {
+      ...tool,
+      description: `${tool.description ?? ""} For automatic Worker selection, pass tier based on the difficulty of this task.`,
+      inputSchema: { ...tool.inputSchema, properties: { ...properties, tier } },
+    };
+  });
+}
+
+export function dispatchText(dispatch: TaskDispatch): string {
+  return `tier=${dispatch.tier} → runtime=${dispatch.runtime}, model=${dispatch.model ?? "default"}, thinkingLevel=${dispatch.thinkingLevel ?? "default"}`;
+}
+
 export function withSkills(description: string, input: Input): string {
   const skills = input.skills;
   if (skills === undefined) return description;
@@ -50,22 +111,72 @@ export function withSkills(description: string, input: Input): string {
     : description;
 }
 
+function invalidTier(config: TaskDispatchTiersConfig): Error {
+  return new Error(
+    `Invalid or unconfigured tier. Configured tiers: ${configuredTiers(config).join(", ") || "none"}`,
+  );
+}
+
+function requestedTier(
+  input: Input,
+  config: TaskDispatchTiersConfig,
+): TaskDispatchTier {
+  if (
+    ["assignee", "runtime", "model", "thinkingLevel"].some(
+      (key) => input[key] !== undefined,
+    )
+  ) {
+    throw new Error(
+      "Choose only one of tier, assignee, or explicit runtime/model/thinkingLevel.",
+    );
+  }
+  const tier = configuredTiers(config).find((key) => key === input.tier);
+  if (!tier) {
+    throw invalidTier(config);
+  }
+  return tier;
+}
+
+function modelId(
+  runtime: string,
+  model: string | null | undefined,
+): string | null {
+  if (model === undefined || model === null) {
+    return null;
+  }
+  return model.includes(":") ? model : `${runtime}:${model}`;
+}
+
 export function workerRuntime(
-  bindings: RuntimeBindings,
-  agents: Agents,
+  bindings: Pick<RuntimeBindings, "has" | "resolve">,
+  agents: Pick<Agents, "get" | "list" | "require">,
   projects: Pick<Projects, "get">,
   primaryMachineId?: string | undefined,
+  routing?: {
+    read: () => TaskDispatchTiersConfig;
+    hostRuntimes: HostRuntimesReader;
+    random?: () => number;
+  },
 ): WorkerRuntime {
   const machineOf = (agent: { machineId: string | null }): string | null =>
     agent.machineId ?? primaryMachineId ?? null;
-  return async (input, projectId, proposer, leaderRole, parentMachineId) => {
-    const override = ["runtime", "model", "thinkingLevel", "machine"].some(
-      (key) => input[key] !== undefined,
-    );
+  return async (
+    input,
+    projectId,
+    proposer,
+    leaderRole,
+    parentMachineId,
+  ): Promise<WorkerSelection | undefined> => {
+    const tier =
+      input.tier === undefined
+        ? undefined
+        : requestedTier(input, routing?.read() ?? {});
     if (typeof input.assignee === "string" && input.assignee.trim()) {
       if (input.runtime !== undefined || input.thinkingLevel !== undefined)
         throw new Error("Use either a runtime configuration or an assignee.");
-      if (input.model === undefined) return;
+      if (input.model === undefined) {
+        return undefined;
+      }
       const id = resolveAssignee(input.assignee, agents);
       if (!id || bindings.has(id))
         throw new Error(
@@ -76,10 +187,7 @@ export function workerRuntime(
       if (!raw) throw new Error("Invalid model");
       return {
         id,
-        modelOverride: scopedModel(
-          named,
-          raw.includes(":") ? raw : named.runtime + ":" + raw,
-        ),
+        modelOverride: scopedModel(named, modelId(named.runtime, raw)),
       };
     }
     const project = projectId ? projects.get(projectId) : undefined;
@@ -102,10 +210,13 @@ export function workerRuntime(
           )?.defaultAgentId ?? null)
         : null;
     const base = machineDefaultAgent ?? proposer;
+    const override = ["runtime", "model", "thinkingLevel", "machine"].some(
+      (key) => input[key] !== undefined,
+    );
     // Without a runtime override or runtime-binding proposer, a same-machine dispatch uses the
     // proposing agent (or machine default) directly; cross-machine dispatch requires an explicit
     // runtime or assignee.
-    if (!override && !bindings.has(base)) {
+    if (!tier && !override && !bindings.has(base)) {
       const defaults = agents.get(base);
       const defaultMachine = defaults ? machineOf(defaults) : null;
       if (
@@ -133,6 +244,53 @@ export function workerRuntime(
       throw new Error(
         `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
       );
+    const bind = async (
+      runtime: TaskDispatch["runtime"],
+      model: string | null,
+      thinkingLevel: TaskDispatch["thinkingLevel"],
+    ): Promise<WorkerSelection> => {
+      const agent = await bindings.resolve({
+        runtime,
+        machineId: targetMachineId,
+        model,
+        thinkingLevel,
+      });
+      const latest = projects.get(project.id);
+      if (!latest || latest.archived) {
+        throw new Error("Project changed. Retry the task.");
+      }
+      return {
+        id: agent.id,
+        ...(tier ? { dispatch: { tier, runtime, model, thinkingLevel } } : {}),
+      };
+    };
+    if (tier && routing) {
+      const rows = await routing.hostRuntimes(targetMachineId);
+      // Discovery may wait on SSH. Draw from the choices at the time of selection.
+      const current = routing.read();
+      const candidates = current[tier];
+      if (!candidates || candidates.length === 0) {
+        throw invalidTier(current);
+      }
+      const available = new Set(
+        rows.filter((row) => row.status === "available").map((row) => row.id),
+      );
+      const usable = candidates.filter((candidate) =>
+        available.has(candidate.runtime),
+      );
+      if (usable.length === 0) {
+        throw new Error(
+          `No usable Worker for tier ${tier} on machine ${targetMachineId}. Configured runtimes: ${[...new Set(candidates.map((candidate) => candidate.runtime))].join(", ")}. Available: ${[...available].join(", ") || "none"}.`,
+        );
+      }
+      const picked =
+        usable[Math.floor((routing.random ?? Math.random)() * usable.length)];
+      if (!picked) {
+        throw new Error("Could not select a Worker.");
+      }
+      const { runtime, model, thinkingLevel } = picked;
+      return bind(runtime, modelId(runtime, model), thinkingLevel ?? null);
+    }
     const defaults = agents.require(base);
     const defaultMachine = machineOf(defaults);
     if (
@@ -154,28 +312,13 @@ export function workerRuntime(
     if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
     const useDefault =
       runtime === defaults.runtime && defaultMachine === targetMachineId;
-    const raw = read("model");
-    const model = raw
-      ? raw.includes(":")
-        ? raw
-        : runtime + ":" + raw
-      : useDefault
-        ? defaults.model
-        : null;
+    const model =
+      modelId(runtime, read("model")) ?? (useDefault ? defaults.model : null);
     const thinkingLevel =
       read("thinkingLevel") ??
       (useDefault && model === defaults.model ? defaults.thinkingLevel : null);
     if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
       throw new Error("Unknown thinking level");
-    const agent = await bindings.resolve({
-      runtime,
-      machineId: targetMachineId,
-      model,
-      thinkingLevel,
-    });
-    const latest = projects.get(project.id);
-    if (!latest || latest.archived)
-      throw new Error("Project changed. Retry the task.");
-    return { id: agent.id };
+    return bind(runtime, model, thinkingLevel);
   };
 }

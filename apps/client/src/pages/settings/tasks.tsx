@@ -18,17 +18,18 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { ToggleSwitch } from "../../ui/selection-controls";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import {
+  ToggleSwitch,
   SettingGroup,
   SettingRow,
   settingFieldStyle,
   settingTriggerStyle,
 } from "../../ui";
+import { DispatchTiers } from "./dispatch-tiers";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
 
@@ -243,6 +244,7 @@ export function TaskSettings(
               </ActionMenu>
             </SettingRow>
           </SettingGroup>
+          <DispatchTiers />
         </If>
       </SettingsPageContainer>
     </SmoothScroll>

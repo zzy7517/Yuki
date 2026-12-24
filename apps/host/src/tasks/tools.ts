@@ -28,6 +28,7 @@
  */
 import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 import {
+  dispatchText,
   workerProperties,
   withSkills,
   type WorkerRuntime,
@@ -86,7 +87,6 @@ import {
   proposalSaid,
   proposedDescription,
   rejectWorkspaceArg,
-  requireNoDuplicate,
   type TaskProposals,
 } from "./proposals";
 import type { TaskRunner } from "./runner";
@@ -519,6 +519,7 @@ export function readingTool(
                 )
                 .join("\n");
         const graph = [
+          detail.dispatch ? dispatchText(detail.dispatch) : undefined,
           (detail.ancestors ?? []).length === 0
             ? undefined
             : `Part of: ${detail.ancestors!.map(refLine).join(" › ")}`,
@@ -1345,19 +1346,8 @@ function runTools(
               );
           }
         }
-        // Two tasks for one piece of work, in one project and under one parent, are one too
-        // many: the one already open is named, unless the caller says it meant another.
-        requireNoDuplicate({
-          board,
-          title,
-          parentId: who.taskId,
-          conversationId,
-          ...(explicitProjectId === undefined
-            ? {}
-            : { projectId: explicitProjectId }),
-          allowDuplicate: input.allow_duplicate === true,
-        });
         const data: TaskDraftData = {
+          ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
           title,
           description,
           status,
@@ -1391,6 +1381,7 @@ function runTools(
           proposalSaid({
             written,
             title,
+            dispatch: data.dispatch,
             executor: assignee?.name ?? nameOf(who.agentId),
             subtaskOf: taskOf(who.taskId),
           }) + (archived?.after() ?? "")

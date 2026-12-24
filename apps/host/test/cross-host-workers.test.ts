@@ -201,7 +201,7 @@ describe("workerRuntime cross-project machine check", () => {
         resolve: async () => {
           throw new Error("should not resolve");
         },
-      } as unknown as Parameters<typeof workerRuntime>[0],
+      },
       {
         get: (id: string) =>
           id === "local-proposer"

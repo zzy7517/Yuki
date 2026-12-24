@@ -10,6 +10,7 @@ const kept: TaskBoardSettings = {
   autoAnswerAsks: false,
   reactToResults: false,
   createTasksDirectly: false,
+  dispatchTiers: {},
   draftTimeout: { enabled: false, minutes: 10, action: "discard" },
 };
 

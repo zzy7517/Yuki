@@ -1,4 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test as registerTest } from "nsh/test";
+
+// nsh awaits async test bodies even though its generated declaration only says void.
+const test: (name: string, body: () => Promise<void>) => void = registerTest;
 
 // Settings > Tasks > Task drafts: a draft nobody answers is accepted or discarded by the host after
 // a number of minutes. Off, 10 minutes and discard until the user says otherwise; a change goes to
@@ -86,4 +89,46 @@ test("is in Chinese too", async () => {
   expect(app.texts()).toContain("任务草稿");
   expect(app.texts()).toContain("丢弃草稿");
   expect(app.texts()).toContain("直接创建任务");
+});
+
+test("dispatch options round trip through task settings and can be edited and cleared", async () => {
+  const app = await open(fixture, {
+    width: 1024,
+    height: 1450,
+    locale: "en-US",
+    platform: "web",
+  });
+  await app.waitFor("label:Add option to simple");
+  for (const tier of ["Simple", "Normal", "Complex", "Ultra"]) {
+    expect(app.texts()).toContain(tier);
+  }
+  await app.press("label:Add option to simple");
+  await app.press("label:Runtime");
+  await app.press("label:Codex");
+  await app.type("label:Model", "tiny");
+  await app.press("label:Thinking level");
+  await app.press("label:low");
+  await app.press("label:Save option");
+  await app.waitFor("text:Codex · tiny · low");
+  expect(app.texts().join(" ")).toContain(
+    'tasks.setSettings {"dispatchTiers":{"simple":[{"runtime":"codex","model":"tiny","thinkingLevel":"low"}]}}',
+  );
+  await app.press("label:Edit option");
+  await app.clear("label:Model");
+  await app.type("label:Model", "large");
+  await app.press("label:Save option");
+  await app.waitFor("text:Codex · large · low");
+  await app.press("label:Add option to simple");
+  await app.press("label:Save option");
+  await app.waitFor("text:Claude Code · Runtime default · Model default");
+  expect(app.texts()).toContain("Codex · large · low");
+  await app.press("label:Remove option >> nth=0");
+  await app.waitUntil(() => !app.texts().includes("Codex · large · low"));
+  await app.press("label:Remove option");
+  expect(app.texts().join(" ")).toContain(
+    'tasks.setSettings {"dispatchTiers":{"simple":[]}}',
+  );
+  expect(
+    app.texts().filter((text) => text === "Hidden until you add an option"),
+  ).toHaveLength(4);
 });

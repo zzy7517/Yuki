@@ -3,6 +3,7 @@
  * opened with, by the real contract (`tools/list`, `tools/call`). What a test reads here is what
  * a runtime's model would be answered, not what the model says it did.
  */
+import type { TaskToolServer } from "../src/sessions";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 
 /** The host's tools of one session. */
@@ -25,6 +26,10 @@ export async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
   if (server === undefined) return undefined;
   if (!("url" in server))
     throw new Error("the host's tools were not served over http");
+  return toolsAt(server);
+}
+
+export function toolsAt(server: TaskToolServer["server"]) {
   let id = 0;
   const ask = async <T>(
     method: string,
@@ -48,7 +53,16 @@ export async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
     return reply.result;
   };
   return {
-    async call(name, args) {
+    list: async () =>
+      ask<{
+        tools: {
+          name: string;
+          description: string;
+          inputSchema: { properties: Record<string, unknown> };
+        }[];
+      }>("tools/list", {}),
+    initialize: async () => ask<{ instructions?: string }>("initialize", {}),
+    async call(name: string, args: Record<string, unknown>) {
       const result = await ask<{
         content: { type: string; text?: string | undefined }[];
         isError?: boolean | undefined;

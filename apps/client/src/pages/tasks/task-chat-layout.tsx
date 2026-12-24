@@ -47,6 +47,7 @@ import {
   inWorkspace,
   type OpenReference,
 } from "../chat/workspace-links";
+import { dispatchLabel } from "./dispatch";
 import { workspaceOf } from "../chat/workspace-policy";
 import { StatusSelect } from "./status-select";
 
@@ -205,15 +206,18 @@ export function TaskChatLayout(props: {
   const actionSize = () => (state.phone() ? control.touch : control.md);
   const details = signal(false);
   const title = () => `#${state.task()?.number} ${state.task()?.title}`;
-  const context = () =>
-    [
+  const context = (): string => {
+    const dispatch = state.task()?.dispatch;
+    return [
       state.executor()?.name,
+      dispatch && dispatchLabel(dispatch),
       sessionTitle() !== state.task()?.title ? sessionTitle() : "",
       workspace(),
       !workspaceToRead() ? uiText("workspaceUnmade") : "",
     ]
       .filter(Boolean)
       .join(" · ");
+  };
   const compact = () => state.phone() || props.docked;
   const header = () => (
     <View testID="task-chat-context" style={{ flexShrink: 0 }}>

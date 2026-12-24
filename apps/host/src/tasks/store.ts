@@ -21,6 +21,7 @@ import type {
 } from "@yuki/client-contracts";
 import {
   commentEntry,
+  isTaskDispatch,
   conversationData,
   statusData,
   stripTaskActivityMessageData,
@@ -95,6 +96,7 @@ export interface NewTask {
   /** The agent that executes it, when that is not the maker. */
   assigneeAgent?: string | undefined;
   modelOverride?: string | undefined;
+  dispatch?: BoardTaskView["dispatch"];
   /** The branch or commit its worktree starts at; null is the project checkout's HEAD. */
   baseBranch?: string | null | undefined;
   /** The task it is a subtask of; checking it is the graph's. */
@@ -174,6 +176,7 @@ interface TaskRow extends Row {
   runs_with_children: number;
   assignee_agent: string | null;
   model_override: string | null;
+  dispatch: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
   origin_task_id: string | null;
@@ -320,6 +323,25 @@ const sameAttachments = (
   left.length === right.length &&
   left.every((file, index) => file.id === right[index]?.id);
 
+function dispatchOf(
+  row: TaskRow,
+  unreadable: Unreadable,
+): Pick<BoardTaskView, "dispatch"> {
+  if (row.dispatch === null) {
+    return {};
+  }
+  try {
+    const dispatch: unknown = JSON.parse(row.dispatch);
+    if (isTaskDispatch(dispatch)) {
+      return { dispatch };
+    }
+  } catch {
+    // Invalid JSON and invalid values are both unreadable.
+  }
+  unreadable(`the dispatch of task ${row.id}`);
+  return {};
+}
+
 const recordOf = (
   row: TaskRow,
   workspaces: readonly TaskWorkspaceRecord[],
@@ -357,6 +379,7 @@ const recordOf = (
   parentId: row.parent_id,
   ...(row.runs_with_children === 1 ? { runsWithChildren: true } : {}),
   assigneeAgentId: row.assignee_agent,
+  ...dispatchOf(row, unreadable),
   ...(row.model_override ? { modelOverride: row.model_override } : {}),
   worktreePath: row.worktree_path,
   worktreeBranch: row.worktree_branch,
@@ -512,9 +535,9 @@ export class TaskStore {
     this.#store.transaction(() => {
       this.#store.run(
         `INSERT INTO task
-           (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, conversation_id, origin_conversation_id,
+           (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, dispatch, conversation_id, origin_conversation_id,
             project_id, machine_id, layerfs_machine_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -523,6 +546,7 @@ export class TaskStore {
         input.createdByAgent ?? null,
         input.assigneeAgent ?? null,
         input.modelOverride ?? null,
+        input.dispatch ? JSON.stringify(input.dispatch) : null,
         input.conversationId ?? null,
         input.conversationId ?? null,
         projectId,
