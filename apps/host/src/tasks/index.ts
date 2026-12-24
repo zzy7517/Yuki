@@ -48,7 +48,7 @@ import {
   DepsTidy,
   depsRoot,
   inspectWorktree,
-  leftoverWorktrees,
+  worktreeInventory,
   removeDeadWorktree,
   takeAwayWorktree,
 } from "@yuki/reposcan";
@@ -1026,7 +1026,7 @@ export class Tasks {
               : { projectPath: input.projectPath }),
             ...(input.base === undefined ? {} : { base: input.base }),
           }),
-        leftovers: (claimed) => leftoverWorktrees(root, claimed),
+        leftovers: async (claimed) => worktreeInventory(root, claimed),
         take: (input) =>
           takeAwayWorktree(git, {
             path: input.path,
@@ -1069,12 +1069,8 @@ export class Tasks {
               : { projectPath: input.projectPath }),
             ...(input.base === undefined ? {} : { base: input.base }),
           }),
-        leftovers: async (claimed) => {
-          const answer = await ssh.worktree(id, "worktree.leftovers", {
-            claimed: [...claimed],
-          });
-          return [...answer.leftovers];
-        },
+        leftovers: async (claimed) =>
+          ssh.worktree(id, "worktree.leftovers", { claimed: [...claimed] }),
         take: async (input) => {
           const answer = await ssh.worktree(id, "worktree.remove", {
             path: input.path,

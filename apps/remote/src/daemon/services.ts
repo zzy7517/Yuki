@@ -62,7 +62,7 @@ import {
   manageLayer,
   parseLayerPackages,
   inspectWorktree,
-  leftoverWorktrees,
+  worktreeInventory,
   listWorktrees,
   markerRoot,
   markedRepository,
@@ -605,18 +605,16 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
               root,
             ),
           };
-        if (method === "worktree.leftovers")
-          // The worktrees under this machine's root that no path of `claimed` names.
-          return {
-            leftovers: await leftoverWorktrees(
-              root,
-              Array.isArray(params.claimed)
-                ? params.claimed.filter(
-                    (one): one is string => typeof one === "string",
-                  )
-                : [],
-            ),
-          };
+        if (method === "worktree.leftovers") {
+          return await worktreeInventory(
+            root,
+            Array.isArray(params.claimed)
+              ? params.claimed.filter(
+                  (one): one is string => typeof one === "string",
+                )
+              : [],
+          );
+        }
         if (method === "worktree.removeDead") {
           // A leftover whose repository is gone goes as plain files, and only one git cannot
           // read: asked of it again here, so that nothing git can speak of is removed unread.

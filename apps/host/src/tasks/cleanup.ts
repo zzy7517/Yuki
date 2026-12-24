@@ -44,6 +44,7 @@ import {
   branchNames,
   keptForIgnoredFiles,
   type Leftover,
+  type WorktreeInventory,
   type WorktreeFacts,
   type WorktreeTaking,
 } from "@yuki/reposcan";
@@ -215,8 +216,8 @@ export interface WorkspaceMachine {
     projectPath?: string | undefined;
     base?: string | undefined;
   }): Promise<WorktreeFacts>;
-  /** The directories under its root that no task claims. */
-  leftovers(claimed: readonly string[]): Promise<readonly Leftover[]>;
+  /** Unclaimed directories and any writable layer measurements for this scan. */
+  leftovers(claimed: readonly string[]): Promise<WorktreeInventory>;
   /** Take one away, as asked. */
   take(input: {
     path: string;
@@ -323,14 +324,18 @@ interface Found extends Leftover {
 
 /* ------------------------------------------------------------------ the rules at work */
 
-/** What a scan found, kept until the next one: the directories no task claims. */
-const asView = (facts: WorktreeFacts): WorkspaceFactsView => ({
+/** Storage measurements are display-only and never consulted by the cleanup rules. */
+const asView = (
+  facts: WorktreeFacts,
+  layerfsOverlayBytes?: number | null,
+): WorkspaceFactsView => ({
   state: facts.state,
   branch: facts.branch,
   changes: facts.changed,
   ahead: facts.ahead,
   atRisk: facts.atRisk,
   sizeBytes: facts.sizeBytes,
+  ...(layerfsOverlayBytes !== undefined && { layerfsOverlayBytes }),
 });
 
 /** The settings as saved, with the defaults for anything a host did not write. */
@@ -708,6 +713,17 @@ export class WorkspaceCleanup {
       );
       for (const machine of online) {
         const claimed = byMachine.get(machine.id) ?? [];
+        const paths = claimed.map((one) => one.path);
+        const { leftovers, layerOverlays } = await machine
+          .leftovers(paths)
+          .catch((error: unknown): WorktreeInventory => {
+            this.#warn(
+              `[workspaces] could not list what nothing claims on ${machine.name}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+            return { leftovers: [] };
+          });
         for (const one of claimed) {
           const directory = this.#directory(one.directoryId);
           const key = taskKey(one.task.id, one.directoryId);
@@ -729,7 +745,7 @@ export class WorkspaceCleanup {
             });
           if (facts !== undefined) {
             this.#facts.set(key, {
-              facts: asView(facts),
+              facts: asView(facts, layerOverlays?.[one.path]),
               checkedAt: this.#now(),
             });
             scanned += 1;
@@ -740,17 +756,6 @@ export class WorkspaceCleanup {
           this.#scanState.done += 1;
           this.#deps.onChange?.();
         }
-        const paths = claimed.map((one) => one.path);
-        const leftovers = await machine
-          .leftovers(paths)
-          .catch((error: unknown) => {
-            this.#warn(
-              `[workspaces] could not list what nothing claims on ${machine.name}: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            );
-            return [] as const;
-          });
         for (const leftover of leftovers) {
           const key = leftoverKey(machine.id, leftover.path);
           const facts = await machine
@@ -758,7 +763,7 @@ export class WorkspaceCleanup {
             .catch(() => undefined);
           if (facts !== undefined)
             this.#facts.set(key, {
-              facts: asView(facts),
+              facts: asView(facts, layerOverlays?.[leftover.path]),
               checkedAt: this.#now(),
             });
           found.push({ ...leftover, machineId: machine.id });

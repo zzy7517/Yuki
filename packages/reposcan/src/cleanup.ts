@@ -27,7 +27,7 @@
  *   caches: `REGENERABLE`), nor is a link, which is unlinked and not followed. A check cut short
  *   by its budget or its time is said incomplete, and an incomplete one counts as at risk: the
  *   doubt keeps the worktree. orca's rule, with its lists.
- * - **How large it is on disk** (`sizeBytes`): `du` of the directory, started beside the git
+ * - **Directory size** (`sizeBytes`): `du` of the directory, started beside the git
  *   questions so a large tree does not stretch the scan by its own alone. Null when `du` is not
  *   there, times out, or the platform has no cheap way to ask (Windows).
  *
@@ -66,6 +66,7 @@ import {
   parseWorktreeDir,
   taskNumberIn,
 } from "./branches";
+import { layerOverlaySizes } from "./layerfs/storage";
 import { byName } from "./scan";
 import {
   failed,
@@ -111,7 +112,7 @@ export interface WorktreeFacts {
   /** Ignored files the project's checkout has no copy of; null when the directory is not there. */
   atRisk: AtRiskFiles | null;
   /**
-   * Bytes the directory takes on disk; null when it is missing, or when `du` could not say (no
+   * Directory size (apparent on Linux, including shared files); null when it is missing, or when `du` could not say (no
    * binary, a timeout, Windows).
    */
   sizeBytes: number | null;
@@ -947,6 +948,24 @@ export async function leftoverWorktrees(
     }
   }
   return out.sort((left, right) => byName(left.path, right.path));
+}
+
+export interface WorktreeInventory {
+  readonly leftovers: readonly Leftover[];
+  readonly layerOverlays?: Record<string, number | null>;
+}
+
+/** Only the settings scan requests this inventory. Cleanup never needs storage metadata. */
+export async function worktreeInventory(
+  root: string,
+  claimed: readonly string[],
+): Promise<WorktreeInventory> {
+  const leftovers = await leftoverWorktrees(root, claimed);
+  const paths = [...claimed, ...leftovers.map((one) => one.path)];
+  const layerOverlays = await layerOverlaySizes(root, paths).catch(() => null);
+  return layerOverlays !== null && Object.keys(layerOverlays).length > 0
+    ? { leftovers, layerOverlays }
+    : { leftovers };
 }
 
 /**

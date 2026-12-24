@@ -88,7 +88,7 @@ import type {
   RustSessionActivation,
 } from "@yuki/client-contracts";
 import type {
-  Leftover,
+  WorktreeInventory,
   ProjectWorkspace,
   Worktree,
   WorktreeFacts,
@@ -462,10 +462,10 @@ export interface Methods extends BrowserMethods {
     WorktreeFacts,
     typeof ErrorCode.runtime_error
   >;
-  /** The worktrees under the machine's root that no path of `claimed` names. */
+  /** Unclaimed worktrees and optional writable layer measurements for the scan. */
   readonly "worktree.leftovers": Method<
     { readonly root?: string; readonly claimed: readonly string[] },
-    { readonly leftovers: readonly Leftover[] },
+    WorktreeInventory,
     typeof ErrorCode.runtime_error
   >;
   /** A leftover whose repository is gone, removed as plain files: only what git cannot read. */

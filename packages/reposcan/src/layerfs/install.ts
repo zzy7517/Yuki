@@ -32,6 +32,7 @@ import {
   type LayerSettings,
 } from "./cli";
 import { layerChecks, layerIssue, layerSystem } from "./checks";
+import { layerStorage } from "./storage";
 import { serializeLayer } from "./serialize";
 
 const run = promisify(execFile);
@@ -396,14 +397,20 @@ export async function layerGuide(
       buildDir,
     };
   const settings = await layerSettings(root);
-  const [requirements, system, bin] = await Promise.all([
+  const [requirements, system, bin, storage] = await Promise.all([
     layerChecks(root),
     layerSystem(),
     installedLayer(root, settings),
+    layerStorage(root),
   ]);
   return {
     status: layerIssue(requirements) ?? selection(bin, settings, packages),
-    checks: { ...requirements, ...system, installed: !!bin },
+    checks: {
+      ...requirements,
+      ...system,
+      installed: bin !== undefined,
+      ...(storage && { storage }),
+    },
     installDir,
     buildDir,
   };

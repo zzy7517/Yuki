@@ -120,6 +120,12 @@ function Fixture() {
         device: reads !== 2,
         helper: reads === 1 ? "missing" : "ready",
         installed: false,
+        ...(reads === 1 && {
+          storage: {
+            sharedBytes: 1_048_576,
+            overlays: { bytes: 524_288, count: 3 },
+          },
+        }),
       };
       return {
         status:

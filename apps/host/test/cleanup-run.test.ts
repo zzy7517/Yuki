@@ -78,7 +78,7 @@ function machine(
     online: true,
     taken: [],
     inspect: async () => await speak(),
-    leftovers: async () => [],
+    leftovers: async () => ({ leftovers: [] }),
     async take(input) {
       out.taken.push(input);
       if (hold !== undefined) await hold.wait;
@@ -183,6 +183,25 @@ describe("the rules at work against a machine", () => {
     // Read, judged, read again, judged again: then taken, and the runner told it may start a run.
     expect(reads).toBe(2);
     expect(asked).toEqual(["clearWorktree t1 p1", "letGo t1", "settled t1"]);
+  });
+
+  it("reports writable disk usage only from the current machine scan, without changing the verdict", async () => {
+    const far = machine("far", async () => clean);
+    const { cleanup } = yard({ machines: [far] });
+    far.leftovers = async () => ({
+      leftovers: [],
+      layerOverlays: { [PATH]: 4096 },
+    });
+    await cleanup.scan();
+    const view = cleanup.list()[0];
+    expect(view?.facts).toMatchObject({
+      sizeBytes: 1024,
+      layerfsOverlayBytes: 4096,
+    });
+    far.leftovers = async () => ({ leftovers: [] });
+    await cleanup.scan();
+    expect(cleanup.list()[0]?.facts?.layerfsOverlayBytes).toBeUndefined();
+    expect(cleanup.list()[0]?.verdict).toEqual(view?.verdict);
   });
 
   it("keeps a worktree whose machine would not answer, and takes nothing on an older reading", async () => {
