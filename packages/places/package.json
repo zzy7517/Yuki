@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@yuki/client-contracts": "*",
+    "@yuki/reposcan": "*",
     "@simple-git/argv-parser": "3.0.0",
     "execa": "10.2.1",
     "fdir": "6.5.0",

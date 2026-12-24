@@ -22,6 +22,7 @@ import { releaseConfig, stableVersion } from "./mac-release-config.mjs";
 import { writeAssets } from "./client-assets.mjs";
 import {
   assertEmbedded,
+  checkHostEntry,
   embedDesktopHost,
   findMachOBinaries,
   hostLayout,
@@ -278,9 +279,10 @@ async function main() {
       bundle,
       cacheDir: join(temp, "yuki-node-runtime"),
     });
-    assertEmbedded(bundle);
+    const layout = assertEmbedded(bundle);
     resignBundle({ bundle, identity, entitlementsDir: dir });
     run("codesign", "--verify", "--deep", "--strict", bundle);
+    checkHostEntry(layout.node(process.arch), layout.runtime, dir);
     if (identity) {
       const submission = join(dir, "Yuki.zip");
       run("ditto", "-c", "-k", "--keepParent", bundle, submission);

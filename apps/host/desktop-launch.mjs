@@ -2,8 +2,8 @@
 /*
  * What the packaged desktop launcher runs: reuse a Yuki host already on
  * 127.0.0.1:8788, or start the packaged supervisor with the bundled Node.
- * The client reads one JSON line with the address, then this process stays up
- * so the spawn the app owns does not look like an early exit.
+ * The client reads one JSON line with the address, and the supervisor keeps this
+ * process alive when we started one.
  */
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -62,9 +62,18 @@ if (await yukiUp()) {
       stdio: ["ignore", "ignore", "pipe"],
     },
   );
+  // The first exception names the broken import. Later chunks are often
+  // just stack frames or a supervisor restart notice.
   let detail = "";
-  child.stderr?.on("data", (chunk) => {
-    detail = String(chunk).trim().slice(-180) || detail;
+  let ended;
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    detail = (detail + chunk).slice(0, 4096);
+  });
+  child.once("error", (error) => {
+    ended = error.message;
+  });
+  child.once("close", (code, signal) => {
+    ended ??= `supervisor.mjs: ${signal ?? `exit ${code}`}`;
   });
   const started = Date.now();
   let up = false;
@@ -73,18 +82,19 @@ if (await yukiUp()) {
       up = true;
       break;
     }
-    if (child.exitCode !== null) break;
+    if (ended) break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   if (!up) {
-    child.kill();
+    if (!ended) child.kill();
     say({
       failure: "start",
-      detail: detail || "The host didn't start in time.",
+      detail: [ended ?? `Timed out waiting for ${origin}.`, detail.trim()]
+        .filter(Boolean)
+        .join("\n"),
     });
-    process.exit(1);
+    process.exitCode = 1;
+  } else {
+    ready();
   }
-  ready();
 }
-
-await new Promise(() => {});
