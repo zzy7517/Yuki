@@ -178,7 +178,9 @@ function planItems(input: Fields, details: Fields): PlanItem[] {
 export function fullOutputOf(block: ToolBlock): string | undefined {
   if (!isRecord(block.details)) return undefined;
   const truncation = block.details.truncation;
-  const truncated = isRecord(truncation) && truncation.truncated === true;
+  const truncated =
+    (isRecord(truncation) && truncation.truncated === true) ||
+    block.details.outputTruncated === true;
   const path = str(block.details.fullOutputPath);
   return truncated || path !== undefined ? (path ?? "") : undefined;
 }

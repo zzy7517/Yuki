@@ -1698,7 +1698,7 @@ describe("reading back", () => {
       ),
     });
     try {
-      const { conversation } = await world.chat();
+      const { agent, conversation } = await world.chat();
       // Attach a file so we verify unclaim allows re-sending it after retraction.
       const uploaded = await world.call<ConversationResults["attach"]>(
         "conversations",
@@ -1773,6 +1773,18 @@ describe("reading back", () => {
         text: "keep partial",
       });
       await world.settled(conversation.id, third.replies[0]!.id, "working");
+      const sessionId = await world.session(conversation.id, agent.id);
+      await until(() => {
+        const streaming = world.core(sessionId)?.streaming as
+          | { role?: string; content?: { type?: string; text?: string }[] }
+          | undefined;
+        return (
+          streaming?.role === "assistant" &&
+          streaming.content?.some(
+            (part) => part.type === "text" && part.text === "partial output",
+          ) === true
+        );
+      }, "partial output before stop");
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
         messageId: third.replies[0]!.id,

@@ -2657,7 +2657,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           data.said !== ""
             ? data.said.slice(0, 500)
             : undefined;
-        log("protocol", `${request.method} refused`, {
+        await log("protocol", `${request.method} refused`, {
           op: (request.params as Record<string, unknown> | undefined)?.op,
           code: shaped.code,
           message: shaped.message,

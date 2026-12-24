@@ -168,6 +168,7 @@ function Fixture() {
           input: { path: "src/auth.ts" },
           status: "completed",
           output: "export function verifyToken() {}",
+          outputTruncated: true,
         },
       ],
     ],

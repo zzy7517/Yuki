@@ -129,6 +129,7 @@ describe("what a result says beyond its text", () => {
         ),
       ),
     ).toBe("/tmp/out.txt");
+    expect(fullOutputOf(block("bash", {}, { outputTruncated: true }))).toBe("");
     expect(fullOutputOf(block("bash", {}, {}))).toBeUndefined();
   });
 
