@@ -1,4 +1,8 @@
-import type { HostPluginView } from "@yuki/client-contracts";
+import type {
+  HostPluginView,
+  PluginActionContext,
+  PluginActionView,
+} from "@yuki/client-contracts";
 import type { Wire } from "../pipe/wire-service";
 import type { Settings } from "../settings";
 import { op, publish, Refusal } from "../wire";
@@ -8,6 +12,46 @@ const PLUGIN_ENABLED_PREFIX = "plugins.enabled.";
 
 function settingKey(pluginId: string): string {
   return `${PLUGIN_ENABLED_PREFIX}${pluginId}`;
+}
+
+function parseActionContext(raw: unknown): PluginActionContext {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new TypeError("context must be an object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: PluginActionContext = {};
+  if (typeof obj.taskId === "string" && obj.taskId.trim() !== "")
+    out.taskId = obj.taskId.trim();
+  if (
+    typeof obj.conversationId === "string" &&
+    obj.conversationId.trim() !== ""
+  )
+    out.conversationId = obj.conversationId.trim();
+  if (typeof obj.directoryId === "string" && obj.directoryId.trim() !== "")
+    out.directoryId = obj.directoryId.trim();
+  if (typeof obj.projectId === "string" && obj.projectId.trim() !== "")
+    out.projectId = obj.projectId.trim();
+  if (typeof obj.path === "string" && obj.path.trim() !== "")
+    out.path = obj.path;
+  if (typeof obj.committed === "string" && obj.committed.trim() !== "")
+    out.committed = obj.committed;
+  if (obj.from === null || typeof obj.from === "string") out.from = obj.from;
+  if (typeof obj.hunk === "number" && Number.isInteger(obj.hunk))
+    out.hunk = obj.hunk;
+  if (typeof obj.startRow === "number" && Number.isInteger(obj.startRow))
+    out.startRow = obj.startRow;
+  if (typeof obj.endRow === "number" && Number.isInteger(obj.endRow))
+    out.endRow = obj.endRow;
+  if (typeof obj.line === "number" && Number.isInteger(obj.line))
+    out.line = obj.line;
+  if (typeof obj.snippet === "string") out.snippet = obj.snippet;
+  if (typeof obj.lineRange === "string") out.lineRange = obj.lineRange;
+  if (typeof obj.args === "string") out.args = obj.args;
+  if (typeof obj.agentId === "string" && obj.agentId.trim() !== "")
+    out.agentId = obj.agentId.trim();
+  if (typeof obj.force === "boolean") out.force = obj.force;
+  return out;
 }
 
 export interface PluginsWireDeps {
@@ -21,7 +65,8 @@ export interface PluginsWireDeps {
 
 /**
  * Restore persisted enabled states for toggleable host plugins without overwriting
- * explicit user preferences, and expose `plugins` state + `plugins.list` / `plugins.setEnabled`.
+ * explicit user preferences, and expose `plugins` state (`list` + `actions`) plus
+ * `plugins.list` / `plugins.setEnabled` / `plugins.invokeAction` / `plugins.runSlash`.
  */
 export function registerPluginsWire({
   wire,
@@ -77,6 +122,7 @@ export function registerPluginsWire({
     plugins.onChange(push),
     publish(wire, "plugins", {
       list: (): HostPluginView[] => plugins.list(),
+      actions: (): PluginActionView[] => plugins.listActions(),
     }),
     op(
       wire,
@@ -84,6 +130,7 @@ export function registerPluginsWire({
       "list",
       () => ({
         plugins: plugins.list(),
+        actions: plugins.listActions(),
       }),
       { unordered: true },
     ),
@@ -119,6 +166,28 @@ export function registerPluginsWire({
         return { plugin: updated };
       });
     }),
+    op(
+      wire,
+      "plugins",
+      "invokeAction",
+      async (args) => {
+        const actionId = args.string("actionId").trim();
+        const context = parseActionContext(args.raw("context"));
+        return await plugins.invokeAction(actionId, context);
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "plugins",
+      "runSlash",
+      async (args) => {
+        const command = args.string("command");
+        const context = parseActionContext(args.raw("context"));
+        return await plugins.runSlash(command, context);
+      },
+      { unordered: true },
+    ),
   ];
 
   return () => {

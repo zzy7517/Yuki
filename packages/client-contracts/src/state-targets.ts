@@ -20,7 +20,7 @@ import type {
   MemberSpend,
 } from "./context-usage";
 import type { StoredTask, Usage } from "./data";
-import type { HostPluginView } from "./host-plugins";
+import type { HostPluginView, PluginActionView } from "./host-plugins";
 import type { InboxSections } from "./inbox";
 import type { McpServerView, McpUnreadFile } from "./mcp";
 import type { CloneView, RecentPlace } from "./places/types";
@@ -99,7 +99,7 @@ export const STATE_TARGET_SECTIONS = {
   machines: ["list"],
   mcp: ["list", "unread"],
   places: ["recent", "clones"],
-  plugins: ["list"],
+  plugins: ["list", "actions"],
   projects: ["singleLeader", "list", "deleted"],
   relay: ["status", "devices"],
   rustAcceleration: ["hosts"],
@@ -257,6 +257,7 @@ export interface StaticStateSectionPayloads {
   };
   plugins: {
     list: HostPluginView[];
+    actions: PluginActionView[];
   };
   projects: {
     singleLeader: boolean;

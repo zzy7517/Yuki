@@ -85,6 +85,11 @@ import { followSession, useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import {
+  invokePluginSlash,
+  matchPluginSlash,
+  pluginActionsOf,
+} from "../../services/plugin-triggers";
+import {
   drainOutbox,
   openComposerDraft,
   placeOutgoing,
@@ -624,9 +629,28 @@ function ComposerBody(
       props.members[0]
     );
   };
-  /** The page enables commands. Older hosts only have them in a chat of one. */
+  const pluginSlashEntries = computed<
+    ConversationResults["commands"]["commands"]
+  >(() =>
+    host.can("plugins.runSlash")
+      ? pluginActionsOf(host)
+          .filter((action) => Boolean(action.slash))
+          .map((action) => ({
+            name: action.slash!,
+            ...(action.description === undefined
+              ? { description: action.label }
+              : { description: action.description }),
+            ...(action.slashHint === undefined
+              ? {}
+              : { argumentHint: action.slashHint }),
+          }))
+      : [],
+  );
+  /** The page enables commands. Older hosts only have them in a chat of one.
+   * Host-intercepted plugin slash commands also work in task chats without leaking to Worker CLI. */
   const slashHint = () =>
-    (props.commandsEnabled ?? props.members.length === 1) &&
+    ((props.commandsEnabled ?? props.members.length === 1) ||
+      pluginSlashEntries().length > 0) &&
     !text().includes("\n") &&
     text().trim().startsWith("/");
   const menu = signal<ConversationResults["commands"] | undefined>(undefined);
@@ -713,13 +737,21 @@ function ComposerBody(
     }
     return true;
   }
-  // Structured goal controls may exist even when the CLI has no slash catalog.
+  // Structured goal controls and host-intercepted plugin commands may exist even when the CLI has no slash catalog.
   const commandList = computed<ConversationResults["commands"]["commands"]>(
     () => {
-      const entries = menu()?.commands ?? [];
+      const plugins = pluginSlashEntries();
+      const rawEntries =
+        props.commandsEnabled === false ? [] : (menu()?.commands ?? []);
+      const seen = new Set(plugins.map((entry) => entry.name.toLowerCase()));
+      const entries = [
+        ...plugins,
+        ...rawEntries.filter((entry) => !seen.has(entry.name.toLowerCase())),
+      ];
       const member = answering();
       const runtime = member && host.agent(member.agentId)?.runtime;
       if (
+        props.commandsEnabled === false ||
         (runtime !== "codex" && runtime !== "dsh") ||
         !host.can("sessions.setGoal")
       )
@@ -857,6 +889,20 @@ function ComposerBody(
     const sent = out.read();
     const slash =
       sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
+    const matchedPluginSlash =
+      sent.attachments.length === 0
+        ? matchPluginSlash(host, sent.text)
+        : undefined;
+    if (matchedPluginSlash) {
+      editor.clear();
+      flush();
+      editor.focus();
+      void invokePluginSlash(host, matchedPluginSlash.command, {
+        conversationId,
+        ...(props.projectId ? { projectId: props.projectId } : {}),
+      });
+      return;
+    }
     if (slash && controlGoal(slash)) return;
     if (slash === "/clear" || slash === "/new") {
       // A main chat before its first message has no context to clear, and no chat to clear it of.

@@ -193,7 +193,7 @@ export const OPERATION_ACTIONS = {
     "remember",
     "importRecent",
   ],
-  plugins: ["list", "setEnabled"],
+  plugins: ["list", "setEnabled", "invokeAction", "runSlash"],
   projects: [
     "create",
     "add",

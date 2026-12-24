@@ -263,6 +263,7 @@ function fieldsOf(args: Args<TaskFields>): FieldsInput {
       ? {}
       : { attachments: args.strings("attachments") }),
     status: args.optionalString("status"),
+    pinned: args.optionalBoolean("pinned"),
   };
 }
 
@@ -635,6 +636,7 @@ export class Tasks {
       executorFits: (agentId, projectId) =>
         this.#executorOn(agentId, projectId),
       onCompleted: (task) => this.#onTaskCompleted(task),
+      hasOpenQuestion: (taskId) => this.#questions?.waiting(taskId) !== null,
     });
     // The setting is read at each proposal, not when a session opens: turning it on or off is in
     // effect for the next one, and no chat or run has to be opened again (`archiver.ts`).
@@ -1837,6 +1839,40 @@ export class Tasks {
       );
   }
 
+  /** Read-only facade of workspace status/diff/file for host plugins (local and SSH). */
+  readOnlyWorkspace(): {
+    status: (
+      taskId: string,
+      directoryId?: string,
+    ) => ReturnType<TaskWorkspace["status"]>;
+    diff: (
+      taskId: string,
+      path: string,
+      directoryId?: string,
+      committed?: string,
+      from?: string,
+    ) => ReturnType<TaskWorkspace["diff"]>;
+    file: (
+      taskId: string,
+      path: string,
+      directoryId?: string,
+    ) => ReturnType<TaskWorkspace["file"]>;
+  } {
+    return {
+      status: (taskId, directoryId) =>
+        this.#workspacePanel.status(taskId, directoryId, false),
+      diff: (taskId, path, directoryId, committed, from) =>
+        this.#workspacePanel.diff(taskId, path, directoryId, committed, from),
+      file: (taskId, path, directoryId) =>
+        this.#workspacePanel.file(taskId, path, directoryId),
+    };
+  }
+
+  /** Read-only snapshot of workspace cleanup facts for host plugins such as `yuki.triage`. */
+  workspacesSnapshot(): ReturnType<WorkspaceCleanup["list"]> {
+    return this.#cleanup.list();
+  }
+
   /** Resolve and validate the real working directory and machine for a task temporary session. */
   async workspaceLocation(
     taskId: string,
@@ -2278,7 +2314,33 @@ export class Tasks {
             ...this.#questions.list(),
           ],
           approvals: (): InboxSections["approvals"] => ({ tools: [] }),
-          items: (): InboxSections["items"] => this.#inbox.list("all"),
+          items: (): InboxSections["items"] => {
+            const items = this.#inbox.list("all");
+            const taskViews = new Map(
+              board.list({ usage: false }).map((t) => [t.id, t]),
+            );
+            return items.map((item) => {
+              if (!item.taskId) return item;
+              const task = taskViews.get(item.taskId);
+              if (!task) return item;
+              const nextAction =
+                item.kind === "question"
+                  ? "answer_question"
+                  : item.kind === "failed"
+                    ? "fix_failure"
+                    : item.kind === "review"
+                      ? "review"
+                      : item.kind === "blocked"
+                        ? "unblock"
+                        : task.nextAction;
+              return {
+                ...item,
+                pinned: task.pinned === true,
+                downstreamBlockCount: task.downstreamBlockCount ?? 0,
+                ...(nextAction === undefined ? {} : { nextAction }),
+              };
+            });
+          },
         },
         { eager: true },
       ),
@@ -2305,6 +2367,7 @@ export class Tasks {
           this.#syncInbox(taskId);
         }
         wire.pushNow("tasks");
+        wire.pushNow("inbox");
         if (kind !== "removed") {
           wire.pushNow(`tasks.${taskId}`);
           const id = this.#chats.id(taskId);

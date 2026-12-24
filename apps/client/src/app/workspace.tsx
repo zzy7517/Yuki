@@ -46,6 +46,15 @@ import { PRODUCT } from "../product";
 import { Island } from "../components/island";
 import { showToast } from "../components/toast";
 import { CommandPalette } from "../components/command-palette";
+import {
+  PluginReportModal,
+  pluginActionLabel,
+} from "../components/plugin-action-slot";
+import { iconPaths, type IconName } from "../components/icons";
+import {
+  invokePluginAction,
+  pluginActionsOf,
+} from "../services/plugin-triggers";
 import { useModels } from "../services/models";
 import { fade, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
@@ -726,6 +735,33 @@ export function Workspace(props: {
       icon: "plus",
       run: () => createChat(),
     });
+    for (const action of pluginActionsOf(host)) {
+      if (!action.palette) continue;
+      const actionIcon: IconName =
+        action.icon && Object.hasOwn(iconPaths, action.icon)
+          ? (action.icon as IconName)
+          : "plugins";
+      out.push({
+        id: `plugin:${action.id}`,
+        label: action.slash
+          ? `${pluginActionLabel(action)} (/${action.slash})`
+          : pluginActionLabel(action),
+        icon: actionIcon,
+        run: () => {
+          const activeTaskId = task();
+          const activeChatId = conversation();
+          void invokePluginAction(
+            host,
+            action.id,
+            {
+              ...(activeTaskId ? { taskId: activeTaskId } : {}),
+              ...(activeChatId ? { conversationId: activeChatId } : {}),
+            },
+            { openReport: true },
+          );
+        },
+      });
+    }
     return out;
   };
   const setup = signal(start.page === "onboard");
@@ -751,6 +787,7 @@ export function Workspace(props: {
   follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
+  follow(() => (host.can("plugins.invokeAction") ? "plugins" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
   if (platform.os === "web")
     cleanup(
@@ -1725,6 +1762,13 @@ export function Workspace(props: {
               commands={paletteCommands}
               onGroup={openConversationTarget}
               onTask={(id) => {
+                taskTabs(host, id).select(MAIN_TAB_ID);
+                openTask(id);
+              }}
+            />
+            <PluginReportModal
+              phone={phone()}
+              onOpenTask={(id) => {
                 taskTabs(host, id).select(MAIN_TAB_ID);
                 openTask(id);
               }}

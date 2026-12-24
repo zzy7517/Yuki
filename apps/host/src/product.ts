@@ -127,9 +127,17 @@ import { RuntimeBindings } from "./runtime-bindings";
 import { Settings } from "./settings";
 import type { LeaderMemory } from "./memory";
 import {
+  CODE_REVIEW_PLUGIN_ID,
+  CodeReviewPlugin,
+  DIFF_EXPLAIN_PLUGIN_ID,
+  DiffExplainPlugin,
   GENERATIVE_UI_PLUGIN_ID,
   GenerativeUiPlugin,
   HostPluginManager,
+  TRIAGE_PLUGIN_ID,
+  TriagePlugin,
+  createPluginReviewSessionService,
+  createPluginWorkspaceService,
   registerPluginsWire,
   type SessionConversationId,
 } from "./plugins";
@@ -592,6 +600,7 @@ export function registerProduct(deps: ProductDeps): Product {
     | undefined;
   const engine: Engine = new EngineClass({
     ...(deps.now === undefined ? {} : { now: deps.now }),
+    pluginSlashNames: () => plugins.slashNames(),
     memoryNote: (chat, agent, message, options) =>
       memoryNote(chat, agent, message, options),
     projectWorkspace: (project, machineId) => {
@@ -726,8 +735,12 @@ export function registerProduct(deps: ProductDeps): Product {
   const plugins = new HostPluginManager({
     dataDir: deps.dataDir,
     warn: deps.warn,
+    wire,
   });
   plugins.register(new GenerativeUiPlugin());
+  plugins.register(new CodeReviewPlugin());
+  plugins.register(new DiffExplainPlugin());
+  plugins.register(new TriagePlugin());
 
   const {
     memory,
@@ -918,6 +931,12 @@ export function registerProduct(deps: ProductDeps): Product {
   onUserMessage = (conversationId, messageId) => {
     memory.enqueue(messageId);
     void titles.afterUserMessage(conversationId, messageId);
+    plugins.emitDomainEvent({
+      kind: "conversation:message",
+      conversationId,
+      messageId,
+      at: deps.now?.() ?? Date.now(),
+    });
   };
   const places = new Places({
     store,
@@ -3896,6 +3915,28 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
   );
 
+  const readOnlyWs = tasks.readOnlyWorkspace();
+  plugins.attachServices({
+    wire,
+    workspace: createPluginWorkspaceService({
+      conversations: engine.conversations,
+      listTasks: () => tasks.board.list({ usage: false }),
+      getTask: (taskId) => tasks.board.detail(taskId),
+      listWorkspaces: () => tasks.workspacesSnapshot(),
+      status: readOnlyWs.status,
+      diff: readOnlyWs.diff,
+      file: readOnlyWs.file,
+    }),
+    reviewSession: createPluginReviewSessionService({
+      agents,
+      projects,
+      sessions,
+      primaryMachineId: primary.id,
+      isMachineOnline: (machineId) =>
+        machineId === primary.id ? true : ssh.online(machineId),
+    }),
+  });
+
   offs.push(
     places.register(),
     tasks.register(),
@@ -3905,7 +3946,12 @@ export function registerProduct(deps: ProductDeps): Product {
       wire,
       plugins,
       settings,
-      defaultEnabled: { [GENERATIVE_UI_PLUGIN_ID]: true },
+      defaultEnabled: {
+        [GENERATIVE_UI_PLUGIN_ID]: true,
+        [CODE_REVIEW_PLUGIN_ID]: true,
+        [DIFF_EXPLAIN_PLUGIN_ID]: true,
+        [TRIAGE_PLUGIN_ID]: true,
+      },
       warn: deps.warn,
     }),
     registerArtifactsWire({
@@ -3931,8 +3977,36 @@ export function registerProduct(deps: ProductDeps): Product {
   // changed. The list is read again and sent only if that changed it. And on the agents: a run
   // that started or ended is work of an agent's that began or ended (`Agents.statuses`), and the
   // board is told of both.
+  const lastTaskStatuses = new Map<string, string>();
+  for (const t of tasks.board.list({ usage: false })) {
+    lastTaskStatuses.set(t.id, t.status);
+  }
   offs.push(
     tasks.board.onChange(({ taskId, kind }) => {
+      const now = deps.now?.() ?? Date.now();
+      plugins.emitDomainEvent({
+        kind: "task:updated",
+        taskId,
+        change: kind,
+        at: now,
+      });
+      if (kind === "removed") {
+        lastTaskStatuses.delete(taskId);
+      } else {
+        const current = tasks.board.find(taskId);
+        if (current) {
+          const prevStatus = lastTaskStatuses.get(taskId);
+          if (prevStatus !== current.status) {
+            lastTaskStatuses.set(taskId, current.status);
+            plugins.emitDomainEvent({
+              kind: "task:status_changed",
+              taskId,
+              status: current.status,
+              at: now,
+            });
+          }
+        }
+      }
       // Paced, not at once: every move on the board is read over the whole task table for the
       // projects, and a burst of them is one change to a page.
       wire.push("projects");

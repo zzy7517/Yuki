@@ -88,7 +88,7 @@ import {
   projectHandoff,
   SWITCH_HISTORY_ROWS,
 } from "./handoff";
-import { bareCompact, runtimeSlash } from "./slash";
+import { bareCompact, pluginSlash, runtimeSlash } from "./slash";
 import { describeConversation, directRecipient, isSoloChat } from "./scope";
 import type { ConversationDraft, ForkDraftSpec } from "./drafts";
 
@@ -202,6 +202,8 @@ interface SendInput {
 }
 
 interface EngineDeps {
+  /** Active host-intercepted plugin slash command names (lowercased, without `/`). */
+  pluginSlashNames?: () => ReadonlySet<string>;
   memoryNote?: (
     conversationId: string,
     agentId: string,
@@ -446,6 +448,7 @@ export class Engine {
   readonly #memoryNote: EngineDeps["memoryNote"];
   readonly #overview: EngineDeps["overview"];
   readonly #reports: EngineDeps["reports"];
+  readonly #pluginSlashNames: EngineDeps["pluginSlashNames"];
   /** A direct chat's runtime question, by the reply that was running when it was asked. */
   readonly #asks = new Map<
     string,
@@ -490,6 +493,7 @@ export class Engine {
     this.#memoryNote = deps.memoryNote;
     this.#overview = deps.overview;
     this.#reports = deps.reports;
+    this.#pluginSlashNames = deps.pluginSlashNames;
   }
 
   attachmentOwner(conversation: ConversationRecord) {
@@ -1003,6 +1007,20 @@ export class Engine {
     const routing = inProject
       ? this.#routeInProject(conversation, project, input.mentions)
       : this.#routeFree(conversation, scheduler, members, input.mentions);
+    // In task execution conversations, host-intercepted plugin slash commands (e.g. `/review`,
+    // `/explain`, `/triage`) must never leak into a Worker CLI turn.
+    const reservedSlashes = this.#pluginSlashNames?.();
+    if (
+      scheduler !== undefined &&
+      files.length === 0 &&
+      reservedSlashes !== undefined &&
+      pluginSlash(text, reservedSlashes) !== undefined
+    ) {
+      throw new Refusal(
+        "plugin_slash_intercept",
+        "Plugin slash commands are executed by the host via plugins.runSlash.",
+      );
+    }
     // A slash command is the runtime's own when the message is one line with no file and names
     // nobody: a message that names agents is words to them, whoever else is here.
     const command =

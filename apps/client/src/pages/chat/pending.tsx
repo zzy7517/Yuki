@@ -56,6 +56,8 @@ import {
 import { inboxSectionFolded } from "../../services/inbox/view";
 import { useLoadState } from "../../services/load-status";
 import { TaskGlyph } from "../tasks/status";
+import { TaskTriageBadges } from "../tasks/priority-badge";
+import { PluginActionSlot } from "../../components/plugin-action-slot";
 import { Proposal, Question } from "./approvals";
 
 /** What an inbox call that moves rows answers: the rows it changed, so the client can undo it. */
@@ -353,6 +355,12 @@ export function Pending(props: {
               ""}
           </Label>
         </View>
+        <PluginActionSlot
+          slot="inbox.toolbar"
+          compact={phone()}
+          tone="ghost"
+          context={() => ({})}
+        />
       </Header>
       <If
         when={!rowsInSidebar() && listed() > 0}
@@ -436,12 +444,27 @@ export function Pending(props: {
                     </If>
                   </View>
                   <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                    <Label
-                      weight={item().unread ? weight.strong : weight.regular}
-                      lines={1}
+                    <View
+                      style={{
+                        ...row,
+                        alignItems: "center",
+                        gap: space[8],
+                        minWidth: 0,
+                      }}
                     >
-                      {titleOf(item())}
-                    </Label>
+                      <Label
+                        weight={item().unread ? weight.strong : weight.regular}
+                        lines={1}
+                        style={{ flex: 1, minWidth: 0 }}
+                      >
+                        {titleOf(item())}
+                      </Label>
+                      <TaskTriageBadges
+                        pinned={item().pinned}
+                        downstreamBlockCount={item().downstreamBlockCount}
+                        nextAction={item().nextAction}
+                      />
+                    </View>
                     <Label variant="caption" tone="muted" lines={1}>
                       {detailOf(item())}
                     </Label>
@@ -531,6 +554,17 @@ export function Pending(props: {
             onArchive={() => void archive([item().id])}
             onSnooze={(choice) => void snooze([item().id], snoozeUntil(choice))}
             onCustom={() => customFor.set(item().id)}
+            onTogglePin={
+              item().taskId && host.can("tasks.update")
+                ? () =>
+                    void host.action(() =>
+                      host.call("tasks", "update", {
+                        taskId: item().taskId!,
+                        pinned: !item().pinned,
+                      }),
+                    )
+                : undefined
+            }
           />
         )}
       </If>
@@ -733,6 +767,7 @@ function InboxMenu(props: {
   onArchive: () => void;
   onSnooze: (choice: "1h" | "3h" | "1d" | "3d" | "1w") => void;
   onCustom: () => void;
+  onTogglePin?: (() => void) | undefined;
 }) {
   const c = colors();
   const choose = (run: () => void) => () => {
@@ -765,6 +800,14 @@ function InboxMenu(props: {
           label={uiText("inboxOpen")}
           onSelect={choose(props.onOpen)}
         />
+        <If when={props.onTogglePin !== undefined}>
+          <ActionItem
+            label={uiText(
+              props.item.pinned ? "taskPriorityUnpin" : "taskPriorityPin",
+            )}
+            onSelect={choose(() => props.onTogglePin?.())}
+          />
+        </If>
         <ActionItem
           label={uiText(
             props.item.unread ? "inboxMarkRead" : "inboxMarkUnread",

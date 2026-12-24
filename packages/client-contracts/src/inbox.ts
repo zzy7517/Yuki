@@ -1,3 +1,5 @@
+import type { TaskNextAction } from "./tasks";
+
 /**
  * The `inbox` target: every question an agent's session asks, in one place.
  *
@@ -106,6 +108,12 @@ export interface InboxItemView {
    * Newest first. Absent on a host from before this field; the client then sorts by `at`.
    */
   surfacedAt?: number;
+  /** Task priority flag: manually pinned by the user. Absent on older hosts or non-task rows. */
+  pinned?: boolean;
+  /** Number of active downstream tasks blocked by this task. Absent on older hosts or non-task rows. */
+  downstreamBlockCount?: number;
+  /** Explicit next action decoupled from priority. Absent on older hosts. */
+  nextAction?: TaskNextAction;
 }
 
 export interface InboxSections {

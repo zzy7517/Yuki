@@ -27,6 +27,58 @@ import type { CacheReportMetrics, TokenBreakdownWithRetention } from "./usage";
 
 /* ------------------------------------------------------------------ views */
 
+export const TASK_NEXT_ACTIONS = [
+  "answer_question",
+  "unblock",
+  "review",
+  "fix_failure",
+  "in_progress",
+  "queued",
+  "backlog",
+  "done",
+] as const;
+
+/**
+ * What the human or system needs to do next on a task, decoupled from task priority
+ * (`pinned` and `downstreamBlockCount`).
+ */
+export type TaskNextAction = (typeof TASK_NEXT_ACTIONS)[number];
+
+/** Derive the canonical next action from task status, run status, and open question facts. */
+export function deriveTaskNextAction(input: {
+  status: BoardTaskStatus;
+  runStatus?: TaskRunStatus | null | undefined;
+  hasQuestion?: boolean | undefined;
+  waitingOnCount?: number | undefined;
+}): TaskNextAction {
+  if (input.status === "done" || input.status === "cancelled") return "done";
+  if (input.hasQuestion) return "answer_question";
+  if (input.runStatus === "failed" || input.runStatus === "interrupted")
+    return "fix_failure";
+  if (input.status === "blocked") return "unblock";
+  if (input.status === "in_review") return "review";
+  if (input.status === "backlog") return "backlog";
+  if (
+    input.runStatus === "queued" ||
+    (input.waitingOnCount !== undefined && input.waitingOnCount > 0)
+  )
+    return "queued";
+  return "in_progress";
+}
+
+/**
+ * Priority score decoupled from next action: manually pinned tasks rank highest, followed by
+ * tasks blocking active downstream dependents.
+ */
+export function computeTaskPriorityScore(input: {
+  pinned?: boolean | undefined;
+  downstreamBlockCount?: number | undefined;
+}): number {
+  const pinnedBonus = input.pinned === true ? 1_000 : 0;
+  const downstream = Math.max(0, input.downstreamBlockCount ?? 0);
+  return pinnedBonus + downstream;
+}
+
 export const TASK_STATUSES = [
   "backlog",
   "todo",
@@ -271,6 +323,12 @@ export interface BoardTaskView {
   lastActivityAt?: number;
   /** Moves on every change, comment and artifact: the board is ordered by it, newest first. */
   updatedAt: number;
+  /** Manually pinned by the user as high priority (decoupled from status / nextAction). */
+  pinned?: boolean;
+  /** Number of non-finished downstream tasks currently waiting on this task. */
+  downstreamBlockCount?: number;
+  /** Decoupled next action for triage and inbox displays. */
+  nextAction?: TaskNextAction;
   /**
    * When it was archived: put away from the board's lists, still itself everywhere else (its page,
    * `#N`, dependencies, a parent's progress). Null, or absent from an older host, is on the board.
@@ -1342,6 +1400,8 @@ export interface TaskFields {
    */
   attachments?: string[];
   status?: BoardTaskStatus;
+  /** Manually pin or unpin this task for priority triage. */
+  pinned?: boolean;
 }
 
 /**

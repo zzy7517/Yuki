@@ -1,9 +1,24 @@
 import type { HostTool } from "@botiverse/oar/mcp";
 import type {
+  PluginActionContext,
+  PluginActionResult,
+  PluginActionView,
+} from "@yuki/client-contracts";
+import type { SlashEntry } from "../conversations/slash";
+import type { OpMeta } from "../pipe/types";
+import type { Wire } from "../pipe/wire-service";
+import { Args, Refusal } from "../wire";
+import type {
+  DomainEventListener,
   HostPlugin,
   HostPluginCapability,
   HostPluginContext,
+  HostPluginDomainEvent,
   HostPluginStatus,
+  PluginActionRegistration,
+  PluginReviewSessionService,
+  PluginWireOpHandler,
+  PluginWorkspaceService,
   PromptNoteProvider,
   SessionMemoryScope,
   SessionToolBundle,
@@ -24,6 +39,26 @@ interface SessionToolRegistration {
   readonly instructions?: string;
 }
 
+interface RegisteredAction {
+  readonly pluginId: string;
+  readonly registration: PluginActionRegistration;
+}
+
+export interface HostPluginServices {
+  wire?: Wire;
+  workspace?: PluginWorkspaceService;
+  reviewSession?: PluginReviewSessionService;
+}
+
+const DEFAULT_REVIEW_SESSION: PluginReviewSessionService = {
+  runReadOnly: async () => ({
+    available: false,
+    reviewerLabel: "Static analyzer",
+    reviewerModel: null,
+    reason: "No independent review session service configured.",
+  }),
+};
+
 /**
  * Manages Yuki host plugins with explicit capability checks and automatic resource cleanup.
  * Disabling a plugin runs every disposer it registered before calling `deactivate()`.
@@ -31,6 +66,9 @@ interface SessionToolRegistration {
 export class HostPluginManager {
   readonly #dataDir: string;
   readonly #warn: (line: string) => void;
+  #wire: Wire | undefined;
+  #workspace: PluginWorkspaceService | undefined;
+  #reviewSession: PluginReviewSessionService | undefined;
   readonly #plugins = new Map<string, RegisteredPlugin>();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #sessionToolProviders = new Map<
@@ -38,11 +76,31 @@ export class HostPluginManager {
     SessionToolRegistration
   >();
   readonly #promptNoteProviders = new Map<PromptNoteProvider, string>();
+  readonly #actions = new Map<string, RegisteredAction>();
+  readonly #slashToActionId = new Map<string, string>();
+  readonly #domainEventListeners = new Map<DomainEventListener, string>();
   readonly #changeListeners = new Set<() => void>();
 
-  constructor(deps: { dataDir: string; warn: (line: string) => void }) {
+  constructor(deps: {
+    dataDir: string;
+    warn: (line: string) => void;
+    wire?: Wire;
+    workspace?: PluginWorkspaceService;
+    reviewSession?: PluginReviewSessionService;
+  }) {
     this.#dataDir = deps.dataDir;
     this.#warn = deps.warn;
+    this.#wire = deps.wire;
+    this.#workspace = deps.workspace;
+    this.#reviewSession = deps.reviewSession;
+  }
+
+  /** Attach top-level host services once product dependencies are constructed. */
+  attachServices(services: HostPluginServices): void {
+    if (services.wire !== undefined) this.#wire = services.wire;
+    if (services.workspace !== undefined) this.#workspace = services.workspace;
+    if (services.reviewSession !== undefined)
+      this.#reviewSession = services.reviewSession;
   }
 
   register(plugin: HostPlugin): void {
@@ -75,6 +133,137 @@ export class HostPluginManager {
 
   list(): HostPluginStatus[] {
     return [...this.#plugins.values()].map((entry) => this.#statusOf(entry));
+  }
+
+  /** Declarative actions contributed by all currently enabled plugins. */
+  listActions(): PluginActionView[] {
+    const out: PluginActionView[] = [];
+    for (const entry of this.#actions.values()) {
+      if (!this.isEnabled(entry.pluginId)) continue;
+      const { registration, pluginId } = entry;
+      out.push({
+        id: registration.id,
+        pluginId,
+        label: registration.label,
+        ...(registration.labelKey === undefined
+          ? {}
+          : { labelKey: registration.labelKey }),
+        ...(registration.description === undefined
+          ? {}
+          : { description: registration.description }),
+        ...(registration.icon === undefined ? {} : { icon: registration.icon }),
+        slots: [...registration.slots],
+        ...(registration.slash === undefined
+          ? {}
+          : { slash: registration.slash }),
+        ...(registration.slashHint === undefined
+          ? {}
+          : { slashHint: registration.slashHint }),
+        ...(registration.palette === undefined
+          ? {}
+          : { palette: registration.palette }),
+        ...(registration.compact === undefined
+          ? {}
+          : { compact: registration.compact }),
+        ...(registration.scopes === undefined
+          ? {}
+          : { scopes: [...registration.scopes] }),
+      });
+    }
+    return out;
+  }
+
+  /** Active host-intercepted slash command names (lowercased, without leading `/`). */
+  slashNames(): ReadonlySet<string> {
+    const names = new Set<string>();
+    for (const [slash, actionId] of this.#slashToActionId.entries()) {
+      const action = this.#actions.get(actionId);
+      if (action && this.isEnabled(action.pluginId)) {
+        names.add(slash);
+      }
+    }
+    return names;
+  }
+
+  /** Slash catalog entries exposed in chat composer autocomplete for enabled plugins. */
+  slashCommands(): SlashEntry[] {
+    const entries: SlashEntry[] = [];
+    for (const action of this.listActions()) {
+      if (!action.slash) continue;
+      entries.push({
+        name: action.slash,
+        ...(action.description === undefined
+          ? { description: action.label }
+          : { description: action.description }),
+        ...(action.slashHint === undefined
+          ? {}
+          : { argumentHint: action.slashHint }),
+      });
+    }
+    return entries;
+  }
+
+  /** Invoke a registered declarative plugin action by id. */
+  async invokeAction(
+    actionId: string,
+    context: PluginActionContext = {},
+  ): Promise<PluginActionResult> {
+    const entry = this.#actions.get(actionId);
+    if (!entry || !this.isEnabled(entry.pluginId)) {
+      throw new Refusal(
+        "plugin_action_unavailable",
+        `Plugin action "${actionId}" is not available.`,
+        { actionId },
+      );
+    }
+    const result = await entry.registration.run(context);
+    return {
+      ...result,
+      pluginId: result.pluginId ?? entry.pluginId,
+      actionId: result.actionId ?? actionId,
+    };
+  }
+
+  /** Run a host-intercepted plugin slash command (e.g. `/review`, `/explain`, `/triage`). */
+  async runSlash(
+    command: string,
+    context: PluginActionContext = {},
+  ): Promise<PluginActionResult> {
+    const trimmed = command.trim();
+    const match = /^\/?([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/u.exec(trimmed);
+    if (!match) {
+      throw new Refusal("invalid_slash", "Enter a valid plugin slash command.");
+    }
+    const name = match[1]!.toLowerCase();
+    const rest = match[2]?.trim() ?? "";
+    const actionId = this.#slashToActionId.get(name);
+    if (!actionId) {
+      throw new Refusal(
+        "unknown_plugin_slash",
+        `Plugin command "/${name}" is not enabled.`,
+        { command: name },
+      );
+    }
+    return await this.invokeAction(actionId, {
+      ...context,
+      ...(rest !== "" ? { args: rest } : {}),
+    });
+  }
+
+  /** Emit a lightweight read-only domain event to all subscribed enabled plugins. */
+  emitDomainEvent(event: HostPluginDomainEvent): void {
+    for (const [listener, pluginId] of [
+      ...this.#domainEventListeners.entries(),
+    ]) {
+      if (!this.isEnabled(pluginId)) continue;
+      try {
+        listener(event);
+      } catch (error) {
+        this.#warn(
+          `[plugin:${pluginId}] domain event listener failed (${event.kind}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
 
   onChange(listener: () => void): () => void {
@@ -131,6 +320,97 @@ export class HostPluginManager {
           };
           disposers.push(dispose);
           return dispose;
+        },
+        registerWireOp: (
+          target: string,
+          action: string,
+          handler: PluginWireOpHandler,
+          meta: OpMeta = {},
+        ) => {
+          requireCapability("wire:ops");
+          const wire = this.#wire;
+          if (!wire) {
+            this.#warn(
+              `[plugin:${id}] registerWireOp(${target}.${action}) skipped: no wire attached`,
+            );
+            return () => undefined;
+          }
+          const off = wire.handle(
+            target,
+            action,
+            async (call) => ({
+              result: await handler(new Args(call)),
+            }),
+            meta,
+          );
+          disposers.push(off);
+          return off;
+        },
+        registerAction: (registration: PluginActionRegistration) => {
+          requireCapability("ui:actions");
+          if (this.#actions.has(registration.id)) {
+            throw new Error(`duplicate plugin action id: ${registration.id}`);
+          }
+          const normalizedSlash = registration.slash
+            ?.trim()
+            .replace(/^\/+/u, "")
+            .toLowerCase();
+          if (
+            normalizedSlash !== undefined &&
+            normalizedSlash !== "" &&
+            this.#slashToActionId.has(normalizedSlash)
+          ) {
+            throw new Error(
+              `duplicate plugin slash command: /${normalizedSlash}`,
+            );
+          }
+          const cleaned: PluginActionRegistration = {
+            ...registration,
+            ...(normalizedSlash === undefined || normalizedSlash === ""
+              ? {}
+              : { slash: normalizedSlash }),
+          };
+          this.#actions.set(cleaned.id, {
+            pluginId: id,
+            registration: cleaned,
+          });
+          if (normalizedSlash !== undefined && normalizedSlash !== "") {
+            this.#slashToActionId.set(normalizedSlash, cleaned.id);
+          }
+          const dispose = (): void => {
+            this.#actions.delete(cleaned.id);
+            if (
+              normalizedSlash !== undefined &&
+              this.#slashToActionId.get(normalizedSlash) === cleaned.id
+            ) {
+              this.#slashToActionId.delete(normalizedSlash);
+            }
+          };
+          disposers.push(dispose);
+          return dispose;
+        },
+        onDomainEvent: (listener: DomainEventListener) => {
+          requireCapability("events:read");
+          this.#domainEventListeners.set(listener, id);
+          const dispose = (): void => {
+            this.#domainEventListeners.delete(listener);
+          };
+          disposers.push(dispose);
+          return dispose;
+        },
+        readWorkspace: () => {
+          requireCapability("workspace:read");
+          if (!this.#workspace) {
+            throw new Refusal(
+              "workspace_unavailable",
+              "Read-only workspace service is unavailable on this host.",
+            );
+          }
+          return this.#workspace;
+        },
+        reviewSession: () => {
+          requireCapability("review:session");
+          return this.#reviewSession ?? DEFAULT_REVIEW_SESSION;
         },
         warn: (line) => {
           this.#warn(`[plugin:${id}] ${line}`);

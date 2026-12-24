@@ -38,6 +38,9 @@ import { emptyStyle } from "./section";
 function pluginIcon(id: string): IconName {
   if (id === "yuki.generative-ui") return "panel";
   if (id === "yuki.memory-log") return "database";
+  if (id === "yuki.code-review") return "search";
+  if (id === "yuki.diff-explain") return "book";
+  if (id === "yuki.triage") return "funnel";
   return "plugins";
 }
 
@@ -47,6 +50,15 @@ function pluginDescription(plugin: HostPluginView): string {
   }
   if (plugin.id === "yuki.memory-log") {
     return uiText("pluginsMemoryLogDescription");
+  }
+  if (plugin.id === "yuki.code-review") {
+    return uiText("pluginsCodeReviewDescription");
+  }
+  if (plugin.id === "yuki.diff-explain") {
+    return uiText("pluginsDiffExplainDescription");
+  }
+  if (plugin.id === "yuki.triage") {
+    return uiText("pluginsTriageDescription");
   }
   return plugin.description;
 }
@@ -63,6 +75,14 @@ function capabilityLabel(capability: HostPluginCapability): string {
       return uiText("pluginsCapHistory");
     case "wire:ops":
       return uiText("pluginsCapWireOps");
+    case "ui:actions":
+      return uiText("pluginsCapUiActions");
+    case "events:read":
+      return uiText("pluginsCapEventsRead");
+    case "workspace:read":
+      return uiText("pluginsCapWorkspaceRead");
+    case "review:session":
+      return uiText("pluginsCapReviewSession");
   }
 }
 
