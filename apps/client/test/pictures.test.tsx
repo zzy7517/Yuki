@@ -166,3 +166,215 @@ test("a picture the host cannot give says so in the lightbox", async () => {
   await pressChip(app, shotChip);
   await app.waitFor("text:Couldn't load the image");
 });
+
+const HIRES_ID = "6a0d3f0e-1000-4000-8000-000000000001";
+const WIDE_ID = "6a0d3f0e-1000-4000-8000-000000000002";
+const TALL_ID = "6a0d3f0e-1000-4000-8000-000000000003";
+
+// Valid 1-bit grayscale PNGs with real high-res (2400×1600), ultra-wide (3200×400),
+// and ultra-tall (400×3200) dimensions so <Image onLoad> reports realistic sizes.
+const HIRES_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAACWAAAAZAAQAAAADV0kQcAAAB6klEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgxwBZqQABqnQbYwAAAABJRU5ErkJggg==",
+  "base64",
+);
+const WIDE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAADIAAAAGQAQAAAABE/seOAAAAsklEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeDRyrgABNGTwFgAAAABJRU5ErkJggg==",
+  "base64",
+);
+const TALL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAZAAAAyAAQAAAADKxWg6AAAAtUlEQVR42u3BMQEAAADCoPVPbQ0PoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAvgx9ngABN5S67wAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+const largeNetwork = {
+  [`GET http://example.invalid/attachments/${HIRES_ID}`]: {
+    headers: { "content-type": "image/png" },
+    body: HIRES_PNG,
+  },
+  [`GET http://example.invalid/attachments/${WIDE_ID}`]: {
+    headers: { "content-type": "image/png" },
+    body: WIDE_PNG,
+  },
+  [`GET http://example.invalid/attachments/${TALL_ID}`]: {
+    headers: { "content-type": "image/png" },
+    body: TALL_PNG,
+  },
+};
+
+const hiresChip = "label:View picture hires.png · 4.0 KB";
+const wideChip = "label:View picture ultrawide.png · 2.0 KB";
+const tallChip = "label:View picture ultratall.png · 2.0 KB";
+
+test("high-res, ultra-wide, and ultra-tall message pictures stay within viewport margins and close via Escape, backdrop, and Close button with workspace Escape stack active", async () => {
+  const width = 1024;
+  const height = 768;
+  const app = await open("./fixtures/lightbox.tsx", {
+    platform: "macos",
+    width,
+    height,
+    network: largeNetwork,
+  });
+
+  await app.waitFor(hiresChip);
+
+  const assertBounded = (expectedRatio?: number) => {
+    const dialog = app.layout("id:lightbox-dialog");
+    expect(dialog).toBeTruthy();
+    // Dialog frame must stay inset from all four viewport edges (leaving clickable scrim
+    // and clearing the 32px macOS traffic-light bar at the top).
+    expect(dialog!.x).toBeGreaterThanOrEqual(24);
+    expect(dialog!.y).toBeGreaterThanOrEqual(32);
+    expect(dialog!.x + dialog!.width).toBeLessThanOrEqual(width - 24);
+    expect(dialog!.y + dialog!.height).toBeLessThanOrEqual(height - 24);
+
+    const closeBtn = app.layout("label:Close");
+    expect(closeBtn).toBeTruthy();
+    expect(closeBtn!.x).toBeGreaterThanOrEqual(dialog!.x);
+    expect(closeBtn!.y).toBeGreaterThanOrEqual(32);
+    expect(closeBtn!.x + closeBtn!.width).toBeLessThanOrEqual(
+      dialog!.x + dialog!.width,
+    );
+    expect(closeBtn!.y + closeBtn!.height).toBeLessThanOrEqual(
+      dialog!.y + dialog!.height,
+    );
+
+    const stage = app.layout("id:picture-stage");
+    expect(stage).toBeTruthy();
+    expect(stage!.x).toBeGreaterThanOrEqual(24);
+    expect(stage!.y).toBeGreaterThanOrEqual(32);
+    expect(stage!.x + stage!.width).toBeLessThanOrEqual(width - 24);
+    expect(stage!.y + stage!.height).toBeLessThanOrEqual(height - 24);
+
+    const img = app.layout("id:picture-stage >> id:picture-image");
+    expect(img).toBeTruthy();
+    expect(img!.width).toBeGreaterThan(0);
+    expect(img!.height).toBeGreaterThan(0);
+    expect(img!.width).toBeLessThanOrEqual(stage!.width);
+    expect(img!.height).toBeLessThanOrEqual(stage!.height);
+    expect(img!.x).toBeGreaterThanOrEqual(stage!.x);
+    expect(img!.y).toBeGreaterThanOrEqual(stage!.y);
+    expect(img!.x + img!.width).toBeLessThanOrEqual(stage!.x + stage!.width);
+    expect(img!.y + img!.height).toBeLessThanOrEqual(stage!.y + stage!.height);
+    if (expectedRatio !== undefined) {
+      const ratio = img!.width / img!.height;
+      expect(Math.abs(ratio - expectedRatio) / expectedRatio).toBeLessThan(
+        0.05,
+      );
+    }
+  };
+
+  // 1. Sent message image: fits within viewport, Escape closes even with bindEscapeStack().
+  await app.press(hiresChip);
+  await app.waitFor(bar("1 / 3 · hires.png · 4.0 KB"));
+  await app.wait(50);
+  assertBounded();
+  // Even when zoomed to 1:1 actual size, the dialog and Close button remain inside the viewport.
+  await app.press("id:picture-stage");
+  await app.wait(50);
+  const zoomedClose = app.layout("label:Close");
+  expect(zoomedClose).toBeTruthy();
+  expect(zoomedClose!.y).toBeGreaterThanOrEqual(32);
+  expect(zoomedClose!.x + zoomedClose!.width).toBeLessThanOrEqual(width);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+
+  // 2. Sent message second image: clicking backdrop scrim closes.
+  await app.press(wideChip);
+  await app.waitFor(bar("2 / 3 · ultrawide.png · 2.0 KB"));
+  await app.wait(50);
+  assertBounded();
+  await app.press("id:lightbox-backdrop", { position: { x: 8, y: 8 } });
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+
+  // 3. Sent message third image: Close button closes cleanly.
+  await app.press(tallChip);
+  await app.waitFor(bar("3 / 3 · ultratall.png · 2.0 KB"));
+  await app.wait(50);
+  assertBounded();
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+  // Underlying chat message remains interactive after closing.
+  expect(app.shows(hiresChip)).toBe(true);
+
+  // 4. Explicit high-res (2400×1600), ultra-wide (3200×400), and ultra-tall (400×3200)
+  // dimensions stay proportionally fitted strictly inside the bounded stage.
+  await app.press("label:Open sized gallery");
+  await app.waitFor(bar("1 / 3 · sized-hires.png · 2400×1600"));
+  await app.wait(50);
+  assertBounded(2400 / 1600);
+  await app.press("label:Next");
+  await app.waitFor(bar("2 / 3 · sized-wide.png · 3200×400"));
+  await app.wait(50);
+  assertBounded(3200 / 400);
+  await app.press("label:Next");
+  await app.waitFor(bar("3 / 3 · sized-tall.png · 400×3200"));
+  await app.wait(50);
+  assertBounded(400 / 3200);
+  // Zooming an ultra-tall 3200px image to 1:1 never pushes Close button or dialog off screen.
+  await app.press("id:picture-stage");
+  await app.wait(50);
+  const tallZoomedDialog = app.layout("id:lightbox-dialog");
+  const tallZoomedClose = app.layout("label:Close");
+  expect(tallZoomedDialog!.y + tallZoomedDialog!.height).toBeLessThanOrEqual(
+    height - 24,
+  );
+  expect(tallZoomedClose!.y).toBeGreaterThanOrEqual(32);
+  expect(tallZoomedClose!.x + tallZoomedClose!.width).toBeLessThanOrEqual(
+    width - 24,
+  );
+  await app.press("id:lightbox-backdrop", { position: { x: 8, y: 8 } });
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+});
+
+test("Escape closes only the Lightbox when opened above an underlying Modal", async () => {
+  const app = await open("./fixtures/lightbox.tsx", {
+    platform: "macos",
+    width: 1024,
+    height: 768,
+    network: largeNetwork,
+  });
+
+  await app.press("label:Open modal");
+  await app.waitFor("text:Underlying modal body");
+  await app.press(`label:Underlying modal >> ${hiresChip}`);
+  await app.waitFor(bar("1 / 3 · hires.png · 4.0 KB"));
+
+  // First Escape closes only the Lightbox; underlying Modal stays open.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+  expect(app.shows("text:Underlying modal body")).toBe(true);
+
+  // Second Escape closes the underlying Modal.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("text:Underlying modal body"));
+});
+
+test("phone lightbox keeps ultra-tall images bounded with visible Close button and backdrop dismiss", async () => {
+  const width = 390;
+  const height = 844;
+  const app = await open("./fixtures/lightbox.tsx", {
+    platform: "ios",
+    width,
+    height,
+    network: largeNetwork,
+  });
+
+  await app.waitFor(tallChip);
+  await app.press(tallChip);
+  await app.waitFor(bar("3 / 3 · ultratall.png · 2.0 KB"));
+  await app.wait(50);
+
+  const dialog = app.layout("id:lightbox-dialog");
+  expect(dialog).toBeTruthy();
+  expect(dialog!.x).toBeGreaterThanOrEqual(8);
+  expect(dialog!.x + dialog!.width).toBeLessThanOrEqual(width - 8);
+  expect(dialog!.y + dialog!.height).toBeLessThanOrEqual(height - 8);
+
+  const closeBtn = app.layout("label:Close");
+  expect(closeBtn).toBeTruthy();
+  expect(closeBtn!.x + closeBtn!.width).toBeLessThanOrEqual(width);
+  expect(closeBtn!.y + closeBtn!.height).toBeLessThanOrEqual(height);
+
+  await app.press("id:lightbox-backdrop", { position: { x: 4, y: 4 } });
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+});
