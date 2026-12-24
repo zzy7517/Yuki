@@ -64,8 +64,8 @@ Setsuna 建在 nsh 的 `keymap` 上。上面的共性里，`mod`、输入法、E
 
 ## 这次改了什么
 
-- **按键写一次。** 在两处以上用到的按键（`mod+k`、`mod+s`、`mod+enter`）写进 `ui/behaviors/shortcuts.ts`，绑定和提示读同一个名字。
-- **提示由 `keymap.label` 给出。** `Button` 的 `shortcut` 收按键名；文案里放 `{{key}}`，传 `keymap.label(按键)`。`key-label` 检查拦住手写的 `⌘`、`⏎`、`Ctrl+`。Esc 和方向键各平台写法相同，文案里照旧直接写。
+- **按键写一次。** 界面上要写出提示的三个按键（`mod+k`、`mod+s`、`mod+enter`）写进 `ui/behaviors/shortcuts.ts`，绑定和提示读同一个名字。
+- **提示由 `keymap.label` 给出。** `Button` 的 `shortcut` 收按键名；文案里放 `{{key}}`，传 `keymap.label(按键)`。`key-label` 检查拦住手写的 `⌘`、`⏎`、`Ctrl+`。Esc 和方向键不经 `keymap.label`，各平台都在文案里直接写 `Esc`、`↑`：键盘上印的就是 esc，而它在 Apple 平台上会写成 `⎋`。
 - **修掉的错误。** 发送按钮的提示原来自己拼修饰键，只看 `platform.os`，网页端一律写成 `Ctrl+⏎`；在 Mac 的浏览器里实际要按 ⌘。
 - **随之变化的写法。** Mac 上回车写成 `↩`，和 `⌘↩` 一致，原来是 `⏎`；Windows、Linux 上写成 `Enter`、`Ctrl+Enter`，原来是 `⏎`、`Ctrl+⏎`。
 - **列表的方向键合成一处。** 命令面板、可搜索的下拉、分支选择原来各绑一遍，现在是 `bindListKeys`。

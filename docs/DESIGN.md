@@ -312,7 +312,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 任务页的对话不另做原语：评论用 `Card`，系统事件是一行图标加灰字，运行行用 `Button` 和 `Icon`（状态、`步骤 · N`、时长、执行记录的图标按钮）。作者行不吸顶：这个滚动容器认 `position: sticky`，但钉不住。
 
-`ui/behaviors/` 是键盘的底子，组件都建在它上面，页面不要自己写：`createPressable`（悬停尊重指针能力、焦点环、禁用和忙碌）、`createRovingFocus`（一组里一个 Tab 停靠点，方向键、Home、End）、`createTypeahead`（打字定位）、`createDismissable`（Esc 的栈）、`createDisclosure`、`createAdjustable`、`createSelection`、`definePrimitive`。
+`ui/behaviors/` 是键盘的底子，组件都建在它上面，页面不要自己写：`createPressable`（悬停尊重指针能力、焦点环、禁用和忙碌）、`createRovingFocus`（一组里一个 Tab 停靠点，方向键、Home、End）、`createTypeahead`（打字定位）、`createDismissable`（Esc 的栈）、`createDisclosure`、`createAdjustable`、`createSelection`、`definePrimitive`；`bindListKeys` 给输入框留着光标的列表绑方向键，`shortcuts` 是界面上写出提示的按键，写一次。
 
 ## 11. 三种布局的壳
 
@@ -352,7 +352,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 - **Esc 只关最上层的浮层。** 所有浮层（对话框、抽屉、菜单、弹层）上 `createDismissable` 的栈；按 Esc 栈顶的关，栈顶不许关（忙碌的确认框）时底下的也不关。**必须**：新浮层要上栈，不自己监听 Esc。
 - **roving focus 和 typeahead。** 一组可选的东西（列表、标签页、分段、菜单）只有一个 Tab 停靠点，方向键在里面走，Home / End 到头；菜单和下拉里打字就跳到那个开头。**必须**：用 `createRovingFocus`、`createTypeahead`，不自己处理按键；由输入框驱动、光标留在输入框里的列表（命令面板、可搜索的下拉、分支选择）用 `bindListKeys`，输入法在字段里合成时它不接方向键。
-- **快捷键的提示跟着平台走。** 一个按键在两处用到（一处绑定、一处提示，或两处绑定）就写进 `ui/behaviors/shortcuts.ts`，两处读同一个名字。**必须**：提示不手写按键。`Button` 的 `shortcut` 收按键名；文案里放 `{{key}}`，传 `keymap.label(按键)`。显示的是这个平台的写法：Mac 和 Mac 上的浏览器是 `⌘S`、`⌘↩`，其余是 `Ctrl+S`、`Ctrl+Enter`。Esc 和方向键各平台写法相同，文案里直接写。
+- **快捷键的提示跟着平台走。** 一个按键既要绑定，又要在界面上写出提示，就写进 `ui/behaviors/shortcuts.ts`，绑定和提示读同一个名字。**必须**：提示不手写按键。`Button` 的 `shortcut` 收按键名；文案里放 `{{key}}`，传 `keymap.label(按键)`。显示的是这个平台的写法：Mac 和 Mac 上的浏览器是 `⌘S`、`⌘↩`，其余是 `Ctrl+S`、`Ctrl+Enter`。Esc 和方向键不经 `keymap.label`，各平台都在文案里直接写 `Esc`、`↑`；它在 Apple 平台上会把 Esc 写成 `⎋`。
 - **Enter 提交，Esc 退出；默认焦点落在最可能的字段或主按钮上**（`FieldDialog` 打开时全选名字，就是为了直接打字）。会关掉的表单打开时焦点在主输入上；确认框打开时焦点在「取消」上，关掉以后焦点回到触发它的地方；设置页里没被里面的搜索、弹层接走的 Esc 退一层。
 - **桌面独立任务页可以直接打字。** 打开可写任务且没有待答问题或待批提案时，[输入框](../apps/client/src/pages/chat/composer.tsx) 在草稿载入后取得焦点，有草稿时从末尾续写。消息刷新不重置光标。再按当前任务的行不抢走键盘：焦点回到输入框（Web 主机在按到非输入区域时会让字段失焦，而同任务不再挂载，不能靠自动聚焦恢复）。[浏览器选词回归](../apps/client/test/task-ime.md) 同时检查首次输入和重新选词。
 - **输入法选字优先。** 编辑器由 `components/editor/plugins/submit-keys.ts` 处理回车和换行。普通 `Field` 合成期间不提交，`bindListKeys` 的列表（命令面板、可搜索的下拉、分支选择）也暂停方向键。
