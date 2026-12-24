@@ -8,11 +8,12 @@ import {
   type BrowserControlAction,
   type BrowserNavigateAction,
   type BrowserNodeKind,
+  type BrowserNodeView,
   type BrowserProfileSpec,
   type BrowserProfileView,
   type BrowserTabState,
 } from "@yuki/client-contracts";
-import { openUrl, View, type InputRef } from "nsh";
+import { openUrl, View, type InputRef, type JSX } from "nsh";
 import {
   Button,
   colors,
@@ -31,9 +32,82 @@ import { browserProfileLabel, browserSavedProfiles } from "./browser-profiles";
 import { browserNodeBadgeText, isExternalOpenableUrl } from "./browser-session";
 
 const addressMinWidth = 120;
-const profileMenuWidth = 200;
+const optionMenuWidth = 200;
 
-function ProfileOptionRow(props: {
+function BrowserPicker(props: {
+  testID: string;
+  label: string;
+  text: string;
+  iconName: "monitor" | "hardDrives" | "globe" | "lock" | "sliders";
+  readOnly?: boolean;
+  disabled: boolean;
+  children: JSX.Element;
+}) {
+  const c = colors();
+  const pillStyle = () => ({
+    ...row,
+    alignItems: "center" as const,
+    gap: space[4],
+    height: control.sm,
+    paddingHorizontal: space[8],
+    borderWidth: 1,
+    borderColor: c().border,
+    borderRadius: radius.pill,
+    backgroundColor: c().canvas,
+  });
+
+  const content = () => (
+    <>
+      <Icon name={props.iconName} size={icon.sm} tone="muted" />
+      <Label
+        variant="caption"
+        tone="mutedInk"
+        lines={1}
+        style={{ flexShrink: 1 }}
+      >
+        {props.text}
+      </Label>
+    </>
+  );
+  return (
+    <If
+      when={!props.readOnly}
+      else={
+        <View testID={props.testID} style={pillStyle()}>
+          {content()}
+        </View>
+      }
+    >
+      <MenuFrame
+        align="start"
+        offset={space[4]}
+        margin={space[8]}
+        disabled={props.disabled}
+        popupStyle={{ width: optionMenuWidth, paddingVertical: space[4] }}
+        trigger={
+          <View
+            testID={props.testID}
+            role="button"
+            accessibilityLabel={props.label}
+            tooltip={hint(props.label, c)}
+            focusVisibleStyle={focusRing(c())}
+            hoverStyle={
+              canHover ? { backgroundColor: c().selectedSoft } : undefined
+            }
+            style={{ ...pillStyle(), cursor: "pointer" }}
+          >
+            {content()}
+            <Icon name="down" size={icon.sm} tone="muted" />
+          </View>
+        }
+      >
+        {props.children}
+      </MenuFrame>
+    </If>
+  );
+}
+
+function BrowserOptionRow(props: {
   label: string;
   checked: boolean;
   iconName?: "lock" | "plus";
@@ -42,6 +116,7 @@ function ProfileOptionRow(props: {
   return (
     <MenuRow
       label={props.label}
+      checked={props.checked}
       style={{
         ...row,
         gap: space[8],
@@ -65,6 +140,8 @@ function ProfileOptionRow(props: {
 
 export function BrowserToolbar(props: {
   tabState: () => BrowserTabState;
+  nodeId: string;
+  nodes: () => readonly BrowserNodeView[];
   nodeKind: BrowserNodeKind;
   nodeLabel: string;
   mode: BrowserBackendMode;
@@ -76,7 +153,7 @@ export function BrowserToolbar(props: {
   addressError: () => string;
   canNavigate: () => boolean;
   canControl: () => boolean;
-  canSwitchProfile: () => boolean;
+  canOpenBrowser: () => boolean;
   navigating: () => boolean;
   controlling: () => boolean;
   ended: () => boolean;
@@ -87,6 +164,7 @@ export function BrowserToolbar(props: {
   onDismissAddressError: () => void;
   onNavigate: (action: BrowserNavigateAction) => void;
   onControl: (action: BrowserControlAction) => void;
+  onSelectNode: (nodeId: string) => void;
   onSelectProfile: (profile: BrowserProfileSpec) => void;
   onNewProfile: () => void;
 }) {
@@ -101,17 +179,13 @@ export function BrowserToolbar(props: {
     const ctrl = props.tabState().control;
     return ctrl === "human" || ctrl === "secretTaint";
   };
-  const pillStyle = () => ({
-    ...row,
-    alignItems: "center" as const,
-    gap: space[4],
-    height: control.sm,
-    paddingHorizontal: space[8],
-    borderWidth: 1,
-    borderColor: c().border,
-    borderRadius: radius.pill,
-    backgroundColor: c().canvas,
-  });
+  const nodeIcon = () =>
+    props.nodeKind === "client"
+      ? "monitor"
+      : props.nodeKind === "ssh"
+        ? "hardDrives"
+        : "globe";
+  const nodeText = () => browserNodeBadgeText(props);
 
   return (
     <View
@@ -234,58 +308,33 @@ export function BrowserToolbar(props: {
             minWidth: 0,
           }}
         >
-          <View testID="browser-node-badge" style={pillStyle()}>
-            <Icon
-              name={
-                props.nodeKind === "client"
-                  ? "monitor"
-                  : props.nodeKind === "ssh"
-                    ? "hardDrives"
-                    : "globe"
-              }
-              size={icon.sm}
-              tone="muted"
-            />
-            <Label variant="caption" tone="mutedInk" lines={1}>
-              {browserNodeBadgeText({
-                nodeKind: props.nodeKind,
-                nodeLabel: props.nodeLabel,
-                mode: props.mode,
-              })}
-            </Label>
-          </View>
-
-          <MenuFrame
-            align="start"
-            offset={space[4]}
-            margin={space[8]}
-            disabled={!props.canSwitchProfile()}
-            popupStyle={{ width: profileMenuWidth, paddingVertical: space[4] }}
-            trigger={
-              <View
-                testID="browser-profile-badge"
-                role="button"
-                accessibilityLabel={uiText("browserProfileSwitch")}
-                tooltip={hint(uiText("browserProfileSwitch"), c)}
-                focusVisibleStyle={focusRing(c())}
-                hoverStyle={
-                  canHover ? { backgroundColor: c().selectedSoft } : undefined
-                }
-                style={{ ...pillStyle(), cursor: "pointer" }}
-              >
-                <Icon
-                  name={props.profile.kind === "incognito" ? "lock" : "sliders"}
-                  size={icon.sm}
-                  tone="muted"
-                />
-                <Label variant="caption" tone="mutedInk" lines={1}>
-                  {browserProfileLabel(props.profile)}
-                </Label>
-                <Icon name="down" size={icon.sm} tone="muted" />
-              </View>
-            }
+          <BrowserPicker
+            testID="browser-node-badge"
+            label={uiText("browserNodeSwitch")}
+            iconName={nodeIcon()}
+            text={nodeText()}
+            disabled={!props.canOpenBrowser()}
+            readOnly={props.nodes().length < 2}
           >
-            <ProfileOptionRow
+            <Each of={props.nodes()} key={(node) => node.nodeId}>
+              {(node) => (
+                <BrowserOptionRow
+                  label={node().label}
+                  checked={node().nodeId === props.nodeId}
+                  onSelect={() => props.onSelectNode(node().nodeId)}
+                />
+              )}
+            </Each>
+          </BrowserPicker>
+
+          <BrowserPicker
+            testID="browser-profile-badge"
+            label={uiText("browserProfileSwitch")}
+            iconName={props.profile.kind === "incognito" ? "lock" : "sliders"}
+            text={browserProfileLabel(props.profile)}
+            disabled={!props.canOpenBrowser()}
+          >
+            <BrowserOptionRow
               label={uiText("browserProfileDefault")}
               checked={
                 props.profile.kind === "named" &&
@@ -300,7 +349,7 @@ export function BrowserToolbar(props: {
             />
             <Each of={browserSavedProfiles()} key={(name) => name}>
               {(name) => (
-                <ProfileOptionRow
+                <BrowserOptionRow
                   label={name()}
                   checked={
                     props.profile.kind === "named" &&
@@ -312,7 +361,7 @@ export function BrowserToolbar(props: {
                 />
               )}
             </Each>
-            <ProfileOptionRow
+            <BrowserOptionRow
               label={uiText("browserProfileIncognito")}
               iconName="lock"
               checked={props.profile.kind === "incognito"}
@@ -325,13 +374,13 @@ export function BrowserToolbar(props: {
                 backgroundColor: c().border,
               }}
             />
-            <ProfileOptionRow
+            <BrowserOptionRow
               label={uiText("browserProfileNew")}
               iconName="plus"
               checked={false}
               onSelect={props.onNewProfile}
             />
-          </MenuFrame>
+          </BrowserPicker>
 
           <If when={props.tabState().control === "agent"}>
             <Badge

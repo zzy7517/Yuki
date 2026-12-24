@@ -22,6 +22,7 @@ import {
   type BrowserControlAction,
   type BrowserInputEvent,
   type BrowserNavigateAction,
+  type BrowserNodeView,
   type BrowserProfileSpec,
   type BrowserTabState,
   type BrowserViewport,
@@ -34,6 +35,7 @@ import {
   cleanup,
   Clipboard,
   colorScheme,
+  computed,
   context,
   effect,
   signal,
@@ -49,6 +51,7 @@ import { radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { AttachmentFiles } from "../../services/attachment-files";
 import { follow, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { FieldDialog } from "../../ui";
 import {
@@ -141,7 +144,8 @@ export function CenterBrowserTabView(props: {
   const newProfileOpen = signal(false);
   const newProfileDraft = signal("");
   const newProfileError = signal("");
-  const switchingProfile = signal(false);
+  const openingBrowser = signal(false);
+  const readyNodes = signal<readonly BrowserNodeView[]>([]);
 
   if (
     props.tab.profile.kind === "named" &&
@@ -208,6 +212,35 @@ export function CenterBrowserTabView(props: {
     host.can("taskWorkspace.browserControl") &&
     ended() === undefined &&
     !controlling();
+
+  // Discover nodes independently of the player. A failed canvas must not
+  // prevent switching nodes. Read the registry without probing every SSH host.
+  const canListNodes = computed(
+    () =>
+      props.active() &&
+      streamOnline() &&
+      host.can("taskWorkspace.browserOpen") &&
+      host.can("taskWorkspace.browserNodes"),
+  );
+  effect(() => {
+    readyNodes.set([]);
+    if (!canListNodes()) return;
+    host.subscriptionWire();
+    let stale = false;
+    void untracked(() =>
+      host.call("taskWorkspace", "browserNodes", props.tab.target),
+    )
+      .then(({ nodes }) => {
+        if (!stale)
+          readyNodes.set(nodes.filter((node) => node.status === "ready"));
+      })
+      .catch(() => {
+        // A host without discovery still shows the current node.
+      });
+    return () => {
+      stale = true;
+    };
+  });
 
   const blockingState = () => {
     if (!supported()) {
@@ -670,34 +703,45 @@ export function CenterBrowserTabView(props: {
     return queued;
   }
 
-  async function openWithProfile(profile: BrowserProfileSpec) {
-    if (switchingProfile() || !host.can("taskWorkspace.browserOpen")) return;
-    switchingProfile.set(true);
-    const currentUrl = tabState().url;
+  const canOpenBrowser = () =>
+    streamOnline() &&
+    !openingBrowser() &&
+    host.can("taskWorkspace.browserOpen");
+
+  async function openBrowser(profile: BrowserProfileSpec, node?: string) {
+    const { tab, controller } = props;
+    if (!canOpenBrowser() || node === tab.nodeId) return;
+    const origin = hostIdentity(host.address());
+    openingBrowser.set(true);
+    const state = tabState();
     try {
-      const opened = await host.call("taskWorkspace", "browserOpen", {
-        ...props.tab.target,
-        node: props.tab.nodeId,
-        mode: props.tab.mode,
+      const { browser } = await host.call("taskWorkspace", "browserOpen", {
+        ...tab.target,
+        // A different node chooses its own backend mode.
+        ...(node ? { node } : { node: tab.nodeId, mode: tab.mode }),
         profile,
         viewport,
-        ...(isExternalOpenableUrl(currentUrl) ? { url: currentUrl } : {}),
+        ...(!state.secretTaint && isExternalOpenableUrl(state.url)
+          ? { url: state.url }
+          : {}),
       });
-      if (
-        opened.browser.profile.kind === "named" &&
-        opened.browser.profile.name !== BROWSER_DEFAULT_PROFILE
-      ) {
-        rememberBrowserProfile(opened.browser.profile.name);
+      if (hostIdentity(host.address()) !== origin) return;
+      if (disposed || !props.active()) {
+        if (host.can("taskWorkspace.browserClose")) {
+          await host.call("taskWorkspace", "browserClose", {
+            ...tab.target,
+            browserId: browser.browserId,
+          });
+        }
+        return;
       }
-      props.controller.openBrowser({
-        target: props.tab.target,
-        browser: opened.browser,
-      });
+      controller.openBrowser({ target: tab.target, browser });
     } catch (error) {
       logProblem(error);
-      props.controller.banner.set(browserProblem(error));
+      if (!disposed && hostIdentity(host.address()) === origin)
+        controller.banner.set(browserProblem(error));
     } finally {
-      if (!disposed) switchingProfile.set(false);
+      if (!disposed) openingBrowser.set(false);
     }
   }
 
@@ -820,6 +864,8 @@ export function CenterBrowserTabView(props: {
           <View style={{ ...grow, minHeight: 0 }}>
             <BrowserToolbar
               tabState={tabState}
+              nodeId={props.tab.nodeId}
+              nodes={readyNodes}
               nodeKind={props.tab.nodeKind}
               nodeLabel={props.tab.nodeLabel}
               mode={props.tab.mode}
@@ -837,9 +883,7 @@ export function CenterBrowserTabView(props: {
               addressError={addressError}
               canNavigate={canNavigate}
               canControl={canControl}
-              canSwitchProfile={() =>
-                !switchingProfile() && host.can("taskWorkspace.browserOpen")
-              }
+              canOpenBrowser={canOpenBrowser}
               navigating={navigating}
               controlling={controlling}
               ended={() => ended() !== undefined}
@@ -856,7 +900,8 @@ export function CenterBrowserTabView(props: {
               onDismissAddressError={() => addressError.set("")}
               onNavigate={(action) => void sendNavigation(action)}
               onControl={(action) => void sendControl(action)}
-              onSelectProfile={(profile) => void openWithProfile(profile)}
+              onSelectNode={(node) => void openBrowser(props.tab.profile, node)}
+              onSelectProfile={(profile) => void openBrowser(profile)}
               onNewProfile={() => {
                 newProfileDraft.set("");
                 newProfileError.set("");
@@ -1060,7 +1105,7 @@ export function CenterBrowserTabView(props: {
           label={uiText("browserProfileNameLabel")}
           value={newProfileDraft()}
           phone={false}
-          busy={switchingProfile()}
+          busy={openingBrowser()}
           valid={isValidBrowserProfileName(newProfileDraft().trim())}
           saveLabel={uiText("browserProfileOpenAction")}
           description={
@@ -1083,7 +1128,7 @@ export function CenterBrowserTabView(props: {
             newProfileOpen.set(false);
             newProfileDraft.set("");
             newProfileError.set("");
-            void openWithProfile({ kind: "named", name: trimmed });
+            void openBrowser({ kind: "named", name: trimmed });
           }}
           onClose={() => newProfileOpen.set(false)}
         />

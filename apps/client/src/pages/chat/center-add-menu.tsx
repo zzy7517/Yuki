@@ -1,14 +1,10 @@
 import {
-  BROWSER_DEFAULT_PROFILE,
-  isValidBrowserProfileName,
-  type BrowserNodeView,
-  type BrowserProfileSpec,
   type ConversationResults,
   type ConversationSummary,
   type WorkspaceBrowserInfo,
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { cleanup, signal, View, type ViewStyle } from "nsh";
+import { cleanup, signal, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
 import {
   canHover,
@@ -16,11 +12,9 @@ import {
   MenuFrame,
   MenuRow,
   MenuRule,
-  MenuSub,
   touchRow,
   touchScreen,
   touchSlop,
-  useMenu,
 } from "../../components/menu";
 import { control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -28,11 +22,7 @@ import { registerConversationDraft } from "../../services/conversation-drafts";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
-import { FieldDialog, hint } from "../../ui";
-import {
-  browserSavedProfiles,
-  rememberBrowserProfile,
-} from "./browser-profiles";
+import { hint } from "../../ui";
 import { browserProblem, browserTabDisplayTitle } from "./browser-session";
 import {
   sessionInputFromConversation,
@@ -59,12 +49,8 @@ export function CenterAddMenu(props: {
   const c = colors();
   const addOpen = signal(false);
   const creating = signal(false);
-  const browserNodes = signal<readonly BrowserNodeView[]>([]);
-  const defaultBrowserNodeId = signal<string | null>(null);
+  const defaultNodeLabel = signal("");
   const openBrowsers = signal<readonly WorkspaceBrowserInfo[]>([]);
-  const newProfileOpen = signal(false);
-  const newProfileDraft = signal("");
-  const newProfileError = signal("");
   const banner = props.controller.banner;
   let browserProbeSeq = 0;
 
@@ -92,57 +78,49 @@ export function CenterAddMenu(props: {
     const seq = ++browserProbeSeq;
     const origin = hostIdentity(host.address());
     const key = targetKey(target);
+    const current = () => {
+      const now = !disposed && props.target();
+      return (
+        seq === browserProbeSeq &&
+        hostIdentity(host.address()) === origin &&
+        now &&
+        targetKey(now) === key
+      );
+    };
+    defaultNodeLabel.set("");
     if (canBrowserNodes()) {
       void host
         .call("taskWorkspace", "browserNodes", { ...target, refresh: true })
-        .then((reply) => {
-          const current = !disposed && props.target();
-          if (
-            seq !== browserProbeSeq ||
-            hostIdentity(host.address()) !== origin ||
-            !current ||
-            targetKey(current) !== key
-          ) {
-            return;
-          }
-          browserNodes.set(reply.nodes);
-          defaultBrowserNodeId.set(reply.defaultNodeId);
+        .then(({ nodes, defaultNodeId }) => {
+          if (!current()) return;
+          const node =
+            nodes.find((one) => one.nodeId === defaultNodeId) ??
+            nodes.find((one) => one.isWorkspaceDefault);
+          defaultNodeLabel.set(node?.label ?? "");
         })
         .catch(() => {
-          // Node discovery is advisory; users can still open on the workspace default.
+          // Discovery is advisory. The host resolves the workspace default on open.
         });
     }
+    openBrowsers.set([]);
     if (canBrowserList()) {
       void host
         .call("taskWorkspace", "browserList", target)
         .then((reply) => {
-          const current = !disposed && props.target();
-          if (
-            seq !== browserProbeSeq ||
-            hostIdentity(host.address()) !== origin ||
-            !current ||
-            targetKey(current) !== key
-          ) {
-            return;
-          }
-          openBrowsers.set(reply.browsers.filter((one) => one.open));
+          if (current()) openBrowsers.set(reply.browsers);
         })
         .catch(() => {});
     }
   }
 
-  async function openNewBrowser(nodeId?: string, profile?: BrowserProfileSpec) {
+  async function openNewBrowser() {
     const target = props.target();
     if (!target || !canBrowser() || creating()) return;
     const origin = hostIdentity(host.address());
     creating.set(true);
     banner.set("");
     try {
-      const opened = await host.call("taskWorkspace", "browserOpen", {
-        ...target,
-        ...(nodeId ? { node: nodeId } : {}),
-        ...(profile ? { profile } : {}),
-      });
+      const opened = await host.call("taskWorkspace", "browserOpen", target);
       if (hostIdentity(host.address()) !== origin) return;
       const current = !disposed && props.target();
       if (!current || targetKey(target) !== targetKey(current)) {
@@ -156,12 +134,6 @@ export function CenterAddMenu(props: {
         }
         return;
       }
-      if (
-        opened.browser.profile.kind === "named" &&
-        opened.browser.profile.name !== BROWSER_DEFAULT_PROFILE
-      ) {
-        rememberBrowserProfile(opened.browser.profile.name);
-      }
       props.controller.openBrowser({
         target,
         browser: opened.browser,
@@ -172,19 +144,6 @@ export function CenterAddMenu(props: {
     } finally {
       creating.set(false);
     }
-  }
-
-  function submitNewProfile() {
-    const trimmed = newProfileDraft().trim();
-    if (!isValidBrowserProfileName(trimmed)) {
-      newProfileError.set(uiText("browserProfileNameInvalid"));
-      return;
-    }
-    rememberBrowserProfile(trimmed);
-    newProfileOpen.set(false);
-    newProfileDraft.set("");
-    newProfileError.set("");
-    void openNewBrowser(undefined, { kind: "named", name: trimmed });
   }
 
   const detachedBrowsers = (): WorkspaceBrowserInfo[] => {
@@ -198,32 +157,6 @@ export function CenterAddMenu(props: {
     return openBrowsers().filter(
       (one) => one.open && !mountedIds.has(one.browserId),
     );
-  };
-
-  const defaultBrowserNode = () => {
-    const nodes = browserNodes();
-    const preferred = defaultBrowserNodeId();
-    return (
-      nodes.find((one) => one.nodeId === preferred) ??
-      nodes.find((one) => one.isWorkspaceDefault)
-    );
-  };
-
-  const nodeDetail = (node: BrowserNodeView): string => {
-    if (node.status === "offline") return uiText("browserNodeOffline");
-    if (node.status === "unavailable") return uiText("browserNodeUnavailable");
-    const parts: string[] = [];
-    if (node.isWorkspaceDefault || node.nodeId === defaultBrowserNodeId()) {
-      parts.push(uiText("centerAddBrowserDefault"));
-    }
-    if (node.defaultMode === "attach") {
-      parts.push(uiText("browserNodeAttach"));
-    } else if (node.kind === "client") {
-      parts.push(uiText("browserNodeClient"));
-    } else {
-      parts.push(uiText("browserNodeHeadless"));
-    }
-    return parts.join(" · ");
   };
 
   async function openNewTerminal() {
@@ -425,9 +358,7 @@ export function CenterAddMenu(props: {
           }}
           popupStyle={{
             width:
-              detachedChats().length > 0 ||
-              detachedBrowsers().length > 0 ||
-              browserNodes().length > 1
+              detachedChats().length > 0 || detachedBrowsers().length > 0
                 ? addMenuWideWidth
                 : addMenuWidth,
             paddingVertical: space[4],
@@ -487,40 +418,19 @@ export function CenterAddMenu(props: {
               <Label variant="small" style={{ flex: 1 }}>
                 {uiText("centerAddBrowser")}
               </Label>
-              <If when={defaultBrowserNode()}>
-                {(node) => (
+              <If when={defaultNodeLabel()}>
+                {(label) => (
                   <Label
                     variant="caption"
                     tone="muted"
                     lines={1}
                     style={{ flexShrink: 1 }}
                   >
-                    {node().label}
+                    {label()}
                   </Label>
                 )}
               </If>
             </MenuRow>
-          </If>
-          <If when={canBrowser() && browserNodes().length > 1}>
-            <BrowserNodeSubmenu
-              nodes={browserNodes}
-              menuRowStyle={menuRowStyle}
-              nodeDetail={nodeDetail}
-              onSelectNode={(nodeId) => void openNewBrowser(nodeId)}
-            />
-          </If>
-          <If when={canBrowser()}>
-            <BrowserProfileSubmenu
-              menuRowStyle={menuRowStyle}
-              onSelectProfile={(profile) =>
-                void openNewBrowser(undefined, profile)
-              }
-              onNewProfile={() => {
-                newProfileDraft.set("");
-                newProfileError.set("");
-                newProfileOpen.set(true);
-              }}
-            />
           </If>
           <If when={detachedBrowsers().length > 0}>
             <MenuRule
@@ -594,187 +504,6 @@ export function CenterAddMenu(props: {
           </If>
         </MenuFrame>
       </If>
-      <If when={newProfileOpen()}>
-        <FieldDialog
-          title={uiText("browserProfileNewTitle")}
-          label={uiText("browserProfileNameLabel")}
-          value={newProfileDraft()}
-          phone={false}
-          busy={creating()}
-          valid={isValidBrowserProfileName(newProfileDraft().trim())}
-          saveLabel={uiText("browserProfileOpenAction")}
-          description={
-            <Label variant="small" tone="muted">
-              {uiText("browserProfileNameHint")}
-            </Label>
-          }
-          error={newProfileError() || undefined}
-          onChange={(value) => {
-            newProfileDraft.set(value);
-            if (newProfileError()) newProfileError.set("");
-          }}
-          onSave={submitNewProfile}
-          onClose={() => newProfileOpen.set(false)}
-        />
-      </If>
     </If>
-  );
-}
-
-function BrowserProfileSubmenu(props: {
-  menuRowStyle: () => ViewStyle;
-  onSelectProfile: (profile: BrowserProfileSpec) => void;
-  onNewProfile: () => void;
-}) {
-  const c = colors();
-  const menu = useMenu();
-  const title = uiText("centerAddBrowserProfile");
-  return (
-    <MenuSub
-      id="browser-profiles"
-      title={title}
-      trigger={
-        <MenuRow
-          label={title}
-          closeOnSelect={false}
-          style={props.menuRowStyle()}
-          onSelect={() => menu.push("browser-profiles")}
-        >
-          <Icon name="sliders" size={icon.sm} tone="muted" />
-          <Label variant="small" lines={1} style={{ flex: 1 }}>
-            {title}
-          </Label>
-          <Icon name="right" size={icon.sm} tone="muted" />
-        </MenuRow>
-      }
-    >
-      <MenuRow
-        label={uiText("browserProfileDefault")}
-        style={props.menuRowStyle()}
-        onSelect={() =>
-          props.onSelectProfile({
-            kind: "named",
-            name: BROWSER_DEFAULT_PROFILE,
-          })
-        }
-      >
-        <Icon name="globe" size={icon.sm} tone="muted" />
-        <Label variant="small" lines={1} style={{ flex: 1 }}>
-          {uiText("browserProfileDefault")}
-        </Label>
-      </MenuRow>
-      <Each of={browserSavedProfiles()} key={(name) => name}>
-        {(name) => (
-          <MenuRow
-            label={name()}
-            style={props.menuRowStyle()}
-            onSelect={() =>
-              props.onSelectProfile({ kind: "named", name: name() })
-            }
-          >
-            <Icon name="sliders" size={icon.sm} tone="muted" />
-            <Label variant="small" lines={1} style={{ flex: 1 }}>
-              {name()}
-            </Label>
-          </MenuRow>
-        )}
-      </Each>
-      <MenuRow
-        label={uiText("centerAddBrowserIncognito")}
-        style={props.menuRowStyle()}
-        onSelect={() => props.onSelectProfile({ kind: "incognito" })}
-      >
-        <Icon name="lock" size={icon.sm} tone="muted" />
-        <Label variant="small" lines={1} style={{ flex: 1 }}>
-          {uiText("centerAddBrowserIncognito")}
-        </Label>
-      </MenuRow>
-      <MenuRule
-        style={{
-          height: 1,
-          marginVertical: space[4],
-          backgroundColor: c().border,
-        }}
-      />
-      <MenuRow
-        label={uiText("browserProfileNew")}
-        style={props.menuRowStyle()}
-        onSelect={props.onNewProfile}
-      >
-        <Icon name="plus" size={icon.sm} tone="muted" />
-        <Label variant="small" lines={1} style={{ flex: 1 }}>
-          {uiText("browserProfileNew")}
-        </Label>
-      </MenuRow>
-    </MenuSub>
-  );
-}
-
-function BrowserNodeSubmenu(props: {
-  nodes: () => readonly BrowserNodeView[];
-  menuRowStyle: () => ViewStyle;
-  nodeDetail: (node: BrowserNodeView) => string;
-  onSelectNode: (nodeId: string) => void;
-}) {
-  const menu = useMenu();
-  const title = uiText("centerAddBrowserNode");
-  return (
-    <MenuSub
-      id="browser-nodes"
-      title={title}
-      trigger={
-        <MenuRow
-          label={title}
-          closeOnSelect={false}
-          style={props.menuRowStyle()}
-          onSelect={() => menu.push("browser-nodes")}
-        >
-          <Icon name="hardDrives" size={icon.sm} tone="muted" />
-          <Label variant="small" lines={1} style={{ flex: 1 }}>
-            {title}
-          </Label>
-          <Icon name="right" size={icon.sm} tone="muted" />
-        </MenuRow>
-      }
-    >
-      <Each of={props.nodes()} key={(node) => node.nodeId}>
-        {(node) => {
-          const disabled = () => node().status !== "ready";
-          const detail = () => props.nodeDetail(node());
-          return (
-            <MenuRow
-              label={node().label}
-              description={detail()}
-              disabled={disabled()}
-              style={props.menuRowStyle()}
-              onSelect={() => props.onSelectNode(node().nodeId)}
-            >
-              <Icon
-                name={
-                  node().kind === "client"
-                    ? "monitor"
-                    : node().kind === "ssh"
-                      ? "hardDrives"
-                      : "globe"
-                }
-                size={icon.sm}
-                tone="muted"
-              />
-              <Label
-                variant="small"
-                tone={disabled() ? "muted" : "ink"}
-                lines={1}
-                style={{ flex: 1 }}
-              >
-                {node().label}
-              </Label>
-              <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
-                {detail()}
-              </Label>
-            </MenuRow>
-          );
-        }}
-      </Each>
-    </MenuSub>
   );
 }
