@@ -171,12 +171,12 @@ test("task views have a separate group and use the host plugin toggle", async ()
   await app.waitFor("id:plugins-task-views-group");
   expect(app.shows("text:任务视图")).toBe(true);
   expect(app.shows("id:plugin-row-yuki.pixel-office")).toBe(true);
-  await app.press("label:像素事务所");
+  await app.press("label:pixels");
   await app.waitFor("text:已启用 1/3");
   expect(calls(app).join(" ")).toContain(
     'plugins.setEnabled {"pluginId":"yuki.pixel-office","enabled":false}',
   );
-  await app.press("label:像素事务所");
+  await app.press("label:pixels");
   await app.waitFor("text:已启用 2/3");
   app.dispose();
 });

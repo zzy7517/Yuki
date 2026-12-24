@@ -4,7 +4,7 @@ import type { HostPlugin } from "./types";
 export const pixelOfficePlugin: HostPlugin = {
   manifest: {
     id: "yuki.pixel-office",
-    name: "Pixel office",
+    name: "pixels",
     version: "1.0.0",
     description:
       "Adds a room to the task overview. Select a worker to open its task conversation.",

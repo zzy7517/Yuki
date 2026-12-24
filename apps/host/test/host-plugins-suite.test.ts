@@ -71,7 +71,7 @@ function initRepoWithStandards(repoDir: string): void {
   git(repoDir, "commit", "-m", "initial commit");
 }
 
-it("publishes the pixel office as a toggleable view and restores its state without adding actions", async () => {
+it("publishes pixels as a toggleable view and restores its state without adding actions", async () => {
   const pluginId = "yuki.pixel-office";
   const options = {
     dataDir: tempDir("yuki-office-"),
@@ -86,6 +86,7 @@ it("publishes the pixel office as a toggleable view and restores its state witho
     expect(
       listed.plugins.find((plugin) => plugin.id === pluginId),
     ).toMatchObject({
+      name: "pixels",
       enabled: true,
       toggleable: true,
       capabilities: [],

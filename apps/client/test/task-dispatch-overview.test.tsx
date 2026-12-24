@@ -204,7 +204,7 @@ test("tablet retains the review queue when returning from the condensed task lis
   expect(app.shows("id:overview-row-t-180")).toBe(false);
 });
 
-test("pixel office tracks the executor, separates tasks on one runtime and opens the exact match", async () => {
+test("the pixels plugin tracks the executor, separates tasks on one runtime and opens the exact match", async () => {
   const app = await open(workspaceFixture, {
     width: 1220,
     height: 820,
@@ -212,7 +212,7 @@ test("pixel office tracks the executor, separates tasks on one runtime and opens
     urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
   });
   await app.waitFor("id:overview-row-t-182");
-  await app.press("label:Pixel office");
+  await app.press("label:pixels");
   await app.waitFor("id:pixel-task-t-191");
   expect(app.shows("id:pixel-runtime-t-184-claude")).toBe(true);
   expect(app.shows("id:pixel-runtime-t-191-claude")).toBe(true);
@@ -240,7 +240,7 @@ test("pixel office tracks the executor, separates tasks on one runtime and opens
   );
   await app.press("label:Back");
   await app.waitFor("id:pixel-task-t-191");
-  await app.press("label:Pixel office");
+  await app.press("label:pixels");
   await app.waitFor("id:overview-row-t-191");
   expect(app.shows("id:overview-row-t-184")).toBe(false);
 });
@@ -274,7 +274,7 @@ test("clearing attention keeps a running worker, then acceptance moves the task 
   await app.press("id:overview-pixel-toggle");
 });
 
-test("pixel office keeps workers above the active conversation on a narrow dark phone", async () => {
+test("the pixels plugin keeps workers above the active conversation on a narrow dark phone", async () => {
   const app = await open(pageFixture, {
     width: 320,
     height: 820,
@@ -282,8 +282,8 @@ test("pixel office keeps workers above the active conversation on a narrow dark 
     colorScheme: "dark",
     reducedMotion: true,
   });
-  await app.waitFor("label:像素事务所");
-  await app.press("label:像素事务所");
+  await app.waitFor("label:pixels");
+  await app.press("label:pixels");
   await app.waitFor("id:pixel-task-t-182");
   const first = app.layout("id:pixel-task-t-182")!;
   const second = app.layout("id:pixel-task-t-192")!;
@@ -310,7 +310,7 @@ test("pixel office keeps workers above the active conversation on a narrow dark 
   await app.type("label:搜索任务", "#191");
   await app.waitFor("id:pixel-task-t-191");
   expect(app.shows("id:pixel-task-t-182")).toBe(false);
-  await app.press("label:像素事务所");
+  await app.press("label:pixels");
 });
 
 test("selecting a worker keeps the office beside its conversation and switches by task id", async () => {

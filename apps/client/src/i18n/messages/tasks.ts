@@ -590,7 +590,7 @@ export const tasksMessages = {
   officePause: ["Pause motion", "暂停动画"],
   officeResume: ["Resume motion", "继续动画"],
   officeExpand: ["Full task", "展开任务"],
-  overviewPixelOffice: ["Pixel office", "像素事务所"],
+  overviewPixelOffice: ["pixels", "pixels"],
   overviewSearch: ["Title, project or #number", "标题、项目或 #编号"],
   overviewToday: ["Done today", "今日完成"],
   overviewWaiting: ["Waiting", "等待中"],
