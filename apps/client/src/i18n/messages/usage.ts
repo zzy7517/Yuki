@@ -219,8 +219,8 @@ export const usageMessages = {
   usageAddCustomPrice: ["Add custom price", "添加自定义单价"],
   usagePriceDialogTitle: ["Custom model price", "自定义模型单价"],
   usagePriceDialogHint: [
-    "USD per 1,000,000 tokens. Saving recalculates usage across all hosts",
-    "单位为每百万 token 美元，保存后重算全部主机的历史用量",
+    "Prices apply to all hosts. Changes recalculate past usage in USD per million tokens",
+    "所有主机共用，单位为每百万 token 美元。变更后重算历史用量",
   ],
   usagePriceModelLabel: ["Model ID", "模型 ID"],
   usagePriceModelPlaceholder: ["e.g. glm-5.4", "例如 glm-5.4"],

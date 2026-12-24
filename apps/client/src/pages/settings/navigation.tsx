@@ -14,53 +14,14 @@ import { StatusDot } from "../../components/status-dot";
 import { icon, radius, space, weight } from "../../components/tokens";
 import { useHost } from "../../services/host";
 import { uiText, useText } from "../../i18n";
-import { SettingsHostPicker } from "./host-picker";
-import { useFeatures } from "../../services/features";
 import {
   sections,
-  settingSectionsOf,
   type SettingsSection,
   type useSettingsOverview,
 } from "./overview";
 
-const groups = {
-  Agents: "settingsExecution",
-  "Custom agents": "settingsExecution",
-  "MCP servers": "settingsExecution",
-  Skills: "settingsExecution",
-  Plugins: "settingsExecution",
-  Machines: "settingsConnections",
-  Logs: "settingsConnections",
-  Runtimes: "settingsConnections",
-  Messaging: "settingsConnections",
-  "Remote access": "settingsConnections",
-  Chats: "settingsWork",
-  Memory: "settingsWork",
-  Tasks: "settingsWork",
-  Workspaces: "settingsWork",
-  Usage: "settingsExecution",
-  Archived: "settingsWork",
-  Notifications: "settingsPreferences",
-  Appearance: "settingsPreferences",
-  Beta: "settingsPreferences",
-  Update: "settingsPreferences",
-} as const satisfies Record<SettingsSection, string>;
-
-type Scope = ReturnType<typeof useSettingsOverview>["scope"];
-type Group =
-  | (typeof groups)[SettingsSection]
-  | "sshHostLabel"
-  | "settingsTools";
-
-function groupOf(name: SettingsSection, scope: Scope): Group {
-  if (scope.includes(name)) return "sshHostLabel";
-  if (groups[name] === "settingsExecution" && scope.includes("Agents"))
-    return "settingsTools";
-  return groups[name];
-}
-
-export function settingsGroup(name: SettingsSection, scope: Scope) {
-  return uiText(groupOf(name, scope));
+export function settingsGroup(name: SettingsSection) {
+  return uiText(sections.find(([key]) => key === name)![3]);
 }
 
 export function useSectionTitle() {
@@ -78,40 +39,20 @@ const navRow = 32;
 const phoneNavRow = 48;
 export function SettingsNavigation(props: {
   current?: SettingsSection;
-  scope: Scope;
   phone: boolean;
+  available: ReturnType<typeof useSettingsOverview>["available"];
   summary: ReturnType<typeof useSettingsOverview>["summary"];
   onSelect: (section: SettingsSection) => void;
 }) {
   const c = colors();
   const layout = Screen();
   const sectionTitle = useSectionTitle();
-  // The sections the host has (`settingSectionsOf` leaves out the rest), read as the host says.
-  const features = useFeatures();
-  const host = useHost();
-  const available = computed(() => {
-    const items = settingSectionsOf(
-      features,
-      host.can("agents.resolveRuntime") && host.can("agents.update"),
-    );
-    const withPicker = props.scope.enabled();
-    const order: Group[] = withPicker
-      ? [
-          "sshHostLabel",
-          props.scope.includes("Agents")
-            ? "settingsTools"
-            : "settingsExecution",
-          "settingsConnections",
-          "settingsWork",
-          "settingsPreferences",
-        ]
-      : [...new Set(Object.values(groups))];
-    return order.flatMap((group) => {
-      const entries = items.filter(
-        ([name]) => groupOf(name, props.scope) === group,
-      );
-      return entries.length ? [{ group, entries }] : [];
-    });
+  const groups = computed(() => {
+    const items = props.available();
+    return [...new Set(items.map((item) => item[3]))].map((group) => ({
+      group,
+      entries: items.filter((item) => item[3] === group),
+    }));
   });
   // The design writes warnings in the warning ink and errors in muted ink
   // next to a red square: red is only for the mark.
@@ -144,7 +85,7 @@ export function SettingsNavigation(props: {
           gap: props.phone ? 0 : space[2],
         }}
       >
-        <Each of={available()} key={(entry) => entry.group}>
+        <Each of={groups()} key={(entry) => entry.group}>
           {(group, index) => (
             <>
               <View
@@ -163,20 +104,6 @@ export function SettingsNavigation(props: {
                   {uiText(group().group)}
                 </Label>
               </View>
-              <If when={group().group === "sshHostLabel"}>
-                <View
-                  style={
-                    props.phone
-                      ? undefined
-                      : {
-                          paddingHorizontal: space[4],
-                          paddingBottom: space[4],
-                        }
-                  }
-                >
-                  <SettingsHostPicker scope={props.scope} phone={props.phone} />
-                </View>
-              </If>
               <Each of={group().entries} key={(item) => item[0]}>
                 {(item) => {
                   const selected = () => props.current === item()[0];

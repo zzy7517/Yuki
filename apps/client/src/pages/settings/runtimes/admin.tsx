@@ -11,6 +11,8 @@ import { Button, Field, Label, row, Selectable } from "../../../components";
 import { space, control } from "../../../components/tokens";
 import { localizedText as tr, uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
+import { sameHostIdentity } from "../../../services/host-storage-key";
+import { holdHostWhile } from "../host-switch";
 import type { RuntimeListing } from "./listing";
 
 type Login = Extract<RuntimeAdminResult, { kind: "pending" }>;
@@ -37,6 +39,7 @@ export function RuntimeAdminPanel(props: {
   const notice = signal("");
   const error = signal("");
   const answer = signal("");
+  holdHostWhile(() => busy() || !!answer());
   const actions = () => props.account.actions ?? [];
   const has = (action: RuntimeAction) => actions().includes(action);
   const supported = () =>
@@ -67,8 +70,15 @@ export function RuntimeAdminPanel(props: {
             : 70_000,
       },
     );
-  const cancel = (ticket: string) =>
+  const service = host.address();
+  const cancel = (ticket: string) => {
+    if (
+      service !== host.address() &&
+      !sameHostIdentity(service, host.address())
+    )
+      return;
     void send({ action: "cancel", ticket }).catch(() => {});
+  };
   cleanup(() => {
     disposed = true;
     clearTimeout(timer);

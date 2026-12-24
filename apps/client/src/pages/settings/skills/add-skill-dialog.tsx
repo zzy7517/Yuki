@@ -26,6 +26,7 @@ import {
   FolderBrowser,
   IconIconButton,
 } from "../../projects/add/folder-browser";
+import { LibraryOnline } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
 /** Up to this many new skills are all chosen when they are found. */
@@ -46,6 +47,7 @@ export function AddSkillDialog(props: {
   onClose: () => void;
 }) {
   const host = useHost();
+  const online = LibraryOnline();
   const c = colors();
   const type = textFaces();
   const fonts = Fonts();
@@ -73,7 +75,7 @@ export function AddSkillDialog(props: {
 
   async function look(): Promise<void> {
     const text = where().trim();
-    if (text === "" || busy()) return;
+    if (!online() || text === "" || busy()) return;
     looking.set(true);
     failure.set(undefined);
     try {
@@ -92,7 +94,8 @@ export function AddSkillDialog(props: {
 
   async function add(): Promise<void> {
     const probe = found();
-    if (busy() || probe === undefined || chosen().length === 0) return;
+    if (!online() || busy() || probe === undefined || chosen().length === 0)
+      return;
     adding.set(true);
     failure.set(undefined);
     try {
@@ -141,7 +144,7 @@ export function AddSkillDialog(props: {
         }
         tone="primary"
         busy={adding()}
-        disabled={chosen().length === 0}
+        disabled={!online() || chosen().length === 0}
         onPress={() => void add()}
       />
     </View>
@@ -166,7 +169,7 @@ export function AddSkillDialog(props: {
               onSubmit={() => void look()}
               style={{ ...field(), flex: 1, minWidth: 0 }}
             />
-            <If when={host.can("places.list")}>
+            <If when={online() && host.can("places.list")}>
               <IconIconButton
                 icon="folder"
                 label={uiText("apChooseFolder")}
@@ -178,10 +181,15 @@ export function AddSkillDialog(props: {
               label={uiText("libraryFind")}
               tone="primary"
               busy={looking()}
-              disabled={where().trim() === "" || adding()}
+              disabled={!online() || where().trim() === "" || adding()}
               onPress={() => void look()}
             />
           </View>
+          <If when={!online()}>
+            <Label variant="small" tone="muted">
+              {uiText("reviewOffline")}
+            </Label>
+          </If>
           <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
           <If when={found()}>
             {(probe) => (

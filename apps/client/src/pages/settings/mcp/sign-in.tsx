@@ -1,8 +1,9 @@
+import { holdHostWhile } from "../host-switch";
 import type { McpServerView } from "@yuki/client-contracts";
 import { effect, openUrl, signal, untracked, View } from "nsh";
 import { Fonts, monoFontFamily, row, Screen } from "../../../components/theme";
 import { space } from "../../../components/tokens";
-import { showToast } from "../../../components/toast";
+import { useLibraryEffects } from "../library/controller";
 import { uiText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { useHost } from "../../../services/host";
@@ -19,6 +20,7 @@ const GRACE_MS = 4_000;
  */
 export function SignInBox(props: { id: string }) {
   const host = useHost();
+  const { notify, current, online } = useLibraryEffects();
   const layout = Screen();
   const fonts = Fonts();
   const server = () =>
@@ -28,6 +30,7 @@ export function SignInBox(props: { id: string }) {
   const callback = signal("");
   const busy = signal(false);
   const confirming = signal(false);
+  holdHostWhile(() => callback().trim() !== "");
   let since = Date.now();
 
   // The browser came back, or the host stopped waiting.
@@ -54,11 +57,12 @@ export function SignInBox(props: { id: string }) {
     busy.set(true);
     try {
       const started = await host.call("mcp", "login", { id });
+      if (!current()) return;
       since = Date.now();
       waiting.set(true);
       openUrl(started.authorizationUrl);
     } catch (error) {
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
     } finally {
       busy.set(false);
     }
@@ -67,13 +71,13 @@ export function SignInBox(props: { id: string }) {
   async function finish(): Promise<void> {
     const id = server()?.id;
     const text = callback().trim();
-    if (id === undefined || text === "" || busy()) return;
+    if (id === undefined || !online() || text === "" || busy()) return;
     busy.set(true);
     try {
       await host.call("mcp", "completeLogin", { id, callback: text });
       reset();
     } catch (error) {
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
     } finally {
       busy.set(false);
     }
@@ -86,7 +90,7 @@ export function SignInBox(props: { id: string }) {
     try {
       await host.call("mcp", "logout", { id });
     } catch (error) {
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
     }
   }
 
@@ -111,7 +115,7 @@ export function SignInBox(props: { id: string }) {
             <If when={waiting()}>
               <>
                 <Label variant="small" tone="muted">
-                  {uiText("mcpWaitingHint")}
+                  {uiText(online() ? "mcpWaitingHint" : "reviewOffline")}
                 </Label>
                 <If when={pasting()}>
                   <Field
@@ -129,6 +133,7 @@ export function SignInBox(props: { id: string }) {
                       pasting() ? "finishSignIn" : "mcpPasteInstead",
                     )}
                     busy={busy()}
+                    disabled={!online()}
                     onPress={() =>
                       pasting() ? void finish() : pasting.set(true)
                     }

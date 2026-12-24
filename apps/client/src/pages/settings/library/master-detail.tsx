@@ -88,7 +88,7 @@ export function LibraryMasterDetail(props: {
   onContainerWidth: (width: number) => void;
   title: string;
   count?: number | undefined;
-  /** Optional host picker shown in the phone list header. */
+  /** Edit target in the list pane or phone header. */
   picker?: JSX.Element | undefined;
   /** Actions on the right of the list column's title row (Discover, New, Add). */
   listActions?: JSX.Element | undefined;
@@ -157,7 +157,7 @@ export function LibraryMasterDetail(props: {
           <Header
             title={props.title}
             layout={props.layout}
-            onBack={props.onBack}
+            onBack={props.layout === "phone" ? props.onBack : undefined}
             backIconSize={icon.md}
           >
             {props.picker}
@@ -172,6 +172,7 @@ export function LibraryMasterDetail(props: {
             flexShrink: 0,
           }}
         >
+          <If when={props.split}>{props.picker}</If>
           <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
             <View
               style={{

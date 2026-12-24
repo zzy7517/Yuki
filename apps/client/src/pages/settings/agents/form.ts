@@ -179,7 +179,12 @@ export function createAgentForm(props: AgentEditorProps) {
         (!props.memory || runtime() === "claude" || runtime() === "codex") &&
         canLeadHere(runtime())
       : !!name().trim() && canLeadHere(runtime())) &&
-    machineId() !== null;
+    machineId() !== null &&
+    (!creating ||
+      runtimeOnly ||
+      machines().some(
+        (item) => item.id === machineId() && item.status === "online",
+      ));
   follow(() => "machines");
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
   // host keeps one and puts its program there), connected or not: the row says which it is, and
@@ -190,6 +195,7 @@ export function createAgentForm(props: AgentEditorProps) {
   const machines = () =>
     host
       .list<MachineView>("machines")
+      .filter((item) => item.status !== "pending")
       .filter((item) =>
         item.kind === "ssh"
           ? host.can("sshHosts.connect")

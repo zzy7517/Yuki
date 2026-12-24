@@ -44,34 +44,40 @@ async function openLogs(
   const app = await openSettings(options);
   if (width < 600) {
     await app.press(zh ? "label:返回" : "label:Back");
-    await app.waitFor(zh ? "label:日志" : "label:Logs");
+    await app.waitFor(zh ? "label:SSH 日志" : "label:SSH logs");
   }
-  await app.press(zh ? "label:日志" : "label:Logs");
+  await app.press(zh ? "label:SSH 日志" : "label:SSH logs");
   await app.waitFor(
     zh
       ? "text:主机为每台 SSH 主机保留的连接和远端程序日志"
       : "text:Connection and remote program logs kept by the host for each SSH host",
   );
+  if (app.shows(zh ? "label:选择 SSH 主机" : "label:Choose SSH host")) {
+    expect(count(app, "sshHosts.details")).toBe(0);
+    await app.press(zh ? "label:选择 SSH 主机" : "label:Choose SSH host");
+    expect(app.shows("label:All hosts")).toBe(false);
+    await app.press("label:lab");
+  }
   return app;
 }
 
 test("Logs section follows host capability gating", async () => {
   const supported = await openSettings();
-  expect(supported.shows("label:Logs")).toBe(true);
+  expect(supported.shows("label:SSH logs")).toBe(true);
   supported.dispose();
 
   const phase2 = await openSettings({
     urlScheme: "yuki://fixture/phase2",
     ready: "text:Not tested",
   });
-  expect(phase2.shows("label:Logs")).toBe(false);
+  expect(phase2.shows("label:SSH logs")).toBe(false);
   phase2.dispose();
 
   const plain = await openSettings({
     urlScheme: "yuki://fixture/plain",
     ready: "text:studio",
   });
-  expect(plain.shows("label:Logs")).toBe(false);
+  expect(plain.shows("label:SSH logs")).toBe(false);
   plain.dispose();
 
   // Settings opened on Logs against an unsupported host falls back to the first available section.
@@ -79,7 +85,7 @@ test("Logs section follows host capability gating", async () => {
     urlScheme: "yuki://fixture/plain-initial-logs",
     ready: "text:Agents",
   });
-  expect(fallback.shows("label:Logs")).toBe(false);
+  expect(fallback.shows("label:SSH logs")).toBe(false);
   expect(fallback.shows("text:No SSH hosts yet")).toBe(false);
   fallback.dispose();
 
@@ -214,7 +220,7 @@ for (const width of [1440, 834, 390]) {
     await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
     if (width < 600) {
       await app.press("label:Back");
-      await app.waitFor("label:Logs");
+      await app.waitFor("label:SSH logs");
     }
     app.dispose();
   });
@@ -225,7 +231,7 @@ test("Logs renders complete Chinese copy", async () => {
   await app.waitFor("label:复制日志");
   const shown = app.texts().join("\n");
   for (const text of [
-    "日志",
+    "SSH 日志",
     "主机为每台 SSH 主机保留的连接和远端程序日志",
     "刷新日志",
     "主机",
@@ -236,5 +242,35 @@ test("Logs renders complete Chinese copy", async () => {
   await app.waitFor("label:vault");
   await app.press("label:vault");
   await app.waitFor("text:vault 日志");
+  app.dispose();
+});
+
+test("a single SSH connection shows its log without a picker", async () => {
+  const app = await openLogs({ urlScheme: "yuki://fixture/single" });
+  await app.waitFor("label:Copy log");
+  expect(app.shows("label:Choose SSH host")).toBe(false);
+  expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
+  app.dispose();
+});
+
+test("same-name logs use the SSH connection ID, independent of the last machine filter", async () => {
+  const app = await openSettings({
+    urlScheme: "yuki://fixture/combined-same-name",
+  });
+  await app.press("label:Usage");
+  await app.press("label:View hosts");
+  await app.press("label:studio");
+  await app.press("label:SSH logs");
+  expect(count(app, "sshHosts.details")).toBe(0);
+  await app.press("label:Choose SSH host");
+  await app.press("label:lab >> nth=1");
+  await app.waitFor("text:/ssh-keygen -R vault/");
+  expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
+  await app.press("label:Usage");
+  await app.waitFor("label:View hosts >> text:studio");
+  await app.press("label:SSH logs");
+  await app.waitUntil(() => count(app, "sshHosts.details") === 2);
+  expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
+  expect(count(app, "sshHosts.connect")).toBe(0);
   app.dispose();
 });

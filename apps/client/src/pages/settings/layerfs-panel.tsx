@@ -1,3 +1,4 @@
+import { holdHostWhile } from "./host-switch";
 import type {
   LayerAction,
   LayerChatResult,
@@ -56,6 +57,7 @@ export function LayerPanel(props: {
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const asking = signal(false);
+  holdHostWhile(() => asking() || busy() === "install" || busy() === "disable");
   const askFailure = signal("");
   const choices = signal<{ id: string; name: string }[]>([]);
   const workerFor = signal("");

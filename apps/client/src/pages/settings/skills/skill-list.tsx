@@ -1,7 +1,9 @@
+import { holdHostWhile } from "../host-switch";
 import {
   createLibrarySelection,
   createPendingReconciler,
   sameStringSet,
+  useLibraryEffects,
 } from "../library/controller";
 import type {
   AgentRuntimeInfo,
@@ -15,7 +17,6 @@ import type { Layout } from "../../../components";
 import { computed, effect, signal, untracked, View } from "nsh";
 import { grow, row } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
-import { showToast } from "../../../components/toast";
 import { control, space } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { runtimeName } from "../../../services/machine-refusal";
@@ -105,6 +106,7 @@ export function SkillSettings(props: {
   onBack: () => void;
 }) {
   const host = useHost();
+  const { notify } = useLibraryEffects();
   const text = useText();
   follow(() => "skills");
   follow(() => "agents");
@@ -134,12 +136,12 @@ export function SkillSettings(props: {
   const primaryId = () =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
-  const edited = () => skills().find((one) => one.id === editing());
 
   const pendingAgents = createPendingReconciler<SkillView, readonly string[]>(
     skills,
     (now, want) => sameStringSet(want, now.agents),
   );
+  holdHostWhile(() => !!editing() || making() || adding());
   const tickedOf = (one: SkillView): readonly string[] =>
     pendingAgents.get(one.id) ?? one.agents;
 
@@ -193,7 +195,7 @@ export function SkillSettings(props: {
   const canWrite = () => host.can("skills.setAgents");
 
   const say = (problem: unknown): void =>
-    showToast({ title: skillFailure(problem).text });
+    notify({ title: skillFailure(problem).text });
 
   async function checkAll(): Promise<void> {
     if (looking() || updating()) return;
@@ -392,7 +394,7 @@ export function SkillSettings(props: {
     target: ChipAgent,
     kind: "native" | "shared" | "diff",
   ): void => {
-    showToast({
+    notify({
       title: uiText(
         kind === "shared"
           ? "librarySharedCannotRemove"
@@ -433,7 +435,7 @@ export function SkillSettings(props: {
         }
       }
       if (updated > 0) {
-        showToast({
+        notify({
           title: uiText(on ? "libraryBatchShared" : "libraryBatchUnshared", {
             count: updated,
             runtime: target.name,
@@ -471,7 +473,7 @@ export function SkillSettings(props: {
       })
       .then(
         (result) => {
-          for (const miss of result.failed) showToast({ title: miss.why });
+          for (const miss of result.failed) notify({ title: miss.why });
           if (result.skills[0]) {
             selectedId.set(result.skills[0].id);
             detailMode.set("item");
@@ -940,10 +942,10 @@ export function SkillSettings(props: {
           onClose={() => making.set(false)}
         />
       </If>
-      <If when={edited()}>
-        {(one) => (
+      <If when={editing()}>
+        {(id) => (
           <SkillEditor
-            skillId={one().id}
+            skillId={id()}
             phone={phone()}
             onSaved={() => previewRevision.set(previewRevision() + 1)}
             onClose={() => editing.set(undefined)}

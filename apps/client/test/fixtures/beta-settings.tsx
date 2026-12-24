@@ -196,7 +196,8 @@ const boxSsh: SshHostView = {
 
 function Fixture() {
   const url = UrlScheme.url() ?? "yuki://fixture/multi";
-  const single = url.includes("single");
+  let single = url.includes("single");
+  const full = url.includes("full");
   const noBeta = url.includes("no-beta");
   const layerOnly = url.includes("layer-only");
   const rustOnly = url.includes("rust-only");
@@ -206,6 +207,7 @@ function Fixture() {
     : "Beta";
 
   const host = createHost();
+  host.everConnected.set(true);
   const calls = signal<string[]>([]);
   const layerState: Record<string, LayerStatus> = {
     "m-local": "installable",
@@ -222,7 +224,24 @@ function Fixture() {
   let releaseSlow: (() => void) | undefined;
 
   const ops: string[] = [
-    ...(single ? [] : ["sshHosts.add", "sshHosts.details", "sshHosts.connect"]),
+    ...(single && !url.includes("with-ssh")
+      ? []
+      : ["sshHosts.add", "sshHosts.details", "sshHosts.connect"]),
+    ...(full
+      ? [
+          "agents.resolveRuntime",
+          "agents.update",
+          "agents.library",
+          "plugins.setEnabled",
+          "conversations.setMemory",
+          "conversations.testMemory",
+          "channels.add",
+          "relay.configure",
+          "tasks.list",
+          "workspaces.setSettings",
+          "upgrade.check",
+        ]
+      : []),
     ...(!noBeta && !rustOnly
       ? ["layerfs.status", "layerfs.install", "layerfs.disable"]
       : []),
@@ -245,12 +264,14 @@ function Fixture() {
       ops,
       targets: {
         ...prev.targets,
+        mcp: { version: 1, revisions: {}, sections: { list: [] } },
+        skills: { version: 1, revisions: {}, sections: { list: [] } },
         machines: {
           version: 1,
           revisions: {},
           sections: {
             list: single
-              ? [localMachine]
+              ? [localMachine, { ...devMachine, status: "pending" }]
               : [localMachine, devMachine, boxMachine],
           },
         },
@@ -283,6 +304,8 @@ function Fixture() {
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
     const data = (args ?? {}) as Record<string, unknown>;
+    if (target === "agents" && action === "library")
+      return { sequence: 1, sections: { list: [] } } as T;
     if (target === "sshHosts" && action === "details") {
       const match = [devSsh, boxSsh].find((item) => item.id === data.hostId);
       return { host: match ?? devSsh, log: "" } as T;
@@ -361,6 +384,23 @@ function Fixture() {
             onTask={noop}
             onClose={noop}
           />
+          <If when={url.includes("dynamic") || slowRust}>
+            <View style={{ flexDirection: "row" }}>
+              <Button
+                label="Toggle machines"
+                onPress={() => {
+                  single = !single;
+                  sync();
+                }}
+              />
+              <Button
+                label="Change service"
+                onPress={() =>
+                  host.address.set({ origin: "http://second.invalid" })
+                }
+              />
+            </View>
+          </If>
           <Button
             testID="release-slow"
             label="Release slow"
