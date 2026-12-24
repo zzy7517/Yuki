@@ -209,6 +209,14 @@ test("pixel office tracks the executor, separates tasks on one runtime and opens
   await app.waitFor("id:pixel-task-t-191");
   expect(app.shows("id:pixel-runtime-t-184-claude")).toBe(true);
   expect(app.shows("id:pixel-runtime-t-191-claude")).toBe(true);
+  expect(app.shows("id:pixel-unbranded-t-193")).toBe(true);
+  const logo = app.layout("id:pixel-runtime-t-191-claude")!;
+  const shirt = app.layout("text:191")!;
+  const desk = app.layout("id:pixel-desk-t-191")!;
+  expect(logo.y + logo.height).toBeLessThanOrEqual(shirt.y);
+  expect(shirt.y - (logo.y + logo.height)).toBeLessThan(12);
+  expect(shirt.y + shirt.height).toBeLessThanOrEqual(desk.y);
+  expect(desk.width).toBeGreaterThan(logo.width);
   expect(app.shows("text:191")).toBe(true);
   expect(app.shows("text:184")).toBe(true);
   expect(app.shows("id:pixel-hand-t-184")).toBe(true);
@@ -274,6 +282,9 @@ test("pixel office preserves two distinct seats and search on a narrow dark phon
   expect(first.y).toBe(second.y);
   expect(first.x + first.width).toBeLessThanOrEqual(second.x);
   expect(second.x + second.width).toBeLessThanOrEqual(320);
+  const desk = app.layout("id:pixel-desk-t-182")!;
+  expect(desk.x).toBeGreaterThanOrEqual(first.x);
+  expect(desk.x + desk.width).toBeLessThanOrEqual(second.x);
   await app.type("label:搜索任务", "#191");
   await app.waitFor("id:pixel-task-t-191");
   expect(app.shows("id:pixel-task-t-182")).toBe(false);
