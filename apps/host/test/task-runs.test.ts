@@ -4809,6 +4809,93 @@ describe("the host's tools", () => {
     }
   });
 
+  it("a direct draft_task child finishes its running turn after the parent is done", async () => {
+    const release = latch();
+    const ada = model(
+      async (turn, tools) => {
+        await served(tools).call("draft_task", {
+          title: "Implement",
+          goal: "Implement the plan.",
+          acceptance: "Tests pass.",
+        });
+        await finishes("Plan sent.")(turn, tools);
+      },
+      async (turn, tools) => {
+        await holdsUntil(turn, release);
+        await finishes("Implemented.")(turn, tools);
+      },
+    );
+    const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
+    try {
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const parent = await task({ title: "Plan" });
+      await page(world, parent.id);
+      await runIs(world, parent.id, "completed");
+      const above = await taskIs(world, parent.id, "in_review");
+      const child = await page(world, above.children![0]!.taskId);
+      expect(child.parentId).toBe(parent.id);
+      const run = await runIs(world, child.id, "running");
+      await world.call("tasks", "update", {
+        taskId: parent.id,
+        status: "done",
+      });
+      await taskIs(world, parent.id, "done");
+      release.open();
+      expect((await runIs(world, child.id, "completed")).id).toBe(run.id);
+      await taskIs(world, child.id, "in_review");
+      expect(heldTask(world, parent.id)?.status).toBe("done");
+    } finally {
+      release.open();
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("recovers legacy Worker proposals only from the original execution chat, respecting explicit detach", async () => {
+    const { world, project, agent, conversation, task } = await yard({
+      runtimes: [claude(model(finishes("Ready.")).turn)],
+    });
+    try {
+      const parent = await task({ title: "Investigate" });
+      const detail = await page(world, parent.id);
+      await runIs(world, parent.id, "completed");
+      const store = new TaskStore(world.host.store);
+      const legacy = store.create({
+        title: "Follow-up",
+        status: "backlog",
+        projectId: project.id,
+        createdByAgent: agent.id,
+        conversationId: detail.executionConversationId!,
+      });
+      expect(legacy.parentId).toBeNull();
+      expect(legacy.originTaskId).toBe(parent.id);
+      const user = { kind: "user", agentId: null } as const;
+      store.update(legacy.id, { conversationId: conversation.id }, user);
+      expect(store.get(legacy.id)?.originTaskId).toBe(parent.id);
+      const other = store.create({
+        title: "Regular chat",
+        status: "backlog",
+        projectId: project.id,
+        createdByAgent: agent.id,
+        conversationId: conversation.id,
+      });
+      store.update(
+        other.id,
+        { conversationId: detail.executionConversationId! },
+        user,
+      );
+      expect(store.get(other.id)?.originTaskId).toBeUndefined();
+      store.record(legacy.id, "parent", user, {
+        data: {
+          from: { id: parent.id, number: parent.number, title: parent.title },
+          to: null,
+        },
+      });
+      expect(store.get(legacy.id)?.originTaskId).toBeUndefined();
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("drafts work for the board, and makes a task of it only when the user confirms", async () => {
     const drafted: { text: string; refused: boolean }[] = [];
     const ada = model(async (turn, tools) => {
@@ -4872,7 +4959,10 @@ describe("the host's tools", () => {
         { conversationId: conversation.id, messageId: drafts[0]!.id },
       );
       expect(confirmed.task.title).toBe("Wave");
-      expect(confirmed.task.parentId).toBeNull();
+      expect(confirmed.task.parentId).toBe(first.id);
+      expect(
+        boardOf(world).find((item) => item.id === first.id)?.runsWithChildren,
+      ).toBe(true);
       expect(confirmed.task.createdBy).toEqual({
         kind: "agent",
         agentId: agent.id,
@@ -5768,7 +5858,7 @@ describe("the host's tools", () => {
       // The chat's agent does not limit who the work is for: a name, another case, a subtask.
       for (const drafted of said) expect(drafted.refused).toBe(false);
       expect(said[2]).toEqual({
-        text: 'Drafted "For a member" for the user to confirm, for Bob.',
+        text: 'Drafted "For a member" for the user to confirm, for Bob. It is a subtask of #1.',
         refused: false,
       });
 

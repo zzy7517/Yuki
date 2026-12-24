@@ -3,7 +3,7 @@
  * - What belongs to a conversation's task cards is left out with the cards (`cards.ts`): the draft
  *   an agent proposes is written and decided in `drafts.ts`, which this board's `make` is called
  *   from once the user confirms it (`madeBy`), and the refreshing of the cards in the same write as
- *   the change. A Worker that delegates with create_subtask retains its own executor, while
+ *   the change. A Worker that delegates via either proposal tool retains its own executor, while
  *   manual plans take their status from their subtasks.
  * - A comment may carry files (`attachments.ts`), which it claims in the same write that records
  *   it.
@@ -303,6 +303,7 @@ const viewOf = (
     ...(task.modelOverride ? { modelOverride: task.modelOverride } : {}),
     conversationId: task.conversationId,
     originConversationId: task.originConversationId,
+    ...(task.originTaskId ? { originTaskId: task.originTaskId } : {}),
     // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
     // opening each one.
     projectId: task.projectId,
@@ -682,7 +683,7 @@ export class TaskBoard {
       madeBy?: string | undefined;
       /** Host-only installation target. Never read from tasks.create. */
       layerMachineId?: string;
-      /** A Worker called create_subtask on its own task. Never set from user-supplied edits. */
+      /** A Worker proposed a child of its own task. Never set from user-supplied edits. */
       delegated?: boolean | undefined;
     },
     actor: TaskActor,

@@ -176,6 +176,7 @@ interface TaskRow extends Row {
   model_override: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
+  origin_task_id: string | null;
   origin_conversation_id: string | null;
   created_at: number;
   updated_at: number;
@@ -358,6 +359,7 @@ const recordOf = (
   ...(row.model_override ? { modelOverride: row.model_override } : {}),
   worktreePath: row.worktree_path,
   worktreeBranch: row.worktree_branch,
+  ...(row.origin_task_id ? { originTaskId: row.origin_task_id } : {}),
   originConversationId: row.origin_conversation_id,
   runId: row.run_id ?? null,
   runStatus: (row.run_status as TaskRunStatus | null) ?? null,
@@ -429,6 +431,14 @@ const activityOf = (
  */
 const SELECT_TASK = `
   SELECT t.*,
+         -- Old Worker proposals only recorded the execution chat. Never reattach
+         -- a task the user has explicitly detached, or infer from a relinked chat.
+         CASE WHEN t.parent_id IS NULL AND t.created_by_agent IS NOT NULL THEN
+           (SELECT c.task_id FROM conversation c
+             WHERE c.id = t.origin_conversation_id AND c.task_id IS NOT NULL
+               AND c.deleted_at IS NULL AND c.task_id <> t.id
+               AND NOT EXISTS (SELECT 1 FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'parent'))
+         END AS origin_task_id,
          (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
          (SELECT r.id FROM task_run r

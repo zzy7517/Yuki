@@ -661,11 +661,11 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
           goal: "Draft subtask in beta-repo.",
           acceptance: "Subtask passes.",
         });
-        toolResults.draftTop = await tools.call("draft_task", {
-          title: "Backend standalone task",
+        toolResults.draftFollowUp = await tools.call("draft_task", {
+          title: "Backend follow-up task",
           project: projBId,
           assignee: "Lin",
-          goal: "Standalone work in beta-repo.",
+          goal: "Follow-up work in beta-repo.",
           acceptance: "Tests pass.",
         });
         await tools.call("finish_task", { summary: "Drafted both." });
@@ -751,7 +751,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const parentDraftPage = await followTask(world, parentDraft.id);
       await waitRun(world, parentDraft.id, "completed");
       expect(toolResults.draftSub?.refused).toBe(false);
-      expect(toolResults.draftTop?.refused).toBe(false);
+      expect(toolResults.draftFollowUp?.refused).toBe(false);
 
       const execChatId = parentDraftPage.executionConversationId!;
       await world.follow(`conversations.${execChatId}`);
@@ -767,11 +767,12 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         assignee: lin.id,
       });
       expect(drafts[1]!.data).toMatchObject({
-        title: "Backend standalone task",
+        title: "Backend follow-up task",
         projectId: projB.id,
         assignee: lin.id,
+        parentId: parentDraft.id,
+        delegated: true,
       });
-      expect(drafts[1]!.data.parentId).toBeUndefined();
 
       const confirmedSub = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
@@ -786,18 +787,24 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       await followTask(world, confirmedSub.task.id);
       await waitRun(world, confirmedSub.task.id, "completed");
 
-      const confirmedTop = await world.call<TaskResults["confirmDraft"]>(
+      // The parent can be accepted even while a delegated draft is outstanding.
+      await world.call("tasks", "update", {
+        taskId: parentDraft.id,
+        status: "done",
+      });
+      const confirmedFollowUp = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
         { conversationId: execChatId, messageId: drafts[1]!.id },
       );
-      expect(confirmedTop.task).toMatchObject({
-        parentId: null,
+      expect(confirmedFollowUp.task).toMatchObject({
+        parentId: parentDraft.id,
         projectId: projB.id,
         assigneeAgentId: lin.id,
       });
-      await followTask(world, confirmedTop.task.id);
-      await waitRun(world, confirmedTop.task.id, "completed");
+      await followTask(world, confirmedFollowUp.task.id);
+      await waitRun(world, confirmedFollowUp.task.id, "completed");
+      expect(taskDetail(world, parentDraft.id)?.status).toBe("done");
     } finally {
       await world.stop();
     }

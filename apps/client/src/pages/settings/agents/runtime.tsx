@@ -23,7 +23,7 @@ import {
 import { SearchField } from "../../../ui";
 import { createRovingFocus } from "../../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../../services/agent-machine";
-import { signal, View } from "nsh";
+import { type JSX, signal, View } from "nsh";
 import {
   avatar,
   control,
@@ -178,7 +178,12 @@ export function RuntimeButton(props: PickerProps) {
   );
 }
 
-export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
+export function RuntimePicker(
+  props: PickerProps & {
+    onClose: () => void;
+    beforeChoices?: () => JSX.Element;
+  },
+) {
   const host = useHost();
   const c = colors();
   const text = useText();
@@ -188,7 +193,8 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
   );
   const query = signal("");
   const select = (id: string) => {
-    if (!props.disabled) props.onSelect(id);
+    if (props.disabled) return;
+    props.onSelect(id);
     props.onClose();
   };
   const initial = () => {
@@ -244,6 +250,7 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
           onClose={props.onClose}
         >
           <View style={{ padding: space[12], gap: space[8], flexShrink: 1 }}>
+            {props.beforeChoices?.()}
             <SearchField
               autoFocus={!props.phone}
               label={localizedText(

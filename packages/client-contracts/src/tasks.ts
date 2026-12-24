@@ -254,6 +254,8 @@ export interface BoardTaskView {
   modelOverride?: string;
   /** Original proposal chat, unchanged by relinking. Older boards only send conversationId. */
   originConversationId?: string | null;
+  /** Legacy Worker proposal made in this task’s execution chat. Navigation only. */
+  originTaskId?: string;
   /** The conversation it is discussed in, if linked. */
   conversationId: string | null;
   /**

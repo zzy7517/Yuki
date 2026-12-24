@@ -1875,7 +1875,8 @@ test("new free chats offer both choices before creation and keep switching avail
   await app.waitUntil(() => !app.shows("label:Choose runtime and model"));
   expect(called(app, "call:conversations.create ")).toBe(false);
   expect(selected(app, side + "label:Leader")).toBe(true);
-  await app.press(side + "label:Free chats");
+  // Escape restores the originating popover, ready to try a different location.
+  await app.waitFor("id:free-chats-popover");
   await app.waitFor("id:free-chats-new");
   await app.press("id:free-chats-new");
   await app.waitFor("label:Choose runtime and model");

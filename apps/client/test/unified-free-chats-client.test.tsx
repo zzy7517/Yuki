@@ -189,3 +189,51 @@ test("CommandPalette jumps to task free chats by #N and Settings Archive display
   await app.waitFor("text:已归档的排查会话");
   expect(app.texts().join(" ")).toContain("#102 旧任务");
 });
+
+test("task mode keeps cross-project children under a completed parent, including backlog and native agents", async () => {
+  const app = await openAt();
+  await app.waitFor("text:Leader ready.");
+  await app.press("label:Add related");
+  const side = "id:desktop-sidebar >> ";
+  await app.press(side + "role:tab[任务]");
+  await app.waitFor("id:project-task-t331 >> text:hahaha · 已完成");
+  expect(app.shows("id:project-task-t101 >> text:Setsuna")).toBe(true);
+  expect(app.shows("id:project-task-t346 >> text:#346 切会话")).toBe(true);
+  expect(app.shows("id:project-task-chat-task-chat-1")).toBe(false);
+  expect(app.shows(side + "text:架构讨论")).toBe(false);
+  await app.press(side + "text:全部项目");
+  await app.press("role:menuitemradio[Setsuna]");
+  await app.waitFor("id:project-task-t331 >> text:hahaha · 已完成");
+  expect(app.shows("id:project-task-t346")).toBe(true);
+  await app.press("id:project-task-subagent-t101-child-explore-1");
+  await app.waitFor("id:center-subagent-timeline");
+  await app.press("label:收起 #331");
+  await app.waitUntil(() => !app.shows("id:project-task-t101"));
+  await app.press("label:Complete 101");
+  expect(app.shows("id:project-task-t346")).toBe(false);
+  await app.press(side + "label:全部展开");
+  await app.waitFor("id:project-task-t346");
+  await app.press(side + "role:tab[经典]");
+  expect(app.shows("id:center-subagent-timeline")).toBe(true);
+  await app.waitFor(side + "text:架构讨论");
+  app.dispose();
+});
+
+test("the free chat picker can change workspace before choosing the agent", async () => {
+  const app = await openAt();
+  await app.waitFor("text:Leader ready.");
+  await app.press("id:free-chats-trigger");
+  await app.press("id:free-chats-new");
+  await app.waitFor("text:无项目");
+  await app.press("text:无项目");
+  await app.waitFor("role:menuitemradio[Setsuna]");
+  await app.press("role:menuitemradio[Setsuna]");
+  await app.waitFor("text:本机 · ~/setsuna");
+  expect(callsText(app)).not.toContain("conversations.openProjectChat");
+  await app.press("label:Ben");
+  await app.waitFor("text:和 Ben 聊天");
+  expect(callsText(app)).toContain(
+    'conversations.openProjectChat {"projectId":"p1","agentId":"ben","draft":true}',
+  );
+  app.dispose();
+});

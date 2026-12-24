@@ -17,7 +17,7 @@
  * - The tools that write do so only for a run that is going of its own will. One that was stopped
  *   (its task made done, cancelled or archived; its agent deleted) is in its last turn for a
  *   moment yet, and what the model says in it is not written.
- * - `draft_task` and `create_subtask` are here: an executor proposes work that leaves the task,
+ * - `draft_task` and `create_subtask` both propose a child of the current task,
  *   and the user confirms it (`drafts.ts`, `tasks.confirmDraft`). The user's
  *   `tasks.createTasksDirectly` setting is the one exception, and it is the user's: what they would
  *   confirm, the board makes at once (`proposals.ts`). The tools of a session that is an agent in a
@@ -198,7 +198,6 @@ interface TaskToolDeps extends TaskReadingDeps {
   proposalConversation: (
     taskId: string,
     agentId: string,
-    subtask: boolean,
     projectId?: string,
   ) => string;
 }
@@ -1182,31 +1181,31 @@ function runTools(
     });
 
   /**
-   * A tool that proposes work: `draft_task` for work that leaves this task, `create_subtask` for
-   * work delegated while this task continues. What it leaves is a draft the user confirms, and the board
+   * Both Worker tools delegate under the current task, even across projects. What it leaves is a draft the user confirms, and the board
    * then makes the task as theirs in the proposer's name (`tasks/index.ts`, `drafts.ts`); with
    * `tasks.createTasksDirectly` on, the user has said to skip that step, and the task is made at
    * once (`proposals.ts`). The row it writes is a write like the others': only a run that is
    * going leaves one (`requireGoing`).
    */
-  const proposal = (subtask: boolean): HostTool => ({
-    name: subtask ? "create_subtask" : "draft_task",
-    description: subtask
-      ? `Delegate part of this task to another Worker in this project or another active project ` +
-        `(pass \`project\` from list_projects, including projects on another SSH host). Keep ` +
-        `working on your own part and use get_task to read their report when needed. Your status ` +
-        `is independent. This creates a draft for the user to confirm. Give a self-contained ` +
-        `goal and acceptance criteria. When the user has turned drafts off in the settings, it ` +
-        `is the subtask itself at once. ${ARCHIVED_RULE}`
-      : `Work that leaves this task and comes back to the board: a change to make, a build or a ` +
-        `run to do, anything the user should accept as a result. Pass \`project\` from ` +
-        `list_projects to target another active project (including on another SSH host). It is a ` +
-        `draft on the conversation's timeline, for the user to confirm, edit or discard, unless ` +
-        `the user has turned drafts off in the settings, and then it is the task itself at once. ` +
-        `Hand it to another agent with \`assignee\` or choose a \`runtime\` on the target ` +
-        `project's machine (see list_host_runtimes / list_agents). What stays here: reading, looking ` +
-        `things up, explaining. Write the goal and the acceptance for a reader who knows nothing ` +
-        `else. ${ARCHIVED_RULE}`,
+  const proposal = (name: "draft_task" | "create_subtask"): HostTool => ({
+    name,
+    description:
+      name === "create_subtask"
+        ? `Delegate part of this task to another Worker in this project or another active project ` +
+          `(pass \`project\` from list_projects, including projects on another SSH host). Keep ` +
+          `working on your own part and use get_task to read their report when needed. Your status ` +
+          `is independent. This creates a draft for the user to confirm. Give a self-contained ` +
+          `goal and acceptance criteria. When the user has turned drafts off in the settings, it ` +
+          `is the subtask itself at once. ${ARCHIVED_RULE}`
+        : `Propose a subtask on the board under this task, with independent status: a change to make, a build or a ` +
+          `run to do, anything the user should accept as a result. Pass \`project\` from ` +
+          `list_projects to target another active project (including on another SSH host). It is a ` +
+          `draft on the conversation's timeline, for the user to confirm, edit or discard, unless ` +
+          `the user has turned drafts off in the settings, and then it is the task itself at once. ` +
+          `Hand it to another agent with \`assignee\` or choose a \`runtime\` on the target ` +
+          `project's machine (see list_host_runtimes / list_agents). What stays here: reading, looking ` +
+          `things up, explaining. Write the goal and the acceptance for a reader who knows nothing ` +
+          `else. ${ARCHIVED_RULE}`,
     inputSchema: schema(
       {
         title: {
@@ -1274,7 +1273,7 @@ function runTools(
           throw new Error(`no project is ${askedProject}`);
         const crossProject =
           targetProject !== undefined && targetProject.id !== source.projectId;
-        if (subtask && crossProject) {
+        if (crossProject) {
           let depth = 0;
           let current: TaskRecord | undefined = source;
           const seen = new Set<string>([source.id]);
@@ -1325,7 +1324,6 @@ function runTools(
         const conversationId = deps.proposalConversation(
           who.taskId,
           assignee?.id ?? who.agentId,
-          subtask,
           explicitProjectId,
         );
         rejectWorkspaceArg(input);
@@ -1351,7 +1349,7 @@ function runTools(
         requireNoDuplicate({
           board,
           title,
-          parentId: subtask ? who.taskId : null,
+          parentId: who.taskId,
           conversationId,
           ...(explicitProjectId === undefined
             ? {}
@@ -1370,7 +1368,8 @@ function runTools(
             ? {}
             : { projectId: explicitProjectId }),
           ...(base === undefined || base === "" ? {} : { base }),
-          ...(subtask ? { parentId: who.taskId, delegated: true } : {}),
+          parentId: who.taskId,
+          delegated: true,
         };
         // A draft for the user, or, with the setting on, the task itself (`proposals.ts`).
         const written = await deps.proposals.write({
@@ -1392,7 +1391,7 @@ function runTools(
             written,
             title,
             executor: assignee?.name ?? nameOf(who.agentId),
-            ...(subtask ? { subtaskOf: taskOf(who.taskId) } : {}),
+            subtaskOf: taskOf(who.taskId),
           }) + (archived?.after() ?? "")
         );
       } catch (error) {
@@ -1540,8 +1539,8 @@ function runTools(
     askLeader,
     update,
     comment,
-    proposal(false),
-    proposal(true),
+    proposal("draft_task"),
+    proposal("create_subtask"),
     ask,
     finish,
     ...sessionArtifactTools(deps, {
