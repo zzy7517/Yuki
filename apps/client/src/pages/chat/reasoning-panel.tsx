@@ -5,6 +5,7 @@ import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui/disclosure";
 import { ThinkingShimmer } from "../../ui/thinking-shimmer";
+import { ChatActive } from "./chat-view-memory";
 import { ProcessStep, ProcessWindow } from "./process-step";
 import { processFailureCount, processSummary } from "./run/tool-line";
 
@@ -30,6 +31,7 @@ export function ReasoningPanel(props: {
   sendNowBusy?: () => boolean;
 }) {
   const c = colors();
+  const chatActive = ChatActive();
   const failures = computed(() => processFailureCount(props.steps()));
   const title = computed(() =>
     processSummary(props.steps(), {
@@ -75,7 +77,7 @@ export function ReasoningPanel(props: {
             >
               <ThinkingShimmer
                 text={title()}
-                active={props.live()}
+                active={props.live() && chatActive()}
                 lines={1}
                 style={{ flexShrink: 1 }}
               />

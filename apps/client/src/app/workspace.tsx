@@ -88,6 +88,16 @@ import { TabletRail } from "../navigation/tablet-rail";
 import { Attention } from "../services/attention";
 import { inboxTrail } from "../services/inbox-trail";
 import { Conversation } from "../pages/chat/conversation";
+import {
+  activateKeepAliveSlot,
+  ChatActive,
+  EMPTY_KEEP_ALIVE_POOL,
+  evictKeepAliveSlot,
+  keepAliveLimitFor,
+  pruneKeepAliveSlots,
+  resizeKeepAlivePool,
+  type KeepAlivePoolState,
+} from "../pages/chat/chat-view-memory";
 import { GlobalLeaderHome } from "../pages/chat/global-leader-home";
 import { ConversationEmpty } from "../pages/chat/conversation-empty";
 import { Pending } from "../pages/chat/pending";
@@ -853,12 +863,32 @@ export function Workspace(props: {
   const previous: string[] = [];
   /** The main chats whose page-draft was handed over in this run: asked of the storage once each. */
   const handed = new Set<string>();
+  const keepAlive = signal<KeepAlivePoolState>(
+    start.conversation && !isPendingMainChat(start.conversation)
+      ? activateKeepAliveSlot(
+          EMPTY_KEEP_ALIVE_POOL,
+          start.conversation,
+          keepAliveLimitFor(props.layout),
+        )
+      : EMPTY_KEEP_ALIVE_POOL,
+  );
+  const keptChats = computed(() => keepAlive().slots);
+  let keepAliveOrigin = untracked(() => hostIdentity(host.address()));
   // A restored page still takes workspace shortcuts. Only an explicit chat
   // selection asks for the keyboard in an empty composer.
   let selectedChat = "";
+  let instantChatSwap = false;
   function open(id: string, write = false) {
     selectedChat = write ? id : "";
     const reselect = page() === "chat" && !task() && conversation() === id;
+    const alreadyKept =
+      page() === "chat" && !task() && untracked(keepAlive).slots.includes(id);
+    instantChatSwap = alreadyKept && conversation() !== id;
+    if (id) {
+      keepAlive.update((pool) =>
+        activateKeepAliveSlot(pool, id, keepAliveLimitFor(props.layout)),
+      );
+    }
     openingContact++;
     leaveTasks();
     settings.set(undefined);
@@ -869,13 +899,20 @@ export function Workspace(props: {
     conversation.set(id);
     showConversation(true);
     link("chat", id);
-    if (write && reselect && props.layout === "desktop") areas.focusComposer();
+    if (write && (reselect || alreadyKept) && props.layout === "desktop") {
+      if (reselect) areas.focusComposer();
+      else queueMicrotask(() => areas.focusComposer());
+    }
   }
   function back() {
     const origin = hostIdentity(host.address());
-    const abandoningDraft = isUnsavedConversationDraft(origin, conversation());
+    const leavingId = conversation();
+    const abandoningDraft = isUnsavedConversationDraft(origin, leavingId);
     showConversation(false);
-    if (abandoningDraft) conversation.set("");
+    if (abandoningDraft) {
+      keepAlive.update((pool) => evictKeepAliveSlot(pool, leavingId));
+      conversation.set("");
+    }
     link("chat");
   }
   /** The section Settings goes back off the page under it with. */
@@ -931,13 +968,15 @@ export function Workspace(props: {
   ) => createAgent(machineId, onCreated, true);
   const toProjectSettings = (id: string) => manage({ id, n: Date.now() });
   function leaveUnavailableChat() {
+    const unavailable = activeId();
+    keepAlive.update((pool) => evictKeepAliveSlot(pool, unavailable));
     const next = host
       .conversations()
       .find(
         (item) =>
           item.kind === "group" &&
           !item.archived &&
-          item.id !== activeId() &&
+          item.id !== unavailable &&
           !host.state().missing[`conversations.${item.id}`],
       );
     if (!phone() && next) {
@@ -950,6 +989,7 @@ export function Workspace(props: {
   }
   /** A group archived from the sidebar: if it was open, the one opened before it, else the empty page. */
   function leaveArchived(id: string) {
+    keepAlive.update((pool) => evictKeepAliveSlot(pool, id));
     if (conversation() !== id) return;
     const live = (other: string) =>
       host
@@ -977,6 +1017,20 @@ export function Workspace(props: {
       : activeId();
   const conversationVisible = () =>
     Boolean(shownChat()) && (!phone() || mobileOpen() || chatPush.leaving());
+  effect(() => {
+    const origin = hostIdentity(host.address());
+    if (origin !== keepAliveOrigin) {
+      keepAliveOrigin = origin;
+      keepAlive.set(EMPTY_KEEP_ALIVE_POOL);
+    }
+    const limit = keepAliveLimitFor(layout());
+    const shown = shownChat();
+    if (conversationVisible() && shown) {
+      keepAlive.update((pool) => activateKeepAliveSlot(pool, shown, limit));
+    } else {
+      keepAlive.update((pool) => resizeKeepAlivePool(pool, limit, activeId()));
+    }
+  });
   effect(() => {
     if (
       !checkedSetup &&
@@ -1017,6 +1071,18 @@ export function Workspace(props: {
     const from = hostIdentity(host.address());
     if (from && host.state().targets.conversations) {
       for (const item of all) clearAcceptedConversationDraft(from, item.id);
+      const missing = host.state().missing;
+      const projects = host.projects();
+      keepAlive.update((pool) =>
+        pruneKeepAliveSlots(
+          pool,
+          (slotId) =>
+            !missing[`conversations.${slotId}`] &&
+            (all.some((item) => item.id === slotId) ||
+              isKnownConversationDraft(from, slotId) ||
+              projects.some((item) => item.mainConversationId === slotId)),
+        ),
+      );
     }
     if (host.state().targets.projects && host.state().targets.conversations) {
       for (const project of host.projects()) {
@@ -1135,39 +1201,64 @@ export function Workspace(props: {
         </If>
       }
     >
-      <Each of={[shownChat()]}>
-        {(id) => (
-          <Conversation
-            id={id()}
-            focusComposer={
-              props.layout === "desktop" &&
-              selectedChat === id() &&
-              !task() &&
-              !settings()
-            }
-            onReadDraft={() => mobileOpen.set(true)}
-            captain={false}
-            layout={props.layout}
-            onExpandList={listHidden() ? toggleList : undefined}
-            attachExpandList={attachListToggle}
-            onPending={() => navigate("pending")}
-            onTask={openTask}
-            onOpenTasksOverview={
-              features.tasks() ? () => navigate("tasks") : undefined
-            }
-            onTaskPage={page() === "chat" ? openChatTask : undefined}
-            onAccessLost={leaveUnavailableChat}
-            onRelatedTask={openRelatedTask}
-            contentWidth={conversationWidth()}
-            alignComposer={narrowChat()}
-            rail={props.chatRail}
-            taskId={task()}
-            onCloseTask={closeTask}
-            phoneStatus={inlineStatus() ? status : undefined}
-            onBack={phone() && page() === "chat" ? back : undefined}
-            onManageProject={toProjectSettings}
-          />
-        )}
+      <Each of={keptChats()} key={(id) => id}>
+        {(id) => {
+          const slotActive = computed(
+            () =>
+              conversationVisible() &&
+              shownChat() === id() &&
+              page() === "chat" &&
+              !settings(),
+          );
+          return (
+            <ChatActive.Provider value={slotActive}>
+              <View
+                testID={`chat-slot-${id()}`}
+                accessibilityElementsHidden={!slotActive()}
+                importantForAccessibility={
+                  slotActive() ? "auto" : "no-hide-descendants"
+                }
+                style={{
+                  ...grow,
+                  minHeight: 0,
+                  display: slotActive() ? "flex" : "none",
+                }}
+              >
+                <Conversation
+                  id={id()}
+                  active={slotActive()}
+                  focusComposer={
+                    props.layout === "desktop" &&
+                    selectedChat === id() &&
+                    slotActive() &&
+                    !task()
+                  }
+                  onReadDraft={() => mobileOpen.set(true)}
+                  captain={false}
+                  layout={props.layout}
+                  onExpandList={listHidden() ? toggleList : undefined}
+                  attachExpandList={attachListToggle}
+                  onPending={() => navigate("pending")}
+                  onTask={openTask}
+                  onOpenTasksOverview={
+                    features.tasks() ? () => navigate("tasks") : undefined
+                  }
+                  onTaskPage={page() === "chat" ? openChatTask : undefined}
+                  onAccessLost={leaveUnavailableChat}
+                  onRelatedTask={openRelatedTask}
+                  contentWidth={conversationWidth()}
+                  alignComposer={narrowChat()}
+                  rail={props.chatRail}
+                  taskId={task()}
+                  onCloseTask={closeTask}
+                  phoneStatus={inlineStatus() ? status : undefined}
+                  onBack={phone() && page() === "chat" ? back : undefined}
+                  onManageProject={toProjectSettings}
+                />
+              </View>
+            </ChatActive.Provider>
+          );
+        }}
       </Each>
     </If>
   );
@@ -1189,7 +1280,16 @@ export function Workspace(props: {
     />
   );
   // Keep navigation reactive without re-creating the whole workspace and its subscriptions.
-  effect(() => swapIn(`${page()}|${conversation()}|${task()}`));
+  // Switching between already kept-alive chats swaps instantaneously without a pane fade flash.
+  effect(() => {
+    const target = `${page()}|${conversation()}|${task()}`;
+    if (instantChatSwap) {
+      instantChatSwap = false;
+      swappedFor = target;
+      return;
+    }
+    swapIn(target);
+  });
   const workspace = () => {
     layout();
     return (
