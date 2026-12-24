@@ -334,6 +334,17 @@ describe("Ack-gated ScreencastController", () => {
     expect(viewerAFrames.at(-1)?.dataBase64).toBe("CRISP_SETTLE_FRAME");
     expect(viewerAFrames.at(-1)?.quality).toBe(85);
 
+    // Chrome rejects a second start on an active screencast.
+    expect(
+      server.calls
+        .filter(
+          (c) =>
+            c.method === "Page.startScreencast" ||
+            c.method === "Page.stopScreencast",
+        )
+        .map((c) => c.params?.quality ?? "stop"),
+    ).toEqual([85, "stop", 55, "stop", 85]);
+
     // Detaching all viewers stops screencast
     await sc.detachViewer("viewer-a");
     expect(sc.stats().running).toBe(true);
@@ -346,6 +357,53 @@ describe("Ack-gated ScreencastController", () => {
     sc.dispose();
     session.dispose();
     conn.close();
+  });
+
+  it("falls back to CSS resolution only when even minimum quality exceeds the frame budget", async () => {
+    const server = new FakeCdpServer();
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "retina");
+    const sc = new ScreencastController(session, {
+      maxFrameBytes: 16,
+      minQuality: 35,
+      highQuality: 35,
+    });
+    const frames: ScreencastFrame[] = [];
+    try {
+      await sc.attachViewer("viewer", {
+        viewport: { width: 800, height: 600, dpr: 2 },
+        onFrame: (frame) => frames.push(frame),
+      });
+      server.emitEvent(
+        "Page.screencastFrame",
+        { data: "A".repeat(32), sessionId: 1 },
+        "retina",
+      );
+      await vi.waitFor(() =>
+        expect(
+          server.calls.findLast(
+            (call) => call.method === "Page.startScreencast",
+          )?.params,
+        ).toMatchObject({ maxWidth: 800, maxHeight: 600 }),
+      );
+      server.emitEvent(
+        "Page.screencastFrame",
+        { data: "ok", sessionId: 2 },
+        "retina",
+      );
+      expect(frames).toMatchObject([
+        { dataBase64: "ok", width: 800, height: 600 },
+      ]);
+      await sc.updateViewport("viewer", { width: 640, height: 480, dpr: 2 });
+      expect(
+        server.calls.findLast((call) => call.method === "Page.startScreencast")
+          ?.params,
+      ).toMatchObject({ maxWidth: 1280, maxHeight: 960 });
+    } finally {
+      sc.dispose();
+      session.dispose();
+      conn.close();
+    }
   });
 
   it("cancels stale #onSettled screenshot when motion resumes mid-flight and isolates throwing viewers", async () => {

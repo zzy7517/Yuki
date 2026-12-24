@@ -398,8 +398,15 @@ export const taskWorkspaceMessages = {
     "Block agent reads and actions while entering passwords or 2FA",
     "输入密码或验证码时阻止 Agent 读取与操作",
   ],
-  browserConsoleErrors: ["{{count}} console errors", "{{count}} 个控制台错误"],
-  browserConsoleErrorSingle: ["1 console error", "1 个控制台错误"],
+  browserConsoleErrors: ["{{count}} page errors", "{{count}} 个网页错误"],
+  browserConsoleErrorSingle: ["1 page error", "1 个网页错误"],
+  browserConsoleView: ["View page errors", "查看网页错误"],
+  browserConsoleTitle: [
+    "Recent console errors in this tab",
+    "此标签页最近的控制台错误",
+  ],
+  browserConsoleLoading: ["Loading errors…", "正在读取错误…"],
+  browserConsoleEmpty: ["No errors available", "暂无可查看的错误"],
   browserUnsupported: [
     "This host does not support embedded browser",
     "当前主机不支持内嵌浏览器",

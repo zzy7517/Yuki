@@ -158,6 +158,9 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
     ),
   );
 
+  expect(sent(app)).toContain(
+    "browserNavigate:url:http://localhost:3000/app | player:focus",
+  );
   // Back button becomes enabled and sends back navigation.
   await app.press("id:browser-back");
   await app.waitUntil(() =>
@@ -169,8 +172,13 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   await app.waitFor("id:browser-agent-status");
   await app.waitFor("id:browser-console-errors");
   expect(app.texts().join(" ")).toContain("Worker 操作中");
-  expect(app.texts().join(" ")).toContain("3 个控制台错误");
+  expect(app.texts().join(" ")).toContain("3 个网页错误");
   expect(app.texts().join(" ")).toContain("Yuki Repo");
+
+  await app.press("id:browser-console-errors");
+  await app.waitFor("text:Permissions policy violation");
+  expect(app.texts().join(" ")).toContain("https://static.test/page.js");
+  await app.keyboard.press("escape");
 
   // Takeover -> Human control; toggle secretTaint -> Private input active; Release -> back to idle.
   await app.press("id:browser-control-toggle");
@@ -178,12 +186,14 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
     sent(app).includes("taskWorkspace.browserControl:takeover"),
   );
   await app.waitFor("id:browser-human-status");
+  expect(sent(app)).toContain("browserControl:takeover | player:focus");
 
   await app.press("id:browser-secret-toggle");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.browserControl:secretTaint:true"),
   );
   await app.waitFor("id:browser-secret-status");
+  expect(app.shows("id:browser-console-errors")).toBe(false);
   expect(app.texts().join(" ")).toContain("登录隐私保护中");
 
   await app.press("id:browser-control-toggle");

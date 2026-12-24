@@ -911,6 +911,29 @@ describe("Multi-client viewing, disconnect survival, HITL state machine, and gua
     expect(a3.browser.viewerCount).toBe(1);
   });
 
+  it("keeps hover passive and takes control on the first click from idle", async () => {
+    const h = createHarness();
+    cleanups.push(h.cleanup);
+    const { browser } = await h.browsers.open("task-a", undefined, {
+      url: "https://example.com",
+    });
+    const pointer = (action: "move" | "down" | "up") =>
+      h.browsers.input("task-a", undefined, browser.browserId, {
+        kind: "mouse",
+        action,
+        x: 10,
+        y: 20,
+        button: action === "move" ? "none" : "left",
+      });
+    const control = async () =>
+      (await h.browsers.list("task-a", undefined)).browsers[0]?.control;
+    await pointer("move");
+    expect(await control()).toBe("idle");
+    await pointer("down");
+    await pointer("up");
+    expect(await control()).toBe("human");
+  });
+
   it("enforces human takeover and secretTaint arbitration with strict BrowserTabState invariants", async () => {
     const h = createHarness();
     cleanups.push(h.cleanup);

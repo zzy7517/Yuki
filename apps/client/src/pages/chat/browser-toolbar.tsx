@@ -12,7 +12,7 @@ import {
   type BrowserProfileView,
   type BrowserTabState,
 } from "@yuki/client-contracts";
-import { openUrl, View } from "nsh";
+import { openUrl, View, type InputRef } from "nsh";
 import {
   Button,
   colors,
@@ -69,6 +69,9 @@ export function BrowserToolbar(props: {
   nodeLabel: string;
   mode: BrowserBackendMode;
   profile: BrowserProfileView;
+  addressRef: (ref: InputRef) => void;
+  canViewConsole: () => boolean;
+  onViewConsole: () => void;
   addressDraft: () => string;
   addressError: () => string;
   canNavigate: () => boolean;
@@ -88,6 +91,12 @@ export function BrowserToolbar(props: {
   onNewProfile: () => void;
 }) {
   const c = colors();
+  const errorLabel = () =>
+    props.tabState().consoleErrorCount === 1
+      ? uiText("browserConsoleErrorSingle")
+      : uiText("browserConsoleErrors", {
+          count: props.tabState().consoleErrorCount,
+        });
   const isHumanControlled = () => {
     const ctrl = props.tabState().control;
     return ctrl === "human" || ctrl === "secretTaint";
@@ -172,6 +181,7 @@ export function BrowserToolbar(props: {
           style={{ flex: 1, minWidth: addressMinWidth }}
         >
           <Field
+            inputRef={props.addressRef}
             compact
             label={uiText("browserAddressLabel")}
             placeholder={uiText("browserAddressPlaceholder")}
@@ -355,20 +365,30 @@ export function BrowserToolbar(props: {
               label={uiText("browserControlHuman")}
             />
           </If>
-          <If when={props.tabState().consoleErrorCount > 0}>
-            <Badge
-              testID="browser-console-errors"
-              tone="red"
-              icon="warning"
-              size="caption"
-              label={
-                props.tabState().consoleErrorCount === 1
-                  ? uiText("browserConsoleErrorSingle")
-                  : uiText("browserConsoleErrors", {
-                      count: props.tabState().consoleErrorCount,
-                    })
+          <If
+            when={
+              !props.tabState().secretTaint &&
+              props.tabState().consoleErrorCount > 0
+            }
+          >
+            <If
+              when={props.canViewConsole()}
+              else={
+                <Badge tone="warning" size="caption" label={errorLabel()} />
               }
-            />
+            >
+              <View
+                testID="browser-console-errors"
+                role="button"
+                accessibilityLabel={errorLabel()}
+                tooltip={hint(uiText("browserConsoleView"), c)}
+                focusVisibleStyle={focusRing(c())}
+                onPress={props.onViewConsole}
+                style={{ cursor: "pointer" }}
+              >
+                <Badge tone="warning" size="caption" label={errorLabel()} />
+              </View>
+            </If>
           </If>
         </View>
 

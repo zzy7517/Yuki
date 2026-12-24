@@ -4,12 +4,13 @@
  */
 import type {
   AttachmentView,
+  BrowserConsoleEntry,
   BrowserViewport,
   WorkspaceBrowserDialogEvent,
   WorkspaceBrowserDownloadEvent,
   WorkspaceBrowserSelectPopupEvent,
 } from "@yuki/client-contracts";
-import { View } from "nsh";
+import { cleanup, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -18,6 +19,7 @@ import {
   Icon,
   Label,
   row,
+  Screen,
   SmoothScroll,
 } from "../../components";
 import { canHover } from "../../components/menu";
@@ -31,8 +33,10 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { Modal, Selectable } from "../../ui";
 import {
   browserEndedText,
+  browserProblem,
   formatBrowserDownloadSize,
   type BrowserEnded,
 } from "./browser-session";
@@ -42,6 +46,60 @@ const selectPopupMinWidth = 180;
 const selectPopupMaxWidth = 320;
 const selectPopupMaxHeight = 240;
 const endedCardMaxWidth = 360;
+
+export function BrowserConsoleDialog(props: {
+  load: () => Promise<{ entries: readonly BrowserConsoleEntry[] }>;
+  onClose: () => void;
+}) {
+  const layout = Screen();
+  const entries = signal<readonly BrowserConsoleEntry[]>([]);
+  const status = signal(uiText("browserConsoleLoading"));
+  let closed = false;
+  cleanup(() => {
+    closed = true;
+  });
+  void props
+    .load()
+    .then((result) => {
+      if (closed) return;
+      entries.set([...result.entries].reverse());
+      status.set(result.entries.length ? "" : uiText("browserConsoleEmpty"));
+    })
+    .catch((error: unknown) => {
+      if (!closed) status.set(browserProblem(error));
+    });
+  return (
+    <Modal
+      title={uiText("browserConsoleTitle")}
+      phone={layout() === "phone"}
+      onClose={props.onClose}
+    >
+      <SmoothScroll style={{ flexShrink: 1, minHeight: 0 }}>
+        <Selectable style={{ gap: space[12], padding: space[16] }}>
+          <If when={status()}>
+            <Label variant="small" tone="muted">
+              {status()}
+            </Label>
+          </If>
+          <Each of={entries()}>
+            {(entry) => (
+              <View style={{ gap: space[4] }}>
+                <Label variant="small">{entry().text}</Label>
+                <If when={entry().url}>
+                  {(url) => (
+                    <Label variant="caption" tone="muted">
+                      {url()}
+                    </Label>
+                  )}
+                </If>
+              </View>
+            )}
+          </Each>
+        </Selectable>
+      </SmoothScroll>
+    </Modal>
+  );
+}
 
 export function BrowserDialogBar(props: {
   dialog: WorkspaceBrowserDialogEvent;

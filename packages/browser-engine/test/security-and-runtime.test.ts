@@ -373,6 +373,14 @@ describe("Chromium discovery, launch args, and doctor diagnostics", () => {
       },
     });
     expect(args).toContain("--headless=new");
+    expect(args).toContain("--force-device-scale-factor=2");
+    expect(
+      buildManagedLaunchArgs({
+        userDataDir: "/tmp/yuki",
+        platform: "darwin",
+        headless: false,
+      }),
+    ).not.toContain("--force-device-scale-factor=2");
     expect(args).toContain("--remote-debugging-port=0");
     expect(args).toContain("--remote-debugging-address=127.0.0.1");
     expect(args).toContain("--disable-background-timer-throttling");

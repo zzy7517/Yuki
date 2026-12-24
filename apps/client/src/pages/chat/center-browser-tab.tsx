@@ -41,6 +41,7 @@ import {
   View,
   WebView,
   type WebViewRef,
+  type InputRef,
 } from "nsh";
 import { colors, grow, Label } from "../../components";
 import { EmptyState } from "../../components/empty-state";
@@ -51,6 +52,7 @@ import { follow, useHost } from "../../services/host";
 import { logProblem } from "../../services/problem-text";
 import { FieldDialog } from "../../ui";
 import {
+  BrowserConsoleDialog,
   BrowserDialogBar,
   BrowserDownloadBar,
   BrowserEndedOverlay,
@@ -121,6 +123,7 @@ export function CenterBrowserTabView(props: {
   const ended = signal<BrowserEnded | undefined>(undefined);
   const reopening = signal(false);
   const controlling = signal(false);
+  const consoleOpen = signal(false);
   const navigating = signal(false);
   const hasFrame = signal(false);
   const playerReady = signal(false);
@@ -147,6 +150,7 @@ export function CenterBrowserTabView(props: {
     rememberBrowserProfile(props.tab.profile.name);
   }
 
+  let addressInput: InputRef | undefined;
   let webView: WebViewRef | undefined;
   let playerHandle:
     | { postMessage: (raw: string) => void; dispose: () => void }
@@ -183,6 +187,11 @@ export function CenterBrowserTabView(props: {
       const cur = untracked(() => props.controller.browserState(props.tab.id));
       if (!cur || sec.updatedAt > cur.updatedAt) applyState(sec);
     }
+  });
+
+  effect(() => {
+    if (!props.active() || ended() || tabState().secretTaint)
+      consoleOpen.set(false);
   });
 
   const viewOnline = () => !host.disconnected() && !host.paused();
@@ -235,6 +244,13 @@ export function CenterBrowserTabView(props: {
     }
     webView?.postMessage(raw);
   };
+
+  function focusPlayer() {
+    if (disposed || !props.active() || !playerReady()) return;
+    if (addressFocused()) addressInput?.blur();
+    webView?.focus();
+    postToPlayer({ kind: "focus" });
+  }
 
   function syncPlayerTheme() {
     if (!untracked(playerReady)) return;
@@ -471,7 +487,10 @@ export function CenterBrowserTabView(props: {
         untracked(() => detach(false));
       }
       attachedWire = currentWire;
-      untracked(() => attach());
+      untracked(() => {
+        attach();
+        if (!addressFocused()) focusPlayer();
+      });
     } else if (!wantStream && wasWantingStream) {
       attachedWire = undefined;
       untracked(() => detach(isOnline));
@@ -554,6 +573,7 @@ export function CenterBrowserTabView(props: {
     }
     addressDraft.set(normalized);
     void sendNavigation({ kind: "url", url: normalized });
+    focusPlayer();
   }
 
   async function sendControl(action: BrowserControlAction) {
@@ -566,6 +586,7 @@ export function CenterBrowserTabView(props: {
         action,
       });
       if (!disposed) applyState(reply.state);
+      if (action.kind !== "release") focusPlayer();
     } catch (error) {
       logProblem(error);
       props.controller.banner.set(browserProblem(error));
@@ -614,6 +635,8 @@ export function CenterBrowserTabView(props: {
         }
       } catch (error) {
         logProblem(error);
+        if (!disposed && (event.kind !== "mouse" || event.action === "down"))
+          props.controller.banner.set(browserProblem(error));
       }
     });
     inputQueue = queued.catch(() => {});
@@ -673,6 +696,12 @@ export function CenterBrowserTabView(props: {
         if (currentViewerId) attach(viewport);
       }
     } else if (message.kind === "input") {
+      const release =
+        (message.event.kind === "key" || message.event.kind === "mouse") &&
+        message.event.action === "up";
+      if (!release && (!props.active() || !currentViewerId)) return;
+      if (message.event.kind === "mouse" && message.event.action === "down")
+        focusPlayer();
       void sendInput(message.event);
     }
   }
@@ -768,6 +797,15 @@ export function CenterBrowserTabView(props: {
               nodeLabel={props.tab.nodeLabel}
               mode={props.tab.mode}
               profile={props.tab.profile}
+              addressRef={(ref) => {
+                addressInput = ref;
+              }}
+              canViewConsole={() =>
+                streamOnline() &&
+                !ended() &&
+                host.can("taskWorkspace.browserConsole")
+              }
+              onViewConsole={() => consoleOpen.set(true)}
               addressDraft={addressDraft}
               addressError={addressError}
               canNavigate={canNavigate}
@@ -975,6 +1013,18 @@ export function CenterBrowserTabView(props: {
             }}
           />
         )}
+      </If>
+
+      <If when={consoleOpen()}>
+        <BrowserConsoleDialog
+          load={() =>
+            host.call("taskWorkspace", "browserConsole", {
+              ...props.tab.target,
+              browserId,
+            })
+          }
+          onClose={() => consoleOpen.set(false)}
+        />
       </If>
 
       <If when={newProfileOpen()}>

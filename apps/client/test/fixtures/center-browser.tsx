@@ -199,6 +199,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
           "taskWorkspace.browserNavigate",
           "taskWorkspace.browserInput",
           "taskWorkspace.browserControl",
+          "taskWorkspace.browserConsole",
         ]),
   ];
 
@@ -351,6 +352,18 @@ function Fixture(props: { scenario: BrowserScenario }) {
         canGoForward: nav.kind === "back",
       });
       return { state: next };
+    }
+    if (action === "browserConsole") {
+      return {
+        entries: [
+          {
+            level: "error",
+            text: "Permissions policy violation",
+            url: "https://static.test/page.js",
+            timestamp: 1,
+          },
+        ],
+      };
     }
     if (action === "browserControl") {
       const browserId = String(args.browserId);
@@ -515,6 +528,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
             const parsed = JSON.parse(raw) as {
               message?: { kind?: string; seq?: number };
             };
+            if (parsed.message?.kind === "focus") record("player:focus");
             if (
               parsed.message?.kind === "frame" &&
               typeof parsed.message.seq === "number"

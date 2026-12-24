@@ -378,6 +378,7 @@ export const BROWSER_WORKSPACE_ACTIONS = [
   "browserNavigate",
   "browserInput",
   "browserControl",
+  "browserConsole",
 ] as const;
 
 export const BROWSER_HOST_ACTIONS = [

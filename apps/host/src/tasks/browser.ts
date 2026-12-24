@@ -751,7 +751,10 @@ export class TaskBrowsers {
           "That browser tab is no longer open",
         );
       }
-      if (tab.control === "agent" && isActiveHumanTakeoverInput(event)) {
+      if (
+        (tab.control === "idle" || tab.control === "agent") &&
+        isActiveHumanTakeoverInput(event)
+      ) {
         await this.#applyControl(tab, { kind: "takeover" });
       }
       const result = await this.executeCommand(

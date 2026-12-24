@@ -192,6 +192,25 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
       false,
     );
 
+    server.emitEvent(
+      "Log.entryAdded",
+      {
+        entry: {
+          level: "error",
+          text: "Permissions policy violation",
+          url: "https://static.test/page.js",
+        },
+      },
+      "sess-tab",
+    );
+    expect(tab.info().consoleErrorCount).toBe(1);
+    expect(tab.console({ level: "error" })).toMatchObject([
+      {
+        url: "https://static.test/page.js",
+        text: "Permissions policy violation",
+      },
+    ]);
+
     // Navigate & check structured result.effects
     const nav = await tab.navigate("https://next.test/home");
     expect(nav.effects.urlChanged).toBe(true);
@@ -215,6 +234,7 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
     }
     const allLogs = tab.console();
     expect(allLogs).toHaveLength(200);
+    expect(tab.info().consoleErrorCount).toBe(0);
     expect(allLogs.at(-1)?.text).toBe("msg-249");
 
     // Network ring buffer caps at 500 and strips sensitive headers
@@ -284,6 +304,7 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
     await expect(tab.evaluate("1 + 1")).rejects.toSatisfy((error: unknown) =>
       isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
     );
+    expect(tab.info().consoleErrorCount).toBe(0);
     expect(() => tab.console()).toThrow(/secretTaint/u);
     await expect(tab.network({ includeBody: true })).rejects.toSatisfy(
       (error: unknown) => isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
