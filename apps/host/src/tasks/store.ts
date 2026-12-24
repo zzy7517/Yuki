@@ -126,6 +126,8 @@ interface TaskChanges {
    * change has to recognize (`dependency_cancelled`).
    */
   statusReason?: string | undefined;
+  /** Manually pin or unpin this task for priority triage. */
+  pinned?: boolean | undefined;
 }
 
 /** One edge of the graph as stored: `taskId` waits for `dependsOnId`. */
@@ -177,6 +179,7 @@ interface TaskRow extends Row {
   origin_conversation_id: string | null;
   created_at: number;
   updated_at: number;
+  pinned: number;
   archived_at: number | null;
   archived_by: string | null;
   comments: number;
@@ -372,6 +375,7 @@ const recordOf = (
   comments: row.comments,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+  pinned: row.pinned === 1,
   lastActivityAt: row.last_activity_at ?? row.created_at,
   archivedAt: row.archived_at,
   archivedBy: row.archived_by,
@@ -637,7 +641,10 @@ export class TaskStore {
         changes.conversationId === undefined
           ? before.conversationId
           : changes.conversationId,
+      pinned:
+        changes.pinned === undefined ? before.pinned === true : changes.pinned,
     };
+    const pinnedChanged = next.pinned !== (before.pinned === true);
     const entries: [TaskActivityKind, Record<string, unknown>][] = [];
     if (next.title !== before.title)
       entries.push([
@@ -671,17 +678,18 @@ export class TaskStore {
           to: next.conversationId,
         }),
       ]);
-    if (entries.length === 0) return before;
+    if (entries.length === 0 && !pinnedChanged) return before;
     this.#store.transaction(() => {
       this.#store.run(
         `UPDATE task
-            SET title = ?, description = ?, description_attachments = ?, status = ?, conversation_id = ?, updated_at = ?
+            SET title = ?, description = ?, description_attachments = ?, status = ?, conversation_id = ?, pinned = ?, updated_at = ?
           WHERE id = ?`,
         next.title,
         next.description,
         JSON.stringify(next.descriptionAttachments),
         next.status,
         next.conversationId,
+        next.pinned ? 1 : 0,
         Date.now(),
         id,
       );

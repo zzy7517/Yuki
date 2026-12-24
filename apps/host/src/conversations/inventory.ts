@@ -5,7 +5,7 @@ import type {
   RuntimeList,
   SlashList,
 } from "@yuki/client-contracts";
-import { slashCatalog } from "./slash";
+import { slashCatalog, type SlashEntry } from "./slash";
 
 /** Whitelist metadata even for a user-supplied adapter. */
 function project(item: InventoryItem): InventoryItem {
@@ -71,19 +71,27 @@ export async function readList(
 export async function readSlash(
   runtime: Runtime,
   cwd: string,
+  pluginCommands: readonly SlashEntry[] = [],
 ): Promise<SlashList> {
   const found = await runtime.installation?.().catch(() => undefined);
   if (found?.kind !== "available")
-    return { commands: [], status: "unavailable" };
+    return {
+      commands: slashCatalog([], [], pluginCommands),
+      status: pluginCommands.length > 0 ? "partial" : "unavailable",
+    };
   const [commands, skills] = await Promise.all([
     readList(runtime, cwd, "commands", found),
     readList(runtime, cwd, "skills", found),
   ]);
   const lists = [commands, skills];
   const status = lists.every((list) => list.kind === "unsupported")
-    ? "unsupported"
+    ? pluginCommands.length > 0
+      ? "partial"
+      : "unsupported"
     : !lists.some((list) => list.kind === "ok")
-      ? "unavailable"
+      ? pluginCommands.length > 0
+        ? "partial"
+        : "unavailable"
       : lists.some(
             (list) =>
               list.kind === "unavailable" ||
@@ -96,6 +104,7 @@ export async function readSlash(
     commands: slashCatalog(
       commands.kind === "ok" ? commands.items : [],
       skills.kind === "ok" ? skills.items : [],
+      pluginCommands,
     ),
   };
 }

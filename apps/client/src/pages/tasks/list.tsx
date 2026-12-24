@@ -28,6 +28,7 @@ import {
 } from "./facts";
 import { tokens } from "../../usage";
 import { statusName, TaskGlyph, TaskRunLine } from "./status";
+import { TaskTriageBadges } from "./priority-badge";
 import {
   cardUsage,
   UsageLine,
@@ -530,6 +531,13 @@ export function TaskTableRow(props: {
       >
         {props.item.title}
       </Label>
+      <If when={!phone()}>
+        <TaskTriageBadges
+          pinned={props.item.pinned}
+          downstreamBlockCount={props.item.downstreamBlockCount}
+          showNextAction={false}
+        />
+      </If>
       <If when={usageShown() && !phone()}>
         <View
           style={{

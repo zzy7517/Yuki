@@ -530,6 +530,9 @@ describe("the task board", () => {
           comments: 0,
           createdAt: at,
           updatedAt: at,
+          pinned: false,
+          downstreamBlockCount: 0,
+          nextAction: "queued",
         },
       ]);
       expect(await list()).toEqual(listed(world));
@@ -547,6 +550,9 @@ describe("the task board", () => {
           comments: 1,
           createdAt: at,
           updatedAt: at,
+          pinned: false,
+          downstreamBlockCount: 1,
+          nextAction: "in_progress",
           archivedAt: put.archivedAt,
           archivedBy: "user",
         },

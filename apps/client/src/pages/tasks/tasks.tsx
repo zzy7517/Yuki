@@ -36,6 +36,7 @@ import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
 import { Segmented } from "../../ui/tabs";
 import { StatusDot } from "../../components/status-dot";
 import { TaskListSkeleton } from "./skeleton";
+import { PluginActionSlot } from "../../components/plugin-action-slot";
 import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
@@ -522,6 +523,14 @@ export function Tasks(props: {
                   onChange={view.set}
                 />
               </If>
+              <PluginActionSlot
+                slot="tasks.toolbar"
+                compact={phone()}
+                tone="plain"
+                context={() => ({
+                  ...(props.projectId ? { projectId: props.projectId } : {}),
+                })}
+              />
               <Button
                 label={uiText("new")}
                 tone="primary"

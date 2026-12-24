@@ -1,8 +1,22 @@
 import type { HostTool } from "@botiverse/oar/mcp";
 import type {
+  BoardTaskDetail,
+  BoardTaskStatus,
+  BoardTaskView,
   HostPluginCapability,
   HostPluginView,
+  PluginActionContext,
+  PluginActionResult,
+  PluginActionScope,
+  PluginActionSlotId,
+  PluginActionView,
+  WorkspaceChangeView,
+  WorkspaceDiffView,
+  WorkspaceStatusView,
+  WorkspaceView,
 } from "@yuki/client-contracts";
+import type { OpMeta } from "../pipe/types";
+import type { Args } from "../wire";
 
 export type { HostPluginCapability };
 
@@ -62,11 +76,123 @@ export type PromptNoteProvider = (
   query: string,
 ) => Promise<string> | string;
 
+/** Lightweight read-only domain events emitted by the host for subscribed plugins. */
+export type HostPluginDomainEvent =
+  | {
+      readonly kind: "task:status_changed";
+      readonly taskId: string;
+      readonly status: BoardTaskStatus;
+      readonly at: number;
+    }
+  | {
+      readonly kind: "task:updated";
+      readonly taskId: string;
+      readonly change: "created" | "changed" | "removed";
+      readonly at: number;
+    }
+  | {
+      readonly kind: "workspace:changed";
+      readonly taskId?: string;
+      readonly directoryId?: string;
+      readonly at: number;
+    }
+  | {
+      readonly kind: "conversation:message";
+      readonly conversationId: string;
+      readonly messageId: string;
+      readonly at: number;
+    };
+
+export type DomainEventListener = (event: HostPluginDomainEvent) => void;
+
+/** Declarative plugin action registered by an enabled host plugin. */
+export interface PluginActionRegistration {
+  readonly id: string;
+  readonly label: string;
+  readonly labelKey?: string;
+  readonly description?: string;
+  readonly icon?: string;
+  readonly slots: readonly PluginActionSlotId[];
+  /** Host-intercepted slash command name without leading `/` (never passed to Worker CLI). */
+  readonly slash?: string;
+  readonly slashHint?: string;
+  readonly palette?: boolean;
+  readonly compact?: boolean;
+  readonly scopes?: readonly PluginActionScope[];
+  readonly run: (
+    context: PluginActionContext,
+  ) => Promise<PluginActionResult> | PluginActionResult;
+}
+
+export interface PluginProjectDoc {
+  readonly path: string;
+  readonly content: string;
+}
+
+/** Read-only snapshot of a task workspace across local and SSH hosts. */
+export interface PluginWorkspaceSnapshot {
+  readonly taskId: string;
+  readonly taskNumber: number;
+  readonly taskTitle: string;
+  readonly taskStatus: BoardTaskStatus;
+  readonly executorAgentId: string | null;
+  readonly projectId: string | null;
+  readonly directoryId: string;
+  readonly repoPath: string;
+  readonly branch: string | null;
+  readonly baseRef: string;
+  readonly headSha: string;
+  readonly committedSnapshot?: string;
+  readonly changes: readonly WorkspaceChangeView[];
+  readonly status: WorkspaceStatusView;
+  readDiff(path: string, from?: string | null): Promise<WorkspaceDiffView>;
+  readProjectDocs(): Promise<readonly PluginProjectDoc[]>;
+}
+
+/** Controlled read-only workspace and board access exposed to `workspace:read` plugins. */
+export interface PluginWorkspaceService {
+  readSnapshot(input: {
+    taskId: string;
+    directoryId?: string;
+    committed?: string;
+  }): Promise<PluginWorkspaceSnapshot>;
+  resolveTaskId(input: {
+    taskId?: string;
+    conversationId?: string;
+  }): string | undefined;
+  listTasks(): readonly BoardTaskView[];
+  getTask(taskId: string): BoardTaskDetail | undefined;
+  listWorkspaces(): readonly WorkspaceView[];
+}
+
+export interface PluginReviewSessionResult {
+  readonly available: boolean;
+  readonly reviewerLabel: string;
+  readonly reviewerModel: string | null;
+  readonly text?: string;
+  readonly reason?: string;
+}
+
+/** Controlled isolated read-only oneshot session runner exposed to `review:session` plugins. */
+export interface PluginReviewSessionService {
+  runReadOnly(input: {
+    taskId?: string;
+    projectId?: string;
+    preferredAgentId?: string;
+    excludeAgentId?: string;
+    prompt: string;
+    name: string;
+    timeoutMs?: number;
+  }): Promise<PluginReviewSessionResult>;
+}
+
+export type PluginWireOpHandler = (args: Args) => unknown | Promise<unknown>;
+
 /** Scoped API surface handed to a plugin during `activate(ctx)`. */
 export interface HostPluginContext {
   readonly dataDir: string;
   hasCapability(capability: HostPluginCapability): boolean;
-  /** Track any cleanup callback (such as a wire op disposer) for automatic teardown. */
+  /** Track any cleanup callback (such as a timer or db handle) for automatic teardown. */
   track(disposer: () => void): void;
   /** Register per-session MCP tools; requires `mcp:tools`. */
   registerSessionTools(
@@ -75,6 +201,21 @@ export interface HostPluginContext {
   ): () => void;
   /** Register a zero-hop prompt note contributor; requires `prompt:note`. */
   registerPromptNote(provider: PromptNoteProvider): () => void;
+  /** Register a dynamic wire operation on `target.action`; requires `wire:ops`. */
+  registerWireOp(
+    target: string,
+    action: string,
+    handler: PluginWireOpHandler,
+    meta?: OpMeta,
+  ): () => void;
+  /** Register a declarative action (slots + Cmd/Ctrl+K + host-intercepted slash); requires `ui:actions`. */
+  registerAction(action: PluginActionRegistration): () => void;
+  /** Subscribe to lightweight read-only host domain events; requires `events:read`. */
+  onDomainEvent(listener: DomainEventListener): () => void;
+  /** Access controlled read-only local/SSH workspace diffs and board facts; requires `workspace:read`. */
+  readWorkspace(): PluginWorkspaceService;
+  /** Access isolated read-only second-perspective review sessions; requires `review:session`. */
+  reviewSession(): PluginReviewSessionService;
   warn(line: string): void;
 }
 
@@ -87,3 +228,4 @@ export interface HostPlugin {
 
 /** Runtime status of a registered host plugin. */
 export type HostPluginStatus = HostPluginView;
+export type { PluginActionView };

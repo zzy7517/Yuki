@@ -6,7 +6,8 @@
  * nothing else. Wrapping it in a briefing would make the model read it as a
  * sentence. `/clear` and `/new` are this host's: the client starts a new
  * session with them (`conversations.resetContext`), and they are not handed to
- * the runtime.
+ * the runtime. Active host plugin slash commands (such as `/review`, `/explain`,
+ * `/triage`) are likewise host-intercepted and never forwarded to a Worker CLI.
  *
  * A bare `/compact` is the one command OAR also offers as `Session.compact`.
  * The engine calls that when the open session has it, and sends the text
@@ -16,21 +17,50 @@
 const HOST_COMMANDS = new Set(["clear", "new"]);
 const SLASH_NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
 
-function usableSlashName(name: string): boolean {
-  return SLASH_NAME.test(name) && !HOST_COMMANDS.has(name.toLowerCase());
+function usableSlashName(
+  name: string,
+  reserved?: ReadonlySet<string>,
+): boolean {
+  const lowered = name.toLowerCase();
+  return (
+    SLASH_NAME.test(name) &&
+    !HOST_COMMANDS.has(lowered) &&
+    !(reserved?.has(lowered) ?? false)
+  );
 }
 
 /**
  * The prompt to give the runtime, when `text` is one slash command and nothing
- * else. Undefined when it is ordinary talk, more than one line, or `/clear` /
- * `/new`.
+ * else. Undefined when it is ordinary talk, more than one line, `/clear` /
+ * `/new`, or an active host-intercepted plugin slash command.
  */
-export function runtimeSlash(text: string): string | undefined {
+export function runtimeSlash(
+  text: string,
+  reserved?: ReadonlySet<string>,
+): string | undefined {
   const line = text.trim();
   if (line.includes("\n")) return undefined;
   const match = /^\/(\S+)(?:\s+\S.*)?$/u.exec(line);
-  if (match === null || !usableSlashName(match[1]!)) return undefined;
+  if (match === null || !usableSlashName(match[1]!, reserved)) return undefined;
   return line;
+}
+
+/**
+ * Match a host-intercepted plugin slash command (`/<name> [args]`).
+ * Returns undefined when the message is multi-line or not in `pluginSlashes`.
+ */
+export function pluginSlash(
+  text: string,
+  pluginSlashes: ReadonlySet<string>,
+): { name: string; args: string } | undefined {
+  if (pluginSlashes.size === 0) return undefined;
+  const line = text.trim();
+  if (line.includes("\n")) return undefined;
+  const match = /^\/(\S+)(?:\s+([\s\S]*))?$/u.exec(line);
+  if (match === null) return undefined;
+  const name = match[1]!.toLowerCase();
+  if (!pluginSlashes.has(name)) return undefined;
+  return { name, args: match[2]?.trim() ?? "" };
 }
 
 /** `/compact` with no argument: `Session.compact`, not a prompt that happens to start that way. */
@@ -47,9 +77,10 @@ export interface SlashEntry {
 }
 
 /**
- * Slash names a person can type: the runtime's commands, then skills a person may invoke.
- * A skill the runtime marked `userInvocable: false` stays out. A name already offered as a
- * command is not listed twice. Names are stored without a leading slash.
+ * Slash names a person can type: host plugin commands (highest precedence), then the
+ * runtime's commands, then skills a person may invoke. A skill the runtime marked
+ * `userInvocable: false` stays out. A name already offered is not listed twice.
+ * Names are stored without a leading slash.
  */
 export function slashCatalog(
   commands: readonly {
@@ -64,6 +95,7 @@ export function slashCatalog(
     userInvocable?: boolean;
     enabled?: boolean;
   }[],
+  pluginCommands: readonly SlashEntry[] = [],
 ): SlashEntry[] {
   const listed: SlashEntry[] = [];
   const names = new Set<string>();
@@ -83,6 +115,7 @@ export function slashCatalog(
         : { argumentHint: entry.argumentHint }),
     });
   };
+  for (const pluginCommand of pluginCommands) add(pluginCommand);
   for (const command of commands) add(command);
   for (const command of commands)
     for (const alias of command.aliases ?? []) add({ ...command, name: alias });

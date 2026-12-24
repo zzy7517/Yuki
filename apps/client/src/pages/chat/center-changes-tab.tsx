@@ -4,10 +4,32 @@
  * all file cards and diff lines into one virtualized list so large change sets stay responsive.
  */
 import type {
+  DiffExplainLayer,
+  DiffExplainReport,
   WorkspaceChangeView,
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
+import { ActionItem, ActionMenu } from "../../components";
+import { PluginActionSlot } from "../../components/plugin-action-slot";
+import {
+  cachedExplainReport,
+  cachedReviewReport,
+  invokePluginAction,
+  isCodeReviewReport,
+  isDiffExplainReport,
+  isPluginActionActive,
+  rememberExplainReport,
+  rememberReviewReport,
+} from "../../services/plugin-triggers";
+import { CheckControl } from "../../ui/selection-controls";
+import {
+  directoryIdOfTarget,
+  isReviewFindingSelected,
+  resolveReviewTaskAccess,
+  sendFinishingTouch,
+  taskIdOfTarget,
+} from "./workspace-review-bridge";
 import {
   cleanup,
   computed,
@@ -113,10 +135,17 @@ function isBatchTerminalWorkspaceError(error: unknown): boolean {
 type WaterfallRow =
   | {
       key: string;
+      kind: "layer-header";
+      layer: DiffExplainLayer;
+      viewedCount: number;
+    }
+  | {
+      key: string;
       kind: "file-header";
       fileKey: string;
       item: WorkspaceChangeView;
       collapsed: boolean;
+      role?: string;
     }
   | {
       key: string;
@@ -193,6 +222,84 @@ export function CenterChangesTabView(props: {
   const width = signal(0);
   const preferSplit = signal(true);
   const activeFileKey = signal<string | undefined>(undefined);
+  const viewMode = signal<"flat" | "layers">("flat");
+  const loadingExplain = signal(false);
+
+  const taskId = () => taskIdOfTarget(props.tab.target);
+  const directoryId = () => directoryIdOfTarget(props.tab.target);
+  const explainEnabled = () =>
+    taskId() !== undefined &&
+    isPluginActionActive(host, "yuki.diff-explain:run");
+  const explainReport = (): DiffExplainReport | undefined => {
+    const id = taskId();
+    return id && explainEnabled()
+      ? cachedExplainReport(host, id, directoryId())
+      : undefined;
+  };
+  const viewedSet = computed(() => new Set(explainReport()?.viewedFiles ?? []));
+  const selectedReviewCount = computed(() => {
+    const id = taskId();
+    const report = id ? cachedReviewReport(host, id, directoryId()) : undefined;
+    if (!report) return 0;
+    return report.findings.filter(
+      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
+    ).length;
+  });
+  const canFinish = () => {
+    const id = taskId();
+    return id !== undefined && resolveReviewTaskAccess(host, id).writable;
+  };
+
+  async function ensureExplainReport(force = false) {
+    const id = taskId();
+    if (!id || !explainEnabled() || loadingExplain()) return;
+    if (!force && cachedExplainReport(host, id, directoryId())) return;
+    loadingExplain.set(true);
+    try {
+      const result = await invokePluginAction(host, "yuki.diff-explain:run", {
+        taskId: id,
+        ...(directoryId() ? { directoryId: directoryId()! } : {}),
+        ...(snapshot() ? { committed: snapshot()! } : {}),
+        ...(force ? { force: true } : {}),
+      });
+      if (result && isDiffExplainReport(result.data)) {
+        rememberExplainReport(host, result.data);
+      }
+    } finally {
+      loadingExplain.set(false);
+    }
+  }
+
+  async function toggleFileViewed(path: string, nextViewed: boolean) {
+    const report = explainReport();
+    if (!report) return;
+    try {
+      const reply = await host.call<{ viewedFiles: string[] }>(
+        "diffExplain",
+        "setViewed",
+        {
+          taskId: report.taskId,
+          directoryId: report.directoryId,
+          baseRef: report.baseRef,
+          headSha: report.headSha,
+          path,
+          viewed: nextViewed,
+        },
+      );
+      rememberExplainReport(host, {
+        ...report,
+        viewedFiles: reply.viewedFiles,
+      });
+    } catch {
+      // Non-fatal: keep existing viewed state on error.
+    }
+  }
+
+  effect(() => {
+    if (!explainEnabled() && viewMode() === "layers") {
+      viewMode.set("flat");
+    }
+  });
 
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
@@ -746,128 +853,177 @@ export function CenterChangesTabView(props: {
     const currentExpandedFolds = expandedFolds();
     const isSplit = split();
     const committedGroup = isCommitted();
+    const useLayers =
+      viewMode() === "layers" &&
+      explainEnabled() &&
+      (explainReport()?.layers.length ?? 0) > 0;
 
-    for (let fileIndex = 0; fileIndex < currentItems.length; fileIndex++) {
-      const item = currentItems[fileIndex]!;
-      const fileKey = fileKeyOf(item);
-      const isClosed = currentCollapsed.has(fileKey);
-      list.push({
-        key: `header:${fileKey}`,
-        kind: "file-header",
-        fileKey,
-        item,
-        collapsed: isClosed,
+    const orderedBlocks: {
+      layer?: DiffExplainLayer;
+      entries: { item: WorkspaceChangeView; role?: string }[];
+    }[] = [];
+
+    if (useLayers) {
+      const report = explainReport()!;
+      const byPath = new Map(currentItems.map((item) => [item.path, item]));
+      const used = new Set<string>();
+      for (const layer of report.layers) {
+        const entries: { item: WorkspaceChangeView; role?: string }[] = [];
+        for (const f of layer.files) {
+          const matched = byPath.get(f.path);
+          if (!matched || used.has(matched.path)) continue;
+          used.add(matched.path);
+          entries.push({ item: matched, role: f.role });
+        }
+        if (entries.length > 0) orderedBlocks.push({ layer, entries });
+      }
+      const remaining = currentItems
+        .filter((item) => !used.has(item.path))
+        .map((item) => ({ item }));
+      if (remaining.length > 0) orderedBlocks.push({ entries: remaining });
+    } else {
+      orderedBlocks.push({
+        entries: currentItems.map((item) => ({ item })),
       });
+    }
 
-      if (!isClosed) {
-        const view = currentDiffs.get(fileKey);
-        const error = currentErrors.get(fileKey);
-        if (error !== undefined) {
-          list.push({
-            key: `error:${fileKey}`,
-            kind: "file-error",
-            fileKey,
-            item,
-            error,
-          });
-        } else if (!view) {
-          if (currentLoading.has(fileKey) || readingStatus()) {
+    const viewed = viewedSet();
+    let globalIndex = 0;
+    for (const block of orderedBlocks) {
+      if (block.layer) {
+        const viewedCount = block.entries.filter((e) =>
+          viewed.has(e.item.path),
+        ).length;
+        list.push({
+          key: `layer:${block.layer.id}`,
+          kind: "layer-header",
+          layer: block.layer,
+          viewedCount,
+        });
+      }
+      for (const { item, role } of block.entries) {
+        const fileIndex = globalIndex++;
+        const fileKey = fileKeyOf(item);
+        const isClosed = currentCollapsed.has(fileKey);
+        list.push({
+          key: `header:${fileKey}`,
+          kind: "file-header",
+          fileKey,
+          item,
+          collapsed: isClosed,
+          ...(role !== undefined ? { role } : {}),
+        });
+
+        if (!isClosed) {
+          const view = currentDiffs.get(fileKey);
+          const error = currentErrors.get(fileKey);
+          if (error !== undefined) {
             list.push({
-              key: `loading:${fileKey}`,
-              kind: "file-loading",
+              key: `error:${fileKey}`,
+              kind: "file-error",
               fileKey,
+              item,
+              error,
             });
-          }
-        } else {
-          const isDeleted =
-            view.change === "deleted" || item.change === "deleted";
-          if (view.binary) {
-            list.push({
-              key: `notice:${fileKey}:binary`,
-              kind: "file-notice",
-              fileKey,
-              text: uiText("workspaceFileBinary"),
-            });
-          }
-          if (isDeleted) {
-            list.push({
-              key: `notice:${fileKey}:deleted`,
-              kind: "file-notice",
-              fileKey,
-              text: uiText("workspaceDeleted"),
-            });
-          }
-          if (view.truncated) {
-            list.push({
-              key: `notice:${fileKey}:truncated`,
-              kind: "file-notice",
-              fileKey,
-              text: uiText("workspaceDiffTooBig"),
-            });
-          }
-          if (!view.binary) {
-            const drawing = diffDrawingOf(view, isSplit);
-            if (
-              !drawing.count &&
-              !isDeleted &&
-              !view.truncated &&
-              drawing.rows.length === 0
-            ) {
+          } else if (!view) {
+            if (currentLoading.has(fileKey) || readingStatus()) {
               list.push({
-                key: `notice:${fileKey}:empty`,
-                kind: "file-notice",
+                key: `loading:${fileKey}`,
+                kind: "file-loading",
                 fileKey,
-                text: uiText(
-                  committedGroup ? "workspaceMetadata" : "workspaceNoChange",
-                ),
               });
             }
-            for (let i = 0; i < drawing.rows.length; ) {
-              const entry = drawing.rows[i]!;
-              const hidden = isFolded ? drawing.folds.get(i) : undefined;
-              const foldKey = `${fileKey}:fold-${entry.key}`;
-              if (hidden && !currentExpandedFolds.has(foldKey)) {
+          } else {
+            const isDeleted =
+              view.change === "deleted" || item.change === "deleted";
+            if (view.binary) {
+              list.push({
+                key: `notice:${fileKey}:binary`,
+                kind: "file-notice",
+                fileKey,
+                text: uiText("workspaceFileBinary"),
+              });
+            }
+            if (isDeleted) {
+              list.push({
+                key: `notice:${fileKey}:deleted`,
+                kind: "file-notice",
+                fileKey,
+                text: uiText("workspaceDeleted"),
+              });
+            }
+            if (view.truncated) {
+              list.push({
+                key: `notice:${fileKey}:truncated`,
+                kind: "file-notice",
+                fileKey,
+                text: uiText("workspaceDiffTooBig"),
+              });
+            }
+            if (!view.binary) {
+              const drawing = diffDrawingOf(view, isSplit);
+              if (
+                !drawing.count &&
+                !isDeleted &&
+                !view.truncated &&
+                drawing.rows.length === 0
+              ) {
                 list.push({
-                  key: `fold:${foldKey}`,
-                  kind: "diff-fold",
+                  key: `notice:${fileKey}:empty`,
+                  kind: "file-notice",
                   fileKey,
-                  foldKey,
-                  hidden,
+                  text: uiText(
+                    committedGroup ? "workspaceMetadata" : "workspaceNoChange",
+                  ),
                 });
-                i += hidden;
-                continue;
               }
-              if (entry.heading !== undefined) {
-                list.push({
-                  key: `heading:${fileKey}:${entry.key}`,
-                  kind: "diff-heading",
-                  fileKey,
-                  heading: entry.heading,
-                });
-              } else if (entry.pair) {
-                list.push({
-                  key: `pair:${fileKey}:${entry.key}:${isSplit ? "s" : "u"}`,
-                  kind: "diff-pair",
-                  fileKey,
-                  item,
-                  pair: entry.pair,
-                  deleted: isDeleted,
-                  binary: view.binary,
-                  split: isSplit,
-                });
+              for (let i = 0; i < drawing.rows.length; ) {
+                const entry = drawing.rows[i]!;
+                const hidden = isFolded ? drawing.folds.get(i) : undefined;
+                const foldKey = `${fileKey}:fold-${entry.key}`;
+                if (hidden && !currentExpandedFolds.has(foldKey)) {
+                  list.push({
+                    key: `fold:${foldKey}`,
+                    kind: "diff-fold",
+                    fileKey,
+                    foldKey,
+                    hidden,
+                  });
+                  i += hidden;
+                  continue;
+                }
+                if (entry.heading !== undefined) {
+                  list.push({
+                    key: `heading:${fileKey}:${entry.key}`,
+                    kind: "diff-heading",
+                    fileKey,
+                    heading: entry.heading,
+                  });
+                } else if (entry.pair) {
+                  list.push({
+                    key: `pair:${fileKey}:${entry.key}:${isSplit ? "s" : "u"}`,
+                    kind: "diff-pair",
+                    fileKey,
+                    item,
+                    pair: entry.pair,
+                    deleted: isDeleted,
+                    binary: view.binary,
+                    split: isSplit,
+                  });
+                }
+                i++;
               }
-              i++;
             }
           }
         }
-      }
 
-      if (fileIndex < currentItems.length - 1) {
-        list.push({
-          key: `spacer:${fileKey}`,
-          kind: "file-spacer",
-          fileKey,
-        });
+        if (fileIndex < currentItems.length - 1) {
+          list.push({
+            key: `spacer:${fileKey}`,
+            kind: "file-spacer",
+            fileKey,
+          });
+        }
       }
     }
 
@@ -977,6 +1133,125 @@ export function CenterChangesTabView(props: {
           </If>
         </If>
         <View style={{ flex: 1 }} />
+        <If when={explainEnabled() && items().length > 0}>
+          <Segmented
+            options={[
+              { value: "flat", label: uiText("diffViewFlat") },
+              { value: "layers", label: uiText("diffViewLayers") },
+            ]}
+            value={viewMode()}
+            onChange={(next) => {
+              viewMode.set(next);
+              if (next === "layers") void ensureExplainReport(false);
+            }}
+            height={control.sm}
+            labelVariant="caption"
+            subtle
+            boldActive
+          />
+          <If when={viewMode() === "layers" && loadingExplain()}>
+            <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
+              {uiText("diffExplainGenerating")}
+            </Label>
+          </If>
+          <If when={viewMode() === "layers" && explainReport() !== undefined}>
+            <Label
+              variant="caption"
+              mono
+              tone="muted"
+              style={{ flexShrink: 0 }}
+            >
+              {uiText("diffExplainProgress", {
+                viewed: items().filter((item) => viewedSet().has(item.path))
+                  .length,
+                total: items().length,
+              })}
+            </Label>
+          </If>
+        </If>
+        <If when={taskId() !== undefined}>
+          <PluginActionSlot
+            slot="changes.toolbar"
+            compact
+            tone="plain"
+            context={() => ({
+              ...(taskId() ? { taskId: taskId()! } : {}),
+              ...(directoryId() ? { directoryId: directoryId()! } : {}),
+              ...(snapshot() ? { committed: snapshot()! } : {}),
+            })}
+            onResult={(result) => {
+              if (isCodeReviewReport(result.data)) {
+                rememberReviewReport(host, result.data);
+              } else if (isDiffExplainReport(result.data)) {
+                rememberExplainReport(host, result.data);
+                viewMode.set("layers");
+              }
+            }}
+          />
+        </If>
+        <If when={canFinish()}>
+          <ActionMenu
+            label={uiText("finishingTouchesMenu")}
+            value={uiText("finishingTouchesMenu")}
+          >
+            <If when={selectedReviewCount() > 0}>
+              <ActionItem
+                label={uiText("finishingFixSelected", {
+                  count: selectedReviewCount(),
+                })}
+                onSelect={() => {
+                  const id = taskId();
+                  if (id) {
+                    void sendFinishingTouch(host, {
+                      taskId: id,
+                      target: props.tab.target,
+                      kind: "fix_selected",
+                    });
+                  }
+                }}
+              />
+            </If>
+            <ActionItem
+              label={uiText("finishingAddTests")}
+              onSelect={() => {
+                const id = taskId();
+                if (id) {
+                  void sendFinishingTouch(host, {
+                    taskId: id,
+                    target: props.tab.target,
+                    kind: "add_tests",
+                  });
+                }
+              }}
+            />
+            <ActionItem
+              label={uiText("finishingSyncConflicts")}
+              onSelect={() => {
+                const id = taskId();
+                if (id) {
+                  void sendFinishingTouch(host, {
+                    taskId: id,
+                    target: props.tab.target,
+                    kind: "sync_conflicts",
+                  });
+                }
+              }}
+            />
+            <ActionItem
+              label={uiText("finishingSimplify")}
+              onSelect={() => {
+                const id = taskId();
+                if (id) {
+                  void sendFinishingTouch(host, {
+                    taskId: id,
+                    target: props.tab.target,
+                    kind: "simplify",
+                  });
+                }
+              }}
+            />
+          </ActionMenu>
+        </If>
         <If when={items().length > 1}>
           <Button
             label={uiText(
@@ -1172,6 +1447,51 @@ export function CenterChangesTabView(props: {
             {(entry) => {
               const rowView = (
                 <>
+                  <If when={entry().kind === "layer-header"}>
+                    {() => {
+                      const layerRow = () =>
+                        entry() as Extract<
+                          WaterfallRow,
+                          { kind: "layer-header" }
+                        >;
+                      return (
+                        <View
+                          testID={`center-changes-layer-${layerRow().layer.id}`}
+                          style={{
+                            paddingHorizontal: space[12],
+                            paddingVertical: space[8],
+                            gap: space[2],
+                            backgroundColor: c().surface,
+                            borderBottomWidth: border.hair,
+                            borderColor: c().border,
+                          }}
+                        >
+                          <View
+                            style={{
+                              ...row,
+                              alignItems: "center",
+                              gap: space[8],
+                            }}
+                          >
+                            <Icon name="book" size={icon.sm} tone="muted" />
+                            <Label
+                              variant="small"
+                              weight={weight.strong}
+                              style={{ flex: 1, minWidth: 0 }}
+                            >
+                              {layerRow().layer.title}
+                            </Label>
+                            <Label variant="caption" mono tone="muted">
+                              {`${String(layerRow().viewedCount)}/${String(layerRow().layer.files.length)}`}
+                            </Label>
+                          </View>
+                          <Label variant="caption" tone="muted">
+                            {layerRow().layer.summary}
+                          </Label>
+                        </View>
+                      );
+                    }}
+                  </If>
                   <If when={entry().kind === "file-header"}>
                     {() => {
                       const header = () =>
@@ -1263,6 +1583,18 @@ export function CenterChangesTabView(props: {
                               {(item().from ? `${item().from} → ` : "") +
                                 item().path}
                             </Label>
+                            <If when={header().role}>
+                              {(role) => (
+                                <Label
+                                  variant="caption"
+                                  tone="muted"
+                                  lines={1}
+                                  style={{ flexShrink: 1 }}
+                                >
+                                  {role()}
+                                </Label>
+                              )}
+                            </If>
                             <If when={item().staged}>
                               <Label variant="caption" tone="muted">
                                 {stage()}
@@ -1290,6 +1622,21 @@ export function CenterChangesTabView(props: {
                             >
                               {`−${counts().minus}`}
                             </Label>
+                          </If>
+                          <If
+                            when={
+                              viewMode() === "layers" &&
+                              explainReport() !== undefined
+                            }
+                          >
+                            <CheckControl
+                              label={uiText("diffExplainMarkViewed")}
+                              checked={viewedSet().has(item().path)}
+                              size={icon.md}
+                              onChange={(next) =>
+                                void toggleFileViewed(item().path, next)
+                              }
+                            />
                           </If>
                           <Button
                             label={uiText("workspaceReview")}

@@ -101,3 +101,9 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 任务聊天复用单聊输入框里的智能体菜单。已取消的任务没有输入框，可在顶部先选好执行者再恢复。旧主机没有 `conversations.switchTaskAgent` 时隐藏入口。只能选项目所在机器上的普通智能体。归档任务、汇总子任务的计划、仍有运行或待处理输入和提问的任务不允许交接。
 
 主机核对原执行者后，在同一事务里更换任务指派和执行聊天成员。切换本身不启动任务。重试最后一条失败回复时，调度器把原请求交给新执行者，沿用任务工作目录。后续消息在新执行者自己的会话里处理，换人后的首次续聊通过 [聊天交接](../../apps/host/src/conversations/handoff.ts) 附上有限的历史。旧消息保留原作者，项目的运行配置和智能体设置不变。
+
+## Priority 与 Next Action 解耦及可选 Triage 插件
+
+核心任务契约（[tasks.ts](../../packages/client-contracts/src/tasks.ts)、[inbox.ts](../../packages/client-contracts/src/inbox.ts)）将「Priority（人工置顶 `pinned` 与下游阻塞任务数 `downstreamBlockCount`）」与「Next Action（`deriveTaskNextAction` 派生的 `answer_question` / `unblock` / `review` / `fix_failure` / `in_progress` / `queued` / `backlog` / `done`）」清晰解耦，分别由 [TaskBoard](../../apps/host/src/tasks/board.ts) 与 [Tasks](../../apps/host/src/tasks/index.ts) 投影至看板与收件箱，并通过 [TaskTriageBadges](../../apps/client/src/pages/tasks/priority-badge.tsx) 展示。
+
+可选内置宿主插件 `yuki.triage`（[triage/index.ts](../../apps/host/src/plugins/triage/index.ts)、[triage/analyzer.ts](../../apps/host/src/plugins/triage/analyzer.ts)）在收件箱与任务顶栏、`Cmd/Ctrl+K` 及 `/triage` 提供按需只读分诊扫描，结合任务列表、`workspace-comparison` 与 `cleanup` 事实标出重复、已被覆盖、基线严重漂移的可关闭/可清理候选并附原因说明，绝不自动关闭任务或删除 worktree。

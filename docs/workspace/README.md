@@ -61,6 +61,12 @@
 
 批注栏默认只附带选中行前后的必要上下文，在可编辑预览中列出多仓库或目录标识、相对路径、修改前后侧、行号与比较基准（未提交的 `HEAD` 到工作区，或已提交分支对比快照），不会覆盖任务聊天输入框里的未发草稿。确认「发送批注」后，客户端重新读取所选仓库的状态和文件差异，核对选区上下文、比较基准和当前执行者。即使选中行没变，未提交批注所依据的 HEAD 变更也需要重新选行。核对通过后，消息沿用任务执行会话的 `conversations.send` 投递给当前执行者（执行者忙碌时可选插话或排队）；点「取消」或按 Esc 不发送。切换任务互不串发；若底层差异或比较基准变动、任务归档、状态不可执行或没有可用执行者，界面会保留已写内容并提示原因，网络失败后重试复用同一客户端消息 ID 避免重复投递。
 
+## 独立二视角代码审查、分层导读与收尾动作
+
+启用内置宿主插件 `yuki.code-review`（[code-review/index.ts](../../apps/host/src/plugins/code-review/index.ts)）后，任务「待验收」横幅（[task-chat-layout.tsx](../../apps/client/src/pages/tasks/task-chat-layout.tsx)）、「查看全部」顶栏（[center-changes-tab.tsx](../../apps/client/src/pages/chat/center-changes-tab.tsx)）、单文件 Diff 工具栏（[workspace-diff.tsx](../../apps/client/src/pages/chat/workspace-diff.tsx)）、`Cmd/Ctrl+K` 与 `/review` 均可触发独立只读审查（自动读取工作区 `AGENTS.md` / `docs/code-standards.md` / `LESSONS.md`，优先选用异构模型并在独立 `conversationId: null` 只读会话中运行，不污染主 Worker 上下文）。审查结果按 `(taskId, directoryId, baseRef, headSha)` 持久化在独立 SQLite，并在单文件 Diff 行间渲染可勾选/可忽略的建议卡（[review-finding-card.tsx](../../apps/client/src/pages/chat/review-finding-card.tsx)）；勾选后通过 [workspace-review-bridge.ts](../../apps/client/src/pages/chat/workspace-review-bridge.ts) 复检工作区 HEAD 并复用 `conversations.send` 投递给当前 Worker。「查看全部」顶栏另提供折叠式「收尾动作」（Finishing Touches：修复已勾选审查建议 / 补充单元测试 / 同步基准并解冲突 / 按项目规范精简），全部以受控消息交由 Worker 执行，绝不私自改盘或自动合并。
+
+启用内置宿主插件 `yuki.diff-explain`（[diff-explain/index.ts](../../apps/host/src/plugins/diff-explain/index.ts)）后，「查看全部」支持在「按文件平铺」与「按逻辑层导读」间切换，按 `(taskId, directoryId, baseRef, headSha)` 缓存逻辑层摘要与文件级已阅进度；选行批注栏（[workspace-annotation-box.tsx](../../apps/client/src/pages/chat/workspace-annotation-box.tsx)）支持触发局部只读解释而不影响批注草稿。停用任一插件或连接旧主机时自动退回原有差异与瀑布流体验。
+
 ## 遇到外部修改
 
 未保存的草稿按主机、会话或任务、项目、目录和文件分别保留。切换文件或收起面板后，可从列表顶部继续编辑。草稿只留在客户端内存中，刷新页面或退出应用前请保存。

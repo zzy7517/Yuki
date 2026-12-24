@@ -333,7 +333,12 @@ export function CenterFileTabView(props: {
       </If>
       <If when={state.diff()}>
         {(one) => (
-          <WorkspaceDiff view={one()} state={state} active={props.active} />
+          <WorkspaceDiff
+            view={one()}
+            state={state}
+            active={props.active}
+            reviewTarget={props.tab.target}
+          />
         )}
       </If>
       <If when={isDiff()}>

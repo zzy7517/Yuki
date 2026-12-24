@@ -27,6 +27,7 @@ import {
   tones,
 } from "./status";
 import { UsageLine } from "./usage";
+import { TaskTriageBadges } from "./priority-badge";
 
 export function BoardCard(props: {
   task: BoardTaskView;
@@ -303,6 +304,12 @@ export function BoardCard(props: {
           <Label lines={4} weight={weight.medium}>
             {props.task.title}
           </Label>
+          <TaskTriageBadges
+            pinned={props.task.pinned}
+            downstreamBlockCount={props.task.downstreamBlockCount}
+            nextAction={props.task.nextAction}
+            showNextAction={false}
+          />
           <If when={isParent()}>
             <View style={{ ...row, gap: space[2], height: space[4] }}>
               <Each of={children()} key={(task) => task.id}>

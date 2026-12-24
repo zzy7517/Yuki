@@ -1,4 +1,27 @@
-import type { WorkspaceDiffView } from "@yuki/client-contracts";
+import type {
+  CodeReviewFinding,
+  WorkspaceDiffView,
+  WorkspaceTarget,
+} from "@yuki/client-contracts";
+import { PluginActionSlot } from "../../components/plugin-action-slot";
+import { useHost } from "../../services/host";
+import {
+  cachedReviewReport,
+  isCodeReviewReport,
+  isPluginActionActive,
+  rememberReviewReport,
+} from "../../services/plugin-triggers";
+import { ReviewFindingCard } from "./review-finding-card";
+import {
+  diffContainsFindingLine,
+  directoryIdOfTarget,
+  dismissReviewFinding,
+  isReviewFindingSelected,
+  loadTaskReviewReport,
+  sendSelectedReviewFindings,
+  taskIdOfTarget,
+  toggleReviewFindingSelected,
+} from "./workspace-review-bridge";
 import { Segmented } from "../../ui/tabs";
 import { mix } from "../../components/palettes";
 import {
@@ -329,9 +352,73 @@ export function WorkspaceDiff(props: {
   view: WorkspaceDiffView;
   state: DiffState;
   active?: () => boolean;
+  reviewTarget?: WorkspaceTarget;
 }) {
   const { state } = props;
+  const host = useHost();
+  const c = colors();
   const view = () => props.view;
+  const reviewTaskId = () => taskIdOfTarget(props.reviewTarget);
+  const reviewDirId = () => directoryIdOfTarget(props.reviewTarget);
+  const reviewEnabled = () =>
+    reviewTaskId() !== undefined &&
+    isPluginActionActive(host, "yuki.code-review:run");
+  const sendingSelected = signal(false);
+
+  effect(() => {
+    const taskId = reviewTaskId();
+    if (!taskId || !reviewEnabled()) return;
+    if (cachedReviewReport(host, taskId, reviewDirId())) return;
+    void loadTaskReviewReport(host, taskId, reviewDirId());
+  });
+
+  const fileReviewReport = () => {
+    const taskId = reviewTaskId();
+    return taskId && reviewEnabled()
+      ? cachedReviewReport(host, taskId, reviewDirId())
+      : undefined;
+  };
+  const fileFindings = computed<CodeReviewFinding[]>(() => {
+    const report = fileReviewReport();
+    if (!report) return [];
+    return report.findings.filter(
+      (f) => f.filePath === view().path && f.status !== "dismissed",
+    );
+  });
+  const inlineFindings = computed<CodeReviewFinding[]>(() => {
+    const currentView = view();
+    return fileFindings().filter((f) =>
+      diffContainsFindingLine(currentView, f),
+    );
+  });
+  const unmatchedFindings = computed<CodeReviewFinding[]>(() => {
+    const currentView = view();
+    return fileFindings().filter(
+      (f) => !diffContainsFindingLine(currentView, f),
+    );
+  });
+  const checkedFileFindings = computed<CodeReviewFinding[]>(() =>
+    fileFindings().filter(
+      (f) => f.status === "open" && isReviewFindingSelected(host, f.id),
+    ),
+  );
+  async function sendCheckedToWorker() {
+    const taskId = reviewTaskId();
+    const report = fileReviewReport();
+    const target = props.reviewTarget;
+    if (!taskId || !report || !target || sendingSelected()) return;
+    sendingSelected.set(true);
+    try {
+      await sendSelectedReviewFindings(host, {
+        taskId,
+        target,
+        report,
+        findings: checkedFileFindings(),
+      });
+    } finally {
+      sendingSelected.set(false);
+    }
+  }
   const width = signal(0);
   const wide = () => width() >= splitAt;
   const mode = () =>
@@ -526,6 +613,26 @@ export function WorkspaceDiff(props: {
               onPress={() => state.annotateCurrent(current(), split())}
             />
           </If>
+          <If when={reviewEnabled()}>
+            <PluginActionSlot
+              slot="diff.toolbar"
+              compact
+              tone="ghost"
+              context={() => ({
+                ...(reviewTaskId() ? { taskId: reviewTaskId()! } : {}),
+                ...(reviewDirId() ? { directoryId: reviewDirId()! } : {}),
+                path: view().path,
+                ...(state.opened?.()?.committed
+                  ? { committed: state.opened()!.committed! }
+                  : {}),
+              })}
+              onResult={(result) => {
+                if (isCodeReviewReport(result.data)) {
+                  rememberReviewReport(host, result.data);
+                }
+              }}
+            />
+          </If>
           <If when={!deleted() && state.edit !== undefined}>
             <Button
               label={uiText("workspaceOpen")}
@@ -545,6 +652,71 @@ export function WorkspaceDiff(props: {
             />
           </If>
         </View>
+        <If when={checkedFileFindings().length > 0}>
+          <View
+            testID="diff-review-send-bar"
+            style={{
+              ...row,
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: space[8],
+              paddingHorizontal: space[12],
+              paddingVertical: space[4],
+              borderTopWidth: border.hair,
+              borderBottomWidth: border.hair,
+              borderColor: c().border,
+              backgroundColor: c().surface,
+              flexShrink: 0,
+            }}
+          >
+            <Label variant="caption" tone="mutedInk">
+              {uiText("reviewBannerFindings", {
+                count: checkedFileFindings().length,
+              })}
+            </Label>
+            <Button
+              label={uiText("reviewSendSelected", {
+                count: checkedFileFindings().length,
+              })}
+              icon="arrowUp"
+              tone="primary"
+              size={control.sm}
+              busy={sendingSelected()}
+              onPress={() => void sendCheckedToWorker()}
+            />
+          </View>
+        </If>
+        <If when={unmatchedFindings().length > 0}>
+          <View
+            testID="diff-review-file-findings"
+            style={{
+              paddingHorizontal: space[8],
+              paddingVertical: space[4],
+              gap: space[4],
+              borderBottomWidth: border.hair,
+              borderColor: c().border,
+              flexShrink: 0,
+            }}
+          >
+            <Each of={unmatchedFindings()} key={(f) => f.id}>
+              {(finding) => (
+                <ReviewFindingCard
+                  finding={finding()}
+                  selected={isReviewFindingSelected(host, finding().id)}
+                  onToggle={() =>
+                    toggleReviewFindingSelected(host, finding().id)
+                  }
+                  onDismiss={() => {
+                    const report = fileReviewReport();
+                    if (report) {
+                      void dismissReviewFinding(host, report, finding().id);
+                    }
+                  }}
+                />
+              )}
+            </Each>
+          </View>
+        </If>
         <Each of={[mode() + "#" + made()]} key={(key) => key}>
           {() => (
             <Lines
@@ -561,6 +733,13 @@ export function WorkspaceDiff(props: {
               place={place}
               opening={openingFor()}
               deleted={deleted}
+              findings={inlineFindings}
+              isFindingSelected={(id) => isReviewFindingSelected(host, id)}
+              onToggleFinding={(id) => toggleReviewFindingSelected(host, id)}
+              onDismissFinding={(finding) => {
+                const report = fileReviewReport();
+                if (report) void dismissReviewFinding(host, report, finding.id);
+              }}
             />
           )}
         </Each>
@@ -620,6 +799,10 @@ function Lines(props: {
   /** The row it is made at: the first frame shows the reader's place, or their jump's. */
   opening: number;
   deleted: () => boolean;
+  findings?: () => readonly CodeReviewFinding[];
+  isFindingSelected?: (id: string) => boolean;
+  onToggleFinding?: (id: string) => void;
+  onDismissFinding?: (finding: CodeReviewFinding) => void;
 }) {
   const { state, split, wrap, place } = props;
   const c = colors();
@@ -736,125 +919,167 @@ function Lines(props: {
                           one.sign,
                           renderSide,
                         );
+                      const rowFindings = (): CodeReviewFinding[] => {
+                        const list = props.findings?.() ?? [];
+                        if (list.length === 0) return [];
+                        const newLine = split
+                          ? (pair().right?.new ?? null)
+                          : (pair().left?.new ?? null);
+                        const oldLine = pair().left?.old ?? null;
+                        return list.filter((f) =>
+                          f.side === "old"
+                            ? oldLine !== null && f.lineStart === oldLine
+                            : newLine !== null && f.lineStart === newLine,
+                        );
+                      };
                       return (
                         <View
                           style={{
-                            ...row,
-                            alignItems: "stretch",
                             ...(wrap
                               ? { width: "100%" }
                               : { minWidth: "100%" }),
                           }}
                         >
-                          <If
-                            when={split}
-                            else={
-                              <If when={pair().left}>
-                                {(left) => (
-                                  <DiffLine
-                                    line={left()}
-                                    wrap={wrap}
-                                    testID={`workspace-line-${pair().index}`}
-                                    selected={rowSelected(left())}
-                                    annotateTestID={
-                                      canAnnotate
-                                        ? `workspace-annotate-${pair().index}`
-                                        : undefined
-                                    }
-                                    annotateLabel={
-                                      canAnnotate
-                                        ? lineAnnotateLabel(left())
-                                        : undefined
-                                    }
-                                    onAnnotate={
-                                      canAnnotate
-                                        ? () => pickRow(left(), "auto")
-                                        : undefined
-                                    }
-                                    onEdit={
-                                      canEdit()
-                                        ? () => editAt(pair().target)
-                                        : undefined
-                                    }
-                                  />
-                                )}
-                              </If>
-                            }
+                          <View
+                            style={{
+                              ...row,
+                              alignItems: "stretch",
+                              ...(wrap
+                                ? { width: "100%" }
+                                : { minWidth: "100%" }),
+                            }}
                           >
-                            <View
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                borderRightWidth: 1,
-                                borderColor: c().border,
-                              }}
+                            <If
+                              when={split}
+                              else={
+                                <If when={pair().left}>
+                                  {(left) => (
+                                    <DiffLine
+                                      line={left()}
+                                      wrap={wrap}
+                                      testID={`workspace-line-${pair().index}`}
+                                      selected={rowSelected(left())}
+                                      annotateTestID={
+                                        canAnnotate
+                                          ? `workspace-annotate-${pair().index}`
+                                          : undefined
+                                      }
+                                      annotateLabel={
+                                        canAnnotate
+                                          ? lineAnnotateLabel(left())
+                                          : undefined
+                                      }
+                                      onAnnotate={
+                                        canAnnotate
+                                          ? () => pickRow(left(), "auto")
+                                          : undefined
+                                      }
+                                      onEdit={
+                                        canEdit()
+                                          ? () => editAt(pair().target)
+                                          : undefined
+                                      }
+                                    />
+                                  )}
+                                </If>
+                              }
                             >
-                              <If when={pair().left}>
-                                {(left) => (
-                                  <DiffLine
-                                    line={left()}
-                                    side="old"
-                                    wrap
-                                    testID={`workspace-left-${pair().index}`}
-                                    selected={rowSelected(left(), "old")}
-                                    annotateTestID={
-                                      canAnnotate
-                                        ? `workspace-annotate-left-${pair().index}`
-                                        : undefined
-                                    }
-                                    annotateLabel={
-                                      canAnnotate
-                                        ? lineAnnotateLabel(left(), "old")
-                                        : undefined
-                                    }
-                                    onAnnotate={
-                                      canAnnotate
-                                        ? () => pickRow(left(), "old")
-                                        : undefined
-                                    }
-                                    onEdit={
-                                      canEdit()
-                                        ? () => editAt(pair().target)
-                                        : undefined
-                                    }
-                                  />
-                                )}
-                              </If>
-                            </View>
-                            <View style={{ flex: 1, minWidth: 0 }}>
-                              <If when={pair().right}>
-                                {(right) => (
-                                  <DiffLine
-                                    line={right()}
-                                    side="new"
-                                    wrap
-                                    testID={`workspace-right-${pair().index}`}
-                                    selected={rowSelected(right(), "new")}
-                                    annotateTestID={
-                                      canAnnotate
-                                        ? `workspace-annotate-right-${pair().index}`
-                                        : undefined
-                                    }
-                                    annotateLabel={
-                                      canAnnotate
-                                        ? lineAnnotateLabel(right(), "new")
-                                        : undefined
-                                    }
-                                    onAnnotate={
-                                      canAnnotate
-                                        ? () => pickRow(right(), "new")
-                                        : undefined
-                                    }
-                                    onEdit={
-                                      canEdit()
-                                        ? () =>
-                                            editAt(right().new ?? pair().target)
-                                        : undefined
-                                    }
-                                  />
-                                )}
-                              </If>
-                            </View>
+                              <View
+                                style={{
+                                  flex: 1,
+                                  minWidth: 0,
+                                  borderRightWidth: 1,
+                                  borderColor: c().border,
+                                }}
+                              >
+                                <If when={pair().left}>
+                                  {(left) => (
+                                    <DiffLine
+                                      line={left()}
+                                      side="old"
+                                      wrap
+                                      testID={`workspace-left-${pair().index}`}
+                                      selected={rowSelected(left(), "old")}
+                                      annotateTestID={
+                                        canAnnotate
+                                          ? `workspace-annotate-left-${pair().index}`
+                                          : undefined
+                                      }
+                                      annotateLabel={
+                                        canAnnotate
+                                          ? lineAnnotateLabel(left(), "old")
+                                          : undefined
+                                      }
+                                      onAnnotate={
+                                        canAnnotate
+                                          ? () => pickRow(left(), "old")
+                                          : undefined
+                                      }
+                                      onEdit={
+                                        canEdit()
+                                          ? () => editAt(pair().target)
+                                          : undefined
+                                      }
+                                    />
+                                  )}
+                                </If>
+                              </View>
+                              <View style={{ flex: 1, minWidth: 0 }}>
+                                <If when={pair().right}>
+                                  {(right) => (
+                                    <DiffLine
+                                      line={right()}
+                                      side="new"
+                                      wrap
+                                      testID={`workspace-right-${pair().index}`}
+                                      selected={rowSelected(right(), "new")}
+                                      annotateTestID={
+                                        canAnnotate
+                                          ? `workspace-annotate-right-${pair().index}`
+                                          : undefined
+                                      }
+                                      annotateLabel={
+                                        canAnnotate
+                                          ? lineAnnotateLabel(right(), "new")
+                                          : undefined
+                                      }
+                                      onAnnotate={
+                                        canAnnotate
+                                          ? () => pickRow(right(), "new")
+                                          : undefined
+                                      }
+                                      onEdit={
+                                        canEdit()
+                                          ? () =>
+                                              editAt(
+                                                right().new ?? pair().target,
+                                              )
+                                          : undefined
+                                      }
+                                    />
+                                  )}
+                                </If>
+                              </View>
+                            </If>
+                          </View>
+                          <If when={rowFindings().length > 0}>
+                            <Each of={rowFindings()} key={(f) => f.id}>
+                              {(finding) => (
+                                <ReviewFindingCard
+                                  finding={finding()}
+                                  selected={
+                                    props.isFindingSelected?.(finding().id) ??
+                                    false
+                                  }
+                                  onToggle={() =>
+                                    props.onToggleFinding?.(finding().id)
+                                  }
+                                  onDismiss={() =>
+                                    props.onDismissFinding?.(finding())
+                                  }
+                                />
+                              )}
+                            </Each>
                           </If>
                         </View>
                       );

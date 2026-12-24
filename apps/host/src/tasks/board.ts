@@ -44,6 +44,7 @@ import type { Store } from "../store";
 import { Refusal } from "../wire";
 import {
   artifactData,
+  deriveTaskNextAction,
   statusData,
   statusEntry,
   TASK_STATUSES,
@@ -141,6 +142,7 @@ export interface FieldsInput {
   /** Files the description carries; only read when `description` is set. */
   attachments?: readonly string[] | undefined;
   status?: string | undefined;
+  pinned?: boolean | undefined;
 }
 
 /** The same fields once they have been checked. */
@@ -149,6 +151,7 @@ interface Fields {
   description?: string;
   descriptionAttachments?: AttachmentView[];
   status?: BoardTaskStatus;
+  pinned?: boolean;
 }
 
 interface TaskBoardDeps {
@@ -186,6 +189,8 @@ interface TaskBoardDeps {
   executorFits?: ((agentId: string, projectId: string) => void) | undefined;
   /** Called once a task transitions to `done`. */
   onCompleted?: ((task: TaskRecord) => void) | undefined;
+  /** Whether the task currently has an unanswered user question. */
+  hasOpenQuestion?: ((taskId: string) => boolean) | undefined;
 }
 
 /** A task as the graph needs it. */
@@ -263,49 +268,77 @@ const endOf = (
 const dependsOnOf = (graph: TaskGraph, id: string): TaskDependencyView[] =>
   graph.dependenciesOf(id).map((edge) => endOf(graph, edge, edge.dependsOnId));
 
+/** Number of non-finished downstream tasks currently waiting on `id`. */
+const downstreamBlockCountOf = (graph: TaskGraph, id: string): number => {
+  let count = 0;
+  for (const edge of graph.dependentsOf(id)) {
+    const dependent = graph.task(edge.taskId);
+    if (!dependent || finished(dependent.status)) continue;
+    if (graph.stateOf(edge) !== "resolved") count += 1;
+  }
+  return count;
+};
+
 /** A task as the board lists it: without what only its own page shows. */
-const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
-  id: task.id,
-  number: task.number,
-  title: task.title,
-  status: task.status,
-  createdBy: task.createdBy,
-  assigneeAgentId: task.assigneeAgentId,
-  ...(task.modelOverride ? { modelOverride: task.modelOverride } : {}),
-  conversationId: task.conversationId,
-  originConversationId: task.originConversationId,
-  // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
-  // opening each one.
-  projectId: task.projectId,
-  ...(task.machineId ? { machineId: task.machineId } : {}),
-  // A task belongs to one project, counted once there, however many of its directories the task
-  // works in. `directoryIds` is where it works; `projectIds` is kept for a client older than it.
-  ...(task.projectId === null ? {} : { projectIds: [task.projectId] }),
-  ...(task.workspaces.length === 0
-    ? {}
-    : { directoryIds: task.workspaces.map((one) => one.directoryId) }),
-  workspaceMode: task.workspaceMode,
-  ...(task.runId !== undefined ? { runId: task.runId } : {}),
-  runStatus: task.runStatus,
-  ...(task.runStartedAt !== undefined
-    ? { runStartedAt: task.runStartedAt }
-    : {}),
-  // Why its run waits, for a card to say ("waits for a machine to come up"); null when none does.
-  queueReason: task.queueReason ?? null,
-  dependsOn: dependsOnOf(graph, task.id),
-  waitingOn: waitingOnOf(graph, task.id),
-  parentId: task.parentId,
-  ...(task.runsWithChildren ? { runsWithChildren: true } : {}),
-  subtasks: subtasksOf(graph, task.id),
-  comments: task.comments,
-  createdAt: task.createdAt,
-  updatedAt: task.updatedAt,
-  ...(task.lastActivityAt !== undefined
-    ? { lastActivityAt: task.lastActivityAt }
-    : {}),
-  archivedAt: task.archivedAt ?? null,
-  archivedBy: task.archivedBy ?? null,
-});
+const viewOf = (
+  task: TaskRecord,
+  graph: TaskGraph,
+  hasOpenQuestion?: (taskId: string) => boolean,
+): BoardTaskView => {
+  const waitingOn = waitingOnOf(graph, task.id);
+  const downstreamBlockCount = downstreamBlockCountOf(graph, task.id);
+  const nextAction = deriveTaskNextAction({
+    status: task.status,
+    runStatus: task.runStatus,
+    hasQuestion: hasOpenQuestion?.(task.id) ?? false,
+    waitingOnCount: waitingOn.length,
+  });
+  return {
+    id: task.id,
+    number: task.number,
+    title: task.title,
+    status: task.status,
+    createdBy: task.createdBy,
+    assigneeAgentId: task.assigneeAgentId,
+    ...(task.modelOverride ? { modelOverride: task.modelOverride } : {}),
+    conversationId: task.conversationId,
+    originConversationId: task.originConversationId,
+    // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
+    // opening each one.
+    projectId: task.projectId,
+    ...(task.machineId ? { machineId: task.machineId } : {}),
+    // A task belongs to one project, counted once there, however many of its directories the task
+    // works in. `directoryIds` is where it works; `projectIds` is kept for a client older than it.
+    ...(task.projectId === null ? {} : { projectIds: [task.projectId] }),
+    ...(task.workspaces.length === 0
+      ? {}
+      : { directoryIds: task.workspaces.map((one) => one.directoryId) }),
+    workspaceMode: task.workspaceMode,
+    ...(task.runId !== undefined ? { runId: task.runId } : {}),
+    runStatus: task.runStatus,
+    ...(task.runStartedAt !== undefined
+      ? { runStartedAt: task.runStartedAt }
+      : {}),
+    // Why its run waits, for a card to say ("waits for a machine to come up"); null when none does.
+    queueReason: task.queueReason ?? null,
+    dependsOn: dependsOnOf(graph, task.id),
+    waitingOn,
+    parentId: task.parentId,
+    ...(task.runsWithChildren ? { runsWithChildren: true } : {}),
+    subtasks: subtasksOf(graph, task.id),
+    comments: task.comments,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+    pinned: task.pinned === true,
+    downstreamBlockCount,
+    nextAction,
+    ...(task.lastActivityAt !== undefined
+      ? { lastActivityAt: task.lastActivityAt }
+      : {}),
+    archivedAt: task.archivedAt ?? null,
+    archivedBy: task.archivedBy ?? null,
+  };
+};
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -371,7 +404,7 @@ export class TaskBoard {
               .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0))
           : tasks.filter((task) => !archived(task));
     return chosen.map((task) => {
-      const view = viewOf(task, graph);
+      const view = viewOf(task, graph, this.#deps.hasOpenQuestion);
       if (this.#deps.usageBrief !== undefined && options.usage !== false) {
         const own = this.#deps.usageBrief(task.id, false);
         const withSub = this.#deps.usageBrief(task.id, true);
@@ -1747,7 +1780,7 @@ export class TaskBoard {
     const executionConversationId = this.#deps.chats.id(task.id);
     const first = workspaces[0];
     return {
-      ...viewOf(task, graph),
+      ...viewOf(task, graph, this.#deps.hasOpenQuestion),
       ...(executionConversationId ? { executionConversationId } : {}),
       description,
       ...(descriptionAttachments.length === 0
@@ -1827,6 +1860,7 @@ export class TaskBoard {
       }
       fields.status = input.status as BoardTaskStatus;
     }
+    if (input.pinned !== undefined) fields.pinned = input.pinned;
     return fields;
   }
 }

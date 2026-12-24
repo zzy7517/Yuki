@@ -3,7 +3,7 @@ import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
 import type { OpenArtifactInput } from "../../services/artifacts";
-import { cleanup, computed, signal, View } from "nsh";
+import { cleanup, computed, effect, signal, View } from "nsh";
 import { paneLimits } from "../../app/pane-width";
 import { workspacesOf } from "../../services/bindings";
 import {
@@ -19,6 +19,15 @@ import { hint, Popover, Selectable } from "../../ui";
 import { CenterAddMenu } from "../chat/center-add-menu";
 import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
+import { border } from "../../components/tokens";
+import { StatusDot } from "../../components/status-dot";
+import { PluginActionSlot } from "../../components/plugin-action-slot";
+import {
+  cachedReviewReport,
+  isPluginActionActive,
+  pluginActionsOf,
+} from "../../services/plugin-triggers";
+import { loadTaskReviewReport } from "../chat/workspace-review-bridge";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
@@ -250,6 +259,26 @@ export function TaskChatLayout(props: {
                   />
                 )}
               </If>
+              <If when={!state.task()?.archivedAt && host.can("tasks.update")}>
+                <Button
+                  label={uiText(
+                    state.task()?.pinned
+                      ? "taskPriorityUnpin"
+                      : "taskPriorityPin",
+                  )}
+                  tone="ghost"
+                  size={actionSize()}
+                  onPress={() => {
+                    const currentPinned = state.task()?.pinned === true;
+                    void host.action(() =>
+                      host.call("tasks", "update", {
+                        taskId: props.id,
+                        pinned: !currentPinned,
+                      }),
+                    );
+                  }}
+                />
+              </If>
               <If when={compact() && !state.task()?.archivedAt}>
                 <Button
                   label={uiText("archive")}
@@ -338,6 +367,65 @@ export function TaskChatLayout(props: {
           </If>
         </View>
       </Header>
+      <If
+        when={
+          state.task()?.status === "in_review" &&
+          !state.task()?.archivedAt &&
+          pluginActionsOf(host).some((a) =>
+            a.slots.includes("task.review_banner"),
+          )
+        }
+      >
+        {() => {
+          effect(() => {
+            const dirId = selected()?.id;
+            if (!isPluginActionActive(host, "yuki.code-review:run")) return;
+            if (cachedReviewReport(host, props.id, dirId)) return;
+            void loadTaskReviewReport(host, props.id, dirId);
+          });
+          const report = () =>
+            cachedReviewReport(host, props.id, selected()?.id);
+          const openCount = () =>
+            report()?.findings.filter((f) => f.status === "open").length ?? 0;
+          return (
+            <View
+              testID="task-review-plugin-banner"
+              style={{
+                ...row,
+                alignItems: "center",
+                gap: space[8],
+                paddingHorizontal: space[12],
+                paddingVertical: space[4],
+                borderBottomWidth: border.hair,
+                borderColor: c().border,
+                backgroundColor: c().surface,
+                flexWrap: "wrap",
+              }}
+            >
+              <StatusDot color={c().warning} />
+              <Label variant="caption" weight={weight.medium} tone="warningInk">
+                {uiText("reviewBannerLabel")}
+              </Label>
+              <If when={report() !== undefined}>
+                <Label variant="caption" tone="muted">
+                  {openCount() > 0
+                    ? uiText("reviewBannerFindings", { count: openCount() })
+                    : uiText("reviewBannerClean")}
+                </Label>
+              </If>
+              <View style={{ flex: 1 }} />
+              <PluginActionSlot
+                slot="task.review_banner"
+                compact={state.phone()}
+                context={() => ({
+                  taskId: props.id,
+                  ...(selected()?.id ? { directoryId: selected()!.id } : {}),
+                })}
+              />
+            </View>
+          );
+        }}
+      </If>
       <If when={state.statusError()}>
         <View style={{ ...row, gap: space[4], paddingHorizontal: space[12] }}>
           <Selectable style={{ flex: 1, minWidth: 0 }}>
