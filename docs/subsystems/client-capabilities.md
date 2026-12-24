@@ -58,6 +58,12 @@
 
 选全局 Leader 时（选择器的 `purpose` 是 `leader`，或者输入框里换的正是全局 Leader 的配置），主机说了不能当的智能体和运行方式（`AgentView.canLead`、`AgentRuntimeInfo.canLead` 为 false）被提前拿掉并写明原因，见[项目聊天](../project-leader.md#运行时边界)。为 Leader 新建智能体的入口打开的表单也拿掉不能当的运行方式，为别的用途新建的照旧。这个判断来自主机：字段缺席的旧主机什么都不拿掉，会话开不成时仍由主机拒绝。
 
+## 桌面启动
+
+非 Flatpak 桌面端由 [App.bootLocalHost](../../apps/client/App.tsx) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或不可执行时仍尝试连接已运行的主机，无法连接则保留启动错误。
+
+[ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。验证见[启动链路](../../scripts/mac-desktop-host.test.mjs)和[连接界面](../../apps/client/test/connection-convergence.test.tsx)。
+
 ## 更新与重连
 
 「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/product.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，旧主机缺字段或值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。

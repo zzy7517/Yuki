@@ -110,6 +110,10 @@ export const connectionMessages = {
     "无法检查本机 Yuki 主机。",
   ],
   localHostCouldNotStart: ["The host couldn't start.", "主机无法启动。"],
+  localHostMissingModule: [
+    "The bundled host couldn't find a required module.",
+    "内置主机找不到启动所需的模块。",
+  ],
   localHostExitedEarly: [
     "The host exited before it was ready.",
     "主机在就绪前就退出了。",

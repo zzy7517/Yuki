@@ -10,6 +10,7 @@ import { appInfo, platform, signal } from "nsh";
 import { packagedHostBootstrap } from "../../../packaged-host-bootstrap";
 import { isFlatpak } from "../../services/flatpak";
 import { addressFrom } from "../../services/host";
+import { problemDetail } from "../../services/problem-text";
 import { uiText } from "../../i18n";
 
 export const isDesktopPlatform = ["macos", "linux", "windows"].includes(
@@ -29,7 +30,26 @@ export class LocalHostError extends Error {
   }
 }
 
+/** Bootstrap and process errors belong in Details, before generic RPC mapping. */
+export function localHostDetail(cause: unknown): string {
+  if (
+    cause &&
+    typeof cause === "object" &&
+    "message" in cause &&
+    typeof cause.message === "string"
+  ) {
+    const code =
+      "code" in cause && typeof cause.code === "string" ? cause.code : "";
+    if (code && !cause.message.includes(code))
+      return `${code}: ${cause.message}`;
+    if (cause.message) return cause.message;
+  }
+  return problemDetail(cause) || uiText("localHostCouldNotStart");
+}
+
 let pending: Promise<HostAddress> | undefined;
+// Allow the packaged launcher's 30 s probe loop to report its own failure.
+const launchDeadlineMs = 40_000;
 const localOrigin = "http://127.0.0.1:8788";
 
 function missing(error: unknown): boolean {
@@ -78,20 +98,24 @@ async function prepare(): Promise<HostAddress> {
   if (isFlatpak) {
     throw new LocalHostError("sandbox", uiText("localHostFlatpak"));
   }
+  let launchError: unknown;
   for (const launch of bootstrap()) {
-    const result = await spawnHost(launch, true).catch((cause: unknown) => {
+    const result = await spawnHost(launch).catch((cause: unknown) => {
       if (
         missing(cause) ||
         accessDenied(cause) ||
         (cause instanceof LocalHostError && cause.kind === "missing")
-      )
+      ) {
+        launchError = cause;
         return undefined;
+      }
       throw cause;
     });
     if (result) return result;
   }
   const running = await runningLocalHost();
   if (running) return running;
+  if (launchError) throw launchError;
   throw new Error(uiText("localHostInstallFirst"));
 }
 
@@ -108,10 +132,7 @@ interface HostLine {
   port?: number;
 }
 
-function spawnHost(
-  launch: DesktopHostCommand,
-  bootstrap: boolean,
-): Promise<HostAddress> {
+function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
   return new Promise((resolve, reject) => {
     const owned: ChildProcess = spawn(launch.command, launch.args, {
       lines: true,
@@ -121,8 +142,15 @@ function spawnHost(
     function setDeadline(ms: number) {
       clearTimeout(timer);
       timer = setTimeout(() => {
+        localProgress.set(undefined);
+        reject(
+          new Error(
+            [uiText("localHostStartTimeout"), detail.trim()]
+              .filter(Boolean)
+              .join("\n"),
+          ),
+        );
         owned.kill();
-        reject(new Error(uiText("localHostStartTimeout")));
       }, ms);
     }
     function ready(address: HostAddress) {
@@ -130,9 +158,9 @@ function spawnHost(
       localProgress.set(undefined);
       resolve(address);
     }
-    setDeadline(30_000);
+    setDeadline(launchDeadlineMs);
     owned.on("stderr", (line) => {
-      if (line.trim()) detail = line.trim().slice(0, 180);
+      if (line.trim()) detail = (detail + line.trimEnd() + "\n").slice(0, 4096);
     });
     owned.on("stdout", (line) => {
       let frame: HostLine;
@@ -146,7 +174,7 @@ function spawnHost(
         setDeadline(100_000);
       } else if (frame?.phase === "start") {
         localProgress.set(undefined);
-        setDeadline(30_000);
+        setDeadline(launchDeadlineMs);
       } else if (frame?.failure) {
         clearTimeout(timer);
         localProgress.set(undefined);
@@ -171,8 +199,14 @@ function spawnHost(
       localProgress.set(undefined);
       reject(
         new LocalHostError(
-          bootstrap ? bootstrapExitKind(platform.os, result.code) : "start",
-          detail || uiText("localHostExitedEarly"),
+          bootstrapExitKind(platform.os, result.code),
+          [
+            uiText("localHostExitedEarly"),
+            `yuki-bootstrap: ${result.signal ?? result.code ?? "?"}`,
+            detail.trim(),
+          ]
+            .filter(Boolean)
+            .join("\n"),
         ),
       );
     });

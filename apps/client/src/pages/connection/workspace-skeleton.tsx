@@ -89,7 +89,7 @@ function SkeletonRows(props: { widths: readonly number[]; height: number }) {
 
 export function WorkspaceSkeleton(props: {
   layout: Layout;
-  backdrop?: boolean;
+  backdrop?: "dim" | "modal";
 }) {
   const c = colors();
   const desktop = () => props.layout === "desktop";
@@ -441,7 +441,7 @@ export function WorkspaceSkeleton(props: {
           <View style={{ ...bar(), height: space[40] }} />
         </View>
       </If>
-      <If when={props.backdrop}>
+      <If when={props.backdrop === "dim"}>
         <View style={{ ...fill, backgroundColor: c().scrim }} />
       </If>
     </View>

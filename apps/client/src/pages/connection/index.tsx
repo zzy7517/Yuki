@@ -12,10 +12,15 @@ import { addressFrom, useHost } from "../../services/host";
 import { isRelayPlaceholderOrigin } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import { createRelayProfileFromOffer } from "../../services/relay-transport";
-import { ConnectionError, LostPhoneConnection } from "./connection-errors";
+import { ConnectionDialog, LostPhoneConnection } from "./connection-errors";
 import { diagnose } from "./diagnostics";
 import { HostFields } from "./host-fields";
-import { canStartHost, isDesktopPlatform, startLocalHost } from "./local-host";
+import {
+  canStartHost,
+  isDesktopPlatform,
+  localHostDetail,
+  startLocalHost,
+} from "./local-host";
 import { connectionMode, localFailureKind, type ConnectionMode } from "./mode";
 import {
   PhoneConnectionForm,
@@ -263,7 +268,7 @@ export function Connection(props: {
     try {
       begin({ ...(await startLocalHost()), local: true });
     } catch (cause) {
-      error.set(problemText(cause));
+      error.set(localHostDetail(cause));
       problem.set(localFailureKind(cause));
     } finally {
       starting.set(false);
@@ -347,7 +352,14 @@ export function Connection(props: {
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <If when={!phone()}>
-        <WorkspaceSkeleton layout={props.layout} backdrop />
+        <WorkspaceSkeleton
+          layout={props.layout}
+          backdrop={
+            localOnlyDesktop() || (failure() && !remoteFailure())
+              ? "modal"
+              : "dim"
+          }
+        />
       </If>
       <View
         style={{
@@ -358,64 +370,16 @@ export function Connection(props: {
         }}
       >
         <If when={localOnlyDesktop()}>
-          <If
-            when={failure()}
-            else={
-              <View
-                style={{
-                  width: "100%",
-                  maxWidth: cardWidth,
-                  borderWidth: 1,
-                  borderColor: c().strong,
-                  backgroundColor: c().canvas,
-                }}
-              >
-                <Header
-                  title={PRODUCT}
-                  layout={props.layout}
-                  inset={space[16]}
-                  dialog
-                />
-                <View style={{ padding: space[16], gap: space[12] }}>
-                  <Label tone="mutedInk">
-                    {uiText("connectStartingLocalHost")}
-                  </Label>
-                </View>
-                <View
-                  style={{
-                    ...row,
-                    justifyContent: "flex-end",
-                    borderTopWidth: 1,
-                    borderColor: c().border,
-                    padding: space[12],
-                    paddingHorizontal: space[16],
-                  }}
-                >
-                  <Button
-                    label={uiText("retry")}
-                    tone="primary"
-                    size={control.sm}
-                    style={{ paddingHorizontal: space[12] }}
-                    busy={busy()}
-                    disabled={busy()}
-                    onPress={retryConnection}
-                  />
-                </View>
-              </View>
-            }
-          >
-            <ConnectionError
-              layout={props.layout}
-              tablet={false}
-              message={failure()!}
-              problem={activeProblem()}
-              address={attempt()}
-              error={activeError()}
-              lastOnline={host.lastOnline()}
-              allowChange={false}
-              onRetry={retryConnection}
-            />
-          </If>
+          <ConnectionDialog
+            tablet={false}
+            message={failure() ?? [PRODUCT, uiText("connectStartingLocalHost")]}
+            problem={activeProblem()}
+            address={attempt()}
+            error={activeError()}
+            lastOnline={host.lastOnline()}
+            busy={!activeProblem() && busy()}
+            onRetry={retryConnection}
+          />
         </If>
 
         <If when={mobilePair()}>
@@ -429,8 +393,7 @@ export function Connection(props: {
             />
           </If>
           <If when={!phone() && activeProblem() === "lost" && failure()}>
-            <ConnectionError
-              layout={props.layout}
+            <ConnectionDialog
               tablet
               message={failure()!}
               problem={activeProblem()}
@@ -495,8 +458,7 @@ export function Connection(props: {
 
         <If when={!localOnlyDesktop() && !mobilePair()}>
           <If when={failure() && !phone() && !remoteFailure()}>
-            <ConnectionError
-              layout={props.layout}
+            <ConnectionDialog
               tablet={tablet()}
               message={failure()!}
               problem={activeProblem()}

@@ -61,7 +61,10 @@ import {
 } from "./src/pages/chat/composer-draft";
 import { Connection, WorkspaceSkeleton } from "./src/pages/connection";
 import { SshPromptDialog } from "./src/pages/settings/ssh/ssh-prompt-dialog";
-import { startLocalHost } from "./src/pages/connection/local-host";
+import {
+  localHostDetail,
+  startLocalHost,
+} from "./src/pages/connection/local-host";
 import {
   connectionMode,
   localFailureKind,
@@ -85,7 +88,6 @@ import { createHost, defaultAddress, Host } from "./src/services/host";
 import { shouldPersistHostAddress } from "./src/services/host-storage-key";
 import { createRelayProfileFromOffer } from "./src/services/relay-transport";
 import { createPictureMode, PictureModes } from "./src/services/picture-mode";
-import { problemText } from "./src/services/problem-text";
 import {
   createNotificationPreferences,
   NotificationPreferences,
@@ -202,7 +204,7 @@ function App() {
           host.start(storedLocal);
         } else {
           host.watchUpgrade(null);
-          localStartError.set(problemText(cause));
+          localStartError.set(localHostDetail(cause));
           localStartFailure.set(localFailureKind(cause));
         }
       } finally {

@@ -46,7 +46,9 @@ test("desktop local-only mode hides remote host selection and offers only local 
   });
 
   await app.waitFor("text:Yuki couldn't start the host");
-  expect(app.shows("text:Fix the issue and retry.")).toBe(true);
+  expect(app.accessibility("role:dialog")?.label).toBe(
+    "Yuki couldn't start the host",
+  );
   expect(app.shows("text:The packaged Yuki host is missing.")).toBe(true);
   expect(app.shows("label:Retry")).toBe(true);
   expect(app.shows("label:Change connection")).toBe(false);
@@ -58,6 +60,30 @@ test("desktop local-only mode hides remote host selection and offers only local 
   await app.press("label:Retry");
   await app.waitFor("text:retries:1");
   expect(app.shows("text:retries:1")).toBe(true);
+});
+
+test("desktop bootstrap diagnostics keep the module error and retry reachable on short windows", async () => {
+  const detail =
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find module " +
+    "/long/path".repeat(80) +
+    "/host/src/store";
+  const app = await open(fixture, {
+    width: 860,
+    height: 440,
+    locale: "en-US",
+    platform: "macos",
+    storage: { localFailure: "local", localError: detail },
+  });
+  await app.waitFor("text:Yuki couldn't start the host");
+  expect(
+    app.shows("text:The bundled host couldn't find a required module."),
+  ).toBe(true);
+  expect(app.shows("label:Details")).toBe(true);
+  expect(app.texts()).toContain(detail);
+  await app.press("label:Details");
+  expect(app.texts()).not.toContain(detail);
+  await app.press("label:Retry");
+  await app.waitFor("text:retries:1");
 });
 
 test("desktop reconnecting banner hides Change host when host switching is disabled", async () => {
@@ -82,6 +108,7 @@ test("desktop local-only mode never shows remote host options while starting", a
   });
 
   await app.waitFor("text:Starting Yuki on this computer");
+  expect(app.count("role:dialog")).toBe(1);
   expect(app.shows("text:Where should the host run?")).toBe(false);
   expect(app.shows("label:Connect to an existing host")).toBe(false);
   expect(app.shows("label:Host address")).toBe(false);

@@ -1,5 +1,8 @@
 import { expect, test } from "nsh/test";
-import { LocalHostError } from "../src/pages/connection/local-host";
+import {
+  localHostDetail,
+  LocalHostError,
+} from "../src/pages/connection/local-host";
 import {
   connectionMode,
   localFailureKind,
@@ -31,6 +34,15 @@ test("localFailureKind maps LocalHostError kinds and generic errors", () => {
   );
   expect(localFailureKind(new LocalHostError("start", "boom"))).toBe("local");
   expect(localFailureKind(new Error("generic"))).toBe("local");
+});
+
+test("local host details retain the bootstrap exception and native process code", () => {
+  const detail =
+    "supervisor.mjs: exit 1\nError [ERR_MODULE_NOT_FOUND]: missing host/src/store";
+  expect(localHostDetail(new LocalHostError("start", detail))).toBe(detail);
+  expect(localHostDetail({ code: "EACCES", message: "yuki-bootstrap" })).toBe(
+    "EACCES: yuki-bootstrap",
+  );
 });
 
 test("shouldShowLoadingSkeleton holds skeleton during desktop auto-start, deep-link pairing, mobile resume, and web load", () => {
