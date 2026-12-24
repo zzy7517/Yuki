@@ -4,6 +4,7 @@ import decoder from "../../../assets/qr-decoder.txt?url";
 import { fill, grow } from "../../components";
 import { media } from "../../components/theme";
 import { layer } from "../../components/tokens";
+import { uiText } from "../../i18n";
 import { scannerDocument } from "./scanner-document";
 
 const cameraOrigin = "https://yuki-camera.invalid/";
@@ -32,7 +33,14 @@ export function Scanner(props: {
     .then(async (response) => {
       if (!response.ok) throw new Error("QR decoder unavailable");
       const source = await response.text();
-      if (!closed) html.set(scannerDocument(source));
+      if (!closed)
+        html.set(
+          scannerDocument(source, {
+            title: uiText("connectScanComputerCode"),
+            hint: uiText("connectScannerPathHint"),
+            close: uiText("close"),
+          }),
+        );
     })
     .catch(unavailable);
   return (
