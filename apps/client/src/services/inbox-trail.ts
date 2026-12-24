@@ -14,6 +14,32 @@ export const rowFocus = signal<{
   messageId: string;
 } | null>(null);
 
+/** Rows backed by a specific message open that message from every Inbox entry point. */
+export function openInboxMessage(
+  item: InboxItemView,
+  open?: (id: string) => void,
+): boolean {
+  const { kind, conversationId, messageId } = item;
+  if (
+    !conversationId ||
+    (kind !== "draft" && kind !== "schedule" && !item.report)
+  ) {
+    return false;
+  }
+  if (messageId) {
+    rowFocus.set({ conversationId, messageId });
+  }
+  open?.(conversationId);
+  return true;
+}
+
+/** Only rows that open the task belong to previous/next task navigation. */
+export function inboxTaskIds(rows: readonly InboxItemView[]): string[] {
+  return rows.flatMap((item) =>
+    item.taskId && !item.report ? [item.taskId] : [],
+  );
+}
+
 const HOUR = 60 * 60 * 1000;
 
 /** Client quiet-hours rule: a day-long snooze landing between 22:00 and 06:00

@@ -177,6 +177,19 @@ const inbox: InboxItemView[] = many
       inboxRow(9, { archived: true, unread: false, title: "Filed" }),
     ];
 
+if (url.endsWith("/reports")) {
+  inbox.unshift(
+    inboxRow(1, {
+      id: "report:task-1:r1",
+      messageId: "r1",
+      kind: "comment",
+      detail: "Deployment ready",
+      report: true,
+      surfacedAt: now,
+    }),
+  );
+}
+
 const operations: CaptainOperationView[] = [
   {
     id: "op-1",
@@ -244,6 +257,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
     const page = signal<Page>("pending");
     const collapsed = signal(false);
     const task = signal("");
+    const opened = signal("");
     const c = () => palette(colorScheme(), paletteId());
     return (
       <Palette.Provider value={c}>
@@ -254,7 +268,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 page={page()}
                 onNavigate={page.set}
                 selected=""
-                onConversation={() => {}}
+                onConversation={opened.set}
                 onCreate={() => {}}
                 onArchived={() => {}}
                 onPalette={() => {}}
@@ -268,6 +282,9 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 }}
               />
               <View style={{ flex: 1 }}>
+                <If when={opened()}>
+                  <Label>{opened()}</Label>
+                </If>
                 <If when={page() === "pending"}>
                   <Pending
                     layout="desktop"

@@ -28,6 +28,17 @@ Worker 调用 `create_subtask` 或 `draft_task` 后可以继续自己的工作�
 
 交付沿用「待验收」，无法继续可标为「已阻塞」。项目对话右侧栏不会把待验收任务重复列在底部的待处理区。需要人作决定时，执行者可以用 `ask_user` 提问，问题仍可从任务和收件箱处理。审阅代码改动时，可在[工作区](workspace/README.md#按行批注并发给执行者)差异视图按行批注并把位置与意见发进任务执行会话。原有的手动验收和收件箱规则保留。
 
+### 全局 Leader 右栏的「待我处理」
+
+[待我处理](../apps/client/src/pages/chat/needs-you.tsx)汇集[可见项目的具体事项](../apps/client/src/pages/chat/needs-you-model.ts)，包括从看板或其他聊天发起的工作。标题单独统计待操作数和未读汇报数，两者都为空时隐藏。下方继续按本聊天展示任务进度。普通进度、运行失败和阻塞状态本身不会新增事项。没有 `inbox.review` 能力的旧主机沿用原右栏。
+
+- 任务问题沿用 `inbox.answer`。运行时提问沿用原会话的 `conversations.answerAsk`，用回复和请求 ID 区分同一轮的先后提问。选择、文字、选项说明和保密字段沿用原问题约定。
+- [主机](../apps/host/src/tasks/inbox.ts)从进入待验收的活动和本次交付生成 `inbox.reviews`，重启时从任务记录重建。验收展示正式摘要，缺少摘要时显示任务标题。通过会完成任务，打回须填写修改意见，意见进入原执行会话并继续工作。再次交付后旧按钮失效。汇总计划不参与验收。
+- 待确认的派单草稿沿用原会话的确认和放弃操作。[外部私聊配对](channels/README.md#接入与验证)只在收到有效发送者 ID 后才可授权。当前主机没有运行时工具审批请求。
+- Worker 通过 `report_to_leader` 新投递到全局 Leader 的每条汇报在收件箱里各有一行，按任务和来源消息 ID 标识。阅读、标为已读与任务验收互相独立。取消或归档任务会归档相应汇报。不会从历史聊天补录，也不收集发给父 Worker 的内部汇报或 `ask_leader` 请示。
+
+右栏跟随主机快照，断线时禁用提交，重连不会重放操作。验证见[右栏交互](../apps/client/test/leader-tasks-rail.test.tsx)、[汇报和验收](../apps/host/test/worker-leader-comms.test.ts)与[私聊授权](../apps/host/test/channel-direct.test.ts)。
+
 ## 任务聊天里的汇报和答复
 
 [提交汇报](../apps/host/src/tasks/runner.ts)时，[任务聊天](../apps/host/src/tasks/chats.ts)把摘要记在原回复的 `text`，并标记 `data.taskReport`。活动记录和 Leader 继续读这份汇报。[会话引擎](../apps/host/src/conversations/engine.ts)把同一轮里不同的最终答复保存在 `data.process` 末尾。

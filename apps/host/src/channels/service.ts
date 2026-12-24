@@ -188,6 +188,19 @@ export class ChannelService {
   }
 
   confirmPair(id: string, code: string, senderId: string): ChannelView {
+    return this.#resolvePair(id, code, senderId, true);
+  }
+
+  rejectPair(id: string, code: string, senderId: string): ChannelView {
+    return this.#resolvePair(id, code, senderId, false);
+  }
+
+  #resolvePair(
+    id: string,
+    code: string,
+    senderId: string,
+    allow: boolean,
+  ): ChannelView {
     const channel = this.#require(id);
     const pair = this.#pairings.get(id);
     if (
@@ -204,10 +217,11 @@ export class ChannelService {
         "expired",
         "Start pairing again and send the new code.",
       );
+    if (allow)
+      this.#store.update(id, {
+        allowedSenders: sendersOf([...channel.allowedSenders, senderId]),
+      });
     this.#forget(id);
-    this.#store.update(id, {
-      allowedSenders: sendersOf([...channel.allowedSenders, senderId]),
-    });
     this.#changed();
     return this.#view(this.#require(id));
   }

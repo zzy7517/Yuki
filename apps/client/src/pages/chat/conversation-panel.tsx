@@ -33,6 +33,7 @@ import { GroupStatus, LeaderStatusStrip } from "./panel-status";
 import { SectionHeading } from "./section-heading";
 
 import { Tabs } from "../../ui";
+import { NeedsYou } from "./needs-you";
 import { LeaderTasks } from "./leader-tasks";
 import { partitionLeaderTasks } from "./leader-tasks-model";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
@@ -106,6 +107,8 @@ export function ConversationPanel(props: {
   onToggleSteps: (session: string) => void;
   onInvite: () => void;
   onRemove: (agentId: string) => void;
+  onNeedConversation?: ((id: string) => void) | undefined;
+  onNeedChannels?: (() => void) | undefined;
   onTask: (id: string) => void;
   onOpenOverview?: (() => void) | undefined;
   onRelatedTask: (id: string) => void;
@@ -117,6 +120,8 @@ export function ConversationPanel(props: {
   const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
   const features = useFeatures();
+  const byItem = (): boolean =>
+    Boolean(props.global) && host.can("inbox.review");
   const leaderPartitions = computed(() =>
     props.global
       ? partitionLeaderTasks({
@@ -125,6 +130,7 @@ export function ConversationPanel(props: {
           conversationId: props.id,
           inboxItems: host.list<InboxItemView>("inbox", "items"),
           pendingInteractions: host.pending(),
+          separateQuestions: byItem(),
         })
       : undefined,
   );
@@ -290,8 +296,8 @@ export function ConversationPanel(props: {
             {(parts) => (
               <LeaderStatusStrip
                 runningTasks={parts().running.length}
-                attentionTasks={parts().attention.length}
-                waitingChat={waiting()}
+                attentionTasks={byItem() ? 0 : parts().attention.length}
+                waitingChat={byItem() ? 0 : waiting()}
                 members={props.members}
               />
             )}
@@ -314,12 +320,23 @@ export function ConversationPanel(props: {
           >
             <SmoothScroll style={grow} scrollbar={false}>
               <If when={props.global}>
-                <LeaderTasks
-                  id={props.id}
-                  layout={props.layout}
-                  partitions={leaderPartitions()}
-                  onTask={props.onTask}
-                />
+                <If when={byItem()}>
+                  <NeedsYou
+                    onTask={props.onTask}
+                    onConversation={props.onNeedConversation}
+                    onChannels={props.onNeedChannels}
+                  />
+                </If>
+                <If when={leaderPartitions()}>
+                  {(parts) => (
+                    <LeaderTasks
+                      layout={props.layout}
+                      partitions={parts()}
+                      byItem={byItem()}
+                      onTask={props.onTask}
+                    />
+                  )}
+                </If>
                 <If when={memory()}>
                   {(scope) => (
                     <MemoryPanel
@@ -406,7 +423,7 @@ export function ConversationPanel(props: {
             </SmoothScroll>
           </If>
           {/* At most half the panel, so the middle keeps its room however much waits. */}
-          <If when={waiting() > 0}>
+          <If when={!byItem() && waiting() > 0}>
             <View
               testID="panel-waiting"
               style={{

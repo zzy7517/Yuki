@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, assert, expect, it, vi } from "vitest";
 import {
   CHANNEL_PLATFORMS,
   type ChannelView,
@@ -54,6 +54,24 @@ it.each(CHANNEL_PLATFORMS)(
       const first = await add("first");
       const row = () => list(world).find((one) => one.id === first);
       await until(() => row()?.status === "connected", "connected");
+      const rejected = await world.call<ChannelResults["pair"]>(
+        "channels",
+        "pair",
+        { channelId: first },
+      );
+      assert.isDefined(rejected.channel.pairing);
+      const request = {
+        channelId: first,
+        code: rejected.channel.pairing.code,
+        senderId: "B",
+      };
+      bot.emit(first, "B", "denied", request.code);
+      await until(() => row()?.pairing?.senderId === "B", "claim to deny");
+      await world.call("channels", "rejectPair", request);
+      await until(() => !row()?.pairing, "request withdrawn");
+      expect(row()?.allowedSenders).toEqual([]);
+      await refused(world.call("channels", "confirmPair", request), "expired");
+      await refused(world.call("channels", "rejectPair", request), "expired");
       const { channel } = await world.call<ChannelResults["pair"]>(
         "channels",
         "pair",
@@ -330,6 +348,14 @@ it("expires an unconfirmed claim and keeps authorization and deduplication throu
     bot.emit(channelId, "new", "1", code);
     await until(() => !!row()?.pairing?.senderId, "claim");
     now += 16 * 60 * 1000;
+    await refused(
+      world.call("channels", "rejectPair", {
+        channelId,
+        senderId: "new",
+        code,
+      }),
+      "expired",
+    );
     await refused(
       world.call("channels", "confirmPair", {
         channelId,

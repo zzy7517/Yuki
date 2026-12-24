@@ -169,6 +169,7 @@ it("matches InboxResults keys to the declared inbox actions", () => {
   type InboxAction = (typeof OPERATION_ACTIONS.inbox)[number];
   type InboxResultKey = keyof import("../src/inbox").InboxResults;
   const checkToResult: Record<InboxAction, true> = {
+    review: true,
     answer: true,
     markRead: true,
     archive: true,

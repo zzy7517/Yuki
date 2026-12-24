@@ -1,4 +1,3 @@
-import type { BoardTaskView, InboxItemView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { cleanup, computed, signal, View } from "nsh";
 import { colors, Label, row } from "../../components";
@@ -28,7 +27,6 @@ import {
   type LeaderTaskGroup,
   type LeaderTaskPartitions,
   linearKindOf,
-  partitionLeaderTasks,
 } from "./leader-tasks-model";
 
 const tooltipMaxWidth = 320;
@@ -85,9 +83,9 @@ function GroupSection(props: {
 }
 
 export function LeaderTasks(props: {
-  id: string;
   layout?: Layout;
-  partitions?: LeaderTaskPartitions;
+  partitions: LeaderTaskPartitions;
+  byItem: boolean;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
@@ -98,18 +96,7 @@ export function LeaderTasks(props: {
 
   const busyTaskId = signal<string | undefined>(undefined);
 
-  const partitions = computed(
-    () =>
-      props.partitions ??
-      partitionLeaderTasks({
-        tasks: host.tasks(),
-        archived: host.list<BoardTaskView>("tasks", "archived"),
-        conversationId: props.id,
-        inboxItems: host.list<InboxItemView>("inbox", "items"),
-        pendingInteractions: host.pending(),
-      }),
-  );
-
+  const partitions = (): LeaderTaskPartitions => props.partitions;
   const projects = computed(
     () =>
       new Map([
@@ -118,6 +105,11 @@ export function LeaderTasks(props: {
       ]),
   );
 
+  const queued = computed(() =>
+    props.byItem
+      ? [...partitions().attention, ...partitions().queued]
+      : partitions().queued,
+  );
   const hasLive = () => partitions().active > 0;
   const footerEntries = computed(() => [
     ...partitions().history,
@@ -169,6 +161,7 @@ export function LeaderTasks(props: {
             ),
         };
       case "review":
+        if (props.byItem) return undefined;
         return {
           label: uiText("leaderTaskActionReview"),
           danger: false,
@@ -176,6 +169,7 @@ export function LeaderTasks(props: {
           run: () => props.onTask(task.id),
         };
       case "question":
+        if (props.byItem) return undefined;
         return {
           label: uiText("leaderTaskActionReply"),
           danger: false,
@@ -224,7 +218,7 @@ export function LeaderTasks(props: {
           {uiText("noTasksInThisGroupYet")}
         </Label>
       </If>
-      <If when={partitions().attention.length}>
+      <If when={!props.byItem && partitions().attention.length}>
         <GroupSection
           id="attention"
           label={uiText("leaderTasksGroupAttention")}
@@ -243,13 +237,17 @@ export function LeaderTasks(props: {
           <Rows entries={partitions().running} group="running" />
         </GroupSection>
       </If>
-      <If when={partitions().queued.length}>
+      <If when={queued().length}>
         <GroupSection
           id="queued"
-          label={uiText("leaderTasksGroupQueued")}
-          count={partitions().queued.length}
+          label={uiText(
+            props.byItem && partitions().attention.length
+              ? "needsProgress"
+              : "leaderTasksGroupQueued",
+          )}
+          count={queued().length}
         >
-          <Rows entries={partitions().queued} group="queued" />
+          <Rows entries={queued()} group="queued" />
         </GroupSection>
       </If>
       <If when={!hasLive() && hasFooter()}>

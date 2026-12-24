@@ -9,13 +9,14 @@ import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
   InboxItemView,
+  InboxReview,
   TaskResults,
   TaskRunView,
 } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 import { WORKER_MESSAGE_MAX_BODY_BYTES } from "../src/tasks/worker-messages";
 import { toolsOf } from "./tools";
 import { registryOf, runtimeOf, section, until, World } from "./world";
@@ -78,6 +79,141 @@ async function waitRun(
 }
 
 describe("Worker report_to_leader and ask_leader MCP tools", () => {
+  it("keeps two live reports independent through return, redelivery and acceptance", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inputs: string[] = [];
+    const turn = async (said: ScriptedTurn) => {
+      const tools = await toolsOf(said);
+      assert.isDefined(tools);
+      if (!(await tools.names()).includes("finish_task")) {
+        said.say("Noted.");
+        return;
+      }
+      inputs.push(said.input);
+      if (inputs.length === 1) {
+        await tools.call("comment_task", { body: "Ordinary progress" });
+        for (const body of ["API verified", "Migration ready"])
+          await tools.call("report_to_leader", { body });
+        await Promise.race([
+          held,
+          new Promise<void>((resolve) =>
+            said.signal.addEventListener("abort", () => resolve(), {
+              once: true,
+            }),
+          ),
+        ]);
+      }
+      await tools.call("finish_task", { summary: `Delivery ${inputs.length}` });
+      said.say("Done.");
+    };
+    let world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+    });
+    try {
+      const dir = join(world.dataDir, "needs-you");
+      initGitRepo(dir);
+      const { project } = await world.project(dir);
+      const leader = await world.agent("Leader", "claude");
+      const worker = await world.agent("Worker", "claude");
+      await world.call("conversations", "ensureGlobalLeader", {
+        agentId: leader.id,
+      });
+      await world.follow("inbox");
+      const {
+        tasks: [made],
+      } = await world.call<TaskResults["create"]>("tasks", "create", {
+        projectId: project.id,
+        tasks: [
+          {
+            title: "Migration",
+            description: "Upgrade API",
+            assignee: worker.id,
+          },
+        ],
+      });
+      assert.isDefined(made);
+      const taskId = made.id;
+      await world.follow(`tasks.${taskId}`);
+      const reports = () =>
+        (section<InboxItemView[]>(world.client, "inbox", "items") ?? []).filter(
+          (i) => i.taskId === taskId && i.report && i.unread && !i.archived,
+        );
+      const review = () =>
+        section<InboxReview[]>(world.client, "inbox", "reviews")?.find(
+          (i) => i.taskId === taskId,
+        );
+      await until(
+        () => reports().length === 2,
+        "two notifications on a running task",
+      );
+      expect(taskDetail(world, taskId)?.status).toBe("in_progress");
+      expect(
+        reports()
+          .map((r) => r.detail)
+          .sort(),
+      ).toEqual(["API verified", "Migration ready"]);
+      const [one, two] = reports();
+      assert.isDefined(one);
+      assert.isDefined(two);
+      expect(one.messageId).not.toBe(two.messageId);
+      await world.call("inbox", "markRead", { ids: [one.id] });
+      await until(() => reports().length === 1, "mark just one report");
+      expect(reports()[0]?.id).toBe(two.id);
+      release();
+      await waitRun(world, taskId, "completed", 0);
+      await until(() => review()?.summary === "Delivery 1", "first delivery");
+      const id = review()?.id;
+      assert.isDefined(id);
+      await world.halt();
+      world = await World.start({
+        dataDir: world.dataDir,
+        runtimes: registryOf(runtimeOf("claude", turn)),
+      });
+      await world.follow("inbox");
+      await world.follow(`tasks.${taskId}`);
+      expect(review()?.id).toBe(id);
+      expect(reports().map((r) => r.id)).toEqual([two.id]);
+      const sendBack = {
+        taskId,
+        id,
+        decision: "return",
+        feedback: "Include rollback steps",
+      };
+      await expect(
+        world.call("inbox", "review", { ...sendBack, feedback: " " }),
+      ).rejects.toThrow();
+      expect(review()?.id).toBe(id);
+      const race = await Promise.allSettled([
+        world.call("inbox", "review", sendBack),
+        world.call("inbox", "review", sendBack),
+      ]);
+      expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      await until(() => review()?.summary === "Delivery 2", "updated delivery");
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]).toContain("Include rollback steps");
+      const next = review()?.id;
+      assert.isDefined(next);
+      expect(next).not.toBe(id);
+      await expect(
+        world.call("inbox", "review", { taskId, id, decision: "accept" }),
+      ).rejects.toThrow();
+      const accept = { taskId, id: next, decision: "accept" };
+      await world.call("inbox", "review", accept);
+      await until(
+        () => !review() && taskDetail(world, taskId)?.status === "done",
+        "review leaves",
+      );
+      await expect(world.call("inbox", "review", accept)).rejects.toThrow();
+      expect(reports().map((r) => r.id)).toEqual([two.id]);
+    } finally {
+      release();
+      await world.stop();
+    }
+  }, 30_000);
+
   it("exposes report_to_leader and ask_leader only to Workers, wakes Global Leader on report/ask, and handles validation and missing Leader", async () => {
     const toolSnapshots: Record<string, string[]> = {};
     const workerResults: Record<string, { text: string; refused: boolean }> =

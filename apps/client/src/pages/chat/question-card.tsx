@@ -42,6 +42,7 @@ export function questionSubmission(id: () => string) {
 
 export function Choice(props: {
   hint?: string;
+  showHint?: boolean;
   label: string;
   selected?: boolean;
   quiet?: boolean;
@@ -78,7 +79,13 @@ export function Choice(props: {
       style={{
         ...row,
         justifyContent: "center",
-        height: control.md,
+        ...(props.showHint
+          ? {
+              minHeight: control.md,
+              maxWidth: "100%",
+              paddingVertical: space[4],
+            }
+          : { height: control.md }),
         paddingHorizontal: space[12],
         borderWidth: 1,
         borderColor: props.selected
@@ -98,7 +105,9 @@ export function Choice(props: {
         tone={tone()}
         style={{ opacity: waiting() ? 0 : 1 }}
       >
-        {props.label}
+        {props.showHint && props.hint
+          ? `${props.label} · ${props.hint}`
+          : props.label}
       </Label>
       <If when={waiting()}>
         <View
@@ -138,11 +147,13 @@ export function questionLit(id: string): boolean {
 export function QuestionFrame(props: {
   id: string;
   testID: string;
+  inline?: boolean;
   agentId: string | null;
   children: JSX.Element;
 }) {
   const c = colors();
   const host = useHost();
+  if (props.inline) return <View testID={props.testID}>{props.children}</View>;
   const name = () => host.agentDisplay(props.agentId)?.name ?? uiText("agent");
   return (
     <View

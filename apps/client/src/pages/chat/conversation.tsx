@@ -233,6 +233,8 @@ export function Conversation(props: {
   /** A tablet's group list is folded away: the button that brings it back, before the title. */
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
+  onNeedConversation?: ((id: string) => void) | undefined;
+  onNeedChannels?: (() => void) | undefined;
   onTask: (id: string) => void;
   /** Opens the global Tasks overview page from the Leader panel. */
   onOpenTasksOverview?: (() => void) | undefined;
@@ -878,6 +880,14 @@ export function Conversation(props: {
         onTask={(id) => {
           drawer.set(false);
           openTask(id);
+        }}
+        onNeedConversation={(id) => {
+          drawer.set(false);
+          props.onNeedConversation?.(id);
+        }}
+        onNeedChannels={() => {
+          drawer.set(false);
+          props.onNeedChannels?.();
         }}
         onOpenOverview={
           props.onOpenTasksOverview

@@ -67,6 +67,13 @@ export function registerChannels(deps: {
         args.string("senderId"),
       ),
     })),
+    op(deps.wire, "channels", "rejectPair", (args) => ({
+      channel: channels.rejectPair(
+        args.string("channelId"),
+        args.string("code"),
+        args.string("senderId"),
+      ),
+    })),
     op(deps.wire, "channels", "add", (args) => ({
       channel: channels.add({
         platform: args.string("platform"),

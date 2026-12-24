@@ -16,7 +16,11 @@ import { icon, radius, space, weight } from "../components/tokens";
 import { DisclosureMark } from "../ui/disclosure";
 import { uiText, useText } from "../i18n";
 import { TaskGlyph } from "../pages/tasks/status";
-import { rowFocus, openFromInbox } from "../services/inbox-trail";
+import {
+  openInboxMessage,
+  inboxTaskIds,
+  openFromInbox,
+} from "../services/inbox-trail";
 import { selectOpenRows } from "../services/inbox/order";
 import { inboxSectionFolded } from "../services/inbox/view";
 import { relativeTime, useHost } from "../services/host";
@@ -61,12 +65,18 @@ export function InboxSection(props: {
   /** The rows of the open list, newest first. The count beside the title is of these. */
   const rows = () => selectOpenRows(items(), now());
   const unread = () => rows().filter((item) => item.unread).length;
+  const label = (item: InboxItemView): string => {
+    const title = item.report ? item.detail : item.title;
+    return item.number === null ? title : `#${item.number} ${title}`;
+  };
   const visible = () => {
     const all = rows();
     if (expanded() || all.length <= previewCount) return all;
     const head = all.slice(0, previewCount);
     // The task being looked at stays in view when new rows push it past the count.
-    const current = all.find((item) => item.taskId === props.taskId);
+    const current = all.find(
+      (item) => !item.report && item.taskId === props.taskId,
+    );
     if (current && !head.some((item) => item.id === current.id))
       return [...head.slice(0, previewCount - 1), current];
     return head;
@@ -80,26 +90,11 @@ export function InboxSection(props: {
       void host
         .call("inbox", "markRead", { ids: [item.id], unread: false })
         .catch(() => {});
-    if (
-      (item.kind === "draft" || item.kind === "schedule") &&
-      item.conversationId
-    ) {
-      if (item.messageId)
-        rowFocus.set({
-          conversationId: item.conversationId,
-          messageId: item.messageId,
-        });
-      props.onConversation(item.conversationId);
+    if (openInboxMessage(item, props.onConversation)) {
       return;
     }
     if (item.taskId) {
-      openFromInbox(
-        rows()
-          .map((row) => row.taskId)
-          .filter((id): id is string => id !== null),
-        item.taskId,
-        props.onOpenTask,
-      );
+      openFromInbox(inboxTaskIds(rows()), item.taskId, props.onOpenTask);
     }
   }
 
@@ -205,15 +200,13 @@ export function InboxSection(props: {
                 <Each of={visible()} key={(item) => item.id}>
                   {(item) => {
                     const current = () =>
-                      props.taskId !== "" && item().taskId === props.taskId;
+                      !item().report &&
+                      props.taskId !== "" &&
+                      item().taskId === props.taskId;
                     return (
                       <View
                         role="button"
-                        accessibilityLabel={
-                          item().number == null
-                            ? item().title
-                            : `#${item().number} ${item().title}`
-                        }
+                        accessibilityLabel={label(item())}
                         accessibilityState={{ selected: current() }}
                         onPress={() => openRow(item())}
                         hoverStyle={{
@@ -282,9 +275,7 @@ export function InboxSection(props: {
                               item().unread ? weight.strong : weight.regular
                             }
                           >
-                            {item().number == null
-                              ? item().title
-                              : `#${item().number} ${item().title}`}
+                            {label(item())}
                           </Label>
                         </View>
                         <If when={item().unread}>

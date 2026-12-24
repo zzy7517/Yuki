@@ -176,6 +176,7 @@ export function classifyLeaderTask(
   task: BoardTaskView,
   questions: LeaderTaskQuestionIndex,
   archived = false,
+  separateQuestions = false,
 ): ClassifiedLeaderTask {
   const base = archived ? { archived: true } : {};
   if (task.status === "done") {
@@ -184,7 +185,12 @@ export function classifyLeaderTask(
   if (task.status === "cancelled") {
     return { task, group: "history", kind: "cancelled", rank: 0, ...base };
   }
-  if (hasPendingQuestion(task, questions)) {
+  const executing =
+    task.status === "in_progress" && isExecutingRunStatus(task.runStatus);
+  if (
+    hasPendingQuestion(task, questions) &&
+    !(separateQuestions && executing)
+  ) {
     return { task, group: "attention", kind: "question", rank: 0, ...base };
   }
   if (task.status === "in_review") {
@@ -205,7 +211,7 @@ export function classifyLeaderTask(
   if (task.status === "in_progress" && task.runStatus === "failed") {
     return { task, group: "attention", kind: "failed", rank: 3, ...base };
   }
-  if (task.status === "in_progress" && isExecutingRunStatus(task.runStatus)) {
+  if (executing) {
     return {
       task,
       group: "running",
@@ -268,6 +274,8 @@ export function partitionLeaderTasks(params: {
   conversationId: string;
   inboxItems: readonly InboxItemView[];
   pendingInteractions: readonly InteractionView[];
+  /** A running task can have a live question in the independent Needs You panel. */
+  separateQuestions?: boolean;
 }): LeaderTaskPartitions {
   const questions = buildQuestionIndex(
     params.inboxItems,
@@ -284,7 +292,12 @@ export function partitionLeaderTasks(params: {
       continue;
     }
     seen.add(task.id);
-    const entry = classifyLeaderTask(task, questions);
+    const entry = classifyLeaderTask(
+      task,
+      questions,
+      false,
+      params.separateQuestions,
+    );
     if (entry.group === "attention") attention.push(entry);
     else if (entry.group === "running") running.push(entry);
     else if (entry.group === "queued") queued.push(entry);

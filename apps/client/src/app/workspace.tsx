@@ -1156,6 +1156,8 @@ export function Workspace(props: {
             attachExpandList={attachListToggle}
             onPending={() => navigate("pending")}
             onTask={openTask}
+            onNeedConversation={openConversationTarget}
+            onNeedChannels={() => showSettings("Messaging")}
             onOpenTasksOverview={
               features.tasks() ? () => navigate("tasks") : undefined
             }

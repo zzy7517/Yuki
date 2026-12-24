@@ -47,7 +47,8 @@ import { follow, relativeTime, useHost } from "../../services/host";
 import { inboxSecondLine } from "../../services/inbox/detail";
 import { selectOpenRows } from "../../services/inbox/order";
 import {
-  rowFocus,
+  openInboxMessage,
+  inboxTaskIds,
   inboxOpenUnread,
   openFromInbox,
   parseSnoozeTime,
@@ -131,7 +132,7 @@ export function QuestionDialog(props: {
   );
 }
 
-/** The inbox: one row per task, newest first, plus Captain's proposals and routine reports. */
+/** The inbox: folded task rows and individual reports, newest first, plus Captain's proposals and routine reports. */
 export function Pending(props: {
   layout: Layout;
   onTask?: (id: string) => void;
@@ -164,10 +165,6 @@ export function Pending(props: {
   const now = () => Date.now();
   /** The rows of the inbox's one list: what is neither archived nor still snoozed, newest first. */
   const rows = () => selectOpenRows(stored(), now());
-  const taskIds = () =>
-    rows()
-      .map((item) => item.taskId)
-      .filter((id): id is string => id !== null);
   const operations = () =>
     host.list<CaptainOperationView>("captain", "operations");
   const proposals = () =>
@@ -221,23 +218,16 @@ export function Pending(props: {
   }
   function openRow(item: InboxItemView) {
     if (item.unread) void mark([item.id], false);
-    if (
-      (item.kind === "draft" || item.kind === "schedule") &&
-      item.conversationId
-    ) {
-      if (item.messageId)
-        rowFocus.set({
-          conversationId: item.conversationId,
-          messageId: item.messageId,
-        });
-      props.onConversation?.(item.conversationId);
+    if (openInboxMessage(item, props.onConversation)) {
       return;
     }
     // A task row, including a question, opens the existing task page. The
     // question card lives at the top of that page. A question with no task
     // still answers in place.
     if (item.taskId) {
-      openFromInbox(taskIds(), item.taskId, (id) => props.onTask?.(id));
+      openFromInbox(inboxTaskIds(rows()), item.taskId, (id) =>
+        props.onTask?.(id),
+      );
       return;
     }
     if (item.kind === "question" && item.messageId)
@@ -370,7 +360,9 @@ export function Pending(props: {
           <Each of={rows()} key={(item) => item.id}>
             {(item, index) => {
               const current = () =>
-                (props.taskId ?? "") !== "" && item().taskId === props.taskId;
+                !item().report &&
+                (props.taskId ?? "") !== "" &&
+                item().taskId === props.taskId;
               return (
                 <View
                   role="button"
@@ -397,7 +389,9 @@ export function Pending(props: {
                     borderColor: c().border,
                     backgroundColor: current()
                       ? c().selected
-                      : item().taskId && justCompleted(item().taskId!)
+                      : !item().report &&
+                          item().taskId &&
+                          justCompleted(item().taskId ?? "")
                         ? c().greenFill // design-value: momentary completion flash before inbox row leaves
                         : undefined,
                     cursor: "pointer",
@@ -555,7 +549,7 @@ export function Pending(props: {
             onSnooze={(choice) => void snooze([item().id], snoozeUntil(choice))}
             onCustom={() => customFor.set(item().id)}
             onTogglePin={
-              item().taskId && host.can("tasks.update")
+              !item().report && item().taskId && host.can("tasks.update")
                 ? () =>
                     void host.action(() =>
                       host.call("tasks", "update", {
