@@ -230,6 +230,7 @@ export const OPERATION_ACTIONS = {
     "status",
     "devices",
     "configure",
+    "startLocal",
     "createPairingCode",
     "revokeDevice",
   ],

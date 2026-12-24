@@ -85,6 +85,7 @@ function Fixture() {
   const initialStatus = (): RelayStatusView => {
     switch (mode) {
       case "connected":
+      case "local-switch":
       case "pair-only":
       case "oversized-qr":
       case "revoke-fail":
@@ -163,7 +164,7 @@ function Fixture() {
     if (mode === "unsupported") return ["machines.list"];
     if (mode === "pair-only")
       return ["machines.list", "relay.createPairingCode"];
-    return [
+    const base = [
       "machines.list",
       "relay.status",
       "relay.devices",
@@ -171,6 +172,14 @@ function Fixture() {
       "relay.createPairingCode",
       "relay.revokeDevice",
     ];
+    if (
+      mode === "local-disabled" ||
+      mode === "local-fail" ||
+      mode === "local-switch"
+    ) {
+      return [...base, "relay.startLocal"];
+    }
+    return base;
   };
 
   const sync = () => {
@@ -236,6 +245,7 @@ function Fixture() {
           ...relayStatus(),
           configured: false,
           url: null,
+          managedLocal: false,
           status: "disabled",
           activeClients: 0,
           error: null,
@@ -245,10 +255,30 @@ function Fixture() {
           ...relayStatus(),
           configured: true,
           url,
+          managedLocal: false,
           status: "connected",
           error: null,
         });
       }
+      sync();
+      return relayStatus() as T;
+    }
+    if (target === "relay" && action === "startLocal") {
+      if (mode === "local-fail") {
+        throw new WireError(
+          "server",
+          "No LAN IP address found. Join a Wi-Fi or Ethernet LAN, or configure a custom Relay address.",
+        );
+      }
+      relayStatus.set({
+        ...relayStatus(),
+        configured: true,
+        url: "ws://192.168.1.42:8799",
+        managedLocal: true,
+        status: "connected",
+        activeClients: 0,
+        error: null,
+      });
       sync();
       return relayStatus() as T;
     }

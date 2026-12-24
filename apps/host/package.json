@@ -18,6 +18,7 @@
     "@yuki/client-contracts": "*",
     "@yuki/client-wire-proto": "*",
     "@yuki/places": "*",
+    "@yuki/relay": "*",
     "@yuki/relay-contract": "*",
     "@mastra/core": "1.91.0",
     "@mastra/libsql": "1.35.1",
@@ -30,7 +31,6 @@
   },
   "devDependencies": {
     "@ai-sdk/provider": "2.0.5",
-    "@types/ws": "^8.18.0",
-    "@yuki/relay": "*"
+    "@types/ws": "^8.18.0"
   }
 }

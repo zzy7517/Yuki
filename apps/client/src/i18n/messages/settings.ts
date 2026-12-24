@@ -606,6 +606,13 @@ export const settingsMessages = {
     "Connect to a Relay server above to generate a pairing QR code or link",
     "请先在上方连接中转服务器，再生成配对二维码或链接",
   ],
+  relayLocalBadge: ["Local Wi-Fi", "本机局域网"],
+  relayLocalReadyHint: [
+    "Start the built-in local relay on this Wi-Fi and generate a pairing QR code",
+    "在同一 Wi-Fi 下点击即可开启本机加密中转并生成配对二维码",
+  ],
+  relayStartLocalAndPair: ["Start & show pairing QR", "开启并生成二维码"],
+  relayUseLocal: ["Use local Wi-Fi", "使用本机局域网"],
   relayForceModeLabel: ["Force relay route", "强制走中转"],
   relayForceModeHint: [
     "Always route through the Relay instead of trying direct LAN first",

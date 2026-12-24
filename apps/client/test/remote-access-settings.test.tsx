@@ -282,3 +282,66 @@ test("renders complete Chinese copy on desktop and phone", async () => {
   expect(phone.texts()).toContain("已连接");
   phone.dispose();
 });
+
+test("one-click built-in local relay starts and renders pairing QR directly from Settings", async () => {
+  const app = await openSettings({
+    mode: "local-disabled",
+    initial: "Remote access",
+  });
+  await app.waitFor("id:relay-pairing-local-start");
+  expect(app.shows("label:Start & show pairing QR")).toBe(true);
+  expect(app.shows("id:relay-pairing-disabled")).toBe(false);
+
+  await app.press("label:Start & show pairing QR");
+  await app.waitFor("id:relay-pairing-qr");
+  expect(calls(app).some((line) => line.includes("relay.startLocal {}"))).toBe(
+    true,
+  );
+  expect(
+    calls(app).some((line) =>
+      line.includes('relay.createPairingCode {"mode":"relay-only"}'),
+    ),
+  ).toBe(true);
+  expect(app.texts()).toContain("Local Wi-Fi · ws://192.168.1.42:8799");
+  expect(app.shows("label:Disconnect")).toBe(true);
+
+  await app.press("label:Disconnect");
+  await app.waitFor("id:relay-pairing-local-start");
+  expect(app.shows("id:relay-pairing-qr")).toBe(false);
+  app.dispose();
+
+  // Chinese copy for built-in local relay start.
+  const zh = await openSettings({
+    mode: "local-disabled",
+    initial: "Remote access",
+    locale: "zh-CN",
+  });
+  await zh.waitFor("label:开启并生成二维码");
+  await zh.press("label:开启并生成二维码");
+  await zh.waitFor("id:relay-pairing-qr");
+  expect(zh.texts()).toContain("本机局域网 · ws://192.168.1.42:8799");
+  zh.dispose();
+
+  // Error surface when no LAN network is available.
+  const failed = await openSettings({
+    mode: "local-fail",
+    initial: "Remote access",
+  });
+  await failed.waitFor("label:Start & show pairing QR");
+  await failed.press("label:Start & show pairing QR");
+  await failed.waitFor("id:relay-error");
+  expect(failed.shows("text:/No LAN IP address found/")).toBe(true);
+  failed.dispose();
+
+  // Switching from custom external relay back to built-in local Wi-Fi relay.
+  const switcher = await openSettings({
+    mode: "local-switch",
+    initial: "Remote access",
+  });
+  await switcher.waitFor("label:Use local Wi-Fi");
+  await switcher.press("label:Use local Wi-Fi");
+  await switcher.waitUntil(() =>
+    switcher.texts().includes("Local Wi-Fi · ws://192.168.1.42:8799"),
+  );
+  switcher.dispose();
+});
