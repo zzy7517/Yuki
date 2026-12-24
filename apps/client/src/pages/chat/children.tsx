@@ -9,7 +9,10 @@ import {
   Selectable,
 } from "../../components";
 import { canHover, touchScreen } from "../../components/menu";
-import { StatusDot } from "../../components/status-dot";
+import {
+  LinearStatusIcon,
+  type LinearStatusKind,
+} from "../../components/status-dot";
 import {
   border,
   control,
@@ -32,9 +35,43 @@ const STATUS_KEYS = {
   stopped: "centerSubagentStatusStopped",
 } as const;
 
+export function nativeChildStatusLabel(
+  status: NativeChildView["status"],
+): string {
+  return uiText(STATUS_KEYS[status]);
+}
+
+export function nativeChildStatusKind(
+  status: NativeChildView["status"],
+): LinearStatusKind {
+  switch (status) {
+    case "running":
+      return "running";
+    case "completed":
+      return "done";
+    case "failed":
+      return "failed";
+    case "stopped":
+      return "stopped";
+    case "paused":
+      return "paused";
+    case "pending":
+      return "queued";
+  }
+}
+
+export function nativeChildStatusTone(
+  status: NativeChildView["status"],
+): "blue" | "green" | "red" | "muted" {
+  if (status === "failed") return "red";
+  if (status === "running") return "blue";
+  if (status === "completed") return "green";
+  return "muted";
+}
+
 function childMeta(child: NativeChildView) {
   return [
-    uiText(STATUS_KEYS[child.status]),
+    nativeChildStatusLabel(child.status),
     child.background ? uiText("centerSubagentBackground") : "",
     child.model,
     (child.rounds ?? 1) > 1
@@ -68,7 +105,6 @@ export function AgentTree(props: {
     <Each of={props.nodes} key={(node) => node.id}>
       {(node, index) => {
         const failed = () => node().status === "failed";
-        const running = () => node().status === "running";
         const last = () => index() === props.nodes.length - 1;
         return (
           <View
@@ -83,22 +119,14 @@ export function AgentTree(props: {
               accessibilityElementsHidden
               style={{
                 alignItems: "center",
-                paddingTop: space[8],
+                paddingTop: space[4],
                 gap: space[4],
               }}
             >
-              <StatusDot
-                running={running()}
-                failed={failed()}
-                color={
-                  failed()
-                    ? c().red
-                    : running()
-                      ? c().blue
-                      : node().status === "completed"
-                        ? c().green
-                        : c().muted
-                }
+              <LinearStatusIcon
+                kind={nativeChildStatusKind(node().status)}
+                color={c()[nativeChildStatusTone(node().status)]}
+                size={icon.sm}
               />
               <If when={!last()}>
                 <View

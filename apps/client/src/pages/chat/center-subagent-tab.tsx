@@ -30,7 +30,7 @@ import {
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { Spinner } from "../../components/spinner";
-import { StatusDot } from "../../components/status-dot";
+import { LinearStatusIcon } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
@@ -40,17 +40,13 @@ import type {
   CenterSubagentTab,
   CenterTabsController,
 } from "./center-tabs-state";
+import {
+  nativeChildStatusKind,
+  nativeChildStatusLabel,
+  nativeChildStatusTone,
+} from "./children";
 import { ConversationTimeline } from "./conversation-timeline";
 import type { OpenReference } from "./workspace-links";
-
-const STATUS_KEYS = {
-  running: "centerSubagentStatusRunning",
-  pending: "centerSubagentStatusPending",
-  paused: "centerSubagentStatusPaused",
-  completed: "centerSubagentStatusCompleted",
-  failed: "centerSubagentStatusFailed",
-  stopped: "centerSubagentStatusStopped",
-} as const;
 
 export interface KeyedNativeChildStep {
   readonly key: string;
@@ -284,7 +280,7 @@ export function projectNativeChildMessages(input: {
     }
 
     for (const note of statusNotes) {
-      const label = [uiText(STATUS_KEYS[note.status]), note.summary]
+      const label = [nativeChildStatusLabel(note.status), note.summary]
         .filter(Boolean)
         .join(" · ");
       if (!label) continue;
@@ -473,18 +469,11 @@ export function CenterSubagentTabView(props: {
     sessionChildren().filter((item) => item.parentId === props.tab.childKey),
   );
 
-  const statusColor = (status: NativeChildView["status"] | undefined) => {
-    if (status === "failed") return c().red;
-    if (status === "running") return c().blue;
-    if (status === "completed") return c().green;
-    return c().muted;
-  };
-
   const metaLine = computed(() => {
     const item = child();
     if (!item) return "";
     const parts = [
-      uiText(STATUS_KEYS[item.status]),
+      nativeChildStatusLabel(item.status),
       item.background ? uiText("centerSubagentBackground") : "",
       item.model ?? "",
       item.runtime ?? "",
@@ -553,11 +542,15 @@ export function CenterSubagentTabView(props: {
               flexShrink: 0,
             }}
           >
-            <StatusDot
-              running={child()?.status === "running"}
-              failed={child()?.status === "failed"}
-              color={statusColor(child()?.status)}
-            />
+            <If when={child()}>
+              {(item) => (
+                <LinearStatusIcon
+                  kind={nativeChildStatusKind(item().status)}
+                  color={c()[nativeChildStatusTone(item().status)]}
+                  size={icon.md}
+                />
+              )}
+            </If>
             <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
               <View style={{ ...row, alignItems: "center", gap: space[8] }}>
                 <Label

@@ -80,7 +80,42 @@ test("left sidebar two-level tree shows L1 project chats and tasks, L2 task free
     app.shows("id:project-task-subagent-t101-child-explore-1 >> text:Explore"),
   ).toBe(true);
   expect(
+    app.shows("id:project-task-subagent-status-t101-child-explore-1-running"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-t101-child-explore-1 >> text:运行中"),
+  ).toBe(true);
+  expect(
     app.shows("id:project-task-subagent-t101-child-explore-1 >> text:子智能体"),
+  ).toBe(false);
+
+  // Completed subagent shows a done checkmark icon with a quiet right edge (no redundant text).
+  expect(
+    app.shows(
+      "id:project-task-subagent-t101-child-done-2 >> text:Survey host core",
+    ),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-status-t101-child-done-2-done"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-t101-child-done-2 >> text:已完成"),
+  ).toBe(false);
+  expect(
+    app.shows("id:project-task-subagent-t101-child-done-2 >> text:子智能体"),
+  ).toBe(false);
+
+  // Failed subagent surfaces a failed cross icon and explicit failure label.
+  expect(
+    app.shows(
+      "id:project-task-subagent-t101-child-failed-3 >> text:Verify lint",
+    ),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-status-t101-child-failed-3-failed"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-t101-child-failed-3 >> text:失败"),
   ).toBe(true);
 
   // Clicking L2 Subagent opens the task and focuses the read-only Subagent center tab (unified timeline).

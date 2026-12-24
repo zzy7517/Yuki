@@ -564,6 +564,38 @@ function Fixture() {
     updatedAt: now,
   };
 
+  const completedSubagent: NativeChildView = {
+    id: "child-done-2",
+    name: "Survey host core",
+    status: "completed",
+    background: true,
+    model: "claude-sonnet",
+    runtime: "claude",
+    capability: "live_stream",
+    depth: 0,
+    rounds: 1,
+    stepCount: 1,
+    summary: "Completed survey",
+    startedAt: now + 1,
+    updatedAt: now + 2,
+  };
+
+  const failedSubagent: NativeChildView = {
+    id: "child-failed-3",
+    name: "Verify lint",
+    status: "failed",
+    background: true,
+    model: "claude-sonnet",
+    runtime: "claude",
+    capability: "live_stream",
+    depth: 0,
+    rounds: 1,
+    stepCount: 1,
+    summary: "Lint failed",
+    startedAt: now + 2,
+    updatedAt: now + 3,
+  };
+
   const subagentDetail: NativeChildDetail = {
     sessionId: "sess-exec-101",
     childKey: "child-explore-1",
@@ -710,7 +742,11 @@ function Fixture() {
       },
       "tasks.t101": { sections: { task: t101 } },
       "tasks.t102": { sections: { task: task102Archived } },
-      "sessions.sess-exec-101": { sections: { nativeChildren: [subagent] } },
+      "sessions.sess-exec-101": {
+        sections: {
+          nativeChildren: [subagent, completedSubagent, failedSubagent],
+        },
+      },
       [subagentDetail.streamTarget]: {
         sections: {
           meta: {
