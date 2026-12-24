@@ -1165,14 +1165,10 @@ export function Message(props: {
   const pieces = computed(() =>
     runFlowPieces(content().steps, inserts(), progressNotes(), active()),
   );
-  const lastSegmentId = computed(() => {
-    const list = pieces();
-    for (let index = list.length - 1; index >= 0; index--) {
-      const piece = list[index];
-      if (piece?.type === "segment") return piece.segment.id;
-    }
-    return undefined;
-  });
+  // Inserts can follow the active process until the session records their steers.
+  const lastSegmentId = computed(
+    () => pieces().findLast((piece) => piece.type === "segment")?.segment.id,
+  );
   /** Steps across every thinking process; an insert is the boundary, not a step. */
   const hasSteps = computed(() =>
     content().steps.some((step) => step.type !== "steer"),
@@ -1507,8 +1503,7 @@ export function Message(props: {
           onSendNow={canSendNow() ? sendQueued : undefined}
           sendNowBusy={sendingNow}
         />
-        {/* Keep View more with Stop even when inserts arrive before their
-         * transcript rows. Reserve its height until the first step arrives. */}
+        {/* Reserve the row before the first step so the answer stays put. */}
         <If when={live()}>
           <View
             style={{
