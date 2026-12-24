@@ -92,7 +92,8 @@ test("a short upward scroll pauses streaming until the reader returns to the end
   const app = await page();
   const last = "text:Turn 40";
   const end = box(app, last).y;
-  await app.scroll(messages, -20);
+  // Exceeds the 24px upward-scroll detach deadzone while staying well below one screen / readThreshold.
+  await app.scroll(messages, -32);
   await app.wait(250);
   const reading = box(app, last).y;
   expect(reading).toBeGreaterThan(end);

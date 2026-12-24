@@ -7,8 +7,9 @@ import type {
 } from "@yuki/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
-import { computed, signal, View } from "nsh";
+import { computed, effect, signal, untracked, View } from "nsh";
 import { useFocusArea } from "../../app/focus-areas";
+import { ChatActive } from "./chat-view-memory";
 import {
   Button,
   Caption,
@@ -198,12 +199,17 @@ export function ConversationPanel(props: {
   function PanelTabs() {
     let panelNode: ViewRef | undefined;
     const holdsFocus = signal(false);
-    // F6 stops here too (DESIGN §12): the region takes the keys without a tab
-    // stop of its own.
-    useFocusArea({
-      id: "panel",
-      focus: () => panelNode?.focus(),
-      focused: () => holdsFocus(),
+    const chatActive = ChatActive();
+    // F6 stops here too (DESIGN §12): only the active conversation slot registers.
+    effect(() => {
+      if (!chatActive()) return;
+      untracked(() => {
+        useFocusArea({
+          id: "panel",
+          focus: () => panelNode?.focus(),
+          focused: () => holdsFocus(),
+        });
+      });
     });
     return (
       <Compact>

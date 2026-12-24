@@ -26,6 +26,11 @@ import {
   retryOutgoing,
   discardOutgoing,
 } from "./composer-draft";
+import {
+  ChatActive,
+  chatViewScope,
+  getChatScrollMemory,
+} from "./chat-view-memory";
 import { indexInserts } from "./insert-message";
 import { keptMessages } from "./kept-messages";
 import { deliveries, outgoingRow } from "./outbox";
@@ -69,8 +74,10 @@ export function createConversationState(props: {
   access?: ConversationAccess;
   taskRunStarts?: ReadonlyMap<string, number>;
   captain?: boolean;
+  active?: boolean;
 }) {
   const host = useHost();
+  const chatActive = ChatActive();
   let generation = 0;
   const older = signal<MessageView[]>([]);
   const detached = signal(false);
@@ -136,7 +143,17 @@ export function createConversationState(props: {
       ? undefined
       : host.chatCache()?.read(props.id);
   const shownTimeline = () => timeline() ?? cached()?.timeline;
-  const restore = signal(cached()?.position);
+  const initialMemory =
+    props.access?.kind === "snapshot"
+      ? undefined
+      : getChatScrollMemory(chatViewScope(origin, props.id));
+  const restore = signal(
+    initialMemory
+      ? !initialMemory.atEnd && initialMemory.anchorId
+        ? { id: initialMemory.anchorId, offset: initialMemory.offset ?? 0 }
+        : undefined
+      : cached()?.position,
+  );
   let savedTimeline: TimelineSection | undefined;
   effect(() => {
     const live = timeline();
@@ -549,7 +566,8 @@ export function createConversationState(props: {
         : 0;
     if (
       !shouldMarkRead({
-        active: lifecycle() === "active",
+        active:
+          lifecycle() === "active" && props.active !== false && chatActive(),
         atEnd:
           atEnd() &&
           !detached() &&
