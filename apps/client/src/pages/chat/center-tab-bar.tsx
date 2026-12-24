@@ -4,7 +4,11 @@ import { FocusAreas } from "../../app/focus-areas";
 import { AgentFace } from "../../components/agent-face";
 import { canHover, touchSlop } from "../../components/menu";
 import { chosenFade, hoverFade } from "../../components/motion";
-import { dotSize, StatusDot } from "../../components/status-dot";
+import {
+  dotSize,
+  LinearStatusIcon,
+  StatusDot,
+} from "../../components/status-dot";
 import {
   avatar,
   control,
@@ -476,12 +480,16 @@ export function CenterTabBar(props: {
                             subagentStatus() === "failed"
                           }
                         >
-                          <StatusDot
-                            running={subagentStatus() === "running"}
-                            failed={subagentStatus() === "failed"}
+                          <LinearStatusIcon
+                            kind={
+                              subagentStatus() === "failed"
+                                ? "failed"
+                                : "running"
+                            }
                             color={
                               subagentStatus() === "failed" ? c().red : c().blue
                             }
+                            size={icon.sm}
                           />
                         </If>
                         <If

@@ -280,3 +280,81 @@ it("tracks concurrent Antigravity invoke_subagent calls with sanitized prompt su
     ["Tasks LayerFS Auditor", "stopped"],
   ]);
 });
+
+it("preserves explicit task_started title across Claude-style task_updated progress descriptions and task_ended", () => {
+  const children = new NativeChildren("claude");
+  let seq = 1;
+  const feed = (body: EventBody) =>
+    children.observeAll(
+      {
+        ...body,
+        agentPath: [],
+        sessionId: "root",
+        seq: seq++,
+        receivedAt: seq * 1000,
+      },
+      "root",
+    );
+
+  // Explicit title at task_started must survive transient tool progress updates and completion.
+  feed({
+    kind: "task_started",
+    taskType: "agent",
+    nativeType: "local_agent",
+    taskId: "agent-1",
+    description: "Survey browser-engine state machines",
+    background: true,
+  });
+  const before = children.view()[0]!;
+  expect(before).toMatchObject({
+    name: "Survey browser-engine state machines",
+    status: "running",
+  });
+
+  // Pure progress description update is a no-op: does not clobber name or trigger spurious changes.
+  const progressChanges = feed({
+    kind: "task_updated",
+    taskId: "agent-1",
+    description:
+      "Running Confirm repo untouched and sanity-check the output file",
+  });
+  expect(progressChanges).toEqual([]);
+  expect(children.view()[0]?.name).toBe("Survey browser-engine state machines");
+  expect(children.view()[0]?.updatedAt).toBe(before.updatedAt);
+
+  feed({
+    kind: "task_ended",
+    taskId: "agent-1",
+    status: "completed",
+    summary: "Survey complete.",
+  });
+  expect(children.view()[0]).toMatchObject({
+    name: "Survey browser-engine state machines",
+    status: "completed",
+    summary: "Survey complete.",
+  });
+
+  // Fallback child without initial description can still adopt its first description once.
+  feed({
+    kind: "task_started",
+    taskType: "agent",
+    nativeType: "local_agent",
+    taskId: "agent-2",
+  });
+  expect(children.view()[1]?.name).toBe("local_agent");
+  const adoptedChanges = feed({
+    kind: "task_updated",
+    taskId: "agent-2",
+    description: "Investigate flaky test",
+  });
+  expect(adoptedChanges).toHaveLength(1);
+  expect(children.view()[1]?.name).toBe("Investigate flaky test");
+  expect(
+    feed({
+      kind: "task_updated",
+      taskId: "agent-2",
+      description: "Running git status",
+    }),
+  ).toEqual([]);
+  expect(children.view()[1]?.name).toBe("Investigate flaky test");
+});

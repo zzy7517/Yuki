@@ -31,7 +31,7 @@ import { AgentFace } from "../components/agent-face";
 import { MenuFrame, touchScreen } from "../components/menu";
 import { hoverFade, motion } from "../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
-import { StatusDot } from "../components/status-dot";
+import { LinearStatusIcon, StatusDot } from "../components/status-dot";
 import {
   avatar,
   border,
@@ -49,6 +49,11 @@ import {
   subagentTabId,
   taskTabs,
 } from "../pages/chat/center-tabs-state";
+import {
+  nativeChildStatusKind,
+  nativeChildStatusLabel,
+  nativeChildStatusTone,
+} from "../pages/chat/children";
 import { taskExecutorRuntime } from "../pages/tasks/facts";
 import { runStateText } from "../pages/tasks/run-state";
 import { statusName, TaskGlyph } from "../pages/tasks/status";
@@ -192,7 +197,7 @@ function TaskStreamingRing(props: {
 /**
  * L2 child items nested under an active task row in the left sidebar:
  * 1) Task-workspace free chats (agent/runtime icon + chat name + running/unread)
- * 2) Task native subagents (gitBranch icon + status dot + name + muted "Subagent" tag)
+ * 2) Task native subagents (linear status icon + gitBranch icon + name + non-completed status)
  *
  * Clicking any L2 row jumps straight to the task and focuses its corresponding center tab.
  */
@@ -254,12 +259,6 @@ export function TaskL2Children(props: {
   const hasAny = () => freeChats().length > 0 || subagents().length > 0;
   const leftMargin = () => props.indent ?? space[48] + space[4];
   const rowHeight = () => (props.phone ? control.touch : control.md);
-  const subagentColor = (status: NativeChildView["status"]) => {
-    if (status === "failed") return c().red;
-    if (status === "running") return c().blue;
-    if (status === "completed") return c().green;
-    return c().muted;
-  };
   function openTaskChat(chat: ConversationSummary) {
     const project = props.task.projectId
       ? host.projects().find((one) => one.id === props.task.projectId)
@@ -392,18 +391,19 @@ export function TaskL2Children(props: {
                 tabs().activeId() === subagentTabId(id!, child().id)
               );
             };
-            const tag = () => uiText("subagentTag");
+            const statusKind = () => nativeChildStatusKind(child().status);
+            const statusTone = () => nativeChildStatusTone(child().status);
+            const statusLabel = () => nativeChildStatusLabel(child().status);
+            const showStatusTag = () => child().status !== "completed";
+            const description = () =>
+              `${child().name} · ${uiText("subagentTag")} · ${statusLabel()}`;
             return (
               <View
                 testID={`project-task-subagent-${props.task.id}-${child().id}`}
                 role="button"
-                accessibilityLabel={`${child().name} · ${tag()}`}
+                accessibilityLabel={description()}
                 accessibilityState={{ selected: selected() }}
-                tooltip={
-                  props.phone
-                    ? undefined
-                    : hint(`${child().name} · ${tag()}`, c)
-                }
+                tooltip={props.phone ? undefined : hint(description(), c)}
                 onPress={() => openTaskSubagent(child())}
                 focusVisibleStyle={focusRing(c(), "inset")}
                 hoverStyle={{
@@ -421,15 +421,16 @@ export function TaskL2Children(props: {
                   backgroundColor: selected() ? c().selected : "transparent",
                 }}
               >
+                <LinearStatusIcon
+                  kind={statusKind()}
+                  color={c()[statusTone()]}
+                  size={icon.sm}
+                  testID={`project-task-subagent-status-${props.task.id}-${child().id}-${statusKind()}`}
+                />
                 <Icon
                   name="gitBranch"
                   size={icon.sm}
                   tone={selected() ? "ink" : "muted"}
-                />
-                <StatusDot
-                  running={child().status === "running"}
-                  failed={child().status === "failed"}
-                  color={subagentColor(child().status)}
                 />
                 <Label
                   variant="caption"
@@ -440,14 +441,16 @@ export function TaskL2Children(props: {
                 >
                   {child().name}
                 </Label>
-                <Label
-                  variant="caption"
-                  tone="faint"
-                  lines={1}
-                  style={{ flexShrink: 0 }}
-                >
-                  {tag()}
-                </Label>
+                <If when={showStatusTag()}>
+                  <Label
+                    variant="caption"
+                    tone={statusTone()}
+                    lines={1}
+                    style={{ flexShrink: 0 }}
+                  >
+                    {statusLabel()}
+                  </Label>
+                </If>
               </View>
             );
           }}
