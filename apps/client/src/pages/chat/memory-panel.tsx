@@ -6,6 +6,7 @@ import type {
   MemoryEventEvidence,
   MemorySearchHit,
   MemorySettings,
+  MemorySource,
 } from "@yuki/client-contracts";
 import { cleanup, type JSX, signal, View } from "nsh";
 import {
@@ -21,7 +22,7 @@ import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
-import { Disclosure } from "../../ui";
+import { Disclosure, Segmented } from "../../ui";
 
 type Page = ConversationResults["readMemory"];
 
@@ -54,9 +55,13 @@ export function memoryScope(
     return undefined;
   }
   const settings = host.section<MemorySettings>("conversations", "memory");
+  const logIndexActive = settings?.logIndex?.enabled === true;
+  const legacySqlite =
+    settings?.logIndex === undefined &&
+    String(settings?.provider ?? "") === "sqlite";
   if (
     info.type === "project" &&
-    (info.isMain === true || settings?.provider === "sqlite")
+    (info.isMain === true || logIndexActive || legacySqlite)
   ) {
     return "project";
   }
@@ -64,7 +69,8 @@ export function memoryScope(
     "conversations",
     "globalLeader",
   );
-  return leader?.conversationId === id && settings?.enabled === true
+  return leader?.conversationId === id &&
+    (settings?.enabled === true || logIndexActive)
     ? "personal"
     : undefined;
 }
@@ -72,6 +78,8 @@ export function memoryScope(
 export function MemoryPanel(props: {
   id: string;
   scope: "personal" | "project";
+  /** Pin to a specific memory source (e.g. `log_index` for ordinary project chats, `long_term` in Settings). */
+  source?: MemorySource;
   phone: boolean;
 }): JSX.Element {
   const host = useHost();
@@ -80,61 +88,119 @@ export function MemoryPanel(props: {
     uiText(props.scope === "personal" ? "memoryPersonal" : "memoryProject");
   const settings = (): MemorySettings | undefined =>
     host.section<MemorySettings>("conversations", "memory");
+  const bothActive = (): boolean =>
+    props.source === undefined &&
+    settings()?.enabled === true &&
+    settings()?.logIndex?.enabled === true;
+  const defaultSource = (): MemorySource => {
+    if (props.source !== undefined) return props.source;
+    const legacySqlite =
+      settings()?.logIndex === undefined &&
+      String(settings()?.provider ?? "") === "sqlite";
+    if (
+      legacySqlite ||
+      (settings()?.enabled !== true && settings()?.logIndex?.enabled === true)
+    ) {
+      return "log_index";
+    }
+    return "long_term";
+  };
   const key = (): string =>
     JSON.stringify([
       hostIdentity(host.address()),
       props.id,
       props.scope,
+      props.source,
       settings()?.provider,
       settings()?.hasKey,
       settings()?.enabled,
+      settings()?.logIndex?.enabled,
       settings()?.revision,
     ]);
   // Always start folded at a new destination. Never carry a page or a pending read across.
   return (
     <Each of={[key()]} key={(value) => value}>
-      {() => (
-        <Disclosure.Root>
-          <Disclosure.Trigger
-            label={title()}
-            style={{
-              paddingHorizontal: props.phone ? space[16] : space[12],
-              minHeight: props.phone ? control.touch : space[40],
-            }}
-          >
-            <Label
-              variant={props.phone ? "body" : "small"}
-              weight={weight.medium}
+      {() => {
+        const chosen = signal<MemorySource>(defaultSource());
+        const activeSource = (): MemorySource =>
+          bothActive() ? chosen() : defaultSource();
+        return (
+          <Disclosure.Root>
+            <Disclosure.Trigger
+              label={title()}
+              style={{
+                paddingHorizontal: props.phone ? space[16] : space[12],
+                minHeight: props.phone ? control.touch : space[40],
+              }}
             >
-              {title()}
-            </Label>
-          </Disclosure.Trigger>
-          <Disclosure.Content
-            style={{
-              paddingHorizontal: props.phone ? space[16] : space[12],
-              paddingBottom: space[12],
-              borderBottomWidth: 1,
-              borderColor: c().border,
-            }}
-          >
-            <If
-              when={
-                settings()?.provider === "everos" && settings()?.hasKey !== true
-              }
-              else={<MemoryReader id={props.id} phone={props.phone} />}
-            >
-              <Label variant="small" tone="muted">
-                {uiText("memoryNeedKey")}
+              <Label
+                variant={props.phone ? "body" : "small"}
+                weight={weight.medium}
+              >
+                {title()}
               </Label>
-            </If>
-          </Disclosure.Content>
-        </Disclosure.Root>
-      )}
+            </Disclosure.Trigger>
+            <Disclosure.Content
+              style={{
+                paddingHorizontal: props.phone ? space[16] : space[12],
+                paddingBottom: space[12],
+                borderBottomWidth: 1,
+                borderColor: c().border,
+                gap: space[8],
+              }}
+            >
+              <If when={bothActive()}>
+                <Segmented
+                  subtle
+                  value={chosen()}
+                  options={[
+                    {
+                      value: "long_term",
+                      label: uiText("memorySourceLongTerm"),
+                    },
+                    {
+                      value: "log_index",
+                      label: uiText("memorySourceLogIndex"),
+                    },
+                  ]}
+                  onChange={(next) => chosen.set(next)}
+                />
+              </If>
+              <Each of={[activeSource()]} key={(source) => source}>
+                {(source) => (
+                  <If
+                    when={
+                      source() === "long_term" &&
+                      settings()?.provider === "everos" &&
+                      settings()?.hasKey !== true
+                    }
+                    else={
+                      <MemoryReader
+                        id={props.id}
+                        phone={props.phone}
+                        source={source()}
+                      />
+                    }
+                  >
+                    <Label variant="small" tone="muted">
+                      {uiText("memoryNeedKey")}
+                    </Label>
+                  </If>
+                )}
+              </Each>
+            </Disclosure.Content>
+          </Disclosure.Root>
+        );
+      }}
     </Each>
   );
 }
 
-function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
+function MemoryReader(props: {
+  id: string;
+  phone: boolean;
+  source: MemorySource;
+}): JSX.Element {
   const host = useHost();
   const result = signal<Page>();
   const page = signal(1);
@@ -156,7 +222,10 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
 
   const activeProvider = () =>
     result()?.provider ??
-    host.section<MemorySettings>("conversations", "memory")?.provider;
+    (props.source === "log_index"
+      ? "sqlite"
+      : (host.section<MemorySettings>("conversations", "memory")?.provider ??
+        "mastra"));
   const isSqlite = (): boolean => activeProvider() === "sqlite";
 
   async function loadCache(): Promise<void> {
@@ -322,6 +391,10 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       const answer = await host.call("conversations", "readMemory", {
         conversationId: props.id,
         page: number,
+        ...(host.section<MemorySettings>("conversations", "memory")
+          ?.logIndex !== undefined
+          ? { source: props.source }
+          : {}),
       });
       if (isClosed()) {
         return;

@@ -354,14 +354,19 @@ describe("Host plugins wire & World integration", () => {
         }),
       ).rejects.toThrow(/managed/i);
 
-      // Stopping memory must not disable generative-ui
+      // Stopping SQLite raw log index must not disable generative-ui
       await world.call("conversations", "setMemory", {
-        enabled: true,
-        provider: "sqlite",
+        logIndexEnabled: true,
       });
+      expect(world.host.product.plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(
+        true,
+      );
       await world.call("conversations", "setMemory", {
-        enabled: false,
+        logIndexEnabled: false,
       });
+      expect(world.host.product.plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(
+        false,
+      );
       expect(
         world.host.product.plugins.isEnabled(GENERATIVE_UI_PLUGIN_ID),
       ).toBe(true);

@@ -79,7 +79,18 @@ export function PhoneConversationInfo(props: {
       </View>
       <SmoothScroll style={grow} scrollbar={false}>
         <If when={memory()}>
-          {(scope) => <MemoryPanel id={props.id} scope={scope()} phone />}
+          {(scope) => (
+            <MemoryPanel
+              id={props.id}
+              scope={scope()}
+              source={
+                props.info?.type === "project" && props.info.isMain !== true
+                  ? "log_index"
+                  : undefined
+              }
+              phone
+            />
+          )}
         </If>
         <If when={showGlobalLeader()}>
           <SetLeaderButton info={props.info} phone />

@@ -13,12 +13,14 @@ import {
   ActionItem,
   ActionMenu,
   Button,
+  colors,
   Field,
   grow,
   Label,
   row,
   SmoothScroll,
 } from "../../components";
+import { StatusDot } from "../../components/status-dot";
 import { ToggleSwitch } from "../../ui/selection-controls";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -28,24 +30,31 @@ import { runtimeName } from "../../services/machine-refusal";
 import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
 import { SettingsPageContainer } from "./layout";
 
+const LONG_TERM_PROVIDERS: readonly MemoryProvider[] = ["mastra", "everos"];
+
 const service = (choice: MemoryProvider): string =>
-  choice === "sqlite"
-    ? uiText("memorySqlite")
-    : uiText(choice === "mastra" ? "memoryLocal" : "memoryCloud");
+  uiText(choice === "mastra" ? "memoryLocal" : "memoryCloud");
 
 export function MemoryPage(props: {
   phone?: boolean;
   header?: JSX.Element;
 }): JSX.Element {
   const host = useHost();
-  const saving = signal(false);
+  const c = colors();
+  const savingLongTerm = signal(false);
+  const savingLogIndex = signal(false);
   const testing = signal(false);
   const tested = signal<boolean | undefined>();
   const key = signal("");
   const current = (): MemorySettings | undefined =>
     host.section<MemorySettings>("conversations", "memory");
-  const cloud = (): boolean => current()?.provider === "everos";
-  const sqlite = (): boolean => current()?.provider === "sqlite";
+  const provider = (): MemoryProvider =>
+    current()?.provider === "everos" ? "everos" : "mastra";
+  const cloud = (): boolean => provider() === "everos";
+  const supportsLogIndex = (): boolean => current()?.logIndex !== undefined;
+  const logIndexEnabled = (): boolean => current()?.logIndex?.enabled === true;
+  const logIndexStatus = (): "idle" | "failed" =>
+    current()?.logIndex?.status === "failed" ? "failed" : "idle";
   const agents = (): AgentView[] =>
     host
       .people()
@@ -71,22 +80,14 @@ export function MemoryPage(props: {
     const chosen = selected();
     return chosen ? label(chosen) : uiText("memoryChoose");
   };
-  const choices = (): MemoryProvider[] =>
-    host.can("conversations.searchMemory")
-      ? ["mastra", "everos", "sqlite"]
-      : ["mastra", "everos"];
   const ready = (): boolean =>
-    sqlite()
-      ? true
-      : cloud()
-        ? current()?.hasKey === true
-        : Boolean(selected());
-  const busy = (): boolean => saving() || testing();
-  async function save(change: MemoryChange): Promise<void> {
-    if (busy()) {
+    cloud() ? current()?.hasKey === true : Boolean(selected());
+  const longTermBusy = (): boolean => savingLongTerm() || testing();
+  async function saveLongTerm(change: MemoryChange): Promise<void> {
+    if (longTermBusy()) {
       return;
     }
-    saving.set(true);
+    savingLongTerm.set(true);
     tested.set(undefined);
     try {
       await host.action(async () => {
@@ -94,12 +95,27 @@ export function MemoryPage(props: {
         key.set("");
       });
     } finally {
-      saving.set(false);
+      savingLongTerm.set(false);
+    }
+  }
+  async function saveLogIndex(enabled: boolean): Promise<void> {
+    if (savingLogIndex()) {
+      return;
+    }
+    savingLogIndex.set(true);
+    try {
+      await host.action(async () => {
+        await host.call("conversations", "setMemory", {
+          logIndexEnabled: enabled,
+        });
+      });
+    } finally {
+      savingLogIndex.set(false);
     }
   }
   async function test(): Promise<void> {
     const value = current();
-    if (!value || busy()) {
+    if (!value || longTermBusy()) {
       return;
     }
     testing.set(true);
@@ -107,8 +123,8 @@ export function MemoryPage(props: {
     try {
       const result = await host.action(async () => {
         const answer = await host.call("conversations", "testMemory", {
-          provider: value.provider,
-          ...(!sqlite() && !cloud() && value.agentId !== null
+          provider: provider(),
+          ...(!cloud() && value.agentId !== null
             ? { agentId: value.agentId }
             : {}),
           ...(cloud() && key().trim() ? { apiKey: key().trim() } : {}),
@@ -136,21 +152,32 @@ export function MemoryPage(props: {
       ? uiText("memoryBacklog", { count: current()?.pending ?? 0 })
       : "";
   };
+  const logIndexHint = (): string => {
+    if (!logIndexEnabled()) return uiText("memoryLogIndexPausedHint");
+    return uiText(
+      logIndexStatus() === "failed"
+        ? "memoryLogIndexFailedHint"
+        : "memoryLogIndexActiveHint",
+    );
+  };
   return (
     <SmoothScroll style={grow} scrollbar={false}>
       <SettingsPageContainer phone={props.phone}>
         {props.header}
-        <SettingGroup title={uiText("memoryConfigGroup")}>
+        <SettingGroup
+          title={uiText("memoryConfigGroup")}
+          testID="memory-long-term-group"
+        >
           <SettingRow name={uiText("memoryEnable")} hint={uiText("memoryHelp")}>
             <ToggleSwitch
               label={uiText("memoryEnable")}
               checked={current()?.enabled === true}
               disabled={
-                busy() ||
+                longTermBusy() ||
                 (current()?.enabled !== true &&
                   (!ready() || Boolean(key().trim())))
               }
-              onChange={(enabled) => void save({ enabled })}
+              onChange={(enabled) => void saveLongTerm({ enabled })}
             />
           </SettingRow>
           <SettingRow
@@ -160,17 +187,20 @@ export function MemoryPage(props: {
           >
             <ActionMenu
               label={uiText("memoryProvider")}
-              value={service(current()?.provider ?? "mastra")}
+              value={service(provider())}
               triggerStyle={settingTriggerStyle()}
             >
-              <Each of={choices()}>
+              <Each of={LONG_TERM_PROVIDERS}>
                 {(choice) => (
                   <ActionItem
                     label={service(choice())}
-                    checked={choice() === current()?.provider}
+                    checked={choice() === provider()}
                     onSelect={() => {
-                      if (choice() !== current()?.provider) {
-                        void save({ provider: choice(), enabled: false });
+                      if (choice() !== provider()) {
+                        void saveLongTerm({
+                          provider: choice(),
+                          enabled: false,
+                        });
                       }
                     }}
                   />
@@ -178,7 +208,7 @@ export function MemoryPage(props: {
               </Each>
             </ActionMenu>
           </SettingRow>
-          <If when={!cloud() && !sqlite()}>
+          <If when={!cloud()}>
             <SettingRow
               wide
               name={uiText("memoryModel")}
@@ -207,7 +237,7 @@ export function MemoryPage(props: {
                             checked={current()?.agentId === agent().id}
                             onSelect={() => {
                               if (current()?.agentId !== agent().id) {
-                                void save({
+                                void saveLongTerm({
                                   agentId: agent().id,
                                   enabled: false,
                                 });
@@ -224,21 +254,12 @@ export function MemoryPage(props: {
                   phone={props.phone}
                   current={current()?.agentId}
                   memory
-                  disabled={saving()}
-                  onSelect={(agentId) => void save({ agentId, enabled: false })}
+                  disabled={savingLongTerm()}
+                  onSelect={(agentId) =>
+                    void saveLongTerm({ agentId, enabled: false })
+                  }
                 />
               </If>
-            </SettingRow>
-          </If>
-          <If when={sqlite()}>
-            <SettingRow
-              wide
-              name={uiText("memorySqlite")}
-              hint={uiText("memorySqliteHint")}
-            >
-              <Label variant="small" tone="muted">
-                {uiText("memoryReady")}
-              </Label>
             </SettingRow>
           </If>
           <If when={cloud()}>
@@ -272,15 +293,20 @@ export function MemoryPage(props: {
                     <Button
                       tone="plain"
                       label={uiText("memoryKeyClear")}
-                      disabled={busy()}
-                      onPress={() => void save({ apiKey: "", enabled: false })}
+                      disabled={longTermBusy()}
+                      onPress={() =>
+                        void saveLongTerm({ apiKey: "", enabled: false })
+                      }
                     />
                   </If>
                   <Button
                     label={uiText("memoryKeySave")}
-                    disabled={!key().trim() || busy()}
+                    disabled={!key().trim() || longTermBusy()}
                     onPress={() =>
-                      void save({ apiKey: key().trim(), enabled: false })
+                      void saveLongTerm({
+                        apiKey: key().trim(),
+                        enabled: false,
+                      })
                     }
                   />
                 </View>
@@ -297,7 +323,9 @@ export function MemoryPage(props: {
                 label={uiText(testing() ? "memoryTesting" : "memoryTest")}
                 tone="plain"
                 busy={testing()}
-                disabled={busy() || (!ready() && !(cloud() && key().trim()))}
+                disabled={
+                  longTermBusy() || (!ready() && !(cloud() && key().trim()))
+                }
                 onPress={() => void test()}
               />
               <If when={tested() !== undefined}>
@@ -313,6 +341,61 @@ export function MemoryPage(props: {
             </View>
           </SettingRow>
         </SettingGroup>
+        <If when={supportsLogIndex()}>
+          <SettingGroup
+            title={uiText("memoryLogIndexGroup")}
+            testID="memory-log-index-group"
+          >
+            <SettingRow
+              name={uiText("memoryLogIndexEnable")}
+              hint={uiText("memorySqliteHint")}
+            >
+              <ToggleSwitch
+                label={uiText("memoryLogIndexEnable")}
+                checked={logIndexEnabled()}
+                disabled={savingLogIndex()}
+                onChange={(enabled) => void saveLogIndex(enabled)}
+              />
+            </SettingRow>
+            <SettingRow
+              name={uiText("memoryLogIndexStatus")}
+              hint={logIndexHint()}
+              testID="memory-log-index-status"
+            >
+              <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                <StatusDot
+                  color={
+                    !logIndexEnabled()
+                      ? c().faint
+                      : logIndexStatus() === "failed"
+                        ? c().red
+                        : c().green
+                  }
+                  failed={logIndexEnabled() && logIndexStatus() === "failed"}
+                />
+                <Label
+                  variant="small"
+                  tone={
+                    !logIndexEnabled()
+                      ? "faint"
+                      : logIndexStatus() === "failed"
+                        ? "red"
+                        : "mutedInk"
+                  }
+                  lines={1}
+                >
+                  {uiText(
+                    !logIndexEnabled()
+                      ? "memoryLogIndexOff"
+                      : logIndexStatus() === "failed"
+                        ? "memoryLogIndexFailed"
+                        : "memoryLogIndexOn",
+                  )}
+                </Label>
+              </View>
+            </SettingRow>
+          </SettingGroup>
+        </If>
         <If
           when={
             current()?.enabled === false && host.can("conversations.readMemory")
@@ -325,7 +408,12 @@ export function MemoryPage(props: {
         >
           {(id) => (
             <View style={{ paddingHorizontal: space[16] }}>
-              <MemoryPanel id={id()} scope="personal" phone={!!props.phone} />
+              <MemoryPanel
+                id={id()}
+                scope="personal"
+                source="long_term"
+                phone={!!props.phone}
+              />
             </View>
           )}
         </If>

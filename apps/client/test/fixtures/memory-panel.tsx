@@ -16,19 +16,20 @@ import { createHost, Host } from "../../src/services/host";
 function Fixture(props: { mode: string }) {
   const host = createHost();
   const mode = props.mode;
-  const id = signal(mode === "phone" ? "home" : "alpha");
+  const id = signal(mode === "phone" || mode === "dual" ? "home" : "alpha");
   const sqliteMode = mode === "sqlite" || mode === "sqliteLegacy";
+  const dualMode = mode === "dual";
   const memory: MemorySettings = {
-    enabled: mode !== "phone",
-    provider: sqliteMode
-      ? "sqlite"
-      : mode === "cloud" || mode === "noKey"
-        ? "everos"
-        : "mastra",
+    enabled: mode !== "phone" && !sqliteMode,
+    provider: mode === "cloud" || mode === "noKey" ? "everos" : "mastra",
     hasKey: mode === "cloud",
     status: "idle",
     pending: 0,
     agentId: "ada",
+    logIndex: {
+      enabled: sqliteMode || dualMode,
+      status: "idle",
+    },
   };
   let cache = [
     {
@@ -56,7 +57,7 @@ function Fixture(props: { mode: string }) {
       ops:
         mode === "legacy"
           ? []
-          : mode === "sqlite"
+          : mode === "sqlite" || mode === "dual"
             ? [
                 "conversations.readMemory",
                 "conversations.readMemoryEvents",
@@ -202,6 +203,9 @@ function Fixture(props: { mode: string }) {
       )
         throw new Error("secret diagnostic");
       const page = readArgs.page ?? 1;
+      const readingLogIndex =
+        readArgs.source === "log_index" ||
+        (readArgs.source === undefined && sqliteMode);
       const sqlitePageText =
         page === 1
           ? [
@@ -210,15 +214,17 @@ function Fixture(props: { mode: string }) {
             ].join("\n\n")
           : "L1 Session Directory (L2 Raw Log Index)\n• conv:alpha-p2 [seq 1..2, 2 events]: Page 2";
       return {
-        provider: memory.provider,
-        enabled: memory.enabled,
+        provider: readingLogIndex ? "sqlite" : memory.provider,
+        enabled: readingLogIndex
+          ? (memory.logIndex?.enabled ?? false)
+          : memory.enabled,
         text:
           mode === "empty"
             ? ""
-            : sqliteMode
+            : readingLogIndex
               ? sqlitePageText
               : readArgs.conversationId + " observation " + page,
-        hasMore: memory.provider === "everos" && page === 1,
+        hasMore: !readingLogIndex && memory.provider === "everos" && page === 1,
       } satisfies ConversationResults["readMemory"];
     },
   });

@@ -487,20 +487,20 @@ export const settingsMessages = {
   ],
   memoryEnable: ["Long-term memory", "长期记忆"],
   memoryHelp: [
-    "Remember new messages you send to Leader. Workers can use their project's memory. Turning this off keeps saved memories.",
-    "从你发给 Leader 的新消息中整理偏好和决定。Worker 可以读取所在项目的记忆。关闭后保留已有记忆。",
+    "Extract durable preferences and project decisions from new messages to Leader. Workers can use their project's memory. Turning this off keeps saved memories.",
+    "从发给 Leader 的新消息中整理偏好和决定。Worker 可以读取所在项目的记忆。关闭后保留已有记忆。",
   ],
   memoryProvider: ["Memory service", "记忆服务"],
   memoryLocal: ["Mastra · Local storage", "Mastra · 本地存储"],
   memoryCloud: ["EverOS Cloud", "EverOS Cloud"],
-  memorySqlite: ["SQLite · Raw log plugin", "SQLite · 原始日志插件"],
+  memorySqlite: ["SQLite · Raw log index", "SQLite · 原始日志索引"],
   memorySqliteHint: [
-    "Stores raw logs locally with FTS5 search, L1 session index, and L0 hot cache. Works without an API key or memory model.",
-    "在本地以 SQLite 完整保留原始日志，并提供 FTS5 检索、L1 会话目录与 L0 热缓存，无需密钥或整理模型即可开启。",
+    "Index local logs with FTS5 search, session directory, hot cache, and MCP tools. Runs alongside long-term memory with no model or key.",
+    "以本地 SQLite 归档日志，提供 FTS5 检索、会话目录、热缓存与 MCP 工具。可与长期记忆同时开启，无需模型或密钥。",
   ],
   memorySwitch: [
-    "Changing services turns memory off. Saved memories stay with the original service. Pending messages do not transfer.",
-    "切换服务会关闭记忆。已保存的记忆留在原服务，待整理的消息不会转移。",
+    "Changing services turns long-term memory off. Saved memories stay with the original service. Pending messages do not transfer.",
+    "切换服务会关闭长期记忆。已保存的记忆留在原服务，待整理的消息不会转移。",
   ],
   memoryModel: ["Memory model", "整理记忆的模型"],
   memoryModelHint: [
@@ -744,10 +744,31 @@ export const settingsMessages = {
     "配置任务验收跟进、提问路由与草稿处理规则",
   ],
   memorySettingsHint: [
-    "Choose how Yuki remembers preferences and project context across chats",
-    "配置跨对话的长期记忆服务与整理方式",
+    "Configure long-term preference memory and local raw log indexing independently",
+    "分别配置长期偏好记忆与本地原始日志索引，两者可同时开启",
   ],
-  memoryConfigGroup: ["Memory service", "记忆配置"],
+  memoryConfigGroup: [
+    "Long-term memory (preferences & decisions)",
+    "长期记忆（偏好与决定）",
+  ],
+  memoryLogIndexGroup: ["Raw log index (SQLite)", "历史日志索引（SQLite）"],
+  memoryLogIndexEnable: ["SQLite raw log index", "SQLite 原始日志索引"],
+  memoryLogIndexStatus: ["Index status", "索引状态"],
+  memoryLogIndexOn: ["Active", "运行中"],
+  memoryLogIndexOff: ["Disabled", "未启用"],
+  memoryLogIndexFailed: ["Sync error", "同步异常"],
+  memoryLogIndexActiveHint: [
+    "Mounted on Leader, project chats, and task runs with automatic scope isolation.",
+    "已挂载到 Leader、项目聊天与任务执行会话，按项目范围自动隔离检索。",
+  ],
+  memoryLogIndexPausedHint: [
+    "Sync and memory tools are paused. Existing local logs stay on disk.",
+    "已暂停同步并卸下记忆工具，本地已保存的日志仍会保留。",
+  ],
+  memoryLogIndexFailedHint: [
+    "Last sync failed and will retry on the next message. Chats continue normally.",
+    "上次同步失败，将在下次消息到达时自动重试，不影响聊天。",
+  ],
   workspacesSettingsHint: [
     "Manage task worktree cleanup rules and inspect active directories",
     "管理任务工作树自动清理规则并查看当前目录",

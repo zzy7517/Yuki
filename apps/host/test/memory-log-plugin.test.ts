@@ -1646,17 +1646,18 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       expect(world.ops()).toContain("conversations.setMemoryCache");
       expect(world.ops()).toContain("conversations.invalidateMemoryCache");
 
-      // Test & enable sqlite without configuring any model or API key
+      // Test & enable sqlite raw log index independently without configuring any model or API key
       expect(
         await world.call("conversations", "testMemory", { provider: "sqlite" }),
       ).toEqual({ ok: true });
       const { memory } = await world.call<ConversationResults["setMemory"]>(
         "conversations",
         "setMemory",
-        { provider: "sqlite", enabled: true },
+        { logIndexEnabled: true },
       );
-      expect(memory.enabled).toBe(true);
-      expect(memory.provider).toBe("sqlite");
+      expect(memory.enabled).toBe(false);
+      expect(memory.provider).toBe("mastra");
+      expect(memory.logIndex).toEqual({ enabled: true, status: "idle" });
       expect(world.host.product.plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(
         true,
       );
@@ -1877,8 +1878,10 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         });
         expect(archivedSearch.hits).toHaveLength(0);
 
-        // Disabling memory deactivates the plugin cleanly
-        await world.call("conversations", "setMemory", { enabled: false });
+        // Disabling SQLite raw log index deactivates the plugin cleanly
+        await world.call("conversations", "setMemory", {
+          logIndexEnabled: false,
+        });
         expect(world.host.product.plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(
           false,
         );
@@ -1906,8 +1909,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         conversationId: home.id,
       });
       await world.call("conversations", "setMemory", {
-        provider: "sqlite",
-        enabled: true,
+        logIndexEnabled: true,
       });
 
       const { project: projA } = await world.call<ProjectResults["create"]>(
@@ -2269,8 +2271,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
       // Enable sqlite memory log
       await world.call("conversations", "setMemory", {
-        provider: "sqlite",
-        enabled: true,
+        logIndexEnabled: true,
       });
 
       const leaderOn = await world.host.product.tasks.serveConversationTools(
@@ -2490,16 +2491,17 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
     try {
       const { memory, plugins } = world.host.product;
       // OFF -> ON -> OFF synchronously
-      memory.configure({ enabled: false, provider: "sqlite" });
+      memory.configure({ logIndexEnabled: false });
       await until(
         () => !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID),
         "plugin initially disabled",
       );
-      memory.configure({ enabled: true, provider: "sqlite" });
-      memory.configure({ enabled: false, provider: "sqlite" });
+      memory.configure({ logIndexEnabled: true });
+      memory.configure({ logIndexEnabled: false });
       await until(
         () =>
-          !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) && !memory.view().enabled,
+          !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) &&
+          memory.view().logIndex?.enabled === false,
         "OFF->ON->OFF converges to disabled",
       );
       // Let any queued microtasks drain and confirm no late inversion.
@@ -2507,15 +2509,17 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(false);
 
       // ON -> OFF -> ON synchronously
-      memory.configure({ enabled: true, provider: "sqlite" });
+      memory.configure({ logIndexEnabled: true });
       await until(
         () => plugins.isEnabled(MEMORY_LOG_PLUGIN_ID),
         "plugin enabled",
       );
-      memory.configure({ enabled: false, provider: "sqlite" });
-      memory.configure({ enabled: true, provider: "sqlite" });
+      memory.configure({ logIndexEnabled: false });
+      memory.configure({ logIndexEnabled: true });
       await until(
-        () => plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) && memory.view().enabled,
+        () =>
+          plugins.isEnabled(MEMORY_LOG_PLUGIN_ID) &&
+          memory.view().logIndex?.enabled === true,
         "ON->OFF->ON converges to enabled",
       );
       await new Promise((resolve) => setTimeout(resolve, 40));
@@ -2524,4 +2528,225 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       await world.stop();
     }
   });
+
+  it("runs Mastra/EverOS and SQLite raw log index simultaneously with clean prompt injection, MCP tool registration, and scope isolation", async () => {
+    const prompts: string[] = [];
+    const runtime = runtimeOf("claude", (turn) => {
+      prompts.push(turn.input);
+      if (turn.input.startsWith("You are a memory processor.")) {
+        turn.say(
+          "<observations>\n* User prefers short Chinese replies\n</observations>",
+        );
+      } else {
+        turn.say("ack");
+      }
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    const dirA = tempDir("yuki-dual-a-");
+    const dirB = tempDir("yuki-dual-b-");
+    try {
+      const { agent, conversation: home } = await world.freeChat(
+        "Ada",
+        "claude",
+      );
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: home.id,
+      });
+
+      // Enable BOTH Mastra long-term memory AND SQLite raw log index
+      const { memory } = await world.call<ConversationResults["setMemory"]>(
+        "conversations",
+        "setMemory",
+        {
+          provider: "mastra",
+          agentId: agent.id,
+          enabled: true,
+          logIndexEnabled: true,
+        },
+      );
+      expect(memory.enabled).toBe(true);
+      expect(memory.provider).toBe("mastra");
+      expect(memory.logIndex).toEqual({ enabled: true, status: "idle" });
+      expect(world.host.product.plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(
+        true,
+      );
+
+      // Legacy provider="sqlite" is rejected on setMemory now that SQLite is decoupled
+      await expect(
+        world.call("conversations", "setMemory", {
+          provider: "sqlite",
+          enabled: true,
+        }),
+      ).rejects.toThrow(/Unknown memory provider/u);
+
+      const sendAndWait = async (conversationId: string, text: string) => {
+        const sent = await world.send({ conversationId, text });
+        const [reply] = sent.replies;
+        assert.isDefined(reply);
+        await world.settled(conversationId, reply.id, "done");
+      };
+
+      const { project: projA } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirA },
+      );
+      const { project: projB } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirB },
+      );
+      const chatA = (await world.workerChat(projA.id, agent.id)).id;
+      const chatB = (await world.workerChat(projB.id, agent.id)).id;
+
+      // Seed Global Leader personal memory (Mastra + SQLite L0) and Project A SQLite log
+      await sendAndWait(home.id, "Always reply concisely in Chinese");
+      await world.host.product.memory.flush();
+      await world.call("conversations", "setMemoryCache", {
+        conversationId: home.id,
+        key: "editor_choice",
+        value: "Use Neovim",
+      });
+      await sendAndWait(chatA, "Project A build uses pnpm build:alpha");
+      await sendAndWait(chatB, "Project B secret token-free marker beta-only");
+
+      // Fresh Global Leader turn injects BOTH Mastra observations and SQLite L0 hot cache without duplication
+      prompts.length = 0;
+      await world.call("conversations", "resetContext", {
+        conversationId: home.id,
+      });
+      await sendAndWait(home.id, "Check my preferences");
+      const freshLeaderPrompt = prompts.at(-1) ?? "";
+      expect(freshLeaderPrompt).toContain("User prefers short Chinese replies");
+      expect(freshLeaderPrompt).toContain("editor_choice: Use Neovim");
+      expect(freshLeaderPrompt.match(/Past preferences/g)?.length ?? 0).toBe(1);
+      expect(
+        freshLeaderPrompt.match(/SQLite three-tier log/g)?.length ?? 0,
+      ).toBe(1);
+
+      // Follow-up turn on the same live session skips both local injections
+      prompts.length = 0;
+      await sendAndWait(home.id, "Second turn in same session");
+      expect(prompts.at(-1)).not.toContain("Past preferences");
+      expect(prompts.at(-1)).not.toContain("SQLite three-tier log");
+
+      // Ordinary Project A chat sees ONLY Project A SQLite logs, never personal Mastra/SQLite or Project B
+      const projARead = await world.call<ConversationResults["readMemory"]>(
+        "conversations",
+        "readMemory",
+        { conversationId: chatA, page: 1 },
+      );
+      expect(projARead.provider).toBe("sqlite");
+      expect(projARead.text).toContain("L1 Session Directory");
+      await expect(
+        world.call("conversations", "readMemory", {
+          conversationId: chatA,
+          page: 1,
+          source: "long_term",
+        }),
+      ).rejects.toThrow();
+
+      // Global Leader can read BOTH sources explicitly
+      const leaderLongTerm = await world.call<
+        ConversationResults["readMemory"]
+      >("conversations", "readMemory", {
+        conversationId: home.id,
+        source: "long_term",
+      });
+      expect(leaderLongTerm.provider).toBe("mastra");
+      expect(leaderLongTerm.text).toContain(
+        "User prefers short Chinese replies",
+      );
+
+      const leaderLogIndex = await world.call<
+        ConversationResults["readMemory"]
+      >("conversations", "readMemory", {
+        conversationId: home.id,
+        source: "log_index",
+      });
+      expect(leaderLogIndex.provider).toBe("sqlite");
+      expect(leaderLogIndex.text).toContain("editor_choice: Use Neovim");
+
+      // Verify MCP tools are mounted without duplicate tool names when both are enabled
+      const leaderTools = await world.host.product.tasks.serveConversationTools(
+        agent.id,
+        home.id,
+      );
+      assert.isDefined(leaderTools);
+      try {
+        const listRes = await fetch(leaderTools.server.url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(leaderTools.server.headers ?? {}),
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/list",
+            params: {},
+          }),
+        });
+        const listBody = (await listRes.json()) as {
+          result: { tools: { name: string }[] };
+        };
+        const names = listBody.result.tools.map((t) => t.name);
+        expect(new Set(names).size).toBe(names.length);
+        expect(names).toContain("memory_search");
+        expect(names).toContain("memory_read");
+      } finally {
+        await leaderTools.close();
+      }
+
+      // Turning off Mastra keeps SQLite plugin active; switching to EverOS + SQLite works per-turn for EverOS while SQLite stays once-per-session
+      const origFetch = globalThis.fetch;
+      const everosQueries: string[] = [];
+      globalThis.fetch = (async (url, init) => {
+        const targetUrl = String(url);
+        if (targetUrl.startsWith("https://api.evermind.ai/")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            query?: string;
+          };
+          if (targetUrl.endsWith("/search") && body.query) {
+            everosQueries.push(body.query);
+          }
+          return Response.json({
+            data: { episodes: [{ episode: "EverOS cloud preference" }] },
+          });
+        }
+        return origFetch(url, init);
+      }) as typeof fetch;
+      try {
+        await world.call("conversations", "setMemory", {
+          provider: "everos",
+          apiKey: "cloud-key",
+          enabled: true,
+        });
+        expect(world.host.product.plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(
+          true,
+        );
+        prompts.length = 0;
+        await world.call("conversations", "resetContext", {
+          conversationId: home.id,
+        });
+        await sendAndWait(home.id, "First EverOS + SQLite turn");
+        const firstDual = prompts.at(-1) ?? "";
+        expect(firstDual).toContain("EverOS cloud preference");
+        expect(firstDual).toContain("editor_choice: Use Neovim");
+
+        prompts.length = 0;
+        await sendAndWait(home.id, "Second EverOS + SQLite turn");
+        const secondDual = prompts.at(-1) ?? "";
+        expect(secondDual).toContain("EverOS cloud preference");
+        expect(secondDual).not.toContain("SQLite three-tier log");
+        expect(everosQueries).toContain("Second EverOS + SQLite turn");
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      await world.stop();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

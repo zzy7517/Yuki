@@ -88,10 +88,16 @@ test("toggling a session plugin calls plugins.setEnabled and updates live summar
   await app.waitFor("text:0/2 enabled");
   expect(app.shows("text:1/2 enabled")).toBe(false);
 
-  // Clicking Open Memory jumps directly to Settings › Memory.
+  // Clicking Open Memory jumps directly to Settings › Memory and toggling SQLite syncs plugin state.
   await app.press("label:Open Memory");
-  await app.waitFor("label:Long-term memory");
+  await app.waitFor("id:memory-long-term-group");
+  expect(app.shows("id:memory-log-index-group")).toBe(true);
   expect(app.shows("id:plugins-session-group")).toBe(false);
+  await app.press("label:SQLite raw log index");
+  await app.waitFor("text:Active");
+  await app.press("label:Plugins");
+  await app.waitFor("id:plugin-row-yuki.memory-log");
+  await app.waitFor("text:1/2 enabled");
   app.dispose();
 });
 

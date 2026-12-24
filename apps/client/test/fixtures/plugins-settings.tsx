@@ -88,13 +88,17 @@ function Fixture() {
           ]
         : defaultPlugins();
 
-  const memorySettings: MemorySettings = {
+  let memorySettings: MemorySettings = {
     enabled: false,
-    provider: "sqlite",
+    provider: "mastra",
     agentId: null,
     hasKey: false,
     status: "idle",
     pending: 0,
+    logIndex: {
+      enabled: false,
+      status: "idle",
+    },
   };
 
   let failLoadOnce = mode === "error";
@@ -134,7 +138,12 @@ function Fixture() {
             revisions: {},
             sections: {
               list: [],
-              memory: memorySettings,
+              memory: {
+                ...memorySettings,
+                ...(memorySettings.logIndex
+                  ? { logIndex: { ...memorySettings.logIndex } }
+                  : {}),
+              },
             },
           },
           ...(withPlugins
@@ -180,6 +189,25 @@ function Fixture() {
       publish(true);
       const updated = pluginList.find((item) => item.id === pluginId)!;
       return { plugin: updated } as T;
+    }
+    if (target === "conversations" && action === "setMemory") {
+      const change = args as { logIndexEnabled?: boolean };
+      if (change.logIndexEnabled !== undefined) {
+        memorySettings = {
+          ...memorySettings,
+          logIndex: {
+            enabled: change.logIndexEnabled,
+            status: "idle",
+          },
+        };
+        pluginList = pluginList.map((item) =>
+          item.id === "yuki.memory-log"
+            ? { ...item, enabled: change.logIndexEnabled === true }
+            : item,
+        );
+        publish(true);
+      }
+      return { memory: memorySettings } as T;
     }
     return {} as T;
   };
