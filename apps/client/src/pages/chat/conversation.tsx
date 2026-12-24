@@ -759,7 +759,7 @@ export function Conversation(props: {
       if (one.type === "text") words.push(one.text ?? "");
       if (Array.isArray(one.content)) one.content.forEach(walk);
     };
-    walk(outbox.value().doc);
+    walk(outbox.doc());
     return /^\/(clear|new)$/i.test(words.join("").trim());
   };
   async function resetContextNow(

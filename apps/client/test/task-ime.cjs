@@ -72,7 +72,7 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
       ({ id, text }) => {
         const key = Object.keys(localStorage).find(
           (k) =>
-            k.includes("eta.composer.v2.") && k.includes("chat-task-" + id),
+            k.includes("yuki.composer.v2.") && k.includes("chat-task-" + id),
         );
         const draft = key && JSON.parse(localStorage.getItem(key));
         const saved = draft?.doc?.content
