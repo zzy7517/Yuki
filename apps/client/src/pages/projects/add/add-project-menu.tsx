@@ -5,7 +5,7 @@ import { projectFailure } from "../project-failure";
 import type { ViewStyle } from "nsh";
 import type { Layout } from "../../../components";
 import { Popover, Sheet } from "nsh/base";
-import { reduceMotion, safeArea, signal, View } from "nsh";
+import { keymap, reduceMotion, safeArea, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -234,7 +234,7 @@ export function AddProjectMenu(props: {
             </Label>
             <If when={one().enter}>
               <Label variant="caption" tone="muted">
-                ⏎
+                {keymap.label("enter")}
               </Label>
             </If>
           </View>

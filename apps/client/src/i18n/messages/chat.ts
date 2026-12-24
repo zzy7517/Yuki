@@ -151,7 +151,7 @@ export const chatMessages = {
   removePaste: ["Remove pasted text", "移除粘贴文本"],
   pastedFile: ["Pasted text.txt", "粘贴文本.txt"],
   pastedKind: ["Pasted", "粘贴"],
-  codeBlockLeave: ["{{mod}}⏎ leaves", "{{mod}}⏎ 跳出"],
+  codeBlockLeave: ["{{key}} leaves", "{{key}} 跳出"],
   codeKind: ["code", "代码"],
   codeShowAll: ["Show all {{count}} lines", "展开全部 {{count}} 行"],
   copyCode: ["Copy code", "复制代码"],
@@ -416,8 +416,8 @@ export const chatMessages = {
   ],
   addToThisTurn: ["Add to this turn…", "补充给这一轮…"],
   insertHint: [
-    "To {{names}} · ⏎ send · Esc close",
-    "插给 {{names}} · ⏎ 发出 · Esc 关闭",
+    "To {{names}} · {{key}} send · Esc close",
+    "插给 {{names}} · {{key}} 发出 · Esc 关闭",
   ],
   insertEnded: [
     "That turn had ended, so it was sent as a new message",
@@ -485,6 +485,10 @@ export const chatMessages = {
   paletteTasks: ["Tasks", "任务"],
   paletteCommands: ["Commands", "命令"],
   paletteOpen: ["Search and commands", "搜索和命令"],
+  paletteOpenShortcut: [
+    "Search and commands ({{key}})",
+    "搜索和命令 ({{key}})",
+  ],
   proposalNewGroup: ["New chat", "新建聊天"],
   proposalNewAgent: ["New agent", "新建智能体"],
   proposalNewRoutine: ["New routine", "新建定时任务"],

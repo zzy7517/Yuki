@@ -1,0 +1,16 @@
+id: key-label
+valid:
+  - 'const hint = uiText("stopReply", { key: keymap.label("escape") });'
+  - '<Button label={uiText("save")} shortcut={shortcuts.save} />'
+  - 'const enter = keymap.label("enter");'
+  - "// ⌘B and ⌘I; ⏎ sends and ⇧⏎ starts a new line."
+  - 'const text = "Pull back to edit (Esc / ↑)";'
+  - 'const text = "Use the arrow keys, Esc to close";'
+  - 'const label = "Search and commands ({{key}})";'
+invalid:
+  - 'const hint = "Stop reply (⌘.)";'
+  - 'const keys = ["⏎ send · ⇧⏎ new line", "⏎ 发送"];'
+  - '<Label tone="muted">⏎</Label>'
+  - 'const mod = platform.os === "macos" ? "⌘" : "Ctrl+";'
+  - "const label = `⌘${key}`;"
+  - 'uiText("codeBlockLeave", { mod: "Ctrl+" })'

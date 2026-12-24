@@ -246,12 +246,12 @@ test("on a phone the host is chosen in a sheet, the connection is drawn as a pag
   await app.waitFor(
     "text:Bringing up the connection to box. Adding a project here waits for it",
   );
-  expect(app.shows("text:⏎")).toBe(false);
+  expect(app.shows("text:↩")).toBe(false);
   await app.waitFor("text:SSH key passphrase");
   await app.type("label:Passphrase for /home/dev/.ssh/id_box", "open sesame");
   await app.press("label:Unlock");
   await app.waitUntil(() => app.enabled("label:Browse folder…"));
-  expect(app.shows("text:⏎")).toBe(false);
+  expect(app.shows("text:↩")).toBe(false);
   await app.press("label:Browse folder…");
   await app.waitFor("label:projects");
   expect(app.texts()).toContain("Opens as a project on box · ~");

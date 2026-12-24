@@ -1,7 +1,7 @@
 import type { ViewRef, ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import type { light, TextVariant } from "../components/theme";
-import { View } from "nsh";
+import { keymap, View } from "nsh";
 import { pickerTarget } from "../components/element-picker";
 import { touchSlop } from "../components/menu";
 import { shownWhile } from "../components/pending";
@@ -58,7 +58,8 @@ export function Button(props: {
   tooltip?: string;
   /** Whether what the button opens is open, for a screen reader. */
   expanded?: boolean;
-  /** The key that does the same, after the label (`⌘⏎` on a form's button). */
+  /** The keystroke that does the same (`shortcuts.save`, `mod+s`), written after the label as
+   * this platform shows it (`⌘S`, `Ctrl+S`). */
   shortcut?: string;
   /** One way out (Cancel, Close, Back): it takes no press state of its own, so the way on
    * stays the loud one (§12). */
@@ -103,6 +104,9 @@ export function Button(props: {
     return { borderColor: color().ink };
   };
   const waiting = shownWhile(() => !!props.busy && !props.spinIcon);
+  /** The shortcut's key as this platform writes it; nsh throws on a keystroke it does not know. */
+  const shortcutLabel = () =>
+    props.shortcut === undefined ? undefined : keymap.label(props.shortcut);
   const iconSize = () => props.iconSize ?? density().buttonIcon;
   const textTone = () =>
     primary()
@@ -234,13 +238,13 @@ export function Button(props: {
           <Spinner tone={textTone()} size={iconSize()} />
         </View>
       </If>
-      <If when={props.shortcut}>
+      <If when={shortcutLabel()}>
         <Label
           variant="caption"
           tone={textTone()}
           style={{ opacity: opacity.disabled, marginLeft: space[4] }}
         >
-          {props.shortcut}
+          {shortcutLabel()}
         </Label>
       </If>
       <If when={props.end !== undefined}>

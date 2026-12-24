@@ -21,7 +21,7 @@ import {
   textStyle,
 } from "../../components";
 import { createFieldValidation, FormField } from "../../ui";
-import { sendShortcut } from "../../components/editor";
+import { shortcuts } from "../../ui/behaviors";
 import { showToast } from "../../components/toast";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -624,7 +624,7 @@ export function NewTask(props: {
           <Button
             label={uiText("newTaskCreate")}
             tone="primary"
-            shortcut={props.phone ? undefined : sendShortcut}
+            shortcut={props.phone ? undefined : shortcuts.modEnter}
             disabled={!ready() && !busy()}
             busy={busy()}
             onPress={() => void save()}

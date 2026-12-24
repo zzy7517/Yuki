@@ -5,7 +5,7 @@ import {
   isCaptainOutcome,
   taskMessageMeta,
 } from "@yuki/client-contracts";
-import { effect, signal, View } from "nsh";
+import { effect, keymap, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import {
   chatText,
@@ -759,7 +759,10 @@ function InsertBody(props: {
         <Label variant="caption" tone="faint" lines={1} style={{ flex: 1 }}>
           {props.phone
             ? uiText("to", { join: names() })
-            : uiText("insertHint", { names: names() })}
+            : uiText("insertHint", {
+                names: names(),
+                key: keymap.label("enter"),
+              })}
         </Label>
         <Button
           label={uiText("insert")}

@@ -8,7 +8,7 @@ import type { JSX, Point, ScrollRef, ViewRef } from "nsh";
 import type { Layout } from "../components";
 import type { GroupSortMode } from "./group-sort";
 import type { GroupSectionName } from "./group-sections";
-import { computed, effect, signal, untracked, View } from "nsh";
+import { computed, effect, keymap, signal, untracked, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -33,6 +33,7 @@ import { uiText, useText } from "../i18n";
 import { follow, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
 import { Disclosure, SearchField, Segmented } from "../ui";
+import { shortcuts } from "../ui/behaviors";
 import { codexLeaderCaption } from "../components/runtime-mark";
 import { projectsOf } from "../services/bindings";
 import {
@@ -1028,6 +1029,9 @@ export function ChatList(
                     {sortMenu()}
                     <Button
                       label={uiText("paletteOpen")}
+                      tooltip={uiText("paletteOpenShortcut", {
+                        key: keymap.label(shortcuts.palette),
+                      })}
                       icon="search"
                       iconOnly
                       tone="ghost"
