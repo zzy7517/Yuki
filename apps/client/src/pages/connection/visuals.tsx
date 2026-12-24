@@ -1,12 +1,35 @@
-import { Image, View } from "nsh";
+import { Image, type JSX, View } from "nsh";
 import photo from "../../../assets/onboard.jpg";
-import { colors, fill, Label } from "../../components";
+import { colors, fill, Label, Modal, SmoothScroll } from "../../components";
 import { media } from "../../components/theme";
-import { opacity, space, weight } from "../../components/tokens";
+import { opacity, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 
-/** The connection card's width off phones (the form, an error, a download). */
-export const cardWidth = 480;
+/** Room for the pairing actions side by side. */
+const formWidth = 480;
+
+export function ConnectionFormDialog(props: {
+  title: string;
+  children?: JSX.Element;
+}) {
+  return (
+    <Modal
+      title={props.title}
+      width={formWidth}
+      compact
+      dismissible={false}
+      onClose={() => {}}
+    >
+      <SmoothScroll
+        style={{ flexShrink: 1, minHeight: 0 }}
+        contentStyle={{ paddingTop: space[12], gap: space[16] }}
+      >
+        {props.children}
+      </SmoothScroll>
+    </Modal>
+  );
+}
+
 /** The phone hero's photograph, and how wide its headline runs over it. */
 const heroHeight = 296;
 const headlineWidth = 320;
@@ -58,7 +81,8 @@ export function LocationOption(props: {
       }}
       hoverStyle={props.disabled ? undefined : { backgroundColor: c().surface }}
       style={{
-        borderColor: props.selected ? c().ink : c().strong,
+        borderColor: props.selected ? c().ink : c().border,
+        borderRadius: radius.md,
         borderWidth: 1,
         paddingHorizontal: space[12],
         paddingVertical: space[8],

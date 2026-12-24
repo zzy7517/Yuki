@@ -35,6 +35,9 @@ test("disables Run on this computer and pre-selects connecting to an existing ho
     storage: { page: "connection" },
   });
   await app.waitFor("text:Where should the host run?");
+  expect(app.accessibility("role:dialog")?.label).toBe(
+    "Where should the host run?",
+  );
   expect(app.enabled("label:Run on this computer")).toBe(false);
   expect(app.shows("text:/Unavailable inside Flatpak/")).toBe(true);
   expect(app.shows("text:/Start the Yuki host on your host OS/")).toBe(true);

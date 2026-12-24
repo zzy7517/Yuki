@@ -3,7 +3,7 @@ import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
 import { parsePairingOffer } from "@yuki/relay-contract";
 import { cleanup, effect, platform, signal, View } from "nsh";
-import { Button, colors, grow, Header, Label, row } from "../../components";
+import { Button, colors, grow, Label, row } from "../../components";
 import { control, opacity, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
@@ -25,10 +25,14 @@ import {
 import {
   PhoneConnectionForm,
   PhonePairingForm,
-  TabletPairingCard,
+  TabletPairingDialog,
 } from "./phone-form";
 import { Scanner } from "./scanner";
-import { cardWidth, ConnectionMessage, LocationOption } from "./visuals";
+import {
+  ConnectionFormDialog,
+  ConnectionMessage,
+  LocationOption,
+} from "./visuals";
 import { WorkspaceSkeleton } from "./workspace-skeleton";
 export { WorkspaceSkeleton } from "./workspace-skeleton";
 
@@ -354,23 +358,9 @@ export function Connection(props: {
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <If when={!phone()}>
-        <WorkspaceSkeleton
-          layout={props.layout}
-          backdrop={
-            localOnlyDesktop() || (failure() && !remoteFailure())
-              ? "modal"
-              : "dim"
-          }
-        />
+        <WorkspaceSkeleton layout={props.layout} backdrop />
       </If>
-      <View
-        style={{
-          ...grow,
-          justifyContent: phone() ? "flex-start" : "center",
-          alignItems: "center",
-          padding: phone() ? 0 : space[24],
-        }}
-      >
+      <View style={grow}>
         <If when={localOnlyDesktop()}>
           <ConnectionDialog
             tablet={false}
@@ -407,12 +397,12 @@ export function Connection(props: {
               onChange={useAnotherHost}
             />
           </If>
-          <If when={activeProblem() !== "lost"}>
+          {/* The full-screen scanner must have the surface to itself on tablets. */}
+          <If when={activeProblem() !== "lost" && (phone() || !scanned())}>
             <If
               when={phone()}
               else={
-                <TabletPairingCard
-                  layout={props.layout}
+                <TabletPairingDialog
                   remoteFailure={remoteFailure()}
                   remoteReason={remoteReason()}
                   canRetry={Boolean(attempt())}
@@ -488,40 +478,8 @@ export function Connection(props: {
               (phone() && activeProblem() !== "lost")
             }
           >
-            <View
-              style={{
-                width: "100%",
-                ...(phone()
-                  ? grow
-                  : {
-                      maxWidth: cardWidth,
-                      borderWidth: 1,
-                      borderColor: c().strong,
-                    }),
-                backgroundColor: c().canvas,
-              }}
-            >
-              <If when={desktop()}>
-                <Header
-                  title={uiText("whereShouldHostRun")}
-                  layout={props.layout}
-                  inset={space[16]}
-                  dialog
-                />
-              </If>
-              <If when={tablet()}>
-                <Header
-                  title={
-                    remoteFailure()
-                      ? uiText("cantReachThisHost")
-                      : uiText("connectToOneHostReachEvery")
-                  }
-                  layout={props.layout}
-                  inset={space[16]}
-                  dialog
-                />
-              </If>
-              <If when={phone()}>
+            <If when={phone()}>
+              <View style={grow}>
                 <PhoneConnectionForm
                   address={draft()}
                   remoteFailure={remoteFailure()}
@@ -545,14 +503,19 @@ export function Connection(props: {
                     onSubmit={connect}
                   />
                 </PhoneConnectionForm>
-              </If>
-              <If when={!phone()}>
-                <View
-                  style={{
-                    padding: space[16],
-                    gap: tablet() ? space[16] : space[12],
-                  }}
-                >
+              </View>
+            </If>
+            <If when={!phone() && !scanned()}>
+              <ConnectionFormDialog
+                title={
+                  desktop()
+                    ? uiText("whereShouldHostRun")
+                    : remoteFailure()
+                      ? uiText("cantReachThisHost")
+                      : uiText("connectToOneHostReachEvery")
+                }
+              >
+                <View style={{ gap: tablet() ? space[16] : space[12] }}>
                   <If
                     when={desktop()}
                     else={
@@ -617,11 +580,7 @@ export function Connection(props: {
                   style={{
                     ...row,
                     justifyContent: "space-between",
-                    borderTopWidth: 1,
-                    borderColor: c().border,
                     gap: tablet() ? space[8] : space[12],
-                    padding: space[12],
-                    paddingHorizontal: space[16],
                   }}
                 >
                   <If when={tablet() && !remoteFailure()}>
@@ -669,8 +628,8 @@ export function Connection(props: {
                     />
                   </If>
                 </View>
-              </If>
-            </View>
+              </ConnectionFormDialog>
+            </If>
           </If>
         </If>
       </View>

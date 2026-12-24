@@ -1,12 +1,10 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
-import type { Layout } from "../../components";
 import {
   Button,
   colors,
   Field,
   grow,
-  Header,
   Label,
   row,
   SmoothScroll,
@@ -15,7 +13,7 @@ import { control, opacity, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
 import {
-  cardWidth,
+  ConnectionFormDialog,
   ConnectionIntro,
   ConnectionMessage,
   PhoneHero,
@@ -180,8 +178,7 @@ export function PhonePairingForm(props: {
   );
 }
 
-export function TabletPairingCard(props: {
-  layout: Layout;
+export function TabletPairingDialog(props: {
   remoteFailure: boolean;
   remoteReason: string;
   canRetry: boolean;
@@ -200,31 +197,18 @@ export function TabletPairingCard(props: {
   onPairingLink: (value: string) => void;
   onSubmitLink: () => void;
 }) {
-  const c = colors();
   const retryPrimary = () =>
     !props.pasteOpen && props.remoteFailure && props.canRetry;
   const scanPrimary = () => !props.pasteOpen && !retryPrimary();
   return (
-    <View
-      style={{
-        width: "100%",
-        maxWidth: cardWidth,
-        borderWidth: 1,
-        borderColor: c().strong,
-        backgroundColor: c().canvas,
-      }}
+    <ConnectionFormDialog
+      title={
+        props.remoteFailure
+          ? uiText("cantReachThisHost")
+          : uiText("connectToOneHostReachEvery")
+      }
     >
-      <Header
-        title={
-          props.remoteFailure
-            ? uiText("cantReachThisHost")
-            : uiText("connectToOneHostReachEvery")
-        }
-        layout={props.layout}
-        inset={space[16]}
-        dialog
-      />
-      <View style={{ padding: space[16], gap: space[12] }}>
+      <View style={{ gap: space[12] }}>
         <Label tone="mutedInk">
           {props.remoteFailure
             ? props.remoteReason
@@ -267,11 +251,7 @@ export function TabletPairingCard(props: {
         style={{
           ...row,
           justifyContent: "space-between",
-          borderTopWidth: 1,
-          borderColor: c().border,
           gap: space[8],
-          padding: space[12],
-          paddingHorizontal: space[16],
         }}
       >
         <If
@@ -340,7 +320,7 @@ export function TabletPairingCard(props: {
           />
         </If>
       </View>
-    </View>
+    </ConnectionFormDialog>
   );
 }
 

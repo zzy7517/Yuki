@@ -126,6 +126,7 @@ test("mobile phone opens directly to QR scan pairing without manual address or t
   });
 
   await app.waitFor("label:Scan the code on your computer");
+  expect(app.count("role:dialog")).toBe(0);
   expect(app.shows("label:Paste pairing link")).toBe(true);
   expect(app.shows("label:Host address")).toBe(false);
   expect(app.shows("label:Host token")).toBe(false);
@@ -159,6 +160,7 @@ test("mobile tablet pairs via QR scan or pairing link without manual address or 
   });
 
   await app.waitFor("label:Scan the code on your computer");
+  expect(app.count("role:dialog")).toBe(1);
   expect(app.shows("label:Paste pairing link")).toBe(true);
   expect(app.shows("label:Host address")).toBe(false);
   expect(app.shows("label:Host token")).toBe(false);
@@ -222,4 +224,17 @@ test("wide iPad diagnoses pre-failed relay connection and offers Retry, Scan, an
   expect(app.shows("label:Paste pairing link")).toBe(true);
   expect(app.shows("label:Host address")).toBe(false);
   expect(app.shows("label:Host token")).toBe(false);
+});
+
+test("tablet pairing leaves the full screen to the scanner", async () => {
+  const app = await open(fixture, {
+    width: 1024,
+    height: 768,
+    locale: "en-US",
+    platform: "android",
+  });
+  await app.waitFor("label:Scan the code on your computer");
+  expect(app.count("role:dialog")).toBe(1);
+  await app.press("label:Scan the code on your computer");
+  expect(app.count("role:dialog")).toBe(0);
 });
