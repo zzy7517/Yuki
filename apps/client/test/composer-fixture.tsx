@@ -37,7 +37,7 @@ function SteerTranscript(props: {
   const store = openComposerDraft(origin, props.id);
   const rows = computed(() =>
     deliveries({
-      outgoing: store.value().outgoing,
+      outgoing: store.outgoing(),
       landed: store.landed(),
       shown: new Set<string>(),
     }).filter((entry) => !entry.waitsFor.length),
@@ -45,7 +45,7 @@ function SteerTranscript(props: {
   const actions = (id: string) => ({
     onRetry: () => retryOutgoing(store, host, origin, props.id, id),
     onEdit: () => {
-      const message = store.value().outgoing.find((item) => item.id === id);
+      const message = store.outgoing().find((item) => item.id === id);
       if (message) store.editing.set(message);
     },
     onDiscard: () => discardOutgoing(store, host, props.id, id),

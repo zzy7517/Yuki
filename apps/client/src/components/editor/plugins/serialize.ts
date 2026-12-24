@@ -1,11 +1,14 @@
 import type { AttachmentView } from "@yuki/client-contracts";
-import type { SerializedDraft } from "@yuki/client-contracts/composer-doc";
+import type {
+  DocNode,
+  SerializedDraft,
+} from "@yuki/client-contracts/composer-doc";
 import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
 import type { Uploads } from "./attachment";
 import { serializeDoc } from "@yuki/client-contracts/composer-doc";
 import { docToMarkdown } from "@yuki/client-contracts/composer-markdown";
-import { signal } from "nsh";
+import { signal, untracked } from "nsh";
 import { docToStoredMarkdown } from "../markdown";
 
 export interface Outgoing extends Omit<SerializedDraft, "files"> {
@@ -35,9 +38,16 @@ export function serialize(uploads?: Uploads): TextPlugin & {
 } {
   let editor: EditorHandle | undefined;
   const state = signal({ blank: true, uploading: 0, failed: 0, files: 0 });
+  let cachedDoc: DocNode | undefined;
+  let cachedQuick: { text: string; files: string[] } | undefined;
   /** What goes, cheaply: Markdown as written, unchecked (the words and files, not their escaping). */
-  const quick = (handle: EditorHandle) =>
-    handle.rich ? docToMarkdown(handle.doc()) : serializeDoc(handle.doc());
+  const quick = (handle: EditorHandle) => {
+    const doc = handle.doc();
+    if (doc === cachedDoc && cachedQuick !== undefined) return cachedQuick;
+    cachedDoc = doc;
+    cachedQuick = handle.rich ? docToMarkdown(doc) : serializeDoc(doc);
+    return cachedQuick;
+  };
   function measure() {
     if (!editor) return;
     const sent = quick(editor);
@@ -48,12 +58,21 @@ export function serialize(uploads?: Uploads): TextPlugin & {
       if (upload?.state === "uploading") uploading++;
       else if (upload?.state !== "done") failed++;
     }
-    state.set({
+    const next = {
       blank: !sent.text && !sent.files.length,
       uploading,
       failed,
       files: sent.files.length,
-    });
+    };
+    const prev = untracked(state);
+    if (
+      prev.blank !== next.blank ||
+      prev.uploading !== next.uploading ||
+      prev.failed !== next.failed ||
+      prev.files !== next.files
+    ) {
+      state.set(next);
+    }
   }
   return {
     name: "serialize",
