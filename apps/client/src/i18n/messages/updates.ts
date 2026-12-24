@@ -13,6 +13,7 @@ export const updatesMessages = {
   updateRunningNow: ["An update is under way", "更新正在进行"],
   updateCheckedAt: ["Checked {{time}}", "{{time}} 检查过"],
   updateUpToDate: ["No new commits", "没有新提交"],
+  updateMainHost: ["Main host", "主服务"],
   updateHostRunning: ["Host running {{commit}}", "主机正在运行 {{commit}}"],
   updateHostUnknown: ["Host commit unknown", "无法确认主机正在运行的提交"],
   updateHostCheckout: ["Host checkout", "主机检出"],

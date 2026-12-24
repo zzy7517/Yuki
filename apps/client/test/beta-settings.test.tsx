@@ -46,7 +46,7 @@ test("multi-host Settings → Beta switches hosts via HostPicker and toggles Lay
     urlScheme: "yuki://fixture/multi",
   });
 
-  // On All hosts, Beta lists hosts to choose without probing or connecting any host.
+  // Beta waits for a target without probing or connecting any host.
   await app.waitFor("id:beta-host-chooser");
   expect(app.shows("text:Choose a host")).toBe(true);
   expect(callsOf(app)).not.toContain("layerfs.");
@@ -70,7 +70,7 @@ test("multi-host Settings → Beta switches hosts via HostPicker and toggles Lay
   );
 
   // Switch to online SSH host `dev` via HostPicker: independent state, no MacBook bleed.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:dev");
   await app.waitFor("id:layerfs-m-dev >> label:Enable LayerFS");
   await app.waitFor("id:rust-accel-panel-m-dev >> text:Not installed");
@@ -89,7 +89,7 @@ test("multi-host Settings → Beta switches hosts via HostPicker and toggles Lay
   );
 
   // Switch to offline SSH host `box`: honest offline state, never connects SSH.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:box");
   await app.waitFor(
     "id:layerfs-m-box >> text:Connect this machine to manage LayerFS",
@@ -110,7 +110,7 @@ test("single-host Settings → Beta opens directly without a host chooser", asyn
   await app.waitFor("id:layerfs-m-local >> label:Install and enable");
   await app.waitFor("id:rust-accel-panel-m-local >> text:Installed · Off");
   expect(app.shows("id:beta-host-chooser")).toBe(false);
-  expect(app.shows("label:Host")).toBe(false);
+  expect(app.shows("label:Edit host")).toBe(false);
   await app.press("id:rust-accel-panel-m-local >> label:Enable on this host");
   await app.waitFor("id:rust-accel-panel-m-local >> text:Active");
   app.dispose();
@@ -167,7 +167,7 @@ test("phone layout renders Chinese Beta labels and switches hosts from the inlin
   await app.waitFor("id:layerfs-m-local >> label:安装并启用");
 
   // Inline header picker switches directly to dev without leaving Beta.
-  await app.press("label:主机");
+  await app.press("label:编辑目标");
   await app.press("label:dev");
   await app.waitFor("id:layerfs-m-dev >> label:启用 LayerFS");
   await app.waitFor("id:rust-accel-panel-m-dev >> text:未安装");
@@ -188,9 +188,13 @@ test("switching hosts discards a late Rust acceleration install response from th
   await app.waitFor("id:rust-accel-panel-m-dev >> label:Install");
   await app.press("id:rust-accel-panel-m-dev >> label:Install");
 
-  // Switch to MacBook while dev's install is still in flight, then release dev's response.
-  await app.press("label:Host");
-  await app.press("label:MacBook");
+  // Forced removal still retires an editor during a pending install.
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.press("label:Toggle machines");
+  await app.waitFor("text:Host no longer available");
+  expect(app.shows("id:layerfs-m-local")).toBe(false);
+  expect(callsOf(app)).not.toContain("m-local");
+  await app.press("id:beta-host-chooser >> label:MacBook");
   await app.waitFor("id:rust-accel-panel-m-local >> text:Installed · Off");
   await app.press("id:release-slow");
   await app.waitFor("text:SlowReleased: true");
@@ -198,5 +202,136 @@ test("switching hosts discards a late Rust acceleration install response from th
   // MacBook must remain Installed · Off (not overwritten by dev's Active response).
   await app.waitFor("id:rust-accel-panel-m-local >> text:Installed · Off");
   expect(app.shows("id:rust-accel-panel-m-local >> text:Active")).toBe(false);
+  app.dispose();
+});
+
+test("a view filter never chooses a Beta target, and editing never changes the filter", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1280,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/multi",
+  });
+  await app.waitFor("id:beta-host-chooser");
+  expect(app.shows("text:All hosts")).toBe(false);
+  await app.press("label:Usage");
+  await app.press("label:View hosts");
+  await app.press("label:dev");
+  await app.press("label:Beta");
+  await app.waitFor("id:beta-host-chooser");
+  expect(callsOf(app)).not.toContain("layerfs.");
+  await app.press("id:beta-host-chooser >> label:MacBook");
+  await app.waitFor("id:layerfs-m-local");
+  await app.press("label:Usage");
+  expect(app.shows("label:View hosts >> text:dev")).toBe(true);
+  await app.press("label:Beta");
+  await app.waitFor("id:layerfs-m-local");
+  app.dispose();
+});
+
+for (const withSsh of [true, false]) {
+  test(
+    "single non-pending machine skips both pickers with SSH add " + withSsh,
+    async () => {
+      const app = await open(fixture, {
+        width: 1200,
+        height: 900,
+        locale: "en-US",
+        urlScheme:
+          "yuki://fixture/single-full-dynamic" + (withSsh ? "-with-ssh" : ""),
+      });
+      await app.waitFor("id:layerfs-m-local");
+      expect(app.shows("label:Edit host")).toBe(false);
+      await app.press("label:Workspaces");
+      await app.waitFor("label:Scan connected hosts");
+      expect(app.shows("label:View hosts")).toBe(false);
+      await app.press("label:Beta");
+      await app.press("label:Toggle machines");
+      await app.waitFor("label:Edit host >> text:MacBook");
+      expect(app.shows("id:layerfs-m-local")).toBe(true);
+      app.dispose();
+    },
+  );
+}
+
+test("removed filter waits for explicit recovery and a service switch clears both selections", async () => {
+  const app = await open(fixture, {
+    width: 1200,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/full-dynamic",
+  });
+  await app.press("id:beta-host-chooser >> label:dev");
+  await app.press("label:Workspaces");
+  await app.press("label:View hosts");
+  await app.press("label:dev");
+  await app.press("label:Toggle machines");
+  await app.waitFor("label:View all hosts");
+  expect(app.shows("label:Scan connected hosts")).toBe(false);
+  await app.press("label:View all hosts");
+  await app.waitFor("label:Scan connected hosts");
+  await app.press("label:Beta");
+  await app.waitFor("text:Host no longer available");
+  await app.press("id:beta-host-chooser >> label:MacBook");
+  await app.press("label:Toggle machines");
+  await app.press("label:Usage");
+  await app.press("label:View hosts");
+  await app.press("label:box");
+  await app.press("label:Change service");
+  await app.waitFor("id:beta-host-chooser");
+  await app.press("label:Usage");
+  await app.waitFor("label:View hosts >> text:All hosts");
+  app.dispose();
+});
+
+test("Skills, MCP and Beta share one explicit target across global pages", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/full",
+  });
+  await app.press("label:Skills");
+  await app.press("id:library-host-chooser >> label:dev");
+  await app.waitFor("label:Edit host >> text:dev");
+  expect(callsOf(app)).toContain(
+    'agents.library {"machineId":"m-dev","target":"skills"}',
+  );
+  await app.press("label:Edit host");
+  expect(app.shows("label:All hosts")).toBe(false);
+  await app.press("label:dev");
+  await app.press("label:Appearance");
+  expect(app.shows("label:Edit host")).toBe(false);
+  expect(app.shows("label:View hosts")).toBe(false);
+  await app.press("label:MCP servers");
+  await app.waitFor("label:Edit host >> text:dev");
+  expect(callsOf(app)).toContain(
+    'agents.library {"machineId":"m-dev","target":"mcp"}',
+  );
+  await app.press("label:Beta");
+  await app.waitFor("id:layerfs-m-dev");
+  await app.press("label:Edit host");
+  await app.press("label:MacBook");
+  await app.press("label:Skills");
+  await app.waitFor("label:Edit host >> text:MacBook");
+  expect(callsOf(app)).not.toContain('agents.library {"machineId":"m-local"');
+  app.dispose();
+});
+
+test("old hosts without machine libraries keep the host library even after choosing a Beta target", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/multi",
+  });
+  await app.press("id:beta-host-chooser >> label:dev");
+  for (const section of ["Skills", "MCP servers"]) {
+    await app.press("label:" + section);
+    expect(app.shows("label:Edit host")).toBe(false);
+    expect(app.shows("text:Choose a host")).toBe(false);
+  }
+  expect(callsOf(app)).not.toContain("agents.library");
   app.dispose();
 });

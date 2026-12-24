@@ -176,6 +176,7 @@ export function MachineField(props: { form: AgentForm }) {
       <EditorRow label={uiText("runsOn")} stack={stacked()}>
         <ActionMenu
           label={uiText("runsOn")}
+          disabled={props.form.busy()}
           value={
             machines().find((item) => item.id === machineId())?.name ??
             (machineId()

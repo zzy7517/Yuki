@@ -52,6 +52,7 @@ import {
   weight,
 } from "../components/tokens";
 import { uiText, useText } from "../i18n";
+import { holdHostWhile } from "../pages/settings/host-switch";
 import { localTime, percentText } from "../pages/settings/quota";
 import { follow, useHost } from "../services/host";
 import {
@@ -1254,6 +1255,7 @@ export function MagpieSetting(props: { machineId?: string } = {}) {
   const host = useHost();
   follow(() => "subscription");
   const pending = signal(false);
+  holdHostWhile(pending);
   async function change(machineId: string, enabled: boolean) {
     pending.set(true);
     try {

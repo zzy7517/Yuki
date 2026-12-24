@@ -1,3 +1,4 @@
+import { holdHostWhile } from "../host-switch";
 import {
   createLibrarySelection,
   createPendingReconciler,
@@ -140,6 +141,16 @@ export function SkillSettings(props: {
     skills,
     (now, want) => sameStringSet(want, now.agents),
   );
+  const writes = signal(0);
+  holdHostWhile(
+    () =>
+      !!edited() ||
+      making() ||
+      adding() ||
+      updating() ||
+      taking().length > 0 ||
+      writes() > 0,
+  );
   const tickedOf = (one: SkillView): readonly string[] =>
     pendingAgents.get(one.id) ?? one.agents;
 
@@ -147,6 +158,7 @@ export function SkillSettings(props: {
     id: string,
     nextAgents: string[],
   ): Promise<boolean> => {
+    writes.update((count) => count + 1);
     pendingAgents.set(id, nextAgents);
     try {
       await host.call("skills", "setAgents", { id, agents: nextAgents });
@@ -154,6 +166,8 @@ export function SkillSettings(props: {
     } catch (problem) {
       pendingAgents.set(id, undefined);
       throw problem;
+    } finally {
+      writes.update((count) => count - 1);
     }
   };
 

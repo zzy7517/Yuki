@@ -49,7 +49,7 @@ test("desktop settings fill the window and keep the section on resize", async ()
   expect(mediumBox.clipped).toBe(false);
   await app.press("label:Appearance");
   await app.waitFor("label:Mono");
-  expect(app.count("text:Preferences")).toBe(2);
+  expect(app.count("text:This device")).toBe(2);
   expect(app.shows("text:Agents and tools")).toBe(true);
   expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
 
@@ -106,3 +106,98 @@ test("theme previews keep a compact window shape when settings resize", async ()
   }
   app.dispose();
 });
+
+const english = [
+  "Agents and tools",
+  "Leader",
+  "Custom agents",
+  "Runtimes",
+  "MCP servers",
+  "Skills",
+  "Plugins",
+  "Workflow",
+  "Chats",
+  "Memory",
+  "Tasks",
+  "Workspaces",
+  "Archived",
+  "Connections",
+  "Machines",
+  "Messaging",
+  "Remote access",
+  "This device",
+  "Appearance",
+  "Notifications",
+  "Usage and maintenance",
+  "Usage",
+  "SSH logs",
+  "Beta",
+  "Update",
+];
+const chinese = [
+  "智能体与工具",
+  "Leader",
+  "自定义智能体",
+  "运行方式",
+  "MCP 服务器",
+  "技能",
+  "插件",
+  "工作流",
+  "聊天",
+  "记忆",
+  "任务",
+  "工作区",
+  "已归档",
+  "连接",
+  "机器",
+  "外部聊天",
+  "手机远程连接",
+  "此设备",
+  "外观",
+  "通知",
+  "用量与维护",
+  "用量",
+  "SSH 日志",
+  "Beta",
+  "更新",
+];
+
+for (const width of [1360, 834, 390]) {
+  for (const zh of [false, true]) {
+    const locale = zh ? "zh-CN" : "en-US";
+    test(`the five groups keep all 20 entries in order at ${width} in ${locale}`, async () => {
+      const app = await open("./fixtures/beta-settings.tsx", {
+        width,
+        height: 960,
+        locale,
+        urlScheme: "yuki://fixture/full-dynamic",
+      });
+      const order = zh ? chinese : english;
+      const back = zh ? "label:返回" : "label:Back";
+      const check = () => {
+        const items = app.texts().filter((text) => order.includes(text));
+        expect(items.slice(0, order.length)).toEqual(order);
+        expect(app.shows(zh ? "label:查看范围" : "label:View hosts")).toBe(
+          false,
+        );
+        expect(app.shows(zh ? "label:编辑目标" : "label:Edit host")).toBe(
+          false,
+        );
+      };
+      await app.waitFor("id:beta-host-chooser");
+      if (width === 390) await app.press(back);
+      check();
+      await app.press(zh ? "label:工作区" : "label:Workspaces");
+      await app.waitFor(zh ? "label:查看范围" : "label:View hosts");
+      if (width === 390) {
+        await app.press(back);
+        check();
+      } else {
+        expect(app.count(zh ? "text:工作流" : "text:Workflow")).toBe(2);
+        await app.press("label:Toggle machines");
+        check();
+      }
+      app.dispose();
+    });
+  }
+}

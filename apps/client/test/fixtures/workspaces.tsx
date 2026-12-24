@@ -121,6 +121,9 @@ const defaults: WorkspaceCleanupSettings = {
 
 function Fixture() {
   const host = createHost();
+  const filter = signal(
+    UrlScheme.url()?.endsWith("/remote") ? "remote" : undefined,
+  );
   const sent = signal<string[]>([]);
   const watching = signal<string[]>([]);
   const settings = signal<WorkspaceCleanupSettings>({ ...defaults });
@@ -241,9 +244,8 @@ function Fixture() {
         <Text>{`Sent: ${sent().at(-1) ?? "none"}`}</Text>
         <Text>{`Watching: ${watching().join(",") || "none"}`}</Text>
         <WorkspaceSettings
-          machineId={
-            UrlScheme.url()?.endsWith("/remote") ? "remote" : undefined
-          }
+          machineId={filter()}
+          onViewAll={() => filter.set(undefined)}
         />
       </View>
     </Host.Provider>

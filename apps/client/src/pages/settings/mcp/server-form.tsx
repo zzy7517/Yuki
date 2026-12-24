@@ -500,6 +500,7 @@ export function ServerForm(props: {
           onChange={switchTo}
         />
       }
+      dismissible={!saving()}
       onClose={props.onClose}
     >
       <SmoothScroll style={{ maxHeight: formHeight() }}>

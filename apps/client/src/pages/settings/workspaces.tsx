@@ -8,6 +8,7 @@
  * reading it again before it goes. So a page that says "this goes at the next look" is saying what
  * the run will do, not what it hopes.
  */
+import { holdHostWhile } from "./host-switch";
 import type {
   WorkspaceCleanupSettings,
   WorkspaceSections,
@@ -92,12 +93,14 @@ function daysOf(count: number | null) {
 export function WorkspaceSettings(props: {
   phone?: boolean;
   machineId?: string;
+  onViewAll?: () => void;
   header?: JSX.Element;
 }) {
   const host = useHost();
   const features = useFeatures();
   const saving = signal(false);
-  const working = signal(false);
+  const working = signal<"scan" | "runNow">();
+  holdHostWhile(() => saving() || !!working());
   const showHistory = signal(false);
   const picked = signal<readonly string[]>([]);
   // Hello carries a snapshot; without a subscription the page keeps that copy and misses every
@@ -121,17 +124,11 @@ export function WorkspaceSettings(props: {
     await host.action(() => host.call("workspaces", "setSettings", patch));
     saving.set(false);
   }
-  async function scan() {
-    if (working()) return;
-    working.set(true);
-    await host.action(() => host.call("workspaces", "scan", {}));
-    working.set(false);
-  }
-  async function runNow() {
-    if (working()) return;
-    working.set(true);
-    await host.action(() => host.call("workspaces", "runNow", {}));
-    working.set(false);
+  async function run(action: "scan" | "runNow") {
+    if (working() || props.machineId) return;
+    working.set(action);
+    await host.action(() => host.call("workspaces", action, {}));
+    working.set(undefined);
   }
   const time = (at: number) =>
     new Intl.DateTimeFormat(formatLocale(), {
@@ -170,16 +167,24 @@ export function WorkspaceSettings(props: {
             <If
               when={!props.machineId}
               else={
-                <Label
-                  variant="small"
-                  tone="muted"
+                <View
                   style={{
                     paddingHorizontal: space[16],
                     paddingBottom: space[12],
+                    gap: space[8],
+                    alignItems: "flex-start",
                   }}
                 >
-                  {uiText("workspacesAllHostsHint")}
-                </Label>
+                  <Label variant="small" tone="muted">
+                    {uiText("workspacesAllHostsHint")}
+                  </Label>
+                  <If when={props.onViewAll}>
+                    <Button
+                      label={uiText("workspacesViewAll")}
+                      onPress={() => props.onViewAll?.()}
+                    />
+                  </If>
+                </View>
               }
             >
               <SettingGroup title={uiText("workspacesRules")}>
@@ -244,37 +249,44 @@ export function WorkspaceSettings(props: {
                     }
                   />
                 </SettingRow>
+                <SettingCell
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingVertical: space[12],
+                    gap: space[8],
+                  }}
+                >
+                  <Label variant="small" tone="muted">
+                    {uiText("workspacesGlobalHint")}
+                  </Label>
+                  <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+                    <Button
+                      label={
+                        working() === "runNow"
+                          ? uiText("workspacesLooking")
+                          : uiText("workspacesLookNow")
+                      }
+                      size={control.sm}
+                      disabled={!!working()}
+                      onPress={() => void run("runNow")}
+                    />
+                    <Button
+                      label={
+                        working() === "scan"
+                          ? uiText("workspacesScanning")
+                          : uiText("workspacesScan")
+                      }
+                      size={control.sm}
+                      icon="refresh"
+                      disabled={!!working()}
+                      onPress={() => void run("scan")}
+                    />
+                  </View>
+                </SettingCell>
               </SettingGroup>
             </If>
 
-            <SettingGroup
-              title={uiText("workspacesList")}
-              actions={
-                <If when={!props.machineId}>
-                  <Button
-                    label={
-                      working()
-                        ? uiText("workspacesLooking")
-                        : uiText("workspacesLookNow")
-                    }
-                    size={control.sm}
-                    disabled={working()}
-                    onPress={() => void runNow()}
-                  />
-                  <Button
-                    label={
-                      working()
-                        ? uiText("workspacesScanning")
-                        : uiText("workspacesScan")
-                    }
-                    size={control.sm}
-                    icon="refresh"
-                    disabled={working()}
-                    onPress={() => void scan()}
-                  />
-                </If>
-              }
-            >
+            <SettingGroup title={uiText("workspacesList")}>
               <If
                 when={list().length === 0}
                 else={

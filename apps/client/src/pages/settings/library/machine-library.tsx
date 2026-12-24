@@ -1,26 +1,15 @@
 import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
 import { cleanup, computed, signal, View } from "nsh";
-import {
-  Button,
-  grow,
-  Header,
-  Icon,
-  Label,
-  type Layout,
-  SmoothScroll,
-} from "../../../components";
+import { Button, grow, Header, Label, type Layout } from "../../../components";
 import { ListSkeleton } from "../../../components/loading-skeleton";
-import { icon, space, weight } from "../../../components/tokens";
-import { uiText, useText } from "../../../i18n";
+import { uiText } from "../../../i18n";
 import { Host, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
-import { ListRow } from "../../../ui/list-row";
-import { StatusLine } from "../section";
-import { SettingsHostPicker, useSettingsHostStatus } from "../host-picker";
+import { SettingsHostPicker } from "../host-picker";
 import { McpSettings } from "../mcp/server-list";
 import { SkillSettings } from "../skills/skill-list";
 import type { useSettingsOverview } from "../overview";
-import { reachable, type RuntimeListing } from "../runtimes/listing";
+import type { RuntimeListing } from "../runtimes/listing";
 import { isInstalledRuntime } from "../runtimes/status";
 
 interface Props {
@@ -32,90 +21,56 @@ interface Props {
 }
 export function MachineLibrary(props: Props) {
   const host = useHost();
-  const selected = () => {
-    const chosen = props.scope.selected();
-    const choices = props.scope.choices();
-    return chosen ? [chosen] : choices.length === 1 ? choices : [];
-  };
-  const text = useText();
-  const title = () => text(props.target === "skills" ? "skills" : "mcpServers");
   return (
     <If when={host.can("agents.library")} else={<Pages {...props} />}>
-      <If
-        when={selected().length}
-        else={
-          <View style={grow}>
-            <Header
-              title={title()}
-              onBack={props.layout === "phone" ? props.onBack : undefined}
-            />
-            <HostChoices scope={props.scope} />
-          </View>
-        }
-      >
-        <Each of={selected()} key={(machine) => machine.id}>
-          {(machine) => (
-            <If
-              when={reachable(machine())}
-              else={
-                <Header title={uiText("reviewOffline")} onBack={props.onBack} />
-              }
-            >
-              <Connected {...props} machine={machine()} />
-            </If>
-          )}
-        </Each>
+      <If when={props.scope.target()}>
+        {(selected) => (
+          <Each of={[selected()]} key={(machine) => machine.id}>
+            {(machine) => (
+              <If
+                when={props.scope.online()}
+                else={
+                  <LibraryHeader {...props} title={uiText("reviewOffline")} />
+                }
+              >
+                <Connected {...props} machine={machine()} />
+              </If>
+            )}
+          </Each>
+        )}
       </If>
     </If>
   );
 }
 
-const hostListWidth = 480;
-
-function HostChoices(props: Pick<Props, "scope">) {
-  const hostStatus = useSettingsHostStatus();
+function LibraryPicker(props: Props) {
   return (
-    <SmoothScroll style={grow} contentStyle={{ padding: space[16] }}>
-      <View style={{ maxWidth: hostListWidth }}>
-        <Label
-          tone="mutedInk"
-          variant="small"
-          weight={weight.medium}
-          style={{ paddingHorizontal: space[8], paddingBottom: space[4] }}
-        >
-          {uiText("settingsChooseHost")}
-        </Label>
-        <Each of={props.scope.choices()} key={(machine) => machine.id}>
-          {(machine) => (
-            <ListRow
-              title={machine().name}
-              leading={
-                <Icon
-                  name={machine().kind === "primary" ? "monitor" : "hardDrives"}
-                  size={icon.md}
-                  tone="mutedInk"
-                />
-              }
-              trailing={<StatusLine status={hostStatus(machine())} />}
-              chevron
-              style={{ minHeight: space[48], paddingHorizontal: space[8] }}
-              onPress={() => props.scope.select(machine().id)}
-            />
-          )}
-        </Each>
-      </View>
-    </SmoothScroll>
+    <If when={props.scope.choices().length > 1}>
+      <SettingsHostPicker
+        scope={props.scope}
+        edit
+        phone={props.layout === "phone"}
+      />
+    </If>
+  );
+}
+
+function LibraryHeader(props: Props & { title: string }) {
+  return (
+    <Header
+      title={props.title}
+      layout={props.layout}
+      onBack={props.layout === "phone" ? props.onBack : undefined}
+    >
+      <LibraryPicker {...props} />
+    </Header>
   );
 }
 
 function Pages(props: Props & { machine?: MachineView }) {
   const host = useHost();
   const picker = () =>
-    props.layout === "phone" &&
-    props.machine &&
-    props.scope.choices().length > 1 ? (
-      <SettingsHostPicker scope={props.scope} phone inline />
-    ) : undefined;
+    props.machine ? <LibraryPicker {...props} /> : undefined;
   const runtimes = (): readonly AgentRuntimeInfo[] | undefined => {
     const machine = props.machine;
     if (!machine) return undefined;
@@ -226,7 +181,7 @@ function Connected(props: Props & { machine: MachineView }) {
       when={snapshot()}
       else={
         <View style={grow}>
-          <Header title={props.machine.name} onBack={props.onBack} />
+          <LibraryHeader {...props} title={props.machine.name} />
           <If when={error()} else={<ListSkeleton label={props.machine.name} />}>
             <Label>{error()}</Label>
             <Button label={uiText("retry")} onPress={load} />

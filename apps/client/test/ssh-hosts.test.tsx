@@ -111,12 +111,13 @@ test("the settings picker shows SSH status and allows offline selection without 
     ready: "text:studio",
   });
   await app.press("label:Agents");
-  await app.press("label:Host");
+  await app.press("label:View hosts");
   expect(app.texts()).toContain("SSH · Connected · lab@lab");
   await app.press("label:box");
-  expect(app.texts()).toContain("box");
+  expect(app.shows("label:View hosts >> text:box · Offline")).toBe(true);
   expect(count(app, "sshHosts.connect")).toBe(0);
-  await app.press("label:Host");
+  expect(app.shows("label:Add host")).toBe(false);
+  await app.press("label:Machines");
   await app.press("label:Add host");
   await app.waitFor("label:Host or alias");
 });
@@ -1180,7 +1181,7 @@ test("the command that forgets a changed key names the host as OpenSSH writes it
   );
 });
 
-test("Beta installs LayerFS directly per host and a late reply cannot enable the next machine", async () => {
+test("Beta waits for LayerFS installation before changing the edit target", async () => {
   const app = await pane({
     urlScheme: "yuki://fixture/combined-single-layer-ready",
     ready: "text:studio",
@@ -1191,7 +1192,9 @@ test("Beta installs LayerFS directly per host and a late reply cannot enable the
   await app.waitFor("id:layerfs-m-studio >> label:Install and enable");
   expect(count(app, "layerfs.install")).toBe(0);
   await app.press("id:layerfs-m-studio >> label:Install and enable");
-  await app.press("label:Host");
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.waitFor("id:layerfs-m-studio >> label:Disable LayerFS");
+  await app.press("label:Edit host");
   await app.press("label:lab");
   await app.waitFor("id:layerfs-m-lab >> label:Install and enable");
   expect(args(app, "layerfs.install")).toEqual({ machineId: "m-studio" });

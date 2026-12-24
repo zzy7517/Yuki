@@ -404,6 +404,8 @@ export function sshFakeHost(variant: string): {
                 ? { ...one, home: "/home/dev", os: "linux" }
                 : one,
   );
+  if (variant.includes("same-name"))
+    hosts = [lab, { ...vault, name: lab.name }];
   let prompt: SshCredentialPrompt | null = null;
   const removedConfigAliases = new Set<string>();
   const projects: ProjectView[] = [];

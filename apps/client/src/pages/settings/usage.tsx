@@ -19,7 +19,7 @@ import type {
   ProviderUsage,
   UsagePricingStatus,
 } from "@yuki/client-contracts";
-import { computed, effect, signal, View } from "nsh";
+import { computed, effect, type JSX, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -28,6 +28,7 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
+import { holdHostWhile } from "./host-switch";
 import { useMachineUsage } from "./machine-usage";
 import { UsageRanking } from "./usage-ranking";
 import { ToggleSwitch } from "../../ui/selection-controls";
@@ -63,7 +64,7 @@ import { type CustomPriceDraft, UsagePriceDialog } from "./usage-price-dialog";
 const dashboardWidth = 1000;
 
 export function UsageSettings(
-  props: { phone?: boolean; machineId?: string } = {},
+  props: { phone?: boolean; machineId?: string; picker?: JSX.Element } = {},
 ) {
   const host = useHost();
   const c = colors();
@@ -80,6 +81,7 @@ export function UsageSettings(
   const statusNote = signal<string | undefined>(undefined);
   const priceDraft = signal<CustomPriceDraft | null>(null);
 
+  holdHostWhile(() => !!priceDraft());
   follow(() => "usage");
   let previous = props.machineId;
   effect(() => {
@@ -310,6 +312,7 @@ export function UsageSettings(
                 .filter((d, i, a) => d && a.indexOf(d) === i)
                 .join(" – ")}
             </Label>
+            {props.picker}
           </View>
           <View
             style={{
@@ -321,7 +324,14 @@ export function UsageSettings(
               flexWrap: "wrap",
             }}
           >
-            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+            <View
+              style={{
+                ...row,
+                maxWidth: "100%",
+                gap: space[8],
+                flexWrap: "wrap",
+              }}
+            >
               <Segmented
                 options={rangeOptions()}
                 value={range()}
@@ -651,18 +661,23 @@ export function UsageSettings(
               <Label variant="subtitle" weight={weight.strong}>
                 {uiText("usagePricingTitle")}
               </Label>
-              <If when={props.machineId}>
-                <Label variant="caption" tone="muted">
-                  {uiText("usageSharedPricing")}
-                </Label>
-              </If>
+              <Label variant="caption" tone="muted">
+                {uiText("usageSharedPricing")}
+              </Label>
               <If when={catalogCaption() !== ""}>
                 <Label variant="caption" tone="muted">
                   {catalogCaption()}
                 </Label>
               </If>
             </View>
-            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+            <View
+              style={{
+                ...row,
+                maxWidth: "100%",
+                gap: space[8],
+                flexWrap: "wrap",
+              }}
+            >
               <Button
                 label={uiText("usageAddCustomPrice")}
                 tone="ghost"

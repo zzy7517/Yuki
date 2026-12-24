@@ -1,3 +1,4 @@
+import { holdHostWhile } from "../host-switch";
 import {
   createLibrarySelection,
   createPendingReconciler,
@@ -226,6 +227,10 @@ export function McpSettings(props: {
     (now, wait) =>
       (wait.agents === undefined || sameStringSet(wait.agents, now.agents)) &&
       (wait.enabled === undefined || wait.enabled === now.enabled),
+  );
+  const writes = signal(0);
+  holdHostWhile(
+    () => !!editor() || !!renaming() || !!removing() || writes() > 0,
   );
   const pendingOf = (id: string): Pending => pending.get(id) ?? {};
   const setPending = (id: string, next: Pending | undefined): void =>
@@ -504,6 +509,7 @@ export function McpSettings(props: {
     patch: Pending,
     undo?: () => void,
   ): Promise<McpServerView | undefined> => {
+    writes.update((count) => count + 1);
     const previous = pendingOf(id);
     if (openShareId() === id) handoffShareId = id;
     setPending(id, { ...previous, ...patch });
@@ -529,6 +535,8 @@ export function McpSettings(props: {
       undo?.();
       showToast({ title: problemDetail(error) });
       return undefined;
+    } finally {
+      writes.update((count) => count - 1);
     }
   };
 
@@ -1111,6 +1119,8 @@ function ServerDetail(props: {
   const loading = signal(false);
   const off = signal(new Set<string>(props.item.disabledTools));
   const reconnecting = signal(false);
+  const pendingTools = signal(false);
+  holdHostWhile(pendingTools);
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
 
   const status = () => statusOf(item());
@@ -1170,7 +1180,9 @@ function ServerDetail(props: {
     else next.add(name);
     off.set(next);
     clearTimeout(toolTimer);
+    pendingTools.set(true);
     toolTimer = setTimeout(() => {
+      pendingTools.set(false);
       toolTimer = undefined;
       void props.onWrite({ disabledTools: [...off()] }, {}, () =>
         off.set(new Set(item().disabledTools)),

@@ -215,10 +215,10 @@ export function UpdateSettings(props: {
               </If>
             </SettingGroup>
           </If>
-          <SettingGroup
-            title={hostDisplayOrigin(host.address()) || undefined}
-            selectableTitle
-          >
+          <SettingGroup title={uiText("updateMainHost")}>
+            <If when={hostDisplayOrigin(host.address())}>
+              {(address) => <Note text={address()} />}
+            </If>
             <If when={view()}>
               {(current) => (
                 <Note

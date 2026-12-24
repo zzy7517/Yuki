@@ -35,7 +35,7 @@ test("MCP opens the chosen machine and ticks runtime ids instead of people", asy
       input: { id: "remote", agents: ["runtime:codex"] },
     },
   );
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:This computer");
   await app.waitFor("text:context7");
   expect(app.shows("text:remote-docs")).toBe(false);
@@ -91,7 +91,7 @@ test("the phone header switches host without leaving the MCP page", async () => 
   await app.press("label:MCP servers");
   await app.press("label:Build machine");
   await app.waitFor("text:remote-docs");
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:This computer");
   await app.waitFor("text:context7");
   expect(app.shows("text:remote-docs")).toBe(false);
@@ -134,7 +134,7 @@ test("switching hosts isolates selection and detail state without mixing data", 
   await app.waitFor("text:spawn notes-mcp ENOENT");
 
   // Switch to Build machine: local server details and errors disappear immediately.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:Build machine");
   await app.waitFor("id:mcp-row-remote");
   expect(app.shows("text:context7")).toBe(false);
@@ -142,7 +142,7 @@ test("switching hosts isolates selection and detail state without mixing data", 
   expect(app.texts()).toContain("remote-docs");
 
   // Switch back to This computer: remote-docs is gone and local list is intact.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:This computer");
   await app.waitFor("id:mcp-row-s-context7");
   expect(app.shows("text:remote-docs")).toBe(false);
@@ -203,7 +203,7 @@ test("Skills hides uninstalled runtimes across hosts, preserves hidden grants on
   );
 
   // Switching to Build machine shows only Codex and hides Claude Code + Pi.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:Build machine");
   await app.waitFor("text:remote-notes");
   await app.waitFor("id:skill-chip-s-notes-runtime:codex");
@@ -212,7 +212,7 @@ test("Skills hides uninstalled runtimes across hosts, preserves hidden grants on
   expect(app.texts()).not.toContain("Not installed");
 
   // Switching to Empty box (0 installed runtimes) omits the Runtimes card, filter, and batch button cleanly.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:Empty box");
   await app.waitFor("text:empty-box-notes");
   expect(app.shows("id:skill-chip-s-notes-runtime:claude")).toBe(false);
@@ -263,7 +263,7 @@ test("MCP hides uninstalled runtimes across hosts, preserves hidden grants on Al
   );
 
   // Switching to Build machine shows only Codex and hides Claude Code + Pi.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:Build machine");
   await app.waitFor("text:remote-docs");
   await app.waitFor("id:mcp-chip-remote-runtime:codex");
@@ -272,7 +272,7 @@ test("MCP hides uninstalled runtimes across hosts, preserves hidden grants on Al
   expect(app.texts()).not.toContain("Not installed");
 
   // Switching to Empty box (0 installed runtimes) hides Runtimes card, filter, batch, and ServerForm agents section.
-  await app.press("label:Host");
+  await app.press("label:Edit host");
   await app.press("label:Empty box");
   await app.waitFor("text:empty-box-docs");
   expect(app.shows("id:mcp-chip-empty-remote-runtime:claude")).toBe(false);
@@ -283,4 +283,33 @@ test("MCP hides uninstalled runtimes across hosts, preserves hidden grants on Al
   await app.press("label:Add server");
   await app.waitFor("role:dialog");
   expect(app.shows("role:dialog >> text:Agents")).toBe(false);
+});
+
+test("editing a skill holds its target until the draft is discarded", async () => {
+  const app = await open("./fixtures/skill-library.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/machines",
+  });
+  await app.press("label:Settings");
+  await app.press("label:Skills");
+  await app.press("label:This computer");
+  await app.waitFor("label:Edit");
+  expect(app.enabled("label:Edit host")).toBe(true);
+  await app.press("label:Edit");
+  const editor = "role:dialog >> label:Edit SKILL.md";
+  await app.waitUntil(() => !!app.value(editor));
+  await app.type(editor, " Draft.");
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitFor("text:Discard unsaved changes?");
+  await app.press("label:Discard");
+  await app.waitUntil(() => app.count("role:dialog") === 0);
+  await app.press("label:Edit host");
+  await app.press("label:Build machine");
+  await app.waitFor("text:remote-notes");
+  expect(app.texts().join("\n")).not.toContain("Draft.");
+  expect(app.texts().join("\n")).not.toContain("skills.save ");
 });

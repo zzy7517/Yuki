@@ -579,7 +579,9 @@ export function RuntimeList(props: {
     return labels;
   });
   const machines = () => {
-    const all = props.listing.machines();
+    const all = props.listing
+      .machines()
+      .filter((item) => item.status !== "pending");
     if (props.machineId)
       return all.filter((machine) => machine.id === props.machineId);
     return [

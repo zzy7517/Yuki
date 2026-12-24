@@ -81,7 +81,7 @@ for (const [layout, width, height] of [
     // Right after the MCP servers, as the directory reads.
     const names = listed(app);
     expect(names[names.indexOf("Skills") - 1]).toBe("MCP servers");
-    expect(names[names.indexOf("Skills") + 1]).toBe("Usage");
+    expect(names[names.indexOf("Skills") + 1]).toBe("Chats");
   });
 
   test(`${layout}: the Skills section opens the library's pane, with its list and its ways of adding`, async () => {

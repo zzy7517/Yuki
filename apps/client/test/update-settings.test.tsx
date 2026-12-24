@@ -150,6 +150,7 @@ test("macOS: distinguish the app, the connected host and a legacy checkout", asy
   });
   await app.waitFor("id:update-checkout");
   expect(app.texts()).toContain("应用版本 0.1.0 · 构建号 1");
+  expect(app.texts()).toContain("主服务");
   expect(app.texts()).toContain("http://fixture.invalid");
   expect(app.texts().join(" ")).not.toContain("private-token");
   expect(app.texts()).toContain("无法确认主机正在运行的提交");
