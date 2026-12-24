@@ -24,7 +24,7 @@ import type {
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, assert, describe, expect, it } from "vitest";
 import { until } from "./client";
 import { toolsOf } from "./tools";
 import { World, refused, registryOf, runtimeOf } from "./world";
@@ -141,6 +141,101 @@ describe("one agent as global Leader and task executor", () => {
   const model = brain();
   afterEach(async () => {
     await world?.stop();
+  });
+
+  it("applies ADHD mode to new project chats, workers and workspace chats only", async () => {
+    const prompts: string[] = [];
+    const runtime = runtimeOf("claude", async (turn) => {
+      prompts.push(turn.options.appendSystemPrompt ?? "");
+      if (turn.input.includes("REPORT in_review")) {
+        const tools = await toolsOf(turn);
+        assert.isDefined(tools);
+        await tools.call("finish_task", {
+          summary: "Done",
+          status: "in_review",
+        });
+      }
+      turn.say(turn.input);
+    });
+    world = await World.start({ runtimes: registryOf(runtime) });
+    const agent = await world.agent("Ada");
+    await world.call("agents", "update", {
+      agentId: agent.id,
+      instructions: "Keep my preset",
+    });
+    const path = join(world.dataDir, "repo");
+    repository(path);
+    const { project } = await world.project(path);
+    const projectId = project.id;
+    const check = (enabled: boolean) => {
+      const prompt = prompts.shift();
+      expect(prompt).toContain("Keep my preset");
+      expect(prompt?.match(/i-have-adhd/g) ?? []).toHaveLength(enabled ? 1 : 0);
+    };
+    for (const adhdMode of [true, false]) {
+      await world.call("projects", "update", { projectId, adhdMode });
+      const chat = await world.workerChat(projectId, agent.id);
+      expect(await askIn(world, chat.id, "RAW")).not.toContain("i-have-adhd");
+      check(adhdMode);
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId,
+          tasks: [
+            {
+              title: "Check " + adhdMode,
+              assignee: agent.id,
+              description: "REPORT in_review Done",
+            },
+          ],
+        },
+      );
+      assert.isDefined(tasks[0]);
+      const taskId = tasks[0].id;
+      await until(
+        () =>
+          world.host.product.tasks.board.find(taskId)?.status === "in_review",
+        "the worker report",
+      );
+      check(adhdMode);
+      if (!adhdMode) continue;
+      const main = await world.legacyTopic(projectId, "Historical main");
+      world.host.store.run(
+        "UPDATE conversation SET main = 1, direct_agent_id = ? WHERE id = ?",
+        agent.id,
+        main.id,
+      );
+      await askIn(world, main.id, "main");
+      check(true);
+      const other = await world.project();
+      const unrelated = await world.workerChat(other.project.id, agent.id);
+      await askIn(world, unrelated.id, "other project");
+      check(false);
+      const { conversation } = await world.call<ConversationResults["create"]>(
+        "conversations",
+        "create",
+        {
+          agentIds: [agent.id],
+          workspaceTask: { taskId },
+        },
+      );
+      world.client.wire.subscribe("conversations." + conversation.id);
+      await askIn(world, conversation.id, "workspace");
+      check(true);
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      await world.follow("conversations." + globalLeader.conversationId);
+      await askIn(world, globalLeader.conversationId, "home");
+      check(false);
+      const { conversation: free } = await world.call<
+        ConversationResults["create"]
+      >("conversations", "create", { agentIds: [agent.id] });
+      await world.follow("conversations." + free.id);
+      await askIn(world, free.id, "outside");
+      check(false);
+    }
   });
 
   it("launches named agents by ID and scopes their models to the selected chat or task", async () => {

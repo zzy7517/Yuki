@@ -1,0 +1,2 @@
+ALTER TABLE project ADD COLUMN adhd_mode INTEGER NOT NULL DEFAULT 0
+  CHECK (adhd_mode IN (0, 1));
