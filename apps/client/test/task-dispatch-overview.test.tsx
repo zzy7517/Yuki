@@ -203,3 +203,242 @@ test("tablet retains the review queue when returning from the condensed task lis
   expect(app.accessibility("id:overview-attention")?.selected).toBe(true);
   expect(app.shows("id:overview-row-t-180")).toBe(false);
 });
+
+test("the pixels plugin tracks the executor, separates tasks on one runtime and opens the exact match", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
+  });
+  await app.waitFor("id:overview-row-t-182");
+  await app.press("label:pixels");
+  await app.waitFor("id:pixel-task-t-191");
+  expect(app.shows("id:pixel-runtime-t-184-claude")).toBe(true);
+  expect(app.shows("id:pixel-runtime-t-191-claude")).toBe(true);
+  expect(app.shows("id:pixel-unbranded-t-193")).toBe(true);
+  const logo = app.layout("id:pixel-runtime-t-191-claude")!;
+  const shirt = app.layout("text:191")!;
+  const room = app.layout("id:pixel-room")!;
+  expect(logo.y + logo.height).toBeLessThanOrEqual(shirt.y);
+  expect(logo.y).toBeGreaterThan(room.y);
+  expect(shirt.y + shirt.height).toBeLessThan(room.y + room.height);
+  expect(shirt.x).toBeGreaterThan(room.x);
+  expect(shirt.x + shirt.width).toBeLessThan(room.x + room.width);
+  expect(app.shows("text:191")).toBe(true);
+  expect(app.shows("text:184")).toBe(true);
+  expect(app.shows("id:pixel-hand-t-184")).toBe(true);
+  expect(app.shows("id:pixel-hand-t-191")).toBe(false);
+  await app.press("label:Simulate reassign t-191");
+  await app.waitFor("id:pixel-runtime-t-191-cursor");
+  expect(app.shows("id:pixel-hand-t-191")).toBe(true);
+  await app.type("label:Search tasks", "layerfs #191");
+  expect(app.shows("id:pixel-task-t-184")).toBe(false);
+  await app.press("id:pixel-task-t-191");
+  await app.waitFor(
+    "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+  );
+  await app.press("label:Back");
+  await app.waitFor("id:pixel-task-t-191");
+  await app.press("label:pixels");
+  await app.waitFor("id:overview-row-t-191");
+  expect(app.shows("id:overview-row-t-184")).toBe(false);
+});
+
+test("clearing attention keeps a running worker, then acceptance moves the task into history", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    reducedMotion: true,
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1&scenario=single",
+  });
+  await app.waitFor("id:overview-pixel-toggle");
+  await app.press("id:overview-pixel-toggle");
+  await app.waitFor("id:pixel-runtime-t-101-codex");
+  await app.press("label:completed");
+  await app.waitFor("id:pixel-hand-t-101");
+  await app.press("label:running");
+  await app.waitFor("label:Needs you · 0");
+  expect(app.shows("label:Running · 1")).toBe(true);
+  expect(app.shows("id:pixel-hand-t-101")).toBe(false);
+  expect(app.shows("id:pixel-task-t-101")).toBe(true);
+  await app.press("label:completed");
+  await app.press("label:Accept");
+  await app.waitFor("id:overview-row-t-101");
+  expect(app.shows("id:pixel-task-t-101")).toBe(false);
+  expect(app.shows("label:Done today · 1")).toBe(true);
+  await app.type("label:Search tasks", "#150");
+  await app.waitFor("id:overview-row-t-150");
+  expect(app.shows("id:pixel-task-t-150")).toBe(false);
+  await app.press("id:overview-pixel-toggle");
+});
+
+test("the pixels plugin keeps workers above the active conversation on a narrow dark phone", async () => {
+  const app = await open(pageFixture, {
+    width: 320,
+    height: 820,
+    locale: "zh-CN",
+    colorScheme: "dark",
+    reducedMotion: true,
+  });
+  await app.waitFor("label:pixels");
+  await app.press("label:pixels");
+  await app.waitFor("id:pixel-task-t-182");
+  const first = app.layout("id:pixel-task-t-182")!;
+  const second = app.layout("id:pixel-task-t-192")!;
+  expect(first.x + first.width).toBeLessThanOrEqual(second.x);
+  expect(second.x + second.width).toBeLessThanOrEqual(320);
+  await app.press("id:pixel-task-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  expect(app.viewStyle("id:task-chat")?.backgroundColor).toBe(
+    `${palette("dark", "default").canvas}ff`,
+  );
+  const room = app.layout("id:pixel-room")!;
+  const chat = app.layout("id:task-chat")!;
+  expect(room.y + room.height).toBeLessThanOrEqual(chat.y);
+  expect(chat.x + chat.width).toBeLessThanOrEqual(320);
+  await app.press("id:pixel-index-t-180");
+  await app.waitFor("id:pixel-task-t-180");
+  expect(app.accessibility("id:pixel-task-t-180")?.selected).toBe(true);
+  await app.press("id:office-camera");
+  await app.waitFor("label:俯视");
+  await app.press("label:返回");
+  await app.waitFor("label:搜索任务");
+  await app.type("label:搜索任务", "#191");
+  await app.waitFor("id:pixel-task-t-191");
+  expect(app.shows("id:pixel-task-t-182")).toBe(false);
+  await app.press("label:pixels");
+});
+
+test("selecting a worker keeps the office beside its conversation and switches by task id", async () => {
+  const app = await open(pageFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    reducedMotion: true,
+  });
+  await app.waitFor("id:overview-pixel-toggle");
+  await app.press("id:overview-pixel-toggle");
+  await app.waitFor("id:pixel-task-t-191");
+  expect(app.shows("id:task-chat")).toBe(false);
+  await app.press("id:pixel-task-t-191");
+  await app.waitFor(
+    "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+  );
+  expect(app.shows("id:pixel-task-t-182")).toBe(true);
+  await app.type("label:Message", "Keep this draft on task 191");
+  expect(app.texts().join("\n")).toContain("Keep this draft on task 191");
+  const room = app.layout("id:pixel-room")!;
+  const chat = app.layout("id:task-chat")!;
+  expect(app.viewStyle("id:task-chat")?.backgroundColor).toBe(
+    `${palette("light", "default").canvas}ff`,
+  );
+  expect(room.x + room.width).toBeLessThanOrEqual(chat.x);
+  expect(app.accessibility("id:pixel-task-t-191")?.selected).toBe(true);
+  await app.press("id:pixel-task-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  expect(
+    app.shows(
+      "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+    ),
+  ).toBe(false);
+  expect(app.texts().join("\n")).not.toContain("Keep this draft on task 191");
+  expect(app.layout("id:pixel-room")?.width).toBe(room.width);
+  await app.press("id:pixel-index-t-191");
+  await app.waitFor(
+    "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+  );
+  expect(app.texts().join("\n")).toContain("Keep this draft on task 191");
+  await app.type("label:Search tasks", "#191");
+  expect(app.shows("id:pixel-index-t-182")).toBe(false);
+  await app.press("label:Full task");
+  expect(app.shows("id:pixel-room")).toBe(false);
+  expect(app.shows("id:task-chat")).toBe(true);
+  await app.press("label:Back");
+  await app.waitFor("id:pixel-room");
+  expect(app.shows("id:task-chat")).toBe(false);
+  await app.press("id:overview-pixel-toggle");
+});
+
+test("a reply from the office goes only to the selected execution conversation", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    reducedMotion: true,
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
+  });
+  await app.waitFor("id:overview-pixel-toggle");
+  await app.press("id:overview-pixel-toggle");
+  await app.waitFor("id:pixel-task-t-191");
+  await app.press("id:pixel-task-t-191");
+  await app.waitFor("id:pixel-index-t-182");
+  await app.press("id:pixel-index-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  await app.type("label:Message", "Please check the layout");
+  await app.press("label:Send");
+  const sent = () =>
+    app.texts().join("\n").split("conversations.send:").slice(1);
+  await app.waitUntil(() => sent().length > 0);
+  expect(sent().length).toBe(1);
+  expect(sent()[0]).toContain('"conversationId":"exec-t-182"');
+  expect(sent()[0]).toContain('"text":"Please check the layout"');
+  await app.press("label:Back");
+  await app.press("id:overview-pixel-toggle");
+});
+
+test("the office needs both plugin support and a registered view", async () => {
+  for (const flag of ["legacy", "noOffice"]) {
+    const app = await open(workspaceFixture, {
+      width: 1220,
+      height: 820,
+      locale: "en-US",
+      reducedMotion: true,
+      urlScheme: "yuki://fixture/?tasksOnly=1&" + flag,
+    });
+    await app.waitFor("id:overview-row-t-191");
+    expect(app.shows("id:overview-pixel-toggle")).toBe(false);
+    await app.press("id:overview-row-t-191");
+    await app.waitFor("id:task-chat");
+    expect(app.shows("id:pixel-room")).toBe(false);
+    app.dispose();
+  }
+});
+
+for (const width of [390, 1220]) {
+  test(`disabling the view preserves the open conversation, draft, search and device preference at ${width}px`, async () => {
+    const app = await open(workspaceFixture, {
+      width,
+      height: 820,
+      locale: "en-US",
+      reducedMotion: true,
+      urlScheme: "yuki://fixture/?tasksOnly=1&controls=1&pluginControl=1",
+    });
+    await app.waitFor("id:overview-pixel-toggle");
+    await app.press("id:overview-pixel-toggle");
+    await app.type("label:Search tasks", "#191");
+    await app.press("id:pixel-task-t-191");
+    await app.waitFor("label:Message");
+    await app.type("label:Message", "Draft while switching views");
+    await app.press("label:Toggle plugin");
+    await app.waitUntil(() => !app.shows("id:pixel-room"));
+    expect(app.shows("id:task-chat")).toBe(true);
+    expect(app.texts().join("\n")).toContain("Draft while switching views");
+    await app.press("label:Back");
+    await app.waitFor("id:overview-row-t-191");
+    expect(app.shows("id:overview-pixel-toggle")).toBe(false);
+    expect(app.shows("id:overview-row-t-182")).toBe(false);
+    await app.press("label:Toggle plugin");
+    await app.waitFor("id:pixel-task-t-191");
+    expect(app.shows("id:pixel-task-t-182")).toBe(false);
+    await app.press("id:overview-pixel-toggle");
+    app.dispose();
+  });
+}

@@ -56,6 +56,12 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [工具栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)显示该标签页控制台缓冲区中可查看的网页错误数。主机声明 [taskWorkspace.browserConsole](../../apps/host/src/pipe/browser-ops.ts) 时，点击可查看最近 20 条错误及可用的来源地址，过长的消息和地址会截短。旧主机只显示计数。隐私输入期间隐藏入口并禁止读取，期间产生的记录也不在退出后展示。验证见[标签页测试](../../apps/client/test/center-browser.test.tsx)和[主机端到端测试](../../apps/host/test/browser-mcp-and-wire.test.ts)。
 
+## 任务视图插件
+
+[registerBuiltinPlugins](../../apps/host/src/plugins/index.ts) 默认启用 [yuki.pixel-office](../../apps/host/src/plugins/pixel-office.ts)。它只提供任务视图，不申请宿主权限，不注册工具、动作或命令。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)用现有的 `plugins.setEnabled` 切换，主机[保存选择并推送插件清单](../../apps/host/src/plugins/wire.ts)，重启后沿用。客户端只渲染随应用发布的视图。
+
+[usePixelOffice](../../apps/client/src/plugins/task-views.ts) 同时检查 `hello.ops` 中的 `plugins.setEnabled` 和 `plugins` 目标的 `list` 中对应插件的启用状态。旧主机缺少操作、清单未到或插件停用时，隐藏入口并回到[标准总览](tasks.md#全局任务总览)。设备上的视图偏好只在插件可用时生效，初始为标准总览。验证见[主机启停与重启](../../apps/host/test/host-plugins-suite.test.ts)、[设置开关](../../apps/client/test/plugins-settings.test.tsx)及[总览与会话](../../apps/client/test/task-dispatch-overview.test.tsx)。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

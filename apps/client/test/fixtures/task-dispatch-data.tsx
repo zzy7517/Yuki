@@ -4,6 +4,7 @@ import type {
   BoardTaskStatus,
   BoardTaskView,
   ConversationSummary,
+  SendResult,
   InboxItemView,
   MachineView,
   MessageView,
@@ -27,6 +28,7 @@ import { Workspace } from "../../src/app/workspace";
 import { TaskWorkspace } from "../../src/pages/tasks/task-workspace";
 import { setUsageShown } from "../../src/pages/tasks/usage";
 import { createHost, Host } from "../../src/services/host";
+import { pixelOfficePlugin } from "./pixel-office-plugin";
 
 const fixedNow = Date.now();
 const today = new Date(fixedNow).setHours(0, 0, 0, 0);
@@ -943,6 +945,22 @@ export function DispatchFixture(props: {
     };
   }
 
+  const officeTarget = (enabled: boolean, version: number) => ({
+    version,
+    revisions: {},
+    sections: { list: [pixelOfficePlugin(enabled)], actions: [] },
+  });
+  const togglePlugin = () =>
+    host.state.update((state) => ({
+      ...state,
+      targets: {
+        ...state.targets,
+        plugins: officeTarget(
+          !host.list<{ enabled: boolean }>("plugins")[0]?.enabled,
+          (state.targets.plugins?.version ?? 0) + 1,
+        ),
+      },
+    }));
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -958,9 +976,11 @@ export function DispatchFixture(props: {
       "tasks.removeDependency",
       "inbox.markRead",
       "inbox.markAllRead",
+      ...(bootQuery.has("legacy") ? [] : ["plugins.setEnabled"]),
     ],
     targets: {
       ...state.targets,
+      ...(bootQuery.has("noOffice") ? {} : { plugins: officeTarget(true, 1) }),
       machines: { version: 1, revisions: {}, sections: { list: machines } },
       agents: { version: 1, revisions: {}, sections: { list: baseAgents } },
       projects: { version: 1, revisions: {}, sections: { list: baseProjects } },
@@ -1053,6 +1073,36 @@ export function DispatchFixture(props: {
       ...previous,
       `${target}.${action}:${JSON.stringify(args)}`,
     ]);
+    if (target === "conversations" && action === "send") {
+      const { conversationId, text, clientId } = args as {
+        conversationId: string;
+        text: string;
+        clientId: string;
+      };
+      return {
+        message: {
+          id: clientId,
+          conversationId,
+          seq: 2,
+          kind: "message",
+          author: "user",
+          agentId: null,
+          text,
+          thinking: "",
+          status: "done",
+          revision: 1,
+          rootMessageId: null,
+          replyToId: null,
+          mentions: [],
+          createdAt: fixedNow,
+          updatedAt: fixedNow,
+          data: {},
+        },
+        replies: [],
+        joined: [],
+        nobody: false,
+      } satisfies SendResult;
+    }
     if (target === "taskWorkspace" && action === "status") {
       const task = [...tasks, ...archivedTasks].find(
         (item) => item.id === (args as { taskId: string }).taskId,
@@ -1196,6 +1246,15 @@ export function DispatchFixture(props: {
                     alignItems: "center",
                   }}
                 >
+                  <If when={bootQuery.has("pluginControl")}>
+                    <View
+                      role="button"
+                      accessibilityLabel="Toggle plugin"
+                      onPress={togglePlugin}
+                    >
+                      <Text>Plugin</Text>
+                    </View>
+                  </If>
                   <View
                     role="button"
                     accessibilityLabel="Simulate reassign t-191"
