@@ -11,7 +11,7 @@
 | 工具            | 键位写在哪                                                                             | ⌘ 还是 Ctrl                       | 分发和防误触                                                                                                                                          | 提示怎么来                                                     | 要避开的                                                                                    |
 | --------------- | -------------------------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | paseo           | 动作表加键位表（`CORE_ACTIONS`、`CORE_BINDINGS`），可覆盖                              | `mod`                             | 一条管线：浮层、输入法（`isComposing`、`key === "Process"`）、按键；按焦点范围（输入框、终端、面板）决定生效；可打印的键在输入框里不抢                | 从生效的键位派生                                               | 一个动作 2 到 4 条绑定，匹配逻辑有三份，Electron 菜单的 accelerator 另外手写                |
-| cindy           | 一张表 `APP_SHORTCUT_DEFINITIONS`                                                      | `mod`；meta 和 ctrl 不归一        | `useAppShortcut` 集中判断重复、输入法、终端、编辑器；Esc 的处理散在各组件                                                                             | 同一张表                                                       | 约 95 处零散的 keydown 监听，`isComposing                                                   |  | keyCode === 229` 抄了约 50 遍 |
+| cindy           | 一张表 `APP_SHORTCUT_DEFINITIONS`                                                      | `mod`；meta 和 ctrl 不归一        | `useAppShortcut` 集中判断重复、输入法、终端、编辑器；Esc 的处理散在各组件                                                                             | 同一张表                                                       | 约 95 处零散的 keydown 监听，`isComposing \|\| keyCode === 229` 抄了约 50 遍                |
 | codeg           | 没有集中的表，用 `mod` 语法                                                            | meta、ctrl 归一                   | 主分发器本身不判断输入法和焦点                                                                                                                        | `formatShortcutLabel`                                          | 6 处以上零散监听靠 capture 和 stopPropagation 互相抢键；⌘T、⌘W 靠「最近的鼠标活动」决定给谁 |
 | DS-Bot          | 一张表 `SHORTCUT_DEFS`                                                                 | `Mod`                             | 守卫写在一处，终端复用；弹窗里哪些键生效用白名单；Esc 只关最上层；Esc Esc 停止                                                                        | 同一张表                                                       | 四套并行的按键机制                                                                          |
 | eta（Web，nsh） | 就地 `keymap.bind`，约 30 处                                                           | 手写 `modKey`，网页端恒为 `Ctrl+` | nsh 的一个分发器，输入法由框架挡；`createDismissable` 的 Esc 栈                                                                                       | 手写的 `modKey` 和文案里的 `⏎`                                 | 提示和平台不符。Setsuna 的结构来自这里                                                      |
@@ -45,10 +45,10 @@
 ## 共性
 
 - **`mod` 是唯一随平台变的修饰键。** macOS 上是 ⌘，其余是 Ctrl。eta、loomr、magpie 没有把这件事收在一处，于是同一个判断写了很多遍，并且写错过。
-- **先判输入法，再判按键。** 有输入法的每一款都把「正在合成」放在最前面，判法是 `isComposing || keyCode === 229`，Safari 要靠后一项，有的再加 `key === "Process"`。差别只在写了几遍：paseo、raft、t3code 写在一处到几处，cindy 抄了约 50 遍。
-- **输入框里的规则是逐条声明的。** 带修饰键的组合是应用的，不带的可打印键归输入框；终端聚焦时 Ctrl 组合让给 shell，⌘ 组合留给应用。
+- **先判输入法，再判按键。** 做得好的几款（paseo、DS-Bot、orca、raft、t3code）把「正在合成」放在最前面，判法是 `isComposing || keyCode === 229`，Safari 要靠后一项，有的再加 `key === "Process"`。差别在写了几遍：paseo、raft、t3code 写在一处到几处，cindy 抄了约 50 遍。漏掉的地方是失误：codeg 的主分发器不判，magpie 的全局监听不判，loomr 的网页端没找到对合成态的处理。
+- **输入框里的规则是逐条声明的。** 带修饰键的组合是应用的，不带的可打印键归输入框，paseo、t3code、raft 都是这样逐条写的；终端聚焦时 Ctrl 组合让给 shell，⌘ 组合留给应用（cindy、DS-Bot、t3code）。
 - **Esc 只关最上面的一层。** paseo、DS-Bot、eta、raft、t3code 都有层或栈，键给最上面那层。
-- **提示从键位表派生，并且有测试守着。** paseo 的 `useShortcutKeys`、cindy 的一张表、orca 的 `useShortcutLabel`、raft 的四个显示函数、t3code 的 `shortcutLabelForCommand`。raft 和 t3code 的测试同时按下并核对显示出来的字。
+- **提示从键位表派生，并且有测试守着。** paseo 的 `useShortcutKeys`、cindy 的一张表、orca 的 `useShortcutLabel`、raft 的四个显示函数、t3code 的 `shortcutLabelForCommand`。paseo、cindy、raft、t3code 有测试守着「显示的就是生效的」：raft 的测试在三个平台上按下并核对，t3code 的测试同时断言按下后解析出的动作和显示出来的字。orca 只有零散的几处。
 - **改键是另一件事。** paseo、cindy、codeg、DS-Bot、orca、raft、t3code 可以改键，各有冲突检查。这是功能，不是把快捷键做对的前提。
 
 ## Setsuna 的底子
@@ -76,8 +76,8 @@ Setsuna 建在 nsh 的 `keymap` 上。上面的共性里，`mod`、输入法、E
 
 下面每一项都是新的绑定或新的界面，这台机器上跑不了 macOS、Windows、Linux 的原生目标，验证不了，所以只记在这里。
 
-- **Windows、Linux 桌面端关闭标签页。** `cmd+w` 只在 macOS 和网页上绑。网页上 Ctrl+W 归浏览器，没有办法；桌面端可以补 `mod+w`。
+- **Windows、Linux 桌面端关闭标签页。** `cmd+w` 只在 macOS 和网页上绑，关的是文件、Diff、终端、浏览器这些非会话的标签。网页上 Ctrl+W 归浏览器，没有办法。桌面端要补的是 Ctrl+W，它在终端里是删除前一个词，得先让终端聚焦时让出这个键，所以没有直接加。
 - **`mod+,` 打开设置、`mod+b` 切换侧栏、`mod+n` 新建、`mod+shift+[`、`]` 切换标签页。** 都是惯例键。`mod+b` 在编辑器里已经是加粗，`mod+n` 在网页上归浏览器（新窗口），要按平台分别处理。
-- **表单里在标题栏按 `mod+enter` 不提交。** 这个键只在描述编辑器里生效（`submitKeys`），焦点在标题字段上时按它没有反应，而按钮上的提示说的是它会提交。要补的话得先定好叠在上面的对话框怎么让，以及代码块里「`mod+enter` 跳出」怎么保留。
+- **表单里在标题字段上按 `mod+enter` 不提交。** 这个键只在描述编辑器里生效（`submitKeys`），焦点在标题字段上时按它没有反应，而按钮上的提示说的是它会提交。要补的话得先定好叠在上面的对话框怎么让，以及代码块里「`mod+enter` 跳出」怎么保留。
 - **快捷键帮助。** 没有一页列出全部按键。paseo、cindy、DS-Bot、raft 有。
 - **改键。** 不做。
