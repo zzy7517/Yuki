@@ -949,8 +949,9 @@ function Fixture(props: {
           paths: status.changes.map((change) => change.path),
           version: "current",
           repo: "github.com/team/demo",
-          title: "Login update",
-          body: "Verify login",
+          ...(scenario === "pr-create-manual"
+            ? { title: "", body: "", generationError: "failed" }
+            : { title: "Login update", body: "Verify login" }),
           base: "main",
           branch: status.branch,
         };

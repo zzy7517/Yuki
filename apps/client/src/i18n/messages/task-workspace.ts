@@ -207,6 +207,18 @@ export const taskWorkspaceMessages = {
   workspacePrCommitting: ["Committing changes…", "正在提交更改…"],
   workspacePrPushing: ["Pushing branch…", "正在推送分支…"],
   workspacePrGenerating: ["Writing description…", "正在生成描述…"],
+  workspacePrGenerationUnavailable: [
+    "Configure the simple tier or use the dropdown to enter PR details",
+    "请配置 simple 档，或从下拉菜单手动填写 PR",
+  ],
+  workspacePrGenerationFailed: [
+    "Branch pushed. PR generation failed. Try again or enter details from the dropdown",
+    "分支已推送，PR 内容生成失败。可重试或从下拉菜单手动填写",
+  ],
+  workspacePrManual: [
+    "Automatic PR generation is unavailable. Enter the title and description here",
+    "暂时无法自动生成 PR，请在这里填写标题和正文",
+  ],
   workspacePrCreating: ["Creating PR…", "正在创建 PR…"],
   workspacePrExisting: [
     "Linked existing PR. No changes pushed",

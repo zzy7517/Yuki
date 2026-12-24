@@ -424,6 +424,8 @@ export type WorkspacePrTarget = {
   branch?: string | undefined;
 };
 export type WorkspacePrPreview = {
+  /** Generation failed or is unavailable. Both fields are blank for manual editing. */
+  generationError?: "failed" | "unavailable";
   /** Credential-free host and project path. */
   repo: string;
   version: string;

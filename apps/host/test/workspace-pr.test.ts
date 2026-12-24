@@ -48,7 +48,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-function panel(machineId = "local", baseBranch?: string) {
+function panel(machineId = "local", baseBranch?: string, withModel = true) {
   let remoteName = "origin";
   let pushUrl = "git@github.com:team/demo.git\n";
   const ask = gitHere("git").ask;
@@ -59,7 +59,8 @@ function panel(machineId = "local", baseBranch?: string) {
     }),
   );
   const generate = vi.fn(
-    async (_prompt: string): Promise<string | undefined> => undefined,
+    async (_prompt: string): Promise<string | undefined> =>
+      JSON.stringify({ title: "Generated title", body: "Generated text" }),
   );
   const checkpoint = vi.fn(async () => undefined);
   const badge = vi.fn(
@@ -121,7 +122,7 @@ function panel(machineId = "local", baseBranch?: string) {
       description: "Goal and acceptance",
       report: "Verified",
       review: "Review summary",
-      generate,
+      ...(withModel ? { generate } : {}),
     }),
   });
   const create = () =>
@@ -169,12 +170,13 @@ it.each(["local", "ssh-1"])(
       root: work,
       repo: "github.com/team/demo",
       create: {
-        title: "Update file",
+        title: "Generated title",
         draft: true,
-        body: expect.stringContaining("## Test plan"),
+        body: "Generated text",
       },
     });
     for (const word of [
+      "## Test plan",
       "Goal and acceptance",
       "Verified",
       "Review summary",
@@ -541,7 +543,7 @@ it("does not open a PR for a remote head replaced while the description is gener
   const { generate, create, run } = panel();
   generate.mockImplementationOnce(async () => {
     gitAt(remote, "update-ref", "refs/heads/topic", git("rev-parse", "main"));
-    return undefined;
+    return JSON.stringify({ title: "Generated", body: "Review" });
   });
   await expect(create()).rejects.toMatchObject({
     problem: { code: "pr_head_changed" },
@@ -582,4 +584,66 @@ it("does not revive an old badge when a newer refresh found no PR", async () => 
     { pullRequest: null },
   ]);
   expect(badge).toHaveBeenCalledTimes(2);
+});
+
+it("requires manual PR fields when simple is unavailable, before staging or pushing", async () => {
+  const { workspace, create, calls, run } = panel("local", undefined, false);
+  const preview = await workspace.previewPullRequest("task", "dir", {});
+  expect(preview).toMatchObject({
+    title: "",
+    body: "",
+    generationError: "unavailable",
+    paths: ["file"],
+  });
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "pr_generation_unavailable" },
+  });
+  expect(calls.flat()).not.toContain("add");
+  expect(calls.flat()).not.toContain("push");
+  await workspace.createPullRequest("task", "dir", {
+    title: "Manual",
+    body: "",
+    autoCommit: true,
+    previewVersion: preview.version,
+  });
+  expect(run.mock.calls.at(-1)?.[0].create).toMatchObject({
+    title: "Manual",
+    body: "",
+  });
+});
+
+it.each([
+  undefined,
+  "not JSON",
+  '{"title":"Bad","body":""}',
+  '{"title":"","body":"Incomplete"}',
+])(
+  "stops instead of creating a PR from rules when the model returns %s",
+  async (answer) => {
+    const { create, generate, run } = panel();
+    generate.mockResolvedValueOnce(answer);
+    await expect(create()).rejects.toMatchObject({
+      problem: { code: "pr_generation_failed" },
+    });
+    expect(run.mock.calls.map(([r]) => Boolean(r.create))).toEqual([false]);
+    expect(gitAt(remote, "rev-parse", "topic")).toBe(git("rev-parse", "HEAD"));
+  },
+);
+
+it("leaves a failed PR preview blank and permits retry without writing", async () => {
+  const { workspace, generate, run, calls } = panel();
+  generate.mockRejectedValueOnce(new Error("timeout"));
+  const preview = () => workspace.previewPullRequest("task", "dir", {});
+  expect(await preview()).toMatchObject({
+    title: "",
+    body: "",
+    generationError: "failed",
+  });
+  expect(await preview()).toMatchObject({
+    title: "Generated title",
+    body: "Generated text",
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(calls.flat()).not.toContain("add");
+  expect(calls.flat()).not.toContain("push");
 });

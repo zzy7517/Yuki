@@ -55,7 +55,7 @@
 
 [徽章和建单查重](../../packages/reposcan/src/hosted-review.ts) 共用执行机的 `gh` 或 `glab` 查询。两者都按检出配置的远端指定仓库，核对返回链接和源分支，排除 fork 的同名分支。徽章优先显示最新的开放请求，其次是已合入请求。建单前绕过缓存，只查开放请求。只有明确查到零条才创建，恰好一条就直接关联，结果不完整、存在多条或查询失败时停止。SSH 通过 [workspace.hostedReview](../../apps/remote/src/daemon/daemon.ts) 执行，旧守护进程需重连升级。创建超时、重复或回执不明时，只反查一次，不重放写入。绑定后直接更新徽章并丢弃过期查询。
 
-描述生成读取 HEAD 树中的常用 GitHub 或 GitLab 模板，只按普通文件的 Git 对象 ID 读内容，不会经过工作区的软链。配置了 [simple 档](../subsystems/tasks.md) 时，主机在工作区所在机器上发起一次受限会话，提供任务说明、最近汇报、[代码评审插件](../../apps/host/src/plugins/code-review/index.ts)已存的同任务同目录评审摘要、提交列表和截断后的差异。没有可用模型或结果不可用时，用任务标题、模板、提交和差异统计生成。两种 CLI 均从标准输入读取正文。
+描述生成读取 HEAD 树中的常用 GitHub 或 GitLab 模板，只按普通文件的 Git 对象 ID 读内容，不会经过工作区的软链。配置了 [simple 档](../subsystems/tasks.md) 时，主机在工作区所在机器上发起一次受限会话，提供任务说明、最近汇报、[代码评审插件](../../apps/host/src/plugins/code-review/index.ts)已存的同任务同目录评审摘要、提交列表和截断后的差异。自动生成只接受模型返回的有效标题和正文。未配置模型时，一键创建会在提交、推送前停止。推送后遇到模型超时、调用失败或输出无效，保留已推送的分支，停止建单。预览无法生成时留空标题和正文，用户可以手动填写并确认，也可以重新打开预览再试。手动提供标题和正文时跳过生成，正文可明确留空。两种 CLI 均从标准输入读取正文。
 
 验证用 `pnpm exec vitest run apps/host/test/workspace-pr.test.ts packages/reposcan/test/hosted-review.test.ts apps/remote/test/workspace-ops.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
 

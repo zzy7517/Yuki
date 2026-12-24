@@ -1075,6 +1075,24 @@ test("dirty PR creation requires confirmation, passes edits and draft choice to 
   expect(sent(app)).toContain("Edited/Verify login");
 });
 
+test("an unavailable PR description requires manual input and does not auto-submit", async () => {
+  const app = await openAt("pr-create-manual");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Create PR");
+  await app.press("label:Create PR");
+  await app.waitFor("label:Commit, push and create PR");
+  expect(app.texts().join(" ")).toContain(
+    "Automatic PR generation is unavailable",
+  );
+  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
+  await app.type("label:PR title", "Manual title");
+  await app.type("label:PR description", "Manual body");
+  await app.press("label:Commit, push and create PR");
+  await app.waitFor("id:workspace-pr-open");
+  expect(sent(app)).toContain("Manual title/Manual body");
+});
+
 test("a rejected push keeps the PR preview and directs the user to check remote history", async () => {
   const app = await openAt("pr-create-force");
   await app.waitFor("label:src/util.ts");

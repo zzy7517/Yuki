@@ -48,6 +48,10 @@ function failure(error: unknown) {
       return uiText("workspacePrForce");
     case "pr_lookup_failed":
       return uiText("workspacePrLookup");
+    case "pr_generation_unavailable":
+      return uiText("workspacePrGenerationUnavailable");
+    case "pr_generation_failed":
+      return uiText("workspacePrGenerationFailed");
     case "pr_create_failed":
       return uiText("workspacePrUnconfirmed");
     case "push_failed":
@@ -253,6 +257,13 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
                 </Label>
                 <Label variant="caption" mono lines={3} tone="muted">
                   {previewed()?.paths.join(" · ")}
+                </Label>
+              </If>
+              <If
+                when={Boolean(previewed()?.generationError) && !title().trim()}
+              >
+                <Label variant="small" tone="warningInk">
+                  {uiText("workspacePrManual")}
                 </Label>
               </If>
               <Field
