@@ -3,11 +3,12 @@
  * helpers, image URL caching, and in-memory annotation draft tracking for auto-upgrade safety.
  */
 import type {
+  ArtifactDetail,
   ArtifactKind,
   ArtifactReadChunkResult,
   ArtifactSummary,
 } from "@yuki/client-contracts";
-import { isPictureType } from "@yuki/client-contracts";
+import { isPictureType, stateTargets } from "@yuki/client-contracts";
 import {
   cleanup,
   Clipboard,
@@ -356,6 +357,56 @@ export async function clearArtifactKv(
 
 const LIVE_ARTIFACTS_LIMIT = 200;
 
+/**
+ * Whether `host` holds an actively subscribed live `"artifacts"` snapshot (`version > 0`),
+ * as opposed to a static `hello` eager snapshot (`version === 0`) that receives no incremental
+ * updates until a subscriber follows `"artifacts"`.
+ */
+export function hasLiveArtifactsList(host: Pick<ClientHost, "state">): boolean {
+  const target = host.state().targets.artifacts;
+  return target !== undefined && target.version > 0;
+}
+
+/**
+ * Determine whether an artifact referenced on a timeline message should render in the muted
+ * "Artifact deleted" state.
+ *
+ * - Authoritative per-artifact subscription (`artifacts.<id>` with `version > 0`):
+ *   `meta === null` or `meta.archivedAt !== null` => deleted; otherwise alive (`false`).
+ * - Authoritative live `"artifacts"` list (`version > 0`, `< 200` items so not truncated):
+ *   missing or `archivedAt !== null` => deleted.
+ * - Unsubscribed `hello` eager snapshot (`version === 0`): never infer deletion from absence,
+ *   so newly created artifacts never falsely show "Artifact deleted" before live subscription.
+ */
+export function isArtifactDeleted(
+  host: Pick<ClientHost, "state" | "section">,
+  artifactId: string,
+): boolean {
+  const targetName = stateTargets.artifact(artifactId);
+  const itemTarget = host.state().targets[targetName];
+  if (itemTarget !== undefined && itemTarget.version > 0) {
+    const subscribedMeta = host.section<ArtifactDetail | null>(
+      targetName,
+      "meta",
+    );
+    if (subscribedMeta === null) return true;
+    if (subscribedMeta !== undefined) {
+      return subscribedMeta.archivedAt !== null;
+    }
+  }
+  const liveList = host.section<ArtifactSummary[]>("artifacts", "list");
+  if (liveList !== undefined) {
+    const entry = liveList.find((item) => item.id === artifactId);
+    if (entry !== undefined) {
+      return entry.archivedAt !== null;
+    }
+    if (hasLiveArtifactsList(host) && liveList.length < LIVE_ARTIFACTS_LIMIT) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface ArtifactsListScope {
   taskId?: string | undefined;
   conversationId?: string | undefined;
@@ -365,6 +416,8 @@ export interface ArtifactsListScope {
 export interface UseArtifactsListOptions {
   /** Reactive scope filter (task, conversation, or project). */
   scope?: () => ArtifactsListScope | undefined;
+  /** Whether this consumer is active (default `() => true`). When `false`, skips subscribing and RPCs. */
+  enabled?: () => boolean;
   /** Maximum rows requested when issuing an RPC fallback. */
   limit?: number;
   /** Subscribe to the live `"artifacts"` state target (default `true`). */
@@ -393,19 +446,21 @@ function hasArtifactScope(scope: ArtifactsListScope | undefined): boolean {
 /**
  * Unified reactive artifact list hook for global, scoped, and mention-autocomplete consumers.
  *
- * Distinguishes `host.section("artifacts", "list") !== undefined` (authoritative live state
- * arrived, so `[]` after deleting the last artifact never falls back to stale `fetched()`) from
- * `undefined` (not yet subscribed/pushed). Filters `archivedAt === null` and sorts
- * `pinned DESC, updatedAt DESC`.
+ * Distinguishes actively subscribed live state (`version > 0`, where `[]` after deleting the
+ * last artifact is authoritative and never falls back to stale `fetched()`) from unsubscribed
+ * `hello` snapshots (`version === 0`) or absent targets. Filters `archivedAt === null` and
+ * sorts `pinned DESC, updatedAt DESC`.
  */
 export function useArtifactsList(
-  host: Pick<ClientHost, "can" | "call" | "section">,
+  host: Pick<ClientHost, "can" | "call" | "section" | "state">,
   options: UseArtifactsListOptions = {},
 ) {
   const subscribe = options.subscribe ?? true;
   const eager = options.eager ?? true;
+  const isEnabled = () =>
+    host.can("artifacts.list") && (options.enabled?.() ?? true);
   if (subscribe) {
-    follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
+    follow(() => (isEnabled() ? "artifacts" : undefined));
   }
 
   const fetched = signal<ArtifactSummary[] | undefined>(undefined);
@@ -420,8 +475,10 @@ export function useArtifactsList(
   const seenLiveIds = new Set<string>();
   const removedLiveIds = signal<Set<string>>(new Set());
   const liveList = () => host.section<ArtifactSummary[]>("artifacts", "list");
+  const isLiveSubscribed = () => hasLiveArtifactsList(host);
 
   effect(() => {
+    if (!isLiveSubscribed()) return;
     const live = liveList();
     if (live === undefined) return;
     const currentIds = new Set(
@@ -444,7 +501,7 @@ export function useArtifactsList(
   });
 
   async function refresh(): Promise<void> {
-    if (!host.can("artifacts.list")) return;
+    if (!isEnabled()) return;
     const scope = options.scope?.();
     const mine = ++requestSeq;
     loading.set(true);
@@ -472,11 +529,12 @@ export function useArtifactsList(
     }
   }
 
-  /** Lazy demand-fetch (used by composer `@` menu): skips RPC when live list is present, and
-   * never permanently locks out future fetches when an earlier fetch returned empty. */
+  /** Lazy demand-fetch (used by composer `@` menu): skips RPC only when a live subscribed
+   * list is present (not a stale `hello` snapshot), and never permanently locks out future
+   * fetches when an earlier fetch returned empty. */
   function request(): void {
-    if (!host.can("artifacts.list")) return;
-    if (untracked(() => liveList() !== undefined)) return;
+    if (!isEnabled()) return;
+    if (untracked(() => isLiveSubscribed() && liveList() !== undefined)) return;
     if (untracked(() => loading())) return;
     const existing = untracked(() => fetched());
     if (existing !== undefined && existing.length > 0) return;
@@ -485,11 +543,12 @@ export function useArtifactsList(
 
   if (eager) {
     effect(() => {
-      if (!host.can("artifacts.list")) return;
+      if (!isEnabled()) return;
       const scope = options.scope?.();
       const scoped = hasArtifactScope(scope);
       const live = untracked(() => liveList());
       if (
+        untracked(() => isLiveSubscribed()) &&
         live !== undefined &&
         (!scoped || live.length < LIVE_ARTIFACTS_LIMIT)
       ) {
@@ -500,13 +559,15 @@ export function useArtifactsList(
   }
 
   const items = computed((): ArtifactSummary[] => {
+    if (!isEnabled()) return [];
     const scope = options.scope?.();
     const scoped = hasArtifactScope(scope);
     const live = liveList();
+    const liveReady = isLiveSubscribed() && live !== undefined;
     let list: ArtifactSummary[];
-    if (live !== undefined && (!scoped || live.length < LIVE_ARTIFACTS_LIMIT)) {
+    if (liveReady && (!scoped || live.length < LIVE_ARTIFACTS_LIMIT)) {
       list = live;
-    } else if (live !== undefined && scoped) {
+    } else if (liveReady && scoped) {
       const removed = removedLiveIds();
       const byId = new Map<string, ArtifactSummary>();
       for (const item of fetched() ?? []) {
@@ -517,7 +578,7 @@ export function useArtifactsList(
       }
       list = [...byId.values()];
     } else {
-      list = fetched() ?? [];
+      list = fetched() ?? live ?? [];
     }
     return list
       .filter(

@@ -14,6 +14,8 @@ import {
 import {
   clearArtifactKv,
   hasArtifactDrafts,
+  hasLiveArtifactsList,
+  isArtifactDeleted,
   readArtifactBytes,
   readArtifactOverWire,
   registerArtifactDraft,
@@ -541,4 +543,226 @@ test("clearArtifactKv uses atomic artifacts.kvClear and falls back sequentially;
       "a.txt",
     ),
   ).rejects.toThrow("artifacts.readChunk");
+});
+
+test("isArtifactDeleted ignores stale hello snapshot (version 0) and reacts to live delete/restore", () => {
+  const makeSummary = (
+    id: string,
+    archivedAt: number | null = null,
+  ): {
+    id: string;
+    archivedAt: number | null;
+  } => ({ id, archivedAt });
+
+  const state = signal<{
+    targets: Record<
+      string,
+      { sections: Record<string, unknown>; revisions: {}; version: number }
+    >;
+  }>({
+    targets: {
+      // Static `hello` eager snapshot (`version: 0`) before live subscription lands.
+      artifacts: {
+        sections: { list: [makeSummary("art-old")] },
+        revisions: {},
+        version: 0,
+      },
+    },
+  });
+  const fakeHost = {
+    state,
+    section: <T,>(target: string, key: string): T | undefined =>
+      state().targets[target]?.sections[key] as T | undefined,
+  };
+
+  // Newly created artifact absent from stale `hello` snapshot is NOT treated as deleted.
+  expect(hasLiveArtifactsList(fakeHost as never)).toBe(false);
+  expect(isArtifactDeleted(fakeHost as never, "art-new")).toBe(false);
+  expect(isArtifactDeleted(fakeHost as never, "art-old")).toBe(false);
+
+  // Subscribed live snapshot arrives (`version: 1`) containing both artifacts.
+  state.set({
+    targets: {
+      artifacts: {
+        sections: { list: [makeSummary("art-old"), makeSummary("art-new")] },
+        revisions: {},
+        version: 1,
+      },
+    },
+  });
+  expect(hasLiveArtifactsList(fakeHost as never)).toBe(true);
+  expect(isArtifactDeleted(fakeHost as never, "art-new")).toBe(false);
+
+  // Live soft-delete removes `art-new` from subscribed list -> deleted becomes true.
+  state.set({
+    targets: {
+      artifacts: {
+        sections: { list: [makeSummary("art-old")] },
+        revisions: {},
+        version: 2,
+      },
+    },
+  });
+  expect(isArtifactDeleted(fakeHost as never, "art-new")).toBe(true);
+
+  // Restore brings `art-new` back -> deleted becomes false again.
+  state.set({
+    targets: {
+      artifacts: {
+        sections: { list: [makeSummary("art-old"), makeSummary("art-new")] },
+        revisions: {},
+        version: 3,
+      },
+    },
+  });
+  expect(isArtifactDeleted(fakeHost as never, "art-new")).toBe(false);
+
+  // Archived entry reports deleted, and stale `artifacts.<id>` (`version: 0`) does not falsely delete.
+  state.set({
+    targets: {
+      artifacts: {
+        sections: { list: [makeSummary("art-archived", 1234)] },
+        revisions: {},
+        version: 0,
+      },
+      "artifacts.art-stale": {
+        sections: { meta: null },
+        revisions: {},
+        version: 0,
+      },
+      "artifacts.art-gone": {
+        sections: { meta: null },
+        revisions: {},
+        version: 1,
+      },
+    },
+  });
+  expect(isArtifactDeleted(fakeHost as never, "art-archived")).toBe(true);
+  expect(isArtifactDeleted(fakeHost as never, "art-stale")).toBe(false);
+  expect(isArtifactDeleted(fakeHost as never, "art-gone")).toBe(true);
+});
+
+test("new artifact card under stale hello snapshot stays openable without flashing deleted, then reflects delete and undo", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/stale-hello",
+  });
+  await app.waitFor("text:Architecture Review");
+  await app.press("text:Architecture Review");
+  await app.waitFor("id:artifact-card-art-plan");
+
+  // Under stale `hello` snapshot (`version: 0`, empty list), card must NOT show "Artifact deleted".
+  expect(app.shows("id:artifact-card-art-plan >> text:Artifact deleted")).toBe(
+    false,
+  );
+  await app.waitFor("id:artifact-card-art-plan >> label:Open");
+
+  // Clicking Open opens the center viewer cleanly without flashing "Artifact deleted".
+  await app.press("id:artifact-card-art-plan >> label:Open");
+  await app.waitFor("id:center-artifact-view-art-plan");
+  expect(app.shows("id:artifact-viewer-deleted")).toBe(false);
+  await app.waitFor("id:artifact-markdown-preview");
+
+  // Return to main chat, activate live subscription, delete, and restore.
+  await app.press("id:center-tab-main");
+  await app.press("label:fixture-subscribe-live");
+  expect(app.shows("id:artifact-card-art-plan >> text:Artifact deleted")).toBe(
+    false,
+  );
+
+  await app.press("label:fixture-delete-plan");
+  await app.waitFor("id:artifact-card-art-plan >> text:Artifact deleted");
+  expect(app.shows("id:artifact-card-art-plan >> label:Open")).toBe(false);
+
+  await app.press("label:fixture-restore-plan");
+  await app.waitFor("id:artifact-card-art-plan >> label:Open");
+  expect(app.shows("id:artifact-card-art-plan >> text:Artifact deleted")).toBe(
+    false,
+  );
+  app.dispose();
+});
+
+test("ordinary chat right sidebar Artifacts tab shows live count, omits 0, and shows collapsed header count", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("text:Architecture Review");
+  await app.press("text:Architecture Review");
+  await app.waitFor("id:panel-header-toggle");
+
+  // Right panel Artifacts tab shows live count 4 for chat-1 and opens the scoped list.
+  await app.waitFor("label:Panel >> label:Artifacts");
+  await app.waitFor("label:Panel >> text:4");
+  await app.press("label:Panel >> label:Artifacts");
+  await app.waitFor("id:artifact-list-panel");
+  await app.waitFor("id:artifact-list-row-art-plan");
+
+  // Collapsing the right panel shows restrained artifact count on the header toggle button.
+  await app.press("label:Hide panel");
+  await app.waitFor("label:Show panel · 4 artifacts");
+  await app.press("label:Show panel · 4 artifacts");
+  await app.waitFor("id:artifact-list-panel");
+
+  // Switching to a chat with 0 artifacts hides any redundant 0 on the Artifacts tab and collapsed button.
+  await app.press("text:Empty Chat");
+  await app.waitFor("label:Hide panel");
+  expect(app.shows("label:Panel >> text:0")).toBe(false);
+  await app.press("label:Hide panel");
+  await app.waitFor("label:Show panel");
+  app.dispose();
+});
+
+test("task right workspace panel shows live Artifacts tab count, omits 0, and surfaces collapsed count in task header", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/tasks?variant=task-artifacts",
+  });
+  await app.waitFor("label:Board");
+  await app.press("label:Board");
+  await app.waitFor("text:Deliver architecture report");
+  await app.press("text:Deliver architecture report");
+
+  // Task right workspace panel Artifacts tab shows count 2 and opens the task's artifact list.
+  await app.waitFor("id:workspace-tab-artifacts");
+  await app.waitFor("id:workspace-tab-artifacts-count");
+  expect(app.shows("id:workspace-tab-artifacts >> text:2")).toBe(true);
+
+  await app.press("id:workspace-tab-artifacts");
+  await app.waitFor("id:artifact-list-panel");
+  await app.waitFor("id:artifact-list-row-art-task-1");
+  await app.waitFor("id:artifact-list-row-art-task-2");
+
+  // Clicking a task artifact opens it in the central ArtifactViewer.
+  await app.press("id:artifact-list-row-art-task-1 >> label:Task Spec v1");
+  await app.waitFor("id:center-artifact-view-art-task-1");
+  await app.waitFor("text:Task deliverable body.");
+
+  // Collapsing the task right sidebar shows restrained count in the top-bar toggle button.
+  await app.press("id:task-workspace-toggle");
+  await app.waitUntil(() => !app.shows("id:workspace-panel"));
+  await app.waitFor("label:Workspace · 2 artifacts");
+  expect(app.shows("id:task-workspace-button >> text:2")).toBe(true);
+
+  // Expanding restores the clean icon-only toggle; clearing artifacts hides redundant 0.
+  await app.press("id:task-workspace-toggle");
+  await app.waitFor("id:workspace-panel");
+  await app.waitFor("label:Workspace");
+
+  await app.press("label:fixture-clear-task-artifacts");
+  await app.waitUntil(() => !app.shows("id:workspace-tab-artifacts-count"));
+
+  // Adding a new artifact updates the tab count live back to 1.
+  await app.press("label:fixture-add-task-artifact");
+  await app.waitFor("id:workspace-tab-artifacts-count");
+  expect(app.shows("id:workspace-tab-artifacts >> text:1")).toBe(true);
+  app.dispose();
 });

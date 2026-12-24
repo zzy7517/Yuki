@@ -2000,4 +2000,96 @@ describe("Backend hardening regressions", () => {
       off();
     }
   });
+
+  it("pushes live artifacts target updates only to subscribed sockets across create, softDelete, and restore", async () => {
+    const h = createHarness();
+    const delivered: { socketId?: number; target?: string; frame: unknown }[] =
+      [];
+    h.wire.attachSink((addressed) => {
+      delivered.push(addressed);
+    });
+
+    const off = registerArtifactsWire({
+      wire: h.wire,
+      store: h.store,
+      artifacts: h.artifacts,
+      conversations: h.conversations,
+      timeline: h.timeline,
+      projects: { get: () => undefined },
+      workspaceWhere: async () => {
+        throw new Error("unused");
+      },
+      now: h.now,
+    });
+
+    try {
+      // `artifacts` is an eager target included in `hello`, so an unsubscribed socket holds
+      // only the initial snapshot and receives no pushes until it calls `subscribe("artifacts")`.
+      expect(h.wire.registry.eagerTargets()).toContain("artifacts");
+
+      const createdWhileUnsubscribed = await h.artifacts.write({
+        title: "Created Before Subscribe",
+        kind: "markdown",
+        bytes: Buffer.from("# Before subscribe"),
+        actor: { kind: "agent", agentId: "a-worker" },
+      });
+      expect(
+        delivered.filter((entry) => entry.target === "artifacts"),
+      ).toHaveLength(0);
+
+      // Subscribing immediately delivers a fresh snapshot including the newly created artifact.
+      h.wire.subscribe(1, "artifacts");
+      const snap = delivered.find(
+        (entry) => entry.socketId === 1 && entry.target === "artifacts",
+      )?.frame as
+        | { type: string; snapshot?: { sections: { list: { id: string }[] } } }
+        | undefined;
+      expect(snap?.type).toBe("state");
+      expect(snap?.snapshot?.sections.list.map((item) => item.id)).toContain(
+        createdWhileUnsubscribed.artifact.id,
+      );
+
+      // Subsequent create, softDelete, and restore immediately push to the subscribed socket.
+      delivered.length = 0;
+      const liveArt = await h.artifacts.write({
+        title: "Live Artifact",
+        kind: "markdown",
+        bytes: Buffer.from("# Live"),
+        actor: { kind: "agent", agentId: "a-worker" },
+      });
+      const afterCreate = delivered.find(
+        (entry) => entry.socketId === 1 && entry.target === "artifacts",
+      )?.frame as
+        | { patch?: { sections: { list?: { id: string }[] } } }
+        | undefined;
+      expect(
+        afterCreate?.patch?.sections.list?.map((item) => item.id),
+      ).toContain(liveArt.artifact.id);
+
+      delivered.length = 0;
+      h.artifacts.softDelete(liveArt.artifact.id);
+      const afterDelete = delivered.find(
+        (entry) => entry.socketId === 1 && entry.target === "artifacts",
+      )?.frame as
+        | { patch?: { sections: { list?: { id: string }[] } } }
+        | undefined;
+      expect(
+        afterDelete?.patch?.sections.list?.map((item) => item.id),
+      ).not.toContain(liveArt.artifact.id);
+
+      delivered.length = 0;
+      h.artifacts.restore(liveArt.artifact.id);
+      const afterRestore = delivered.find(
+        (entry) => entry.socketId === 1 && entry.target === "artifacts",
+      )?.frame as
+        | { patch?: { sections: { list?: { id: string }[] } } }
+        | undefined;
+      expect(
+        afterRestore?.patch?.sections.list?.map((item) => item.id),
+      ).toContain(liveArt.artifact.id);
+    } finally {
+      h.wire.attachSink(undefined);
+      off();
+    }
+  });
 });

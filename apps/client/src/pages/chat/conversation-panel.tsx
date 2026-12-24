@@ -36,7 +36,10 @@ import { Tabs } from "../../ui";
 import { LeaderTasks } from "./leader-tasks";
 import { partitionLeaderTasks } from "./leader-tasks-model";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
-import type { OpenArtifactInput } from "../../services/artifacts";
+import {
+  useArtifactsList,
+  type OpenArtifactInput,
+} from "../../services/artifacts";
 
 export type PanelTab = "Tasks" | "Files" | "Artifacts" | "Context";
 
@@ -126,6 +129,12 @@ export function ConversationPanel(props: {
       : undefined,
   );
   const hasArtifacts = () => !props.global && host.can("artifacts.list");
+  const artifactsList = useArtifactsList(host, {
+    scope: () => ({ conversationId: props.id }),
+    enabled: hasArtifacts,
+  });
+  const artifactCount = () =>
+    hasArtifacts() ? artifactsList.items().length : 0;
   const tabs = () => {
     const base: { value: PanelTab; label: string; count?: number }[] =
       props.global
@@ -149,7 +158,12 @@ export function ConversationPanel(props: {
               : []),
           ];
     if (hasArtifacts()) {
-      base.push({ value: "Artifacts", label: uiText("artifactTabLabel") });
+      const count = artifactCount();
+      base.push({
+        value: "Artifacts",
+        label: uiText("artifactTabLabel"),
+        ...(count > 0 ? { count } : {}),
+      });
     }
     return base;
   };

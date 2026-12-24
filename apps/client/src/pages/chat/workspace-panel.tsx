@@ -20,8 +20,16 @@ import {
 import { EmptyState } from "../../components/empty-state";
 import { chosenFade, hoverFade } from "../../components/motion";
 import { showToast } from "../../components/toast";
-import { border, control, icon, radius, space } from "../../components/tokens";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { useArtifactsList } from "../../services/artifacts";
 import { useHost } from "../../services/host";
 import { Field } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
@@ -65,6 +73,15 @@ export function WorkspacePanel(props: {
   const state = createWorkspaceState(props.target, props.repos ?? []);
   const artifactsTabOpen = signal(false);
   const canArtifacts = () => host.can("artifacts.list");
+  const artifactsList = useArtifactsList(host, {
+    scope: () => ({
+      taskId: props.target.taskId,
+      conversationId: props.target.conversationId,
+    }),
+    enabled: canArtifacts,
+  });
+  const artifactCount = () =>
+    canArtifacts() ? artifactsList.items().length : 0;
   const activeTab = (): PanelModeTab =>
     canArtifacts() && artifactsTabOpen() ? "artifacts" : state.tab();
   const selectTab = (next: PanelModeTab) => {
@@ -143,14 +160,21 @@ export function WorkspacePanel(props: {
             {(one) => {
               const active = () => activeTab() === one().value;
               const label = () => uiText(one().label);
+              const count = () =>
+                one().value === "artifacts" ? artifactCount() : 0;
+              const tip = () =>
+                count() > 0
+                  ? uiText("artifactTabCountHint", { count: count() })
+                  : label();
               return (
                 <View
                   ref={(node) => roving.register(one().value, node)}
+                  testID={`workspace-tab-${one().value}`}
                   role="tab"
                   focusable={roving.isTabStop(one().value)}
                   accessibilityLabel={label()}
                   accessibilityState={{ selected: active() }}
-                  tooltip={hint(label(), c)}
+                  tooltip={hint(tip(), c)}
                   onPress={() => selectTab(one().value)}
                   hoverStyle={
                     active() ? undefined : { backgroundColor: c().selectedSoft }
@@ -159,8 +183,10 @@ export function WorkspacePanel(props: {
                   style={{
                     ...row,
                     justifyContent: "center",
-                    width: control.md,
+                    gap: count() > 0 ? space[4] : 0,
+                    minWidth: control.md,
                     height: control.md,
+                    paddingHorizontal: count() > 0 ? space[8] : 0,
                     borderRadius: radius.md,
                     backgroundColor: active() ? c().selected : "transparent",
                     cursor: "pointer",
@@ -173,6 +199,18 @@ export function WorkspacePanel(props: {
                     size={icon.md}
                     tone={active() ? "ink" : "muted"}
                   />
+                  <If when={count() > 0}>
+                    <View testID="workspace-tab-artifacts-count">
+                      <Label
+                        variant="caption"
+                        weight={active() ? weight.medium : weight.regular}
+                        tone={active() ? "ink" : "muted"}
+                        style={{ fontVariant: ["tabular-nums"] }}
+                      >
+                        {count()}
+                      </Label>
+                    </View>
+                  </If>
                 </View>
               );
             }}

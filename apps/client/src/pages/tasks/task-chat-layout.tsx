@@ -2,7 +2,10 @@ import type { NativeChildView, WorkspaceTarget } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
-import type { OpenArtifactInput } from "../../services/artifacts";
+import {
+  useArtifactsList,
+  type OpenArtifactInput,
+} from "../../services/artifacts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import { paneLimits } from "../../app/pane-width";
 import { workspacesOf } from "../../services/bindings";
@@ -113,6 +116,24 @@ export function TaskChatLayout(props: {
   });
   const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
   const hasArtifacts = () => !props.docked && host.can("artifacts.list");
+  const taskArtifacts = useArtifactsList(host, {
+    scope: () => ({ taskId: props.id }),
+    enabled: hasArtifacts,
+  });
+  const taskArtifactCount = () =>
+    hasArtifacts() ? taskArtifacts.items().length : 0;
+  const collapsedArtifactCount = () =>
+    !workspaceOpen() ? taskArtifactCount() : 0;
+  const workspaceToggleLabel = () => {
+    const count = collapsedArtifactCount();
+    if (count <= 0) return uiText("workspacePanel");
+    return uiText(
+      count === 1
+        ? "workspacePanelWithArtifact"
+        : "workspacePanelWithArtifacts",
+      { count },
+    );
+  };
   const canDock = () => canBrowse() || hasArtifacts();
   const workspaceShown = () => workspaceOpen() && canDock();
   const links = createWorkspaceLinks(canBrowse, () =>
@@ -339,11 +360,22 @@ export function TaskChatLayout(props: {
                 </If>
                 <If when={canDock()}>
                   <Button
-                    label={uiText("workspacePanel")}
-                    tooltip={uiText("workspacePanel")}
+                    testID="task-workspace-button"
+                    label={
+                      collapsedArtifactCount() > 0
+                        ? String(collapsedArtifactCount())
+                        : uiText("workspacePanel")
+                    }
+                    accessibilityLabel={workspaceToggleLabel()}
+                    tooltip={workspaceToggleLabel()}
                     icon="sidebar"
-                    iconOnly
+                    iconOnly={collapsedArtifactCount() === 0}
                     tone="ghost"
+                    labelTone={
+                      collapsedArtifactCount() > 0 ? "mutedInk" : undefined
+                    }
+                    hoverTone="ink"
+                    labelVariant="caption"
                     size={actionSize()}
                     iconSize={icon.md}
                     iconTestID="task-workspace-toggle"

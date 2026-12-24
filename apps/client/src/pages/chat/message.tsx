@@ -1,8 +1,6 @@
 import { ActionItem, ActionMenu } from "../../ui";
 import { ForkReply } from "./native-actions";
 import type {
-  ArtifactDetail,
-  ArtifactSummary,
   AttachmentView,
   BoardTaskView,
   CaptainOperationView,
@@ -32,7 +30,6 @@ import {
   messageArtifactsOf,
   runBlocks,
   runFromOf,
-  stateTargets,
   type MessageArtifactRef,
 } from "@yuki/client-contracts";
 import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
@@ -114,7 +111,10 @@ import { processFailureCount, processSummary } from "./run/tool-line";
 import { draftTitle } from "./task-draft-detail";
 import { Widget, widgetFrom } from "./widgets/widget";
 import { ArtifactCard } from "./artifact-card";
-import type { OpenArtifactInput } from "../../services/artifacts";
+import {
+  isArtifactDeleted,
+  type OpenArtifactInput,
+} from "../../services/artifacts";
 
 /** Every block of a reply (process, text, widget, question, time)
  * sits this far from the next, on every screen size. */
@@ -1219,25 +1219,13 @@ export function Message(props: {
       return widget ? [widget] : [];
     });
   const artifacts = (): MessageArtifactRef[] => messageArtifactsOf(item().data);
-  const liveArtifacts = () =>
-    host.section<ArtifactSummary[]>("artifacts", "list");
-  const isArtifactDeleted = (artifactId: string): boolean => {
-    const subscribedMeta = host.section<ArtifactDetail | null>(
-      stateTargets.artifact(artifactId),
-      "meta",
-    );
-    if (subscribedMeta === null) return true;
-    if (subscribedMeta !== undefined && subscribedMeta.archivedAt !== null) {
-      return true;
-    }
-    const liveList = liveArtifacts();
-    if (liveList !== undefined && liveList.length < 200) {
-      return !liveList.some(
-        (entry) => entry.id === artifactId && entry.archivedAt === null,
-      );
-    }
-    return false;
-  };
+  follow(() =>
+    host.can("artifacts.list") && artifacts().length > 0
+      ? "artifacts"
+      : undefined,
+  );
+  const artifactDeleted = (artifactId: string): boolean =>
+    isArtifactDeleted(host, artifactId);
   const savingMessageArtifact = signal(false);
   async function saveReplyAsArtifact() {
     const text = answer()?.trim();
@@ -2439,7 +2427,7 @@ export function Message(props: {
             {(entry) => (
               <ArtifactCard
                 artifact={entry()}
-                deleted={isArtifactDeleted(entry().artifactId)}
+                deleted={artifactDeleted(entry().artifactId)}
                 onOpen={props.onOpenArtifact}
               />
             )}

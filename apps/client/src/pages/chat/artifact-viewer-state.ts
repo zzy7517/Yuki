@@ -74,10 +74,16 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   follow(() => stateTargets.artifact(props.artifactId));
 
   const targetName = () => stateTargets.artifact(props.artifactId);
-  const liveMeta = () =>
-    host.section<ArtifactDetail | null>(targetName(), "meta");
-  const liveVersions = () =>
-    host.section<ArtifactVersionView[]>(targetName(), "versions") ?? [];
+  const liveMeta = () => {
+    const target = host.state().targets[targetName()];
+    if (target === undefined || target.version <= 0) return undefined;
+    return host.section<ArtifactDetail | null>(targetName(), "meta");
+  };
+  const liveVersions = () => {
+    const target = host.state().targets[targetName()];
+    if (target === undefined || target.version <= 0) return [];
+    return host.section<ArtifactVersionView[]>(targetName(), "versions") ?? [];
+  };
 
   const fetchedDetail = signal<ArtifactDetail | undefined>(undefined);
   const loadError = signal<string>("");
