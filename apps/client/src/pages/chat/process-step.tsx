@@ -2,7 +2,7 @@ import type { RunBlock } from "@yuki/client-contracts";
 import type { JSX, ScrollRef } from "nsh";
 import { signal, View } from "nsh";
 import { Caption, colors, Label, SmoothScroll } from "../../components";
-import { space } from "../../components/tokens";
+import { border, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure, Selectable } from "../../ui";
 import { ToolCallCard } from "./run/tool-trace-step";
@@ -43,16 +43,22 @@ function Thought(props: { id: string; text: string }) {
   const setOpen = (next: boolean) => opened.set(next ? props.id : undefined);
   const label = () => uiText("runThinking");
   return (
-    <View style={{ borderBottomWidth: 1, borderColor: c().border }}>
+    <View>
       <Disclosure.Root open={open} onOpenChange={setOpen}>
         <Disclosure.Trigger
           label={label()}
-          style={{ paddingVertical: space[4], paddingHorizontal: space[12] }}
+          style={{ paddingVertical: space[4], paddingHorizontal: space[4] }}
         >
           <Caption text={label()} style={{ color: c().faint }} />
         </Disclosure.Trigger>
         <Disclosure.Content
-          style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
+          style={{
+            marginLeft: space[8],
+            paddingLeft: space[12],
+            paddingVertical: space[4],
+            borderLeftWidth: border.hair,
+            borderColor: c().border,
+          }}
         >
           <Selectable>
             <Label variant="small" tone="muted">

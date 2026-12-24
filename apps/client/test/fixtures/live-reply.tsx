@@ -191,6 +191,79 @@ const runningTool = [
   }),
 ];
 
+/** A session with a plan tool, 3 reads, and 2 commands (1 failed). */
+const planAndTools = [
+  row(1, { role: "user", content: "Audit and verify" }),
+  row(2, {
+    role: "assistant",
+    content: [
+      {
+        type: "toolCall",
+        id: "p1",
+        name: "TodoWrite",
+        arguments: {
+          todos: [
+            { content: "Inspect config", status: "completed" },
+            { content: "Run test suite", status: "in_progress" },
+          ],
+        },
+      },
+      { type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts" } },
+      { type: "toolCall", id: "r2", name: "read", arguments: { path: "b.ts" } },
+      { type: "toolCall", id: "r3", name: "read", arguments: { path: "c.ts" } },
+      {
+        type: "toolCall",
+        id: "c1",
+        name: "bash",
+        arguments: { command: "pnpm lint" },
+      },
+      {
+        type: "toolCall",
+        id: "c2",
+        name: "bash",
+        arguments: { command: "pnpm test" },
+      },
+    ],
+  }),
+  row(3, {
+    role: "toolResult",
+    toolCallId: "p1",
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+  }),
+  row(4, {
+    role: "toolResult",
+    toolCallId: "r1",
+    content: [{ type: "text", text: "a" }],
+    isError: false,
+  }),
+  row(5, {
+    role: "toolResult",
+    toolCallId: "r2",
+    content: [{ type: "text", text: "b" }],
+    isError: false,
+  }),
+  row(6, {
+    role: "toolResult",
+    toolCallId: "r3",
+    content: [{ type: "text", text: "c" }],
+    isError: false,
+  }),
+  row(7, {
+    role: "toolResult",
+    toolCallId: "c1",
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+  }),
+  row(8, {
+    role: "toolResult",
+    toolCallId: "c2",
+    content: [{ type: "text", text: "boom" }],
+    isError: true,
+  }),
+  row(9, { role: "assistant", content: [{ type: "text", text: answer }] }),
+];
+
 /** A reply that calls nothing: its words alone. */
 const plainRun = [
   row(1, { role: "user", content: "What is six times seven?" }),
@@ -316,6 +389,72 @@ function earlyKept(): Partial<MessageView> {
   };
 }
 
+function planAndToolsKept(): Partial<MessageView> {
+  return {
+    status: "done",
+    text: answer,
+    data: {
+      activity: [
+        {
+          id: "p1",
+          name: "TodoWrite",
+          input: {
+            todos: [
+              { content: "Inspect config", status: "completed" },
+              { content: "Run test suite", status: "in_progress" },
+            ],
+          },
+          output: "ok",
+          status: "completed",
+        },
+        {
+          id: "r1",
+          name: "read",
+          input: { path: "a.ts" },
+          output: "a",
+          status: "completed",
+        },
+        {
+          id: "r2",
+          name: "read",
+          input: { path: "b.ts" },
+          output: "b",
+          status: "completed",
+        },
+        {
+          id: "r3",
+          name: "read",
+          input: { path: "c.ts" },
+          output: "c",
+          status: "completed",
+        },
+        {
+          id: "c1",
+          name: "bash",
+          input: { command: "pnpm lint" },
+          output: "ok",
+          status: "completed",
+        },
+        {
+          id: "c2",
+          name: "bash",
+          input: { command: "pnpm test" },
+          output: "boom",
+          status: "failed",
+        },
+      ],
+      process: [
+        { type: "tool", id: "p1" },
+        { type: "tool", id: "r1" },
+        { type: "tool", id: "r2" },
+        { type: "tool", id: "r3" },
+        { type: "tool", id: "c1" },
+        { type: "tool", id: "c2" },
+      ],
+    },
+  };
+}
+
 const sentAt = Date.UTC(2026, 10, 21, 9, 41);
 
 function insertMessage(id: string, text: string, seq: number): MessageView {
@@ -361,6 +500,7 @@ function Fixture() {
     | "early"
     | "twice"
     | "runningTool"
+    | "planAndTools"
     | "plain"
     | "waiting"
     | "firstStep"
@@ -389,6 +529,8 @@ function Fixture() {
         return twice;
       case "runningTool":
         return runningTool;
+      case "planAndTools":
+        return planAndTools;
       case "plain":
         return plainRun;
       case "waiting":
@@ -462,7 +604,9 @@ function Fixture() {
           ? twiceKept()
           : sessionMode() === "early"
             ? earlyKept()
-            : saved(ending())),
+            : sessionMode() === "planAndTools"
+              ? planAndToolsKept()
+              : saved(ending())),
   });
   const prompt = (): MessageView => ({
     id: "user-1",
@@ -523,19 +667,34 @@ function Fixture() {
               }));
             }}
           />
-          <Button
-            label="Running tool"
-            onPress={() => {
-              sessionMode.set("runningTool");
-              host.state.update((state) => ({
-                ...state,
-                targets: {
-                  ...state.targets,
-                  "sessions.s-ada": sessionTarget(),
-                },
-              }));
-            }}
-          />
+          <View style={{ flexDirection: "row" }}>
+            <Button
+              label="Running tool"
+              onPress={() => {
+                sessionMode.set("runningTool");
+                host.state.update((state) => ({
+                  ...state,
+                  targets: {
+                    ...state.targets,
+                    "sessions.s-ada": sessionTarget(),
+                  },
+                }));
+              }}
+            />
+            <Button
+              label="Plan and tools"
+              onPress={() => {
+                sessionMode.set("planAndTools");
+                host.state.update((state) => ({
+                  ...state,
+                  targets: {
+                    ...state.targets,
+                    "sessions.s-ada": sessionTarget(),
+                  },
+                }));
+              }}
+            />
+          </View>
           <Button
             label="Complete tool"
             onPress={() => {

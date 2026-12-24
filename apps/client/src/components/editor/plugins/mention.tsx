@@ -63,8 +63,43 @@ function MentionView(props: RichNodeViewProps) {
   );
 }
 
-/** Mentions where the text is shown: `@Opus` in blue; with `onOpen`, a press opens the member. */
-function mentionView(onOpen?: (id: string) => void): TextPlugin["view"] {
+export type ShownMentionsTarget =
+  | ((id: string) => void)
+  | { read: () => () => ((id: string) => void) | undefined };
+
+/** Mentions where the text is shown: `@Opus` in blue; with `target`, a press opens the member. */
+function mentionView(target?: ShownMentionsTarget): TextPlugin["view"] {
+  if (target && typeof target !== "function") {
+    return {
+      extensions: [standIn(DOC_NODES.mention)],
+      shown: (view) => {
+        const resolveOpen = target.read();
+        return {
+          renderCustom: {
+            [DOC_NODES.mention]: (node) => {
+              const label = node.attributes?.label ?? "";
+              const id = node.attributes?.id ?? "";
+              const onOpen = resolveOpen();
+              return (
+                <MentionChip
+                  label={label}
+                  variant={view.variant}
+                  accessibilityLabel={uiText(
+                    onOpen ? "openMember" : "mention",
+                    {
+                      name: label,
+                    },
+                  )}
+                  onPress={onOpen && id ? () => onOpen(id) : undefined}
+                />
+              );
+            },
+          },
+        };
+      },
+    };
+  }
+  const onOpen = target;
   return {
     extensions: [standIn(DOC_NODES.mention)],
     renderCustom: {
@@ -86,9 +121,9 @@ function mentionView(onOpen?: (id: string) => void): TextPlugin["view"] {
   };
 }
 
-/** The mentions of a text that is only shown (a sent message): `onOpen` opens the member. */
-export function shownMentions(onOpen?: (id: string) => void): TextPlugin {
-  return { name: "mention", view: mentionView(onOpen) };
+/** The mentions of a text that is only shown (a sent message): `target` opens the member. */
+export function shownMentions(target?: ShownMentionsTarget): TextPlugin {
+  return { name: "mention", view: mentionView(target) };
 }
 
 /**

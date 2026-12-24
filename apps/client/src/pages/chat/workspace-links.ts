@@ -179,27 +179,38 @@ export function replyFileReferences(markdown: string): FileReference[] {
   return out;
 }
 
-/** Link the parsed reply only. Keep its Markdown, selection, code blocks and existing links intact. */
-export function replyFiles(open: () => OpenReference | undefined): TextPlugin {
+export type ReplyFilesTarget =
+  | (() => OpenReference | undefined)
+  | { read: () => () => OpenReference | undefined };
+
+/** Link the parsed reply only once settled (not while streaming, so TextView stays on its native
+ * incremental fast path). Keep its Markdown, selection, code blocks and existing links intact. */
+export function replyFiles(target: ReplyFilesTarget): TextPlugin {
   return {
     name: "replyFiles",
     view: {
-      shown: () => ({
-        touches: ({ markdown }) =>
-          !!open() && /\.[a-z]|`(?:Dockerfile|Makefile)/i.test(markdown),
-        document: (doc) => (open() ? swapInline(doc, linked) : doc),
-        onLinkPress(url) {
-          if (/^(?:https?:\/\/|mailto:)/i.test(url)) {
-            void openUrl(url);
-            return;
-          }
-          const visit = open();
-          if (url.startsWith("#") || !visit) return;
-          const file = fileReference(url);
-          if (file) visit(file);
-          else showToast({ title: uiText("workspaceBadPath"), tone: "red" });
-        },
-      }),
+      shown: (view) => {
+        const open = typeof target === "function" ? target : target.read();
+        return {
+          touches: ({ markdown }) =>
+            !view.streaming &&
+            !!open() &&
+            /\.[a-z]|`(?:Dockerfile|Makefile)/i.test(markdown),
+          document: (doc) =>
+            !view.streaming && open() ? swapInline(doc, linked) : doc,
+          onLinkPress(url) {
+            if (/^(?:https?:\/\/|mailto:)/i.test(url)) {
+              void openUrl(url);
+              return;
+            }
+            const visit = open();
+            if (url.startsWith("#") || !visit) return;
+            const file = fileReference(url);
+            if (file) visit(file);
+            else showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+          },
+        };
+      },
     },
   };
 }

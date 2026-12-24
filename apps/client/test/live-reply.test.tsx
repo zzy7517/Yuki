@@ -12,7 +12,8 @@ for (const width of [1440, 390]) {
     const app = await open("./fixtures/live-reply.tsx", { width, height: 900 });
     // At work: collapsible process window for steps + live streaming answer with caret.
     expect(app.shows("id:process-window")).toBe(true);
-    expect(app.count("text:Process · 1 step")).toBe(2);
+    expect(app.shows("id:process-earlier >> text:Thinking")).toBe(true);
+    expect(app.shows("id:process-window >> text:Read config.json")).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
     expect(app.shows("label:Retry")).toBe(false);
     expect(app.count("label:Note")).toBe(0);
@@ -64,11 +65,15 @@ test("running tool step shows spinner turning into check when completed", async 
     height: 900,
   });
   await app.press("Running tool");
+  expect(app.shows("id:process-window >> text:Reading config.json…")).toBe(
+    true,
+  );
   await app.press("id:process-window >> label:Thinking process");
   expect(app.shows("id:step-spinner")).toBe(true);
   expect(app.shows("id:step-check")).toBe(false);
 
   await app.press("Complete tool");
+  expect(app.shows("id:process-window >> text:Read config.json")).toBe(true);
   await app.press("id:process-window >> label:Thinking process");
   expect(app.shows("id:step-spinner")).toBe(false);
   expect(app.shows("id:step-check")).toBe(true);
@@ -82,6 +87,7 @@ const own = "The key is set in the environment.";
 function expectNothingOfTheRunBefore(app: App) {
   expect(app.shows("id:process-window")).toBe(true);
   expect(app.texts().some((text) => text.includes("Process ·"))).toBe(false);
+  expect(app.shows("text:Thinking…")).toBe(false);
   expect(app.shows("label:Thinking")).toBe(false);
   expect(app.shows("label:Note")).toBe(false);
   expect(app.texts().some((text) => text.includes("config.json"))).toBe(false);
@@ -180,8 +186,13 @@ for (const width of [1440, 390]) {
       true,
     );
     expect(app.shows("id:steered-insert-time")).toBe(true);
-    expect(app.count("text:Process · 1 step")).toBe(2);
-    expect(app.shows("Process · 2 steps")).toBe(true);
+    expect(app.shows("id:process-earlier >> nth=0 >> text:Thinking")).toBe(
+      true,
+    );
+    expect(
+      app.shows("id:process-earlier >> nth=1 >> text:Read config.json"),
+    ).toBe(true);
+    expect(app.shows("id:process-window >> text:Read .env")).toBe(true);
     const earlier = app.layout("id:process-earlier >> nth=1")!;
     const noteBox = app.layout("text:" + note)!;
     expect(noteBox.y).toBeGreaterThan(
@@ -205,9 +216,9 @@ for (const width of [1440, 390]) {
     expect(app.count("label:Stop")).toBe(1);
     expect(app.shows("id:process-window >> label:Stop")).toBe(true);
     expect(app.shows("id:process-earlier >> label:Stop")).toBe(false);
-    expect(app.texts().some((text) => text.includes(".env"))).toBe(false);
+    expect(app.shows("text:read · .env")).toBe(false);
     await app.press("id:process-window >> label:Thinking process");
-    expect(app.texts().some((text) => text.includes(".env"))).toBe(true);
+    expect(app.shows("text:read · .env")).toBe(true);
     expect(app.count("text:" + note)).toBe(1);
     expect(app.shows("read · config.json")).toBe(false);
     expect(app.shows("Check the key next.")).toBe(false);
@@ -246,7 +257,7 @@ test("a second insert sits at its own boundary", async () => {
   expect(first).toBeGreaterThan(texts.indexOf(note));
   expect(texts.indexOf(note)).toBeGreaterThan(-1);
   expect(second).toBeGreaterThan(first);
-  expect(texts.lastIndexOf("Process · 1 step")).toBeGreaterThan(second);
+  expect(texts.lastIndexOf("Thinking…")).toBeGreaterThan(second);
   expect(app.count("label:Stop")).toBe(1);
   expect(app.shows("收到你插入的消息")).toBe(false);
 
@@ -335,7 +346,8 @@ for (const [width, height] of [
     await app.press("label:View more");
     expect(app.shows(panel)).toBe(true);
     // The window under it is as it was: nothing opened in place.
-    expect(app.count("text:Process · 1 step")).toBe(2);
+    expect(app.shows("id:process-earlier >> text:Thinking")).toBe(true);
+    expect(app.shows("id:process-window >> text:Read config.json")).toBe(true);
     // The panel's timing strip and the whole process.
     expect(app.shows("label:Generation")).toBe(true);
     expect(app.count(`text:${note}`)).toBe(2);
@@ -416,7 +428,7 @@ for (const width of [1440, 1024, 390]) {
 
     // First process step arrives while the answer is streaming.
     await app.press("First step");
-    expect(app.shows("Process · 1 step")).toBe(true);
+    expect(app.shows("id:process-window >> text:Thinking…")).toBe(true);
     const afterWindow = app.layout("id:process-window")!;
     const afterAnswer = app.layout("id:reply-answer")!;
 
@@ -428,7 +440,7 @@ for (const width of [1440, 1024, 390]) {
     // Collapsing still folds to just the header; expanding restores full height.
     await app.press("label:Thinking process");
     const collapsedWindow = app.layout("id:process-window")!;
-    expect(collapsedWindow.height).toBe(26);
+    expect(collapsedWindow.height).toBe(24);
     await app.press("label:Thinking process");
     expect(app.layout("id:process-window")!.height).toBe(afterWindow.height);
 
@@ -456,8 +468,8 @@ async function assertStopButtonFlush(
 ) {
   const windowBox = app.layout("id:process-window")!;
   const stopBox = app.layout("label:Stop")!;
-  expect(stopBox.x + stopBox.width).toBe(windowBox.x + windowBox.width - 1);
-  expect(stopBox.y).toBeGreaterThanOrEqual(windowBox.y + 1);
+  expect(stopBox.x + stopBox.width).toBe(windowBox.x + windowBox.width);
+  expect(stopBox.y).toBeGreaterThanOrEqual(windowBox.y);
   expect(stopBox.y + stopBox.height).toBeLessThanOrEqual(windowBox.y + 24);
 
   if (width >= 600) {
@@ -472,13 +484,13 @@ async function assertStopButtonFlush(
   await app.press("id:process-window >> label:Thinking process");
   const collapsedWindow = app.layout("id:process-window")!;
   const collapsedStop = app.layout("label:Stop")!;
-  expect(collapsedWindow.height).toBe(26);
+  expect(collapsedWindow.height).toBe(24);
   expect(collapsedStop.x + collapsedStop.width).toBe(
-    collapsedWindow.x + collapsedWindow.width - 1,
+    collapsedWindow.x + collapsedWindow.width,
   );
-  expect(collapsedStop.y).toBeGreaterThanOrEqual(collapsedWindow.y + 1);
+  expect(collapsedStop.y).toBeGreaterThanOrEqual(collapsedWindow.y);
   expect(collapsedStop.y + collapsedStop.height).toBeLessThanOrEqual(
-    collapsedWindow.y + collapsedWindow.height - 1,
+    collapsedWindow.y + collapsedWindow.height,
   );
 }
 
@@ -520,5 +532,56 @@ for (const width of [1440, 390]) {
     expect(app.shows(note)).toBe(true);
     expect(app.shows(answer)).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
+  });
+}
+
+test("an expanded process stays open when the turn finishes instead of collapsing under the reader", async () => {
+  const app = await open("./fixtures/live-reply.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  // Reader opens the second segment (read config.json) while leaving the first closed.
+  await app.press("id:process-window >> label:Thinking process");
+  expect(app.shows("text:read · config.json")).toBe(true);
+  expect(app.shows("label:Thinking")).toBe(false);
+
+  // Turn finishes: the reader's expanded segment stays open; the untouched segment stays collapsed.
+  await app.press("Finish");
+  expect(app.shows("id:process-window")).toBe(false);
+  expect(app.shows("text:read · config.json")).toBe(true);
+  expect(app.shows("label:Thinking")).toBe(false);
+  expect(app.shows("id:reply-answer")).toBe(true);
+});
+
+for (const [locale, expectedSummary, expectedFail] of [
+  ["en-US", "Planned · Read 3 files · Ran 2 commands", "1 failed"],
+  ["zh-CN", "更新了计划 · 读取 3 个文件 · 执行 2 条命令", "1 项失败"],
+] as const) {
+  test(`semantic summary groups tool categories and keeps plans visible outside the fold (${locale})`, async () => {
+    const app = await open("./fixtures/live-reply.tsx", {
+      width: 1440,
+      height: 900,
+      locale,
+    });
+    await app.press("Plan and tools");
+    // Collapsed borderless process row shows grouped semantic summary + failure count.
+    expect(app.shows(`id:process-window >> text:${expectedSummary}`)).toBe(
+      true,
+    );
+    expect(app.shows(`id:process-window >> text:${expectedFail}`)).toBe(true);
+    const windowStyle = app.viewStyle("id:process-window");
+    expect(windowStyle?.backgroundColor ?? null).toBeNull();
+    // Plan stays exempt and visible outside the collapsed process fold.
+    expect(app.shows("id:reply-plan")).toBe(true);
+    expect(app.shows("id:reply-plan >> text:Inspect config")).toBe(true);
+    expect(app.shows("id:reply-plan >> text:Run test suite")).toBe(true);
+
+    // After finishing, collapsed summary and external plan both persist.
+    await app.press("Finish");
+    expect(app.shows(`text:${expectedSummary}`)).toBe(true);
+    expect(app.shows(`text:${expectedFail}`)).toBe(true);
+    expect(app.shows("id:reply-plan")).toBe(true);
+    expect(app.shows("id:reply-plan >> text:Inspect config")).toBe(true);
   });
 }

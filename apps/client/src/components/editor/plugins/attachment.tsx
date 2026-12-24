@@ -228,10 +228,15 @@ const attachmentView: TextPlugin["view"] = {
   },
 };
 
+const shownFilesPlugin: TextPlugin = {
+  name: "attachment",
+  view: attachmentView,
+};
+
 /** The files of a text shown, with no editor: what `attachment` shows, for a place that only
  * shows texts (sent messages). A file saves on a press; a picture is the `pictures` plugin's. */
 export function shownFiles(): TextPlugin {
-  return { name: "attachment", view: attachmentView };
+  return shownFilesPlugin;
 }
 
 /** How many attachment blocks the document holds. */

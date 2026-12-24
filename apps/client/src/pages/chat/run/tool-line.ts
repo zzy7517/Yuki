@@ -112,6 +112,154 @@ export function toolText(line: { verb: string; object: string }): string {
   return line.object ? `${line.verb} ${line.object}` : line.verb;
 }
 
+export type ToolCategory =
+  | "read"
+  | "search"
+  | "fetch"
+  | "edit"
+  | "command"
+  | "plan"
+  | "other";
+
+/** Classify a tool call into a semantic bucket for process summary lines. */
+export function toolCategory(tool: ToolBlock): ToolCategory {
+  const shape = shapeOf(tool);
+  if (shape.kind === "command") return "command";
+  if (shape.kind === "patch" || shape.kind === "write") return "edit";
+  if (shape.kind === "plan") return "plan";
+  const key = keyOf(tool.name.split("__").at(-1) ?? tool.name);
+  const path = field(tool.input, ["file_path", "path", "file"]);
+  if (readTools.test(key) && path !== undefined) return "read";
+  if (searchTools.test(key)) return "search";
+  if (fetchTools.test(key)) return "fetch";
+  if (
+    path !== undefined &&
+    field(tool.input, ["old_string", "oldText", "content"]) !== undefined
+  )
+    return "edit";
+  if (path !== undefined) return "read";
+  return "other";
+}
+
+function runningToolText(tool: ToolBlock): string {
+  const category = toolCategory(tool);
+  const { object } = toolLine(tool);
+  switch (category) {
+    case "read":
+      return object
+        ? uiText("toolReadingObject", { object })
+        : uiText("toolReading");
+    case "search":
+      return object
+        ? uiText("toolSearchingObject", { object })
+        : uiText("toolSearching");
+    case "fetch":
+      return object
+        ? uiText("toolFetchingObject", { object })
+        : uiText("toolFetching");
+    case "edit":
+      return object
+        ? uiText("toolEditingObject", { object })
+        : uiText("toolEditing");
+    case "command":
+      return object
+        ? uiText("toolRunningObject", { object })
+        : uiText("toolRunning");
+    case "plan":
+      return uiText("toolPlanning");
+    case "other":
+      return uiText("toolCallingObject", {
+        object: object ? `${tool.name} ${object}` : tool.name,
+      });
+  }
+}
+
+function categorySummaryText(category: ToolCategory, count: number): string {
+  switch (category) {
+    case "read":
+      return count === 1
+        ? uiText("processReadOne")
+        : uiText("processReadMany", { count });
+    case "edit":
+      return count === 1
+        ? uiText("processEditOne")
+        : uiText("processEditMany", { count });
+    case "command":
+      return count === 1
+        ? uiText("processCommandOne")
+        : uiText("processCommandMany", { count });
+    case "search":
+      return count === 1
+        ? uiText("processSearchOne")
+        : uiText("processSearchMany", { count });
+    case "fetch":
+      return count === 1
+        ? uiText("processFetchOne")
+        : uiText("processFetchMany", { count });
+    case "plan":
+      return uiText("toolPlanned");
+    case "other":
+      return count === 1
+        ? uiText("processToolOne")
+        : uiText("processToolMany", { count });
+  }
+}
+
+/** Count failed tool calls in a process segment. */
+export function processFailureCount(blocks: readonly RunBlock[]): number {
+  let count = 0;
+  for (const block of blocks) {
+    if (block.type === "tool" && block.status === "failed") count += 1;
+  }
+  return count;
+}
+
+/**
+ * Semantic single-line summary for a process segment:
+ * - No steps yet: shows `options.status` (e.g. Working… / Queued).
+ * - Live with a running tool: shows the current active action ("Reading config.json…").
+ * - Thinking only: "Thinking…" while live, "Thinking" once settled.
+ * - Single tool call: specific verb + object ("Read config.json").
+ * - Multiple tool calls: grouped by tool category in order of appearance
+ *   ("Read 3 files · Ran 2 commands").
+ */
+export function processSummary(
+  blocks: readonly RunBlock[],
+  options?: { live?: boolean; status?: string },
+): string {
+  const live = options?.live === true;
+  if (blocks.length === 0) {
+    return (
+      options?.status ?? (live ? uiText("working") : uiText("runThinking"))
+    );
+  }
+  const tools = blocks.filter(
+    (block): block is ToolBlock => block.type === "tool",
+  );
+  if (live) {
+    for (let index = tools.length - 1; index >= 0; index--) {
+      const tool = tools[index]!;
+      if (tool.status === "running") return runningToolText(tool);
+    }
+  }
+  if (tools.length === 0) {
+    return live ? uiText("processThinkingLive") : uiText("runThinking");
+  }
+  if (tools.length === 1) {
+    return toolText(toolLine(tools[0]!));
+  }
+  const counts = new Map<ToolCategory, number>();
+  for (const tool of tools) {
+    const category = toolCategory(tool);
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  for (const [category, count] of counts) {
+    parts.push(categorySummaryText(category, count));
+  }
+  return parts.join(uiText("stepSeparator"));
+}
+
 /**
  * The line a reply's calls fold under: each call as its verb and object, in order, a call that
  * repeats the one before it said once; past four it says how many more there are. Undefined for

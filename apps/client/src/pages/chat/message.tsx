@@ -37,10 +37,12 @@ import {
 } from "@yuki/client-contracts";
 import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
 import { mentionLabel } from "@yuki/client-contracts/composer-target";
+import { shapeOf } from "@yuki/client-contracts/tool-shape";
 import {
   cleanup,
   Clipboard,
   computed,
+  context,
   createMotion,
   effect,
   reduceMotion,
@@ -49,6 +51,7 @@ import {
 } from "nsh";
 import {
   Button,
+  Caption,
   colors,
   Compact,
   focusRing,
@@ -84,7 +87,7 @@ import { clock, follow, useHost } from "../../services/host";
 import { PictureModes } from "../../services/picture-mode";
 import { problemReason, problemText } from "../../services/problem-text";
 import { Card, Disclosure, Popover, WarningLine } from "../../ui";
-import { subtasksOf, TaskSummary } from "../tasks/status";
+import { subtasksOf, TaskGlyph, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
 import { Proposal, Question } from "./approvals";
 import { CaptainReview, reviewItemsOf } from "./captain-review";
@@ -106,7 +109,7 @@ import { createReveal, hiddenUntilRevealed } from "./reveal";
 import { MemberRun } from "./run/member-run";
 import { RunPanel } from "./run/run-panel";
 import { runInView } from "./run/run-timing";
-import { callsLine } from "./run/tool-line";
+import { processFailureCount, processSummary } from "./run/tool-line";
 import { draftTitle } from "./task-draft-detail";
 import { Widget, widgetFrom } from "./widgets/widget";
 import { ArtifactCard } from "./artifact-card";
@@ -272,6 +275,106 @@ export function SenderIdentity(props: {
 
 type MessagePlugins = (message: MessageView) => TextPlugin[];
 
+interface MessageTextActionsValue {
+  onMember: () => ((agentId: string) => void) | undefined;
+  onOpenFile: () => OpenReference | undefined;
+}
+
+const MessageTextActions = context<MessageTextActionsValue>({
+  onMember: () => undefined,
+  onOpenFile: () => undefined,
+});
+
+// Shared stable plugin instances across all <Message> rows so text-system's `looks` cache hits
+// across mounts and scrolls while callbacks dispatch to each row's own handlers via context.
+const messageShownPlugins: TextPlugin[] = [
+  shownMentions({ read: () => MessageTextActions().onMember }),
+  shownFiles(),
+];
+const messageAgentPlugins: TextPlugin[] = [
+  ...messageShownPlugins,
+  replyFiles({ read: () => MessageTextActions().onOpenFile }),
+];
+const pluginsForMessage: MessagePlugins = (message) =>
+  message.author === "agent" ? messageAgentPlugins : messageShownPlugins;
+
+interface PlanStepItem {
+  content: string;
+  status: string;
+}
+
+function latestPlanOf(steps: readonly RunBlock[]): PlanStepItem[] | undefined {
+  for (let index = steps.length - 1; index >= 0; index--) {
+    const step = steps[index];
+    if (step?.type !== "tool") continue;
+    const shape = shapeOf(step);
+    if (shape.kind === "plan" && shape.items.length > 0) return shape.items;
+  }
+  return undefined;
+}
+
+function planGlyphStatus(
+  status: string,
+): "done" | "in_progress" | "cancelled" | "todo" {
+  switch (status) {
+    case "completed":
+    case "done":
+      return "done";
+    case "in_progress":
+    case "running":
+      return "in_progress";
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    default:
+      return "todo";
+  }
+}
+
+/** Plan checklist rendered outside the process fold so plans always stay visible. */
+function InlinePlan(props: { items: PlanStepItem[] }) {
+  const c = colors();
+  return (
+    <View
+      testID="reply-plan"
+      style={{
+        marginLeft: space[8],
+        paddingLeft: space[12],
+        paddingVertical: space[4],
+        borderLeftWidth: border.thick,
+        borderColor: c().border,
+        gap: space[4],
+      }}
+    >
+      <Caption text={uiText("processPlanTitle")} />
+      <Each of={props.items} key="index">
+        {(entry) => {
+          const done = () =>
+            entry().status === "completed" ||
+            entry().status === "done" ||
+            entry().status === "cancelled" ||
+            entry().status === "canceled";
+          const current = () =>
+            entry().status === "in_progress" || entry().status === "running";
+          return (
+            <View style={{ ...row, gap: space[8] }}>
+              <TaskGlyph status={planGlyphStatus(entry().status)} />
+              <Label
+                variant="small"
+                weight={current() ? weight.medium : weight.regular}
+                tone={done() ? "muted" : "ink"}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {entry().content}
+              </Label>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
 function InsertedRows(props: {
   additions: MessageView[];
   leadingDivider: boolean;
@@ -374,6 +477,8 @@ function TurnSteps(props: {
   initialSpeaker: () => FlowSpeaker;
   renderResumedHeader: (stamp?: string) => JSX.Element;
   initialStamp: () => string;
+  isSegmentOpen: (ordinal: number) => boolean;
+  onSegmentOpenChange: (ordinal: number, open: boolean) => void;
   onViewMore?: (() => void) | undefined;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
@@ -388,10 +493,12 @@ function TurnSteps(props: {
       initialStamp={props.initialStamp}
       textOf={props.textOf}
       pluginsFor={props.pluginsFor}
-      segment={(segment) => (
+      segment={(segment, ordinal) => (
         <TurnSegment
           detail={props.detail}
           steps={() => segment().steps}
+          open={() => props.isSegmentOpen(ordinal())}
+          onOpenChange={(open) => props.onSegmentOpenChange(ordinal(), open)}
           onViewMore={props.onViewMore}
         />
       )}
@@ -653,7 +760,10 @@ function ProcessFlow(props: {
   renderResumedHeader: (stamp?: string) => JSX.Element;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-  segment: (segment: () => ProcessSegment) => JSX.Element;
+  segment: (
+    segment: () => ProcessSegment,
+    ordinal: () => number,
+  ) => JSX.Element;
 }) {
   const pieceKey = (piece: RunFlowPiece): string =>
     piece.type === "segment"
@@ -720,12 +830,21 @@ function ProcessFlow(props: {
           const showHeader = () => needsExecutorHeader(prevSpeaker(), isTask());
           const headerStamp = () =>
             prevSpeaker() === "none" ? props.initialStamp() : undefined;
+          const ordinal = () => {
+            let count = 0;
+            const limit = index();
+            for (let i = 0; i < limit; i++) {
+              const entry = props.pieces[i];
+              if (entry?.type === "segment" && !entry.segment.note) count += 1;
+            }
+            return count;
+          };
           return (
             <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
               <If when={showHeader()}>
                 {props.renderResumedHeader(headerStamp())}
               </If>
-              <If when={segment().note} else={props.segment(segment)}>
+              <If when={segment().note} else={props.segment(segment, ordinal)}>
                 {(text) => <Markdown value={text()} dense />}
               </If>
             </View>
@@ -739,13 +858,23 @@ function ProcessFlow(props: {
 function TurnSegment(props: {
   detail: ReturnType<typeof createTaskProcess>;
   steps: () => RunBlock[];
+  open: () => boolean;
+  onOpenChange: (open: boolean) => void;
   onViewMore?: (() => void) | undefined;
 }) {
   const c = colors();
-  const line = () => callsLine(props.steps());
+  const summary = computed(() =>
+    processSummary(props.steps(), { live: false }),
+  );
+  const failures = computed(() => processFailureCount(props.steps()));
+  effect(() => {
+    if (props.open() && props.detail.deferred()) void props.detail.load();
+  });
   return (
     <Disclosure.Root
+      open={props.open}
       onOpenChange={(open) => {
+        props.onOpenChange(open);
         if (open) void props.detail.load();
       }}
     >
@@ -753,23 +882,35 @@ function TurnSegment(props: {
         label={uiText("turnSteps")}
         style={{
           alignSelf: "flex-start",
-          minHeight: control.md,
-          // Over the answer's own inset, so the arrow and the prose's left edge are one line.
-          marginHorizontal: -space[2],
+          minHeight: control.sm,
           paddingHorizontal: space[2],
         }}
       >
-        <Label variant="small" tone="muted" lines={1} style={grow}>
-          {line() ?? uiText("runThinking")}
+        <Label
+          variant="caption"
+          tone="muted"
+          lines={1}
+          style={{ flexShrink: 1 }}
+        >
+          {summary()}
         </Label>
-        <If when={props.steps().length > 1}>
-          <Label variant="caption" tone="muted">
-            {uiText("processSteps", { length: props.steps().length })}
+        <If when={failures() > 0}>
+          <Label variant="caption" tone="red" style={{ flexShrink: 0 }}>
+            {uiText("processFailures", { count: failures() })}
           </Label>
         </If>
       </Disclosure.Trigger>
       <Disclosure.Content
-        style={{ gap: space[4], paddingVertical: space[4], ...grow }}
+        style={{
+          marginLeft: space[8],
+          paddingLeft: space[12],
+          marginTop: space[4],
+          borderLeftWidth: border.hair,
+          borderColor: c().border,
+          gap: space[2],
+          paddingVertical: space[2],
+          ...grow,
+        }}
       >
         <If
           when={props.detail.deferred()}
@@ -877,8 +1018,9 @@ export function Message(props: {
   const c = colors();
   /** The reply's whole run is open in the run panel. */
   const process = signal(false);
-  /** Open only the process segments the reader chose to inspect. */
-  const processOpen = signal<Record<string, boolean>>({});
+  /** Open only the process segments the reader chose to inspect, keyed by segment ordinal so
+   * expanded reading survives the live-to-settled transition at turn end. */
+  const processOpen = signal<Record<number, boolean>>({});
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
   const minAnswerHeight = signal(0);
   const item = () => props.item;
@@ -1056,11 +1198,9 @@ export function Message(props: {
       ...(files.length ? { files } : {}),
     };
   };
-  // A mention opens its member; a file saves, a picture opens.
-  const shown = [shownMentions(props.onMember), shownFiles()];
-  const agentPlugins = [...shown, replyFiles(() => props.onOpenFile)];
-  const pluginsFor: MessagePlugins = (message) =>
-    message.author === "agent" ? agentPlugins : shown;
+  const pluginsFor = pluginsForMessage;
+  const shown = messageShownPlugins;
+  const activePlan = computed(() => latestPlanOf(content().steps));
   const stamp = () =>
     messageTime(props.taskStartedAt ?? item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
@@ -1200,6 +1340,21 @@ export function Message(props: {
       number: Number(header[2]),
       body: message.text.slice(header[0].length),
     };
+  });
+  const openableFileRefs = computed(() => {
+    if (
+      !props.onOpenFileInCenter ||
+      review() ||
+      active() ||
+      item().status === "failed"
+    )
+      return [];
+    const body = report()?.body ?? answer() ?? "";
+    return body ? replyFileReferences(body) : [];
+  });
+  const singleOpenableFileRef = computed(() => {
+    const list = openableFileRefs();
+    return list.length === 1 ? list[0] : undefined;
   });
   function openReport(number: number) {
     // Older reports may lack an id. Never substitute a number for an unavailable id.
@@ -1453,256 +1608,123 @@ export function Message(props: {
     </>
   );
   return (
-    <View
-      onMouseEnter={reveal.onMouseEnter}
-      onMouseLeave={reveal.onMouseLeave}
-      onFocusIn={reveal.onFocusIn}
-      onFocusOut={reveal.onFocusOut}
-      style={{
-        alignSelf: "stretch",
-        gap: item().author === "user" || card() ? space[4] : replyBlockGap,
-        // A review card and a failed reply are one block each, 24 apart.
-        paddingVertical: card()
-          ? 0
-          : review() || item().status === "failed"
-            ? space[8]
-            : props.phone
-              ? 0
-              : space[16],
-        paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+    <MessageTextActions.Provider
+      value={{
+        onMember: () => props.onMember,
+        onOpenFile: () => props.onOpenFile,
       }}
     >
-      <If when={item().author === "user"}>
-        <View
-          // The row is as wide as the message, whatever the bubble holds: the line's room is
-          // the bubble's share of it, less the bubble's border and padding (the bubble itself
-          // fits its content, so it cannot be measured for this).
-          onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
-          style={{ alignItems: "flex-end", gap: space[4] }}
-        >
+      <View
+        onMouseEnter={reveal.onMouseEnter}
+        onMouseLeave={reveal.onMouseLeave}
+        onFocusIn={reveal.onFocusIn}
+        onFocusOut={reveal.onFocusOut}
+        style={{
+          alignSelf: "stretch",
+          gap: item().author === "user" || card() ? space[4] : replyBlockGap,
+          // A review card and a failed reply are one block each, 24 apart.
+          paddingVertical: card()
+            ? 0
+            : review() || item().status === "failed"
+              ? space[8]
+              : props.phone
+                ? 0
+                : space[16],
+          paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+        }}
+      >
+        <If when={item().author === "user"}>
           <View
-            accessibilityLabel={
-              props.delivery
-                ? uiText(
-                    props.delivery.failure ? "sendFailedLabel" : "sendingLabel",
-                    { text: item().text },
-                  )
-                : undefined
-            }
-            testID="user-bubble"
-            style={{
-              maxWidth: props.phone ? bubbleWidth.phone : bubbleWidth.desktop,
-              minWidth:
-                measured() && holdsChip()
-                  ? Math.min(
-                      chipMaxWidth + space[2] + bubbleBorderAndPadding(),
-                      rowWidth() * share(),
+            // The row is as wide as the message, whatever the bubble holds: the line's room is
+            // the bubble's share of it, less the bubble's border and padding (the bubble itself
+            // fits its content, so it cannot be measured for this).
+            onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+            style={{ alignItems: "flex-end", gap: space[4] }}
+          >
+            <View
+              accessibilityLabel={
+                props.delivery
+                  ? uiText(
+                      props.delivery.failure
+                        ? "sendFailedLabel"
+                        : "sendingLabel",
+                      { text: item().text },
                     )
-                  : undefined,
-              borderWidth: 1,
-              borderColor: props.delivery?.failure ? c().red : c().border,
-              borderRadius: radius.xl,
-              overflow: "hidden",
-              backgroundColor: props.phone ? c().selected : c().surface,
-              opacity:
-                props.delivery && !props.delivery.failure ? opacity.muted : 1,
-              paddingVertical: space[8],
-              paddingHorizontal: space[12],
-            }}
-          >
-            <LineRoom.Provider value={lineRoom}>
-              <chatText.View
-                text={{ ...stored(item()), files: attached() }}
-                plugins={shown}
-                label={uiText("yourMessage")}
-              />
-              <InsertedRows
-                additions={props.additions}
-                leadingDivider={true}
-                taskContext={props.taskContext}
-                textOf={stored}
-                pluginsFor={pluginsFor}
-              />
-            </LineRoom.Provider>
-          </View>
-          <If when={props.delivery}>
-            {(delivery) => (
-              <DeliveryLine
-                failure={delivery().failure}
-                phone={props.phone}
-                onRetry={delivery().onRetry}
-                onEdit={delivery().onEdit}
-                onDiscard={delivery().onDiscard}
-              />
-            )}
-          </If>
-          <If when={!props.delivery}>
-            <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
-              <Label variant="caption" tone="muted" lines={1}>
-                {stamp()}
-              </Label>
-              <View
-                testID="message-actions"
-                style={{
-                  ...row,
-                  gap: space[4],
-                  ...hiddenUntilRevealed(actionsShown()),
-                }}
-              >
-                <If when={props.onEdit}>
-                  <Button
-                    label={uiText("rewindEdit")}
-                    icon="pencil"
-                    tone="ghost"
-                    size={control.sm}
-                    iconSize={icon.sm}
-                    labelVariant="caption"
-                    labelTone="muted"
-                    style={{ gap: space[4], paddingHorizontal: space[4] }}
-                    onPress={() => props.onEdit?.()}
-                  />
-                </If>
-                <InsertTrigger
-                  canInsert={props.canInsert}
-                  inserting={props.inserting}
-                  align="end"
-                  onInsert={props.onInsert}
-                  onInsertClose={props.onInsertClose}
-                  insertPanel={props.insertPanel}
-                />
-              </View>
-            </View>
-          </If>
-        </View>
-      </If>
-      <If when={isTaskCard() || item().kind === "task_draft"}>
-        <If when={isTaskCard() && item().author === "captain"}>
-          <View
-            testID="captain-task-header"
-            style={{
-              ...row,
-              gap: props.phone ? space[4] : space[8],
-            }}
-          >
-            <AgentFace
-              id={item().agentId ?? host.captain()?.id ?? "Captain"}
-              size={avatar.sm}
-            />
-            <Label variant="small" weight={weight.strong}>
-              {captainName()}
-            </Label>
-            <If when={dispatchedAssigneeName()}>
-              {(name) => (
-                <Label
-                  variant="caption"
-                  tone="muted"
-                  lines={1}
-                  style={{ flexShrink: 1, minWidth: 0 }}
-                >
-                  {uiText("captainDispatchedTo", { name: name() })}
-                </Label>
-              )}
-            </If>
-          </View>
-          <If when={captainNote()}>
-            {(note) => (
-              <View style={{ paddingHorizontal: space[2] }}>
-                <chatText.View
-                  text={{ text: note(), mentions: mentionRefs() }}
-                  plugins={shown}
-                  label={uiText("replyOf", { name: captainName() })}
-                />
-              </View>
-            )}
-          </If>
-        </If>
-        <If when={isTaskCard() && !task() && !!host.state().targets.tasks}>
-          <EmptyState
-            size="row"
-            status="empty"
-            loading={null}
-            error={null}
-            empty={{ title: uiText("taskGone") }}
-            style={{ paddingHorizontal: space[12] }}
-          />
-        </If>
-        <If when={cardTask()}>
-          {(value) => (
-            <TaskSummary
-              controlRef={(node) => {
-                action = node;
-              }}
-              task={value()}
-              open={cardIsOpen()}
-              onToggle={toggleCard}
-              subtasks={
-                value().subtasks?.total
-                  ? subtasksOf(host.tasks(), value())
                   : undefined
               }
-              phone={props.phone}
-              onPress={() => props.onTask(value().id)}
-            />
-          )}
-        </If>
-        <If when={item().kind === "task_draft"}>
-          {/* Folded to one line, as a turn's process is: what it is, its
-           * title, that it waits for you and the way to the form. */}
-          <Card style={{ alignSelf: "stretch" }}>
-            <Disclosure.Root open={cardIsOpen} onOpenChange={toggleCard}>
-              {draftDescription() ? (
-                <Disclosure.Trigger
-                  label={uiText("taskDraft")}
-                  style={draftHeadStyle}
-                >
-                  {draftHead()}
-                </Disclosure.Trigger>
-              ) : (
-                <View style={{ ...row, ...draftHeadStyle }}>{draftHead()}</View>
+              testID="user-bubble"
+              style={{
+                maxWidth: props.phone ? bubbleWidth.phone : bubbleWidth.desktop,
+                minWidth:
+                  measured() && holdsChip()
+                    ? Math.min(
+                        chipMaxWidth + space[2] + bubbleBorderAndPadding(),
+                        rowWidth() * share(),
+                      )
+                    : undefined,
+                borderWidth: 1,
+                borderColor: props.delivery?.failure ? c().red : c().border,
+                borderRadius: radius.xl,
+                overflow: "hidden",
+                backgroundColor: props.phone ? c().selected : c().surface,
+                opacity:
+                  props.delivery && !props.delivery.failure ? opacity.muted : 1,
+                paddingVertical: space[8],
+                paddingHorizontal: space[12],
+              }}
+            >
+              <LineRoom.Provider value={lineRoom}>
+                <chatText.View
+                  text={{ ...stored(item()), files: attached() }}
+                  plugins={shown}
+                  label={uiText("yourMessage")}
+                />
+                <InsertedRows
+                  additions={props.additions}
+                  leadingDivider={true}
+                  taskContext={props.taskContext}
+                  textOf={stored}
+                  pluginsFor={pluginsFor}
+                />
+              </LineRoom.Provider>
+            </View>
+            <If when={props.delivery}>
+              {(delivery) => (
+                <DeliveryLine
+                  failure={delivery().failure}
+                  phone={props.phone}
+                  onRetry={delivery().onRetry}
+                  onEdit={delivery().onEdit}
+                  onDiscard={delivery().onDiscard}
+                />
               )}
-              <Disclosure.Content>
-                <If when={draftDescription()}>
-                  <View
-                    style={{
-                      padding: space[12],
-                      borderTopWidth: 1,
-                      borderColor: c().border,
-                    }}
-                  >
-                    <chatText.View
-                      text={{
-                        text: draftDescription(),
-                        mentions: mentionRefs(),
-                      }}
-                      plugins={shown}
-                      label={uiText("taskDraft")}
-                    />
-                  </View>
-                </If>
-              </Disclosure.Content>
-            </Disclosure.Root>
-          </Card>
-        </If>
-      </If>
-      <If when={operation()}>
-        {(op) => (
-          <View style={{ gap: space[4] }}>
-            <Proposal operation={op()} />
-            <InsertedBlock
-              additions={props.additions}
-              phone={props.phone}
-              taskContext={props.taskContext}
-              textOf={stored}
-              pluginsFor={pluginsFor}
-            />
-            <If when={props.canInsert || props.inserting}>
-              <View
-                style={{ ...row, justifyContent: "flex-end", gap: space[8] }}
-              >
+            </If>
+            <If when={!props.delivery}>
+              <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
                 <Label variant="caption" tone="muted" lines={1}>
                   {stamp()}
                 </Label>
-                <View style={hiddenUntilRevealed(actionsShown())}>
+                <View
+                  testID="message-actions"
+                  style={{
+                    ...row,
+                    gap: space[4],
+                    ...hiddenUntilRevealed(actionsShown()),
+                  }}
+                >
+                  <If when={props.onEdit}>
+                    <Button
+                      label={uiText("rewindEdit")}
+                      icon="pencil"
+                      tone="ghost"
+                      size={control.sm}
+                      iconSize={icon.sm}
+                      labelVariant="caption"
+                      labelTone="muted"
+                      style={{ gap: space[4], paddingHorizontal: space[4] }}
+                      onPress={() => props.onEdit?.()}
+                    />
+                  </If>
                   <InsertTrigger
                     canInsert={props.canInsert}
                     inserting={props.inserting}
@@ -1715,156 +1737,136 @@ export function Message(props: {
               </View>
             </If>
           </View>
-        )}
-      </If>
-      <If
-        when={
-          item().author !== "user" &&
-          !isTaskCard() &&
-          item().kind !== "task_draft" &&
-          !operation()
-        }
-      >
-        {/* Who said it and when. Copy and fork follow the reply. The actions
-         * show on hover, always on touch and in a narrow layout, and the keyboard reaches
-         * them (reveal.ts); a failed reply has its own retry under why it failed. */}
-        <If when={showTopHeader()}>
-          <View
-            testID="reply-meta"
-            style={{ ...row, minHeight: control.md, gap: space[8] }}
-          >
-            <If
-              when={!props.captain ? item().agentId : undefined}
-              else={
-                <If when={item().data.nativeChild === true}>
-                  <View style={{ ...row, gap: space[4], minWidth: 0 }}>
-                    <Icon name="gitBranch" size={icon.sm} tone="muted" />
-                    <Label
-                      variant="small"
-                      weight={weight.medium}
-                      lines={1}
-                      style={{ flexShrink: 1, minWidth: 0 }}
-                    >
-                      {replyName()}
-                    </Label>
-                  </View>
-                </If>
-              }
+        </If>
+        <If when={isTaskCard() || item().kind === "task_draft"}>
+          <If when={isTaskCard() && item().author === "captain"}>
+            <View
+              testID="captain-task-header"
+              style={{
+                ...row,
+                gap: props.phone ? space[4] : space[8],
+              }}
             >
-              {(agentId) => (
-                <SenderIdentity
-                  agentId={agentId()}
-                  name={replyName}
-                  role={replyRole}
-                  color={nameColor}
-                />
+              <AgentFace
+                id={item().agentId ?? host.captain()?.id ?? "Captain"}
+                size={avatar.sm}
+              />
+              <Label variant="small" weight={weight.strong}>
+                {captainName()}
+              </Label>
+              <If when={dispatchedAssigneeName()}>
+                {(name) => (
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    lines={1}
+                    style={{ flexShrink: 1, minWidth: 0 }}
+                  >
+                    {uiText("captainDispatchedTo", { name: name() })}
+                  </Label>
+                )}
+              </If>
+            </View>
+            <If when={captainNote()}>
+              {(note) => (
+                <View style={{ paddingHorizontal: space[2] }}>
+                  <chatText.View
+                    text={{ text: note(), mentions: mentionRefs() }}
+                    plugins={shown}
+                    label={uiText("replyOf", { name: captainName() })}
+                  />
+                </View>
               )}
             </If>
-            <If when={item().createdAt > 0 || props.taskStartedAt}>
-              <Label variant="caption" tone="muted" lines={1}>
-                {stamp()}
-              </Label>
-            </If>
-            <View style={grow} />
-            <If when={props.canInsert || props.inserting}>
-              <View style={hiddenUntilRevealed(actionsShown())}>
-                <InsertTrigger
-                  canInsert={props.canInsert}
-                  inserting={props.inserting}
-                  align="end"
-                  onInsert={props.onInsert}
-                  onInsertClose={props.onInsertClose}
-                  insertPanel={props.insertPanel}
-                />
-              </View>
-            </If>
-          </View>
-        </If>
-        <If
-          when={active()}
-          else={
-            <If
-              when={
-                stepCount() > 0 ||
-                inserts().length > 0 ||
-                progressNotes().length > 0
-              }
-            >
-              <TurnSteps
-                detail={detail}
-                pieces={pieces()}
+          </If>
+          <If when={isTaskCard() && !task() && !!host.state().targets.tasks}>
+            <EmptyState
+              size="row"
+              status="empty"
+              loading={null}
+              error={null}
+              empty={{ title: uiText("taskGone") }}
+              style={{ paddingHorizontal: space[12] }}
+            />
+          </If>
+          <If when={cardTask()}>
+            {(value) => (
+              <TaskSummary
+                controlRef={(node) => {
+                  action = node;
+                }}
+                task={value()}
+                open={cardIsOpen()}
+                onToggle={toggleCard}
+                subtasks={
+                  value().subtasks?.total
+                    ? subtasksOf(host.tasks(), value())
+                    : undefined
+                }
                 phone={props.phone}
-                taskContext={props.taskContext}
-                initialSpeaker={() => (showTopHeader() ? "executor" : "none")}
-                initialStamp={stamp}
-                renderResumedHeader={(headerStamp) => (
-                  <View
-                    testID="reply-resumed-meta"
-                    style={{ ...row, minHeight: control.md, gap: space[8] }}
+                onPress={() => props.onTask(value().id)}
+              />
+            )}
+          </If>
+          <If when={item().kind === "task_draft"}>
+            {/* Folded to one line, as a turn's process is: what it is, its
+             * title, that it waits for you and the way to the form. */}
+            <Card style={{ alignSelf: "stretch" }}>
+              <Disclosure.Root open={cardIsOpen} onOpenChange={toggleCard}>
+                {draftDescription() ? (
+                  <Disclosure.Trigger
+                    label={uiText("taskDraft")}
+                    style={draftHeadStyle}
                   >
-                    <If when={!props.captain ? item().agentId : undefined}>
-                      {(agentId) => (
-                        <SenderIdentity
-                          agentId={agentId()}
-                          name={replyName}
-                          role={replyRole}
-                          color={nameColor}
-                        />
-                      )}
-                    </If>
-                    <If when={headerStamp}>
-                      {(text) => (
-                        <Label variant="caption" tone="muted" lines={1}>
-                          {text()}
-                        </Label>
-                      )}
-                    </If>
+                    {draftHead()}
+                  </Disclosure.Trigger>
+                ) : (
+                  <View style={{ ...row, ...draftHeadStyle }}>
+                    {draftHead()}
                   </View>
                 )}
-                onViewMore={
-                  props.readOnly ? undefined : () => process.set(true)
-                }
+                <Disclosure.Content>
+                  <If when={draftDescription()}>
+                    <View
+                      style={{
+                        padding: space[12],
+                        borderTopWidth: 1,
+                        borderColor: c().border,
+                      }}
+                    >
+                      <chatText.View
+                        text={{
+                          text: draftDescription(),
+                          mentions: mentionRefs(),
+                        }}
+                        plugins={shown}
+                        label={uiText("taskDraft")}
+                      />
+                    </View>
+                  </If>
+                </Disclosure.Content>
+              </Disclosure.Root>
+            </Card>
+          </If>
+        </If>
+        <If when={operation()}>
+          {(op) => (
+            <View style={{ gap: space[4] }}>
+              <Proposal operation={op()} />
+              <InsertedBlock
+                additions={props.additions}
+                phone={props.phone}
+                taskContext={props.taskContext}
                 textOf={stored}
                 pluginsFor={pluginsFor}
               />
-            </If>
-          }
-        >
-          {/* Public notes and inserts separate collapsed processes. Only the last keeps Stop. */}
-          <ProcessFlow
-            pieces={pieces()}
-            phone={props.phone}
-            taskContext={props.taskContext}
-            initialSpeaker={() => (showTopHeader() ? "executor" : "none")}
-            initialStamp={stamp}
-            renderResumedHeader={(headerStamp) => (
-              <View
-                testID="reply-resumed-meta"
-                style={{ ...row, minHeight: control.md, gap: space[8] }}
-              >
-                <If when={!props.captain ? item().agentId : undefined}>
-                  {(agentId) => (
-                    <SenderIdentity
-                      agentId={agentId()}
-                      name={replyName}
-                      role={replyRole}
-                      color={nameColor}
-                    />
-                  )}
-                </If>
-                <If when={headerStamp}>
-                  {(text) => (
-                    <Label variant="caption" tone="muted" lines={1}>
-                      {text()}
-                    </Label>
-                  )}
-                </If>
-                <View style={grow} />
-                <If
-                  when={
-                    !showTopHeader() && (props.canInsert || props.inserting)
-                  }
+              <If when={props.canInsert || props.inserting}>
+                <View
+                  style={{ ...row, justifyContent: "flex-end", gap: space[8] }}
                 >
+                  <Label variant="caption" tone="muted" lines={1}>
+                    {stamp()}
+                  </Label>
                   <View style={hiddenUntilRevealed(actionsShown())}>
                     <InsertTrigger
                       canInsert={props.canInsert}
@@ -1875,442 +1877,609 @@ export function Message(props: {
                       insertPanel={props.insertPanel}
                     />
                   </View>
-                </If>
-              </View>
-            )}
-            textOf={stored}
-            pluginsFor={pluginsFor}
-            segment={(segment) => (
-              <ReasoningPanel
-                steps={() => segment().steps}
-                open={() => processOpen()[segment().id] ?? false}
-                onOpenChange={(next) =>
-                  processOpen.set({
-                    ...processOpen(),
-                    [segment().id]: next,
-                  })
-                }
-                live={() => lastSegmentId() === segment().id}
-                status={liveStatus}
-                stopBusy={() => stopping() && item().status !== "stopping"}
-                stopDisabled={() => item().status === "stopping"}
-                onStop={stopRun}
-                onSendNow={canSendNow() ? sendQueued : undefined}
-                sendNowBusy={sendingNow}
-              />
-            )}
-          />
-          {/* The whole run, in the panel a task run is read in. Before the
-           * first step there is nothing more to see: kept, so the first step
-           * moves nothing. */}
-          <View
-            style={{
-              ...row,
-              justifyContent: "flex-end",
-              paddingRight: space[8],
-              opacity: stepCount() ? 1 : 0,
-            }}
-          >
-            <View
-              role="button"
-              accessibilityLabel={uiText("processViewMore")}
-              onPress={stepCount() ? () => process.set(true) : undefined}
-              hoverStyle={{ opacity: opacity.muted }}
-              focusVisibleStyle={focusRing(c())}
-              style={{ cursor: stepCount() ? "pointer" : undefined }}
-            >
-              <Label variant="caption" tone="muted">
-                {uiText("processViewMore")}
-              </Label>
+                </View>
+              </If>
             </View>
-          </View>
+          )}
         </If>
         <If
           when={
-            showAnswerHeader() &&
-            ((item().status === "failed" && !review()) ||
-              (!review() && Boolean(answer())))
+            item().author !== "user" &&
+            !isTaskCard() &&
+            item().kind !== "task_draft" &&
+            !operation()
           }
         >
-          <View
-            testID="reply-resumed-meta"
-            style={{ ...row, minHeight: control.md, gap: space[8] }}
-          >
-            <If when={!props.captain ? item().agentId : undefined}>
-              {(agentId) => (
-                <SenderIdentity
-                  agentId={agentId()}
-                  name={replyName}
-                  role={replyRole}
-                  color={nameColor}
-                />
-              )}
-            </If>
-            <If when={answerHeaderStamp()}>
-              {(text) => (
-                <Label variant="caption" tone="muted" lines={1}>
-                  {text()}
-                </Label>
-              )}
-            </If>
-          </View>
-        </If>
-        <If when={item().status === "failed" && !review()}>
-          {/* A failed reply says why, as a warning line, with Retry when available; its time is
-           * in the row above, with its name. */}
-          <View style={{ gap: space[8], paddingHorizontal: space[2] }}>
-            <WarningLine text={failure()} />
-            <If when={props.onRetry}>
-              <View style={row}>
-                <Button
-                  label={uiText("retry")}
-                  icon="refresh"
-                  size={control.sm}
-                  iconSize={icon.sm}
-                  labelVariant="caption"
-                  style={{ gap: space[4], paddingHorizontal: space[8] }}
-                  onPress={() => props.onRetry?.()}
-                />
-              </View>
-            </If>
-          </View>
-        </If>
-        <If
-          when={review()}
-          else={
-            <If when={answer()}>
-              {(text) => (
-                <View
-                  testID="reply-answer"
-                  ref={(node) => {
-                    reply = node;
-                  }}
-                  onLayout={(event) => {
-                    if (
-                      active() &&
-                      event.bounds.size.height > minAnswerHeight()
-                    )
-                      minAnswerHeight.set(event.bounds.size.height);
-                  }}
-                  style={{
-                    paddingHorizontal: space[2],
-                    minHeight:
-                      active() && minAnswerHeight() > 0
-                        ? minAnswerHeight()
-                        : undefined,
-                  }}
-                >
-                  <If when={report()}>
-                    {(header) => (
-                      <View
-                        role="link"
-                        accessibilityLabel={header().title}
-                        onPress={() => openReport(header().number)}
-                        focusVisibleStyle={focusRing(c())}
-                        hoverStyle={{ backgroundColor: c().selectedSoft }}
-                        style={{
-                          cursor: "pointer",
-                          alignSelf: "flex-start",
-                          maxWidth: "100%",
-                        }}
+          {/* Who said it and when. Copy and fork follow the reply. The actions
+           * show on hover, always on touch and in a narrow layout, and the keyboard reaches
+           * them (reveal.ts); a failed reply has its own retry under why it failed. */}
+          <If when={showTopHeader()}>
+            <View
+              testID="reply-meta"
+              style={{ ...row, minHeight: control.md, gap: space[8] }}
+            >
+              <If
+                when={!props.captain ? item().agentId : undefined}
+                else={
+                  <If when={item().data.nativeChild === true}>
+                    <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+                      <Icon name="gitBranch" size={icon.sm} tone="muted" />
+                      <Label
+                        variant="small"
+                        weight={weight.medium}
+                        lines={1}
+                        style={{ flexShrink: 1, minWidth: 0 }}
                       >
-                        <Label tone="blue" weight={weight.medium}>
-                          {header().title}
-                        </Label>
-                      </View>
+                        {replyName()}
+                      </Label>
+                    </View>
+                  </If>
+                }
+              >
+                {(agentId) => (
+                  <SenderIdentity
+                    agentId={agentId()}
+                    name={replyName}
+                    role={replyRole}
+                    color={nameColor}
+                  />
+                )}
+              </If>
+              <If when={item().createdAt > 0 || props.taskStartedAt}>
+                <Label variant="caption" tone="muted" lines={1}>
+                  {stamp()}
+                </Label>
+              </If>
+              <View style={grow} />
+              <If when={props.canInsert || props.inserting}>
+                <View style={hiddenUntilRevealed(actionsShown())}>
+                  <InsertTrigger
+                    canInsert={props.canInsert}
+                    inserting={props.inserting}
+                    align="end"
+                    onInsert={props.onInsert}
+                    onInsertClose={props.onInsertClose}
+                    insertPanel={props.insertPanel}
+                  />
+                </View>
+              </If>
+            </View>
+          </If>
+          <If
+            when={active()}
+            else={
+              <If
+                when={
+                  stepCount() > 0 ||
+                  inserts().length > 0 ||
+                  progressNotes().length > 0
+                }
+              >
+                <TurnSteps
+                  detail={detail}
+                  pieces={pieces()}
+                  phone={props.phone}
+                  taskContext={props.taskContext}
+                  initialSpeaker={() => (showTopHeader() ? "executor" : "none")}
+                  initialStamp={stamp}
+                  renderResumedHeader={(headerStamp) => (
+                    <View
+                      testID="reply-resumed-meta"
+                      style={{ ...row, minHeight: control.md, gap: space[8] }}
+                    >
+                      <If when={!props.captain ? item().agentId : undefined}>
+                        {(agentId) => (
+                          <SenderIdentity
+                            agentId={agentId()}
+                            name={replyName}
+                            role={replyRole}
+                            color={nameColor}
+                          />
+                        )}
+                      </If>
+                      <If when={headerStamp}>
+                        {(text) => (
+                          <Label variant="caption" tone="muted" lines={1}>
+                            {text()}
+                          </Label>
+                        )}
+                      </If>
+                    </View>
+                  )}
+                  isSegmentOpen={(ordinal) => processOpen()[ordinal] ?? false}
+                  onSegmentOpenChange={(ordinal, next) =>
+                    processOpen.set({
+                      ...processOpen(),
+                      [ordinal]: next,
+                    })
+                  }
+                  onViewMore={
+                    props.readOnly ? undefined : () => process.set(true)
+                  }
+                  textOf={stored}
+                  pluginsFor={pluginsFor}
+                />
+              </If>
+            }
+          >
+            {/* Public notes and inserts separate collapsed processes. Only the last keeps Stop. */}
+            <ProcessFlow
+              pieces={pieces()}
+              phone={props.phone}
+              taskContext={props.taskContext}
+              initialSpeaker={() => (showTopHeader() ? "executor" : "none")}
+              initialStamp={stamp}
+              renderResumedHeader={(headerStamp) => (
+                <View
+                  testID="reply-resumed-meta"
+                  style={{ ...row, minHeight: control.md, gap: space[8] }}
+                >
+                  <If when={!props.captain ? item().agentId : undefined}>
+                    {(agentId) => (
+                      <SenderIdentity
+                        agentId={agentId()}
+                        name={replyName}
+                        role={replyRole}
+                        color={nameColor}
+                      />
                     )}
                   </If>
-                  <chatText.View
-                    text={{
-                      text: report()?.body ?? text(),
-                      mentions: mentionRefs(),
-                    }}
-                    plugins={pluginsFor(item())}
-                    streaming={active()}
-                    label={uiText("replyOf", {
-                      name: accessibleReplyName(),
-                    })}
-                    onSelectionChange={(event) =>
-                      props.onSelectionChange?.(event, reply)
+                  <If when={headerStamp}>
+                    {(text) => (
+                      <Label variant="caption" tone="muted" lines={1}>
+                        {text()}
+                      </Label>
+                    )}
+                  </If>
+                  <View style={grow} />
+                  <If
+                    when={
+                      !showTopHeader() && (props.canInsert || props.inserting)
                     }
-                  />
-                  <If when={active()}>
-                    <StreamingCaret />
+                  >
+                    <View style={hiddenUntilRevealed(actionsShown())}>
+                      <InsertTrigger
+                        canInsert={props.canInsert}
+                        inserting={props.inserting}
+                        align="end"
+                        onInsert={props.onInsert}
+                        onInsertClose={props.onInsertClose}
+                        insertPanel={props.insertPanel}
+                      />
+                    </View>
                   </If>
                 </View>
               )}
-            </If>
-          }
-        >
-          {(items) => (
-            <View style={{ gap: space[4] }}>
-              <CaptainReview
-                items={items()}
-                time={messageTime(item().createdAt, false)}
-                onPending={props.onPending}
-              />
-              {/* The card's time and its Insert are in the row above it, with the other
-               * replies'. */}
-              <InsertedBlock
-                additions={props.additions}
-                phone={props.phone}
-                taskContext={props.taskContext}
-                textOf={stored}
-                pluginsFor={pluginsFor}
-              />
+              textOf={stored}
+              pluginsFor={pluginsFor}
+              segment={(segment, ordinal) => (
+                <ReasoningPanel
+                  steps={() => segment().steps}
+                  open={() => processOpen()[ordinal()] ?? false}
+                  onOpenChange={(next) =>
+                    processOpen.set({
+                      ...processOpen(),
+                      [ordinal()]: next,
+                    })
+                  }
+                  live={() => lastSegmentId() === segment().id}
+                  status={liveStatus}
+                  stopBusy={() => stopping() && item().status !== "stopping"}
+                  stopDisabled={() => item().status === "stopping"}
+                  onStop={stopRun}
+                  onSendNow={canSendNow() ? sendQueued : undefined}
+                  sendNowBusy={sendingNow}
+                />
+              )}
+            />
+            {/* The whole run, in the panel a task run is read in. Before the
+             * first step there is nothing more to see: kept, so the first step
+             * moves nothing. */}
+            <View
+              style={{
+                ...row,
+                justifyContent: "flex-end",
+                paddingRight: space[8],
+                opacity: stepCount() ? 1 : 0,
+              }}
+            >
+              <View
+                role="button"
+                accessibilityLabel={uiText("processViewMore")}
+                onPress={stepCount() ? () => process.set(true) : undefined}
+                hoverStyle={{ opacity: opacity.muted }}
+                focusVisibleStyle={focusRing(c())}
+                style={{ cursor: stepCount() ? "pointer" : undefined }}
+              >
+                <Label variant="caption" tone="muted">
+                  {uiText("processViewMore")}
+                </Label>
+              </View>
             </View>
-          )}
-        </If>
-        <View
-          testID="reply-actions"
-          style={{
-            ...row,
-            gap: space[4],
-            ...hiddenUntilRevealed(actionsShown()),
-          }}
-        >
+          </If>
           <If
             when={
-              !review() && !active() && answer() && item().status !== "failed"
+              showAnswerHeader() &&
+              ((item().status === "failed" && !review()) ||
+                (!review() && Boolean(answer())))
             }
           >
-            <Button
-              label={uiText("copy")}
-              icon="copy"
-              iconOnly
-              tooltip={uiText("copy")}
-              tone="ghost"
-              size={control.sm}
-              iconSize={icon.sm}
-              labelVariant="caption"
-              labelTone="muted"
-              style={{ gap: space[4], paddingHorizontal: space[4] }}
-              onPress={() =>
-                void host.action(async () => {
-                  const value = answer();
-                  if (!value) return;
-                  await Clipboard.writeText(value);
-                  showToast({ title: uiText("copied") });
-                })
-              }
-            />
+            <View
+              testID="reply-resumed-meta"
+              style={{ ...row, minHeight: control.md, gap: space[8] }}
+            >
+              <If when={!props.captain ? item().agentId : undefined}>
+                {(agentId) => (
+                  <SenderIdentity
+                    agentId={agentId()}
+                    name={replyName}
+                    role={replyRole}
+                    color={nameColor}
+                  />
+                )}
+              </If>
+              <If when={answerHeaderStamp()}>
+                {(text) => (
+                  <Label variant="caption" tone="muted" lines={1}>
+                    {text()}
+                  </Label>
+                )}
+              </If>
+            </View>
+          </If>
+          <If when={activePlan()}>{(plan) => <InlinePlan items={plan()} />}</If>
+          <If when={item().status === "failed" && !review()}>
+            {/* A failed reply says why, as a warning line, with Retry when available; its time is
+             * in the row above, with its name. */}
+            <View style={{ gap: space[8], paddingHorizontal: space[2] }}>
+              <WarningLine text={failure()} />
+              <If when={props.onRetry}>
+                <View style={row}>
+                  <Button
+                    label={uiText("retry")}
+                    icon="refresh"
+                    size={control.sm}
+                    iconSize={icon.sm}
+                    labelVariant="caption"
+                    style={{ gap: space[4], paddingHorizontal: space[8] }}
+                    onPress={() => props.onRetry?.()}
+                  />
+                </View>
+              </If>
+            </View>
+          </If>
+          <If
+            when={review()}
+            else={
+              <If when={answer()}>
+                {(text) => (
+                  <View
+                    testID="reply-answer"
+                    ref={(node) => {
+                      reply = node;
+                    }}
+                    onLayout={(event) => {
+                      if (
+                        active() &&
+                        event.bounds.size.height > minAnswerHeight()
+                      )
+                        minAnswerHeight.set(event.bounds.size.height);
+                    }}
+                    style={{
+                      paddingHorizontal: space[2],
+                      minHeight:
+                        active() && minAnswerHeight() > 0
+                          ? minAnswerHeight()
+                          : undefined,
+                    }}
+                  >
+                    <If when={report()}>
+                      {(header) => (
+                        <View
+                          role="link"
+                          accessibilityLabel={header().title}
+                          onPress={() => openReport(header().number)}
+                          focusVisibleStyle={focusRing(c())}
+                          hoverStyle={{ backgroundColor: c().selectedSoft }}
+                          style={{
+                            cursor: "pointer",
+                            alignSelf: "flex-start",
+                            maxWidth: "100%",
+                          }}
+                        >
+                          <Label tone="blue" weight={weight.medium}>
+                            {header().title}
+                          </Label>
+                        </View>
+                      )}
+                    </If>
+                    <chatText.View
+                      text={{
+                        text: report()?.body ?? text(),
+                        mentions: mentionRefs(),
+                      }}
+                      plugins={pluginsFor(item())}
+                      streaming={active()}
+                      label={uiText("replyOf", {
+                        name: accessibleReplyName(),
+                      })}
+                      onSelectionChange={(event) =>
+                        props.onSelectionChange?.(event, reply)
+                      }
+                    />
+                    <If when={active()}>
+                      <StreamingCaret />
+                    </If>
+                  </View>
+                )}
+              </If>
+            }
+          >
+            {(items) => (
+              <View style={{ gap: space[4] }}>
+                <CaptainReview
+                  items={items()}
+                  time={messageTime(item().createdAt, false)}
+                  onPending={props.onPending}
+                />
+                {/* The card's time and its Insert are in the row above it, with the other
+                 * replies'. */}
+                <InsertedBlock
+                  additions={props.additions}
+                  phone={props.phone}
+                  taskContext={props.taskContext}
+                  textOf={stored}
+                  pluginsFor={pluginsFor}
+                />
+              </View>
+            )}
+          </If>
+          <View
+            testID="reply-actions"
+            style={{
+              ...row,
+              gap: space[4],
+              ...hiddenUntilRevealed(actionsShown()),
+            }}
+          >
             <If
               when={
-                !props.readOnly &&
-                item().author === "agent" &&
-                item().status === "done" &&
-                Boolean(answer()?.trim()) &&
-                host.can("artifacts.createFromMessage")
+                !review() && !active() && answer() && item().status !== "failed"
               }
             >
               <Button
-                label={uiText("artifactSaveMessage")}
-                icon="artifact"
+                label={uiText("copy")}
+                icon="copy"
                 iconOnly
-                iconTestID={`save-message-artifact-${item().id}`}
-                tooltip={uiText("artifactSaveMessage")}
+                tooltip={uiText("copy")}
                 tone="ghost"
                 size={control.sm}
                 iconSize={icon.sm}
+                labelVariant="caption"
                 labelTone="muted"
-                busy={savingMessageArtifact()}
-                disabled={savingMessageArtifact()}
-                onPress={() => void saveReplyAsArtifact()}
+                style={{ gap: space[4], paddingHorizontal: space[4] }}
+                onPress={() =>
+                  void host.action(async () => {
+                    const value = answer();
+                    if (!value) return;
+                    await Clipboard.writeText(value);
+                    showToast({ title: uiText("copied") });
+                  })
+                }
               />
-            </If>
-            <If when={Boolean(props.onOpenFileInCenter)}>
-              {() => {
-                const refs = () =>
-                  replyFileReferences(report()?.body ?? answer() ?? "");
-                const singleRef = () => {
-                  const list = refs();
-                  return list.length === 1 ? list[0] : undefined;
-                };
-                return (
-                  <>
-                    <If when={singleRef()}>
-                      {(ref) => (
-                        <Button
-                          label={uiText("centerOpenFileInTab", {
-                            path: ref().path,
-                          })}
-                          tooltip={uiText("centerOpenFileInTab", {
-                            path: ref().path,
-                          })}
-                          icon="external"
-                          iconOnly
-                          tone="ghost"
-                          size={control.sm}
-                          iconSize={icon.sm}
-                          labelTone="muted"
-                          onPress={() => props.onOpenFileInCenter?.(ref())}
-                        />
-                      )}
-                    </If>
-                    <If when={refs().length > 1}>
-                      <ActionMenu
-                        label={uiText("centerOpenInTab")}
+              <If
+                when={
+                  !props.readOnly &&
+                  item().author === "agent" &&
+                  item().status === "done" &&
+                  Boolean(answer()?.trim()) &&
+                  host.can("artifacts.createFromMessage")
+                }
+              >
+                <Button
+                  label={uiText("artifactSaveMessage")}
+                  icon="artifact"
+                  iconOnly
+                  iconTestID={`save-message-artifact-${item().id}`}
+                  tooltip={uiText("artifactSaveMessage")}
+                  tone="ghost"
+                  size={control.sm}
+                  iconSize={icon.sm}
+                  labelTone="muted"
+                  busy={savingMessageArtifact()}
+                  disabled={savingMessageArtifact()}
+                  onPress={() => void saveReplyAsArtifact()}
+                />
+              </If>
+              <If when={Boolean(props.onOpenFileInCenter)}>
+                <>
+                  <If when={singleOpenableFileRef()}>
+                    {(ref) => (
+                      <Button
+                        label={uiText("centerOpenFileInTab", {
+                          path: ref().path,
+                        })}
+                        tooltip={uiText("centerOpenFileInTab", {
+                          path: ref().path,
+                        })}
                         icon="external"
+                        iconOnly
+                        tone="ghost"
+                        size={control.sm}
                         iconSize={icon.sm}
-                        triggerStyle={{
-                          height: control.sm,
-                          minWidth: control.sm,
-                          paddingHorizontal: space[4],
-                        }}
+                        labelTone="muted"
+                        onPress={() => props.onOpenFileInCenter?.(ref())}
+                      />
+                    )}
+                  </If>
+                  <If when={openableFileRefs().length > 1}>
+                    <ActionMenu
+                      label={uiText("centerOpenInTab")}
+                      icon="external"
+                      iconSize={icon.sm}
+                      triggerStyle={{
+                        height: control.sm,
+                        minWidth: control.sm,
+                        paddingHorizontal: space[4],
+                      }}
+                    >
+                      <Each
+                        of={openableFileRefs()}
+                        key={(ref) => `${ref.path}:${ref.line ?? ""}`}
                       >
-                        <Each
-                          of={refs()}
-                          key={(ref) => `${ref.path}:${ref.line ?? ""}`}
-                        >
-                          {(ref) => (
-                            <ActionItem
-                              label={
-                                ref().line !== undefined
-                                  ? `${ref().path}:${ref().line}`
-                                  : ref().path
-                              }
-                              onSelect={() => props.onOpenFileInCenter?.(ref())}
-                            />
-                          )}
-                        </Each>
-                      </ActionMenu>
-                    </If>
-                  </>
-                );
-              }}
+                        {(ref) => (
+                          <ActionItem
+                            label={
+                              ref().line !== undefined
+                                ? `${ref().path}:${ref().line}`
+                                : ref().path
+                            }
+                            onSelect={() => props.onOpenFileInCenter?.(ref())}
+                          />
+                        )}
+                      </Each>
+                    </ActionMenu>
+                  </If>
+                </>
+              </If>
             </If>
-          </If>
-          <If
-            when={(() => {
-              if (props.readOnly || props.captain || props.taskContext?.isTask)
-                return undefined;
-              if (
-                item().author !== "agent" ||
-                item().status !== "done" ||
-                !item().data.forkAnchor ||
-                !host.can("sessions.fork")
-              )
-                return undefined;
-              const session = memberSession();
-              if (!session || item().data.forkSession !== session)
-                return undefined;
-              const chat = host.conversation(item().conversationId);
-              const info = host.section<ConversationInfo>(
-                `conversations.${item().conversationId}`,
-                "info",
-              );
-              if (info?.archived ?? chat?.archived) return undefined;
-              const leaderId = host.section<GlobalLeaderView | null>(
-                "conversations",
-                "globalLeader",
-              )?.conversationId;
-              if (leaderId && leaderId === item().conversationId)
-                return undefined;
-              return {
-                session,
-                workspaceTask: info?.workspaceTask ?? chat?.workspaceTask,
-                title:
-                  info?.name ??
-                  chat?.name ??
-                  host.agentDisplay(item().agentId)?.name ??
-                  uiText("agent"),
-              };
-            })()}
-          >
-            {(forkInfo) => (
-              <ForkReply
-                session={forkInfo().session}
-                messageId={item().id}
-                title={forkInfo().title}
-                workspaceTask={forkInfo().workspaceTask}
-                agentId={item().agentId}
-                phone={props.phone}
-                busy={props.members.some(
-                  (m) =>
-                    m.sessionId === forkInfo().session && activeReply(m.status),
-                )}
-              />
-            )}
-          </If>
-        </View>
-        <If when={item().status === "stopped"}>
-          <Label variant="small" tone="muted">
-            {uiText("replyStopped")}
-          </Label>
-        </If>
-        <Each of={widgets()} key={(widget) => widget.id}>
-          {(widget) => (
-            <Widget
-              value={widget()}
-              conversationId={item().conversationId}
-              messageId={item().id}
-              onDraft={props.onWidgetDraft}
-              onOpenArtifact={props.onOpenArtifact}
-            />
-          )}
-        </Each>
-        <Each
-          of={streamingArtifacts()}
-          key={(entry) => `stream:${entry.artifactId}:${entry.version}`}
-        >
-          {(entry) => <ArtifactCard artifact={entry()} streaming />}
-        </Each>
-        <Each
-          of={artifacts()}
-          key={(entry) => `${entry.artifactId}:${entry.version}`}
-        >
-          {(entry) => (
-            <ArtifactCard
-              artifact={entry()}
-              deleted={isArtifactDeleted(entry().artifactId)}
-              onOpen={props.onOpenArtifact}
-            />
-          )}
-        </Each>
-        <If when={asked()}>
-          {(ask) => (
-            <Each of={[ask()]} key={(request) => request.requestId}>
-              {(request) => (
-                <AskCard
-                  ask={request()}
-                  conversationId={item().conversationId}
+            <If
+              when={(() => {
+                if (
+                  props.readOnly ||
+                  props.captain ||
+                  props.taskContext?.isTask
+                )
+                  return undefined;
+                if (
+                  item().author !== "agent" ||
+                  item().status !== "done" ||
+                  !item().data.forkAnchor ||
+                  !host.can("sessions.fork")
+                )
+                  return undefined;
+                const session = memberSession();
+                if (!session || item().data.forkSession !== session)
+                  return undefined;
+                const chat = host.conversation(item().conversationId);
+                const info = host.section<ConversationInfo>(
+                  `conversations.${item().conversationId}`,
+                  "info",
+                );
+                if (info?.archived ?? chat?.archived) return undefined;
+                const leaderId = host.section<GlobalLeaderView | null>(
+                  "conversations",
+                  "globalLeader",
+                )?.conversationId;
+                if (leaderId && leaderId === item().conversationId)
+                  return undefined;
+                return {
+                  session,
+                  workspaceTask: info?.workspaceTask ?? chat?.workspaceTask,
+                  title:
+                    info?.name ??
+                    chat?.name ??
+                    host.agentDisplay(item().agentId)?.name ??
+                    uiText("agent"),
+                };
+              })()}
+            >
+              {(forkInfo) => (
+                <ForkReply
+                  session={forkInfo().session}
                   messageId={item().id}
+                  title={forkInfo().title}
+                  workspaceTask={forkInfo().workspaceTask}
                   agentId={item().agentId}
+                  phone={props.phone}
+                  busy={props.members.some(
+                    (m) =>
+                      m.sessionId === forkInfo().session &&
+                      activeReply(m.status),
+                  )}
                 />
               )}
-            </Each>
-          )}
+            </If>
+          </View>
+          <If when={item().status === "stopped"}>
+            <Label variant="small" tone="muted">
+              {uiText("replyStopped")}
+            </Label>
+          </If>
+          <Each of={widgets()} key={(widget) => widget.id}>
+            {(widget) => (
+              <Widget
+                value={widget()}
+                conversationId={item().conversationId}
+                messageId={item().id}
+                onDraft={props.onWidgetDraft}
+                onOpenArtifact={props.onOpenArtifact}
+              />
+            )}
+          </Each>
+          <Each
+            of={streamingArtifacts()}
+            key={(entry) => `stream:${entry.artifactId}:${entry.version}`}
+          >
+            {(entry) => <ArtifactCard artifact={entry()} streaming />}
+          </Each>
+          <Each
+            of={artifacts()}
+            key={(entry) => `${entry.artifactId}:${entry.version}`}
+          >
+            {(entry) => (
+              <ArtifactCard
+                artifact={entry()}
+                deleted={isArtifactDeleted(entry().artifactId)}
+                onOpen={props.onOpenArtifact}
+              />
+            )}
+          </Each>
+          <If when={asked()}>
+            {(ask) => (
+              <Each of={[ask()]} key={(request) => request.requestId}>
+                {(request) => (
+                  <AskCard
+                    ask={request()}
+                    conversationId={item().conversationId}
+                    messageId={item().id}
+                    agentId={item().agentId}
+                  />
+                )}
+              </Each>
+            )}
+          </If>
+          <If when={question()}>{(entry) => <Question item={entry()} />}</If>
+          <If when={!review()}>
+            <InsertedBlock
+              additions={props.additions}
+              phone={props.phone}
+              taskContext={props.taskContext}
+              textOf={stored}
+              pluginsFor={pluginsFor}
+            />
+          </If>
         </If>
-        <If when={question()}>{(entry) => <Question item={entry()} />}</If>
-        <If when={!review()}>
-          <InsertedBlock
-            additions={props.additions}
+        <If when={process()}>
+          <RunPanel
+            title={uiText("processOf", {
+              name: accessibleReplyName(),
+            })}
             phone={props.phone}
-            taskContext={props.taskContext}
-            textOf={stored}
-            pluginsFor={pluginsFor}
-          />
-        </If>
-      </If>
-      <If when={process()}>
-        <RunPanel
-          title={uiText("processOf", {
-            name: accessibleReplyName(),
-          })}
-          phone={props.phone}
-          onClose={() => process.set(false)}
-        >
-          <MemberRun
-            session={memberSession()}
-            agentId={item().agentId ?? ""}
-            phone={props.phone}
-            reply={detail.reply()}
-            inserts={inserts()}
-            taskContext={props.taskContext}
             onClose={() => process.set(false)}
-          />
-        </RunPanel>
-      </If>
-    </View>
+          >
+            <MemberRun
+              session={memberSession()}
+              agentId={item().agentId ?? ""}
+              phone={props.phone}
+              reply={detail.reply()}
+              inserts={inserts()}
+              taskContext={props.taskContext}
+              onClose={() => process.set(false)}
+            />
+          </RunPanel>
+        </If>
+      </View>
+    </MessageTextActions.Provider>
   );
 }

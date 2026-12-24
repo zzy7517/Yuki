@@ -5,7 +5,6 @@ import { expect, test } from "nsh/test";
 import { selectedText } from "../src/components/editor/selected-text";
 import { readSelectionFrom } from "../src/components/editor/text-system";
 import {
-  lineEnds,
   standIn,
   swapInline,
   viewDocument,
@@ -33,8 +32,7 @@ const reply: ShownText = {
 function quoted(selected: string, text: ShownText = reply) {
   const { markdown, stands } = viewSource(text);
   const document = viewDocument(
-    TextView.parse(markdown, { html: false }, [
-      lineEnds,
+    TextView.parse(markdown, { html: false, preserveLineBreaks: true }, [
       standIn(DOC_NODES.mention),
     ]),
     stands,
@@ -126,8 +124,7 @@ test("readSelectionFrom uses the rendered document so stripped images do not lea
   };
   const { markdown, stands } = viewSource(pasteShown);
   const preUnfold = viewDocument(
-    TextView.parse(markdown, { html: false }, [
-      lineEnds,
+    TextView.parse(markdown, { html: false, preserveLineBreaks: true }, [
       standIn(DOC_NODES.paste),
     ]),
     stands,

@@ -20,9 +20,8 @@ import {
 // - each inline block (a mention, a folded paste, a file) stands in the Markdown as a mark of its
 //   kind and one character for which one it is; the plugin that draws it reads that back with a
 //   `pattern` extension (`standIn`), and gets the block's attributes in its custom node;
-// - each line of a paragraph is a line (the editor makes it a paragraph of its own; CommonMark
-//   would join the lines with a space): the end of such a line carries a mark the view turns into
-//   a line break.
+// - single line breaks in paragraphs are preserved natively by nsh `TextView`'s
+//   `preserveLineBreaks: true` option, keeping multi-line replies on the direct incremental path.
 // Where the parser reads text as code (a code block, inline code, a link's address), whatever
 // stands in is put back as its text.
 
@@ -51,16 +50,7 @@ function markOf(kind: string): string {
   return mark;
 }
 
-/** The end of a line of a paragraph. */
-const LINE_END = String.fromCodePoint(KIND_BASE);
-const LINE_END_NODE = "etaLineEnd";
 const TOKENS = `[${String.fromCharCode(TOKEN_BASE)}-${String.fromCharCode(TOKEN_END)}]`;
-
-/** What the view always reads: the ends of lines. */
-export const lineEnds: MarkdownExtension = {
-  name: LINE_END_NODE,
-  pattern: LINE_END,
-};
 
 const standIns = new WeakSet<MarkdownExtension>();
 
@@ -80,81 +70,28 @@ export function neededExtensions(
 ): MarkdownExtension[] {
   return extensions.filter(
     (extension) =>
-      extension !== lineEnds &&
-      (!standIns.has(extension) ||
-        stands.some((stand) => stand.type === extension.name)),
+      !standIns.has(extension) ||
+      stands.some((stand) => stand.type === extension.name),
   );
 }
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-/** What a text as written would need changed: a line after a line, or a private use character. */
-const PLAIN_NOT = /[^\n]\n[^\n]|[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]/u;
-const STARTS_BLOCK = /^ {0,3}(?:[-*+] |1[.)] |#{1,6}(?: |$))/;
-const HEADING = /^ {0,3}#{1,6}(?: |$)/;
-/** Lines a mark at the end would change: rules and setext underlines, table rows, link
- * definitions, an alert's `[!NOTE]`, and lines that already end in a break. */
-const KEEP = [
-  /^ {0,3}([-*_])( *\1){2,} *$/,
-  /^ {0,3}(=+|-+) *$/,
-  /\|/,
-  /^ {0,3}\[[^\]]+\]:/,
-  /^ {0,3}(?:> ?)+\[![A-Z]+\] *$/i,
-  /(\\| {2})$/,
-];
-const TOKEN = new RegExp(TOKENS, "g");
+/** Private-use code points that could collide with stand-in tokens. */
+const PRIVATE_USE = /[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]/u;
 
 const standAt = (token: string | undefined, stands: readonly Stand[]) =>
   token ? stands[token.charCodeAt(0) - TOKEN_BASE] : undefined;
-
-/** Marks the end of each line that has a line of text after it, outside code fences. A line is
- * looked at as written: what `markdownSource` kept as its own text (a table's rows, an image) is
- * read through. */
-function markLineEnds(source: string, stands: readonly Stand[]): string {
-  const lines = source.split("\n");
-  const written = (line: string) =>
-    line.replace(TOKEN, (token) => {
-      const stand = standAt(token, stands);
-      return stand?.type === DOC_NODES.text ? (stand.text ?? "") : token;
-    });
-  let fence: string | undefined;
-  for (let at = 0; at < lines.length - 1; at++) {
-    const line = written(lines[at]!);
-    const opened = FENCE.exec(line)?.[1];
-    if (fence) {
-      if (
-        opened?.[0] === fence[0] &&
-        opened.length >= fence.length &&
-        !line.trim().slice(opened.length).trim()
-      )
-        fence = undefined;
-      continue;
-    }
-    if (opened) {
-      fence = opened;
-      continue;
-    }
-    const next = written(lines[at + 1]!);
-    if (!line.trim() || !next.trim() || FENCE.test(next)) continue;
-    // The next line starts a block of its own (an item, a heading), or this one is a
-    // heading: there is no line of a paragraph to keep.
-    if (STARTS_BLOCK.test(next) || HEADING.test(line)) continue;
-    if (KEEP.some((rule) => rule.test(line))) continue;
-    lines[at] += LINE_END;
-  }
-  return lines.join("\n");
-}
 
 /** `text` as the Markdown the view reads, and what its blocks stand for. */
 export function viewSource(text: ShownText): {
   markdown: string;
   stands: Stand[];
 } {
-  // Most texts have nothing to stand in for and one line to a paragraph: they are as written.
+  // Most texts have nothing to stand in for: pass raw Markdown straight through to nsh TextView.
   if (
     !text.files?.length &&
     !text.blocks?.length &&
     !(text.mentions?.length && text.text.includes("@")) &&
-    !PLAIN_NOT.test(text.text)
+    !PRIVATE_USE.test(text.text)
   )
     return { markdown: text.text, stands: [] };
   const { source, stands } = markdownSource(text);
@@ -165,7 +102,7 @@ export function viewSource(text: ShownText): {
     tokens.push(String.fromCharCode(TOKEN_BASE + stands.length - 1));
   }
   let markdown = "";
-  for (const char of markLineEnds(source, stands) +
+  for (const char of source +
     (tokens.length ? `\n\n${tokens.join(" ")}` : "")) {
     const code = char.charCodeAt(0);
     const stand =
@@ -179,13 +116,12 @@ export function viewSource(text: ShownText): {
   return { markdown, stands };
 }
 
-/** Text where only text goes: blocks as their text, line ends gone. */
+/** Text where only text goes: blocks as their text. */
 function plain(text: string, stands: readonly Stand[]): string {
   let out = "";
   const chars = [...text];
   for (let at = 0; at < chars.length; at++) {
     const char = chars[at]!;
-    if (char === LINE_END) continue;
     if ((char.codePointAt(0) ?? 0) > KIND_BASE) {
       const stand = standAt(chars[at + 1], stands);
       if (stand) {
@@ -202,29 +138,19 @@ function plain(text: string, stands: readonly Stand[]): string {
   return out;
 }
 
-const isBreak = (node: TextViewInline | undefined) => node?.type === "break";
-
 function inline(
   nodes: readonly TextViewInline[],
   stands: readonly Stand[],
 ): TextViewInline[] {
   const out: TextViewInline[] = [];
-  let afterBreak = false;
   for (const node of nodes) {
     let next: TextViewInline | undefined;
     switch (node.type) {
       case "custom":
-        if (node.name === LINE_END_NODE) {
-          out.push({ type: "break" });
-          afterBreak = true;
-          continue;
-        }
         next = custom(node, stands);
         break;
       case "text": {
-        let text = plain(node.text, stands);
-        // The line's own end, which CommonMark reads as a space.
-        if (afterBreak) text = text.replace(/^[ \t\n]+/, "");
+        const text = plain(node.text, stands);
         next = text ? { type: "text", text } : undefined;
         break;
       }
@@ -251,26 +177,21 @@ function inline(
       default:
         next = node;
     }
-    afterBreak = false;
     if (next) out.push(next);
   }
-  // A line end at the end of a block (the next line was a block of its own) breaks nothing.
-  while (isBreak(out.at(-1))) out.pop();
-  while (isBreak(out[0])) out.shift();
   return out;
 }
 
-/** Where the parser could read a block's stand-in as code, or a line end matters: the view
- * cannot read such Markdown itself (`viewDocument` puts them right). */
+/** Where the parser could read a block's stand-in as code: the view cannot read such Markdown
+ * itself (`viewDocument` puts them right). */
 const CODE_LIKE = /`|~~~|\]\(|<|(?:^|\n)(?: {4}|\t)/;
 
 /** Whether the view can read `markdown` itself, its blocks' custom nodes taken back one by one
- * as they are drawn (`standNode`): no line of a paragraph to keep, no block where code is. */
+ * as they are drawn (`standNode`): no block where code is. */
 export function readsDirectly(markdown: string, stands: readonly Stand[]) {
   return (
-    !markdown.includes(LINE_END) &&
-    (!stands.some((stand) => stand.type !== DOC_NODES.text) ||
-      !CODE_LIKE.test(markdown))
+    !stands.some((stand) => stand.type !== DOC_NODES.text) ||
+    !CODE_LIKE.test(markdown)
   );
 }
 
