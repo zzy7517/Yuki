@@ -128,6 +128,33 @@ describe("OpenUI Lang core", () => {
     ).toBe(true);
   });
 
+  it("prevents exponential diamond DAG blowup, deep parser nesting overflow, and runaway element counts", () => {
+    // 25-level diamond DAG would produce 2^25 (~33M) elements without binding memoization.
+    const diamondLines = ['n0 = Text("leaf")'];
+    for (let i = 1; i <= 25; i += 1) {
+      diamondLines.push(
+        `n${String(i)} = Stack([n${String(i - 1)}, n${String(i - 1)}])`,
+      );
+    }
+    diamondLines.push('root = Walkthrough("Diamond", null, [n25])');
+    const started = Date.now();
+    const diamondRes = evaluateOpenUiProgram(
+      parseOpenUiLang(diamondLines.join("\n")),
+      YUKI_OPENUI_LIBRARY,
+    );
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(diamondRes.root?.type).toBe("Walkthrough");
+    expect(diamondRes.elementCount).toBeLessThanOrEqual(30);
+
+    // Pathological nesting must never blow the JS call stack.
+    const nested = `root = Text(${"(".repeat(80)}"ok"${")".repeat(80)})`;
+    const nestedRes = evaluateOpenUiProgram(
+      parseOpenUiLang(nested),
+      YUKI_OPENUI_LIBRARY,
+    );
+    expect(nestedRes.diagnostics.some((d) => d.code === "limit")).toBe(true);
+  });
+
   it("generates prompt instructions directly from library specs and guards render_ui tool names", () => {
     const prompt = generateOpenUiPrompt(YUKI_OPENUI_LIBRARY);
     expect(prompt).toContain("DiffHunk(");

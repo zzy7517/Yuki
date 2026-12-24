@@ -31,7 +31,10 @@ export {
   type OpenUiDiffAnnotation,
   type OpenUiDiffRow,
 } from "./generative-ui/model";
-export { OpenUiView } from "./generative-ui/openui-renderer";
+export {
+  OpenUiView,
+  sanitizeWorkspacePath,
+} from "./generative-ui/openui-renderer";
 export { ReviewFindingCard } from "./review-finding-card";
 export {
   PluginActionSlot,

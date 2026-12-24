@@ -4,7 +4,11 @@ import {
   evaluateOpenUiProgram,
   parseOpenUiLang,
 } from "@yuki/client-contracts";
-import { WIDGET_GUIDE_TOPICS, widgetGuideFor } from "./guide";
+import {
+  WIDGET_GUIDE_TOPICS,
+  isWidgetGuideTopic,
+  widgetGuideFor,
+} from "./guide";
 
 /** Matches `apps/client/src/pages/chat/widgets/widget.tsx` (`MAX_CODE`). */
 export const MAX_WIDGET_CODE_CHARS = 60_000;
@@ -69,15 +73,17 @@ export function buildGenerativeUiTools(deps?: {
     },
     handler(input) {
       const inactive = assertActive();
-      if (inactive) return inactive;
+      if (inactive !== undefined) {
+        return inactive;
+      }
 
       const title = stringArg(input, "title")?.trim();
-      if (!title) {
+      if (title === undefined || title === "") {
         return failure("`title` must be a non-empty string.");
       }
 
       const code = stringArg(input, "code");
-      if (!code || !code.trim()) {
+      if (code === undefined || code.trim() === "") {
         return failure("`code` must be a non-empty OpenUI Lang program.");
       }
       if (code.length > MAX_WIDGET_CODE_CHARS) {
@@ -138,15 +144,17 @@ export function buildGenerativeUiTools(deps?: {
     },
     handler(input) {
       const inactive = assertActive();
-      if (inactive) return inactive;
+      if (inactive !== undefined) {
+        return inactive;
+      }
 
       const title = stringArg(input, "title")?.trim();
-      if (!title) {
+      if (title === undefined || title === "") {
         return failure("`title` must be a non-empty string.");
       }
 
       const code = stringArg(input, "widget_code");
-      if (!code || !code.trim()) {
+      if (code === undefined || code.trim() === "") {
         return failure("`widget_code` must be a non-empty HTML/SVG string.");
       }
       if (code.length > MAX_WIDGET_CODE_CHARS) {
@@ -177,14 +185,15 @@ export function buildGenerativeUiTools(deps?: {
     },
     handler(input) {
       const inactive = assertActive();
-      if (inactive) return inactive;
+      if (inactive !== undefined) {
+        return inactive;
+      }
 
       const rawTopic = stringArg(input, "topic")?.trim();
       if (
-        rawTopic &&
-        !(WIDGET_GUIDE_TOPICS as readonly string[]).includes(
-          rawTopic.toLowerCase(),
-        )
+        rawTopic !== undefined &&
+        rawTopic !== "" &&
+        !isWidgetGuideTopic(rawTopic.toLowerCase())
       ) {
         return failure(
           `Unknown widget guide topic "${rawTopic}". Choose one of: ${WIDGET_GUIDE_TOPICS.join(", ")}.`,

@@ -2,6 +2,10 @@
  * Zero-dependency OpenUI Lang 1.0/1.1 streaming parser, reactive evaluator,
  * and Yuki ADE component catalog shared between Host validation/prompting
  * and Client native `nsh` rendering.
+ *
+ * Hard safety bounds (no stack overflow, no exponential DAG blowup):
+ * - `MAX_TOKENS`, `MAX_STATEMENTS`, `MAX_PARSE_DEPTH`, `MAX_EVAL_DEPTH`, `MAX_ELEMENTS`
+ * - Per-pass binding memoization turns diamond DAG references into O(N).
  */
 
 /* ------------------------------------------------------------------ Types */
@@ -36,7 +40,8 @@ export interface OpenUiDiagnostic {
     | "unknown-component"
     | "missing-prop"
     | "no-root"
-    | "cycle";
+    | "cycle"
+    | "limit";
   readonly message: string;
 }
 
@@ -63,6 +68,14 @@ export type OpenUiValue =
   | OpenUiElement
   | readonly OpenUiValue[]
   | { readonly [key: string]: OpenUiValue };
+
+/* ----------------------------------------------------------------- Bounds */
+
+export const MAX_OPENUI_TOKENS = 20_000;
+export const MAX_OPENUI_STATEMENTS = 500;
+export const MAX_OPENUI_PARSE_DEPTH = 48;
+export const MAX_OPENUI_EVAL_DEPTH = 32;
+export const MAX_OPENUI_ELEMENTS = 400;
 
 /* ------------------------------------------------------------ AST & Lexer */
 
@@ -175,14 +188,19 @@ export interface OpenUiEvalResult {
   readonly elementCount: number;
 }
 
-const STATEMENT_START = /^(?:\$?[a-zA-Z_][a-zA-Z0-9_]*)\s*=/;
+const STATEMENT_START = /^(?:\$?[a-zA-Z_][a-zA-Z0-9_]*)\s*=/u;
+const HEX_FOUR = /^[0-9a-fA-F]{4}$/u;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /**
  * Prepare raw model output: strip `]]>openui:` wrappers, extract fenced
  * OpenUI blocks if present, and strip `//` / `#` comments outside strings.
  */
 export function extractOpenUiSource(raw: string): string {
-  const normalized = raw.replace(/\r\n?/g, "\n");
+  const normalized = raw.replaceAll(/\r\n?/gu, "\n");
   const lines = normalized
     .split("\n")
     .filter((line) => !line.startsWith("]]>openui:"));
@@ -198,13 +216,12 @@ export function extractOpenUiSource(raw: string): string {
     if (trimmed.startsWith("```")) {
       const rest = trimmed.slice(3);
       if (!inFence && rest.includes("```")) {
-        // Inline triple-backtick code on one line; not a fence.
         outsideLines.push(line);
         continue;
       }
       if (!inFence) {
         inFence = true;
-        const firstSpace = rest.search(/\s/);
+        const firstSpace = rest.search(/\s/u);
         const tag = (firstSpace === -1 ? rest : rest.slice(0, firstSpace))
           .trim()
           .toLowerCase();
@@ -212,7 +229,9 @@ export function extractOpenUiSource(raw: string): string {
         currentBlock = [];
         const inlineCode =
           firstSpace === -1 ? "" : rest.slice(firstSpace).trim();
-        if (!skipFence && inlineCode !== "") currentBlock.push(inlineCode);
+        if (!skipFence && inlineCode !== "") {
+          currentBlock.push(inlineCode);
+        }
       } else {
         if (!skipFence && currentBlock.length > 0) {
           fencedBlocks.push(currentBlock.join("\n"));
@@ -224,7 +243,9 @@ export function extractOpenUiSource(raw: string): string {
       continue;
     }
     if (inFence) {
-      if (!skipFence) currentBlock.push(line);
+      if (!skipFence) {
+        currentBlock.push(line);
+      }
     } else {
       outsideLines.push(line);
     }
@@ -233,19 +254,18 @@ export function extractOpenUiSource(raw: string): string {
     fencedBlocks.push(currentBlock.join("\n"));
   }
 
-  const firstStatement = (text: string): boolean =>
+  const hasStatement = (text: string): boolean =>
     text.split("\n").some((line) => {
       const t = line.trim();
-      if (t === "" || t.startsWith("//") || t.startsWith("#")) return false;
+      if (t === "" || t.startsWith("//") || t.startsWith("#")) {
+        return false;
+      }
       return STATEMENT_START.test(t);
     });
 
-  let picked: string;
-  if (fencedBlocks.some(firstStatement)) {
-    picked = fencedBlocks.filter(firstStatement).join("\n");
-  } else {
-    picked = outsideLines.join("\n");
-  }
+  const picked = fencedBlocks.some(hasStatement)
+    ? fencedBlocks.filter(hasStatement).join("\n")
+    : outsideLines.join("\n");
 
   return stripComments(picked);
 }
@@ -264,7 +284,9 @@ function stripComments(source: string): string {
         i += 2;
         continue;
       }
-      if (ch === quote) quote = null;
+      if (ch === quote) {
+        quote = null;
+      }
       i += 1;
       continue;
     }
@@ -275,7 +297,9 @@ function stripComments(source: string): string {
       continue;
     }
     if ((ch === "/" && next === "/") || ch === "#") {
-      while (i < source.length && source[i] !== "\n") i += 1;
+      while (i < source.length && source[i] !== "\n") {
+        i += 1;
+      }
       continue;
     }
     out += ch;
@@ -296,14 +320,17 @@ function isDigit(ch: string): boolean {
   return ch >= "0" && ch <= "9";
 }
 
-function tokenize(source: string): Token[] {
+function tokenize(source: string): { tokens: Token[]; truncated: boolean } {
   const tokens: Token[] = [];
   let i = 0;
   let line = 1;
+  let truncated = false;
 
   const prevIsValue = (): boolean => {
     const prev = tokens[tokens.length - 1];
-    if (!prev) return false;
+    if (!prev) {
+      return false;
+    }
     if (
       prev.kind === "ident" ||
       prev.kind === "state" ||
@@ -316,6 +343,10 @@ function tokenize(source: string): Token[] {
   };
 
   while (i < source.length) {
+    if (tokens.length >= MAX_OPENUI_TOKENS) {
+      truncated = true;
+      break;
+    }
     const ch = source[i] ?? "";
     if (ch === " " || ch === "\t" || ch === "\r") {
       i += 1;
@@ -341,15 +372,20 @@ function tokenize(source: string): Token[] {
             i += 1;
             break;
           }
-          if (esc === "n") val += "\n";
-          else if (esc === "t") val += "\t";
-          else if (esc === "r") val += "\r";
-          else if (esc === quote) val += quote;
-          else if (esc === "\\") val += "\\";
-          else if (quote === '"' && esc === "u" && i + 5 < source.length) {
+          if (esc === "n") {
+            val += "\n";
+          } else if (esc === "t") {
+            val += "\t";
+          } else if (esc === "r") {
+            val += "\r";
+          } else if (esc === quote) {
+            val += quote;
+          } else if (esc === "\\") {
+            val += "\\";
+          } else if (quote === '"' && esc === "u" && i + 5 < source.length) {
             const hex = source.slice(i + 2, i + 6);
-            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-              val += String.fromCharCode(Number.parseInt(hex, 16));
+            if (HEX_FOUR.test(hex)) {
+              val += String.fromCodePoint(Number.parseInt(hex, 16));
               i += 6;
               continue;
             }
@@ -365,7 +401,9 @@ function tokenize(source: string): Token[] {
           i += 1;
           break;
         }
-        if (c === "\n") line += 1;
+        if (c === "\n") {
+          line += 1;
+        }
         val += c;
         i += 1;
       }
@@ -380,16 +418,26 @@ function tokenize(source: string): Token[] {
     const next = source[i + 1] ?? "";
     if (isDigit(ch) || (ch === "-" && isDigit(next) && !prevIsValue())) {
       const start = i;
-      if (ch === "-") i += 1;
-      while (i < source.length && isDigit(source[i] ?? "")) i += 1;
+      if (ch === "-") {
+        i += 1;
+      }
+      while (i < source.length && isDigit(source[i] ?? "")) {
+        i += 1;
+      }
       if (source[i] === "." && isDigit(source[i + 1] ?? "")) {
         i += 1;
-        while (i < source.length && isDigit(source[i] ?? "")) i += 1;
+        while (i < source.length && isDigit(source[i] ?? "")) {
+          i += 1;
+        }
       }
       if (source[i] === "e" || source[i] === "E") {
         i += 1;
-        if (source[i] === "+" || source[i] === "-") i += 1;
-        while (i < source.length && isDigit(source[i] ?? "")) i += 1;
+        if (source[i] === "+" || source[i] === "-") {
+          i += 1;
+        }
+        while (i < source.length && isDigit(source[i] ?? "")) {
+          i += 1;
+        }
       }
       tokens.push({ kind: "number", value: source.slice(start, i), line });
       continue;
@@ -397,7 +445,9 @@ function tokenize(source: string): Token[] {
     if ((ch === "$" || ch === "@") && isIdentStart(next)) {
       const start = i;
       i += 2;
-      while (i < source.length && isIdentPart(source[i] ?? "")) i += 1;
+      while (i < source.length && isIdentPart(source[i] ?? "")) {
+        i += 1;
+      }
       tokens.push({
         kind: ch === "$" ? "state" : "fn",
         value: source.slice(start, i),
@@ -408,7 +458,9 @@ function tokenize(source: string): Token[] {
     if (isIdentStart(ch)) {
       const start = i;
       i += 1;
-      while (i < source.length && isIdentPart(source[i] ?? "")) i += 1;
+      while (i < source.length && isIdentPart(source[i] ?? "")) {
+        i += 1;
+      }
       tokens.push({ kind: "ident", value: source.slice(start, i), line });
       continue;
     }
@@ -445,12 +497,11 @@ function tokenize(source: string): Token[] {
       i += 1;
       continue;
     }
-    // Skip stray characters safely so streaming/markdown noise doesn't abort.
     i += 1;
   }
 
   tokens.push({ kind: "eof", value: "", line });
-  return tokens;
+  return { tokens, truncated };
 }
 
 class Parser {
@@ -458,22 +509,43 @@ class Parser {
   readonly #diagnostics: OpenUiDiagnostic[] = [];
   readonly #streaming: boolean;
   #pos = 0;
+  #depth = 0;
 
-  constructor(tokens: readonly Token[], streaming: boolean) {
+  constructor(
+    tokens: readonly Token[],
+    streaming: boolean,
+    truncated: boolean,
+  ) {
     this.#tokens = tokens;
     this.#streaming = streaming;
+    if (truncated) {
+      this.#diagnostics.push({
+        line: tokens[tokens.length - 1]?.line ?? 1,
+        code: "limit",
+        message: `Program exceeded ${String(MAX_OPENUI_TOKENS)} tokens.`,
+      });
+    }
   }
 
   parseProgram(): OpenUiProgram {
     const statements: OpenUiStatement[] = [];
     this.#skipNewlines();
     while (!this.#at("eof")) {
+      if (statements.length >= MAX_OPENUI_STATEMENTS) {
+        this.#diagnostics.push({
+          line: this.#peek().line,
+          code: "limit",
+          message: `Program exceeded ${String(MAX_OPENUI_STATEMENTS)} statements.`,
+        });
+        break;
+      }
       const stmt = this.#parseStatement();
       if (stmt) {
         statements.push(stmt);
       } else {
-        // Recover to next newline.
-        while (!this.#at("newline") && !this.#at("eof")) this.#pos += 1;
+        while (!this.#at("newline") && !this.#at("eof")) {
+          this.#pos += 1;
+        }
       }
       this.#skipNewlines();
     }
@@ -498,12 +570,16 @@ class Parser {
 
   #consume(): Token {
     const tok = this.#peek();
-    if (tok.kind !== "eof") this.#pos += 1;
+    if (tok.kind !== "eof") {
+      this.#pos += 1;
+    }
     return tok;
   }
 
   #skipNewlines(): void {
-    while (this.#at("newline")) this.#pos += 1;
+    while (this.#at("newline")) {
+      this.#pos += 1;
+    }
   }
 
   #parseStatement(): OpenUiStatement | null {
@@ -527,7 +603,9 @@ class Parser {
         return null;
       }
       const expr = this.#parseExpr();
-      if (!expr) return null;
+      if (!expr) {
+        return null;
+      }
       return {
         target: start.value,
         isState: start.kind === "state",
@@ -546,17 +624,34 @@ class Parser {
   }
 
   #parseExpr(): Expr | null {
-    return this.#parseTernary();
+    if (this.#depth >= MAX_OPENUI_PARSE_DEPTH) {
+      this.#diagnostics.push({
+        line: this.#peek().line,
+        code: "limit",
+        message: `Expression nesting exceeded ${String(MAX_OPENUI_PARSE_DEPTH)} levels.`,
+      });
+      return null;
+    }
+    this.#depth += 1;
+    try {
+      return this.#parseTernary();
+    } finally {
+      this.#depth -= 1;
+    }
   }
 
   #parseTernary(): Expr | null {
-    const test = this.#parseOr();
-    if (!test) return null;
+    const test = this.#parseBinary(0);
+    if (!test) {
+      return null;
+    }
     if (this.#at("op", "?")) {
       const q = this.#consume();
       this.#skipNewlines();
       const consequent = this.#parseExpr();
-      if (!consequent) return test;
+      if (!consequent) {
+        return test;
+      }
       this.#skipNewlines();
       if (!this.#at("punct", ":")) {
         if (!this.#streaming) {
@@ -571,96 +666,38 @@ class Parser {
       this.#consume();
       this.#skipNewlines();
       const alternate = this.#parseExpr();
-      if (!alternate) return consequent;
-      return {
-        kind: "ternary",
-        test,
-        consequent,
-        alternate,
-        line: q.line,
-      };
+      if (!alternate) {
+        return consequent;
+      }
+      return { kind: "ternary", test, consequent, alternate, line: q.line };
     }
     return test;
   }
 
-  #parseOr(): Expr | null {
-    let left = this.#parseAnd();
-    if (!left) return null;
-    while (this.#at("op", "||")) {
-      const op = this.#consume();
-      this.#skipNewlines();
-      const right = this.#parseAnd();
-      if (!right) break;
-      left = { kind: "binary", op: "||", left, right, line: op.line };
+  #parseBinary(level: number): Expr | null {
+    const levels: readonly (readonly string[])[] = [
+      ["||"],
+      ["&&"],
+      ["==", "!="],
+      ["<", "<=", ">", ">="],
+      ["+", "-"],
+      ["*", "/", "%"],
+    ];
+    const ops = levels[level];
+    if (!ops) {
+      return this.#parseUnary();
     }
-    return left;
-  }
-
-  #parseAnd(): Expr | null {
-    let left = this.#parseEquality();
-    if (!left) return null;
-    while (this.#at("op", "&&")) {
-      const op = this.#consume();
-      this.#skipNewlines();
-      const right = this.#parseEquality();
-      if (!right) break;
-      left = { kind: "binary", op: "&&", left, right, line: op.line };
+    let left = this.#parseBinary(level + 1);
+    if (!left) {
+      return null;
     }
-    return left;
-  }
-
-  #parseEquality(): Expr | null {
-    let left = this.#parseComparison();
-    if (!left) return null;
-    while (this.#at("op", "==") || this.#at("op", "!=")) {
+    while (this.#peek().kind === "op" && ops.includes(this.#peek().value)) {
       const op = this.#consume();
       this.#skipNewlines();
-      const right = this.#parseComparison();
-      if (!right) break;
-      left = { kind: "binary", op: op.value, left, right, line: op.line };
-    }
-    return left;
-  }
-
-  #parseComparison(): Expr | null {
-    let left = this.#parseAdditive();
-    if (!left) return null;
-    while (
-      this.#at("op", "<") ||
-      this.#at("op", "<=") ||
-      this.#at("op", ">") ||
-      this.#at("op", ">=")
-    ) {
-      const op = this.#consume();
-      this.#skipNewlines();
-      const right = this.#parseAdditive();
-      if (!right) break;
-      left = { kind: "binary", op: op.value, left, right, line: op.line };
-    }
-    return left;
-  }
-
-  #parseAdditive(): Expr | null {
-    let left = this.#parseMultiplicative();
-    if (!left) return null;
-    while (this.#at("op", "+") || this.#at("op", "-")) {
-      const op = this.#consume();
-      this.#skipNewlines();
-      const right = this.#parseMultiplicative();
-      if (!right) break;
-      left = { kind: "binary", op: op.value, left, right, line: op.line };
-    }
-    return left;
-  }
-
-  #parseMultiplicative(): Expr | null {
-    let left = this.#parseUnary();
-    if (!left) return null;
-    while (this.#at("op", "*") || this.#at("op", "/") || this.#at("op", "%")) {
-      const op = this.#consume();
-      this.#skipNewlines();
-      const right = this.#parseUnary();
-      if (!right) break;
+      const right = this.#parseBinary(level + 1);
+      if (!right) {
+        break;
+      }
       left = { kind: "binary", op: op.value, left, right, line: op.line };
     }
     return left;
@@ -669,8 +706,10 @@ class Parser {
   #parseUnary(): Expr | null {
     if (this.#at("op", "!") || this.#at("op", "-")) {
       const op = this.#consume();
-      const operand = this.#parseUnary();
-      if (!operand) return null;
+      const operand = this.#parseExpr();
+      if (!operand) {
+        return null;
+      }
       return {
         kind: "unary",
         op: op.value === "!" ? "!" : "-",
@@ -683,12 +722,16 @@ class Parser {
 
   #parsePostfix(): Expr | null {
     let expr = this.#parsePrimary();
-    if (!expr) return null;
+    if (!expr) {
+      return null;
+    }
     while (true) {
       if (this.#at("punct", ".")) {
         const dot = this.#consume();
         const prop = this.#peek();
-        if (prop.kind !== "ident") break;
+        if (prop.kind !== "ident") {
+          break;
+        }
         this.#consume();
         expr = {
           kind: "member",
@@ -701,8 +744,12 @@ class Parser {
       if (this.#at("punct", "[")) {
         const bracket = this.#consume();
         const idx = this.#parseExpr();
-        if (!idx) break;
-        if (this.#at("punct", "]")) this.#consume();
+        if (!idx) {
+          break;
+        }
+        if (this.#at("punct", "]")) {
+          this.#consume();
+        }
         expr = { kind: "index", object: expr, index: idx, line: bracket.line };
         continue;
       }
@@ -711,20 +758,16 @@ class Parser {
     return expr;
   }
 
-  #parseArgList(closeChar: ")" | "]"): {
-    args: Expr[];
-    partial: boolean;
-  } {
+  #parseArgList(closeChar: ")" | "]"): { args: Expr[]; partial: boolean } {
     const args: Expr[] = [];
     this.#skipNewlines();
     let partial = false;
     while (!this.#at("punct", closeChar) && !this.#at("eof")) {
       const item = this.#parseExpr();
-      if (item) {
-        args.push(item);
-      } else {
+      if (!item) {
         break;
       }
+      args.push(item);
       this.#skipNewlines();
       if (this.#at("punct", ",")) {
         this.#consume();
@@ -795,12 +838,15 @@ class Parser {
     }
     if (tok.kind === "ident") {
       this.#consume();
-      if (tok.value === "true")
+      if (tok.value === "true") {
         return { kind: "literal", value: true, line: tok.line };
-      if (tok.value === "false")
+      }
+      if (tok.value === "false") {
         return { kind: "literal", value: false, line: tok.line };
-      if (tok.value === "null")
+      }
+      if (tok.value === "null") {
         return { kind: "literal", value: null, line: tok.line };
+      }
       if (this.#at("punct", "(")) {
         this.#consume();
         const { args, partial } = this.#parseArgList(")");
@@ -819,7 +865,9 @@ class Parser {
       this.#skipNewlines();
       const inner = this.#parseExpr();
       this.#skipNewlines();
-      if (this.#at("punct", ")")) this.#consume();
+      if (this.#at("punct", ")")) {
+        this.#consume();
+      }
       return inner;
     }
     if (tok.kind === "punct" && tok.value === "[") {
@@ -839,14 +887,20 @@ class Parser {
       this.#skipNewlines();
       while (!this.#at("punct", "}") && !this.#at("eof")) {
         const keyTok = this.#peek();
-        if (keyTok.kind !== "ident" && keyTok.kind !== "string") break;
+        if (keyTok.kind !== "ident" && keyTok.kind !== "string") {
+          break;
+        }
         this.#consume();
         this.#skipNewlines();
-        if (!this.#at("punct", ":")) break;
+        if (!this.#at("punct", ":")) {
+          break;
+        }
         this.#consume();
         this.#skipNewlines();
         const val = this.#parseExpr();
-        if (!val) break;
+        if (!val) {
+          break;
+        }
         entries.push({ key: keyTok.value, value: val });
         this.#skipNewlines();
         if (this.#at("punct", ",")) {
@@ -877,8 +931,8 @@ export function parseOpenUiLang(
   options?: { readonly streaming?: boolean },
 ): OpenUiProgram {
   const source = extractOpenUiSource(raw);
-  const tokens = tokenize(source);
-  const parser = new Parser(tokens, options?.streaming ?? false);
+  const { tokens, truncated } = tokenize(source);
+  const parser = new Parser(tokens, options?.streaming ?? false, truncated);
   return parser.parseProgram();
 }
 
@@ -896,29 +950,32 @@ const ACTION_FUNCTIONS = new Set([
   "@OpenUrl",
 ]);
 
-function isOpenUiElement(value: unknown): value is OpenUiElement {
+export function isOpenUiElement(value: unknown): value is OpenUiElement {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    (value as { kind?: unknown }).kind === "element"
+    isRecord(value) &&
+    value.kind === "element" &&
+    typeof value.type === "string"
   );
 }
 
 export function isOpenUiAction(value: unknown): value is OpenUiAction {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    (value as { kind?: unknown }).kind === "action"
+    isRecord(value) &&
+    value.kind === "action" &&
+    typeof value.name === "string" &&
+    Array.isArray(value.args)
   );
 }
 
 function asNumbers(value: unknown): number[] {
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value)) {
+    return [];
+  }
   const out: number[] = [];
   for (const item of value) {
-    if (typeof item === "number" && Number.isFinite(item)) out.push(item);
+    if (typeof item === "number" && Number.isFinite(item)) {
+      out.push(item);
+    }
   }
   return out;
 }
@@ -927,9 +984,15 @@ function evalBuiltinFn(name: string, args: readonly unknown[]): unknown {
   switch (name) {
     case "@Count": {
       const first = args[0];
-      if (Array.isArray(first)) return first.length;
-      if (typeof first === "string") return first.length;
-      if (first && typeof first === "object") return Object.keys(first).length;
+      if (Array.isArray(first)) {
+        return first.length;
+      }
+      if (typeof first === "string") {
+        return first.length;
+      }
+      if (isRecord(first)) {
+        return Object.keys(first).length;
+      }
       return 0;
     }
     case "@First":
@@ -957,7 +1020,9 @@ function evalBuiltinFn(name: string, args: readonly unknown[]): unknown {
     case "@Round": {
       const n = typeof args[0] === "number" ? args[0] : Number.NaN;
       const digits = typeof args[1] === "number" ? args[1] : 0;
-      if (!Number.isFinite(n)) return null;
+      if (!Number.isFinite(n)) {
+        return null;
+      }
       const factor = 10 ** Math.max(0, Math.min(8, Math.trunc(digits)));
       return Math.round(n * factor) / factor;
     }
@@ -970,9 +1035,12 @@ function evalBuiltinFn(name: string, args: readonly unknown[]): unknown {
     case "@Includes": {
       const target = args[0];
       const needle = args[1];
-      if (Array.isArray(target)) return target.includes(needle);
-      if (typeof target === "string" && typeof needle === "string")
+      if (Array.isArray(target)) {
         return target.includes(needle);
+      }
+      if (typeof target === "string" && typeof needle === "string") {
+        return target.includes(needle);
+      }
       return false;
     }
     case "@Join": {
@@ -988,11 +1056,17 @@ function evalBuiltinFn(name: string, args: readonly unknown[]): unknown {
       const list = args[0];
       const field = args[1];
       const expected = args[2];
-      if (!Array.isArray(list)) return [];
-      if (typeof field !== "string") return list.filter(Boolean);
+      if (!Array.isArray(list)) {
+        return [];
+      }
+      if (typeof field !== "string") {
+        return list.filter(Boolean);
+      }
       return list.filter((item) => {
-        if (typeof item !== "object" || item === null) return false;
-        const val = (item as Record<string, unknown>)[field];
+        if (!isRecord(item)) {
+          return false;
+        }
+        const val = item[field];
         return expected === undefined ? Boolean(val) : val === expected;
       });
     }
@@ -1000,18 +1074,15 @@ function evalBuiltinFn(name: string, args: readonly unknown[]): unknown {
       const list = args[0];
       const field = args[1];
       const dir = args[2] === "desc" ? -1 : 1;
-      if (!Array.isArray(list)) return [];
+      if (!Array.isArray(list)) {
+        return [];
+      }
       return [...list].sort((a, b) => {
-        const av =
-          typeof field === "string" && a && typeof a === "object"
-            ? (a as Record<string, unknown>)[field]
-            : a;
-        const bv =
-          typeof field === "string" && b && typeof b === "object"
-            ? (b as Record<string, unknown>)[field]
-            : b;
-        if (typeof av === "number" && typeof bv === "number")
+        const av = typeof field === "string" && isRecord(a) ? a[field] : a;
+        const bv = typeof field === "string" && isRecord(b) ? b[field] : b;
+        if (typeof av === "number" && typeof bv === "number") {
           return (av - bv) * dir;
+        }
         return String(av ?? "").localeCompare(String(bv ?? "")) * dir;
       });
     }
@@ -1037,7 +1108,6 @@ export function evaluateOpenUiProgram(
     componentMap.set(comp.name, comp);
   }
 
-  // Last binding wins (supports incremental statement overrides).
   const bindings = new Map<string, OpenUiStatement>();
   const stateDecls = new Map<string, OpenUiStatement>();
   for (const stmt of program.statements) {
@@ -1050,15 +1120,32 @@ export function evaluateOpenUiProgram(
 
   const state: Record<string, unknown> = {};
   const visiting = new Set<string>();
+  const bindingCache = new Map<string, unknown>();
   let elementCount = 0;
+  let limitReported = false;
 
-  const evalExpr = (expr: Expr): unknown => {
+  const evalExpr = (expr: Expr, depth: number): unknown => {
+    if (depth > MAX_OPENUI_EVAL_DEPTH) {
+      if (!limitReported) {
+        limitReported = true;
+        diagnostics.push({
+          line: expr.line,
+          code: "limit",
+          message: `Evaluation depth exceeded ${String(MAX_OPENUI_EVAL_DEPTH)} levels.`,
+        });
+      }
+      return null;
+    }
+
     switch (expr.kind) {
       case "literal":
         return expr.value;
       case "state":
         return expr.name in state ? state[expr.name] : null;
       case "ref": {
+        if (bindingCache.has(expr.name)) {
+          return bindingCache.get(expr.name);
+        }
         const stmt = bindings.get(expr.name);
         if (!stmt) {
           unresolvedSet.add(expr.name);
@@ -1073,35 +1160,40 @@ export function evaluateOpenUiProgram(
           return null;
         }
         visiting.add(expr.name);
-        const value = evalExpr(stmt.expr);
+        const value = evalExpr(stmt.expr, depth + 1);
         visiting.delete(expr.name);
+        bindingCache.set(expr.name, value);
         return value;
       }
       case "array":
-        return expr.items.map(evalExpr).filter((item) => item !== undefined);
+        return expr.items
+          .map((item) => evalExpr(item, depth + 1))
+          .filter((item) => item !== undefined);
       case "object": {
         const out: Record<string, unknown> = {};
         for (const entry of expr.entries) {
-          out[entry.key] = evalExpr(entry.value);
+          out[entry.key] = evalExpr(entry.value, depth + 1);
         }
         return out;
       }
       case "unary": {
-        const v = evalExpr(expr.operand);
-        if (expr.op === "!") return !v;
+        const v = evalExpr(expr.operand, depth + 1);
+        if (expr.op === "!") {
+          return !v;
+        }
         return typeof v === "number" ? -v : null;
       }
       case "binary": {
         if (expr.op === "&&") {
-          const l = evalExpr(expr.left);
-          return l ? evalExpr(expr.right) : l;
+          const l = evalExpr(expr.left, depth + 1);
+          return Boolean(l) ? evalExpr(expr.right, depth + 1) : l;
         }
         if (expr.op === "||") {
-          const l = evalExpr(expr.left);
-          return l ? l : evalExpr(expr.right);
+          const l = evalExpr(expr.left, depth + 1);
+          return Boolean(l) ? l : evalExpr(expr.right, depth + 1);
         }
-        const l = evalExpr(expr.left);
-        const r = evalExpr(expr.right);
+        const l = evalExpr(expr.left, depth + 1);
+        const r = evalExpr(expr.right, depth + 1);
         switch (expr.op) {
           case "==":
             return l === r;
@@ -1124,8 +1216,9 @@ export function evaluateOpenUiProgram(
               ? l >= r
               : String(l ?? "") >= String(r ?? "");
           case "+":
-            if (typeof l === "number" && typeof r === "number") return l + r;
-            return `${String(l ?? "")}${String(r ?? "")}`;
+            return typeof l === "number" && typeof r === "number"
+              ? l + r
+              : `${String(l ?? "")}${String(r ?? "")}`;
           case "-":
             return typeof l === "number" && typeof r === "number"
               ? l - r
@@ -1147,36 +1240,27 @@ export function evaluateOpenUiProgram(
         }
       }
       case "ternary":
-        return evalExpr(expr.test)
-          ? evalExpr(expr.consequent)
-          : evalExpr(expr.alternate);
+        return Boolean(evalExpr(expr.test, depth + 1))
+          ? evalExpr(expr.consequent, depth + 1)
+          : evalExpr(expr.alternate, depth + 1);
       case "member": {
-        const obj = evalExpr(expr.object);
-        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-          return (obj as Record<string, unknown>)[expr.property] ?? null;
-        }
-        return null;
+        const obj = evalExpr(expr.object, depth + 1);
+        return isRecord(obj) ? (obj[expr.property] ?? null) : null;
       }
       case "index": {
-        const obj = evalExpr(expr.object);
-        const idx = evalExpr(expr.index);
+        const obj = evalExpr(expr.object, depth + 1);
+        const idx = evalExpr(expr.index, depth + 1);
         if (Array.isArray(obj) && typeof idx === "number") {
           return obj[Math.trunc(idx)] ?? null;
         }
-        if (
-          obj &&
-          typeof obj === "object" &&
-          !Array.isArray(obj) &&
-          typeof idx === "string"
-        ) {
-          return (obj as Record<string, unknown>)[idx] ?? null;
+        if (isRecord(obj) && typeof idx === "string") {
+          return obj[idx] ?? null;
         }
         return null;
       }
       case "fn": {
         if (ACTION_FUNCTIONS.has(expr.name)) {
           const actionArgs = expr.args.map((arg, idx) => {
-            // Keep first arg of @Set/@Toggle/@Reset as the state variable name.
             if (
               idx === 0 &&
               (expr.name === "@Set" ||
@@ -1186,7 +1270,7 @@ export function evaluateOpenUiProgram(
             ) {
               return arg.name;
             }
-            return evalExpr(arg);
+            return evalExpr(arg, depth + 1);
           });
           return {
             kind: "action",
@@ -1194,12 +1278,14 @@ export function evaluateOpenUiProgram(
             args: actionArgs,
           } satisfies OpenUiAction;
         }
-        const evaluatedArgs = expr.args.map(evalExpr);
-        return evalBuiltinFn(expr.name, evaluatedArgs);
+        return evalBuiltinFn(
+          expr.name,
+          expr.args.map((arg) => evalExpr(arg, depth + 1)),
+        );
       }
       case "call": {
         if (expr.name === "Action") {
-          const first = expr.args[0] ? evalExpr(expr.args[0]) : [];
+          const first = expr.args[0] ? evalExpr(expr.args[0], depth + 1) : [];
           return Array.isArray(first) ? first : [first];
         }
         const spec = componentMap.get(expr.name);
@@ -1213,11 +1299,25 @@ export function evaluateOpenUiProgram(
           }
           return null;
         }
+        if (elementCount >= MAX_OPENUI_ELEMENTS) {
+          if (!limitReported) {
+            limitReported = true;
+            diagnostics.push({
+              line: expr.line,
+              code: "limit",
+              message: `Element count exceeded ${String(MAX_OPENUI_ELEMENTS)}.`,
+            });
+          }
+          return null;
+        }
+        elementCount += 1;
         const props: Record<string, unknown> = {};
-        const rawArgs = expr.args.map(evalExpr);
+        const rawArgs = expr.args.map((arg) => evalExpr(arg, depth + 1));
         for (let i = 0; i < spec.props.length; i += 1) {
           const propSpec = spec.props[i];
-          if (!propSpec) continue;
+          if (!propSpec) {
+            continue;
+          }
           const argVal = i < rawArgs.length ? rawArgs[i] : undefined;
           if (argVal !== undefined && argVal !== null) {
             props[propSpec.name] = argVal;
@@ -1231,7 +1331,6 @@ export function evaluateOpenUiProgram(
             });
           }
         }
-        elementCount += 1;
         return {
           kind: "element",
           type: spec.name,
@@ -1243,9 +1342,8 @@ export function evaluateOpenUiProgram(
     }
   };
 
-  // Initialize declared state variables, then apply user overrides.
   for (const [name, stmt] of stateDecls) {
-    state[name] = evalExpr(stmt.expr);
+    state[name] = evalExpr(stmt.expr, 0);
   }
   if (options?.stateOverrides) {
     for (const [name, value] of Object.entries(options.stateOverrides)) {
@@ -1253,8 +1351,6 @@ export function evaluateOpenUiProgram(
     }
   }
 
-  // Entry resolution: `root` first, otherwise first binding calling `library.root`,
-  // otherwise first binding that produces any valid element.
   let entryStmt: OpenUiStatement | undefined = bindings.get("root");
   if (!entryStmt) {
     for (const stmt of program.statements) {
@@ -1295,7 +1391,7 @@ export function evaluateOpenUiProgram(
   }
 
   visiting.add(entryStmt.target);
-  const rootVal = evalExpr(entryStmt.expr);
+  const rootVal = evalExpr(entryStmt.expr, 0);
   visiting.delete(entryStmt.target);
 
   if (!isOpenUiElement(rootVal)) {

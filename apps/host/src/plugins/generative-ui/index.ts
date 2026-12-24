@@ -22,36 +22,99 @@ export {
   MAX_WIDGET_CODE_CHARS,
 } from "./tools";
 
+export const MAX_DIFF_REF_HUNKS = 8;
+export const MAX_DIFF_REF_LINES = 240;
+
+function hasControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.codePointAt(i);
+    if (code !== undefined && code < 0x20) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function optionalInt(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isInteger(raw) ? raw : undefined;
 }
 
-function filterHunks(
+/** Validate and normalize a repo-relative file path for `DiffRef`. */
+export function normalizeDiffRefPath(raw: string): string {
+  const cleaned = raw.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
+  if (
+    cleaned === "" ||
+    cleaned.startsWith("/") ||
+    /^[a-zA-Z]:\//u.test(cleaned) ||
+    hasControlChar(cleaned)
+  ) {
+    throw new Refusal(
+      "invalid_path",
+      "DiffRef requires a clean repository-relative file path.",
+    );
+  }
+  const parts = cleaned.split("/");
+  if (
+    parts.some(
+      (part) =>
+        part === "" ||
+        part === "." ||
+        part === ".." ||
+        part.toLowerCase() === ".git",
+    )
+  ) {
+    throw new Refusal(
+      "invalid_path",
+      "DiffRef path must not contain traversal or .git segments.",
+    );
+  }
+  return cleaned;
+}
+
+function selectAndCapHunks(
   hunks: readonly WorkspaceDiffHunk[],
   options: {
     hunkIndex?: number;
     fromLine?: number;
     toLine?: number;
   },
-): WorkspaceDiffHunk[] {
-  if (
-    options.hunkIndex !== undefined &&
-    Number.isInteger(options.hunkIndex) &&
-    options.hunkIndex >= 0
-  ) {
+): { hunks: WorkspaceDiffHunk[]; clipped: boolean } {
+  let matched: WorkspaceDiffHunk[] = [...hunks];
+  if (options.hunkIndex !== undefined) {
     const picked = hunks[options.hunkIndex];
-    return picked ? [picked] : [];
-  }
-  if (options.fromLine !== undefined || options.toLine !== undefined) {
+    matched = picked ? [picked] : [];
+  } else if (options.fromLine !== undefined || options.toLine !== undefined) {
     const start = options.fromLine ?? 1;
     const end = options.toLine ?? Number.MAX_SAFE_INTEGER;
-    return hunks.filter((h) => {
+    matched = hunks.filter((h) => {
       const hStart = h.newStart;
       const hEnd = h.newStart + Math.max(1, h.newLines) - 1;
       return hEnd >= start && hStart <= end;
     });
   }
-  return [...hunks];
+
+  const out: WorkspaceDiffHunk[] = [];
+  let remainingLines = MAX_DIFF_REF_LINES;
+  let clipped = false;
+  for (const hunk of matched) {
+    if (out.length >= MAX_DIFF_REF_HUNKS || remainingLines <= 0) {
+      clipped = true;
+      break;
+    }
+    if (hunk.lines.length <= remainingLines) {
+      out.push(hunk);
+      remainingLines -= hunk.lines.length;
+    } else {
+      out.push({
+        ...hunk,
+        lines: hunk.lines.slice(0, remainingLines),
+      });
+      remainingLines = 0;
+      clipped = true;
+      break;
+    }
+  }
+  return { hunks: out, clipped };
 }
 
 /**
@@ -80,7 +143,9 @@ export class GenerativeUiPlugin implements HostPlugin {
 
     ctx.registerSessionTools(
       () => {
-        if (!this.#active) return [];
+        if (!this.#active) {
+          return [];
+        }
         return buildGenerativeUiTools({ isActive: () => this.#active });
       },
       { instructions: GENERATIVE_UI_TOOL_INSTRUCTIONS },
@@ -96,10 +161,7 @@ export class GenerativeUiPlugin implements HostPlugin {
             "Generative UI plugin is currently disabled.",
           );
         }
-        const file = args.string("file").trim();
-        if (!file) {
-          throw new Refusal("invalid_path", "DiffRef requires a file path.");
-        }
+        const file = normalizeDiffRefPath(args.string("file"));
         const taskIdArg = args.optionalString("taskId");
         const conversationId = args.optionalString("conversationId");
         const directoryId = args.optionalString("directoryId");
@@ -107,12 +169,26 @@ export class GenerativeUiPlugin implements HostPlugin {
         const fromLine = optionalInt(args.raw("fromLine"));
         const toLine = optionalInt(args.raw("toLine"));
 
+        if (hunkIndex !== undefined && hunkIndex < 0) {
+          throw new Refusal("invalid_range", "hunkIndex must be >= 0.");
+        }
+        if (
+          (fromLine !== undefined && fromLine < 1) ||
+          (toLine !== undefined && toLine < 1) ||
+          (fromLine !== undefined && toLine !== undefined && fromLine > toLine)
+        ) {
+          throw new Refusal(
+            "invalid_range",
+            "fromLine/toLine must be positive integers with fromLine <= toLine.",
+          );
+        }
+
         const workspace = this.#ctx.readWorkspace();
         const taskId = workspace.resolveTaskId({
           ...(taskIdArg === undefined ? {} : { taskId: taskIdArg }),
           ...(conversationId === undefined ? {} : { conversationId }),
         });
-        if (!taskId) {
+        if (taskId === undefined || taskId === "") {
           throw new Refusal(
             "task_context_required",
             "DiffRef requires an active task workspace context.",
@@ -125,7 +201,7 @@ export class GenerativeUiPlugin implements HostPlugin {
         });
         const match = snapshot.changes.find((c) => c.path === file);
         const diff = await snapshot.readDiff(file, match?.from ?? null);
-        const hunks = filterHunks(diff.hunks, {
+        const { hunks, clipped } = selectAndCapHunks(diff.hunks, {
           ...(hunkIndex === undefined ? {} : { hunkIndex }),
           ...(fromLine === undefined ? {} : { fromLine }),
           ...(toLine === undefined ? {} : { toLine }),
@@ -137,7 +213,7 @@ export class GenerativeUiPlugin implements HostPlugin {
           baseRef: snapshot.baseRef,
           headSha: snapshot.headSha,
           binary: diff.binary,
-          truncated: diff.truncated,
+          truncated: diff.truncated || clipped,
           plus: match?.plus ?? 0,
           minus: match?.minus ?? 0,
           hunks,

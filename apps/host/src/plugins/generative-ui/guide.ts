@@ -148,8 +148,14 @@ Yuki's widget stylesheet predefines clean architectural diagram classes that ada
 - For continuous sliders, parameter simulators, or canvas demos, use \`show_widget\` with local JS state and a "Send current settings to chat" button calling \`window.sendPrompt(...)\`.`,
 };
 
+export function isWidgetGuideTopic(value: string): value is WidgetGuideTopic {
+  return WIDGET_GUIDE_TOPICS.some((topic) => topic === value);
+}
+
 export function widgetGuideFor(topic?: string): string {
-  if (!topic) return GUIDES.overview;
-  const normalized = topic.trim().toLowerCase() as WidgetGuideTopic;
-  return GUIDES[normalized] ?? GUIDES.overview;
+  if (topic === undefined || topic.trim() === "") {
+    return GUIDES.overview;
+  }
+  const normalized = topic.trim().toLowerCase();
+  return isWidgetGuideTopic(normalized) ? GUIDES[normalized] : GUIDES.overview;
 }

@@ -1,3 +1,5 @@
+import type { WorkspaceDiffHunk } from "./task-workspace";
+
 /** Capabilities a Yuki host plugin declares upfront before activation. */
 export type HostPluginCapability =
   | "history:read"
@@ -275,5 +277,5 @@ export interface GenerativeUiDiffRefResult {
   truncated: boolean;
   plus: number;
   minus: number;
-  hunks: import("./task-workspace").WorkspaceDiffHunk[];
+  hunks: WorkspaceDiffHunk[];
 }

@@ -2,17 +2,15 @@ import {
   YUKI_OPENUI_LIBRARY,
   evaluateOpenUiProgram,
   isOpenUiAction,
+  isOpenUiElement,
   parseOpenUiLang,
   type GenerativeUiDiffRefResult,
   type OpenUiAction,
   type OpenUiElement,
-  type WorkspaceDiffHunk,
 } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import {
   Clipboard,
-  Scroll,
-  Text,
   View,
   cleanup,
   computed,
@@ -23,7 +21,6 @@ import {
 } from "nsh";
 import {
   Button,
-  Icon,
   Label,
   RowChevron,
   Selectable,
@@ -32,7 +29,6 @@ import {
   focusRing,
   row,
 } from "../../components";
-import { mix } from "../../components/palettes";
 import { showToast } from "../../components/toast";
 import {
   border,
@@ -52,55 +48,49 @@ import { CodeBlock } from "../../ui/code-block";
 import { CheckControl } from "../../ui/selection-controls";
 import { Segmented } from "../../ui/tabs";
 import {
-  diffInlineTokens,
-  diffRowsOfHunk,
+  AnnotationCard,
+  InlineDiffBlock,
+  LiveDiffRefBlock,
+  mapUiTone,
+  toneBorderColor,
+} from "./diff-view";
+import {
   extractAnnotations,
   openUiToMarkdown,
   parseUnifiedPatchHunks,
   type OpenUiBlock,
-  type OpenUiDiffAnnotation,
-  type OpenUiDiffRow,
 } from "./model";
 
-const lineNumberWidth = 32;
-const signWidth = 16;
-const diffMaxHeight = 420;
+const STREAM_INTERVAL_MS = 120;
+const MAX_DRAFT_CHARS = 8_192;
 const diffSkeletonHeight = 96;
 const tableCellMinWidth = 96;
+const CONTROL_CHAR = /[\x00-\x1f]/u;
 
-type UiBadgeTone = "neutral" | "blue" | "green" | "warning" | "red";
-
-function mapTone(tone: unknown): UiBadgeTone {
-  switch (tone) {
-    case "info":
-      return "blue";
-    case "success":
-      return "green";
-    case "warning":
-      return "warning";
-    case "danger":
-      return "red";
-    default:
-      return "neutral";
+/** Reject traversal, absolute paths, and `.git` segments before handing a model path to the workspace opener. */
+export function sanitizeWorkspacePath(raw: string): string | undefined {
+  const cleaned = raw.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
+  if (
+    cleaned === "" ||
+    cleaned.startsWith("/") ||
+    /^[a-zA-Z]:\//u.test(cleaned) ||
+    CONTROL_CHAR.test(cleaned)
+  ) {
+    return undefined;
   }
-}
-
-function toneBorderColor(
-  c: ReturnType<ReturnType<typeof colors>>,
-  tone: unknown,
-): string {
-  switch (tone) {
-    case "info":
-      return c.blue;
-    case "success":
-      return c.green;
-    case "warning":
-      return c.warning;
-    case "danger":
-      return c.red;
-    default:
-      return c.border;
+  const parts = cleaned.split("/");
+  if (
+    parts.some(
+      (part) =>
+        part === "" ||
+        part === "." ||
+        part === ".." ||
+        part.toLowerCase() === ".git",
+    )
+  ) {
+    return undefined;
   }
+  return cleaned;
 }
 
 interface ActionHandlers {
@@ -113,30 +103,41 @@ interface ActionHandlers {
 
 function runAction(action: unknown, handlers: ActionHandlers): void {
   if (Array.isArray(action)) {
-    for (const item of action) runAction(item, handlers);
+    for (const item of action) {
+      runAction(item, handlers);
+    }
     return;
   }
-  if (!isOpenUiAction(action)) return;
+  if (!isOpenUiAction(action)) {
+    return;
+  }
   const a: OpenUiAction = action;
   switch (a.name) {
     case "@Set": {
       const name = typeof a.args[0] === "string" ? a.args[0] : "";
-      if (name) handlers.setState(name, a.args[1] ?? null);
+      if (name) {
+        handlers.setState(name, a.args[1] ?? null);
+      }
       break;
     }
     case "@Toggle": {
       const name = typeof a.args[0] === "string" ? a.args[0] : "";
-      if (name) handlers.toggleState(name);
+      if (name) {
+        handlers.toggleState(name);
+      }
       break;
     }
     case "@Reset": {
       const name = typeof a.args[0] === "string" ? a.args[0] : "";
-      if (name) handlers.resetState(name);
+      if (name) {
+        handlers.resetState(name);
+      }
       break;
     }
     case "@OpenDiff":
     case "@OpenFile": {
-      const path = typeof a.args[0] === "string" ? a.args[0].trim() : "";
+      const rawPath = typeof a.args[0] === "string" ? a.args[0] : "";
+      const path = sanitizeWorkspacePath(rawPath);
       const line =
         typeof a.args[1] === "number" &&
         Number.isFinite(a.args[1]) &&
@@ -150,7 +151,9 @@ function runAction(action: unknown, handlers: ActionHandlers): void {
     }
     case "@ToAssistant": {
       const text = typeof a.args[0] === "string" ? a.args[0].trim() : "";
-      if (text) handlers.onDraft?.(text);
+      if (text && text.length <= MAX_DRAFT_CHARS) {
+        handlers.onDraft?.(text);
+      }
       break;
     }
     case "@Copy": {
@@ -163,9 +166,14 @@ function runAction(action: unknown, handlers: ActionHandlers): void {
       break;
     }
     case "@OpenUrl": {
-      const url = typeof a.args[0] === "string" ? a.args[0].trim() : "";
-      if (/^https?:\/\//i.test(url)) {
-        openUrl(url);
+      const raw = typeof a.args[0] === "string" ? a.args[0].trim() : "";
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          openUrl(parsed.href);
+        }
+      } catch {
+        // Ignore malformed URLs safely.
       }
       break;
     }
@@ -174,502 +182,15 @@ function runAction(action: unknown, handlers: ActionHandlers): void {
   }
 }
 
-function AnnotationCard(props: { annotation: OpenUiDiffAnnotation }) {
-  const c = colors();
-  return (
-    <View
-      testID={`openui-annotation-${String(props.annotation.line)}`}
-      style={{
-        marginHorizontal: space[8],
-        marginVertical: space[4],
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-        gap: space[4],
-        borderRadius: radius.md,
-        borderWidth: border.hair,
-        borderLeftWidth: border.thick,
-        borderColor: c().border,
-        borderLeftColor: toneBorderColor(c(), props.annotation.tone),
-        backgroundColor: c().canvas,
-      }}
-    >
-      <View
-        style={{
-          ...row,
-          alignItems: "center",
-          gap: space[8],
-          flexWrap: "wrap",
-        }}
-      >
-        <Badge
-          label={props.annotation.label || uiText("openUiNote")}
-          tone={mapTone(props.annotation.tone)}
-          size="caption"
-        />
-        <If when={props.annotation.line > 0}>
-          <Label variant="caption" mono tone="faint">
-            {`L${String(props.annotation.line)}`}
-          </Label>
-        </If>
-      </View>
-      <If when={Boolean(props.annotation.body)}>
-        <Selectable>
-          <Label variant="small" tone="mutedInk">
-            {props.annotation.body}
-          </Label>
-        </Selectable>
-      </If>
-    </View>
-  );
-}
-
-function InlineDiffRow(props: { line: OpenUiDiffRow }) {
-  const c = colors();
-  const tokens = computed(() => diffInlineTokens(props.line));
-  const added = () => props.line.sign === "+";
-  const removed = () => props.line.sign === "-";
-  return (
-    <View
-      style={{
-        ...row,
-        alignItems: "baseline",
-        gap: space[8],
-        minHeight: space[20],
-        paddingRight: space[8],
-        borderLeftWidth: props.line.sign ? border.thick : 0,
-        paddingLeft: props.line.sign ? space[4] : space[4] + border.thick,
-        borderColor: added() ? c().green : c().red,
-        backgroundColor: added()
-          ? c().greenFill // design-value: diff addition line tint matching WorkspaceDiff
-          : removed()
-            ? c().redFill // design-value: diff deletion line tint matching WorkspaceDiff
-            : undefined,
-      }}
-    >
-      <Label
-        variant="caption"
-        mono
-        tone="faint"
-        style={{
-          width: lineNumberWidth,
-          textAlign: "right",
-          flexShrink: 0,
-          userSelect: "none",
-        }}
-      >
-        {props.line.old === null ? "" : String(props.line.old)}
-      </Label>
-      <Label
-        variant="caption"
-        mono
-        tone="faint"
-        style={{
-          width: lineNumberWidth,
-          textAlign: "right",
-          flexShrink: 0,
-          userSelect: "none",
-        }}
-      >
-        {props.line.new === null ? "" : String(props.line.new)}
-      </Label>
-      <Label
-        variant="small"
-        mono
-        weight={weight.strong}
-        tone={added() ? "green" : removed() ? "red" : "faint"}
-        style={{ width: signWidth, flexShrink: 0, userSelect: "none" }}
-      >
-        {props.line.sign || " "}
-      </Label>
-      <Selectable style={{ flex: 1, minWidth: 0 }}>
-        <Label variant="small" mono style={{ flex: 1, minWidth: 0 }}>
-          <If when={tokens()} else={props.line.text || " "}>
-            {(parts) => (
-              <Each of={parts()} key="index">
-                {(part) => (
-                  <Text
-                    style={
-                      part().added || part().removed
-                        ? {
-                            color: added() ? c().green : c().red,
-                            backgroundColor: mix(
-                              added() ? c().green : c().red,
-                              // design-value: inline word-diff highlight matching WorkspaceDiff
-                              added() ? c().greenFill : c().redFill,
-                              0.18,
-                            ),
-                          }
-                        : undefined
-                    }
-                  >
-                    {part().value}
-                  </Text>
-                )}
-              </Each>
-            )}
-          </If>
-        </Label>
-      </Selectable>
-    </View>
-  );
-}
-
-function InlineDiffBlock(props: {
-  file: string;
-  hunks: readonly WorkspaceDiffHunk[];
-  plus: number;
-  minus: number;
-  summary?: string;
-  annotations: readonly OpenUiDiffAnnotation[];
-  onOpenFile?: OpenReference;
-}) {
-  const c = colors();
-  const anchored = computed(() => {
-    const byLine = new Map<number, OpenUiDiffAnnotation[]>();
-    const hunkLevel: OpenUiDiffAnnotation[] = [];
-    for (const ann of props.annotations) {
-      if (ann.line <= 0) {
-        hunkLevel.push(ann);
-      } else {
-        const list = byLine.get(ann.line) ?? [];
-        list.push(ann);
-        byLine.set(ann.line, list);
-      }
-    }
-    return { byLine, hunkLevel };
-  });
-
-  const renderedLines = computed(() => {
-    const entries = props.hunks.map((hunk) => {
-      const rows = diffRowsOfHunk(hunk);
-      return { hunk, rows };
-    });
-    // Prefer anchoring an annotation to its new-file line once; fall back to old-file line
-    // only when no row in the hunk carries that new-file line (e.g. a pure deletion).
-    const placed = new Set<number>();
-    const rowAnnotations = new Map<string, OpenUiDiffAnnotation[]>();
-    const newLineOwners = new Map<number, string>();
-    const oldLineOwners = new Map<number, string>();
-    entries.forEach((entry, hIdx) => {
-      entry.rows.forEach((r, rIdx) => {
-        const key = `${String(hIdx)}:${String(rIdx)}`;
-        if (r.new !== null && !newLineOwners.has(r.new)) {
-          newLineOwners.set(r.new, key);
-        }
-        if (r.old !== null && !oldLineOwners.has(r.old)) {
-          oldLineOwners.set(r.old, key);
-        }
-      });
-    });
-    const unanchored: OpenUiDiffAnnotation[] = [];
-    for (const [line, list] of anchored().byLine) {
-      const owner = newLineOwners.get(line) ?? oldLineOwners.get(line);
-      if (owner) {
-        const existing = rowAnnotations.get(owner) ?? [];
-        existing.push(...list);
-        rowAnnotations.set(owner, existing);
-        placed.add(line);
-      } else {
-        unanchored.push(...list);
-      }
-    }
-    return { entries, rowAnnotations, unanchored };
-  });
-
-  const firstLine = () => props.hunks[0]?.newStart ?? 1;
-
-  return (
-    <View
-      testID={`openui-diff-${props.file}`}
-      style={{
-        borderWidth: border.hair,
-        borderColor: c().border,
-        borderRadius: radius.md,
-        backgroundColor: c().surface,
-        overflow: "hidden",
-      }}
-    >
-      <View
-        style={{
-          ...row,
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: space[8],
-          paddingHorizontal: space[12],
-          paddingVertical: space[8],
-          borderBottomWidth: border.hair,
-          borderColor: c().border,
-          backgroundColor: c().canvas,
-        }}
-      >
-        <View
-          style={{
-            ...row,
-            alignItems: "center",
-            gap: space[8],
-            flex: 1,
-            minWidth: 0,
-          }}
-        >
-          <Icon name="file" size={icon.sm} tone="muted" />
-          <Label
-            variant="small"
-            mono
-            weight={weight.medium}
-            lines={1}
-            style={{ flex: 1, minWidth: 0 }}
-          >
-            {props.file}
-          </Label>
-          <If when={props.plus > 0}>
-            <Label variant="caption" mono tone="green">
-              {`+${String(props.plus)}`}
-            </Label>
-          </If>
-          <If when={props.minus > 0}>
-            <Label variant="caption" mono tone="red">
-              {`-${String(props.minus)}`}
-            </Label>
-          </If>
-        </View>
-        <If when={Boolean(props.onOpenFile)}>
-          <Button
-            label={uiText("openUiOpenFile")}
-            icon="external"
-            tone="ghost"
-            size={control.sm}
-            iconSize={icon.sm}
-            labelVariant="caption"
-            onPress={() =>
-              props.onOpenFile?.({ path: props.file, line: firstLine() })
-            }
-          />
-        </If>
-      </View>
-
-      <If when={Boolean(props.summary)}>
-        <View
-          style={{
-            paddingHorizontal: space[12],
-            paddingVertical: space[8],
-            borderBottomWidth: border.hair,
-            borderColor: c().border,
-          }}
-        >
-          <Label variant="small" tone="mutedInk">
-            {props.summary ?? ""}
-          </Label>
-        </View>
-      </If>
-
-      <Each of={anchored().hunkLevel} key="index">
-        {(ann) => <AnnotationCard annotation={ann()} />}
-      </Each>
-
-      <Scroll style={{ maxHeight: diffMaxHeight }}>
-        <View style={{ paddingVertical: space[4] }}>
-          <Each of={renderedLines().entries} key="index">
-            {(entry, hIdx) => (
-              <View>
-                <If when={Boolean(entry().hunk.heading)}>
-                  <View
-                    style={{
-                      paddingHorizontal: space[12],
-                      paddingVertical: space[4],
-                    }}
-                  >
-                    <Label variant="caption" mono tone="faint">
-                      {`@@ -${String(entry().hunk.oldStart)},${String(entry().hunk.oldLines)} +${String(entry().hunk.newStart)},${String(entry().hunk.newLines)} @@ ${entry().hunk.heading}`}
-                    </Label>
-                  </View>
-                </If>
-                <Each of={entry().rows} key="index">
-                  {(lineRow, rIdx) => {
-                    const matched = () =>
-                      renderedLines().rowAnnotations.get(
-                        `${String(hIdx())}:${String(rIdx())}`,
-                      ) ?? [];
-                    return (
-                      <View>
-                        <InlineDiffRow line={lineRow()} />
-                        <Each of={matched()} key="index">
-                          {(ann) => <AnnotationCard annotation={ann()} />}
-                        </Each>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            )}
-          </Each>
-        </View>
-      </Scroll>
-
-      <Each of={renderedLines().unanchored} key="index">
-        {(ann) => <AnnotationCard annotation={ann()} />}
-      </Each>
-    </View>
-  );
-}
-
-function LiveDiffRefBlock(props: {
-  file: string;
-  hunkIndex?: number;
-  fromLine?: number;
-  toLine?: number;
-  summary?: string;
-  annotations: readonly OpenUiDiffAnnotation[];
-  conversationId?: string;
-  onOpenFile?: OpenReference;
-}) {
-  const host = useHost();
-  const c = colors();
-  const loading = signal(false);
-  const error = signal<string | undefined>(undefined);
-  const resolved = signal<GenerativeUiDiffRefResult | undefined>(undefined);
-
-  let activeReq = 0;
-  let disposed = false;
-  cleanup(() => {
-    disposed = true;
-    activeReq += 1;
-  });
-
-  effect(() => {
-    const file = props.file;
-    const convId = props.conversationId;
-    const hunkIndex = props.hunkIndex;
-    const fromLine = props.fromLine;
-    const toLine = props.toLine;
-    if (!file || !host.can("generativeUi.resolveDiff")) {
-      return;
-    }
-    const req = ++activeReq;
-    untracked(() => {
-      loading.set(true);
-      error.set(undefined);
-      void (
-        host.call as (
-          target: string,
-          action: string,
-          args: Record<string, unknown>,
-        ) => Promise<GenerativeUiDiffRefResult>
-      )("generativeUi", "resolveDiff", {
-        file,
-        ...(convId ? { conversationId: convId } : {}),
-        ...(hunkIndex !== undefined ? { hunkIndex } : {}),
-        ...(fromLine !== undefined ? { fromLine } : {}),
-        ...(toLine !== undefined ? { toLine } : {}),
-      })
-        .then((res) => {
-          if (!disposed && req === activeReq) resolved.set(res);
-        })
-        .catch((err) => {
-          if (!disposed && req === activeReq) error.set(problemText(err));
-        })
-        .finally(() => {
-          if (!disposed && req === activeReq) loading.set(false);
-        });
-    });
-  });
-
-  return (
-    <View>
-      <If when={loading()}>
-        <SkeletonBar width="100%" height={diffSkeletonHeight} />
-      </If>
-      <If when={!loading() && Boolean(resolved())}>
-        <If
-          when={(resolved()?.hunks.length ?? 0) > 0}
-          else={
-            <View
-              style={{
-                padding: space[12],
-                gap: space[4],
-                borderWidth: border.hair,
-                borderColor: c().border,
-                borderRadius: radius.md,
-                backgroundColor: c().surface,
-              }}
-            >
-              <Label variant="small" mono weight={weight.medium}>
-                {props.file}
-              </Label>
-              <Label variant="caption" tone="muted">
-                {uiText("openUiDiffEmpty")}
-              </Label>
-              <Each of={props.annotations} key="index">
-                {(ann) => <AnnotationCard annotation={ann()} />}
-              </Each>
-            </View>
-          }
-        >
-          <InlineDiffBlock
-            file={resolved()?.file ?? props.file}
-            hunks={resolved()?.hunks ?? []}
-            plus={resolved()?.plus ?? 0}
-            minus={resolved()?.minus ?? 0}
-            summary={props.summary}
-            annotations={props.annotations}
-            onOpenFile={props.onOpenFile}
-          />
-        </If>
-      </If>
-      <If when={!loading() && !resolved()}>
-        <View
-          style={{
-            padding: space[12],
-            gap: space[4],
-            borderWidth: border.hair,
-            borderColor: c().border,
-            borderRadius: radius.md,
-            backgroundColor: c().surface,
-          }}
-        >
-          <View
-            style={{
-              ...row,
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: space[8],
-            }}
-          >
-            <Label variant="small" mono weight={weight.medium}>
-              {props.file}
-            </Label>
-            <If when={Boolean(props.onOpenFile)}>
-              <Button
-                label={uiText("openUiOpenFile")}
-                icon="external"
-                tone="ghost"
-                size={control.sm}
-                iconSize={icon.sm}
-                labelVariant="caption"
-                onPress={() => props.onOpenFile?.({ path: props.file })}
-              />
-            </If>
-          </View>
-          <Label variant="caption" tone="muted">
-            {error() ?? uiText("openUiDiffUnavailable")}
-          </Label>
-          <Each of={props.annotations} key="index">
-            {(ann) => <AnnotationCard annotation={ann()} />}
-          </Each>
-        </View>
-      </If>
-    </View>
-  );
-}
-
 function SectionNode(props: {
   title: string;
   description?: string;
   badge?: string;
-  defaultCollapsed: boolean;
+  collapsed: boolean;
+  onToggle: () => void;
   children: () => JSX.Element;
 }) {
   const c = colors();
-  const collapsed = signal(props.defaultCollapsed);
   return (
     <View
       style={{
@@ -683,8 +204,8 @@ function SectionNode(props: {
         role="button"
         focusable
         accessibilityLabel={props.title}
-        accessibilityState={{ expanded: !collapsed() }}
-        onPress={() => collapsed.set(!collapsed())}
+        accessibilityState={{ expanded: !props.collapsed }}
+        onPress={props.onToggle}
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
@@ -718,9 +239,9 @@ function SectionNode(props: {
             </Label>
           </If>
         </View>
-        <RowChevron open={!collapsed()} />
+        <RowChevron open={!props.collapsed} />
       </View>
-      <If when={!collapsed()}>
+      <If when={!props.collapsed}>
         <View
           style={{
             paddingHorizontal: space[12],
@@ -738,48 +259,17 @@ function SectionNode(props: {
   );
 }
 
-function TabsNode(props: {
-  tabs: readonly { id: string; label: string; children: unknown }[];
-  defaultTab?: string;
-  renderChildren: (children: unknown) => JSX.Element;
-}) {
-  const active = signal(props.defaultTab ?? props.tabs[0]?.id ?? "");
-  const options = computed(() =>
-    props.tabs.map((t) => ({ value: t.id, label: t.label })),
-  );
-  const current = computed(
-    () => props.tabs.find((t) => t.id === active()) ?? props.tabs[0],
-  );
-  return (
-    <View style={{ gap: space[8] }}>
-      <Segmented
-        options={options()}
-        value={current()?.id ?? ""}
-        subtle
-        onChange={(next) => active.set(next)}
-      />
-      <If when={current()}>
-        {(tab) => (
-          <View style={{ gap: space[8] }}>
-            {props.renderChildren(tab().children)}
-          </View>
-        )}
-      </If>
-    </View>
-  );
-}
-
 function ChecklistNode(props: {
   title?: string;
   items: readonly string[];
   submitLabel?: string;
+  checkedMap: Readonly<Record<number, boolean>>;
+  onToggleItem: (index: number, next: boolean) => void;
   onDraft?: (text: string) => void;
 }) {
   const c = colors();
-  const checked = signal<Record<number, boolean>>({});
-  const selectedItems = computed(() =>
-    props.items.filter((_, idx) => Boolean(checked()[idx])),
-  );
+  const selectedItems = () =>
+    props.items.filter((_, idx) => Boolean(props.checkedMap[idx]));
 
   return (
     <View
@@ -802,9 +292,9 @@ function ChecklistNode(props: {
           <View style={{ ...row, alignItems: "center", gap: space[8] }}>
             <CheckControl
               label={item()}
-              checked={Boolean(checked()[idx()])}
+              checked={Boolean(props.checkedMap[idx()])}
               size={icon.md}
-              onChange={(next) => checked.set({ ...checked(), [idx()]: next })}
+              onChange={(next) => props.onToggleItem(idx(), next)}
             />
             <Label variant="small" style={{ flex: 1, minWidth: 0 }}>
               {item()}
@@ -821,7 +311,8 @@ function ChecklistNode(props: {
             onPress={() => {
               const summary = selectedItems()
                 .map((s) => `- ${s}`)
-                .join("\n");
+                .join("\n")
+                .slice(0, MAX_DRAFT_CHARS);
               props.onDraft?.(summary);
             }}
           />
@@ -833,8 +324,9 @@ function ChecklistNode(props: {
 
 /**
  * Native `nsh` renderer for Yuki's OpenUI Lang (`render_ui`) tool blocks.
- * Renders directly in the chat message with Tone UI tokens, reactive `$state`,
- * inline code diffs with per-line modification annotations, and live workspace DiffRef.
+ * - Throttles streaming parses at 120ms to avoid main-thread churn.
+ * - Preserves Section collapse, Tab selection, Checklist state, and DiffRef cache across `$state` toggles.
+ * - Renders inline code diffs with per-line modification annotations and live workspace DiffRef.
  */
 export function OpenUiView(props: {
   value: OpenUiBlock;
@@ -846,41 +338,94 @@ export function OpenUiView(props: {
 }) {
   const host = useHost();
   const c = colors();
+
+  // Persistent per-card interactive state (survives `$state` re-evaluations).
   const stateOverrides = signal<Record<string, unknown>>({});
+  const sectionCollapsed = signal<Record<string, boolean>>({});
+  const activeTabs = signal<Record<string, string>>({});
+  const checklistState = signal<Record<string, Record<number, boolean>>>({});
+  const diffCache = new Map<string, GenerativeUiDiffRefResult>();
+
   const showSource = signal(false);
   const savingArtifact = signal(false);
 
-  const parsed = computed(() =>
-    parseOpenUiLang(props.value.code, { streaming: props.value.streaming }),
-  );
+  // Throttled streaming snapshot (mirrors `widget.tsx` 120ms cadence).
+  const liveSnapshot = signal<{ code: string; streaming: boolean }>({
+    code: props.value.code,
+    streaming: props.value.streaming,
+  });
+  let streamTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    clearTimeout(streamTimer);
+  });
+  effect(() => {
+    const code = props.value.code;
+    const streaming = props.value.streaming;
+    untracked(() => {
+      const current = liveSnapshot();
+      if (current.code === code && current.streaming === streaming) {
+        return;
+      }
+      if (!streaming) {
+        clearTimeout(streamTimer);
+        streamTimer = undefined;
+        liveSnapshot.set({ code, streaming: false });
+      } else if (streamTimer === undefined) {
+        streamTimer = setTimeout(() => {
+          streamTimer = undefined;
+          liveSnapshot.set({
+            code: props.value.code,
+            streaming: props.value.streaming,
+          });
+        }, STREAM_INTERVAL_MS);
+      }
+    });
+  });
+
+  const parsed = computed(() => {
+    const snap = liveSnapshot();
+    return parseOpenUiLang(snap.code, { streaming: snap.streaming });
+  });
   const initialEval = computed(() =>
     evaluateOpenUiProgram(parsed(), YUKI_OPENUI_LIBRARY, {
-      streaming: props.value.streaming,
+      streaming: liveSnapshot().streaming,
     }),
   );
   const evaluated = computed(() =>
     evaluateOpenUiProgram(parsed(), YUKI_OPENUI_LIBRARY, {
       stateOverrides: stateOverrides(),
-      streaming: props.value.streaming,
+      streaming: liveSnapshot().streaming,
     }),
   );
   const renderItems = computed(() => {
     const root = evaluated().root;
-    if (!root) return [];
+    if (!root) {
+      return [];
+    }
+    const snap = liveSnapshot();
     return [
       {
-        rev: JSON.stringify([
-          props.value.code,
-          props.value.streaming,
-          stateOverrides(),
-        ]),
+        rev: JSON.stringify([snap.code, snap.streaming, stateOverrides()]),
         node: root,
       },
     ];
   });
 
+  const safeOpenFile: OpenReference | undefined = props.onOpenFile
+    ? (ref) => {
+        const clean = sanitizeWorkspacePath(ref.path);
+        if (clean) {
+          props.onOpenFile?.(
+            ref.line === undefined
+              ? { path: clean }
+              : { path: clean, line: ref.line },
+          );
+        }
+      }
+    : undefined;
+
   const handlers: ActionHandlers = {
-    onOpenFile: props.onOpenFile,
+    onOpenFile: safeOpenFile,
     onDraft: props.onDraft,
     setState: (name, value) => {
       stateOverrides.set({ ...stateOverrides(), [name]: value });
@@ -902,7 +447,9 @@ export function OpenUiView(props: {
     host.can("artifacts.create");
 
   async function saveAsArtifact() {
-    if (savingArtifact() || !props.conversationId) return;
+    if (savingArtifact() || !props.conversationId) {
+      return;
+    }
     savingArtifact.set(true);
     try {
       const markdown = openUiToMarkdown(
@@ -935,25 +482,22 @@ export function OpenUiView(props: {
     }
   }
 
-  const renderList = (children: unknown): JSX.Element => {
+  const renderList = (children: unknown, pathPrefix: string): JSX.Element => {
     const items = Array.isArray(children)
-      ? children.filter(
-          (x): x is OpenUiElement =>
-            typeof x === "object" &&
-            x !== null &&
-            (x as { kind?: unknown }).kind === "element",
-        )
+      ? children.filter(isOpenUiElement)
       : [];
     return (
       <>
         <Each of={items} key="index">
-          {(child) => renderNode(child())}
+          {(child, idx) =>
+            renderNode(child(), `${pathPrefix}.${String(idx())}`)
+          }
         </Each>
       </>
     );
   };
 
-  const renderNode = (el: OpenUiElement): JSX.Element => {
+  const renderNode = (el: OpenUiElement, nodePath: string): JSX.Element => {
     const p = el.props;
     switch (el.type) {
       case "Walkthrough":
@@ -996,12 +540,12 @@ export function OpenUiView(props: {
                   >
                     <Badge
                       label={String(p.badge ?? "")}
-                      tone={mapTone(p.tone)}
+                      tone={mapUiTone(p.tone)}
                       size="caption"
                     />
                   </If>
                 </View>
-                <If when={props.value.streaming}>
+                <If when={liveSnapshot().streaming}>
                   <Badge
                     label={uiText("openUiStreaming")}
                     tone="blue"
@@ -1019,7 +563,9 @@ export function OpenUiView(props: {
                 </Selectable>
               </If>
             </View>
-            <View style={{ gap: space[8] }}>{renderList(p.children)}</View>
+            <View style={{ gap: space[8] }}>
+              {renderList(p.children, nodePath)}
+            </View>
           </View>
         );
 
@@ -1038,12 +584,14 @@ export function OpenUiView(props: {
                 : { gap: space[8] }
             }
           >
-            {renderList(p.children)}
+            {renderList(p.children, nodePath)}
           </View>
         );
       }
 
-      case "Section":
+      case "Section": {
+        const isCollapsed = () =>
+          sectionCollapsed()[nodePath] ?? p.collapsed === true;
         return (
           <SectionNode
             title={String(p.title ?? "")}
@@ -1051,21 +599,24 @@ export function OpenUiView(props: {
               typeof p.description === "string" ? p.description : undefined
             }
             badge={typeof p.badge === "string" ? p.badge : undefined}
-            defaultCollapsed={p.collapsed === true}
+            collapsed={isCollapsed()}
+            onToggle={() =>
+              sectionCollapsed.set({
+                ...sectionCollapsed(),
+                [nodePath]: !isCollapsed(),
+              })
+            }
           >
-            {() => renderList(p.children)}
+            {() => renderList(p.children, nodePath)}
           </SectionNode>
         );
+      }
 
       case "Tabs": {
         const rawTabs = Array.isArray(p.items) ? p.items : [];
         const tabs = rawTabs
           .filter(
-            (x): x is OpenUiElement =>
-              typeof x === "object" &&
-              x !== null &&
-              (x as { kind?: unknown }).kind === "element" &&
-              (x as { type?: unknown }).type === "Tab",
+            (x): x is OpenUiElement => isOpenUiElement(x) && x.type === "Tab",
           )
           .map((t, idx) => ({
             id:
@@ -1078,15 +629,32 @@ export function OpenUiView(props: {
                 : `Tab ${String(idx + 1)}`,
             children: t.props.children,
           }));
-        if (tabs.length === 0) return <View />;
+        if (tabs.length === 0) {
+          return <View />;
+        }
+        const defaultId =
+          typeof p.defaultTab === "string" ? p.defaultTab : (tabs[0]?.id ?? "");
+        const selectedId = () => activeTabs()[nodePath] ?? defaultId;
+        const currentTab = () =>
+          tabs.find((t) => t.id === selectedId()) ?? tabs[0];
         return (
-          <TabsNode
-            tabs={tabs}
-            defaultTab={
-              typeof p.defaultTab === "string" ? p.defaultTab : undefined
-            }
-            renderChildren={renderList}
-          />
+          <View style={{ gap: space[8] }}>
+            <Segmented
+              options={tabs.map((t) => ({ value: t.id, label: t.label }))}
+              value={currentTab()?.id ?? ""}
+              subtle
+              onChange={(next) =>
+                activeTabs.set({ ...activeTabs(), [nodePath]: next })
+              }
+            />
+            <If when={currentTab()}>
+              {(tab) => (
+                <View style={{ gap: space[8] }}>
+                  {renderList(tab().children, `${nodePath}:${tab().id}`)}
+                </View>
+              )}
+            </If>
+          </View>
         );
       }
 
@@ -1114,7 +682,7 @@ export function OpenUiView(props: {
                 {String(p.subtitle ?? "")}
               </Label>
             </If>
-            {renderList(p.children)}
+            {renderList(p.children, nodePath)}
           </View>
         );
 
@@ -1134,7 +702,7 @@ export function OpenUiView(props: {
             minus={minus}
             summary={typeof p.summary === "string" ? p.summary : undefined}
             annotations={extractAnnotations(p.annotations)}
-            onOpenFile={props.onOpenFile}
+            onOpenFile={safeOpenFile}
           />
         );
       }
@@ -1151,7 +719,9 @@ export function OpenUiView(props: {
             summary={typeof p.summary === "string" ? p.summary : undefined}
             annotations={extractAnnotations(p.annotations)}
             conversationId={props.conversationId}
-            onOpenFile={props.onOpenFile}
+            streaming={liveSnapshot().streaming}
+            cache={diffCache}
+            onOpenFile={safeOpenFile}
           />
         );
 
@@ -1224,7 +794,7 @@ export function OpenUiView(props: {
           >
             <Badge
               label={String(p.title ?? "")}
-              tone={mapTone(p.tone)}
+              tone={mapUiTone(p.tone)}
               size="small"
             />
             <If when={typeof p.body === "string" && p.body.trim() !== ""}>
@@ -1241,12 +811,13 @@ export function OpenUiView(props: {
         return (
           <Badge
             label={String(p.label ?? "")}
-            tone={mapTone(p.tone)}
+            tone={mapUiTone(p.tone)}
             size="small"
           />
         );
 
-      case "Metric":
+      case "Metric": {
+        const deltaTone = mapUiTone(p.tone);
         return (
           <View
             style={{
@@ -1272,11 +843,11 @@ export function OpenUiView(props: {
                   variant="caption"
                   mono
                   tone={
-                    mapTone(p.tone) === "neutral"
+                    deltaTone === "neutral"
                       ? "muted"
-                      : mapTone(p.tone) === "warning"
+                      : deltaTone === "warning"
                         ? "warningInk"
-                        : (mapTone(p.tone) as "blue" | "green" | "red")
+                        : deltaTone
                   }
                 >
                   {String(p.delta ?? "")}
@@ -1285,6 +856,7 @@ export function OpenUiView(props: {
             </View>
           </View>
         );
+      }
 
       case "Table": {
         const columns = Array.isArray(p.columns) ? p.columns.map(String) : [];
@@ -1374,6 +946,16 @@ export function OpenUiView(props: {
             submitLabel={
               typeof p.submitLabel === "string" ? p.submitLabel : undefined
             }
+            checkedMap={checklistState()[nodePath] ?? {}}
+            onToggleItem={(idx, next) =>
+              checklistState.set({
+                ...checklistState(),
+                [nodePath]: {
+                  ...(checklistState()[nodePath] ?? {}),
+                  [idx]: next,
+                },
+              })
+            }
             onDraft={props.onDraft}
           />
         );
@@ -1382,7 +964,7 @@ export function OpenUiView(props: {
       case "ActionBar":
         return (
           <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
-            {renderList(p.actions)}
+            {renderList(p.actions, nodePath)}
           </View>
         );
 
@@ -1471,7 +1053,7 @@ export function OpenUiView(props: {
         when={renderItems().length > 0}
         else={
           <If
-            when={props.value.streaming}
+            when={liveSnapshot().streaming}
             else={
               <View
                 style={{
@@ -1494,7 +1076,7 @@ export function OpenUiView(props: {
         }
       >
         <Each of={renderItems()} key={(item) => item.rev}>
-          {(item) => renderNode(item().node)}
+          {(item) => renderNode(item().node, "0")}
         </Each>
       </If>
 

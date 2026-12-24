@@ -82,6 +82,10 @@ export const chatMessages = {
     "Live workspace diff is unavailable in this chat.",
     "当前对话无法直接读取实时工作区差异。",
   ],
+  openUiDiffTruncated: [
+    "Diff preview truncated. Open file to view all changes.",
+    "差异预览已截断，请打开文件查看完整改动。",
+  ],
   openUiSendChecked: ["Send checked items", "发送已勾选项"],
   openUiStreaming: ["Streaming", "绘制中"],
   openUiCodeSnippet: ["Code snippet", "代码片段"],

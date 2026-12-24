@@ -1,10 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isRenderUiTool,
   isShowWidgetTool,
   type AgentMessage,
+  type BoardTaskDetail,
+  type GenerativeUiDiffRefResult,
   type HostPluginView,
 } from "@yuki/client-contracts";
 import { assert, describe, expect, it } from "vitest";
@@ -485,6 +488,144 @@ describe("Host plugins wire & World integration", () => {
       ).toBe(false);
     } finally {
       await restarted.stop();
+    }
+  });
+
+  it("resolves live task worktree hunks via generativeUi.resolveDiff with filtering, path guards, and disable cleanup", async () => {
+    const dir = tempDir("yuki-genui-diffref-");
+    const repoDir = join(dir, "repo");
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Yuki Test",
+          GIT_AUTHOR_EMAIL: "yuki-test@example.com",
+          GIT_COMMITTER_NAME: "Yuki Test",
+          GIT_COMMITTER_EMAIL: "yuki-test@example.com",
+        },
+      }).trim();
+
+    git("init", "-b", "main");
+    const baseLines = Array.from(
+      { length: 30 },
+      (_, i) => `export const v${String(i + 1)} = ${String(i + 1)};`,
+    );
+    writeFileSync(join(repoDir, "src", "math.ts"), `${baseLines.join("\n")}\n`);
+    git("add", ".");
+    git("commit", "-m", "init");
+
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("done");
+    });
+    const world = await World.start({
+      dataDir: join(dir, "data"),
+      runtimes: registryOf(runtime),
+      taskRuns: false,
+    });
+    try {
+      const worker = await world.agent("Worker", "claude");
+      const { project } = await world.project(repoDir);
+      const created = (await world.call("tasks", "create", {
+        projectId: project.id,
+        tasks: [{ title: "DiffRef check", assignee: worker.id }],
+      })) as { tasks: BoardTaskDetail[] };
+      const task = created.tasks[0]!;
+      const taskChatId = task.executionConversationId!;
+
+      // Attach a deterministic real git worktree with two distinct hunks.
+      const wtDir = join(dir, "worktrees", "wt-diffref");
+      mkdirSync(join(dir, "worktrees"), { recursive: true });
+      git(
+        "worktree",
+        "add",
+        "-b",
+        `yuki/task-${String(task.number)}`,
+        wtDir,
+        "main",
+      );
+      const modified = [...baseLines];
+      modified[1] = "export const v2 = 200;";
+      modified[27] = "export const v28 = 2800;";
+      writeFileSync(join(wtDir, "src", "math.ts"), `${modified.join("\n")}\n`);
+      const directoryId = task.directoryIds?.[0] ?? project.id;
+      world.host.product.tasks.board.setWorktree(
+        task.id,
+        directoryId,
+        wtDir,
+        `yuki/task-${String(task.number)}`,
+      );
+
+      const all = (await world.call("generativeUi", "resolveDiff", {
+        conversationId: taskChatId,
+        file: "./src/math.ts",
+      })) as GenerativeUiDiffRefResult;
+      expect(all.file).toBe("src/math.ts");
+      expect(all.plus).toBe(2);
+      expect(all.minus).toBe(2);
+      expect(all.hunks).toHaveLength(2);
+      expect(all.truncated).toBe(false);
+
+      const secondOnly = (await world.call("generativeUi", "resolveDiff", {
+        conversationId: taskChatId,
+        file: "src/math.ts",
+        hunkIndex: 1,
+      })) as GenerativeUiDiffRefResult;
+      expect(secondOnly.hunks).toHaveLength(1);
+      expect(
+        secondOnly.hunks[0]?.lines.some((l) => l.text.includes("2800")),
+      ).toBe(true);
+
+      const ranged = (await world.call("generativeUi", "resolveDiff", {
+        conversationId: taskChatId,
+        file: "src/math.ts",
+        fromLine: 1,
+        toLine: 5,
+      })) as GenerativeUiDiffRefResult;
+      expect(ranged.hunks).toHaveLength(1);
+      expect(ranged.hunks[0]?.lines.some((l) => l.text.includes("200"))).toBe(
+        true,
+      );
+
+      // Unsafe paths and invalid ranges are rejected upfront
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: "../etc/passwd",
+        }),
+      ).rejects.toThrow(/invalid_path|traversal|relative/i);
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: ".git/config",
+        }),
+      ).rejects.toThrow(/invalid_path|traversal|\.git/i);
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: "src/math.ts",
+          fromLine: 20,
+          toLine: 5,
+        }),
+      ).rejects.toThrow(/fromLine|invalid_range/i);
+
+      // Disabling plugin tears down its wire op cleanly
+      await world.call("plugins", "setEnabled", {
+        pluginId: GENERATIVE_UI_PLUGIN_ID,
+        enabled: false,
+      });
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: "src/math.ts",
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await world.stop();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

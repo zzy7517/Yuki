@@ -4,6 +4,7 @@ import {
   openUiFrom,
   openUiToMarkdown,
   parseUnifiedPatchHunks,
+  sanitizeWorkspacePath,
 } from "../src/plugins";
 import {
   YUKI_OPENUI_LIBRARY,
@@ -66,6 +67,15 @@ test("openUiFrom extracts streaming and completed render_ui blocks and parses un
   );
   expect(md).toContain("# Full Walkthrough");
   expect(md).toContain("hello");
+
+  // Workspace path sanitizer blocks traversal, absolute paths, and .git
+  expect(sanitizeWorkspacePath("./src/auth/verify.ts")).toBe(
+    "src/auth/verify.ts",
+  );
+  expect(sanitizeWorkspacePath("../etc/passwd")).toBeUndefined();
+  expect(sanitizeWorkspacePath("/etc/passwd")).toBeUndefined();
+  expect(sanitizeWorkspacePath("C:/Windows/win.ini")).toBeUndefined();
+  expect(sanitizeWorkspacePath(".git/HEAD")).toBeUndefined();
 });
 
 test("OpenUiView renders inline DiffHunk + Annotations, resolves live DiffRef, toggles $state, and fires host actions", async () => {
@@ -87,10 +97,20 @@ test("OpenUiView renders inline DiffHunk + Annotations, resolves live DiffRef, t
   await app.waitFor("text:if (v === 0) return false;");
   expect(app.texts().filter((t) => t === "Invariant")).toHaveLength(1);
 
-  // Reactive $state toggle updates button label locally without a model round-trip
+  // Collapse section 1, then toggle reactive $state: section stays collapsed and DiffRef is NOT refetched!
+  await app.press("label:1. Store write lock");
+  expect(app.shows("text:Serialized rename")).toBe(false);
+
   expect(app.shows("label:Show extra note")).toBe(true);
   await app.press("label:Show extra note");
   await app.waitFor("label:Hide extra note");
+  expect(app.shows("text:Serialized rename")).toBe(false);
+
+  const resolveCalls = app
+    .texts()
+    .flatMap((t) => t.split("\n"))
+    .filter((line) => line.startsWith("call:generativeUi.resolveDiff:"));
+  expect(resolveCalls).toHaveLength(1);
 
   // Host actions (@OpenDiff and @ToAssistant) fire cleanly
   await app.press("label:Open store.ts");
