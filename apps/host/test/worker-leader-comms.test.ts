@@ -234,6 +234,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         "list_artifacts",
         "read_artifact",
         "read_widget_guide",
+        "render_ui",
         "show_widget",
         "write_artifact",
       ]);

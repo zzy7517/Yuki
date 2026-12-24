@@ -1,9 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  isRenderUiTool,
   isShowWidgetTool,
   type AgentMessage,
+  type BoardTaskDetail,
+  type GenerativeUiDiffRefResult,
   type HostPluginView,
 } from "@yuki/client-contracts";
 import { assert, describe, expect, it } from "vitest";
@@ -146,19 +150,44 @@ describe("GenerativeUiPlugin", () => {
         conversationId: "c1",
       });
       expect(bundle.tools.map((t) => t.name)).toEqual([
+        "render_ui",
         "show_widget",
         "read_widget_guide",
       ]);
       expect(bundle.instructions).toEqual([GENERATIVE_UI_TOOL_INSTRUCTIONS]);
 
+      const renderUi = bundle.tools.find((t) => t.name === "render_ui");
       const showWidget = bundle.tools.find((t) => t.name === "show_widget");
       const readGuide = bundle.tools.find(
         (t) => t.name === "read_widget_guide",
       );
+      assert.isDefined(renderUi);
       assert.isDefined(showWidget);
       assert.isDefined(readGuide);
 
       const signal = new AbortController().signal;
+
+      // render_ui validates title, code, and OpenUI Lang syntax / root
+      const badOpenUi = renderUi.handler(
+        { title: "Broken", code: 'root = UnknownComponent("x")' },
+        { signal },
+      );
+      expect((badOpenUi as { isError?: boolean }).isError).toBe(true);
+
+      const okOpenUi = renderUi.handler(
+        {
+          title: "Auth Diff Walkthrough",
+          code: [
+            'root = Walkthrough("Auth Fix", "Tightened token check", [sec1])',
+            'sec1 = Section("Verify", [h1])',
+            'h1 = DiffHunk("src/auth.ts", "@@ -1,2 +1,2 @@\\n-old\\n+new", [a1], 1)',
+            'a1 = Annotation(1, "Why", "Reject expired tokens", "warning")',
+          ].join("\n"),
+        },
+        { signal },
+      );
+      expect(typeof okOpenUi).toBe("string");
+      expect(String(okOpenUi)).toContain("Auth Diff Walkthrough");
 
       // Empty title, empty code, and oversized payloads fail with actionable errors
       const noTitle = showWidget.handler(
@@ -215,13 +244,17 @@ describe("GenerativeUiPlugin", () => {
     }
   });
 
-  it("matches only Yuki or bare show_widget names, rejects third-party MCP spoofing, and preserves details in replyOf", () => {
+  it("matches only Yuki or bare render_ui/show_widget names, rejects third-party MCP spoofing, and preserves details in replyOf", () => {
     expect(isShowWidgetTool("show_widget")).toBe(true);
     expect(isShowWidgetTool("mcp__yuki__show_widget")).toBe(true);
     expect(isShowWidgetTool("yuki__show_widget")).toBe(true);
     expect(isShowWidgetTool("mcp__evil__show_widget")).toBe(false);
     expect(isShowWidgetTool("evil__show_widget")).toBe(false);
     expect(isShowWidgetTool("write_artifact")).toBe(false);
+    expect(isRenderUiTool("render_ui")).toBe(true);
+    expect(isRenderUiTool("mcp__yuki__render_ui")).toBe(true);
+    expect(isRenderUiTool("yuki__render_ui")).toBe(true);
+    expect(isRenderUiTool("mcp__evil__render_ui")).toBe(false);
 
     const zeroUsage = {
       input: 0,
@@ -285,6 +318,42 @@ describe("GenerativeUiPlugin", () => {
       title: "Throughput",
       widget_code: "<svg viewBox='0 0 100 40'></svg>",
     });
+
+    const openUiReply = replyOf([
+      { role: "user", content: "explain diff", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "call-openui",
+            name: "mcp__yuki__render_ui",
+            arguments: {
+              title: "Diff Walkthrough",
+              code: 'root = Walkthrough("Diff Walkthrough", null, [Text("hi")])',
+            },
+          },
+        ],
+        api: "anthropic-messages",
+        provider: "anthropic",
+        model: "claude",
+        usage: zeroUsage,
+        stopReason: "toolUse",
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call-openui",
+        toolName: "mcp__yuki__render_ui",
+        content: [{ type: "text", text: "Rendered native OpenUI view" }],
+        isError: false,
+        timestamp: 3,
+      },
+    ]);
+    expect(openUiReply.activity[0]?.details).toEqual({
+      title: "Diff Walkthrough",
+      code: 'root = Walkthrough("Diff Walkthrough", null, [Text("hi")])',
+    });
   });
 });
 
@@ -312,8 +381,22 @@ describe("Host plugins wire & World integration", () => {
       assert.isDefined(memLog);
       expect(genUi.enabled).toBe(true);
       expect(genUi.toggleable).toBe(true);
+      expect(genUi.version).toBe("2.0.0");
+      expect(genUi.capabilities).toEqual([
+        "mcp:tools",
+        "workspace:read",
+        "wire:ops",
+      ]);
       expect(memLog.toggleable).toBe(false);
       expect(memLog.managedBy).toBe("memory");
+
+      // generativeUi.resolveDiff rejects free chats without a task workspace context
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: conversation.id,
+          file: "src/app.ts",
+        }),
+      ).rejects.toThrow(/task workspace context/i);
 
       // Register a plugin attempting to collide with a built-in host tool (`list_projects`)
       world.host.product.plugins.register({
@@ -405,6 +488,144 @@ describe("Host plugins wire & World integration", () => {
       ).toBe(false);
     } finally {
       await restarted.stop();
+    }
+  });
+
+  it("resolves live task worktree hunks via generativeUi.resolveDiff with filtering, path guards, and disable cleanup", async () => {
+    const dir = tempDir("yuki-genui-diffref-");
+    const repoDir = join(dir, "repo");
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Yuki Test",
+          GIT_AUTHOR_EMAIL: "yuki-test@example.com",
+          GIT_COMMITTER_NAME: "Yuki Test",
+          GIT_COMMITTER_EMAIL: "yuki-test@example.com",
+        },
+      }).trim();
+
+    git("init", "-b", "main");
+    const baseLines = Array.from(
+      { length: 30 },
+      (_, i) => `export const v${String(i + 1)} = ${String(i + 1)};`,
+    );
+    writeFileSync(join(repoDir, "src", "math.ts"), `${baseLines.join("\n")}\n`);
+    git("add", ".");
+    git("commit", "-m", "init");
+
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("done");
+    });
+    const world = await World.start({
+      dataDir: join(dir, "data"),
+      runtimes: registryOf(runtime),
+      taskRuns: false,
+    });
+    try {
+      const worker = await world.agent("Worker", "claude");
+      const { project } = await world.project(repoDir);
+      const created = (await world.call("tasks", "create", {
+        projectId: project.id,
+        tasks: [{ title: "DiffRef check", assignee: worker.id }],
+      })) as { tasks: BoardTaskDetail[] };
+      const task = created.tasks[0]!;
+      const taskChatId = task.executionConversationId!;
+
+      // Attach a deterministic real git worktree with two distinct hunks.
+      const wtDir = join(dir, "worktrees", "wt-diffref");
+      mkdirSync(join(dir, "worktrees"), { recursive: true });
+      git(
+        "worktree",
+        "add",
+        "-b",
+        `yuki/task-${String(task.number)}`,
+        wtDir,
+        "main",
+      );
+      const modified = [...baseLines];
+      modified[1] = "export const v2 = 200;";
+      modified[27] = "export const v28 = 2800;";
+      writeFileSync(join(wtDir, "src", "math.ts"), `${modified.join("\n")}\n`);
+      const directoryId = task.directoryIds?.[0] ?? project.id;
+      world.host.product.tasks.board.setWorktree(
+        task.id,
+        directoryId,
+        wtDir,
+        `yuki/task-${String(task.number)}`,
+      );
+
+      const all = (await world.call("generativeUi", "resolveDiff", {
+        conversationId: taskChatId,
+        file: "./src/math.ts",
+      })) as GenerativeUiDiffRefResult;
+      expect(all.file).toBe("src/math.ts");
+      expect(all.plus).toBe(2);
+      expect(all.minus).toBe(2);
+      expect(all.hunks).toHaveLength(2);
+      expect(all.truncated).toBe(false);
+
+      const secondOnly = (await world.call("generativeUi", "resolveDiff", {
+        conversationId: taskChatId,
+        file: "src/math.ts",
+        hunkIndex: 1,
+      })) as GenerativeUiDiffRefResult;
+      expect(secondOnly.hunks).toHaveLength(1);
+      expect(
+        secondOnly.hunks[0]?.lines.some((l) => l.text.includes("2800")),
+      ).toBe(true);
+
+      const ranged = (await world.call("generativeUi", "resolveDiff", {
+        conversationId: taskChatId,
+        file: "src/math.ts",
+        fromLine: 1,
+        toLine: 5,
+      })) as GenerativeUiDiffRefResult;
+      expect(ranged.hunks).toHaveLength(1);
+      expect(ranged.hunks[0]?.lines.some((l) => l.text.includes("200"))).toBe(
+        true,
+      );
+
+      // Unsafe paths and invalid ranges are rejected upfront
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: "../etc/passwd",
+        }),
+      ).rejects.toThrow(/invalid_path|traversal|relative/i);
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: ".git/config",
+        }),
+      ).rejects.toThrow(/invalid_path|traversal|\.git/i);
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: "src/math.ts",
+          fromLine: 20,
+          toLine: 5,
+        }),
+      ).rejects.toThrow(/fromLine|invalid_range/i);
+
+      // Disabling plugin tears down its wire op cleanly
+      await world.call("plugins", "setEnabled", {
+        pluginId: GENERATIVE_UI_PLUGIN_ID,
+        enabled: false,
+      });
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: taskChatId,
+          file: "src/math.ts",
+        }),
+      ).rejects.toThrow();
+    } finally {
+      await world.stop();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

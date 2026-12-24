@@ -734,8 +734,8 @@ export const settingsMessages = {
   pluginsCapWorkspaceRead: ["Workspace read", "只读工作区"],
   pluginsCapReviewSession: ["Review session", "独立审查会话"],
   pluginsGenerativeUiDescription: [
-    "Render interactive inline charts, diagrams, calculators, tables, and decision forms inside chat",
-    "允许智能体在对话中生成交互式图表、流程图、计算器、表格与决策表单",
+    "Render native inline code diff walkthroughs, modification explanations, tables, checklists, and HTML widgets in chat",
+    "允许智能体在对话中原生绘制代码 Diff 与修改解释、导览清单、表格及交互式 HTML 组件",
   ],
   pluginsMemoryLogDescription: [
     "Store lossless SQLite session logs with full-text search, session index, and hot cache",
