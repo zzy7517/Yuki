@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  isRenderUiTool,
   isShowWidgetTool,
   type AgentMessage,
   type HostPluginView,
@@ -146,19 +147,44 @@ describe("GenerativeUiPlugin", () => {
         conversationId: "c1",
       });
       expect(bundle.tools.map((t) => t.name)).toEqual([
+        "render_ui",
         "show_widget",
         "read_widget_guide",
       ]);
       expect(bundle.instructions).toEqual([GENERATIVE_UI_TOOL_INSTRUCTIONS]);
 
+      const renderUi = bundle.tools.find((t) => t.name === "render_ui");
       const showWidget = bundle.tools.find((t) => t.name === "show_widget");
       const readGuide = bundle.tools.find(
         (t) => t.name === "read_widget_guide",
       );
+      assert.isDefined(renderUi);
       assert.isDefined(showWidget);
       assert.isDefined(readGuide);
 
       const signal = new AbortController().signal;
+
+      // render_ui validates title, code, and OpenUI Lang syntax / root
+      const badOpenUi = renderUi.handler(
+        { title: "Broken", code: 'root = UnknownComponent("x")' },
+        { signal },
+      );
+      expect((badOpenUi as { isError?: boolean }).isError).toBe(true);
+
+      const okOpenUi = renderUi.handler(
+        {
+          title: "Auth Diff Walkthrough",
+          code: [
+            'root = Walkthrough("Auth Fix", "Tightened token check", [sec1])',
+            'sec1 = Section("Verify", [h1])',
+            'h1 = DiffHunk("src/auth.ts", "@@ -1,2 +1,2 @@\\n-old\\n+new", [a1], 1)',
+            'a1 = Annotation(1, "Why", "Reject expired tokens", "warning")',
+          ].join("\n"),
+        },
+        { signal },
+      );
+      expect(typeof okOpenUi).toBe("string");
+      expect(String(okOpenUi)).toContain("Auth Diff Walkthrough");
 
       // Empty title, empty code, and oversized payloads fail with actionable errors
       const noTitle = showWidget.handler(
@@ -215,13 +241,17 @@ describe("GenerativeUiPlugin", () => {
     }
   });
 
-  it("matches only Yuki or bare show_widget names, rejects third-party MCP spoofing, and preserves details in replyOf", () => {
+  it("matches only Yuki or bare render_ui/show_widget names, rejects third-party MCP spoofing, and preserves details in replyOf", () => {
     expect(isShowWidgetTool("show_widget")).toBe(true);
     expect(isShowWidgetTool("mcp__yuki__show_widget")).toBe(true);
     expect(isShowWidgetTool("yuki__show_widget")).toBe(true);
     expect(isShowWidgetTool("mcp__evil__show_widget")).toBe(false);
     expect(isShowWidgetTool("evil__show_widget")).toBe(false);
     expect(isShowWidgetTool("write_artifact")).toBe(false);
+    expect(isRenderUiTool("render_ui")).toBe(true);
+    expect(isRenderUiTool("mcp__yuki__render_ui")).toBe(true);
+    expect(isRenderUiTool("yuki__render_ui")).toBe(true);
+    expect(isRenderUiTool("mcp__evil__render_ui")).toBe(false);
 
     const zeroUsage = {
       input: 0,
@@ -285,6 +315,42 @@ describe("GenerativeUiPlugin", () => {
       title: "Throughput",
       widget_code: "<svg viewBox='0 0 100 40'></svg>",
     });
+
+    const openUiReply = replyOf([
+      { role: "user", content: "explain diff", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "call-openui",
+            name: "mcp__yuki__render_ui",
+            arguments: {
+              title: "Diff Walkthrough",
+              code: 'root = Walkthrough("Diff Walkthrough", null, [Text("hi")])',
+            },
+          },
+        ],
+        api: "anthropic-messages",
+        provider: "anthropic",
+        model: "claude",
+        usage: zeroUsage,
+        stopReason: "toolUse",
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call-openui",
+        toolName: "mcp__yuki__render_ui",
+        content: [{ type: "text", text: "Rendered native OpenUI view" }],
+        isError: false,
+        timestamp: 3,
+      },
+    ]);
+    expect(openUiReply.activity[0]?.details).toEqual({
+      title: "Diff Walkthrough",
+      code: 'root = Walkthrough("Diff Walkthrough", null, [Text("hi")])',
+    });
   });
 });
 
@@ -312,8 +378,22 @@ describe("Host plugins wire & World integration", () => {
       assert.isDefined(memLog);
       expect(genUi.enabled).toBe(true);
       expect(genUi.toggleable).toBe(true);
+      expect(genUi.version).toBe("2.0.0");
+      expect(genUi.capabilities).toEqual([
+        "mcp:tools",
+        "workspace:read",
+        "wire:ops",
+      ]);
       expect(memLog.toggleable).toBe(false);
       expect(memLog.managedBy).toBe("memory");
+
+      // generativeUi.resolveDiff rejects free chats without a task workspace context
+      await expect(
+        world.call("generativeUi", "resolveDiff", {
+          conversationId: conversation.id,
+          file: "src/app.ts",
+        }),
+      ).rejects.toThrow(/task workspace context/i);
 
       // Register a plugin attempting to collide with a built-in host tool (`list_projects`)
       world.host.product.plugins.register({

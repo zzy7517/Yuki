@@ -15,7 +15,12 @@ import type {
   RunBlock,
   ToolActivity,
 } from "@yuki/client-contracts";
-import { isShowWidgetTool, splitReply } from "@yuki/client-contracts";
+import {
+  isGenerativeUiTool,
+  isRenderUiTool,
+  isShowWidgetTool,
+  splitReply,
+} from "@yuki/client-contracts";
 
 /** A tool result's text: its text parts joined. */
 const MAX_OUTPUT = 4_000;
@@ -53,15 +58,21 @@ function exitCodeOf(details: JsonValue | undefined): number | undefined {
   return typeof code === "number" ? code : undefined;
 }
 
-/** Preserve `show_widget` HTML and title so `artifacts.createFromWidget` can recover full code later. */
+/** Preserve `show_widget` HTML or `render_ui` OpenUI Lang code and title for replay & Artifact export. */
 function widgetDetailsOf(
+  name: string,
   details: JsonValue | undefined,
 ): Record<string, JsonValue> | undefined {
   if (typeof details !== "object" || details === null || Array.isArray(details))
     return undefined;
   const rec = details as Record<string, JsonValue | undefined>;
   const out: Record<string, JsonValue> = {};
-  if (typeof rec.widget_code === "string") out.widget_code = rec.widget_code;
+  if (isShowWidgetTool(name) && typeof rec.widget_code === "string") {
+    out.widget_code = rec.widget_code;
+  }
+  if (isRenderUiTool(name) && typeof rec.code === "string") {
+    out.code = rec.code;
+  }
   if (typeof rec.title === "string") out.title = rec.title;
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -100,8 +111,11 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
             blocks.push({ type: "text", id: `step${at++}`, text: part.text });
         } else {
           // A call the run ended before the result of stays failed (see `fold.ts`).
-          if (isShowWidgetTool(part.name)) {
-            const rawWidget = widgetDetailsOf(part.arguments as JsonValue);
+          if (isGenerativeUiTool(part.name)) {
+            const rawWidget = widgetDetailsOf(
+              part.name,
+              part.arguments as JsonValue,
+            );
             if (rawWidget !== undefined) widgetInputs.set(part.id, rawWidget);
           }
           const call: ToolActivity = {
@@ -129,8 +143,8 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     if (output !== "") call.output = output.slice(0, MAX_OUTPUT);
     call.status = row.isError ? "failed" : "completed";
     const exitCode = exitCodeOf(row.details);
-    const widgetDetails = isShowWidgetTool(call.name)
-      ? (widgetDetailsOf(row.details) ??
+    const widgetDetails = isGenerativeUiTool(call.name)
+      ? (widgetDetailsOf(call.name, row.details) ??
         (row.isError ? undefined : widgetInputs.get(call.id)))
       : undefined;
     if (exitCode !== undefined || widgetDetails !== undefined) {

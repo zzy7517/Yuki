@@ -1,14 +1,19 @@
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import {
+  YUKI_OPENUI_LIBRARY,
+  evaluateOpenUiProgram,
+  parseOpenUiLang,
+} from "@yuki/client-contracts";
 import { WIDGET_GUIDE_TOPICS, widgetGuideFor } from "./guide";
 
 /** Matches `apps/client/src/pages/chat/widgets/widget.tsx` (`MAX_CODE`). */
 export const MAX_WIDGET_CODE_CHARS = 60_000;
 
 export const GENERATIVE_UI_TOOL_INSTRUCTIONS = [
-  "Interactive inline Generative UI (`show_widget`, `read_widget_guide`) is available.",
-  "- Use `show_widget` for compact, interactive inline visuals directly in chat: live calculators/sliders, charts, SVG architecture diagrams, sortable comparison tables, or decision forms that send choices back via `window.sendPrompt(text)`.",
-  "- Keep widgets self-contained (<= 60,000 chars), theme-aware with Yuki CSS variables (`--color-text-primary`, `--color-background-primary`, `--color-series-1..6`), and locally interactive without requiring extra turns.",
-  "- Call `read_widget_guide` on demand if you want styling variables, built-in SVG diagram classes, or interactive recipes. For large (>60KB), multi-version, or exportable deliverables, prefer `write_artifact`.",
+  "Interactive inline Generative UI (`render_ui`, `show_widget`, `read_widget_guide`) is available.",
+  "- Prefer `render_ui` (native OpenUI Lang) to draw structured views directly inside chat messages with zero WebView overhead: inline code diffs with per-line modification explanations (`DiffHunk` / `DiffRef` + `Annotation`), multi-step `Walkthrough`s, comparison `Table`s, `Checklist`s, and `ActionBar` buttons (`@OpenDiff`, `@OpenFile`, `@ToAssistant`, `@Set`, `@Toggle`).",
+  "- Use `show_widget` (HTML/SVG/CSS/JS sandbox, <= 60,000 chars) for freeform visuals: custom SVG diagrams, Chart.js/D3 charts, live sliders/calculators, or canvas demos that send choices back via `window.sendPrompt(text)`.",
+  "- Call `read_widget_guide` on demand (`topic`: `diff`, `openui`, `walkthrough`, `charts`, `diagrams`, `forms`, `tables`, `interactive`) before generating complex views. For large (>60KB), multi-version, or exportable deliverables, prefer `write_artifact`.",
 ].join("\n");
 
 function failure(message: string): HostToolResult {
@@ -27,11 +32,10 @@ function stringArg(
 }
 
 /**
- * Build host MCP tools for the `yuki.generative-ui` plugin.
- *
- * The client renders `show_widget` calls inline inside Yuki's dual-layer sandbox
- * (`apps/client/src/pages/chat/widgets/widget.tsx`), streaming `widget_code` live while
- * running and preserving `{ title, widget_code }` via `reply.ts` once complete.
+ * Build host MCP tools for the `yuki.generative-ui` plugin:
+ * - `render_ui`: native OpenUI Lang inline views (code diff walkthroughs, explanations, checklists, tables)
+ * - `show_widget`: sandboxed HTML/SVG/JS inline widgets
+ * - `read_widget_guide`: on-demand component signatures and recipes
  */
 export function buildGenerativeUiTools(deps?: {
   isActive?: () => boolean;
@@ -41,6 +45,75 @@ export function buildGenerativeUiTools(deps?: {
       return failure("Generative UI plugin is currently disabled.");
     }
     return undefined;
+  };
+
+  const renderUi: HostTool = {
+    name: "render_ui",
+    description:
+      'Render a native, theme-aware OpenUI Lang view inline in the chat message (zero WebView overhead across Web, macOS, and Android). Ideal for code diffs with line-anchored modification explanations (`DiffHunk`, `DiffRef`, `Annotation`), change `Walkthrough`s, `Section`s, `Tabs`, `Table`s, `Checklist`s, and `ActionBar` buttons (`@OpenDiff`, `@OpenFile`, `@ToAssistant`, `@Set`, `@Toggle`). Call `read_widget_guide(topic="diff")` or `read_widget_guide(topic="openui")` for exact component signatures.',
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description:
+            "Short title for the inline view (used in collapsed tool rows and when exporting as an Artifact).",
+        },
+        code: {
+          type: "string",
+          description:
+            "OpenUI Lang program (one statement per line, hoisted forward references, starting with `root = Walkthrough(...)` or another Yuki ADE component). Max 60,000 characters.",
+        },
+      },
+      required: ["title", "code"],
+    },
+    handler(input) {
+      const inactive = assertActive();
+      if (inactive) return inactive;
+
+      const title = stringArg(input, "title")?.trim();
+      if (!title) {
+        return failure("`title` must be a non-empty string.");
+      }
+
+      const code = stringArg(input, "code");
+      if (!code || !code.trim()) {
+        return failure("`code` must be a non-empty OpenUI Lang program.");
+      }
+      if (code.length > MAX_WIDGET_CODE_CHARS) {
+        return failure(
+          `code is ${String(code.length)} chars, exceeding the ${String(MAX_WIDGET_CODE_CHARS)}-char inline limit. Split into smaller views or use write_artifact.`,
+        );
+      }
+
+      const program = parseOpenUiLang(code, { streaming: false });
+      const evaluated = evaluateOpenUiProgram(program, YUKI_OPENUI_LIBRARY, {
+        streaming: false,
+      });
+
+      if (!evaluated.root) {
+        const reasons = evaluated.diagnostics
+          .slice(0, 5)
+          .map((d) => `L${String(d.line)} [${d.code}]: ${d.message}`)
+          .join("; ");
+        return failure(
+          `OpenUI Lang validation failed (${reasons || "no renderable root component"}). Call read_widget_guide(topic="openui") for component signatures.`,
+        );
+      }
+
+      const fatalUnknown = evaluated.diagnostics.filter(
+        (d) => d.code === "unknown-component" || d.code === "syntax",
+      );
+      const warnSuffix =
+        fatalUnknown.length > 0
+          ? ` Warnings: ${fatalUnknown
+              .slice(0, 3)
+              .map((d) => `L${String(d.line)} ${d.message}`)
+              .join("; ")}.`
+          : "";
+
+      return `Rendered native OpenUI view "${title}" (${String(evaluated.elementCount)} components).${warnSuffix}`;
+    },
   };
 
   const showWidget: HostTool = {
@@ -90,7 +163,7 @@ export function buildGenerativeUiTools(deps?: {
   const readWidgetGuide: HostTool = {
     name: "read_widget_guide",
     description:
-      "Read Yuki Generative UI design rules, Tone UI CSS variables, built-in SVG diagram classes, CSP-allowed CDNs, and interactive recipes on demand before calling `show_widget`.",
+      "Read Yuki Generative UI schemas and recipes on demand—including native OpenUI Lang (`openui`, `diff`, `walkthrough`) and HTML sandbox (`charts`, `diagrams`, `forms`, `tables`, `interactive`) guidelines.",
     inputSchema: {
       type: "object",
       properties: {
@@ -98,7 +171,7 @@ export function buildGenerativeUiTools(deps?: {
           type: "string",
           enum: [...WIDGET_GUIDE_TOPICS],
           description:
-            "Specific recipe topic (defaults to `overview`). Available: overview, charts, diagrams, forms, tables, interactive.",
+            "Specific recipe topic (defaults to `overview`). Available: overview, openui, diff, walkthrough, charts, diagrams, forms, tables, interactive.",
         },
       },
     },
@@ -121,5 +194,5 @@ export function buildGenerativeUiTools(deps?: {
     },
   };
 
-  return [showWidget, readWidgetGuide];
+  return [renderUi, showWidget, readWidgetGuide];
 }

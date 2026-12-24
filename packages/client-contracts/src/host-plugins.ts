@@ -236,3 +236,44 @@ export function isShowWidgetTool(name: string): boolean {
     name === "yuki__show_widget"
   );
 }
+
+/**
+ * Match Yuki's native OpenUI Lang `render_ui` tool whether reported bare (`render_ui`)
+ * or under Yuki's MCP bridge (`mcp__yuki__render_ui` / `yuki__render_ui`).
+ */
+export function isRenderUiTool(name: string): boolean {
+  return (
+    name === "render_ui" ||
+    name === "mcp__yuki__render_ui" ||
+    name === "yuki__render_ui"
+  );
+}
+
+/** Match any Yuki inline Generative UI render tool (`render_ui` or `show_widget`). */
+export function isGenerativeUiTool(name: string): boolean {
+  return isRenderUiTool(name) || isShowWidgetTool(name);
+}
+
+/* -------------------------------------------------- yuki.generative-ui */
+
+export interface GenerativeUiDiffRefRequest {
+  conversationId?: string;
+  taskId?: string;
+  directoryId?: string;
+  file: string;
+  hunkIndex?: number;
+  fromLine?: number;
+  toLine?: number;
+}
+
+export interface GenerativeUiDiffRefResult {
+  file: string;
+  branch: string | null;
+  baseRef: string;
+  headSha: string;
+  binary: boolean;
+  truncated: boolean;
+  plus: number;
+  minus: number;
+  hunks: import("./task-workspace").WorkspaceDiffHunk[];
+}

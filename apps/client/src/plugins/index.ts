@@ -20,6 +20,18 @@ export {
   isDiffExplainEnabled,
   setDiffExplainFileViewed,
 } from "./diff-explain";
+export {
+  diffInlineTokens,
+  diffRowsOfHunk,
+  extractAnnotations,
+  openUiFrom,
+  openUiToMarkdown,
+  parseUnifiedPatchHunks,
+  type OpenUiBlock,
+  type OpenUiDiffAnnotation,
+  type OpenUiDiffRow,
+} from "./generative-ui/model";
+export { OpenUiView } from "./generative-ui/openui-renderer";
 export { ReviewFindingCard } from "./review-finding-card";
 export {
   PluginActionSlot,
