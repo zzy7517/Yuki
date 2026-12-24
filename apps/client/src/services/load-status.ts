@@ -42,19 +42,29 @@ export function useLoadState(options: {
   const late = signal(false);
   const retrying = signal(false);
   const names = () => options.targets();
+  const hasTarget = (name: string) =>
+    typeof host.hasTarget === "function"
+      ? host.hasTarget(name)
+      : Boolean(host.state().targets[name]);
+  const isMissing = (name: string) =>
+    typeof host.missing === "function"
+      ? host.missing(name)
+      : Boolean(host.state().missing[name]);
+  const ops = () =>
+    typeof host.ops === "function" ? host.ops() : host.state().ops;
   const here = () => {
     if (options.ready) return options.ready();
     const list = names();
     return (
       list.length > 0 &&
-      list.every((name) => name !== undefined && host.hasTarget(name))
+      list.every((name) => name !== undefined && hasTarget(name))
     );
   };
   const failure = (): LoadFailure | undefined => {
     if (here()) return undefined;
-    if (options.op && host.ops().length && !host.can(options.op))
+    if (options.op && ops().length && !host.can(options.op))
       return "unsupported";
-    if (names().some((name) => name !== undefined && host.missing(name)))
+    if (names().some((name) => name !== undefined && isMissing(name)))
       return "missing";
     if (host.disconnected() || host.paused()) return "offline";
     if (late()) return "slow";
@@ -76,7 +86,7 @@ export function useLoadState(options: {
   let seen = "";
   effect(() => {
     const now = names()
-      .map((name) => Number(name !== undefined && host.hasTarget(name)))
+      .map((name) => Number(name !== undefined && hasTarget(name)))
       .join(",");
     if (now === seen) return;
     seen = now;
