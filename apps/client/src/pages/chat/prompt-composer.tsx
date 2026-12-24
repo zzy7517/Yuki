@@ -1,13 +1,17 @@
 import type { GenerationRate } from "@yuki/client-contracts";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
-import { type JSX, View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
+import { View } from "nsh";
+import { colors, Label, row } from "../../components";
 import { hint } from "../../ui/button";
 import type { EditorHandle } from "../../components/editor/editor";
 import { RollingNumber } from "../../components/rolling-number";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
+import {
+  ComposerActionBar,
+  type ComposerActionBarProps,
+} from "./composer-action-bar";
 import {
   ComposerSessionPills,
   ComposerUsageCard,
@@ -45,141 +49,11 @@ export function AttachmentSummary(props: {
 }
 
 /**
- * Unified composer action bar adapted from Tone UI `TonePromptComposer`
- * (`/r/tone/api/prompt-composer.md`). Left side hosts frequent input controls
- * (+ attach/more, @ mention, agent picker, send mode); right side hosts the
- * primary circular Send / Stop button.
+ * Unified composer action bar adapted from Tone UI `TonePromptComposer`.
+ * Delegates to `ComposerActionBar` for deterministic priority-overflow degradation.
  */
-export function PromptComposerActions(props: {
-  phone: boolean;
-  height: number;
-  blocked: boolean;
-  composing: boolean;
-  writing: boolean;
-  blank: boolean;
-  canMention: boolean;
-  canAttach: boolean;
-  onMention: () => void;
-  onAttach: () => void;
-  disabled: boolean;
-  onSend: () => void;
-  onStop?: () => void;
-  children?: JSX.Element;
-}) {
-  const controlSize = () => (props.phone ? control.lg : control.md);
-  // Running with nothing drafted: the primary button stops the reply directly.
-  // Running with a draft: Send stays primary (steer/queue) and a secondary Stop sits beside it.
-  const primaryStop = () => props.writing && props.blank && !!props.onStop;
-  const inlineStop = () => props.writing && !props.blank && !!props.onStop;
-  return (
-    <View
-      testID="composer-actions"
-      style={{
-        ...row,
-        height: props.height,
-        paddingLeft: space[8],
-        paddingRight: space[8],
-        paddingBottom: space[4],
-        gap: space[4],
-      }}
-    >
-      <View
-        style={{
-          ...row,
-          gap: space[4],
-          minWidth: 0,
-          flexShrink: 1,
-        }}
-      >
-        <If when={props.canAttach}>
-          <Button
-            label={uiText("attachFiles")}
-            tooltip={uiText("attachFiles")}
-            tone="ghost"
-            labelTone="muted"
-            hoverTone="ink"
-            size={controlSize()}
-            icon="plus"
-            iconSize={icon.md}
-            iconOnly
-            disabled={props.blocked || props.composing}
-            onPress={props.onAttach}
-          />
-        </If>
-        <If when={props.canMention}>
-          <Button
-            label="@"
-            accessibilityLabel={uiText("composerMention")}
-            tooltip={uiText("composerMention")}
-            tone="ghost"
-            labelTone="muted"
-            hoverTone="ink"
-            size={controlSize()}
-            disabled={props.blocked || props.composing}
-            onPress={props.onMention}
-          />
-        </If>
-        {props.children}
-      </View>
-      <View style={{ flex: 1, minWidth: space[4] }} />
-      <View
-        style={{
-          ...row,
-          gap: space[4],
-          minWidth: 0,
-          flexShrink: 1,
-        }}
-      >
-        <If when={inlineStop()}>
-          <Button
-            label={uiText("composerStopReply")}
-            tooltip={uiText("composerStopReplyShortcut")}
-            icon="stop"
-            iconOnly
-            tone="plain"
-            labelTone="mutedInk"
-            hoverTone="ink"
-            size={control.lg}
-            iconSize={icon.sm}
-            style={{ borderRadius: radius.pill }}
-            disabled={props.blocked || props.composing}
-            onPress={() => props.onStop?.()}
-          />
-        </If>
-        <If
-          when={primaryStop()}
-          else={
-            <Button
-              label={uiText("send")}
-              tooltip={uiText("send")}
-              icon="arrowUp"
-              iconOnly
-              size={control.lg}
-              iconSize={icon.md}
-              labelWeight={weight.regular}
-              style={{ borderRadius: radius.pill }}
-              tone="primary"
-              disabled={props.disabled || props.composing}
-              onPress={props.onSend}
-            />
-          }
-        >
-          <Button
-            label={uiText("composerStopReply")}
-            tooltip={uiText("composerStopReplyShortcut")}
-            icon="stop"
-            iconOnly
-            size={control.lg}
-            iconSize={icon.sm}
-            style={{ borderRadius: radius.pill }}
-            tone="primary"
-            disabled={props.blocked || props.composing}
-            onPress={() => props.onStop?.()}
-          />
-        </If>
-      </View>
-    </View>
-  );
+export function PromptComposerActions(props: ComposerActionBarProps) {
+  return <ComposerActionBar {...props} />;
 }
 
 /** Secondary telemetry and controls for the current session. */

@@ -4,6 +4,7 @@ import {
   dismissTop,
   topDismissable,
 } from "../../ui/behaviors/dismissable";
+import { isComposerTypingActive } from "./composer-typing-guard";
 
 /**
  * The window-level keys of a card that stands in for the composer (a question, a proposal):
@@ -12,6 +13,8 @@ import {
  *
  * - not while an editable field has the focus (`notEditing`), an input method composing included,
  *   since it composes in a field;
+ * - not while the user is actively typing (< 800ms) or composing in a composer
+ *   (`isComposerTypingActive`), even if focus momentarily shifts when a card docks;
  * - not while a menu, a popover or a dialog is open: Esc goes to that layer, as it does
  *   everywhere, and the others wait;
  * - not while the card is busy, and the card's own focused control keeps its Enter.
@@ -25,8 +28,9 @@ export function bindCardKeys(keys: {
   digit?: (digit: number) => void;
 }) {
   const enabled = () => (keys.enabled ? keys.enabled() : true);
-  /** Whether the card is the one to take a key: its own, with nothing open above it. */
-  const free = () => enabled() && topDismissable() === "absent";
+  /** Whether the card is the one to take a key: its own, with nothing open above it and no active composer typing. */
+  const free = () =>
+    enabled() && topDismissable() === "absent" && !isComposerTypingActive();
   const taken: Record<string, () => void> = {};
   if (keys.enter)
     taken.enter = () => {
@@ -39,6 +43,7 @@ export function bindCardKeys(keys: {
         dismissTop();
         return;
       }
+      if (isComposerTypingActive()) return;
       if (enabled()) keys.escape!();
     };
   // The stack's own Esc binding first, so this one is the newer and runs before it.
