@@ -40,6 +40,8 @@ export interface Features {
    * Update section of Settings, and the dot on the way to it.
    */
   upgrade: () => boolean;
+  /** Experimental per-host capabilities such as LayerFS (`layerfs.status`) and Rust build acceleration (`rustAcceleration.status`). */
+  beta: () => boolean;
 }
 
 export function useFeatures(): Features {
@@ -81,5 +83,7 @@ export function useFeatures(): Features {
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
     upgrade: () => !host.everConnected() || host.can("upgrade.check"),
+    beta: () =>
+      host.can("layerfs.status") || host.can("rustAcceleration.status"),
   };
 }

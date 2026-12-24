@@ -796,4 +796,12 @@ export const settingsMessages = {
     "Named agents with dedicated instructions, avatars, and runtime settings",
     "拥有独立指令、头像和运行配置的自定义智能体",
   ],
+  betaSettingsHint: [
+    "Experimental per-host features such as LayerFS and Rust build acceleration",
+    "按主机独立检测与开关的实验性功能，包括 LayerFS 与 Rust 构建加速",
+  ],
+  betaUnsupported: [
+    "This host has no experimental features available yet",
+    "这台主机暂不支持实验性功能",
+  ],
 } as const;

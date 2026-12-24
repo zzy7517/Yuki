@@ -23,7 +23,7 @@ Yuki（原 Setsuna）支持按主机可选开启基于 [`huacnlee/cargo`](https:
 
 ### 1. 主机配置（本地与 SSH）
 
-打开 **设置 › 机器（Machines）**，点击本机或 SSH 主机的名称，在详情中找到「Rust 构建加速（huacnlee/cargo）」面板。管理 SSH 主机前需先连接它。
+打开 **设置 › Beta**（多主机时在主机选择器中切换本机或 SSH 主机），找到「Rust 构建加速（huacnlee/cargo）」分组卡。管理 SSH 主机前需先在「设置 › 机器」连接它。
 
 面板支持以下操作：
 

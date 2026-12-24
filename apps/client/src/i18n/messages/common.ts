@@ -91,6 +91,7 @@ export const commonMessages = {
   parentDirectory: ["Parent directory", "上级目录"],
   pending: ["Inbox", "收件箱"],
   plugins: ["Plugins", "插件"],
+  beta: ["Beta", "Beta"],
   previous: ["Previous", "上一张"],
   project: ["Project: {{value1}}", "项目：{{value1}}"],
   project2: ["Project", "项目"],

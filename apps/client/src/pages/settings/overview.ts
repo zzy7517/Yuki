@@ -42,6 +42,7 @@ export const sections = [
   ["Archived", "archive", "archived"],
   ["Notifications", "bell", "notifications"],
   ["Appearance", "palette", "appearance"],
+  ["Beta", "flask", "beta"],
   ["Update", "arrowCircleUp", "update"],
 ] as const satisfies readonly (readonly [string, IconName, Message])[];
 
@@ -66,6 +67,7 @@ export const settingSectionsOf = (
     | "channels"
     | "relay"
     | "upgrade"
+    | "beta"
   >,
   customAgents: boolean,
 ): (typeof sections)[number][] =>
@@ -101,6 +103,8 @@ export const settingSectionsOf = (
         return features.channels();
       case "Remote access":
         return features.relay();
+      case "Beta":
+        return features.beta();
       case "Update":
         return features.upgrade();
       default: {
@@ -196,7 +200,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           (name === "MCP servers" || name === "Skills")) ||
         name === "Runtimes" ||
         name === "Usage" ||
-        name === "Workspaces"),
+        name === "Workspaces" ||
+        name === "Beta"),
     select: chosen.set,
     enabled,
   };
@@ -317,6 +322,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
         };
       }
       case "Notifications":
+      case "Beta":
         return { text: "" };
       case "Appearance":
         return {

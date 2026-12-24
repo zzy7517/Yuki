@@ -32,6 +32,7 @@ import { LeaderSettings } from "./leader-settings";
 import { AgentEditor } from "./agents/editor";
 import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
+import { BetaSettings } from "./beta";
 import { LogsSettings } from "./logs";
 import { Machines } from "./machines/machines";
 import { MachineLibrary } from "./library/machine-library";
@@ -103,8 +104,11 @@ export function Settings(
   const roster = (name: SettingsSection) =>
     name === "Custom agents" ||
     (name === "Agents" && !host.can("agents.resolveRuntime"));
-  const sectionCount = (name: SettingsSection) =>
-    (roster(name) ? people().length : undefined) || undefined;
+  const sectionCount = (name: SettingsSection) => {
+    if (name === "Beta")
+      return scope.choices().length > 1 ? scope.selected()?.name : undefined;
+    return (roster(name) ? people().length : undefined) || undefined;
+  };
   const sectionHint = (name: SettingsSection) => {
     switch (name) {
       case "Agents":
@@ -135,6 +139,8 @@ export function Settings(
         return uiText("archivedSettingsHint");
       case "Update":
         return uiText("updateSettingsHint");
+      case "Beta":
+        return uiText("betaSettingsHint");
       default:
         return undefined;
     }
@@ -296,7 +302,6 @@ export function Settings(
                   machines={machines()}
                   layout={props.layout}
                   onTask={props.onTask}
-                  onConversation={props.onConversation}
                   onBack={() => section.set(undefined)}
                 />
               </If>
@@ -403,6 +408,15 @@ export function Settings(
                   chatRail={props.chatRail}
                   onChatRail={props.onChatRail}
                   onFonts={props.onFonts}
+                />
+              </If>
+              <If when={current() === "Beta"}>
+                <BetaSettings
+                  scope={scope}
+                  phone={phone()}
+                  header={pageHeader(current())}
+                  onTask={props.onTask}
+                  onConversation={props.onConversation}
                 />
               </If>
               <If when={current() === "Update"}>

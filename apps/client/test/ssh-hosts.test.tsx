@@ -86,16 +86,20 @@ for (const width of [1440, 834, 390]) {
     expect(app.layout("label:Add host")?.clipped).toBe(false);
     expect(count(app, "layerfs.status")).toBe(0);
     await app.press("label:studio");
-    await app.waitFor("id:layerfs-m-studio");
-    expect(args(app, "layerfs.status")).toEqual({ machineId: "m-studio" });
+    await app.waitFor("text:Running on this machine");
+    expect(app.shows("id:layerfs-m-studio")).toBe(false);
+    expect(app.shows("id:rust-accel-panel-m-studio")).toBe(false);
+    expect(count(app, "layerfs.status")).toBe(0);
     await app.press(
       width === 390 ? "label:studio >> label:Back" : "label:Close",
     );
-    await app.waitUntil(() => !app.shows("id:layerfs-m-studio"));
+    await app.waitUntil(() => !app.shows("text:Running on this machine"));
     await app.press("label:lab");
-    await app.waitFor("id:layerfs-m-lab");
+    await app.waitFor("text:9f2c71e");
     expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
-    expect(args(app, "layerfs.status")).toEqual({ machineId: "m-lab" });
+    expect(app.shows("id:layerfs-m-lab")).toBe(false);
+    expect(app.shows("id:rust-accel-panel-m-lab")).toBe(false);
+    expect(count(app, "layerfs.status")).toBe(0);
     app.dispose();
   });
 }
@@ -487,65 +491,31 @@ async function details(
   return app;
 }
 
-test("SSH details scroll past LayerFS checks without moving Machines", async () => {
-  const app = await details("layer-ready", "en-US", 938, 420);
+test("SSH details stay compact without LayerFS or logs and keep Machines fixed on scroll", async () => {
+  const app = await details("layer-ready", "en-US", 938, 220);
   const background = "label:Actions for lab";
   const title = "text:lab: details";
-  const last = "text:Snapshots include ignored files created by the task";
-  await app.waitFor("label:Install and enable");
+  const last = "text:Linux · x64 · glibc";
+  await settled(app, "text:9f2c71e");
   expect(app.shows("label:Copy log")).toBe(false);
   expect(app.shows("text:Sessions on that computer")).toBe(false);
+  expect(app.shows("id:layerfs-m-lab")).toBe(false);
+  expect(app.shows("id:rust-accel-panel-m-lab")).toBe(false);
   expect(count(app, "sshHosts.sessions")).toBe(0);
-  await app.press("label:Details");
-  await app.waitFor("label:Hide details");
+  expect(count(app, "layerfs.status")).toBe(0);
   const behind = app.layout(background)!.y;
   const header = app.layout(title)!.y;
-  const start = app.layout("label:Hide details")!.y;
 
-  await app.wheel("label:Hide details", { x: 0, y: 1200 });
-  expect(app.layout("label:Hide details")!.y).toBeLessThan(start);
+  await app.wheel("text:Home", { x: 0, y: 1200 });
   expect(app.layout(last)?.clipped).toBe(false);
-  await app.wheel("label:Hide details", { x: 0, y: 100 });
   expect(app.layout(background)?.y).toBe(behind);
   expect(app.layout(title)?.y).toBe(header);
-  await app.wheel("label:Hide details", { x: 0, y: -1200 });
-  expect(app.layout("label:Hide details")?.y).toBe(start);
-  await app.press("label:Hide details");
-  await app.waitFor("label:Details");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows(title));
 });
 
-for (const width of [1280, 390]) {
-  test(`SSH details keep the header within reach over expanded LayerFS details at ${width}`, async () => {
-    const app = await details("layer-ready", "en-US", width, 420);
-    const top = "text:Home";
-    const close = "label:Close";
-    const end = "text:Snapshots include ignored files created by the task";
-    await app.waitFor("label:Details");
-    await app.press("label:Details");
-    await app.waitFor("label:Hide details");
-    await settled(app, close);
-    const header = app.layout(close);
-    const first = app.layout(top);
-    expect(header?.clipped).toBe(false);
-    expect(first?.clipped).toBe(false);
-    expect(app.layout(end)?.clipped).toBe(true);
-    await app.wheel(top, { x: 0, y: 3000 });
-    expect(app.layout(end)?.clipped).toBe(false);
-    expect(app.layout(close)).toEqual(header);
-    await app.wheel(end, { x: 0, y: -3000 });
-    expect(app.layout(top)).toEqual(first);
-    await app.press("label:Hide details");
-    await app.waitFor("label:Details");
-    await app.press(close);
-    await app.waitUntil(() => !app.shows("text:lab: details"));
-  });
-}
-
-test("Details omit the remote sessions section and do not query sessions even when the host advertises sshHosts.sessions and sshHosts.stopSession", async () => {
+test("Details omit remote sessions, LayerFS, and Rust acceleration panels even when the host advertises them", async () => {
   const app = await details("sessions-layer-ready", "en-US");
-  await app.waitFor("id:layerfs-m-lab");
   await settled(app, "text:9f2c71e");
   const shown = app.texts().join("\n");
   for (const text of [
@@ -555,30 +525,36 @@ test("Details omit the remote sessions section and do not query sessions even wh
     "Linux · x64 · glibc",
     "Linux",
     "/home/lab",
-    "LayerFS workspace",
   ])
     expect(shown).toContain(text);
+  expect(app.shows("id:layerfs-m-lab")).toBe(false);
+  expect(app.shows("id:rust-accel-panel-m-lab")).toBe(false);
+  expect(app.shows("text:LayerFS workspaces")).toBe(false);
   expect(app.shows("text:Sessions on that computer")).toBe(false);
   expect(app.shows("text:No session is running there")).toBe(false);
   expect(count(app, "sshHosts.sessions")).toBe(0);
   expect(count(app, "sshHosts.stopSession")).toBe(0);
+  expect(count(app, "layerfs.status")).toBe(0);
   app.dispose();
 
   const zh = await details("sessions-layer-ready", "zh-CN");
-  await zh.waitFor("id:layerfs-m-lab");
   await settled(zh, "text:9f2c71e");
+  expect(zh.shows("id:layerfs-m-lab")).toBe(false);
+  expect(zh.shows("text:LayerFS 工作空间")).toBe(false);
   expect(zh.shows("text:那台机器上的会话")).toBe(false);
   expect(zh.shows("text:那台机器上没有在跑的会话")).toBe(false);
   expect(count(zh, "sshHosts.sessions")).toBe(0);
   expect(count(zh, "sshHosts.stopSession")).toBe(0);
+  expect(count(zh, "layerfs.status")).toBe(0);
   zh.dispose();
 
   const phone = await details("sessions-layer-ready", "en-US", 390, 844);
-  await phone.waitFor("id:layerfs-m-lab");
   await settled(phone, "text:9f2c71e");
+  expect(phone.shows("id:layerfs-m-lab")).toBe(false);
   expect(phone.shows("text:Sessions on that computer")).toBe(false);
   expect(count(phone, "sshHosts.sessions")).toBe(0);
   expect(count(phone, "sshHosts.stopSession")).toBe(0);
+  expect(count(phone, "layerfs.status")).toBe(0);
   phone.dispose();
 });
 
@@ -1204,23 +1180,23 @@ test("the command that forgets a changed key names the host as OpenSSH writes it
   );
 });
 
-test("machine details install directly and a late reply cannot enable the next machine", async () => {
+test("Beta installs LayerFS directly per host and a late reply cannot enable the next machine", async () => {
   const app = await pane({
     urlScheme: "yuki://fixture/combined-single-layer-ready",
     ready: "text:studio",
   });
-  await app.press("label:studio");
-  await app.waitFor("label:Install and enable");
+  await app.press("label:Beta");
+  await app.waitFor("id:beta-host-chooser");
+  await app.press("id:beta-host-chooser >> label:studio");
+  await app.waitFor("id:layerfs-m-studio >> label:Install and enable");
   expect(count(app, "layerfs.install")).toBe(0);
-  await app.press("label:Install and enable");
-  await app.press("label:Close");
-  await app.waitUntil(() => !app.shows("id:layerfs-m-studio"));
+  await app.press("id:layerfs-m-studio >> label:Install and enable");
+  await app.press("label:Host");
   await app.press("label:lab");
-  await app.waitFor("id:layerfs-m-lab");
-  await app.waitFor("label:Install and enable");
+  await app.waitFor("id:layerfs-m-lab >> label:Install and enable");
   expect(args(app, "layerfs.install")).toEqual({ machineId: "m-studio" });
-  await app.press("label:Install and enable");
-  await app.waitFor("label:Disable LayerFS");
+  await app.press("id:layerfs-m-lab >> label:Install and enable");
+  await app.waitFor("id:layerfs-m-lab >> label:Disable LayerFS");
   expect(count(app, "layerfs.install")).toBe(2);
   expect(args(app, "layerfs.install")).toEqual({ machineId: "m-lab" });
   expect(args(app, "layerfs.guide")).toEqual({ machineId: "m-lab" });

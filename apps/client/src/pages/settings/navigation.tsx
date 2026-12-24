@@ -42,6 +42,7 @@ const groups = {
   Archived: "settingsWork",
   Notifications: "settingsPreferences",
   Appearance: "settingsPreferences",
+  Beta: "settingsPreferences",
   Update: "settingsPreferences",
 } as const satisfies Record<SettingsSection, string>;
 

@@ -52,13 +52,14 @@ function statusMeta(
 
 /**
  * Per-host management panel for optional Rust build acceleration (huacnlee/cargo).
- * Used for both the local primary machine (`MachineDetail`) and each SSH host
- * (`SshDetailsDialog`), keeping each host strictly isolated.
+ * Rendered in Settings › Beta (grouped inside a `SettingGroup`), keeping each
+ * host strictly isolated.
  */
 export function RustAccelerationPanel(props: {
   machineId: string;
   machineName: string;
   online: boolean;
+  grouped?: boolean;
   phone?: boolean;
 }) {
   const host = useHost();
@@ -78,40 +79,53 @@ export function RustAccelerationPanel(props: {
       "rustAcceleration",
       "hosts",
     );
-    return hosts?.[props.machineId] ?? localView();
+    const local = localView();
+    return (
+      hosts?.[props.machineId] ??
+      (local?.machineId === props.machineId ? local : undefined)
+    );
   };
 
+  let generation = 0;
   let alive = true;
   cleanup(() => {
     alive = false;
+    generation += 1;
   });
 
   async function refresh(checkLatest = false) {
     if (!supportedByHost() || busy() !== "") return;
+    const current = ++generation;
+    const machineId = props.machineId;
     busy.set("detect");
     failure.set(undefined);
     try {
       const result = await host.call<RustAccelerationResults["status"]>(
         "rustAcceleration",
         "status",
-        { machineId: props.machineId, checkLatest },
+        { machineId, checkLatest },
       );
-      if (alive) localView.set(result.host);
+      if (alive && current === generation) localView.set(result.host);
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive && current === generation)
+        failure.set(problemText(problem, host.names));
     } finally {
-      if (alive) busy.set("");
+      if (alive && current === generation) busy.set("");
     }
   }
 
-  // Probe once when mounted or when the host comes online.
+  // Probe once when mounted, when switching hosts, or when the host comes online.
   effect(() => {
     const machineId = props.machineId;
     const online = props.online;
-    if (!supportedByHost()) return;
-    let current = true;
+    const current = ++generation;
+    localView.set(undefined);
+    failure.set(undefined);
+    busy.set("");
+    confirmUninstall.set(false);
+    if (!supportedByHost() || !online) return;
     cleanup(() => {
-      current = false;
+      generation += 1;
     });
     void host
       .call<RustAccelerationResults["status"]>("rustAcceleration", "status", {
@@ -120,10 +134,10 @@ export function RustAccelerationPanel(props: {
       })
       .then(
         (result) => {
-          if (current && alive) localView.set(result.host);
+          if (current === generation && alive) localView.set(result.host);
         },
         (problem) => {
-          if (current && alive && online)
+          if (current === generation && alive && online)
             failure.set(problemText(problem, host.names));
         },
       );
@@ -131,33 +145,39 @@ export function RustAccelerationPanel(props: {
 
   async function toggle(enabled: boolean) {
     if (busy() !== "") return;
+    const current = ++generation;
+    const machineId = props.machineId;
     busy.set("toggle");
     failure.set(undefined);
     try {
       const result = await host.call<RustAccelerationResults["setEnabled"]>(
         "rustAcceleration",
         "setEnabled",
-        { machineId: props.machineId, enabled },
+        { machineId, enabled },
       );
-      if (alive) localView.set(result.host);
+      if (alive && current === generation) localView.set(result.host);
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive && current === generation)
+        failure.set(problemText(problem, host.names));
     } finally {
-      if (alive) busy.set("");
+      if (alive && current === generation) busy.set("");
     }
   }
 
   async function install() {
     if (busy() !== "") return;
+    const current = ++generation;
+    const machineId = props.machineId;
     busy.set("install");
     failure.set(undefined);
     try {
       const result = await host.call<RustAccelerationResults["install"]>(
         "rustAcceleration",
         "install",
-        { machineId: props.machineId },
+        { machineId },
       );
-      if (alive) localView.set(result.host);
+      if (!alive || current !== generation) return;
+      localView.set(result.host);
       if (result.host.probe?.activeVersion) {
         showToast({
           title: uiText("rustAccelInstalledToast", {
@@ -167,23 +187,27 @@ export function RustAccelerationPanel(props: {
         });
       }
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive && current === generation)
+        failure.set(problemText(problem, host.names));
     } finally {
-      if (alive) busy.set("");
+      if (alive && current === generation) busy.set("");
     }
   }
 
   async function update() {
     if (busy() !== "") return;
+    const current = ++generation;
+    const machineId = props.machineId;
     busy.set("update");
     failure.set(undefined);
     try {
       const result = await host.call<RustAccelerationResults["update"]>(
         "rustAcceleration",
         "update",
-        { machineId: props.machineId },
+        { machineId },
       );
-      if (alive) localView.set(result.host);
+      if (!alive || current !== generation) return;
+      localView.set(result.host);
       showToast({
         title: result.changed
           ? uiText("rustAccelUpdatedToast", {
@@ -193,23 +217,27 @@ export function RustAccelerationPanel(props: {
         tone: result.changed ? "green" : "blue",
       });
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive && current === generation)
+        failure.set(problemText(problem, host.names));
     } finally {
-      if (alive) busy.set("");
+      if (alive && current === generation) busy.set("");
     }
   }
 
   async function rollback() {
     if (busy() !== "") return;
+    const current = ++generation;
+    const machineId = props.machineId;
     busy.set("rollback");
     failure.set(undefined);
     try {
       const result = await host.call<RustAccelerationResults["rollback"]>(
         "rustAcceleration",
         "rollback",
-        { machineId: props.machineId },
+        { machineId },
       );
-      if (alive) localView.set(result.host);
+      if (!alive || current !== generation) return;
+      localView.set(result.host);
       if (result.host.probe?.activeVersion) {
         showToast({
           title: uiText("rustAccelRolledBackToast", {
@@ -219,34 +247,37 @@ export function RustAccelerationPanel(props: {
         });
       }
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive && current === generation)
+        failure.set(problemText(problem, host.names));
     } finally {
-      if (alive) busy.set("");
+      if (alive && current === generation) busy.set("");
     }
   }
 
   async function uninstall() {
     if (busy() !== "") return;
+    const current = ++generation;
+    const machineId = props.machineId;
     busy.set("uninstall");
     failure.set(undefined);
     try {
       const result = await host.call<RustAccelerationResults["uninstall"]>(
         "rustAcceleration",
         "uninstall",
-        { machineId: props.machineId },
+        { machineId },
       );
-      if (alive) {
-        localView.set(result.host);
-        confirmUninstall.set(false);
-      }
+      if (!alive || current !== generation) return;
+      localView.set(result.host);
+      confirmUninstall.set(false);
       showToast({
         title: uiText("rustAccelUninstalledToast"),
         tone: "blue",
       });
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive && current === generation)
+        failure.set(problemText(problem, host.names));
     } finally {
-      if (alive) busy.set("");
+      if (alive && current === generation) busy.set("");
     }
   }
 
@@ -307,21 +338,40 @@ export function RustAccelerationPanel(props: {
         style={{
           padding: space[16],
           gap: space[12],
-          borderTopWidth: 1,
+          borderTopWidth: props.grouped ? 0 : 1,
           borderColor: c().border,
         }}
       >
-        <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-          <Label weight={weight.strong} style={{ flex: 1 }}>
-            {uiText("rustAccelTitle")}
-          </Label>
-          <View style={{ ...row, alignItems: "center", gap: space[4] }}>
+        <If
+          when={props.grouped}
+          else={
+            <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+              <Label weight={weight.strong} style={{ flex: 1 }}>
+                {uiText("rustAccelTitle")}
+              </Label>
+              <View style={{ ...row, alignItems: "center", gap: space[4] }}>
+                <StatusDot color={c()[meta().tone]} />
+                <Label variant="small" tone="mutedInk">
+                  {meta().label}
+                </Label>
+              </View>
+            </View>
+          }
+        >
+          <View style={{ ...row, alignItems: "center", gap: space[8] }}>
             <StatusDot color={c()[meta().tone]} />
-            <Label variant="small" tone="mutedInk">
+            <Label
+              variant="small"
+              weight={weight.strong}
+              style={{ flexShrink: 1 }}
+            >
+              {props.machineName}
+            </Label>
+            <Label variant="small" tone="mutedInk" style={{ flexShrink: 1 }}>
               {meta().label}
             </Label>
           </View>
-        </View>
+        </If>
         <Label variant="small" tone="muted">
           {uiText("rustAccelSubtitle")}
         </Label>
