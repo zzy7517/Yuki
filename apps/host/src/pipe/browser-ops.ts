@@ -99,7 +99,7 @@ function parseClientReply(
 }
 
 /**
- * Register all 10 `taskWorkspace.browser*` ops and 3 `browserHost.*` ops onto `wire`,
+ * Register all `taskWorkspace.browser*` ops and 3 `browserHost.*` ops onto `wire`,
  * advertising them in `hello.ops` for client capability gating (`host.can("taskWorkspace.browserOpen")`).
  */
 export function registerBrowserOps(
@@ -284,6 +284,24 @@ export function registerBrowserOps(
         );
         return res;
       },
+    ),
+    browserOp(
+      wire,
+      "taskWorkspace",
+      "browserConsole",
+      async (args): Promise<TaskWorkspaceResults["browserConsole"]> => {
+        const result = await browsers.executeCommand(
+          readWorkspaceOwner(args),
+          readDirectoryId(args),
+          args.string("browserId"),
+          { kind: "console", level: "error", limit: 20 },
+          { actor: "human" },
+        );
+        if (result.kind !== "console")
+          throw new Refusal("runtime_error", "Invalid browser console reply");
+        return { entries: result.entries };
+      },
+      { unordered: true },
     ),
     browserOp(
       wire,

@@ -2,6 +2,7 @@ import type { ChatNameSource } from "./product";
 import type {
   BrowserBackendMode,
   BrowserControlAction,
+  BrowserConsoleEntry,
   BrowserInputEvent,
   BrowserNavigateAction,
   BrowserProfileSpec,
@@ -487,6 +488,7 @@ export interface TaskWorkspaceArgs {
     browserId: string;
     event: BrowserInputEvent;
   };
+  browserConsole: WorkspaceTarget & { browserId: string };
   browserControl: WorkspaceTarget & {
     browserId: string;
     action: BrowserControlAction;
@@ -542,6 +544,7 @@ export interface TaskWorkspaceResults {
   browserFrameAck: { ok: boolean };
   browserNavigate: { state: BrowserTabState };
   browserInput: TaskWorkspaceBrowserInputResult;
+  browserConsole: { entries: readonly BrowserConsoleEntry[] };
   browserControl: { state: BrowserTabState };
   sessionCreate: { session: WorkspaceSessionInfo };
   sessionDiscard: { discarded: boolean };

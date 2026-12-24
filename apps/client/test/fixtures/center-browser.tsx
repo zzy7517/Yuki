@@ -1,5 +1,5 @@
 /**
- * Scripted host fixture for `CenterBrowserTabView`, `CenterAddMenu` node selection,
+ * Scripted host fixture for `CenterBrowserTabView`, `CenterAddMenu` default entry,
  * `CenterTabBar`, and `CenterTabBody` stream attach/detach/ack/reconnect tests.
  */
 import {
@@ -58,7 +58,7 @@ type BrowserScenario = "legacy" | "singleNode" | "multiNode" | "startupTimeout";
 const target: WorkspaceTarget = { taskId: "t2", directoryId: "d1" };
 
 function nodesFor(scenario: BrowserScenario): readonly BrowserNodeView[] {
-  return scenario === "singleNode" || scenario === "startupTimeout"
+  return scenario === "singleNode"
     ? [
         {
           nodeId: "host:dev",
@@ -112,7 +112,7 @@ function nodesFor(scenario: BrowserScenario): readonly BrowserNodeView[] {
           arch: "arm64",
           status: "ready",
           isWorkspaceDefault: false,
-          defaultMode: "managed",
+          defaultMode: "attach",
           supportedModes: ["managed", "attach"],
           activeTabs: 0,
           capabilities: {
@@ -189,6 +189,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
     ...(scenario === "legacy"
       ? []
       : [
+          "taskWorkspace.sessionCreate",
           "taskWorkspace.browserNodes",
           "taskWorkspace.browserList",
           "taskWorkspace.browserOpen",
@@ -199,6 +200,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
           "taskWorkspace.browserNavigate",
           "taskWorkspace.browserInput",
           "taskWorkspace.browserControl",
+          "taskWorkspace.browserConsole",
         ]),
   ];
 
@@ -273,7 +275,10 @@ function Fixture(props: { scenario: BrowserScenario }) {
         nodeKind: node.kind,
         nodeLabel: node.label,
         ...(node.machineId ? { machineId: node.machineId } : {}),
-        mode: node.defaultMode,
+        mode:
+          args.mode === "managed" || args.mode === "attach"
+            ? args.mode
+            : node.defaultMode,
         profile,
         open: true,
         startedAt: Date.now(),
@@ -293,7 +298,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
       lastBrowserId = browserId;
       const profileTag =
         profile.kind === "incognito" ? "incognito" : `named:${profile.name}`;
-      record(`taskWorkspace.browserOpen:${node.nodeId}:${profileTag}`);
+      record(
+        `taskWorkspace.browserOpen:${node.nodeId}:${profileTag}:${info.mode}:${args.taskId}:${args.directoryId}:${initialUrl}`,
+      );
       return { browser: info };
     }
     if (action === "browserAttach") {
@@ -340,6 +347,8 @@ function Fixture(props: { scenario: BrowserScenario }) {
           : `taskWorkspace.browserNavigate:${nav.kind}`,
       );
       if (nav.kind === "url") {
+        if (nav.url === "http://localhost:3000/fail")
+          throw new WireError("server", "Navigation failed");
         const next = updateTab(browserId, {
           url: nav.url,
           title: "App Preview",
@@ -351,6 +360,18 @@ function Fixture(props: { scenario: BrowserScenario }) {
         canGoForward: nav.kind === "back",
       });
       return { state: next };
+    }
+    if (action === "browserConsole") {
+      return {
+        entries: [
+          {
+            level: "error",
+            text: "Permissions policy violation",
+            url: "https://static.test/page.js",
+            timestamp: 1,
+          },
+        ],
+      };
     }
     if (action === "browserControl") {
       const browserId = String(args.browserId);
@@ -515,6 +536,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
             const parsed = JSON.parse(raw) as {
               message?: { kind?: string; seq?: number };
             };
+            if (parsed.message?.kind === "focus") record("player:focus");
             if (
               parsed.message?.kind === "frame" &&
               typeof parsed.message.seq === "number"

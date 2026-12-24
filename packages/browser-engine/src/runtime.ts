@@ -645,8 +645,9 @@ export function buildManagedLaunchArgs(
   const args: string[] = [];
 
   if (headless) {
-    // Native new headless mode works on Linux without Xvfb/X11.
-    args.push("--headless=new");
+    // Screencast scales down from the native surface. A 1x surface still
+    // produces 1x JPEGs with deviceScaleFactor: 2 and a 2x maxWidth.
+    args.push("--headless=new", "--force-device-scale-factor=2");
   }
 
   args.push(

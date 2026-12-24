@@ -26,6 +26,7 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
 
   const page = await browser.newPage({
     viewport: { width: 800, height: 600 },
+    deviceScaleFactor: 2,
   });
 
   const received = [];
@@ -50,7 +51,8 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
         m.token === token &&
         m.kind === "ready" &&
         m.width === 800 &&
-        m.height === 600,
+        m.height === 600 &&
+        m.dpr === 2,
     ),
     `Expected ready message, got: ${JSON.stringify(received)}`,
   );
@@ -101,6 +103,41 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
     `Expected only seq 1 acked, got: ${JSON.stringify(acks)}`,
   );
 
+  async function focusPlayer() {
+    await page.evaluate(
+      (token) =>
+        window.postMessage(
+          JSON.stringify({ token, message: { kind: "focus" } }),
+          "*",
+        ),
+      token,
+    );
+    await page.waitForFunction(
+      () => document.activeElement.id === "ime",
+      null,
+      {
+        timeout: 1200,
+      },
+    );
+  }
+
+  // A remote page can already have an autofocus field before the first click.
+  await focusPlayer();
+  await page.keyboard.type("a");
+  await page.keyboard.insertText("你好");
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.type("x");
+  await focusPlayer();
+  await page.keyboard.type("b");
+  assert.deepEqual(
+    received
+      .filter((m) => m.kind === "input")
+      .map((m) => m.event.text)
+      .filter(Boolean),
+    ["a", "你好", "x", "b"],
+  );
+
+  await page.evaluate(() => document.activeElement.blur());
   // 3. Pointer click focuses hidden IME textarea and maps coordinates into remote 1280x800 space.
   const canvasBox = await page.locator("#canvas").boundingBox();
   assert.ok(canvasBox && canvasBox.width > 0 && canvasBox.height > 0);
@@ -148,10 +185,10 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
   assert.equal(wheelEvents[0].event.deltaY, 100);
 
   // 5. CJK IME composition produces a single insertText without leaking composing keys.
+  assert.equal(await page.evaluate(() => document.activeElement.id), "ime");
   const beforeImeCount = received.length;
   await page.evaluate(() => {
     const ime = document.getElementById("ime");
-    ime.focus();
     ime.dispatchEvent(new CompositionEvent("compositionstart", { data: "" }));
     ime.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Process", isComposing: true }),
@@ -195,4 +232,5 @@ test("browserPlayerDocument renders JPEG via createImageBitmap, acks immediately
   assert.equal(resizes.length, 1);
   assert.equal(resizes[0].width, 1024);
   assert.equal(resizes[0].height, 700);
+  assert.equal(resizes[0].dpr, 2);
 });

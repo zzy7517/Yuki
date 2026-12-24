@@ -419,7 +419,7 @@ const FIXTURE_HTML = `<!doctype html>
 const FIXTURE_HTML_2 = `<!doctype html>
 <html>
   <head><meta charset="utf-8" /><title>Host E2E Page 2</title></head>
-  <body><h1>Page Two Loaded</h1></body>
+  <body><h1>Page Two Loaded</h1><input id="search" autofocus></body>
 </html>`;
 
 describeWithChrome(
@@ -599,6 +599,19 @@ describeWithChrome(
       expect(errRes.effects.newConsoleErrors.join(" ")).toContain(
         "host-e2e-synthetic-error",
       );
+      expect(
+        await world.call("taskWorkspace", "browserConsole", {
+          ...wireTarget,
+          browserId,
+        }),
+      ).toMatchObject({
+        entries: expect.arrayContaining([
+          expect.objectContaining({
+            text: "host-e2e-synthetic-error",
+            url: baseUrl + "/",
+          }),
+        ]),
+      });
       const consoleRes = parseJson<{
         entries: { level: string; text: string }[];
       }>(await callTool("browser_console", { browserId, level: "error" }));
@@ -709,6 +722,37 @@ describeWithChrome(
         seq: frames[0]!.seq,
       });
 
+      // On a page with autofocus, the first keystroke takes control without losing text.
+      for (const event of [
+        { kind: "key", action: "down", key: "a", code: "KeyA", text: "a" },
+        { kind: "key", action: "up", key: "a", code: "KeyA" },
+        { kind: "insertText", text: "你好" },
+      ]) {
+        await world.call("taskWorkspace", "browserInput", {
+          ...wireTarget,
+          browserId,
+          event,
+        });
+      }
+      expect(
+        JSON.stringify(
+          await callTool("browser_navigate", { browserId, url: baseUrl }),
+        ),
+      ).toContain("browser_control_conflict");
+      await world.call("taskWorkspace", "browserControl", {
+        ...wireTarget,
+        browserId,
+        action: { kind: "release" },
+      });
+      expect(
+        parseJson<{ value: string }>(
+          await callTool("browser_evaluate", {
+            browserId,
+            expression: 'document.getElementById("search").value',
+          }),
+        ).value,
+      ).toBe("a你好");
+
       // Human takeover blocks Agent MCP mutations.
       const taken = await world.call<{ state: BrowserTabState }>(
         "taskWorkspace",
@@ -729,6 +773,12 @@ describeWithChrome(
         browserId,
         action: { kind: "secretTaint", enabled: true },
       });
+      await expect(
+        world.call("taskWorkspace", "browserConsole", {
+          ...wireTarget,
+          browserId,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "browser_policy_denied" } });
       const blockedEval = await callTool("browser_evaluate", {
         browserId,
         expression: "1 + 1",

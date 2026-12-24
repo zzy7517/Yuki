@@ -58,6 +58,7 @@ describe("embedded browser wire contracts", () => {
       "browserNavigate",
       "browserInput",
       "browserControl",
+      "browserConsole",
     ]);
     expect(BROWSER_HOST_ACTIONS).toEqual(["register", "unregister", "reply"]);
     expect(BROWSER_OPERATION_ACTIONS.taskWorkspace).toBe(

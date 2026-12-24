@@ -36,6 +36,14 @@
 
 桌面客户端在非 Flatpak 桌面环境且主机声明 `browserHost.register` 时，在[设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)显示[本机浏览器节点卡片](../../apps/client/src/pages/settings/machines/desktop-browser-node.tsx)（默认关闭）。用户显式开启后，[BrowserHostBridge](../../apps/client/src/services/browser-host-bridge.ts)拉起本地伴生进程（[browser-agent.mjs](../../apps/host/browser-agent.mjs) / [browser-companion.ts](../../apps/host/src/browser-companion.ts)），通过现有 `/ws` 或 `apps/relay` 隧道调用 `browserHost.register` 注册为 `client` 类型 `BrowserNode`（支持托管 Chromium 与回环端口 Attach Chrome，绝不接入 Aside、拒绝远端上传并沿用全部 EMBRACE 护栏）；关闭开关或连接断开时自动调用 `browserHost.unregister` 摘除节点并回收本机托管进程。验证见[桌面浏览器节点测试](../../apps/client/test/desktop-browser-node.test.tsx)与[主机 W3 端到端测试](../../apps/host/test/browser-w3-e2e.test.ts)。
 
+[新建标签菜单](../../apps/client/src/pages/chat/center-add-menu.tsx)只有一个浏览器入口。主机声明 `taskWorkspace.browserOpen` 后，点击按工作区默认节点和默认 Profile 打开。已打开但未挂载的会话仍可单独恢复。
+
+[浏览器顶栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)在标签页激活或主机重连时通过 `taskWorkspace.browserNodes` 读取节点。只有至少两个节点就绪时才能切换，否则只显示当前节点。选择其他节点沿用当前任务、目录与 Profile，由[主机](../../apps/host/src/tasks/browser.ts)选择目标节点的默认运行模式。切换 Profile 则保留原节点与运行模式。两种操作都在新标签页打开当前可访问的网址，隐私输入期间打开空白页。原标签页停止传帧，切回时恢复。
+
+[内嵌浏览器](../../apps/client/src/pages/chat/center-browser-tab.tsx)在标签页激活、地址导航成功和接管时把焦点交给播放器。重连不抢焦点，导航失败时保留地址草稿。按下鼠标或按键、提交文字或使用剪贴板时，[TaskBrowsers.input](../../apps/host/src/tasks/browser.ts) 先从空闲或智能体操作切换到人工接管，再按顺序派发输入。移动指针、滚动和单按修饰键不接管。释放后智能体可以继续操作。
+
+[工具栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)显示该标签页控制台缓冲区中可查看的网页错误数。主机声明 [taskWorkspace.browserConsole](../../apps/host/src/pipe/browser-ops.ts) 时，点击可查看最近 20 条错误及可用的来源地址，过长的消息和地址会截短。旧主机只显示计数。隐私输入期间隐藏入口并禁止读取，期间产生的记录也不在退出后展示。验证见[标签页测试](../../apps/client/test/center-browser.test.tsx)和[主机端到端测试](../../apps/host/test/browser-mcp-and-wire.test.ts)。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

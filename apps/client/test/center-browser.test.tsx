@@ -26,40 +26,78 @@ test("old host without taskWorkspace.browserOpen hides browser menu entry comple
   expect(sent(app)).not.toContain("browserOpen");
 });
 
-test("multi-node + menu opens browser on default or chosen Mac/client node and displays execution node badge", async () => {
-  const app = await openAt("multiNode", "zh-CN");
-  await app.waitFor("id:center-tab-add");
-
-  // Open + menu -> Browser opens default workspace node (dev · 无头).
+test("+ offers exactly three actions and opens the workspace default browser directly", async () => {
+  const app = await openAt();
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[浏览器]");
-  await app.waitFor("role:menuitem[选择节点打开浏览器]");
+  await app.waitFor("text:dev");
+  expect(app.count("role:menuitem")).toBe(3);
+  expect(app.shows("role:menuitem[终端]")).toBe(true);
+  expect(app.shows("role:menuitem[自由聊天]")).toBe(true);
+  expect(app.count("role:menuitem[浏览器]")).toBe(1);
   await app.press("role:menuitem[浏览器]");
-
   await app.waitFor("id:center-browser-view-br-1");
-  await app.waitUntil(() =>
-    sent(app).includes("taskWorkspace.browserAttach:br-1"),
+  expect(sent(app)).toContain(
+    "browserOpen:host:dev:named:default:managed:t2:d1:about:blank",
   );
-  expect(sent(app)).toContain("taskWorkspace.browserOpen:host:dev");
   expect(app.texts().join(" ")).toContain("dev · 无头");
+});
 
-  // Open a second browser tab targeting the online Mac client node via node submenu.
+test("the toolbar switches ready nodes in a new tab using the destination mode, current URL and profile", async () => {
+  const app = await openAt();
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[选择节点打开浏览器]");
-  await app.press("role:menuitem[选择节点打开浏览器]");
-  await app.waitFor("role:menuitem[MacBook-Pro-96]");
-  await app.press("role:menuitem[MacBook-Pro-96]");
-
+  await app.press("role:menuitem[浏览器]");
+  await app.waitFor("id:center-browser-view-br-1");
+  await app.press("id:browser-profile-badge");
+  await app.press("role:menuitem[无痕模式]");
   await app.waitFor("id:center-browser-view-br-2");
-  expect(sent(app)).toContain("taskWorkspace.browserOpen:client:mac-96");
-  // Switching active tab to br-2 must immediately detach br-1!
+  await app.clear("label:地址栏");
+  await app.type("label:地址栏", "https://example.com/page");
+  await app.keyboard.press("enter");
   await app.waitUntil(() =>
-    sent(app).includes("taskWorkspace.browserDetach:br-1"),
+    sent(app).includes("browserNavigate:url:https://example.com/page"),
   );
+  await app.waitFor("role:button[切换浏览器节点]");
+  await app.press("id:browser-node-badge");
+  await app.waitFor("role:menuitem[MacBook-Pro-96]");
+  expect(app.shows("role:menuitem[offline-box]")).toBe(false);
+  const beforeReselect = sent(app);
+  await app.press("role:menuitem[dev]");
+  expect(sent(app).slice(beforeReselect.length)).not.toContain("browserOpen:");
+  await app.press("id:browser-node-badge");
+  await app.press("role:menuitem[MacBook-Pro-96]");
+  await app.waitFor("id:center-browser-view-br-3");
+  expect(sent(app)).toContain(
+    "browserOpen:client:mac-96:incognito:attach:t2:d1:https://example.com/page",
+  );
+  await app.waitUntil(() => sent(app).includes("browserDetach:br-2"));
+  await app.waitUntil(() => sent(app).includes("browserAttach:br-3"));
+  expect(app.texts().join(" ")).toContain("MacBook-Pro-96 · 本机 Chrome");
+  expect(sent(app)).not.toContain("browserClose");
+  const before = sent(app);
+  await app.press("id:center-tab-browser:br-2");
   await app.waitUntil(() =>
-    sent(app).includes("taskWorkspace.browserAttach:br-2"),
+    sent(app).slice(before.length).includes("browserAttach:br-2"),
   );
-  expect(app.texts().join(" ")).toContain("MacBook-Pro-96");
+});
+
+test("switching nodes during private input does not send the page address to another machine", async () => {
+  const app = await openAt();
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[浏览器]");
+  await app.waitFor("id:center-browser-view-br-1");
+  await app.press("label:Push agent state");
+  await app.waitFor("id:browser-agent-status");
+  expect(app.value("label:地址栏")).toBe("https://github.com/zzy7517/Yuki");
+  await app.press("id:browser-control-toggle");
+  await app.waitFor("id:browser-human-status");
+  await app.press("id:browser-secret-toggle");
+  await app.waitFor("id:browser-secret-status");
+  await app.press("id:browser-node-badge");
+  await app.press("role:menuitem[MacBook-Pro-96]");
+  await app.waitFor("id:center-browser-view-br-2");
+  expect(sent(app)).toContain(
+    "browserOpen:client:mac-96:named:default:attach:t2:d1:about:blank",
+  );
 });
 
 test("hidden tab immediately detaches, returning re-attaches, queued frame backpressure acks, and host reconnect recovers", async () => {
@@ -73,6 +111,9 @@ test("hidden tab immediately detaches, returning re-attaches, queued frame backp
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.browserAttach:br-1"),
   );
+
+  expect(app.shows("id:browser-node-badge")).toBe(true);
+  expect(app.shows("role:button[切换浏览器节点]")).toBe(false);
 
   // Pushing two frames while the headless WebView stub hasn't sent ready supersedes slot 1
   // and immediately acks seq 1 so backpressure never stalls.
@@ -100,6 +141,7 @@ test("hidden tab immediately detaches, returning re-attaches, queued frame backp
   );
 
   // Host disconnect shows offline state; reconnect automatically re-attaches.
+  const beforeReconnect = sent(app);
   await app.press("label:Drop host");
   await app.waitFor("text:与主机的连接已断开");
   const attachCountWhileDown = sent(app).split(
@@ -111,6 +153,7 @@ test("hidden tab immediately detaches, returning re-attaches, queued frame backp
       sent(app).split("taskWorkspace.browserAttach:br-1").length >
       attachCountWhileDown,
   );
+  expect(sent(app).slice(beforeReconnect.length)).not.toContain("player:focus");
 });
 
 test("player startup timeout shows error state and allows retry", async () => {
@@ -130,6 +173,7 @@ test("player startup timeout shows error state and allows retry", async () => {
 
   await app.clock!.runFor(10_500);
   await app.waitFor("text:浏览器画布加载失败。");
+  expect(app.shows("role:button[切换浏览器节点]")).toBe(true);
   await app.press("label:重试");
   expect(app.shows("text:浏览器画布加载失败。")).toBe(false);
 });
@@ -148,6 +192,15 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   await app.waitFor("id:browser-address-error");
   expect(sent(app)).not.toContain("browserNavigate");
 
+  // A rejected navigation leaves the draft editable and never focuses the old page.
+  const beforeFailure = sent(app);
+  await app.clear("label:地址栏");
+  await app.type("label:地址栏", "localhost:3000/fail");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:browser-address-error");
+  expect(sent(app).slice(beforeFailure.length)).not.toContain("player:focus");
+  expect(app.value("label:地址栏")).toBe("http://localhost:3000/fail");
+
   // Valid bare loopback URL normalizes to http:// and navigates.
   await app.clear("label:地址栏");
   await app.type("label:地址栏", "localhost:3000/app");
@@ -158,6 +211,9 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
     ),
   );
 
+  expect(sent(app)).toContain(
+    "browserNavigate:url:http://localhost:3000/app | player:focus",
+  );
   // Back button becomes enabled and sends back navigation.
   await app.press("id:browser-back");
   await app.waitUntil(() =>
@@ -169,8 +225,13 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   await app.waitFor("id:browser-agent-status");
   await app.waitFor("id:browser-console-errors");
   expect(app.texts().join(" ")).toContain("Worker 操作中");
-  expect(app.texts().join(" ")).toContain("3 个控制台错误");
+  expect(app.texts().join(" ")).toContain("3 个网页错误");
   expect(app.texts().join(" ")).toContain("Yuki Repo");
+
+  await app.press("id:browser-console-errors");
+  await app.waitFor("text:Permissions policy violation");
+  expect(app.texts().join(" ")).toContain("https://static.test/page.js");
+  await app.keyboard.press("escape");
 
   // Takeover -> Human control; toggle secretTaint -> Private input active; Release -> back to idle.
   await app.press("id:browser-control-toggle");
@@ -178,12 +239,14 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
     sent(app).includes("taskWorkspace.browserControl:takeover"),
   );
   await app.waitFor("id:browser-human-status");
+  expect(sent(app)).toContain("browserControl:takeover | player:focus");
 
   await app.press("id:browser-secret-toggle");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.browserControl:secretTaint:true"),
   );
   await app.waitFor("id:browser-secret-status");
+  expect(app.shows("id:browser-console-errors")).toBe(false);
   expect(app.texts().join(" ")).toContain("登录隐私保护中");
 
   await app.press("id:browser-control-toggle");
@@ -250,9 +313,7 @@ test("native <select> overlay, download relay bar (save without auto-exec), and 
   await app.waitFor("id:center-browser-view-br-2");
   expect(sent(app)).toContain("taskWorkspace.browserOpen:host:dev:incognito");
 
-  await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[选择 Profile 打开浏览器]");
-  await app.press("role:menuitem[选择 Profile 打开浏览器]");
+  await app.press("id:browser-profile-badge");
   await app.waitFor("role:menuitem[新建命名 Profile…]");
   await app.press("role:menuitem[新建命名 Profile…]");
   await app.waitFor("label:Profile 名称");

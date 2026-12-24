@@ -35,6 +35,7 @@ import {
 import { createRemoteBrowsers } from "../src/daemon/browsers";
 import {
   BROWSER_FRAME_MAX_BYTES,
+  MAX_FRAME,
   ErrorCode,
   type RemoteBrowserClosedNotification,
   type RemoteBrowserFrameNotification,
@@ -762,6 +763,28 @@ describe("createRemoteBrowsers unit behavior", () => {
     // Zero screencast started without a viewer.
     expect(fakeState.screencastStarts()).toBe(0);
 
+    // Cap page-controlled text before encoding a human console reply over SSH.
+    const longText = "字".repeat(120_000);
+    for (let i = 0; i < 20; i++)
+      cdp.emitEvent(
+        "Log.entryAdded",
+        {
+          entry: {
+            level: "error",
+            text: longText,
+            url: "https://example.com/" + longText,
+          },
+        },
+        fakeState.sessionId(),
+      );
+    const errors = await manager.command({
+      browserId: opened.browserId,
+      actor: "human",
+      command: { kind: "console", level: "error", limit: 20 },
+    });
+    expect(Buffer.byteLength(JSON.stringify(errors))).toBeLessThan(MAX_FRAME);
+    expect(errors.kind === "console" && errors.entries.length).toBe(20);
+
     // Commands: snapshot, evaluate, control takeover & secretTaint guards.
     const snap = await manager.command({
       browserId: opened.browserId,
@@ -819,15 +842,39 @@ describe("createRemoteBrowsers unit behavior", () => {
       command: { kind: "control", action: { kind: "release" } },
     });
 
+    for (const event of [
+      { kind: "key", action: "down", key: "a", code: "KeyA", text: "a" },
+      { kind: "insertText", text: "你好" },
+    ]) {
+      await manager.command({
+        browserId: opened.browserId,
+        actor: "human",
+        command: { kind: "input", event },
+      });
+    }
+    expect(
+      cdp.calls.filter((call) => call.method.startsWith("Input.")),
+    ).toMatchObject([
+      {
+        method: "Input.dispatchKeyEvent",
+        params: { type: "keyDown", code: "KeyA", text: "a" },
+      },
+      { method: "Input.insertText", params: { text: "你好" } },
+    ]);
+
     // Attach viewer -> starts screencast.
     const attached = await manager.streamAttach(7, {
       browserId: opened.browserId,
       viewerId: "viewer-a",
-      viewport: { width: 1280, height: 800, dpr: 1 },
+      viewport: { width: 1280, height: 800, dpr: 2 },
     });
     expect(attached.ackWindow).toBe(BROWSER_STREAM_ACK_WINDOW);
     expect(attached.maxFrameBytes).toBe(BROWSER_FRAME_MAX_BYTES);
     expect(fakeState.screencastStarts()).toBe(1);
+    expect(
+      cdp.calls.findLast((call) => call.method === "Page.startScreencast")
+        ?.params,
+    ).toMatchObject({ maxWidth: 2560, maxHeight: 1600, format: "jpeg" });
 
     // Emit 1 oversized frame (> 256 KiB): dropped cleanly and auto-acked so stream stays alive.
     cdp.emitEvent(
@@ -874,9 +921,11 @@ describe("createRemoteBrowsers unit behavior", () => {
     expect(frames).toHaveLength(2);
     expect(frames[1]!.seq).toBeGreaterThan(firstSeq);
 
-    // Disconnecting client immediately detaches viewer and stops screencast.
+    // An oversized frame restarts at lower quality. Disconnect stops the last encoder.
+    expect(fakeState.screencastStarts()).toBeGreaterThan(1);
+    expect(fakeState.screencastStops()).toBe(fakeState.screencastStarts() - 1);
     await manager.detachClient(7);
-    expect(fakeState.screencastStops()).toBe(1);
+    expect(fakeState.screencastStops()).toBe(fakeState.screencastStarts());
 
     // Unattended timeout reaps tab and closes managed Chromium process.
     let fakeNow = 10_000;

@@ -264,6 +264,10 @@ export class BrowserTab {
   readonly #pendingSelectPopups = new Map<string, PendingSelectPopup>();
   readonly #consoleBuffer = new RingBuffer<StoredConsoleEntry>({
     maxItems: MAX_CONSOLE_ENTRIES,
+    onEvict: (entry) => {
+      if (entry.level === "error" && !entry.tainted)
+        this.#consoleErrorCount -= 1;
+    },
   });
   readonly #networkById = new Map<string, MutableNetworkRecord>();
   readonly #inFlightRequests = new Set<string>();
@@ -1888,6 +1892,7 @@ export class BrowserTab {
         const url = readString(frame, "url");
         if (url !== undefined) {
           this.#url = url;
+          this.#screencast.onNavigation();
           this.#inFlightRequests.clear();
           this.#resetSnapshotAndRefs();
           this.#emitState();
@@ -1924,6 +1929,9 @@ export class BrowserTab {
       this.#session.onEvent("Runtime.consoleAPICalled", (params) => {
         const level = normalizeConsoleLevel(readString(params, "type"));
         const args = readArray(params, "args") ?? [];
+        const stack = readRecord(params, "stackTrace");
+        const caller = stack && readArray(stack, "callFrames")?.[0];
+        const url = isRecord(caller) ? readString(caller, "url") : undefined;
         const parts: string[] = [];
         for (const arg of args) {
           if (isRecord(arg)) {
@@ -1935,6 +1943,7 @@ export class BrowserTab {
           level,
           text: parts.join(" "),
           source: "console",
+          ...(url ? { url } : {}),
         });
       }),
     );
@@ -2160,15 +2169,17 @@ export class BrowserTab {
   }
 
   #pushConsoleEntry(entry: Omit<ConsoleEntry, "seq">): void {
+    const previousCount = this.#consoleErrorCount;
     const seq = this.#consoleBuffer.currentSeq() + 1;
     this.#consoleBuffer.push({
       ...entry,
       seq,
       tainted: this.#secretTaint,
     });
-    if (entry.level === "error") {
+    if (entry.level === "error" && !this.#secretTaint) {
       this.#consoleErrorCount += 1;
     }
+    if (previousCount !== this.#consoleErrorCount) this.#emitState();
   }
 
   async #runWithEffects<T extends Record<string, unknown>>(

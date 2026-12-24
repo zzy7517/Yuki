@@ -22,6 +22,7 @@ import {
   type BrowserControlAction,
   type BrowserInputEvent,
   type BrowserNavigateAction,
+  type BrowserNodeView,
   type BrowserProfileSpec,
   type BrowserTabState,
   type BrowserViewport,
@@ -34,6 +35,7 @@ import {
   cleanup,
   Clipboard,
   colorScheme,
+  computed,
   context,
   effect,
   signal,
@@ -41,6 +43,7 @@ import {
   View,
   WebView,
   type WebViewRef,
+  type InputRef,
 } from "nsh";
 import { colors, grow, Label } from "../../components";
 import { EmptyState } from "../../components/empty-state";
@@ -48,9 +51,11 @@ import { radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { AttachmentFiles } from "../../services/attachment-files";
 import { follow, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { FieldDialog } from "../../ui";
 import {
+  BrowserConsoleDialog,
   BrowserDialogBar,
   BrowserDownloadBar,
   BrowserEndedOverlay,
@@ -121,6 +126,7 @@ export function CenterBrowserTabView(props: {
   const ended = signal<BrowserEnded | undefined>(undefined);
   const reopening = signal(false);
   const controlling = signal(false);
+  const consoleOpen = signal(false);
   const navigating = signal(false);
   const hasFrame = signal(false);
   const playerReady = signal(false);
@@ -138,7 +144,8 @@ export function CenterBrowserTabView(props: {
   const newProfileOpen = signal(false);
   const newProfileDraft = signal("");
   const newProfileError = signal("");
-  const switchingProfile = signal(false);
+  const openingBrowser = signal(false);
+  const readyNodes = signal<readonly BrowserNodeView[]>([]);
 
   if (
     props.tab.profile.kind === "named" &&
@@ -147,6 +154,7 @@ export function CenterBrowserTabView(props: {
     rememberBrowserProfile(props.tab.profile.name);
   }
 
+  let addressInput: InputRef | undefined;
   let webView: WebViewRef | undefined;
   let playerHandle:
     | { postMessage: (raw: string) => void; dispose: () => void }
@@ -185,6 +193,11 @@ export function CenterBrowserTabView(props: {
     }
   });
 
+  effect(() => {
+    if (!props.active() || ended() || tabState().secretTaint)
+      consoleOpen.set(false);
+  });
+
   const viewOnline = () => !host.disconnected() && !host.paused();
   const streamOnline = () => host.state().status === "open";
   const supported = () => host.can("taskWorkspace.browserAttach");
@@ -199,6 +212,35 @@ export function CenterBrowserTabView(props: {
     host.can("taskWorkspace.browserControl") &&
     ended() === undefined &&
     !controlling();
+
+  // Discover nodes independently of the player. A failed canvas must not
+  // prevent switching nodes. Read the registry without probing every SSH host.
+  const canListNodes = computed(
+    () =>
+      props.active() &&
+      streamOnline() &&
+      host.can("taskWorkspace.browserOpen") &&
+      host.can("taskWorkspace.browserNodes"),
+  );
+  effect(() => {
+    readyNodes.set([]);
+    if (!canListNodes()) return;
+    host.subscriptionWire();
+    let stale = false;
+    void untracked(() =>
+      host.call("taskWorkspace", "browserNodes", props.tab.target),
+    )
+      .then(({ nodes }) => {
+        if (!stale)
+          readyNodes.set(nodes.filter((node) => node.status === "ready"));
+      })
+      .catch(() => {
+        // A host without discovery still shows the current node.
+      });
+    return () => {
+      stale = true;
+    };
+  });
 
   const blockingState = () => {
     if (!supported()) {
@@ -235,6 +277,22 @@ export function CenterBrowserTabView(props: {
     }
     webView?.postMessage(raw);
   };
+
+  function focusPlayer() {
+    if (
+      disposed ||
+      !props.active() ||
+      !playerReady() ||
+      consoleOpen() ||
+      newProfileOpen() ||
+      pendingDialog() ||
+      pendingSelectPopup()
+    )
+      return;
+    if (addressFocused()) addressInput?.blur();
+    webView?.focus();
+    postToPlayer({ kind: "focus" });
+  }
 
   function syncPlayerTheme() {
     if (!untracked(playerReady)) return;
@@ -453,9 +511,11 @@ export function CenterBrowserTabView(props: {
 
   // Attach only once the canvas player is ready and healthy; detach when hidden, offline,
   // failed, or ended, and re-attach automatically if the underlying Wire rotates.
+  let focusOnActivation = true;
   let wasWantingStream = false;
   let attachedWire: Wire | undefined;
   effect(() => {
+    if (!props.active()) focusOnActivation = true;
     const isOnline = streamOnline();
     const currentWire = host.subscriptionWire();
     const wantStream =
@@ -471,7 +531,11 @@ export function CenterBrowserTabView(props: {
         untracked(() => detach(false));
       }
       attachedWire = currentWire;
-      untracked(() => attach());
+      untracked(() => {
+        attach();
+        if (focusOnActivation && !addressFocused()) focusPlayer();
+        focusOnActivation = false;
+      });
     } else if (!wantStream && wasWantingStream) {
       attachedWire = undefined;
       untracked(() => detach(isOnline));
@@ -526,6 +590,11 @@ export function CenterBrowserTabView(props: {
 
   async function sendNavigation(action: BrowserNavigateAction) {
     if (!canNavigate()) return;
+    const viewer = currentViewerId;
+    const sameDraft = () =>
+      action.kind === "url" &&
+      viewer === currentViewerId &&
+      addressDraft() === action.url;
     navigating.set(true);
     addressError.set("");
     problem.set("");
@@ -535,11 +604,15 @@ export function CenterBrowserTabView(props: {
         browserId,
         action,
       });
-      if (!disposed) applyState(reply.state);
+      if (disposed) return;
+      applyState(reply.state);
+      if (sameDraft() && addressFocused()) focusPlayer();
     } catch (error) {
       logProblem(error);
-      if (action.kind === "url") addressError.set(browserProblem(error));
-      else props.controller.banner.set(browserProblem(error));
+      if (disposed) return;
+      if (sameDraft()) addressError.set(browserProblem(error));
+      else if (action.kind !== "url")
+        props.controller.banner.set(browserProblem(error));
     } finally {
       if (!disposed) navigating.set(false);
     }
@@ -558,6 +631,7 @@ export function CenterBrowserTabView(props: {
 
   async function sendControl(action: BrowserControlAction) {
     if (!canControl()) return;
+    const viewer = currentViewerId;
     controlling.set(true);
     try {
       const reply = await host.call("taskWorkspace", "browserControl", {
@@ -565,7 +639,14 @@ export function CenterBrowserTabView(props: {
         browserId,
         action,
       });
-      if (!disposed) applyState(reply.state);
+      if (disposed) return;
+      applyState(reply.state);
+      if (
+        viewer === currentViewerId &&
+        action.kind !== "release" &&
+        !addressFocused()
+      )
+        focusPlayer();
     } catch (error) {
       logProblem(error);
       props.controller.banner.set(browserProblem(error));
@@ -614,40 +695,53 @@ export function CenterBrowserTabView(props: {
         }
       } catch (error) {
         logProblem(error);
+        if (!disposed && (event.kind !== "mouse" || event.action === "down"))
+          props.controller.banner.set(browserProblem(error));
       }
     });
     inputQueue = queued.catch(() => {});
     return queued;
   }
 
-  async function openWithProfile(profile: BrowserProfileSpec) {
-    if (switchingProfile() || !host.can("taskWorkspace.browserOpen")) return;
-    switchingProfile.set(true);
-    const currentUrl = tabState().url;
+  const canOpenBrowser = () =>
+    streamOnline() &&
+    !openingBrowser() &&
+    host.can("taskWorkspace.browserOpen");
+
+  async function openBrowser(profile: BrowserProfileSpec, node?: string) {
+    const { tab, controller } = props;
+    if (!canOpenBrowser() || node === tab.nodeId) return;
+    const origin = hostIdentity(host.address());
+    openingBrowser.set(true);
+    const state = tabState();
     try {
-      const opened = await host.call("taskWorkspace", "browserOpen", {
-        ...props.tab.target,
-        node: props.tab.nodeId,
-        mode: props.tab.mode,
+      const { browser } = await host.call("taskWorkspace", "browserOpen", {
+        ...tab.target,
+        // A different node chooses its own backend mode.
+        ...(node ? { node } : { node: tab.nodeId, mode: tab.mode }),
         profile,
         viewport,
-        ...(isExternalOpenableUrl(currentUrl) ? { url: currentUrl } : {}),
+        ...(!state.secretTaint && isExternalOpenableUrl(state.url)
+          ? { url: state.url }
+          : {}),
       });
-      if (
-        opened.browser.profile.kind === "named" &&
-        opened.browser.profile.name !== BROWSER_DEFAULT_PROFILE
-      ) {
-        rememberBrowserProfile(opened.browser.profile.name);
+      if (hostIdentity(host.address()) !== origin) return;
+      if (disposed || !props.active()) {
+        if (host.can("taskWorkspace.browserClose")) {
+          await host.call("taskWorkspace", "browserClose", {
+            ...tab.target,
+            browserId: browser.browserId,
+          });
+        }
+        return;
       }
-      props.controller.openBrowser({
-        target: props.tab.target,
-        browser: opened.browser,
-      });
+      controller.openBrowser({ target: tab.target, browser });
     } catch (error) {
       logProblem(error);
-      props.controller.banner.set(browserProblem(error));
+      if (!disposed && hostIdentity(host.address()) === origin)
+        controller.banner.set(browserProblem(error));
     } finally {
-      if (!disposed) switchingProfile.set(false);
+      if (!disposed) openingBrowser.set(false);
     }
   }
 
@@ -673,6 +767,12 @@ export function CenterBrowserTabView(props: {
         if (currentViewerId) attach(viewport);
       }
     } else if (message.kind === "input") {
+      const release =
+        (message.event.kind === "key" || message.event.kind === "mouse") &&
+        message.event.action === "up";
+      if (!release && (!props.active() || !currentViewerId)) return;
+      if (message.event.kind === "mouse" && message.event.action === "down")
+        focusPlayer();
       void sendInput(message.event);
     }
   }
@@ -764,17 +864,26 @@ export function CenterBrowserTabView(props: {
           <View style={{ ...grow, minHeight: 0 }}>
             <BrowserToolbar
               tabState={tabState}
+              nodeId={props.tab.nodeId}
+              nodes={readyNodes}
               nodeKind={props.tab.nodeKind}
               nodeLabel={props.tab.nodeLabel}
               mode={props.tab.mode}
               profile={props.tab.profile}
+              addressRef={(ref) => {
+                addressInput = ref;
+              }}
+              canViewConsole={() =>
+                streamOnline() &&
+                !ended() &&
+                host.can("taskWorkspace.browserConsole")
+              }
+              onViewConsole={() => consoleOpen.set(true)}
               addressDraft={addressDraft}
               addressError={addressError}
               canNavigate={canNavigate}
               canControl={canControl}
-              canSwitchProfile={() =>
-                !switchingProfile() && host.can("taskWorkspace.browserOpen")
-              }
+              canOpenBrowser={canOpenBrowser}
               navigating={navigating}
               controlling={controlling}
               ended={() => ended() !== undefined}
@@ -791,7 +900,8 @@ export function CenterBrowserTabView(props: {
               onDismissAddressError={() => addressError.set("")}
               onNavigate={(action) => void sendNavigation(action)}
               onControl={(action) => void sendControl(action)}
-              onSelectProfile={(profile) => void openWithProfile(profile)}
+              onSelectNode={(node) => void openBrowser(props.tab.profile, node)}
+              onSelectProfile={(profile) => void openBrowser(profile)}
               onNewProfile={() => {
                 newProfileDraft.set("");
                 newProfileError.set("");
@@ -977,13 +1087,25 @@ export function CenterBrowserTabView(props: {
         )}
       </If>
 
+      <If when={consoleOpen()}>
+        <BrowserConsoleDialog
+          load={() =>
+            host.call("taskWorkspace", "browserConsole", {
+              ...props.tab.target,
+              browserId,
+            })
+          }
+          onClose={() => consoleOpen.set(false)}
+        />
+      </If>
+
       <If when={newProfileOpen()}>
         <FieldDialog
           title={uiText("browserProfileNewTitle")}
           label={uiText("browserProfileNameLabel")}
           value={newProfileDraft()}
           phone={false}
-          busy={switchingProfile()}
+          busy={openingBrowser()}
           valid={isValidBrowserProfileName(newProfileDraft().trim())}
           saveLabel={uiText("browserProfileOpenAction")}
           description={
@@ -1006,7 +1128,7 @@ export function CenterBrowserTabView(props: {
             newProfileOpen.set(false);
             newProfileDraft.set("");
             newProfileError.set("");
-            void openWithProfile({ kind: "named", name: trimmed });
+            void openBrowser({ kind: "named", name: trimmed });
           }}
           onClose={() => newProfileOpen.set(false)}
         />

@@ -8,7 +8,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   BrowserEngine,
   discoverChromeExecutable,
@@ -341,34 +341,37 @@ describeWithChrome(
         expect(pngBytes.subarray(0, 4).toString("hex")).toBe("89504e47");
 
         // On-demand Screencast streams real JPEG frames with ack
-        const frames: ScreencastFrame[] = [];
-        const firstFrameReceived = Promise.withResolvers<void>();
+        let latestFrame: ScreencastFrame | undefined;
+        // A resize can flush one final frame at the previous viewport. Check
+        // the actual JPEG SOF0 dimensions, not just the requested CDP limits.
+        const expectFrame = (dpr: number) =>
+          vi.waitFor(
+            () => {
+              expect(latestFrame).toMatchObject({ width: 800, height: 600 });
+              const jpeg = Buffer.from(latestFrame?.dataBase64 ?? "", "base64");
+              expect(jpeg.subarray(0, 2).toString("hex")).toBe("ffd8");
+              const sof = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+              expect(sof).toBeGreaterThan(0);
+              expect(jpeg.readUInt16BE(sof + 7)).toBe(800 * dpr);
+              expect(jpeg.readUInt16BE(sof + 5)).toBe(600 * dpr);
+            },
+            { timeout: 3000 },
+          );
         await tabHandle.attachScreencast("int-viewer", {
-          viewport: { width: 800, height: 600, dpr: 1 },
+          viewport: { width: 800, height: 600, dpr: 2 },
           onFrame: (frame) => {
-            frames.push(frame);
+            latestFrame = frame;
             tabHandle.ackScreencastFrame("int-viewer", frame.seq);
-            firstFrameReceived.resolve();
           },
         });
-        // Trigger a paint so headless Chromium produces a screencast frame
         await tabHandle.scroll({ deltaY: 120 });
-        const frameTimeoutPromise = Promise.withResolvers<void>();
-        const frameTimeout = setTimeout(() => {
-          frameTimeoutPromise.resolve();
-        }, 3000);
-        frameTimeout.unref();
-        try {
-          await Promise.race([
-            firstFrameReceived.promise,
-            frameTimeoutPromise.promise,
-          ]);
-        } finally {
-          clearTimeout(frameTimeout);
-        }
-        expect(frames.length).toBeGreaterThanOrEqual(1);
-        const jpegBytes = Buffer.from(frames[0]?.dataBase64 ?? "", "base64");
-        expect(jpegBytes.subarray(0, 2).toString("hex")).toBe("ffd8");
+        await expectFrame(2);
+        await tabHandle.updateViewport("int-viewer", {
+          width: 800,
+          height: 600,
+          dpr: 1,
+        });
+        await expectFrame(1);
         await tabHandle.detachScreencast("int-viewer");
         expect(tabHandle.screencastStats().running).toBe(false);
 

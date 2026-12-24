@@ -24,7 +24,7 @@ const PLAYER_STYLE = `
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--bg,transparent);user-select:none;-webkit-user-select:none}
 #stage{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none}
 #canvas{display:block;max-width:100%;max-height:100%;background:transparent;cursor:default;outline:none}
-#ime{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;outline:none;pointer-events:none;background:transparent;color:transparent;caret-color:transparent;font-size:16px}
+#ime{user-select:text;-webkit-user-select:text;position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;outline:none;pointer-events:none;background:transparent;color:transparent;caret-color:transparent;font-size:16px}
 `;
 
 export function browserPlayerDocument(token: string): string {
@@ -169,13 +169,17 @@ export function browserPlayerDocument(token: string): string {
     });
   }
 
+  function focusIme() {
+    try { ime.focus({ preventScroll: true }); } catch { ime.focus(); }
+  }
+
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   canvas.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     ime.style.left = Math.max(0, Math.min((window.innerWidth || 1) - 2, Math.round(e.clientX))) + "px";
     ime.style.top = Math.max(0, Math.min((window.innerHeight || 1) - 2, Math.round(e.clientY))) + "px";
-    try { ime.focus({ preventScroll: true }); } catch { ime.focus(); }
+    focusIme();
     const pos = mapCoords(e.clientX, e.clientY);
     if (!pos) return;
     flushMove();
@@ -239,6 +243,8 @@ export function browserPlayerDocument(token: string): string {
     if (wheelTimer === null) wheelTimer = setTimeout(flushWheel, 16);
   }, { passive: false });
 
+  // A desktop WebView can regain keyboard focus on the document body.
+  window.addEventListener("focus", focusIme);
   ime.addEventListener("compositionstart", () => { composing = true; });
   ime.addEventListener("compositionupdate", () => { composing = true; });
   ime.addEventListener("compositionend", (e) => {
@@ -281,7 +287,7 @@ export function browserPlayerDocument(token: string): string {
     return null;
   }
 
-  ime.addEventListener("keydown", (e) => {
+  document.addEventListener("keydown", (e) => {
     if (isImeKey(e)) return;
     const shortcut = clipboardShortcut(e);
     if (shortcut) {
@@ -310,7 +316,7 @@ export function browserPlayerDocument(token: string): string {
     });
   });
 
-  ime.addEventListener("keyup", (e) => {
+  document.addEventListener("keyup", (e) => {
     if (isImeKey(e) || clipboardShortcut(e)) return;
     heldKeys.delete(e.code || e.key);
     sendInput({ kind: "key", action: "up", key: e.key, code: e.code || undefined, modifiers: readModifiers(e) });
@@ -363,7 +369,9 @@ export function browserPlayerDocument(token: string): string {
     try { env = JSON.parse(event.data); } catch { return; }
     if (!env || env.token !== token || !env.message) return;
     const msg = env.message;
-    if (msg.kind === "theme") {
+    if (msg.kind === "focus") {
+      focusIme();
+    } else if (msg.kind === "theme") {
       if (typeof msg.background === "string") document.documentElement.style.setProperty("--bg", msg.background);
       if (msg.mode === "dark" || msg.mode === "light") document.documentElement.style.colorScheme = msg.mode;
     } else if (msg.kind === "frame" && typeof msg.jpegBase64 === "string" && typeof msg.seq === "number") {

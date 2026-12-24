@@ -1574,13 +1574,19 @@ export function createBrowserNodeRunner(
               ...(cmd.limit !== undefined ? { limit: cmd.limit } : {}),
               ...(cmd.level !== undefined ? { level: cmd.level } : {}),
             });
+            // The viewer requests 20 entries. Bound page-controlled strings
+            // before JSON encoding, including escaping, on the SSH connection.
+            const display = (value: string) =>
+              actor === "human" && value.length > 4096
+                ? value.slice(0, 4095) + "…"
+                : value;
             const entries: BrowserConsoleEntry[] = [];
             for (const entry of rawEntries) {
               entries.push({
                 level: mapConsoleLevel(entry.level),
-                text: entry.text,
+                text: display(entry.text),
                 timestamp: entry.timestamp,
-                ...(entry.url !== undefined ? { url: entry.url } : {}),
+                ...(entry.url !== undefined ? { url: display(entry.url) } : {}),
                 ...(entry.lineNumber !== undefined
                   ? { lineNumber: entry.lineNumber }
                   : {}),
