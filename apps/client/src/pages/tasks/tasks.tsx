@@ -36,7 +36,7 @@ import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
 import { Segmented } from "../../ui/tabs";
 import { StatusDot } from "../../components/status-dot";
 import { TaskListSkeleton } from "./skeleton";
-import { PluginActionSlot } from "../../components/plugin-action-slot";
+import { PluginActionSlot } from "../../plugins";
 import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";

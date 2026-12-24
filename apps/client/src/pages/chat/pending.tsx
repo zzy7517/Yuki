@@ -57,7 +57,7 @@ import { inboxSectionFolded } from "../../services/inbox/view";
 import { useLoadState } from "../../services/load-status";
 import { TaskGlyph } from "../tasks/status";
 import { TaskTriageBadges } from "../tasks/priority-badge";
-import { PluginActionSlot } from "../../components/plugin-action-slot";
+import { PluginActionSlot } from "../../plugins";
 import { Proposal, Question } from "./approvals";
 
 /** What an inbox call that moves rows answers: the rows it changed, so the client can undo it. */

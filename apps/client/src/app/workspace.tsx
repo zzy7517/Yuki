@@ -48,13 +48,11 @@ import { showToast } from "../components/toast";
 import { CommandPalette } from "../components/command-palette";
 import {
   PluginReportModal,
-  pluginActionLabel,
-} from "../components/plugin-action-slot";
-import { iconPaths, type IconName } from "../components/icons";
-import {
   invokePluginAction,
+  pluginActionLabel,
   pluginActionsOf,
-} from "../services/plugin-triggers";
+} from "../plugins";
+import { iconPaths, type IconName } from "../components/icons";
 import { useModels } from "../services/models";
 import { fade, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";

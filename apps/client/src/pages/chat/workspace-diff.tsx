@@ -3,25 +3,23 @@ import type {
   WorkspaceDiffView,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { PluginActionSlot } from "../../components/plugin-action-slot";
-import { useHost } from "../../services/host";
 import {
+  PluginActionSlot,
+  ReviewFindingCard,
   cachedReviewReport,
-  isCodeReviewReport,
-  isPluginActionActive,
-  rememberReviewReport,
-} from "../../services/plugin-triggers";
-import { ReviewFindingCard } from "./review-finding-card";
-import {
   diffContainsFindingLine,
   directoryIdOfTarget,
   dismissReviewFinding,
+  isCodeReviewEnabled,
+  isCodeReviewReport,
   isReviewFindingSelected,
   loadTaskReviewReport,
+  rememberReviewReport,
   sendSelectedReviewFindings,
   taskIdOfTarget,
   toggleReviewFindingSelected,
-} from "./workspace-review-bridge";
+} from "../../plugins";
+import { useHost } from "../../services/host";
 import { Segmented } from "../../ui/tabs";
 import { mix } from "../../components/palettes";
 import {
@@ -361,8 +359,7 @@ export function WorkspaceDiff(props: {
   const reviewTaskId = () => taskIdOfTarget(props.reviewTarget);
   const reviewDirId = () => directoryIdOfTarget(props.reviewTarget);
   const reviewEnabled = () =>
-    reviewTaskId() !== undefined &&
-    isPluginActionActive(host, "yuki.code-review:run");
+    reviewTaskId() !== undefined && isCodeReviewEnabled(host);
   const sendingSelected = signal(false);
 
   effect(() => {

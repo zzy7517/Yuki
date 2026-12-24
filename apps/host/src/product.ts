@@ -127,17 +127,11 @@ import { RuntimeBindings } from "./runtime-bindings";
 import { Settings } from "./settings";
 import type { LeaderMemory } from "./memory";
 import {
-  CODE_REVIEW_PLUGIN_ID,
-  CodeReviewPlugin,
-  DIFF_EXPLAIN_PLUGIN_ID,
-  DiffExplainPlugin,
-  GENERATIVE_UI_PLUGIN_ID,
-  GenerativeUiPlugin,
+  BUILTIN_PLUGIN_DEFAULTS,
   HostPluginManager,
-  TRIAGE_PLUGIN_ID,
-  TriagePlugin,
   createPluginReviewSessionService,
   createPluginWorkspaceService,
+  registerBuiltinPlugins,
   registerPluginsWire,
   type SessionConversationId,
 } from "./plugins";
@@ -737,10 +731,7 @@ export function registerProduct(deps: ProductDeps): Product {
     warn: deps.warn,
     wire,
   });
-  plugins.register(new GenerativeUiPlugin());
-  plugins.register(new CodeReviewPlugin());
-  plugins.register(new DiffExplainPlugin());
-  plugins.register(new TriagePlugin());
+  registerBuiltinPlugins(plugins);
 
   const {
     memory,
@@ -3946,12 +3937,7 @@ export function registerProduct(deps: ProductDeps): Product {
       wire,
       plugins,
       settings,
-      defaultEnabled: {
-        [GENERATIVE_UI_PLUGIN_ID]: true,
-        [CODE_REVIEW_PLUGIN_ID]: true,
-        [DIFF_EXPLAIN_PLUGIN_ID]: true,
-        [TRIAGE_PLUGIN_ID]: true,
-      },
+      defaultEnabled: BUILTIN_PLUGIN_DEFAULTS,
       warn: deps.warn,
     }),
     registerArtifactsWire({

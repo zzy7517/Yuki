@@ -15,7 +15,7 @@
    - 停用插件时按注册逆序自动回收全部 disposers（动态 wire ops、声明式动作、事件监听器与独立 SQLite 连接），不影响其他插件或主会话状态。
 2. **一份声明式 `PluginAction` 驱动三端触发入口**：
    - 插件通过 `registerAction` 注册一次动作定义（含 `slots`、`slash`、`palette`、`compact`、`scopes`），经 `plugins` 状态目标的 `actions` 节实时推送给客户端；客户端严格按 `hello.ops` 中的 `plugins.invokeAction` / `plugins.runSlash` 门控渲染：
-     - 指定槽位按钮与窄屏/手机端快捷胶囊（`apps/client/src/components/plugin-action-slot.tsx` 的 `<PluginActionSlot>`）；
+     - 指定槽位按钮与窄屏/手机端快捷胶囊（`apps/client/src/plugins/slot.tsx` 的 `<PluginActionSlot>`）；
      - `Cmd/Ctrl+K` 命令面板项（`apps/client/src/app/workspace.tsx`）；
      - 宿主拦截 Slash 命令（`/review`、`/explain`、`/triage`）：由 `apps/host/src/conversations/slash.ts`、`Engine.send` 与 `apps/client/src/pages/chat/composer.tsx` 共同拦截，在普通聊天与任务聊天中均可触发且绝不透传给 Worker CLI。
    - 不引入新配置 DSL，直接复用仓库既有的 `AGENTS.md`、`docs/code-standards.md`、`LESSONS.md`。
