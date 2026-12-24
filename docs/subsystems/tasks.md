@@ -113,6 +113,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [BoardTaskView.completedAt](../../packages/client-contracts/src/tasks.ts) 仅在当前状态为 `done` 且有状态记录时提供。[SELECT_TASK](../../apps/host/src/tasks/store.ts) 按写入顺序取最近一条状态记录的时间，[viewOf](../../apps/host/src/tasks/board.ts) 随原列表下发。按客户端本地自然日计数，归档保留，评论不改写，重开移出，再完成按新时间计一次。旧主机缺失时间时不从更新时间推断。仅有时间未知的完成记录时显示未知，有当日记录时只计可证实的数量。
 
+[像素事务所](../../apps/client/src/plugins/pixel-office.tsx)按同一份检索结果排列小人，每个未归档的活跃任务独占一个位置。执行方式由 [taskExecutorRuntime](../../apps/client/src/pages/tasks/facts.ts) 从执行者记录或直接绑定的运行时 ID 取得。找不到对应图标时留空。已完成、取消和归档的结果沿用普通任务行。切换只影响本机呈现，主机订阅、任务状态和跳转不变。
+
 验证见[主机看板](../../apps/host/test/tasks.test.ts)、[检索和日期边界](../../apps/client/test/task-overview-model.test.ts)、[总览交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 ## Priority 与 Next Action 解耦及可选 Triage 插件

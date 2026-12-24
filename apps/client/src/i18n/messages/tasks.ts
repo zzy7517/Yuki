@@ -660,6 +660,7 @@ export const tasksMessages = {
   overviewCompactSearch: ["Title, project, #ID", "标题、项目、#编号"],
   overviewSeeToday: ["See today’s deliveries", "查看今日完成"],
   overviewUnknown: ["Unknown", "未知"],
+  overviewPixelOffice: ["Pixel office", "像素事务所"],
   overviewSearch: ["Title, project or #number", "标题、项目或 #编号"],
   overviewToday: ["Done today", "今日完成"],
   overviewWaiting: ["Waiting", "等待中"],

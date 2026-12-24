@@ -196,3 +196,86 @@ test("tablet retains the review queue when returning from the condensed task lis
   expect(app.accessibility("id:overview-attention")?.selected).toBe(true);
   expect(app.shows("id:overview-row-t-180")).toBe(false);
 });
+
+test("pixel office tracks the executor, separates tasks on one runtime and opens the exact match", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
+  });
+  await app.waitFor("id:overview-row-t-182");
+  await app.press("label:Pixel office");
+  await app.waitFor("id:pixel-task-t-191");
+  expect(app.shows("id:pixel-runtime-t-184-claude")).toBe(true);
+  expect(app.shows("id:pixel-runtime-t-191-claude")).toBe(true);
+  expect(app.shows("text:191")).toBe(true);
+  expect(app.shows("text:184")).toBe(true);
+  expect(app.shows("id:pixel-hand-t-184")).toBe(true);
+  expect(app.shows("id:pixel-hand-t-191")).toBe(false);
+  await app.press("label:Simulate reassign t-191");
+  await app.waitFor("id:pixel-runtime-t-191-cursor");
+  expect(app.shows("id:pixel-hand-t-191")).toBe(true);
+  await app.type("label:Search tasks", "layerfs #191");
+  expect(app.shows("id:pixel-task-t-184")).toBe(false);
+  await app.press("id:pixel-task-t-191");
+  await app.waitFor(
+    "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+  );
+  await app.press("label:Back");
+  await app.waitFor("id:pixel-task-t-191");
+  await app.press("label:Pixel office");
+  await app.waitFor("id:overview-row-t-191");
+  expect(app.shows("id:overview-row-t-184")).toBe(false);
+});
+
+test("clearing attention keeps a running worker, then acceptance moves the task into history", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    reducedMotion: true,
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1&scenario=single",
+  });
+  await app.waitFor("id:overview-pixel-toggle");
+  await app.press("id:overview-pixel-toggle");
+  await app.waitFor("id:pixel-runtime-t-101-codex");
+  await app.press("label:completed");
+  await app.waitFor("id:pixel-hand-t-101");
+  await app.press("label:running");
+  await app.waitFor("label:Needs you · 0");
+  expect(app.shows("label:Running · 1")).toBe(true);
+  expect(app.shows("id:pixel-hand-t-101")).toBe(false);
+  expect(app.shows("id:pixel-task-t-101")).toBe(true);
+  await app.press("label:completed");
+  await app.press("label:Accept");
+  await app.waitFor("id:overview-row-t-101");
+  expect(app.shows("id:pixel-task-t-101")).toBe(false);
+  expect(app.shows("label:Done today · 1")).toBe(true);
+  await app.type("label:Search tasks", "#150");
+  await app.waitFor("id:overview-row-t-150");
+  expect(app.shows("id:pixel-task-t-150")).toBe(false);
+  await app.press("id:overview-pixel-toggle");
+});
+
+test("pixel office preserves two distinct seats and search on a narrow dark phone", async () => {
+  const app = await open(pageFixture, {
+    width: 320,
+    height: 820,
+    locale: "zh-CN",
+    colorScheme: "dark",
+    reducedMotion: true,
+  });
+  await app.waitFor("label:像素事务所");
+  await app.press("label:像素事务所");
+  await app.waitFor("id:pixel-task-t-182");
+  const first = app.layout("id:pixel-task-t-182")!;
+  const second = app.layout("id:pixel-task-t-192")!;
+  expect(first.y).toBe(second.y);
+  expect(first.x + first.width).toBeLessThanOrEqual(second.x);
+  expect(second.x + second.width).toBeLessThanOrEqual(320);
+  await app.type("label:搜索任务", "#191");
+  await app.waitFor("id:pixel-task-t-191");
+  expect(app.shows("id:pixel-task-t-182")).toBe(false);
+  await app.press("label:像素事务所");
+});

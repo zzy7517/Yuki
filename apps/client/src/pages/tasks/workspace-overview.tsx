@@ -37,6 +37,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { PixelOffice, pixelOffice } from "../../plugins/pixel-office";
 import { justCompleted } from "../../services/completed";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
@@ -512,6 +513,16 @@ export function TaskWorkspaceOverview(props: {
   const scopeKey = computed(() =>
     props.activeFilters.map((item) => item.label).join("\n"),
   );
+  const renderRecord = (entry: () => ClassifiedLeaderTask) => (
+    <OverviewRow
+      entry={entry()}
+      compact={compact()}
+      phone={phone()}
+      names={props.names}
+      now={now()}
+      onOpen={props.onOpen}
+    />
+  );
   let list: ListRef | undefined;
   effect(() => {
     // Reset only on user filtering, not when a task moves within the current results.
@@ -563,6 +574,17 @@ export function TaskWorkspaceOverview(props: {
             {uiText("overviewResults", { count: rows().length })}
           </Label>
         </If>
+        <Button
+          icon="robot"
+          label={uiText("overviewPixelOffice")}
+          tooltip={uiText("overviewPixelOffice")}
+          iconOnly={compact()}
+          selected={pixelOffice.get()}
+          testID="overview-pixel-toggle"
+          tone="ghost"
+          size={phone() ? control.touch : control.lg}
+          onPress={() => pixelOffice.set(!pixelOffice.get())}
+        />
         <TaskMenu
           width={statusMenuWidth}
           open={open()}
@@ -628,28 +650,35 @@ export function TaskWorkspaceOverview(props: {
           </Empty>
         }
       >
-        <List
-          style={grow}
-          testID="overview-list"
-          ref={(node) => {
-            list = node;
-          }}
-          each={rows()}
-          keyExtractor={(entry) => entry.task.id}
-          maintainVisibleContentPosition={{}}
-          estimatedItemSize={compact() ? compactRow : control.touch}
+        <If
+          when={pixelOffice.get()}
+          else={
+            <List
+              style={grow}
+              testID="overview-list"
+              ref={(node) => {
+                list = node;
+              }}
+              each={rows()}
+              keyExtractor={(entry) => entry.task.id}
+              maintainVisibleContentPosition={{}}
+              estimatedItemSize={compact() ? compactRow : control.touch}
+            >
+              {renderRecord}
+            </List>
+          }
         >
-          {(entry) => (
-            <OverviewRow
-              entry={entry()}
-              compact={compact()}
-              phone={phone()}
-              names={props.names}
-              now={now()}
-              onOpen={props.onOpen}
-            />
-          )}
-        </List>
+          <PixelOffice
+            entries={rows()}
+            recordHeight={compact() ? compactRow : control.touch}
+            names={props.names}
+            onOpen={props.onOpen}
+            listRef={(node) => {
+              list = node;
+            }}
+            renderRecord={renderRecord}
+          />
+        </If>
       </If>
     </View>
   );
