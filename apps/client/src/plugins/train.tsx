@@ -16,10 +16,27 @@ import { motion } from "../components/motion";
 import { border, control, radius, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import type { Stage } from "../pages/tasks/overview-model";
+import express from "../../assets/train/express.webp";
 import pines from "../../assets/train/pines.webp";
 import verge from "../../assets/train/verge.webp";
-import { TrainMedia } from "./train-media";
-import { cabin, scenery, lights, motes, stopFor } from "./train-art";
+import { createStoredSignal } from "../services/stored";
+import { TrainMedia, hasTrainMedia } from "./train-media";
+import {
+  cabin,
+  scenery,
+  winter,
+  lights,
+  motes,
+  nearSnow,
+  farSnow,
+  stopFor,
+} from "./train-art";
+
+const snow = createStoredSignal<boolean>({
+  key: "yuki.train.snow",
+  initial: false,
+  parse: (value) => value === "true",
+});
 
 const stackedLimit = "64%";
 const heightLimit = "60%";
@@ -44,15 +61,19 @@ const dustMs = 24_000;
 function PassingStrip(props: {
   image: ImageAsset | string;
   width: number;
+  fall?: number;
   duration: number;
   moving: boolean;
 }) {
   const travel = createMotion();
   effect(() => {
     const width = props.width;
+    const fall = props.fall;
     if (!width || !props.moving) return;
     void travel.play({
-      keyframes: { translateX: [0, -width] },
+      keyframes: fall
+        ? { translateY: [-fall, 0] }
+        : { translateX: [0, -width] },
       duration: props.duration,
       easing: "linear",
       iterations: "infinite",
@@ -62,7 +83,7 @@ function PassingStrip(props: {
   const tile = () =>
     ({
       width: props.width,
-      height: "100%",
+      height: props.fall ?? "100%",
       objectFit: "fill",
       flexShrink: 0,
     }) as const;
@@ -72,9 +93,9 @@ function PassingStrip(props: {
         position: "absolute",
         left: 0,
         top: 0,
-        ...row,
-        width: props.width * 2,
-        height: "100%",
+        flexDirection: props.fall ? "column" : "row",
+        width: props.fall ? props.width : props.width * 2,
+        height: props.fall ? props.fall * 2 : "100%",
         ...travel.style,
       }}
     >
@@ -94,6 +115,53 @@ function PassingStrip(props: {
   );
 }
 
+// A passing express on the adjacent track, independent of deliveries.
+// Each keyframe spans three seconds. The train waits outside the glass.
+function PassingExpress(props: { width: number }) {
+  const travel = createMotion();
+  const length = () => props.width * 2;
+  effect(() => {
+    if (!props.width) return;
+    const end = -props.width - length();
+    void travel.play({
+      keyframes: {
+        translateX: [0, 0, ...Array.from({ length: 19 }, () => end)],
+      },
+      duration: 60_000,
+      iterations: "infinite",
+      easing: "linear",
+    });
+    cleanup(() => travel.stop());
+  });
+  return (
+    <View
+      testID="train-express"
+      style={{
+        position: "absolute",
+        left: 0,
+        bottom: -length() * 0.01,
+        width: props.width,
+        height: length() * (200 / 1900),
+        overflow: "hidden",
+      }}
+    >
+      <Image
+        accessibilityElementsHidden
+        src={express}
+        fadeDuration={0}
+        style={{
+          position: "absolute",
+          left: props.width,
+          width: length(),
+          height: "100%",
+          objectFit: "fill",
+          ...travel.style,
+        }}
+      />
+    </View>
+  );
+}
+
 export function Train(props: {
   counts: Record<Stage, number>;
   missingTime: boolean;
@@ -108,6 +176,8 @@ export function Train(props: {
   const stop = computed(() => stopFor(props.counts.today));
   const lamp = computed(() => props.counts.attention > 0);
   const paused = signal(false);
+  const playerOpen = signal(false);
+  const fall = () => size().height * windowVerticalFraction;
   const still = () =>
     paused() || props.hidden || reduceMotion() || lifecycle() === "background";
   const moving = () => !still() && lamp();
@@ -165,7 +235,7 @@ export function Train(props: {
         >
           <Image
             accessibilityElementsHidden
-            src={scenery[stop()]}
+            src={(snow.get() ? winter : scenery)[stop()]}
             fadeDuration={still() ? 0 : motion.swap}
             style={{ width: "100%", height: "100%", objectFit: "cover" }}
           />
@@ -179,25 +249,50 @@ export function Train(props: {
               height: "100%",
             }}
           >
-            <If when={lamp()}>
-              <PassingStrip
-                image={pines}
-                width={span()}
-                duration={pinesMs}
-                moving={moving()}
-              />
-              <PassingStrip
-                image={verge}
-                width={span()}
-                duration={vergeMs}
-                moving={moving()}
-              />
-              <PassingStrip
-                image={motes}
-                width={span()}
-                duration={dustMs}
-                moving={moving()}
-              />
+            <If
+              when={snow.get()}
+              else={
+                <If when={lamp()}>
+                  <PassingStrip
+                    image={pines}
+                    width={span()}
+                    duration={pinesMs}
+                    moving={moving()}
+                  />
+                  <PassingStrip
+                    image={verge}
+                    width={span()}
+                    duration={vergeMs}
+                    moving={moving()}
+                  />
+                  <PassingStrip
+                    image={motes}
+                    width={span()}
+                    duration={dustMs}
+                    moving={moving()}
+                  />
+                </If>
+              }
+            >
+              <View testID="train-snow" style={grow}>
+                <PassingStrip
+                  image={farSnow}
+                  width={span()}
+                  fall={fall()}
+                  duration={12_000}
+                  moving={moving()}
+                />
+                <If when={moving() && stop() === "trainStation"}>
+                  <PassingExpress width={span()} />
+                </If>
+                <PassingStrip
+                  image={nearSnow}
+                  width={span()}
+                  fall={fall()}
+                  duration={6_000}
+                  moving={moving()}
+                />
+              </View>
             </If>
           </View>
         </View>
@@ -239,7 +334,29 @@ export function Train(props: {
             {status()}
           </Label>
         </View>
-        <TrainMedia />
+        <Button
+          iconOnly
+          icon="snow"
+          tone="ghost"
+          size={control.touch}
+          selected={snow.get()}
+          label={uiText("trainSnow")}
+          tooltip={uiText("trainSnow")}
+          onPress={() => snow.set(!snow.get())}
+        />
+        <If when={hasTrainMedia()}>
+          <Button
+            iconOnly
+            icon="music"
+            tone="ghost"
+            size={control.touch}
+            selected={playerOpen()}
+            expanded={playerOpen()}
+            label={uiText("trainPlayer")}
+            tooltip={uiText("trainPlayer")}
+            onPress={() => playerOpen.set(!playerOpen())}
+          />
+        </If>
         <If when={lamp() && !reduceMotion()}>
           <Button
             iconOnly
@@ -261,6 +378,9 @@ export function Train(props: {
           />
         </If>
       </View>
+      <If when={playerOpen()}>
+        <TrainMedia />
+      </If>
     </View>
   );
 }

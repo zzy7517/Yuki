@@ -216,3 +216,53 @@ test("only supported desktops offer playback controls and they start collapsed",
     app.dispose();
   }
 });
+
+test("winter changes the weather at the current stop and stays on through a delivery", async () => {
+  const app = await open(fixture, base);
+  await app.waitFor(toggle);
+  await app.press(toggle);
+  await app.waitFor(station);
+  await app.press("label:Snow scene");
+  await app.waitFor("id:train-snow");
+  // The express starts outside the glass and crosses between seconds three and six.
+  await app.clock?.fastForward(3900);
+  expect(app.layout("id:train-express")?.width ?? 0).toBeGreaterThan(0);
+  expect(app.shows(station)).toBe(true);
+  await app.press("label:Pause motion");
+  expect(app.shows("id:train-still")).toBe(true);
+  await app.press("label:Resume motion");
+  await app.press("id:overview-row-t-182");
+  await app.waitFor("label:Change status");
+  await app.press("label:Change status");
+  await app.press("label:Completed");
+  await app.waitFor(lake);
+  expect(app.shows("id:train-snow")).toBe(true);
+  expect(app.shows("id:train-still")).toBe(true);
+  await app.press("label:Snow scene");
+  expect(app.shows("id:train-snow")).toBe(false);
+  expect(app.shows(lake)).toBe(true);
+});
+
+test("Mac users can pin NetEase and reopen its controls without losing task status", async () => {
+  const app = await open(fixture, {
+    ...base,
+    platform: "macos",
+    locale: "zh-CN",
+    storage: { "yuki.train.snow": "true" },
+    reducedMotion: true,
+  });
+  await app.waitFor(toggle);
+  await app.press(toggle);
+  await app.waitFor("id:train-snow");
+  expect(!!app.layout("id:train-express")).toBe(false);
+  expect(app.shows("id:train-still")).toBe(true);
+  await app.press("label:本机播放控制");
+  await app.waitFor("text:系统播放器");
+  await app.press("label:播放器");
+  await app.press("label:网易云音乐");
+  await app.press("label:本机播放控制");
+  await app.press("label:本机播放控制");
+  await app.waitFor("text:网易云音乐");
+  expect(app.shows("label:下一首")).toBe(true);
+  expect(app.shows(station)).toBe(true);
+});

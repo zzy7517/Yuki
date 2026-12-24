@@ -44,3 +44,43 @@ test("an unavailable player, denied permission and a timeout each report a failu
     ),
   ).toBe("trainMediaFailed");
 });
+
+test("NetEase mode targets one Mac app and never falls through to system media keys", async () => {
+  const calls: string[][] = [];
+  let stdout = "ok";
+  const execute = async (cmd: string, args?: string[] | null) => {
+    calls.push([cmd, ...(args ?? [])]);
+    return { code: 0, stdout, stderr: "" };
+  };
+  for (const action of ["previous", "play-pause", "next"] as const) {
+    expect(await sendMediaKey("macos", action, execute, "netease")).toBe(
+      undefined,
+    );
+  }
+  for (const [response, error] of [
+    ["permission", "trainMediaPermission"],
+    ["closed", "trainNetEaseClosed"],
+    ["unavailable", "trainNetEaseMenu"],
+    ["", "trainNetEaseMenu"],
+  ] as const) {
+    stdout = response;
+    expect(await sendMediaKey("macos", "next", execute, "netease")).toBe(error);
+  }
+  expect(calls.length).toBe(7);
+  expect(calls.slice(0, 3).map((call) => call.at(-1))).toEqual([
+    "previous",
+    "play-pause",
+    "next",
+  ]);
+  for (const call of calls) {
+    expect(call.slice(0, 5)).toEqual([
+      "env",
+      "/usr/bin/osascript",
+      "-l",
+      "JavaScript",
+      "-e",
+    ]);
+    expect(call[5]).toContain("com.netease.163music");
+    expect(call[5]?.includes("CGEventPost")).toBe(false);
+  }
+});
