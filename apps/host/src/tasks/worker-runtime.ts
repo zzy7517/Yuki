@@ -10,6 +10,7 @@ export type WorkerRuntime = (
   projectId: string | null,
   proposer: string,
   leaderRole?: "global" | "cross_project" | undefined,
+  parentMachineId?: string | undefined,
 ) => Promise<{ id: string; modelOverride?: string | undefined } | undefined>;
 export const workerProperties = {
   runtime: {
@@ -57,7 +58,7 @@ export function workerRuntime(
 ): WorkerRuntime {
   const machineOf = (agent: { machineId: string | null }): string | null =>
     agent.machineId ?? primaryMachineId ?? null;
-  return async (input, projectId, proposer, leaderRole) => {
+  return async (input, projectId, proposer, leaderRole, parentMachineId) => {
     const override = ["runtime", "model", "thinkingLevel", "machine"].some(
       (key) => input[key] !== undefined,
     );
@@ -88,7 +89,8 @@ export function workerRuntime(
         : undefined;
     const targetMachineId =
       project?.mode === "git"
-        ? (requestedMachine ??
+        ? (parentMachineId ??
+          requestedMachine ??
           project.machineConfigs[0]?.machineId ??
           project.checkouts[0]?.machineId ??
           null)

@@ -399,6 +399,27 @@ export const tasksMessages = {
     "#{{number}} is running. Archiving stops its run first. Archive it?",
     "#{{number}} 正在运行，归档会先停掉它的运行。确定吗？",
   ],
+  taskCancelTitle: [
+    "Cancel #{{number}} and its subtasks?",
+    "取消 #{{number}} 及其子任务？",
+  ],
+  taskCancelConfirm: ["Cancel tasks", "确认取消任务"],
+  taskCancelOne: [
+    "This also cancels {{count}} unfinished subtask in {{projects}}. Active runs will stop.",
+    "还会取消「{{projects}}」中的 {{count}} 个未完成子任务，并停止相关运行。",
+  ],
+  taskCancelMany: [
+    "This also cancels {{count}} unfinished subtasks in {{projects}}. Active runs will stop.",
+    "还会取消「{{projects}}」中的 {{count}} 个未完成子任务，并停止相关运行。",
+  ],
+  taskArchiveScope: [
+    "Subtasks included ({{count}}) · {{projects}}",
+    "包含 {{count}} 个子任务 · {{projects}}",
+  ],
+  taskSubtasksChanged: [
+    "The subtasks changed. Check them before cancelling again.",
+    "子任务已变化，请核对后再取消。",
+  ],
   keepIt: ["Keep it", "先不取消"],
   loadingTask: ["Loading task…", "正在加载任务…"],
   loadingTasks: ["Loading tasks…", "正在加载任务…"],

@@ -132,6 +132,7 @@ function Fixture() {
     } as unknown as ProjectView,
   ];
 
+  const related = signal(false);
   const task101Status = signal<BoardTaskStatus>("in_progress");
   const task101Archived = signal(false);
 
@@ -659,19 +660,48 @@ function Fixture() {
     const liveList: ConversationSummary[] = [];
     const archivedList: ConversationSummary[] = [];
     const targets: Record<string, { sections: Record<string, unknown> }> = {
-      agents: { sections: { list: agents, deleted: [] } },
+      agents: { sections: { list: [...agents], deleted: [] } },
       machines: {
         sections: {
-          list: [{ id: "m1", name: "本机", kind: "primary", status: "online" }],
+          list: [
+            { id: "m1", name: "本机", kind: "primary", status: "online" },
+            { id: "m2", name: "Remote", kind: "ssh", status: "online" },
+          ],
         },
       },
       projects: {
-        sections: { list: projects, deleted: [], singleLeader: true },
+        sections: { list: [...projects], deleted: [], singleLeader: true },
       },
       inbox: { sections: { items: [] } },
       tasks: {
         sections: {
-          list: t101.archivedAt ? [] : [t101 as unknown as BoardTaskView],
+          list: t101.archivedAt
+            ? []
+            : related()
+              ? ([
+                  { ...t101, parentId: "t331" },
+                  {
+                    ...t101,
+                    id: "t331",
+                    number: 331,
+                    title: "调研",
+                    status: "done",
+                    runStatus: "completed",
+                    projectId: "p2",
+                    usage: undefined,
+                  },
+                  {
+                    ...t101,
+                    id: "t346",
+                    number: 346,
+                    title: "切会话",
+                    status: "backlog",
+                    runStatus: null,
+                    originTaskId: "t331",
+                    usage: undefined,
+                  },
+                ] as unknown as BoardTaskView[])
+              : [t101 as unknown as BoardTaskView],
           archived: [
             ...(t101.archivedAt ? [t101 as unknown as BoardTaskView] : []),
             task102Archived as unknown as BoardTaskView,
@@ -1005,6 +1035,46 @@ function Fixture() {
                 label="Archive 101"
                 onPress={() => {
                   task101Archived.set(true);
+                  sync();
+                }}
+              />
+              <Button
+                label="Remote checkout"
+                onPress={() => {
+                  const project = projects[0]!;
+                  agents[1] = { ...agents[1]!, machineId: "m2" };
+                  const checkout = {
+                    machineId: "m2",
+                    repoId: "r1",
+                    directory: project.directories![0]!,
+                    remoteName: "origin",
+                    preferredRemoteUrl: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  };
+                  const git = {
+                    ...project,
+                    mode: "git" as const,
+                    machineId: null,
+                  };
+                  projects[0] = { ...git, checkouts: [checkout] };
+                  projects.push(
+                    { ...git, id: "empty", name: "Empty", checkouts: [] },
+                    {
+                      ...git,
+                      id: "both",
+                      name: "Both",
+                      checkouts: [checkout, { ...checkout, machineId: "m1" }],
+                    },
+                  );
+                  sync();
+                }}
+              />
+              <Button
+                label="Add related"
+                onPress={() => {
+                  projects.push({ ...projects[0]!, id: "p2", name: "hahaha" });
+                  related.set(true);
                   sync();
                 }}
               />

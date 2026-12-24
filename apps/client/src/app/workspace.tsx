@@ -105,7 +105,7 @@ import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
 import { ArtifactsPage } from "../pages/artifacts/artifacts";
 import { Schedules } from "../pages/schedules/schedules";
-import { RuntimePicker } from "../pages/settings/agents/runtime";
+import { NewChatPicker } from "../navigation/new-chat";
 import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
 import { NewTask } from "../pages/tasks/new-task";
@@ -389,9 +389,9 @@ export function Workspace(props: {
     | undefined
   >(undefined);
   const startingChat = signal(false);
-  const choosingChat = signal(false);
-  /** A project's own new chat: the picker is open for this project. */
-  const choosingProjectChat = signal<string | undefined>(undefined);
+  const choosingChat = signal<
+    { projectId: string; onCancel?: (() => void) | undefined } | undefined
+  >(undefined);
   /** Opens the agent creator on a machine; `onCreated` goes on with the agent it made. */
   function createAgent(
     machineId: string | undefined,
@@ -474,14 +474,14 @@ export function Workspace(props: {
   }
   /** The project a free chat (or, on an older host, a project's chat) waits to be opened in. */
   const pendingProject = signal<string | undefined>(undefined);
-  function openDirectChat(projectId?: string) {
+  function openDirectChat(projectId?: string, onCancel?: () => void) {
     if (startingChat() || agentCreator()) return;
     if (
       !projectId &&
       host.can("agents.resolveRuntime") &&
       host.can("conversations.create")
     ) {
-      choosingChat.set(true);
+      choosingChat.set({ projectId: "", onCancel });
       return;
     }
     const plan = directInput(projectId);
@@ -618,7 +618,7 @@ export function Workspace(props: {
    * then opens (or makes) that agent's chat. On an older host a project's "+" makes a chat with
    * the default agent in it, as it did: a chat there needs a steward to answer.
    */
-  function createChat(projectId?: string) {
+  function createChat(projectId?: string, onCancel?: () => void) {
     if (singleLeader(host)) {
       if (projectId) {
         // A project's own new chat: pick who answers, then open (or make) the direct chat.
@@ -626,7 +626,7 @@ export function Workspace(props: {
           host.can("agents.resolveRuntime") &&
           host.can("conversations.openProjectChat")
         ) {
-          choosingProjectChat.set(projectId);
+          choosingChat.set({ projectId, onCancel });
           return;
         }
         const plan = directInput(projectId);
@@ -639,7 +639,7 @@ export function Workspace(props: {
         }
         return;
       }
-      openDirectChat();
+      openDirectChat(undefined, onCancel);
       return;
     }
     if (projectId) void newTopic(projectId);
@@ -1573,35 +1573,21 @@ export function Workspace(props: {
               }}
             </If>
             <If when={choosingChat()}>
-              <RuntimePicker
-                purpose="chat"
-                phone={phone()}
-                onSelect={(id) => beginDirect(id)}
-                onClose={() => choosingChat.set(false)}
-              />
-            </If>
-            <If when={choosingProjectChat()}>
-              {(projectId) => {
-                const project = host
-                  .projects()
-                  .find((entry) => entry.id === projectId());
-                return (
-                  <RuntimePicker
-                    purpose="chat"
-                    phone={phone()}
-                    machineId={project?.machineId ?? undefined}
-                    onSelect={(id) => {
-                      const pid = projectId();
-                      choosingProjectChat.set(undefined);
-                      if (!pid) return;
-                      // The chosen agent opens (or makes) its own chat in the project: the
-                      // project's configured runtime is not an entry of its own any more.
-                      void openContact(pid, id);
-                    }}
-                    onClose={() => choosingProjectChat.set(undefined)}
-                  />
-                );
-              }}
+              {(request) => (
+                <NewChatPicker
+                  layout={props.layout}
+                  initialProject={request().projectId}
+                  onSelect={(id, projectId) => {
+                    if (projectId) void openContact(projectId, id);
+                    else beginDirect(id);
+                  }}
+                  onClose={(cancelled) => {
+                    const restore = request().onCancel;
+                    choosingChat.set(undefined);
+                    if (cancelled) restore?.();
+                  }}
+                />
+              )}
             </If>
             <If when={agentCreator()}>
               {(pending) => (

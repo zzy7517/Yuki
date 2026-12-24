@@ -7,6 +7,7 @@
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   BoardTaskDetail,
+  ProjectResults,
   TaskActivityView,
   TaskResults,
   TaskRunView,
@@ -636,6 +637,130 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
     }
   }, 30_000);
 
+  it("keeps same-project delegation on the parent checkout after another Git machine is used", async () => {
+    const remoteUrl = "https://127.0.0.1:1/org/dual.git";
+    const addRemote = (path: string) =>
+      execFileSync("git", ["-C", path, "remote", "add", "origin", remoteUrl]);
+    const replies: ToolReply[] = [];
+    const ready = latch();
+    let farId = "";
+    const turn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said)) as Tools;
+      await ready.wait;
+      const brief = {
+        goal: "Verify locally",
+        acceptance: "Checked",
+        status: "backlog",
+      };
+      replies.push(
+        await tools.call("draft_task", {
+          ...brief,
+          title: "Wrong machine",
+          assignee: farId,
+        }),
+      );
+      replies.push(
+        await tools.call("draft_task", {
+          ...brief,
+          title: "Local follow-up",
+          runtime: "claude",
+        }),
+      );
+      await tools.call("finish_task", { summary: "Delegated." });
+      said.say("Delegated.");
+    };
+    const lab = await sshYard(
+      { runs: true, runtimes: registryOf(runtimeOf("claude", turn)) },
+      (home) => {
+        usual(home);
+        addRemote(join(home, "repo"));
+      },
+    );
+    const { world } = lab;
+    try {
+      const { host } = await lab.lab({ name: "other" });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      farId = (await farAgent(world, host.machineId)).id;
+      const ada = await world.agent("Ada");
+      const path = join(world.dataDir, "dual");
+      initGitRepo(path);
+      addRemote(path);
+      const { project } = await world.call<ProjectResults["createGit"]>(
+        "projects",
+        "createGit",
+        { repos: [{ remoteUrl, defaultBranch: "main" }] },
+      );
+      const binding = { projectId: project.id, repoId: project.repos![0]!.id };
+      const local = await world.call<ProjectResults["bindCheckout"]>(
+        "projects",
+        "bindCheckout",
+        { ...binding, path },
+      );
+      await world.call("projects", "bindCheckout", {
+        ...binding,
+        path: join(lab.home, "repo"),
+        machineId: host.machineId,
+      });
+      // Keep base synchronisation inside this isolated repository.
+      execFileSync("git", [
+        "-C",
+        path,
+        "config",
+        `url.${path}.insteadOf`,
+        remoteUrl,
+      ]);
+      const create = async (
+        title: string,
+        assignee: string,
+        status: "todo" | "backlog",
+      ) =>
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            status,
+            tasks: [{ title, assignee }],
+          })
+        ).tasks[0]!;
+      const parent = await create("Plan", ada.id, "todo");
+      await followTask(world, parent.id);
+      await until(
+        () =>
+          ["running", "failed"].includes(
+            taskRuns(world, parent.id)[0]?.status ?? "",
+          ),
+        "parent starts",
+      );
+      expect(taskRuns(world, parent.id)[0]).toMatchObject({
+        status: "running",
+      });
+      await create("Other work", farId, "backlog");
+      ready.open();
+      await waitRun(world, parent.id, "completed");
+      expect(replies.map((reply) => reply.refused)).toEqual([true, false]);
+      const conversationId = taskDetail(world, parent.id)!
+        .executionConversationId!;
+      await world.follow(`conversations.${conversationId}`);
+      const drafts = world
+        .timeline(conversationId)
+        .filter((row) => row.kind === "task_draft");
+      expect(drafts).toHaveLength(1);
+      const { task } = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId, messageId: drafts[0]!.id },
+      );
+      expect(task).toMatchObject({
+        parentId: parent.id,
+        machineId: local.checkout.machineId,
+        status: "backlog",
+      });
+    } finally {
+      ready.open();
+      await lab.close();
+    }
+  }, 30000);
+
   it("supports cross-project create_subtask and draft_task in both draft and direct modes without inheriting parent projectId or branch", async () => {
     const toolResults: Record<string, ToolReply> = {};
     let projBId = "";
@@ -661,11 +786,11 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
           goal: "Draft subtask in beta-repo.",
           acceptance: "Subtask passes.",
         });
-        toolResults.draftTop = await tools.call("draft_task", {
-          title: "Backend standalone task",
+        toolResults.draftFollowUp = await tools.call("draft_task", {
+          title: "Backend follow-up task",
           project: projBId,
           assignee: "Lin",
-          goal: "Standalone work in beta-repo.",
+          goal: "Follow-up work in beta-repo.",
           acceptance: "Tests pass.",
         });
         await tools.call("finish_task", { summary: "Drafted both." });
@@ -751,7 +876,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const parentDraftPage = await followTask(world, parentDraft.id);
       await waitRun(world, parentDraft.id, "completed");
       expect(toolResults.draftSub?.refused).toBe(false);
-      expect(toolResults.draftTop?.refused).toBe(false);
+      expect(toolResults.draftFollowUp?.refused).toBe(false);
 
       const execChatId = parentDraftPage.executionConversationId!;
       await world.follow(`conversations.${execChatId}`);
@@ -767,11 +892,12 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         assignee: lin.id,
       });
       expect(drafts[1]!.data).toMatchObject({
-        title: "Backend standalone task",
+        title: "Backend follow-up task",
         projectId: projB.id,
         assignee: lin.id,
+        parentId: parentDraft.id,
+        delegated: true,
       });
-      expect(drafts[1]!.data.parentId).toBeUndefined();
 
       const confirmedSub = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
@@ -786,18 +912,24 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       await followTask(world, confirmedSub.task.id);
       await waitRun(world, confirmedSub.task.id, "completed");
 
-      const confirmedTop = await world.call<TaskResults["confirmDraft"]>(
+      // The parent can be accepted even while a delegated draft is outstanding.
+      await world.call("tasks", "update", {
+        taskId: parentDraft.id,
+        status: "done",
+      });
+      const confirmedFollowUp = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
         { conversationId: execChatId, messageId: drafts[1]!.id },
       );
-      expect(confirmedTop.task).toMatchObject({
-        parentId: null,
+      expect(confirmedFollowUp.task).toMatchObject({
+        parentId: parentDraft.id,
         projectId: projB.id,
         assigneeAgentId: lin.id,
       });
-      await followTask(world, confirmedTop.task.id);
-      await waitRun(world, confirmedTop.task.id, "completed");
+      await followTask(world, confirmedFollowUp.task.id);
+      await waitRun(world, confirmedFollowUp.task.id, "completed");
+      expect(taskDetail(world, parentDraft.id)?.status).toBe("done");
     } finally {
       await world.stop();
     }

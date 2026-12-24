@@ -93,9 +93,9 @@ export function TaskDraftDetail(props: {
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
   const projectMachineIds = () => {
     const projects = host.projects();
-    const explicit =
-      data().projectId ??
-      host.tasks().find((one) => one.id === data().parentId)?.projectId;
+    const parent = host.tasks().find((one) => one.id === data().parentId);
+    if (!data().projectId && parent?.machineId) return [parent.machineId];
+    const explicit = data().projectId ?? parent?.projectId;
     if (typeof explicit === "string" && explicit !== "") {
       const target = projects.find(
         (entry) => entry.id === explicit && entry.kind !== "agent_home",

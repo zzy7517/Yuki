@@ -101,3 +101,15 @@ export function foldProjects(
   update(expandedContacts, projectIds, !fold);
   update(foldedProjects, freeChatIds, fold);
 }
+
+export const sidebarMode = createStoredSignal<"classic" | "tasks">({
+  key: "yuki.sidebar.mode.v1",
+  initial: "classic",
+  parse: (raw) => (raw === "tasks" ? "tasks" : "classic"),
+});
+export const foldedTasks = projectPreference("yuki.sidebar.folded-tasks.v1");
+export const taskSort = createStoredSignal<"recent" | "az">({
+  key: "yuki.sidebar.task-sort.v1",
+  initial: "recent",
+  parse: (raw) => (raw === "az" ? "az" : "recent"),
+});

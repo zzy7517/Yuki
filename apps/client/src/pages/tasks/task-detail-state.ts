@@ -28,6 +28,27 @@ function isPendingRunStatus(status: string): status is "queued" | "starting" {
   return status === "queued" || status === "starting";
 }
 
+// Destructive actions follow explicit edges only, including through finished parents.
+function descendants(id: string, tasks: BoardTaskView[]) {
+  const children = new Map<string, BoardTaskView[]>();
+  for (const item of tasks) {
+    if (!item.parentId) continue;
+    const siblings = children.get(item.parentId) ?? [];
+    siblings.push(item);
+    children.set(item.parentId, siblings);
+  }
+  const found: BoardTaskView[] = [];
+  const pending = new Set([id]);
+  for (const parent of pending) {
+    for (const child of children.get(parent) ?? []) {
+      if (pending.has(child.id)) continue;
+      pending.add(child.id);
+      found.push(child);
+    }
+  }
+  return found;
+}
+
 export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const host = useHost();
   const target = () => `tasks.${props.id}`;
@@ -112,20 +133,35 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
         item.status !== "backlog",
     };
   };
+  const below = computed(() =>
+    descendants(props.id, [
+      ...host.tasks(),
+      ...host.list<BoardTaskView>("tasks", "archived"),
+    ]),
+  );
+  const archiveChildren = () =>
+    below().filter((item) => item.archivedAt == null);
   const activeArchiveTargets = () => {
-    const current = task();
-    if (!current) return [];
-    const byId = new Map(host.tasks().map((item) => [item.id, item]));
-    return [...byId.values()].filter((item) => {
-      if (!isActiveRunStatus(item.runStatus)) return false;
-      let next: BoardTaskView | undefined = item;
-      while (next) {
-        if (next.id === current.id) return true;
-        next = next.parentId ? byId.get(next.parentId) : undefined;
-      }
-      return false;
-    });
+    const item = task();
+    return item
+      ? [item, ...archiveChildren()].filter((t) =>
+          isActiveRunStatus(t.runStatus),
+        )
+      : [];
   };
+  const cancellation = signal<
+    { id: string; children: BoardTaskView[] } | undefined
+  >(undefined);
+  const dismissCancel = () => cancellation.set(undefined);
+  function confirmCancel() {
+    const pending = cancellation();
+    dismissCancel();
+    if (pending?.id === props.id && task()?.id === props.id && !submitting())
+      applyStatus(
+        "cancelled",
+        pending.children.map((t) => t.id),
+      );
+  }
   async function mutate(work: () => Promise<void>) {
     if (submitting()) return;
     submitting.set(true);
@@ -148,6 +184,21 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
       status.set(false);
       return;
     }
+    if (next === "cancelled") {
+      const children = below().filter(
+        (item) => item.status !== "done" && item.status !== "cancelled",
+      );
+      if (children.length) {
+        status.set(false);
+        cancellation.set({ id: props.id, children });
+        return;
+      }
+      applyStatus(next, []);
+      return;
+    }
+    applyStatus(next);
+  }
+  function applyStatus(next: BoardTaskStatus, expectedCancelledIds?: string[]) {
     lastStatusTarget = next;
     statusError.set("");
     changing.set(next);
@@ -155,7 +206,11 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
 
     void host
       .optimistic(props.id, { status: next }, () =>
-        host.call("tasks", "update", { taskId: props.id, status: next }),
+        host.call("tasks", "update", {
+          taskId: props.id,
+          status: next,
+          ...(expectedCancelledIds ? { expectedCancelledIds } : {}),
+        }),
       )
       .catch((problem: unknown) => {
         statusError.set(
@@ -183,6 +238,10 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
     executor,
     access,
     activeArchiveTargets,
+    archiveChildren,
+    cancellation,
+    dismissCancel,
+    confirmCancel,
     phone,
     mutate,
     change,

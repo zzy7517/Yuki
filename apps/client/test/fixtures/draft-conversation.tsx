@@ -75,12 +75,13 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
-  if (scenario === "yuki://fixture/cross-project")
+  const inherited = scenario === "yuki://fixture/inherit-machine";
+  if (scenario === "yuki://fixture/cross-project" || inherited)
     sample.data = {
       title: "Train model",
       description: "## Scope\n\nRun training on GPU.",
       assignee: "Bo",
-      projectId: "gpu-repo",
+      ...(inherited ? { parentId: "parent" } : { projectId: "gpu-repo" }),
       workspace: "worktree",
       status: "todo",
     };
@@ -93,6 +94,7 @@ function Fixture() {
   }
   // Ada and Lin run here. Only Bo runs on the machine hosting GPU Repo.
   if (
+    inherited ||
     scenario === "yuki://fixture/pick" ||
     scenario === "yuki://fixture/cross-project"
   ) {
@@ -101,6 +103,22 @@ function Fixture() {
       ...state,
       targets: {
         ...state.targets,
+        tasks: {
+          version: 1,
+          revisions: {},
+          sections: {
+            list: inherited
+              ? [
+                  {
+                    id: "parent",
+                    number: 123,
+                    projectId: "gpu-repo",
+                    machineId: "far",
+                  },
+                ]
+              : [],
+          },
+        },
         agents: {
           version: 1,
           revisions: {},
@@ -152,7 +170,8 @@ function Fixture() {
                 id: "gpu-repo",
                 name: "GPU Repo",
                 kind: "project",
-                machineId: "far",
+                mode: inherited ? "git" : "local",
+                machineId: inherited ? null : "far",
               },
             ],
           },

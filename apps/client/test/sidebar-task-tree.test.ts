@@ -1,0 +1,98 @@
+import type { BoardTaskView } from "@yuki/client-contracts";
+import { expect, test } from "nsh/test";
+import { expandedTasks, taskTree } from "../src/navigation/task-tree";
+
+function row(number: number, more: Partial<BoardTaskView> = {}): BoardTaskView {
+  return {
+    id: String(number),
+    number,
+    title: String(number),
+    status: "todo",
+    projectId: "Setsuna",
+    runStatus: null,
+    createdAt: number,
+    updatedAt: number,
+    comments: 0,
+    createdBy: { kind: "user", agentId: null },
+    assigneeAgentId: null,
+    conversationId: null,
+    ...more,
+  };
+}
+
+const defaults = {
+  project: "",
+  history: false,
+  backlog: false,
+  sort: "recent",
+  excluded: new Set<string>(),
+} as const;
+const numbers = (tree: ReturnType<typeof taskTree>, folded: string[] = []) =>
+  expandedTasks(tree.roots, new Set(folded)).map((item) => item.number);
+
+test("a completed research task keeps five related tasks with their own project and status", () => {
+  const tasks = [
+    row(331, { projectId: "hahaha", status: "done" }),
+    row(343, { originTaskId: "331", status: "blocked" }),
+    row(347, { originTaskId: "331", status: "backlog" }),
+    row(345, { parentId: "331", status: "in_progress", runStatus: "running" }),
+    row(344, { parentId: "331", status: "in_progress", runStatus: "running" }),
+    row(346, { originTaskId: "331", status: "backlog" }),
+    row(340),
+    row(350, { status: "backlog" }),
+  ];
+  const tree = taskTree(tasks, defaults);
+  expect(numbers(tree)).toEqual([331, 343, 344, 345, 346, 347, 340]);
+  expect(numbers(tree, ["331"])).toEqual([331, 340]);
+  expect(tree.nodes.get("331")?.active).toBe(2);
+  expect(tree.nodes.get("331")?.alerts).toBe(1);
+  expect(numbers(taskTree(tasks, { ...defaults, project: "Setsuna" }))).toEqual(
+    numbers(tree),
+  );
+  expect(numbers(taskTree(tasks, { ...defaults, project: "hahaha" }))).toEqual(
+    [],
+  );
+  expect(numbers(taskTree(tasks, { ...defaults, backlog: true }))[0]).toBe(350);
+});
+
+test("only active rows and their ancestry stay, explicit parent beats origin, archived parents do not hide work", () => {
+  const tasks = [
+    row(1, { archivedAt: 1 }),
+    row(2, { parentId: "1" }),
+    row(3, { parentId: "2", status: "done" }),
+    row(4, { parentId: "3", originTaskId: "2" }),
+    row(5, { status: "cancelled" }),
+    row(6, { status: "done" }),
+  ];
+  const tree = taskTree(tasks, defaults);
+  expect(numbers(tree)).toEqual([2, 3, 4]);
+  expect(numbers(tree, ["3"])).toEqual([2, 3]);
+  expect(numbers(taskTree(tasks, { ...defaults, selected: "6" }))).toEqual([
+    6, 2, 3, 4,
+  ]);
+  expect(numbers(taskTree(tasks, { ...defaults, history: true }))).toEqual([
+    6, 5, 2, 3, 4,
+  ]);
+});
+
+test("a later reparent wins over a legacy cycle and every row occurs once", () => {
+  const tree = taskTree(
+    [
+      row(1, { parentId: "2" }),
+      row(2, { originTaskId: "1" }),
+      row(3, { parentId: "3" }),
+    ],
+    defaults,
+  );
+  expect(numbers(tree)).toEqual([3, 2, 1]);
+});
+
+test("an unavailable parent cannot hide an unscheduled child or pull it into another project", () => {
+  const tasks = [
+    row(1, { projectId: "hidden" }),
+    row(2, { status: "backlog", parentId: "1" }),
+    row(3, { originTaskId: "missing", status: "backlog" }),
+  ];
+  const tree = taskTree(tasks, { ...defaults, excluded: new Set(["hidden"]) });
+  expect(numbers(tree)).toEqual([3, 2]);
+});

@@ -1,10 +1,28 @@
-import type { AgentRuntime, MachineView } from "@yuki/client-contracts";
+import type {
+  AgentRuntime,
+  MachineView,
+  ProjectView,
+} from "@yuki/client-contracts";
 import { localizedText } from "../i18n";
 
 /** Minimal agent shape accepted by pickers and test fixtures alike. */
 export interface AgentMachineRef {
   runtime?: AgentRuntime | undefined;
   machineId?: string | null | undefined;
+}
+
+/** Prefer the most recently used online checkout, then any online one.
+ * An unbound Git project has no implicit local checkout. */
+export function preferredCheckoutMachine(
+  project: ProjectView,
+  online: readonly string[],
+) {
+  const bound = new Set(project.checkouts?.map((c) => c.machineId));
+  const available = online.filter((id) => bound.has(id));
+  const recent = project.machineConfigs
+    ?.filter((c) => available.includes(c.machineId))
+    .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))[0];
+  return recent?.machineId ?? available[0] ?? project.checkouts?.[0]?.machineId;
 }
 
 /** General chats have no target machine. Project pickers use the same binding as mentions. */

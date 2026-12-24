@@ -33,7 +33,7 @@ import { signal, View } from "nsh";
  * Making a chat. No project: a free chat with the default agent. With one: a topic of that
  * project, made at once (no members to pick: anyone on the project's machine can be named).
  */
-export type CreateChat = (projectId?: string) => void;
+export type CreateChat = (projectId?: string, onCancel?: () => void) => void;
 export type ListDrag = ReturnType<typeof groupRowsDrag>;
 
 export function RunningChats(props: { count?: number }) {

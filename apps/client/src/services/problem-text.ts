@@ -65,6 +65,11 @@ export function problemText(
   problem: unknown,
   names: RefusalNames = {},
 ): string {
+  if (
+    problem instanceof WireError &&
+    problem.problem?.code === "task_subtasks_changed"
+  )
+    return uiText("taskSubtasksChanged");
   const raw = problemDetail(problem);
   if (raw === "") return "";
   const refused = machineRefusalText(problem, names);

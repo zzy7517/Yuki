@@ -1,6 +1,7 @@
 import type { Layout } from "../../components";
 import type { TaskDetailState } from "./task-detail-state";
-import { TASK_STATUSES } from "@yuki/client-contracts";
+import { ConfirmDialog } from "../../ui";
+import { type BoardTaskView, TASK_STATUSES } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Button, colors, Icon, Label, Modal, row } from "../../components";
 import { CloseButton } from "../../ui/button";
@@ -23,6 +24,10 @@ export function TaskDetailDialogs(props: {
   const c = colors();
   const {
     activeArchiveTargets,
+    archiveChildren,
+    cancellation,
+    dismissCancel,
+    confirmCancel,
     archive,
     change,
     mutate,
@@ -40,7 +45,17 @@ export function TaskDetailDialogs(props: {
       : activeArchiveTargets().length > 1
         ? uiText("archivingStopsOngoingTaskRunsArchive")
         : uiText("archiveTask");
-  const archiveBody = () =>
+  const scope = (children: BoardTaskView[]) =>
+    [
+      ...new Set(
+        children.map(
+          (child) =>
+            host.projectDisplay(child.projectId)?.name ??
+            uiText("chatUnknownFolder"),
+        ),
+      ),
+    ].join(" · ");
+  const archiveNote = () =>
     activeArchiveTargets().length === 1
       ? uiText("theRunStopsTheTaskStays", {
           status: statusName(activeArchiveTargets()[0]!.status),
@@ -48,6 +63,18 @@ export function TaskDetailDialogs(props: {
       : activeArchiveTargets().length
         ? uiText("theRunsStopAndTheTasks")
         : uiText("thisWillPutTheTaskAnd");
+  const archiveBody = () => {
+    const children = archiveChildren();
+    return children.length
+      ? [
+          archiveNote(),
+          uiText("taskArchiveScope", {
+            count: children.length,
+            projects: scope(children),
+          }),
+        ].join("\n")
+      : archiveNote();
+  };
   const archiveLabel = () =>
     activeArchiveTargets().length
       ? uiText("stopAndArchive")
@@ -150,6 +177,28 @@ export function TaskDetailDialogs(props: {
             </If>
           </View>
         </Modal>
+      </If>
+      <If when={cancellation()?.id === props.id ? cancellation() : undefined}>
+        {(pending) => (
+          <ConfirmDialog
+            title={uiText("taskCancelTitle", { number: task()?.number ?? 0 })}
+            phone={phone()}
+            tone="danger"
+            confirmLabel={uiText("taskCancelConfirm")}
+            cancelLabel={uiText("keepIt")}
+            description={uiText(
+              pending().children.length === 1
+                ? "taskCancelOne"
+                : "taskCancelMany",
+              {
+                count: pending().children.length,
+                projects: scope(pending().children),
+              },
+            )}
+            onConfirm={confirmCancel}
+            onClose={dismissCancel}
+          />
+        )}
       </If>
       <If when={archive()}>
         <Modal

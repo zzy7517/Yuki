@@ -23,7 +23,7 @@ import {
 import { SearchField } from "../../../ui";
 import { createRovingFocus } from "../../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../../services/agent-machine";
-import { signal, View } from "nsh";
+import { type JSX, signal, View } from "nsh";
 import {
   avatar,
   control,
@@ -178,7 +178,12 @@ export function RuntimeButton(props: PickerProps) {
   );
 }
 
-export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
+export function RuntimePicker(
+  props: PickerProps & {
+    onClose: () => void;
+    beforeChoices?: () => JSX.Element;
+  },
+) {
   const host = useHost();
   const c = colors();
   const text = useText();
@@ -188,7 +193,8 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
   );
   const query = signal("");
   const select = (id: string) => {
-    if (!props.disabled) props.onSelect(id);
+    if (props.disabled) return;
+    props.onSelect(id);
     props.onClose();
   };
   const initial = () => {
@@ -244,123 +250,129 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
           onClose={props.onClose}
         >
           <View style={{ padding: space[12], gap: space[8], flexShrink: 1 }}>
-            <SearchField
-              autoFocus={!props.phone}
-              label={localizedText(
-                "Search agents and runtimes",
-                "搜索智能体和运行方式",
-              )}
-              value={query()}
-              onChange={query.set}
-            />
-            <View style={{ ...row, justifyContent: "space-between" }}>
-              <Label variant="small" tone="muted">
-                {text("customAgents")}
-              </Label>
-              <If when={host.can("agents.create")}>
-                <Button
-                  size={props.phone ? control.touch : undefined}
-                  tone="ghost"
-                  icon="plus"
-                  label={uiText("newAgent")}
-                  onPress={() => page.set("named")}
-                />
-              </If>
-            </View>
-            <SmoothScroll
-              style={{ flexShrink: 1, maxHeight: choiceHeight }}
-              scrollbar={false}
-            >
-              <View
-                captureKeys={roving.captureKeys}
-                onKeyDown={roving.onKeyDown}
-              >
-                <Each of={custom()} key={(item) => item.id}>
-                  {(item) => (
-                    <View
-                      role="radio"
-                      accessibilityLabel={item().name}
-                      accessibilityState={{
-                        checked: item().id === props.current,
-                        disabled: offline(item()) || noLeader(item()),
-                      }}
-                      ref={(node) => roving.register(item().id, node)}
-                      focusable={roving.isTabStop(item().id)}
-                      onPress={() => {
-                        if (!offline(item()) && !noLeader(item()))
-                          select(item().id);
-                      }}
-                      hoverStyle={{ backgroundColor: c().selectedSoft }}
-                      focusVisibleStyle={focusRing(c(), "inset")}
-                      style={{
-                        ...row,
-                        minHeight: control.touch,
-                        paddingHorizontal: space[8],
-                        gap: space[8],
-                        cursor:
-                          offline(item()) || noLeader(item())
-                            ? "default"
-                            : "pointer",
-                        borderRadius: radius.md,
-                      }}
-                    >
-                      <AgentFace id={item().id} />
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Label
-                          lines={1}
-                          tone={
-                            offline(item()) || noLeader(item())
-                              ? "muted"
-                              : "ink"
-                          }
-                        >
-                          {item().name}
-                        </Label>
-                        <Label lines={1} tone="muted" variant="caption">
-                          {[
-                            offline(item())
-                              ? uiText("machineOffline")
-                              : undefined,
-                            noLeader(item())
-                              ? uiText("leaderCantLeadReason")
-                              : undefined,
-                            runtimeDetails(item(), host),
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </Label>
-                      </View>
-                      <If when={item().id === props.current}>
-                        <Icon name="check" size={icon.sm} />
-                      </If>
-                    </View>
-                  )}
-                </Each>
-                <If when={!custom().length}>
-                  <Label tone="muted" variant="small">
-                    {search()
-                      ? localizedText("No matching agents", "没有匹配的智能体")
-                      : uiText("settingsNoAgents")}
-                  </Label>
+            {props.beforeChoices?.()}
+            <If when={!props.beforeChoices || !props.disabled}>
+              <SearchField
+                autoFocus={!props.phone}
+                label={localizedText(
+                  "Search agents and runtimes",
+                  "搜索智能体和运行方式",
+                )}
+                value={query()}
+                onChange={query.set}
+              />
+              <View style={{ ...row, justifyContent: "space-between" }}>
+                <Label variant="small" tone="muted">
+                  {text("customAgents")}
+                </Label>
+                <If when={host.can("agents.create")}>
+                  <Button
+                    size={props.phone ? control.touch : undefined}
+                    tone="ghost"
+                    icon="plus"
+                    label={uiText("newAgent")}
+                    onPress={() => page.set("named")}
+                  />
                 </If>
               </View>
-            </SmoothScroll>
-            <Label variant="small" tone="muted">
-              {text("runtimes")}
-            </Label>
-            <Button
-              size={props.phone ? control.touch : undefined}
-              label={
-                runtimeMatch()
-                  ? runtimeName(runtimeMatch() ?? "")
-                  : localizedText(
-                      "Choose runtime and model",
-                      "选择运行时和模型",
-                    )
-              }
-              icon="cpu"
-              onPress={() => page.set("runtime")}
-            />
+              <SmoothScroll
+                style={{ flexShrink: 1, maxHeight: choiceHeight }}
+                scrollbar={false}
+              >
+                <View
+                  captureKeys={roving.captureKeys}
+                  onKeyDown={roving.onKeyDown}
+                >
+                  <Each of={custom()} key={(item) => item.id}>
+                    {(item) => (
+                      <View
+                        role="radio"
+                        accessibilityLabel={item().name}
+                        accessibilityState={{
+                          checked: item().id === props.current,
+                          disabled: offline(item()) || noLeader(item()),
+                        }}
+                        ref={(node) => roving.register(item().id, node)}
+                        focusable={roving.isTabStop(item().id)}
+                        onPress={() => {
+                          if (!offline(item()) && !noLeader(item()))
+                            select(item().id);
+                        }}
+                        hoverStyle={{ backgroundColor: c().selectedSoft }}
+                        focusVisibleStyle={focusRing(c(), "inset")}
+                        style={{
+                          ...row,
+                          minHeight: control.touch,
+                          paddingHorizontal: space[8],
+                          gap: space[8],
+                          cursor:
+                            offline(item()) || noLeader(item())
+                              ? "default"
+                              : "pointer",
+                          borderRadius: radius.md,
+                        }}
+                      >
+                        <AgentFace id={item().id} />
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Label
+                            lines={1}
+                            tone={
+                              offline(item()) || noLeader(item())
+                                ? "muted"
+                                : "ink"
+                            }
+                          >
+                            {item().name}
+                          </Label>
+                          <Label lines={1} tone="muted" variant="caption">
+                            {[
+                              offline(item())
+                                ? uiText("machineOffline")
+                                : undefined,
+                              noLeader(item())
+                                ? uiText("leaderCantLeadReason")
+                                : undefined,
+                              runtimeDetails(item(), host),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </Label>
+                        </View>
+                        <If when={item().id === props.current}>
+                          <Icon name="check" size={icon.sm} />
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                  <If when={!custom().length}>
+                    <Label tone="muted" variant="small">
+                      {search()
+                        ? localizedText(
+                            "No matching agents",
+                            "没有匹配的智能体",
+                          )
+                        : uiText("settingsNoAgents")}
+                    </Label>
+                  </If>
+                </View>
+              </SmoothScroll>
+              <Label variant="small" tone="muted">
+                {text("runtimes")}
+              </Label>
+              <Button
+                size={props.phone ? control.touch : undefined}
+                label={
+                  runtimeMatch()
+                    ? runtimeName(runtimeMatch() ?? "")
+                    : localizedText(
+                        "Choose runtime and model",
+                        "选择运行时和模型",
+                      )
+                }
+                icon="cpu"
+                onPress={() => page.set("runtime")}
+              />
+            </If>
           </View>
         </Modal>
       </If>

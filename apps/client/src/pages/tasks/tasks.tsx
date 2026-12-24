@@ -92,7 +92,12 @@ export function Tasks(props: {
       // The card lands in its column at once (#380); a refused move puts it back.
       void host.action(() =>
         host.optimistic(id, { status }, () =>
-          host.call("tasks", "update", { taskId: id, status }),
+          host.call("tasks", "update", {
+            taskId: id,
+            status,
+            // Drag only moves leaves. Refuse if a child was added in flight.
+            ...(status === "cancelled" ? { expectedCancelledIds: [] } : {}),
+          }),
         ),
       );
     }

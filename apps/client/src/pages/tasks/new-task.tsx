@@ -27,6 +27,7 @@ import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import {
   agentAllowedOnMachine,
+  preferredCheckoutMachine,
   compareByName,
 } from "../../services/agent-machine";
 import { leaderOf } from "../../services/conversation-kind";
@@ -119,33 +120,19 @@ export function NewTask(props: {
   const isGitProject = () => activeProject()?.mode === "git";
   const boundMachinesOfActive = () =>
     new Set((activeProject()?.checkouts ?? []).map((one) => one.machineId));
-  const defaultGitMachine = () => {
-    const proj = activeProject();
-    if (!proj || proj.mode !== "git") return undefined;
-    const choices = hostChoices().filter((one) => one.machineId !== undefined);
-    const bound = boundMachinesOfActive();
-    // 1. Most recently used online bound machine
-    const recent = (proj.machineConfigs ?? [])
-      .filter((c) => bound.has(c.machineId))
-      .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
-    for (const cfg of recent) {
-      if (choices.some((c) => c.machineId === cfg.machineId && c.up))
-        return cfg.machineId;
-    }
-    // 2. Any online bound machine
-    const onlineBound = choices.find(
-      (c) => c.machineId && bound.has(c.machineId) && c.up,
-    );
-    if (onlineBound?.machineId) return onlineBound.machineId;
-    // 3. Any bound machine, else primary
-    return proj.checkouts?.[0]?.machineId ?? host.primaryId();
-  };
   const projectMachineId = () => {
     const proj = activeProject();
     if (!proj) return undefined;
     if (proj.mode === "git") {
       if (selectedParent()?.machineId) return selectedParent()!.machineId!;
-      return pickedMachine() || defaultGitMachine();
+      const online = hostChoices().flatMap((choice) =>
+        choice.up && choice.machineId ? [choice.machineId] : [],
+      );
+      return (
+        pickedMachine() ||
+        preferredCheckoutMachine(proj, online) ||
+        host.primaryId()
+      );
     }
     return proj.machineId ?? undefined;
   };

@@ -223,8 +223,12 @@ export function FreeChatsControl(props: {
   }
 
   function startNew() {
+    const previous = query();
     show(false);
-    props.onCreate();
+    props.onCreate(undefined, () => {
+      query.set(previous);
+      show(true);
+    });
   }
 
   function openItem(chat: ConversationSummary) {

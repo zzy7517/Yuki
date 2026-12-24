@@ -1113,7 +1113,6 @@ export class Tasks {
   #proposalConversation(
     taskId: string,
     agentId: string,
-    subtask: boolean,
     targetProjectId?: string,
   ): string {
     const task = this.board.find(taskId);
@@ -1133,12 +1132,13 @@ export class Tasks {
     const agent = this.#deps.agents.get(agentId);
     if (!agent || agent.systemRole !== null)
       throw new Error("Choose an ordinary agent.");
-    const { projectId } = this.board.whereTheyWork({
-      ...(subtask ? { parent: taskId } : {}),
+    const { projectId, machineId } = this.board.whereTheyWork({
+      parent: taskId,
+      machineId: agent.machineId ?? this.#deps.primary.id,
       conversationId,
       ...(targetProjectId === undefined ? {} : { projectId: targetProjectId }),
     });
-    this.#executorOn(agentId, projectId);
+    this.#executorOn(agentId, projectId, machineId);
     return conversationId;
   }
 
@@ -1653,8 +1653,8 @@ export class Tasks {
                   "The global Leader chat is unavailable; use ask_user or finish_task instead.",
                 );
             },
-            proposalConversation: (id, agent, subtask, projectId) =>
-              this.#proposalConversation(id, agent, subtask, projectId),
+            proposalConversation: (id, agent, projectId) =>
+              this.#proposalConversation(id, agent, projectId),
           },
           { agentId, taskId },
         )
@@ -2760,7 +2760,16 @@ export class Tasks {
       }),
 
       op(wire, "tasks", "update", (args): TaskResults["update"] => ({
-        task: board.update(args.string("taskId"), fieldsOf(args), USER),
+        task: board.update(
+          args.string("taskId"),
+          {
+            ...fieldsOf(args),
+            ...(args.raw("expectedCancelledIds") === undefined
+              ? {}
+              : { expectedCancelledIds: args.strings("expectedCancelledIds") }),
+          },
+          USER,
+        ),
       })),
 
       /*
