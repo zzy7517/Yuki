@@ -2,14 +2,18 @@ import type {
   AgentView,
   ArtifactDetail,
   ArtifactSummary,
+  BoardTaskDetail,
+  BoardTaskView,
   ConversationSummary,
   MachineView,
   MessageView,
   ProjectView,
+  WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { buildArtifactDiffView } from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import {
+  cleanup,
   colorScheme,
   mount,
   signal,
@@ -115,6 +119,199 @@ const chat: ConversationSummary = {
   createdAt: now - 60_000,
   updatedAt: now,
 };
+
+const emptyChat: ConversationSummary = {
+  id: "chat-empty",
+  projectId: "proj-1",
+  kind: "group",
+  name: "Empty Chat",
+  archived: false,
+  stewardId: "agent-1",
+  leaderId: "agent-1",
+  participants: [
+    { agentId: "agent-1", sessionId: "sess-empty", lastSeq: 1, status: "idle" },
+  ],
+  lastSeq: 1,
+  readSeq: 1,
+  unread: 0,
+  preview: "No deliverables yet.",
+  lastMessageAt: now - 5_000,
+  createdAt: now - 60_000,
+  updatedAt: now - 5_000,
+};
+
+const taskWorkspaceStatus: WorkspaceStatusView = {
+  isGit: true,
+  branch: "yuki/task-7",
+  path: "/repo/yuki",
+  changes: [
+    {
+      path: "README.md",
+      from: null,
+      change: "modified",
+      staged: false,
+      plus: 1,
+      minus: 0,
+    },
+  ],
+  plus: 1,
+  minus: 0,
+  truncated: false,
+};
+
+const taskDetail: BoardTaskDetail = {
+  id: "task-7",
+  number: 7,
+  title: "Deliver architecture report",
+  status: "in_progress",
+  createdBy: { kind: "user", agentId: null },
+  assigneeAgentId: "agent-1",
+  conversationId: "chat-1",
+  executionConversationId: "task-chat-7",
+  runStatus: null,
+  comments: 0,
+  createdAt: now - 60_000,
+  updatedAt: now,
+  description: "Publish architecture report and latency dashboard.",
+  artifacts: [],
+  projectId: "proj-1",
+  directoryIds: ["dir-1"],
+  workspace: {
+    mode: "worktree",
+    base: "main",
+    path: "/repo/yuki",
+    branch: "yuki/task-7",
+  },
+  workspaces: [
+    {
+      projectId: "proj-1",
+      directoryId: "dir-1",
+      mode: "worktree",
+      base: "main",
+      path: "/repo/yuki",
+      branch: "yuki/task-7",
+    },
+  ],
+  originConversationId: "chat-1",
+  runs: [],
+} as unknown as BoardTaskDetail;
+
+const taskBoardRow: BoardTaskView = {
+  id: taskDetail.id,
+  number: taskDetail.number,
+  title: taskDetail.title,
+  status: taskDetail.status,
+  createdBy: taskDetail.createdBy,
+  assigneeAgentId: taskDetail.assigneeAgentId,
+  conversationId: taskDetail.conversationId,
+  executionConversationId: taskDetail.executionConversationId,
+  runStatus: null,
+  comments: 0,
+  projectId: taskDetail.projectId,
+  createdAt: taskDetail.createdAt,
+  updatedAt: taskDetail.updatedAt,
+} as unknown as BoardTaskView;
+
+const taskChat: ConversationSummary = {
+  id: "task-chat-7",
+  projectId: "proj-1",
+  kind: "group",
+  name: "#7 Deliver architecture report",
+  archived: false,
+  stewardId: "agent-1",
+  leaderId: "agent-1",
+  participants: [
+    {
+      agentId: "agent-1",
+      sessionId: "sess-task-7",
+      lastSeq: 1,
+      status: "idle",
+    },
+  ],
+  lastSeq: 1,
+  readSeq: 1,
+  unread: 0,
+  preview: "Published task deliverables.",
+  lastMessageAt: now,
+  createdAt: now - 60_000,
+  updatedAt: now,
+};
+
+const taskMessages: MessageView[] = [
+  {
+    id: "tm-1",
+    conversationId: "task-chat-7",
+    seq: 1,
+    author: "agent",
+    agentId: "agent-1",
+    kind: "message",
+    status: "done",
+    thinking: "",
+    data: {
+      artifacts: [
+        {
+          artifactId: "art-task-1",
+          title: "Task Spec",
+          kind: "markdown",
+          version: 1,
+          filename: "task-spec.md",
+          size: 32,
+          summary: "Task deliverable",
+        },
+      ],
+    },
+    text: "Published task spec.",
+    createdAt: now,
+  } as unknown as MessageView,
+];
+
+function makeTaskArtifact(
+  id: string,
+  title: string,
+  filename: string,
+  updatedAt: number,
+): ArtifactDetail {
+  return {
+    id,
+    title,
+    kind: "markdown",
+    currentVersion: 1,
+    filename,
+    contentType: "text/markdown; charset=utf-8",
+    size: 32,
+    sha256: `hash-${id}`,
+    summary: "Task deliverable",
+    projectId: "proj-1",
+    taskId: "task-7",
+    conversationId: "task-chat-7",
+    originMessageId: "tm-1",
+    createdBy: { kind: "agent", agentId: "agent-1" },
+    sourceMachineId: "m-local",
+    pinned: false,
+    kvBytes: 0,
+    archivedAt: null,
+    createdAt: updatedAt,
+    updatedAt,
+    versions: [
+      {
+        artifactId: id,
+        version: 1,
+        filename,
+        contentType: "text/markdown; charset=utf-8",
+        size: 32,
+        sha256: `hash-${id}`,
+        summary: "Task deliverable",
+        createdBy: { kind: "agent", agentId: "agent-1" },
+        conversationId: "task-chat-7",
+        messageId: "tm-1",
+        runId: null,
+        sourcePath: null,
+        sourceCommit: null,
+        createdAt: updatedAt,
+      },
+    ],
+  };
+}
 
 const planV1Text = `# Architecture Plan
 
@@ -412,16 +609,19 @@ const messages: MessageView[] = [
   } as unknown as MessageView,
 ];
 
-const target = <T,>(sections: T) => ({
+const target = <T,>(sections: T, version = 1) => ({
   sections,
   revisions: {},
-  version: 1,
+  version,
 });
 
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
   const legacy = variant.includes("legacy");
   const single = variant.includes("single");
+  const staleHello = variant.includes("stale-hello");
+  const taskMode = variant.includes("task-artifacts");
+  const wireSub = variant.includes("wire-sub");
   const calls = signal<string[]>([]);
   const record = (name: string, payload: unknown) =>
     calls.update((list) => [
@@ -429,24 +629,121 @@ function Fixture() {
       `${name} ${JSON.stringify(payload ?? {})}`,
     ]);
 
+  const artifactsTargetVersion = signal(staleHello ? 0 : 1);
+  const artifactsTargetList = signal<ArtifactSummary[] | undefined>(
+    staleHello ? [] : undefined,
+  );
+
   const detailsMap = signal<Map<string, ArtifactDetail>>(
     single
       ? new Map([["art-plan", makePlanArtifact(2)]])
-      : new Map([
-          ["art-plan", makePlanArtifact(2)],
-          ["art-dash", dashArtifact],
-          ["art-svg", svgArtifact],
-          ["art-img", imageArtifact],
-        ]),
+      : taskMode
+        ? new Map([
+            [
+              "art-task-1",
+              makeTaskArtifact("art-task-1", "Task Spec", "task-spec.md", now),
+            ],
+            [
+              "art-task-2",
+              makeTaskArtifact(
+                "art-task-2",
+                "Rollout Notes",
+                "rollout.md",
+                now - 10_000,
+              ),
+            ],
+          ])
+        : new Map([
+            ["art-plan", makePlanArtifact(2)],
+            ["art-dash", dashArtifact],
+            ["art-svg", svgArtifact],
+            ["art-img", imageArtifact],
+          ]),
   );
   const deletedMap = new Map<string, ArtifactDetail>();
 
   const summaryList = (): ArtifactSummary[] =>
     [...detailsMap().values()].map(({ versions: _v, ...rest }) => rest);
 
-  const host = createHost();
+  const host = wireSub
+    ? createHost({
+        openSocket: (_address, events) => {
+          let closed = false;
+          queueMicrotask(() => {
+            if (closed) return;
+            events.open();
+            events.message(
+              JSON.stringify({
+                type: "hello",
+                ops: (legacy
+                  ? ["conversations.send", "inbox.read", "projects.add"]
+                  : [
+                      "conversations.send",
+                      "inbox.read",
+                      "projects.add",
+                      "artifacts.list",
+                    ]
+                ).map((name) => ({ name })),
+                mounted: [],
+                state: {
+                  machines: {
+                    sections: { list: [primaryMachine] },
+                    revisions: {},
+                  },
+                  agents: { sections: { list: [agent] }, revisions: {} },
+                  projects: { sections: { list: [project] }, revisions: {} },
+                  conversations: {
+                    sections: { list: [chat, emptyChat] },
+                    revisions: {},
+                  },
+                  inbox: {
+                    sections: { items: [], archived: [] },
+                    revisions: {},
+                  },
+                  ...(legacy
+                    ? {}
+                    : {
+                        artifacts: { sections: { list: [] }, revisions: {} },
+                      }),
+                },
+              }),
+            );
+          });
+          return {
+            send: (raw) => {
+              if (closed) return;
+              const frame = JSON.parse(raw) as {
+                op?: string;
+                target?: string;
+              };
+              if (frame.op === "subscribe" && frame.target) {
+                record("wire.subscribe", { target: frame.target });
+                if (frame.target === "artifacts") {
+                  events.message(
+                    JSON.stringify({
+                      type: "state",
+                      target: "artifacts",
+                      version: 1,
+                      snapshot: {
+                        sections: { list: summaryList() },
+                        revisions: { list: "1" },
+                      },
+                    }),
+                  );
+                }
+              }
+            },
+            close: () => {
+              closed = true;
+            },
+          };
+        },
+      })
+    : createHost();
   const syncHost = () => {
     const plan = detailsMap().get("art-plan") ?? null;
+    const pushedList = artifactsTargetList() ?? summaryList();
+    const listVersion = artifactsTargetVersion();
     host.state.update((state) => ({
       ...state,
       status: "open",
@@ -456,6 +753,11 @@ function Fixture() {
             "conversations.send",
             "inbox.read",
             "projects.add",
+            "tasks.list",
+            "tasks.update",
+            "taskWorkspace.status",
+            "taskWorkspace.tree",
+            "taskWorkspace.file",
             "artifacts.list",
             "artifacts.get",
             "artifacts.readText",
@@ -481,29 +783,59 @@ function Fixture() {
         machines: target({ list: [primaryMachine] }),
         agents: target({ list: [agent] }),
         projects: target({ list: [project] }),
-        conversations: target({ list: [chat] }),
+        conversations: target({ list: [chat, emptyChat] }),
         "conversations.chat-1": target({
           info: chat,
           members: chat.participants,
           timeline: { messages, hasMore: false, held: [] },
         }),
+        "conversations.chat-empty": target({
+          info: emptyChat,
+          members: emptyChat.participants,
+          timeline: { messages: [], hasMore: false, held: [] },
+        }),
+        tasks: target({
+          list: taskMode ? [taskBoardRow] : [],
+          archived: [],
+        }),
+        ...(taskMode
+          ? {
+              "tasks.task-7": target({
+                task: taskDetail,
+                activity: [],
+              }),
+              "conversations.task-chat-7": target({
+                info: taskChat,
+                members: taskChat.participants,
+                timeline: { messages: taskMessages, hasMore: false, held: [] },
+              }),
+            }
+          : {}),
         inbox: target({ items: [], archived: [] }),
         ...(legacy
           ? {}
           : {
-              artifacts: target({ list: summaryList() }),
-              "artifacts.art-plan": target({
-                meta: plan,
-                versions: plan?.versions ?? [],
-              }),
+              artifacts: target({ list: pushedList }, listVersion),
+              ...(staleHello
+                ? {}
+                : {
+                    "artifacts.art-plan": target({
+                      meta: plan,
+                      versions: plan?.versions ?? [],
+                    }),
+                  }),
             }),
       },
     }));
   };
-  syncHost();
-
-  host.address.set({ origin: "http://example.invalid" });
-  host.everConnected.set(true);
+  if (wireSub) {
+    host.start({ origin: "http://example.invalid" });
+    cleanup(() => host.start(null));
+  } else {
+    syncHost();
+    host.address.set({ origin: "http://example.invalid" });
+    host.everConnected.set(true);
+  }
   inboxSectionFolded.set(false);
   inboxTrail.set(null);
 
@@ -515,6 +847,8 @@ function Fixture() {
     }
     if (id === "art-dash") return htmlDashText;
     if (id === "art-svg") return svgLogoText;
+    if (id === "art-task-1") return "# Task Spec\n\nTask deliverable body.\n";
+    if (id === "art-task-2") return "# Rollout Notes\n\nRollout steps.\n";
     return "saved widget code";
   };
 
@@ -525,6 +859,25 @@ function Fixture() {
   ): Promise<T> => {
     const payload = (args ?? {}) as Record<string, unknown>;
     record(`${targetName}.${action}`, payload);
+
+    if (targetName === "taskWorkspace") {
+      if (action === "status") return taskWorkspaceStatus as T;
+      if (action === "tree") {
+        return {
+          path: "",
+          entries: [{ name: "README.md", path: "README.md", kind: "file" }],
+          truncated: false,
+        } as T;
+      }
+      if (action === "file") {
+        return {
+          path: String(payload.path ?? "README.md"),
+          lines: ["# Yuki"],
+          binary: false,
+          truncated: false,
+        } as T;
+      }
+    }
 
     if (targetName === "conversations" && action === "send") {
       return {
@@ -760,6 +1113,65 @@ function Fixture() {
     syncHost();
   };
 
+  const subscribeLiveArtifacts = () => {
+    artifactsTargetVersion.set(1);
+    artifactsTargetList.set(undefined);
+    syncHost();
+  };
+
+  const deletePlanLive = () => {
+    const existing = detailsMap().get("art-plan");
+    if (existing) deletedMap.set("art-plan", existing);
+    detailsMap.update((prev) => {
+      const next = new Map(prev);
+      next.delete("art-plan");
+      return next;
+    });
+    artifactsTargetVersion.update((v) => Math.max(1, v) + 1);
+    artifactsTargetList.set(undefined);
+    syncHost();
+  };
+
+  const restorePlanLive = () => {
+    const restored = deletedMap.get("art-plan");
+    if (restored) {
+      detailsMap.update((prev) => {
+        const next = new Map(prev);
+        next.set("art-plan", restored);
+        return next;
+      });
+    }
+    artifactsTargetVersion.update((v) => Math.max(1, v) + 1);
+    artifactsTargetList.set(undefined);
+    syncHost();
+  };
+
+  const clearTaskArtifacts = () => {
+    detailsMap.set(new Map());
+    artifactsTargetVersion.update((v) => Math.max(1, v) + 1);
+    artifactsTargetList.set(undefined);
+    syncHost();
+  };
+
+  const addTaskArtifact = () => {
+    detailsMap.update((prev) => {
+      const next = new Map(prev);
+      next.set(
+        "art-task-3",
+        makeTaskArtifact(
+          "art-task-3",
+          "Benchmark Summary",
+          "benchmark.md",
+          now + 1_000,
+        ),
+      );
+      return next;
+    });
+    artifactsTargetVersion.update((v) => Math.max(1, v) + 1);
+    artifactsTargetList.set(undefined);
+    syncHost();
+  };
+
   const layout = (): Layout =>
     windowSize().width < 600
       ? "phone"
@@ -792,12 +1204,31 @@ function Fixture() {
           <View
             style={{
               position: "absolute",
-              right: 0,
+              left: 0,
               bottom: 0,
+              flexDirection: "row",
               opacity: 0.01,
             }}
           >
             <Button label="fixture-bump-v3" onPress={bumpPlanVersion} />
+            <If when={staleHello}>
+              <Button
+                label="fixture-subscribe-live"
+                onPress={subscribeLiveArtifacts}
+              />
+              <Button label="fixture-delete-plan" onPress={deletePlanLive} />
+              <Button label="fixture-restore-plan" onPress={restorePlanLive} />
+            </If>
+            <If when={taskMode}>
+              <Button
+                label="fixture-clear-task-artifacts"
+                onPress={clearTaskArtifacts}
+              />
+              <Button
+                label="fixture-add-task-artifact"
+                onPress={addTaskArtifact}
+              />
+            </If>
             <Text>{calls().join("\n")}</Text>
           </View>
         </Fonts.Provider>

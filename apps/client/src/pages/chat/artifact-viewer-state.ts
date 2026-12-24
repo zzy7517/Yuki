@@ -18,6 +18,7 @@ import {
   artifactPictureOf,
   canClearArtifactKv,
   clearArtifactKv,
+  hasLiveTarget,
   registerArtifactDraft,
   touchArtifactDrafts,
 } from "../../services/artifacts";
@@ -74,10 +75,15 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
   follow(() => stateTargets.artifact(props.artifactId));
 
   const targetName = () => stateTargets.artifact(props.artifactId);
+  const targetLive = () => hasLiveTarget(host, targetName());
   const liveMeta = () =>
-    host.section<ArtifactDetail | null>(targetName(), "meta");
+    targetLive()
+      ? host.section<ArtifactDetail | null>(targetName(), "meta")
+      : undefined;
   const liveVersions = () =>
-    host.section<ArtifactVersionView[]>(targetName(), "versions") ?? [];
+    targetLive()
+      ? (host.section<ArtifactVersionView[]>(targetName(), "versions") ?? [])
+      : [];
 
   const fetchedDetail = signal<ArtifactDetail | undefined>(undefined);
   const loadError = signal<string>("");

@@ -59,7 +59,10 @@ import { CenterAddMenu } from "./center-add-menu";
 import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
 import { chatTabs, MAIN_TAB_ID } from "./center-tabs-state";
-import type { OpenArtifactInput } from "../../services/artifacts";
+import {
+  countScopedArtifacts,
+  type OpenArtifactInput,
+} from "../../services/artifacts";
 import {
   ChatFiles,
   leaderDirectories,
@@ -540,6 +543,20 @@ export function Conversation(props: {
   const panelColumn = () =>
     !browsing() && capabilities().panel && props.layout === "desktop";
   const panelOpen = () => panelColumn() && desktopPanel.open();
+  const collapsedChatArtifactCount = computed(() =>
+    !globalHome() && !panelOpen() && !drawer()
+      ? countScopedArtifacts(host, { conversationId: props.id })
+      : 0,
+  );
+  const panelToggleLabel = () => {
+    if (panelOpen()) return uiText("hidePanel");
+    const count = collapsedChatArtifactCount();
+    if (count <= 0) return uiText("showPanel");
+    return uiText(
+      count === 1 ? "showPanelWithArtifact" : "showPanelWithArtifacts",
+      { count },
+    );
+  };
   function togglePanel() {
     desktopPanel.set(!desktopPanel.open());
   }
@@ -966,7 +983,27 @@ export function Conversation(props: {
             when={props.layout === "desktop"}
             else={
               <Button
-                label={phone() ? uiText("conversationInfo") : uiText("panel")}
+                label={
+                  phone()
+                    ? uiText("conversationInfo")
+                    : collapsedChatArtifactCount() > 0
+                      ? uiText("panelWithArtifacts", {
+                          count: collapsedChatArtifactCount(),
+                        })
+                      : uiText("panel")
+                }
+                accessibilityLabel={
+                  phone()
+                    ? uiText("conversationInfo")
+                    : collapsedChatArtifactCount() > 0
+                      ? panelToggleLabel()
+                      : uiText("panel")
+                }
+                tooltip={
+                  !phone() && collapsedChatArtifactCount() > 0
+                    ? panelToggleLabel()
+                    : undefined
+                }
                 icon={phone() ? "info" : "sidebar"}
                 iconOnly={phone()}
                 tone={phone() ? "ghost" : "plain"}
@@ -979,14 +1016,24 @@ export function Conversation(props: {
             }
           >
             <Button
-              label={uiText(panelOpen() ? "hidePanel" : "showPanel")}
-              tooltip={uiText(panelOpen() ? "hidePanel" : "showPanel")}
+              label={
+                !panelOpen() && collapsedChatArtifactCount() > 0
+                  ? String(collapsedChatArtifactCount())
+                  : uiText(panelOpen() ? "hidePanel" : "showPanel")
+              }
+              accessibilityLabel={panelToggleLabel()}
+              tooltip={panelToggleLabel()}
               expanded={panelOpen()}
               icon="sidebar"
-              iconOnly
+              iconOnly={panelOpen() || collapsedChatArtifactCount() === 0}
               tone="ghost"
-              labelTone="muted"
+              labelTone={
+                !panelOpen() && collapsedChatArtifactCount() > 0
+                  ? "mutedInk"
+                  : "muted"
+              }
               hoverTone="ink"
+              labelVariant="caption"
               size={control.md}
               iconSize={icon.md}
               onPress={() => togglePanel()}

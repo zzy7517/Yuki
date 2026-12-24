@@ -143,6 +143,24 @@ export const artifactsMessages = {
   artifactClearFilters: ["Clear filters", "清除筛选"],
   artifactMentionHint: ["v{{version}} · {{kind}}", "v{{version}} · {{kind}}"],
   artifactTabLabel: ["Artifacts", "产物"],
+  artifactTabCountHint: ["Artifacts · {{count}}", "产物 · {{count}}"],
+  workspacePanelWithArtifact: [
+    "Workspace · {{count}} artifact",
+    "工作区 · {{count}} 个产物",
+  ],
+  workspacePanelWithArtifacts: [
+    "Workspace · {{count}} artifacts",
+    "工作区 · {{count}} 个产物",
+  ],
+  showPanelWithArtifact: [
+    "Show panel · {{count}} artifact",
+    "展开面板 · {{count}} 个产物",
+  ],
+  showPanelWithArtifacts: [
+    "Show panel · {{count}} artifacts",
+    "展开面板 · {{count}} 个产物",
+  ],
+  panelWithArtifacts: ["Panel · {{count}}", "面板 · {{count}}"],
   artifactVersionPicker: ["Select version", "选择版本"],
   artifactMoreActions: ["Artifact actions", "产物操作"],
   artifactKindFilter: ["Filter by type", "按类型筛选"],
