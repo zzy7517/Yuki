@@ -1,22 +1,25 @@
-import type { ConversationResults, MessageView } from "@yuki/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import type { Outgoing } from "./composer-draft";
 import type { Delivery } from "./outbox";
 import { effect, keymap, signal, View } from "nsh";
-import { colors, Label, row } from "../../components";
+import { Button, colors, Icon, Label, row } from "../../components";
 import { StatusDot } from "../../components/status-dot";
-import { opacity, radius, space } from "../../components/tokens";
+import { control, icon, opacity, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { problemText } from "../../services/problem-text";
 import { DeliveryLine } from "./composer-delivery";
+import {
+  createHeldQueueController,
+  type HeldQueueController,
+} from "./composer-outbox-controller";
 
 /** More names than this read as a list nobody reads: say "them" instead. */
 const MAX_NAMES = 3;
 
 /** How wide the tooltip naming who a held message waits for runs before it wraps. */
 const tooltipWidth = 520;
-
-type Busy = "pull" | "drop";
+/** Cap the status prefix so the message preview keeps room on phones and narrow panes. */
+const queueHeadMaxWidth = { phone: "36%", desktop: "45%" } as const;
 
 /** The agents a held message waits for (`data.woke`), as one phrase. */
 function waitingNames(
@@ -30,22 +33,13 @@ function waitingNames(
   return ids.map(nameOf).join(uiText("queueSeparator"));
 }
 
-const reason = (error: unknown) => problemText(error);
-
 /**
- * Messages that are written but not in the conversation yet, over the member strip and the box
- * that would have sent them: one bordered block each, as wide as the box, the text cut at two lines
- * (the whole of it on hover).
+ * Compact single-row queue strip above the composer for messages held until the current turn
+ * finishes (`queue` mode / all lanes busy), clearly distinguished from immediate `steer` sends.
  *
- * They are held because every lane that would answer them was busy: nothing read them, so they are
- * not part of the record and the transcript never shows them. When a lane takes one, the host moves
- * it into the conversation and it leaves this lane. Two things can be done with one, and each waits
- * for the host to say it happened:
- *
- * - pull it back into the box, or drop it (`recall`). A refusal can mean another message
- *   followed it or a lane picked it up first. Only a confirmed recall puts it back in the box.
- *
- * With a block focused, E pulls back and Delete drops.
+ * - Clicking pull-back (or pressing `Esc` / `↑` in an empty composer) recalls the latest held
+ *   message back into the editor for editing.
+ * - With a row focused, `E` pulls back and `Delete` drops.
  */
 export function HeldMessages(props: {
   messages: MessageView[];
@@ -64,68 +58,41 @@ export function HeldMessages(props: {
   /**
    * One of the queue's buttons has done its work and put nothing in the box: the message was
    * dropped, a lane had taken it already, or the host refused. The keyboard goes back to the
-   * box, where a press on the button took it from (a press leaves the keyboard with what it
-   * pressed), so ⏎ goes on sending.
+   * box, where a press on the button took it from, so ⏎ goes on sending.
    */
   onSettled: () => void;
+  /** Shared queue recall controller when driven alongside empty-composer `Esc`/`↑` pull-back. */
+  controller?: HeldQueueController;
 }) {
   const host = useHost();
   const c = colors();
-  const busy = signal<{ id: string; kind: Busy } | undefined>(undefined);
-  // What the host said when an action did not do what was asked; it goes by itself.
-  const notice = signal("");
-  effect(() => {
-    if (!notice()) return;
-    const timer = setTimeout(() => notice.set(""), 6000);
-    return () => clearTimeout(timer);
+  const fallbackQueue = createHeldQueueController({
+    host,
+    conversationId: () => props.conversationId,
+    held: () => props.messages,
+    onPullBack: (text) => props.onPullBack(text),
+    onSettled: () => props.onSettled(),
   });
+  const queue = () => props.controller ?? fallbackQueue;
   const nameOf = (agentId: string) => host.agent(agentId)?.name ?? agentId;
-  // A second press before the first answer would only be told the first one took it.
-  const inFlight = new Set<string>();
-
-  async function take(message: MessageView, kind: "pull" | "drop") {
-    if (inFlight.has(message.id)) return;
-    inFlight.add(message.id);
-    busy.set({ id: message.id, kind });
-    notice.set("");
-    try {
-      const answer = await host.call<ConversationResults["recall"]>(
-        "conversations",
-        "recall",
-        { conversationId: props.conversationId, messageId: message.id },
-      );
-      if (!answer.recalled) {
-        notice.set(
-          uiText(kind === "pull" ? "queueCannotRecall" : "queueCannotDelete"),
-        );
-        props.onSettled();
-      } else if (kind === "pull") props.onPullBack(message.text);
-      else props.onSettled();
-    } catch (error) {
-      notice.set(
-        uiText(kind === "pull" ? "queuePullFailed" : "queueDropFailed", {
-          reason: reason(error),
-        }),
-      );
-      props.onSettled();
-    } finally {
-      inFlight.delete(message.id);
-      busy.set(undefined);
-    }
-  }
+  const rowHeight = () => (props.phone ? control.touch : control.lg);
+  const actionSize = () => (props.phone ? control.lg : control.sm);
 
   return (
-    <If when={props.messages.length || props.sending.length || notice()}>
+    <If
+      when={props.messages.length || props.sending.length || queue().notice()}
+    >
       <View
         role="list"
+        testID="composer-held-queue"
         accessibilityLabel={uiText("queueLane")}
         style={{ gap: space[4] }}
       >
-        <If when={notice()}>
+        <If when={queue().notice()}>
           <View role="alert" style={{ ...row, gap: space[4] }}>
             <StatusDot color={c().warning} />
             <Label variant="small" tone="warningInk" style={{ flex: 1 }}>
-              {notice()}
+              {queue().notice()}
             </Label>
           </View>
         </If>
@@ -133,55 +100,34 @@ export function HeldMessages(props: {
           {(message, index) => {
             const id = message().id;
             const focused = signal(false);
-            const mine = () =>
-              busy()?.id === id
-                ? busy()!.kind
-                : (undefined as Busy | undefined);
+            const mine = () => queue().busyKind(id);
             const names = () => waitingNames(message(), nameOf);
             effect(() => {
               if (!focused()) return;
               return keymap.bind(
                 {
-                  e: () => void take(message(), "pull"),
-                  delete: () => void take(message(), "drop"),
+                  e: () => void queue().take(message(), "pull"),
+                  delete: () => void queue().take(message(), "drop"),
                 },
                 { when: "always" },
               );
             });
+            const detail = () =>
+              index() === 0
+                ? uiText("queueWaitsFor", { names: names() })
+                : uiText("queueAfterPrevious");
             const head = () => {
               const kind = mine();
-              const where =
-                index() === 0
-                  ? uiText("queueWaitsFor", { names: names() })
-                  : uiText("queueAfterPrevious");
               const doing =
                 kind === "pull"
                   ? ` · ${uiText("queuePulling")}`
                   : kind === "drop"
                     ? ` · ${uiText("queueDropping")}`
                     : "";
-              return `${uiText("queueQueued")} · ${where}${doing}`;
+              return props.phone
+                ? `${uiText("queueQueued")}${doing}`
+                : `${uiText("queueQueued")} · ${detail()}${doing}`;
             };
-            const action = (label: string, a11y: string, press: () => void) => (
-              <View
-                role="button"
-                accessibilityLabel={a11y}
-                accessibilityState={{ disabled: !!mine() }}
-                onPress={() => {
-                  if (!mine()) press();
-                }}
-                style={{
-                  paddingHorizontal: space[8],
-                  paddingVertical: props.phone ? space[8] : space[2],
-                  opacity: mine() ? opacity.disabled : 1,
-                  cursor: mine() ? undefined : "pointer",
-                }}
-              >
-                <Label variant="small" tone="mutedInk">
-                  {label}
-                </Label>
-              </View>
-            );
             return (
               <View
                 focusable
@@ -194,33 +140,32 @@ export function HeldMessages(props: {
                 hoverStyle={{ borderColor: c().strong }}
                 focusVisibleStyle={{ borderColor: c().blue }}
                 style={{
+                  ...row,
+                  minHeight: rowHeight(),
+                  gap: space[8],
+                  paddingLeft: space[12],
+                  paddingRight: space[4],
+                  paddingVertical: space[4],
                   borderWidth: 1,
+                  borderRadius: radius.md,
                   borderColor: c().border,
-                  backgroundColor: c().canvas,
+                  backgroundColor: c().surface,
                 }}
               >
-                <View
+                <Icon name="routines" size={icon.sm} tone="muted" />
+                <Label
+                  variant="caption"
+                  tone="muted"
+                  lines={1}
                   style={{
-                    ...row,
-                    gap: space[4],
-                    paddingHorizontal: space[12],
-                    paddingTop: space[8],
+                    flexShrink: 1,
+                    maxWidth: props.phone
+                      ? queueHeadMaxWidth.phone
+                      : queueHeadMaxWidth.desktop,
                   }}
                 >
-                  <Label
-                    variant="caption"
-                    tone="muted"
-                    lines={1}
-                    style={{ flex: 1 }}
-                  >
-                    {head()}
-                  </Label>
-                  <If when={props.messages.length > 1 && !mine()}>
-                    <Label variant="caption" tone="muted">
-                      {`${index() + 1} / ${props.messages.length}`}
-                    </Label>
-                  </If>
-                </View>
+                  {head()}
+                </Label>
                 <View
                   tooltip={
                     <View
@@ -228,38 +173,67 @@ export function HeldMessages(props: {
                         maxWidth: tooltipWidth,
                         paddingHorizontal: space[12],
                         paddingVertical: space[8],
+                        borderRadius: radius.md,
                         backgroundColor: c().ink,
                       }}
                     >
                       <Label variant="small" tone="canvas">
-                        {message().text}
+                        {`${detail()} — ${message().text}`}
                       </Label>
                     </View>
                   }
-                  style={{ paddingHorizontal: space[12], paddingTop: space[2] }}
+                  style={{ flex: 1, minWidth: 0 }}
                 >
-                  <Label lines={2}>{message().text}</Label>
+                  <Label variant="small" lines={1}>
+                    {message().text}
+                  </Label>
                 </View>
-                <View
-                  style={{
-                    ...row,
-                    gap: space[2],
-                    paddingHorizontal: space[2],
-                    paddingTop: space[2],
-                    paddingBottom: props.phone ? space[2] : space[8],
-                  }}
-                >
-                  {action(
-                    uiText("queuePullBack"),
-                    uiText("queuePullBackLabel", { text: message().text }),
-                    () => void take(message(), "pull"),
-                  )}
-                  <View style={{ flex: 1 }} />
-                  {action(
-                    uiText("queueDrop"),
-                    uiText("queueDropLabel", { text: message().text }),
-                    () => void take(message(), "drop"),
-                  )}
+                <If when={props.messages.length > 1 && !mine()}>
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    style={{ flexShrink: 0 }}
+                  >
+                    {`${index() + 1} / ${props.messages.length}`}
+                  </Label>
+                </If>
+                <View style={{ ...row, gap: space[2], flexShrink: 0 }}>
+                  <Button
+                    label={uiText("queuePullBack")}
+                    accessibilityLabel={uiText("queuePullBackLabel", {
+                      text: message().text,
+                    })}
+                    tooltip={uiText("queuePullBackShortcut")}
+                    icon="return"
+                    iconOnly
+                    iconSize={icon.sm}
+                    tone="ghost"
+                    labelTone="muted"
+                    hoverTone="ink"
+                    size={actionSize()}
+                    disabled={!!mine()}
+                    onPress={() => {
+                      if (!mine()) void queue().take(message(), "pull");
+                    }}
+                  />
+                  <Button
+                    label={uiText("queueDrop")}
+                    accessibilityLabel={uiText("queueDropLabel", {
+                      text: message().text,
+                    })}
+                    tooltip={uiText("queueDrop")}
+                    icon="close"
+                    iconOnly
+                    iconSize={icon.sm}
+                    tone="ghost"
+                    labelTone="muted"
+                    hoverTone="ink"
+                    size={actionSize()}
+                    disabled={!!mine()}
+                    onPress={() => {
+                      if (!mine()) void queue().take(message(), "drop");
+                    }}
+                  />
                 </View>
               </View>
             );
@@ -275,9 +249,11 @@ export function HeldMessages(props: {
             };
             // Taken by the host: queued as any other, until its row comes.
             const head = () =>
-              entry().landed
-                ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: names() })}`
-                : `${uiText("sendingQueued")} · ${uiText("sendingWillQueue", { names: names() })}`;
+              props.phone
+                ? uiText(entry().landed ? "queueQueued" : "sendingQueued")
+                : entry().landed
+                  ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: names() })}`
+                  : `${uiText("sendingQueued")} · ${uiText("sendingWillQueue", { names: names() })}`;
             return (
               <View
                 accessibilityLabel={uiText(
@@ -296,29 +272,45 @@ export function HeldMessages(props: {
                 }}
               >
                 <View
-                  style={{ paddingHorizontal: space[12], paddingTop: space[8] }}
-                >
-                  <Label variant="caption" tone="muted" lines={1}>
-                    {head()}
-                  </Label>
-                </View>
-                <View
                   style={{
+                    ...row,
+                    minHeight: rowHeight(),
+                    gap: space[8],
                     paddingHorizontal: space[12],
-                    paddingTop: space[2],
-                    paddingBottom: entry().failure ? space[2] : space[8],
-                    opacity:
-                      entry().failure || entry().landed ? 1 : opacity.muted,
+                    paddingVertical: space[4],
                   }}
                 >
-                  <Label lines={2}>
-                    {[
-                      entry().message.text,
-                      ...entry().message.attachments.map((file) => file.name),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+                  <Icon name="routines" size={icon.sm} tone="muted" />
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    lines={1}
+                    style={{
+                      flexShrink: 1,
+                      maxWidth: props.phone
+                        ? queueHeadMaxWidth.phone
+                        : queueHeadMaxWidth.desktop,
+                    }}
+                  >
+                    {head()}
                   </Label>
+                  <View
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      opacity:
+                        entry().failure || entry().landed ? 1 : opacity.muted,
+                    }}
+                  >
+                    <Label variant="small" lines={1}>
+                      {[
+                        entry().message.text,
+                        ...entry().message.attachments.map((file) => file.name),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Label>
+                  </View>
                 </View>
                 <If when={entry().failure}>
                   <View

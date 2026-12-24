@@ -759,7 +759,7 @@ export function Conversation(props: {
       if (one.type === "text") words.push(one.text ?? "");
       if (Array.isArray(one.content)) one.content.forEach(walk);
     };
-    walk(outbox.value().doc);
+    walk(outbox.doc());
     return /^\/(clear|new)$/i.test(words.join("").trim());
   };
   async function resetContextNow(
@@ -1313,14 +1313,14 @@ export function Conversation(props: {
                   onAccessLost={props.onAccessLost}
                   title={title()}
                   projectNames={
-                    host.state().missing.projects
+                    host.missing("projects")
                       ? undefined
                       : projects()
                           .filter((one) => one.kind !== "agent_home")
                           .map((one) => one.name)
                   }
                   accessible={
-                    !host.state().missing[target()] &&
+                    !host.missing(target()) &&
                     Boolean(summary() || info() || isDraft() || props.access)
                   }
                   onReadDraft={props.onReadDraft}

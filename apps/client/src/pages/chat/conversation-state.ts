@@ -26,6 +26,7 @@ import {
   retryOutgoing,
   discardOutgoing,
 } from "./composer-draft";
+import { chatViewScope, getChatScrollMemory } from "./chat-view-memory";
 import { indexInserts } from "./insert-message";
 import { keptMessages } from "./kept-messages";
 import { deliveries, outgoingRow } from "./outbox";
@@ -103,7 +104,7 @@ export function createConversationState(props: {
   const draftSummary = () => draftRef?.summary;
   const isDraft = () => Boolean(draftRef && !draftRef.accepted);
   const previewingList = () =>
-    !host.state().targets.conversations && Boolean(host.chatCache()?.list());
+    !host.hasTarget("conversations") && Boolean(host.chatCache()?.list());
   const members = () =>
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
@@ -132,11 +133,21 @@ export function createConversationState(props: {
   // A preview is only for drawing. Read receipts, delivery and stopped-reply recovery
   // must wait for the live subscription.
   const cached = () =>
-    props.access?.kind === "snapshot" || host.state().missing[target()]
+    props.access?.kind === "snapshot" || host.missing(target())
       ? undefined
       : host.chatCache()?.read(props.id);
   const shownTimeline = () => timeline() ?? cached()?.timeline;
-  const restore = signal(cached()?.position);
+  const initialMemory =
+    props.access?.kind === "snapshot"
+      ? undefined
+      : getChatScrollMemory(chatViewScope(origin, props.id));
+  const restore = signal(
+    initialMemory
+      ? !initialMemory.atEnd && initialMemory.anchorId
+        ? { id: initialMemory.anchorId, offset: initialMemory.offset ?? 0 }
+        : undefined
+      : cached()?.position,
+  );
   let savedTimeline: TimelineSection | undefined;
   effect(() => {
     const live = timeline();
@@ -203,10 +214,9 @@ export function createConversationState(props: {
       kind: info()?.kind ?? summary()?.kind,
       members: members().length,
       archived: archived(),
-      connected: host.state().status === "open",
-      retry: host.state().ops.length === 0 || host.can("conversations.retry"),
-      reset:
-        host.state().ops.length === 0 || host.can("conversations.resetContext"),
+      connected: host.status() === "open",
+      retry: host.ops().length === 0 || host.can("conversations.retry"),
+      reset: host.ops().length === 0 || host.can("conversations.resetContext"),
       abilities: info()?.abilities,
       direct: Boolean((info() ?? summary())?.directAgentId),
       readOnly: historical(),
@@ -256,10 +266,7 @@ export function createConversationState(props: {
     cleanup(() => {
       closed = true;
       // A queued or in-flight send owns the draft until the host answers.
-      if (
-        !outbox.busy() &&
-        !outbox.value().outgoing.some((one) => !one.failure)
-      )
+      if (!outbox.busy() && !outbox.outgoing().some((one) => !one.failure))
         discard();
     });
     effect(() => {
@@ -280,10 +287,10 @@ export function createConversationState(props: {
       const wt = draftRef.workspaceTask;
       if (
         !wt ||
-        !host.state().missing[target()] ||
+        !host.missing(target()) ||
         restoring ||
         closed ||
-        host.state().status !== "open" ||
+        host.status() !== "open" ||
         hostIdentity(host.address()) !== origin
       )
         return;
@@ -360,7 +367,7 @@ export function createConversationState(props: {
   );
   const onTheWay = computed(() =>
     deliveries({
-      outgoing: outbox.value().outgoing,
+      outgoing: outbox.outgoing(),
       landed: outbox.landed(),
       shown: shownIds(),
     }),
@@ -435,11 +442,11 @@ export function createConversationState(props: {
     const kind = info()?.kind ?? summary()?.kind;
     const memberViews = members();
     if (!kind || !memberViews.length || !outbox.ready()) return;
-    const unplaced = outbox.value().outgoing.filter((item) => !item.waitsFor);
+    const unplaced = outbox.outgoing().filter((item) => !item.waitsFor);
     if (!unplaced.length) return;
     untracked(() =>
       outbox.edit({
-        outgoing: outbox.value().outgoing.map((item) =>
+        outgoing: outbox.outgoing().map((item) =>
           item.waitsFor
             ? item
             : placeOutgoing(item, {
@@ -464,9 +471,9 @@ export function createConversationState(props: {
       : undefined,
     onEdit: capabilities().writable
       ? () => {
-          const message = outbox
-            .value()
-            .outgoing.find((item) => item.id === id);
+          const message = untracked(outbox.outgoing).find(
+            (item) => item.id === id,
+          );
           if (message) outbox.editing.set(message);
         }
       : undefined,
@@ -559,7 +566,7 @@ export function createConversationState(props: {
           !detached() &&
           !restore() &&
           rowFocus()?.conversationId !== id,
-        connected: host.state().status === "open",
+        connected: host.status() === "open",
         seq,
         unread: current?.unread ?? (seq > 0 ? 1 : 0),
         markedSeq,
@@ -592,11 +599,7 @@ export function createConversationState(props: {
     direction: "before" | "after" | "around" = "before",
     id?: string,
   ): Promise<void> {
-    if (
-      !capabilities().history ||
-      !timeline() ||
-      host.state().status !== "open"
-    )
+    if (!capabilities().history || !timeline() || host.status() !== "open")
       return;
     if (direction === "around") generation++;
     else if (paging()) return;
@@ -706,7 +709,7 @@ export function createConversationState(props: {
       page.messages.length >= previewSize ||
       pages >= maxBackfillPages ||
       first.seq === requestedBefore ||
-      host.state().status !== "open"
+      host.status() !== "open"
     )
       return;
     requestedBefore = first.seq;

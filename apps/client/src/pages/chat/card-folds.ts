@@ -1,4 +1,5 @@
-import { signal, Storage } from "nsh";
+import { batch, signal, Storage, untracked, type Signal } from "nsh";
+import { getLru, setLru } from "../../services/bounded-lru";
 import { readStored } from "../../services/stored";
 
 /**
@@ -13,8 +14,19 @@ const key = "yuki.card-folds.v1";
 /** Past a few hundred, the choices kept are ones no reader looks for again. */
 const keep = 500;
 
-const choices = signal<Record<string, 0 | 1>>({});
+/** Persisted fold choices in LRU order (oldest first). */
+const persisted = new Map<string, 0 | 1>();
+/** Per-card fine-grained signals (bounded LRU) so toggling one card never wakes other rows. */
+const cardSignals = new Map<string, Signal<0 | 1 | undefined>>();
 let loaded = false;
+
+function signalFor(id: string): Signal<0 | 1 | undefined> {
+  const existing = getLru(cardSignals, id);
+  if (existing !== undefined) return existing;
+  const created = signal<0 | 1 | undefined>(persisted.get(id));
+  setLru(cardSignals, id, created, keep);
+  return created;
+}
 
 function load() {
   if (loaded) return;
@@ -24,11 +36,30 @@ function load() {
       if (!raw) return;
       const read: unknown = JSON.parse(raw);
       if (typeof read !== "object" || read === null) return;
-      const saved: Record<string, 0 | 1> = {};
-      for (const [id, choice] of Object.entries(read))
-        if (choice === 0 || choice === 1) saved[id] = choice;
+      const merged = new Map<string, 0 | 1>();
+      for (const [id, choice] of Object.entries(read)) {
+        if (choice === 0 || choice === 1) merged.set(id, choice);
+      }
       // A choice made before storage answered is newer than what it held.
-      choices.update((now) => ({ ...saved, ...now }));
+      for (const [id, choice] of persisted) {
+        merged.delete(id);
+        merged.set(id, choice);
+      }
+      while (merged.size > keep) {
+        const oldest = merged.keys().next();
+        if (oldest.done) break;
+        merged.delete(oldest.value);
+      }
+      batch(() => {
+        persisted.clear();
+        for (const [id, choice] of merged) {
+          persisted.set(id, choice);
+          const sig = cardSignals.get(id);
+          if (sig !== undefined && untracked(sig) !== choice) {
+            sig.set(choice);
+          }
+        }
+      });
     })
     .catch(() => {});
 }
@@ -36,17 +67,26 @@ function load() {
 /** Whether the card drawn from row `id` is open: the reader's choice, else `defaultOpen`. */
 export function cardOpen(id: string, defaultOpen: boolean): boolean {
   load();
-  const choice = choices()[id];
+  const choice = signalFor(id)();
   return choice === undefined ? defaultOpen : choice === 1;
 }
 
 /** Remember how the reader left the card drawn from row `id`. */
 export function setCardOpen(id: string, open: boolean): void {
   load();
-  const next = { ...choices() };
-  delete next[id];
-  next[id] = open ? 1 : 0;
-  for (const stale of Object.keys(next).slice(0, -keep)) delete next[stale];
-  choices.set(next);
-  void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
+  const value: 0 | 1 = open ? 1 : 0;
+  batch(() => {
+    setLru(persisted, id, value, keep, (_evicted, evictedId) => {
+      if (evictedId === id) return;
+      const stale = cardSignals.get(evictedId);
+      if (stale !== undefined && untracked(stale) !== undefined) {
+        stale.set(undefined);
+      }
+    });
+    signalFor(id).set(value);
+  });
+  void Storage.setItem(
+    key,
+    JSON.stringify(Object.fromEntries(persisted)),
+  ).catch(() => {});
 }

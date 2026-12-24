@@ -133,9 +133,9 @@ for (const scheme of ["light", "dark"] as const) {
 
 test("global Leader panel shows Tasks and Files without BTW on desktop and phone", async () => {
   const desktop = await show();
-  await desktop.waitFor("label:Tasks");
-  expect(desktop.shows("label:Files")).toBe(true);
-  expect(desktop.shows("label:BTW")).toBe(false);
+  await desktop.waitFor("id:leader-panel-tabs >> label:Tasks");
+  expect(desktop.shows("id:leader-panel-tabs >> label:Files")).toBe(true);
+  expect(desktop.shows("id:leader-panel-tabs >> label:BTW")).toBe(false);
   desktop.dispose();
 
   const phone = await show("", 390);
@@ -168,7 +168,7 @@ test("toolbar and file links share the tab and protect edits across directories"
   await app.press("text:release notes");
   await app.waitFor("label:File contents");
   expect(app.value("label:File contents")).toContain("draft only");
-  await app.press("label:Tasks");
+  await app.press("id:leader-panel-tabs >> label:Tasks");
   await app.press("id:center-tab-main");
   await app.press("text:release notes");
   await app.waitFor("label:File contents");

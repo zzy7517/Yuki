@@ -119,8 +119,12 @@ export function submitKeys(options: {
   );
   enter.capturing = true;
   let onEscape: (() => void) | undefined;
-  const escape = new RichEditorPlugin("escapeKey").captureKeys(["Escape"], () =>
-    onEscape?.(),
+  const escape = new RichEditorPlugin("escapeKey").captureKeys(
+    ["Escape"],
+    () => {
+      if (!handle || handle.session.composing || handle.composing()) return;
+      onEscape?.();
+    },
   );
   return {
     name: "submitKeys",
@@ -150,7 +154,7 @@ export function submitKeys(options: {
       setup(editor) {
         handle = editor;
         effect(() => {
-          onEscape = options.escape?.();
+          onEscape = editor.composing() ? undefined : options.escape?.();
           escape.capturing = !!onEscape;
         });
       },

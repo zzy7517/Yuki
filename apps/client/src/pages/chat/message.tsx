@@ -82,6 +82,7 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { clock, follow, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { PictureModes } from "../../services/picture-mode";
 import { problemReason, problemText } from "../../services/problem-text";
 import { Card, Disclosure, Popover, WarningLine } from "../../ui";
@@ -90,6 +91,11 @@ import { AskCard } from "./ask";
 import { Proposal, Question } from "./approvals";
 import { CaptainReview, reviewItemsOf } from "./captain-review";
 import { cardOpen, setCardOpen } from "./card-folds";
+import {
+  chatViewScope,
+  getProcessFolds,
+  setProcessFold,
+} from "./chat-view-memory";
 import { DeliveryLine } from "./composer-delivery";
 import { replyContent } from "./conversation-policy";
 import { activeReply } from "./member-status";
@@ -1027,12 +1033,31 @@ export function Message(props: {
   const c = colors();
   /** The reply's whole run is open in the run panel. */
   const process = signal(false);
+  const item = () => props.item;
+  const foldScope = () =>
+    chatViewScope(hostIdentity(host.address()), item().conversationId);
   /** Open only the process segments the reader chose to inspect, keyed by segment ordinal so
-   * expanded reading survives the live-to-settled transition at turn end. */
-  const processOpen = signal<Record<number, boolean>>({});
+   * expanded reading survives the live-to-settled transition and conversation switches. */
+  const processOpen = signal<Record<number, boolean>>(
+    untracked(() => {
+      const initial = item();
+      return (
+        getProcessFolds(
+          chatViewScope(hostIdentity(host.address()), initial.conversationId),
+          initial.id,
+        ) ?? {}
+      );
+    }),
+  );
+  function setProcessSegmentOpen(ordinal: number, next: boolean) {
+    processOpen.set({
+      ...processOpen(),
+      [ordinal]: next,
+    });
+    setProcessFold(foldScope(), item().id, ordinal, next);
+  }
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
   const minAnswerHeight = signal(0);
-  const item = () => props.item;
   const detail = createTaskProcess(item);
   let action: ViewRef | undefined;
   let reply: ViewRef | undefined;
@@ -1050,12 +1075,12 @@ export function Message(props: {
     return items.length ? items : undefined;
   };
   const stopping = signal(false);
-  let previousId: string | undefined;
+  let previousId: string | undefined = untracked(() => item().id);
   effect(() => {
     const id = item().id;
     if (id !== previousId) {
       process.set(false);
-      processOpen.set({});
+      processOpen.set(getProcessFolds(foldScope(), id) ?? {});
       minAnswerHeight.set(0);
       stopping.set(false);
     }
@@ -1481,7 +1506,7 @@ export function Message(props: {
     const id =
       typeof named === "string" && named !== "" ? named : item().agentId;
     if (id === null || id === "") return "";
-    const name = host.state().missing.agents
+    const name = host.missing("agents")
       ? id
       : (host.agentDisplay(id)?.name ?? id);
     return uiText("draftFor", { name });
@@ -1590,7 +1615,7 @@ export function Message(props: {
         <Button
           label={uiText("discard")}
           size={control.sm}
-          disabled={host.state().status !== "open"}
+          disabled={host.status() !== "open"}
           busy={busy()}
           onPress={() => void discard()}
         />
@@ -1769,7 +1794,7 @@ export function Message(props: {
               )}
             </If>
           </If>
-          <If when={isTaskCard() && !task() && !!host.state().targets.tasks}>
+          <If when={isTaskCard() && !task() && host.hasTarget("tasks")}>
             <EmptyState
               size="row"
               status="empty"
@@ -1977,12 +2002,7 @@ export function Message(props: {
                     </View>
                   )}
                   isSegmentOpen={(ordinal) => processOpen()[ordinal] ?? false}
-                  onSegmentOpenChange={(ordinal, next) =>
-                    processOpen.set({
-                      ...processOpen(),
-                      [ordinal]: next,
-                    })
-                  }
+                  onSegmentOpenChange={setProcessSegmentOpen}
                   onViewMore={
                     props.readOnly ? undefined : () => process.set(true)
                   }
@@ -2047,10 +2067,7 @@ export function Message(props: {
                   steps={() => segment().steps}
                   open={() => processOpen()[ordinal()] ?? false}
                   onOpenChange={(next) =>
-                    processOpen.set({
-                      ...processOpen(),
-                      [ordinal()]: next,
-                    })
+                    setProcessSegmentOpen(ordinal(), next)
                   }
                   live={() => lastSegmentId() === segment().id}
                   status={liveStatus}

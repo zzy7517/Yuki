@@ -14,7 +14,16 @@ import {
   isBlankDoc,
 } from "@yuki/client-contracts/composer-doc";
 import { WireError } from "@yuki/client-contracts/wire";
-import { cleanup, computed, effect, signal, Storage } from "nsh";
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  lifecycle,
+  signal,
+  Storage,
+  untracked,
+} from "nsh";
 import { showToast } from "../../components/toast";
 import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
@@ -80,6 +89,9 @@ const empty = (): Draft => ({ doc: null, uploads: {}, outgoing: [] });
 
 type Host = ReturnType<typeof useHost>;
 
+/** How long doc-only typing edits wait before persisting to `Storage`. */
+const DRAFT_DEBOUNCE_MS = 300;
+
 /** What one draft needs of another to take over what it kept. */
 interface DraftSource {
   loaded: Promise<void>;
@@ -121,7 +133,31 @@ function createDraft(
   initial?: Draft,
   workspace?: EphemeralDraftRef | ConversationDraftRef,
 ) {
-  const value = signal<Draft>(empty());
+  const pendingAgentId = signal<string | undefined>(undefined);
+  const pendingModel = signal<{ agentId: string; model: string } | undefined>(
+    undefined,
+  );
+  const doc = signal<DocNode | null>(null);
+  const uploadsMap = signal<Record<string, AttachmentView>>({});
+  const sticky = signal<StickyTarget | undefined>(undefined);
+  const outgoing = signal<Outgoing[]>([]);
+  const value = computed<Draft>(() => ({
+    pendingAgentId: pendingAgentId(),
+    pendingModel: pendingModel(),
+    doc: doc(),
+    uploads: uploadsMap(),
+    sticky: sticky(),
+    outgoing: outgoing(),
+  }));
+  const snapshotDraft = (): Draft =>
+    untracked(() => ({
+      pendingAgentId: pendingAgentId(),
+      pendingModel: pendingModel(),
+      doc: doc(),
+      uploads: uploadsMap(),
+      sticky: sticky(),
+      outgoing: outgoing(),
+    }));
   const ready = signal(false);
   /** Messages the host took whose row has not come yet: they stay where they were shown. */
   const landed = signal<Record<string, Landed>>({});
@@ -147,40 +183,54 @@ function createDraft(
   /** Upload states of this session's blocks: uploading, failed, done (the done ones persist). */
   const queue = createUploadQueue({
     onDone: (id, attachment) =>
-      void edit({ uploads: { ...value().uploads, [id]: attachment } }),
+      void edit({
+        uploads: { ...untracked(uploadsMap), [id]: attachment },
+      }),
     onIdle: () => release(),
   });
   const { states, uploading } = queue;
   let users = 0;
   let writes = Promise.resolve();
+  let writeVersion = 0;
+  let dirty = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let failedWrite = false;
   const unused = () =>
     !users &&
+    !dirty &&
+    debounceTimer === undefined &&
     !failedWrite &&
     !busy() &&
     !uploading() &&
     // A failed upload keeps its bytes here for a retry, in this chat, while the app runs.
     (!queue.failed() || (workspace !== undefined && !workspace.accepted)) &&
     ready() &&
-    !value().outgoing.some((item) => !item.failure);
+    !untracked(outgoing).some((item) => !item.failure);
   function release() {
     if (!unused()) return;
     const pending = writes;
     void pending.then(() => {
-      if (unused() && writes === pending && opened.get(key)?.value === value)
+      if (unused() && writes === pending && opened.get(key) === entry)
         opened.delete(key);
     });
   }
   function adopt(saved: Draft) {
-    value.set(saved);
-    states.set(
-      Object.fromEntries(
-        Object.entries(saved.uploads).map(([id, attachment]) => [
-          id,
-          { state: "done", attachment } satisfies UploadState,
-        ]),
-      ),
-    );
+    batch(() => {
+      pendingAgentId.set(saved.pendingAgentId);
+      pendingModel.set(saved.pendingModel);
+      doc.set(saved.doc);
+      uploadsMap.set(saved.uploads);
+      sticky.set(saved.sticky);
+      outgoing.set(saved.outgoing);
+      states.set(
+        Object.fromEntries(
+          Object.entries(saved.uploads).map(([id, attachment]) => [
+            id,
+            { state: "done", attachment } satisfies UploadState,
+          ]),
+        ),
+      );
+    });
   }
   /**
    * What another draft hands this one while it loads (the words kept for a project's main chat
@@ -210,18 +260,19 @@ function createDraft(
             : [],
         });
         if (loading && loading === index && key.startsWith(loading.prefix))
-          loading.entries.set(key, value());
+          loading.entries.set(key, snapshotDraft());
         return;
       }
       // The composer before the editor kept `{ text, prefix, attachments }`: read it once.
       const old = await readStored(legacyKey);
       if (!old) return;
       const saved = JSON.parse(old) as Record<string, unknown>;
-      const { doc, uploads } = legacyDraftToDoc(saved);
+      const { doc: legacyDoc, uploads: legacyUploads } =
+        legacyDraftToDoc(saved);
       adopt({
-        doc,
+        doc: legacyDoc,
         uploads: Object.fromEntries(
-          Object.entries(uploads).flatMap(([id, state]) =>
+          Object.entries(legacyUploads).flatMap(([id, state]) =>
             state.state === "done" ? [[id, state.attachment]] : [],
           ),
         ),
@@ -240,20 +291,22 @@ function createDraft(
       ready.set(true);
       release();
     });
-  function edit(patch: Partial<Draft>) {
-    const next = { ...value(), ...patch };
-    value.set(next);
+  function flush(): Promise<void> {
+    if (debounceTimer !== undefined) {
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
+    }
+    if (!dirty) return writes;
+    dirty = false;
     // Unsent workspace drafts, including failed attempts, live only in this tab.
     if (workspace && !workspace.accepted) return writes;
+    const next = snapshotDraft();
+    const version = writeVersion;
     // Coalesce queued keystrokes while preserving the order of writes on native storage.
     writes = writes
       .then(async () => {
-        if (value() !== next) return;
-        const blank =
-          !next.doc ||
-          !JSON.stringify(next.doc).match(
-            /"(text|attachment|pasteBlock|mention)"/,
-          );
+        if (writeVersion !== version) return;
+        const blank = !next.doc || isBlankDoc(next.doc);
         if (
           !blank ||
           Object.keys(next.uploads).length ||
@@ -273,8 +326,39 @@ function createDraft(
       })
       .catch(() => {
         failedWrite = true;
-      });
+      })
+      .finally(() => release());
     return writes;
+  }
+  function edit(patch: Partial<Draft>) {
+    batch(() => {
+      if ("pendingAgentId" in patch) pendingAgentId.set(patch.pendingAgentId);
+      if ("pendingModel" in patch) pendingModel.set(patch.pendingModel);
+      if ("doc" in patch) doc.set(patch.doc ?? null);
+      if ("uploads" in patch) uploadsMap.set(patch.uploads ?? {});
+      if ("sticky" in patch) sticky.set(patch.sticky);
+      if ("outgoing" in patch) outgoing.set(patch.outgoing ?? []);
+    });
+    // Unsent workspace drafts, including failed attempts, live only in this tab.
+    if (workspace && !workspace.accepted) return writes;
+    writeVersion++;
+    dirty = true;
+    const docOnly =
+      "doc" in patch &&
+      !("outgoing" in patch) &&
+      !("uploads" in patch) &&
+      !("sticky" in patch) &&
+      !("pendingAgentId" in patch) &&
+      !("pendingModel" in patch);
+    if (docOnly) {
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        void flush();
+      }, DRAFT_DEBOUNCE_MS);
+      return writes;
+    }
+    return flush();
   }
   /** The attachment plugin's view of this draft's uploads, for one host and chat. */
   function uploads(host: Host, conversationId: string): Uploads {
@@ -283,6 +367,12 @@ function createDraft(
   const entry = {
     workspace,
     value,
+    doc,
+    outgoing,
+    sticky,
+    pendingAgentId,
+    pendingModel,
+    uploaded: uploadsMap,
     landed,
     editing,
     retracting,
@@ -296,17 +386,21 @@ function createDraft(
     states,
     uploads,
     release,
-    flushed: () => writes,
+    flush,
+    flushed: () => flush(),
     safeToRestart: () => {
-      const { doc, outgoing } = value();
+      const currentDoc = untracked(doc);
+      const currentOutgoing = untracked(outgoing);
       if (
         workspace &&
         !workspace.accepted &&
-        ((doc && !isBlankDoc(doc)) || outgoing.length)
+        ((currentDoc && !isBlankDoc(currentDoc)) || currentOutgoing.length)
       )
         return false;
       return (
         !failedWrite &&
+        !dirty &&
+        debounceTimer === undefined &&
         ready() &&
         !busy() &&
         !uploading() &&
@@ -321,6 +415,7 @@ function createDraft(
       users++;
       cleanup(() => {
         users--;
+        void flush();
         release();
       });
     },
@@ -337,7 +432,7 @@ function createDraft(
     remember: queue.remember,
     /** Takes back uploads the sent message did not carry (blocks taken out before sending). */
     forget(host: Host, conversationId: string, kept: readonly string[]) {
-      const left = Object.keys(value().uploads).filter(
+      const left = Object.keys(untracked(uploadsMap)).filter(
         (id) => !kept.includes(id),
       );
       queue.clear(host, conversationUploads(host, conversationId), left);
@@ -352,8 +447,8 @@ function createDraft(
     takeFrom(other: DraftSource) {
       const move = () =>
         other.loaded.then(() => {
-          const mine = value();
-          const theirs = other.value();
+          const mine = snapshotDraft();
+          const theirs = untracked(other.value);
           const failed = theirs.outgoing.filter((item) => item.failure);
           const words =
             theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
@@ -494,13 +589,12 @@ export async function drainOutbox(
   /** Told each message the host took: where the main chat it made now is. */
   onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
 ) {
-  const { busy, edit, ready } = store;
-  const outgoing = () => store.value().outgoing;
+  const { busy, edit, ready, outgoing } = store;
   if (
     !ready() ||
     busy() ||
     hostIdentity(host.address()) !== origin ||
-    host.state().status !== "open" ||
+    host.status() !== "open" ||
     !outgoing().some((item) => !item.failure)
   )
     return;
@@ -579,7 +673,7 @@ export async function drainOutbox(
   try {
     while (
       hostIdentity(host.address()) === origin &&
-      host.state().status === "open"
+      host.status() === "open"
     ) {
       const next = outgoing().find((item) => !item.failure);
       if (!next) break;
@@ -621,16 +715,17 @@ export function discardOutgoing(
   conversationId: string,
   id: string,
 ) {
-  const draft = store.value();
-  const message = draft.outgoing.find((item) => item.id === id);
+  const currentOutgoing = untracked(store.outgoing);
+  const currentUploads = untracked(store.uploaded);
+  const message = currentOutgoing.find((item) => item.id === id);
   if (!message?.failure) return;
-  const remaining = draft.outgoing.filter((item) => item.id !== id);
+  const remaining = currentOutgoing.filter((item) => item.id !== id);
   store.edit({ outgoing: remaining });
   const origin = hostIdentity(host.address());
   const uploads = conversationUploads(host, conversationId);
   for (const file of message.attachments) {
     if (
-      draft.uploads[file.id] ||
+      currentUploads[file.id] ||
       remaining.some((entry) =>
         entry.attachments.some((other) => other.id === file.id),
       )
@@ -652,19 +747,25 @@ export function retryOutgoing(
   onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
 ) {
   store.edit({
-    outgoing: store
-      .value()
-      .outgoing.map((item) =>
-        item.id === id ? { ...item, failure: undefined } : item,
-      ),
+    outgoing: untracked(store.outgoing).map((item) =>
+      item.id === id ? { ...item, failure: undefined } : item,
+    ),
   });
   void drainOutbox(store, host, origin, conversationId, onSent);
 }
 
 // A queued send belongs to its conversation even when another chat is on screen.
 export function resumeComposerOutbox(host: Host) {
+  let wasActive = untracked(lifecycle) === "active";
+  effect(() => {
+    const active = lifecycle() === "active";
+    if (!active && wasActive) {
+      for (const draft of opened.values()) void draft.flush();
+    }
+    wasActive = active;
+  });
   const connected = computed(() =>
-    host.state().status === "open" ? hostIdentity(host.address()) : undefined,
+    host.status() === "open" ? hostIdentity(host.address()) : undefined,
   );
   effect(() => {
     const origin = connected();

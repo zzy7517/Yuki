@@ -3,7 +3,7 @@ import type {
   MemberView,
   MessageView,
 } from "@yuki/client-contracts";
-import type { JSX, ListRef, ViewRef } from "nsh";
+import type { JSX, KeyEvent, ListRef, ViewRef } from "nsh";
 import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
@@ -36,37 +36,54 @@ import {
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { faceColor } from "../../components/face-color";
+import { fadeIn, hoverFade, motion, passing } from "../../components/motion";
 import { settled, shownWhile } from "../../components/pending";
 import { animateFollow, wheelScroll } from "../../components/scroll-follow";
 import { Spinner } from "../../components/spinner";
+import { StatusDot } from "../../components/status-dot";
 import {
   avatar,
+  border,
   control,
   icon,
   opacity,
+  radius,
+  shadow,
   space,
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { rowFocus } from "../../services/inbox-trail";
 import { useLoadState } from "../../services/load-status";
+import { chatViewScope, setChatScrollMemory } from "./chat-view-memory";
 import { taskReplyStart } from "./insert-message";
 import { Message, SenderIdentity } from "./message";
 import { messageTime } from "./message-time";
 import { questionRowIndex } from "./question-row";
 import { createQuoteSelection, QuoteSelectionOverlay } from "./quote-selection";
 import { ReasoningPanel } from "./reasoning-panel";
+import {
+  BOTTOM_SLACK_PX,
+  createStickToBottom,
+  TAP_FOLD_WINDOW_MS,
+  type ScrollAction,
+} from "./stick-to-bottom";
 import { isSystemNotice, SystemNotice } from "./system-notice";
 import { TaskDraftDetail } from "./task-draft-detail";
 
-/** A reply can be visible enough to read without the reader wanting to follow it.
- * Allow about three lines for read receipts, only rounding slack for auto-scroll. */
-const readThreshold = 64;
-const followThreshold = 2;
-/** How long a press inside the list holds that follow off: past the frame its growth is laid out
- * in, a few times over. */
-const followHold = 150;
+const SCROLL_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+]);
+
+/** Keep native prepend anchoring without enabling competing native bottom-autoscroll. */
+const ANCHOR_PREPENDS = {} as const;
 
 export function ConversationTimeline(props: {
   globalLeader?: boolean;
@@ -172,62 +189,75 @@ export function ConversationTimeline(props: {
       : props.members.length === 1
         ? props.members[0]?.agentId
         : undefined;
-  // How far the reader is from the end of the list, and how tall the list is, by the last scroll
-  // event. The way back to the end is offered once the end is more than a screen away (§12).
-  const fromEnd = signal(0);
-  const viewport = signal(0);
-  const farFromEnd = () => fromEnd() > viewport();
-  // A press inside the list, by pointer or by the keyboard, may open a fold there, growing the
-  // content where the reader is: the list must not follow that growth, or the pressed row would
-  // scroll up out of view (§12: a click does not move the page). Follow is held off from the
-  // touch or the key until that growth is laid out; a reply that grows on its own is neither, and
-  // is followed.
-  // Whether the reader wants to stay at the end of the timeline: starts true (initialScrollAtEnd)
-  // unless restoring an earlier position, set true when sending a message or returning to the
-  // latest, and cleared when the reader scrolls up or jumps to an earlier row. Keeping this intent
-  // alongside List's `autoscrollToBottomThreshold` lets a send/jump animation retarget across
-  // newly arriving reply rows and lets streaming updates resume following after a click-hold
-  // without breaking DESIGN §12 ("a click does not move the page").
-  let wantEnd = !untracked(() => props.restore);
-  let chasingEnd = false;
-  let recoverEnd = false;
-  let lastContentHeight = 0;
-  let followOffset: number | undefined;
-  const following = signal(true);
-  let followTimer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(followTimer));
-  const holdFollow = () => {
-    following.set(false);
-    if (wantEnd) recoverEnd = true;
-    clearTimeout(followTimer);
-    followTimer = setTimeout(() => following.set(true), followHold);
+  // Single-source Stick-to-Bottom state machine: edge-triggered signals only update when
+  // boolean state crosses a boundary, never on every scrolled pixel.
+  const sticking = signal(!untracked(() => props.restore));
+  const farFromEnd = signal(false);
+  const unseenActivity = signal(false);
+  const locatingSignal = signal<string | undefined>(undefined);
+  const tapHolding = signal(false);
+  let tapHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(tapHoldTimer));
+  const holdTapFollow = () => {
+    scroller.markTapInTimeline();
+    tapHolding.set(true);
+    clearTimeout(tapHoldTimer);
+    tapHoldTimer = setTimeout(() => tapHolding.set(false), TAP_FOLD_WINDOW_MS);
+  };
+  const scroller = createStickToBottom({
+    initialSticking: untracked(sticking),
+    callbacks: {
+      onStickingChange: (next) => {
+        sticking.set(next);
+        if (next) unseenActivity.set(false);
+      },
+      onNearEndChange: (near) => props.onAtEnd?.(near),
+      onFarFromEndChange: (far) => farFromEnd.set(far),
+    },
+  });
+  const runScrollAction = (action: ScrollAction) => {
+    if (action.type !== "scrollToEnd") return;
+    transcriptList?.scrollToEnd({ animated: action.animated });
   };
   const stopFollowingEnd = () => {
-    wantEnd = false;
-    chasingEnd = false;
-    recoverEnd = false;
+    scroller.detachForNavigation();
   };
-  const canFollowEnd = () =>
-    wantEnd &&
-    untracked(following) &&
-    !props.detached &&
-    !locating &&
-    !props.restore &&
-    rowFocus()?.conversationId !== chatId();
   const jumpToEnd = (animated: boolean) => {
-    clearTimeout(followTimer);
-    following.set(true);
-    wantEnd = true;
-    const smooth = animated && untracked(fromEnd) > followThreshold;
-    chasingEnd = smooth;
-    recoverEnd = false;
-    transcriptList?.scrollToEnd({ animated: smooth });
+    const smooth =
+      animated && scroller.snapshot().distanceFromEnd > BOTTOM_SLACK_PX;
+    runScrollAction(scroller.requestStickToBottom({ animated: smooth }));
   };
-  // Captain's proposal outcome is context for Captain's next turn; the proposal card
-  // already shows how it ended, so the timeline skips it (matching apps/web/src/lib/timeline.ts).
   const rows = computed(() =>
     props.rows.filter((message) => !isCaptainOutcome(message)),
   );
+  // Track tail message mutations while detached from bottom so the pill surfaces on new output
+  // without reacting to older rows prepended at index 0.
+  const tailSignature = computed(() => {
+    const list = rows();
+    const last = list.at(-1);
+    const pending = props.pendingTaskRun?.runId ?? "";
+    if (!last) return `empty:${pending}`;
+    const textLen = (last.text ?? "").length;
+    const thinkingLen = (last.thinking ?? "").length;
+    return `${last.id}:${last.revision}:${textLen}:${thinkingLen}:${last.status}:${pending}`;
+  });
+  let seenTail = untracked(tailSignature);
+  effect(() => {
+    const nextTail = tailSignature();
+    if (sticking() || locatingSignal() || props.restore) {
+      seenTail = nextTail;
+      if (untracked(unseenActivity)) unseenActivity.set(false);
+      return;
+    }
+    if (nextTail !== seenTail) {
+      const wasEmpty = seenTail.startsWith("empty:");
+      seenTail = nextTail;
+      if (!wasEmpty) unseenActivity.set(true);
+    }
+  });
+  effect(() => {
+    scroller.setDetached(Boolean(props.detached));
+  });
   const sameFailures = computed(() => sameFailureAsNext(rows()));
   const taskContext = computed((): TaskRoleContext | undefined => {
     if (props.readOnly) return undefined;
@@ -284,29 +314,16 @@ export function ConversationTimeline(props: {
     }
   });
   let shownSending: string | undefined;
-  let sendingTimer: ReturnType<typeof setTimeout> | undefined;
-  let latestTimer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => {
-    clearTimeout(sendingTimer);
-    clearTimeout(latestTimer);
-  });
   effect(() => {
     const id = props.sendingId;
     if (!id || id === shownSending) return;
     shownSending = id;
-    clearTimeout(followTimer);
-    following.set(true);
-    wantEnd = true;
     const smooth =
-      animateFollow(reduceMotion()) && untracked(fromEnd) > followThreshold;
-    chasingEnd = smooth;
-    recoverEnd = !smooth && untracked(fromEnd) > followThreshold;
-    // After the row is laid out.
-    clearTimeout(sendingTimer);
-    sendingTimer = setTimeout(() => {
-      if (disposed || !wantEnd) return;
-      transcriptList?.scrollToEnd({ animated: smooth });
-    }, 0);
+      animateFollow(reduceMotion()) &&
+      scroller.snapshot().distanceFromEnd > BOTTOM_SLACK_PX;
+    // Arm the state machine so both an immediate jump and the arriving row's
+    // `onContentSizeChange` land at the bottom without a `setTimeout(..., 0)` race.
+    runScrollAction(scroller.requestStickToBottom({ animated: smooth }));
   });
   let timelineFocus: ViewRef | undefined;
   let pendingFocus: string | undefined;
@@ -314,7 +331,7 @@ export function ConversationTimeline(props: {
   let focusTimer: ReturnType<typeof setTimeout>;
   cleanup(() => clearTimeout(focusTimer));
   // F6 moves the keyboard here (DESIGN §12): the region takes the focus, and with
-  // focus in it the reader's place stays put.
+  // it any focus inside a message row counts as the timeline holding focus.
   const holdsFocus = signal(false);
   useFocusArea({
     id: "timeline",
@@ -398,16 +415,23 @@ export function ConversationTimeline(props: {
     clearTimeout(measureTimer);
     measurement++;
   });
+  effect(() => {
+    scroller.setSuppressed(
+      Boolean(
+        locatingSignal() ||
+          props.restore ||
+          rowFocus()?.conversationId === chatId(),
+      ),
+    );
+  });
   let observedTarget = untracked(() => props.target);
   effect(() => {
     const next = props.target;
     if (next === observedTarget) return;
     observedTarget = next;
-    wantEnd = !untracked(() => props.restore);
-    chasingEnd = false;
-    recoverEnd = false;
-    lastContentHeight = 0;
-    followOffset = undefined;
+    unseenActivity.set(false);
+    seenTail = untracked(tailSignature);
+    scroller.reset(!untracked(() => props.restore));
   });
   // A saved position may be outside the live window. Fetch just the page around the row.
   // An explicit inbox jump wins over the place where the conversation was left.
@@ -419,14 +443,16 @@ export function ConversationTimeline(props: {
     if (!id || locating === id || !loaded() || props.live === false) return;
     const target = props.target;
     locating = id;
+    locatingSignal.set(id);
     untracked(async () => {
       const resolveRowId = (targetId: string) =>
         props.foldedTo?.get(targetId) ?? targetId;
       if (!rows().some((row) => row.id === resolveRowId(id)))
         await props.locate?.(id);
-      setTimeout(() => {
+      queueMicrotask(() => {
         if (disposed || target !== props.target || locating !== id) return;
         locating = undefined;
+        locatingSignal.set(undefined);
         const resolved = resolveRowId(id);
         const index = rows().findIndex((row) => row.id === resolved);
         if (index >= 0) {
@@ -441,35 +467,55 @@ export function ConversationTimeline(props: {
           });
         }
         if (index < 0 && position) {
+          scroller.reset(true);
           const chat = chatId();
-          if (chat) host.chatCache()?.rememberPosition(chat, undefined);
+          if (chat) {
+            setChatScrollMemory(
+              chatViewScope(hostIdentity(host.address()), chat),
+              { atEnd: true },
+            );
+            host.chatCache()?.rememberPosition(chat, undefined);
+          }
         }
         props.onRestored?.();
         if (jump && rowFocus() === jump) rowFocus.set(null);
-      }, 0);
+      });
     });
   });
+
+  function captureAndStorePosition(id: string, turn: number) {
+    const cache = host.chatCache();
+    const scope = chatViewScope(hostIdentity(host.address()), id);
+    const currentRows = rows();
+    void transcriptList?.measureScrollPosition().then((position) => {
+      if (!position || turn !== measurement || disposed) return;
+      const topRow = currentRows[position.index];
+      if (!topRow) return;
+      setChatScrollMemory(scope, {
+        atEnd: false,
+        anchorId: topRow.id,
+        offset: position.offset,
+      });
+      cache?.rememberPosition(id, { id: topRow.id, offset: position.offset });
+    });
+  }
 
   function rememberPosition(atEnd: boolean) {
     if (props.readOnly) return;
     const id = chatId();
     const cache = host.chatCache();
-    if (!cache || !id || !props.live || locating || props.restore) return;
+    if (!id || !props.live || locating || props.restore) return;
+    const scope = chatViewScope(hostIdentity(host.address()), id);
     clearTimeout(measureTimer);
     const turn = ++measurement;
     if (atEnd && !props.detached) {
-      if (cache.read(id)?.position) cache.rememberPosition(id, undefined);
+      setChatScrollMemory(scope, { atEnd: true });
+      if (cache?.read(id)?.position) cache.rememberPosition(id, undefined);
       return;
     }
     // Measure once scrolling settles, not on every native scroll event.
     measureTimer = setTimeout(() => {
-      const currentRows = rows();
-      void transcriptList?.measureScrollPosition().then((position) => {
-        if (!position || turn !== measurement || disposed) return;
-        const top = currentRows[position.index];
-        if (top)
-          cache.rememberPosition(id, { id: top.id, offset: position.offset });
-      });
+      captureAndStorePosition(id, turn);
     }, 80);
   }
 
@@ -517,7 +563,7 @@ export function ConversationTimeline(props: {
       !props.live
     )
       return;
-    const threshold = Math.min(300, viewport() / 2);
+    const threshold = Math.min(300, scroller.snapshot().viewportHeight / 2);
     if (props.hasOlder && offset <= threshold && offset < previous)
       void pageOlder();
     else if (props.detached && distance <= threshold && offset > previous)
@@ -534,6 +580,22 @@ export function ConversationTimeline(props: {
     };
   }
   const pagingShown = shownWhile(() => props.paging);
+  const showBackToBottom = () =>
+    Boolean(props.detached) ||
+    farFromEnd() ||
+    (!sticking() && unseenActivity());
+  const pillMotion = passing();
+  let wasPillShown = false;
+  effect(() => {
+    const shown = showBackToBottom();
+    if (shown && !wasPillShown) {
+      void pillMotion.play(fadeIn("below", motion.badge));
+    }
+    wasPillShown = shown;
+  });
+  function handleKeyDown(event: KeyEvent) {
+    if (!SCROLL_KEYS.has(event.key)) holdTapFollow();
+  }
   return (
     <If
       when={loaded() && !props.noCachedMessages}
@@ -587,9 +649,9 @@ export function ConversationTimeline(props: {
         }}
         onFocusIn={() => holdsFocus.set(true)}
         onFocusOut={() => holdsFocus.set(false)}
-        onTouchStartCapture={holdFollow}
-        onTouchEndCapture={holdFollow}
-        onKeyDown={holdFollow}
+        onTouchStartCapture={holdTapFollow}
+        onTouchEndCapture={holdTapFollow}
+        onKeyDown={handleKeyDown}
         style={{ ...grow, position: "relative" }}
       >
         <List
@@ -600,66 +662,40 @@ export function ConversationTimeline(props: {
           each={rows()}
           keyExtractor={(message) => message.id}
           initialScrollAtEnd
-          // At the end the list stays there as a reply grows or the composer does; higher up the
-          // reader keeps what they are on, and older rows arriving above never move it (§12).
           maintainVisibleContentPosition={
-            following()
-              ? { autoscrollToBottomThreshold: followThreshold }
-              : undefined
+            tapHolding()
+              ? undefined
+              : sticking()
+                ? { autoscrollToBottomThreshold: BOTTOM_SLACK_PX }
+                : ANCHOR_PREPENDS
           }
           // design-value: a virtual list's first guess at a row's height, not a drawn size
           estimatedItemSize={134}
           scrollEventThrottle={onWindows ? 16 : undefined}
+          onLayout={({ bounds }) => {
+            runScrollAction(scroller.onLayout(bounds.size.height));
+          }}
           onScroll={(event) => {
             // The button was placed against the selection where it was.
             quoteSelection.dismiss();
-            const distance =
-              event.contentSize.height - event.size.height - event.offset.y;
-            fromEnd.set(distance);
-            props.onAtEnd?.(
-              distance <= readThreshold && !props.detached && !locating,
-            );
-            viewport.set(event.size.height);
-            const previousOffset = followOffset;
-            followOffset = event.offset.y;
-            if (distance <= followThreshold && !props.detached && !locating) {
-              wantEnd = true;
-              chasingEnd = false;
-              recoverEnd = false;
-            } else if (
-              previousOffset !== undefined
-                ? event.offset.y < previousOffset - 0.5
-                : !chasingEnd && untracked(following)
-            ) {
-              stopFollowingEnd();
-            } else if (wantEnd) {
-              recoverEnd = true;
-            }
+            const { distance } = scroller.onScroll({
+              scrollTop: event.offset.y,
+              contentHeight: event.contentSize.height,
+              viewportHeight: event.size.height,
+            });
             captureAnchor?.();
-            rememberPosition(distance <= followThreshold);
+            rememberPosition(distance <= BOTTOM_SLACK_PX);
             pageNearEdge(event.offset.y, distance);
             if (onWindows) glide.onScroll(event);
           }}
           onContentSizeChange={({ size }) => {
-            const grew = size.height > lastContentHeight;
-            lastContentHeight = size.height;
-            if (!grew || !canFollowEnd()) return;
-            if (!chasingEnd && !recoverEnd) return;
-            if (!chasingEnd) recoverEnd = false;
-            transcriptList?.scrollToEnd({
-              animated: chasingEnd ? animateFollow(reduceMotion()) : false,
-            });
+            runScrollAction(scroller.onContentSizeChange(size.height));
           }}
           onScrollEnd={() => {
-            if (!chasingEnd) return;
-            chasingEnd = false;
-            if (canFollowEnd() && untracked(fromEnd) > followThreshold) {
-              recoverEnd = false;
-              transcriptList?.scrollToEnd({ animated: false });
-            }
+            runScrollAction(scroller.onScrollEnd());
           }}
           onViewableItemsChange={({ viewableItems }) => {
-            firstVisibleId.set(viewableItems[0]?.item.id);
+            if (props.rail) firstVisibleId.set(viewableItems[0]?.item.id);
             props.onVisibleRows?.(
               new Set(viewableItems.map((token) => token.item.id)),
             );
@@ -782,7 +818,7 @@ export function ConversationTimeline(props: {
                   progress={props.processProgress?.get(message().id) ?? []}
                   taskContext={taskContext()}
                   canInsert={
-                    host.state().status === "open" &&
+                    host.status() === "open" &&
                     props.writable !== false &&
                     props.recipients.has(message().id)
                   }
@@ -826,41 +862,64 @@ export function ConversationTimeline(props: {
             return onWindows ? <View onWheel={glide.onWheel}>{row}</View> : row;
           }}
         </List>
-        {/* The way back to the end (§12), once the end is more than a screen away: over the list's
-            bottom right, clear of the rail when there is one. */}
-        <If when={props.detached || farFromEnd()}>
+        {/* Restrained Tone UI floating capsule above the composer when scrolled up past a
+            screen, detached in history, or receiving unseen streaming/new output while detached. */}
+        <If when={showBackToBottom()}>
           <View
             style={{
               position: "absolute",
-              right: props.rail ? space[64] : space[16],
+              left: 0,
+              right: props.rail ? space[64] : 0,
               bottom: space[12],
+              alignItems: "center",
+              pointerEvents: "box-none",
             }}
           >
-            <Button
-              label={uiText("backToLatest")}
-              icon="down"
-              iconOnly
-              tone="plain"
-              size={phone() ? control.touch : control.lg}
-              tooltip={uiText("backToLatest")}
+            <View
+              testID="back-to-bottom-pill"
+              role="button"
+              accessibilityLabel={uiText("backToLatest")}
+              hoverStyle={{
+                borderColor: c().strong,
+                backgroundColor: c().surface,
+              }}
+              focusVisibleStyle={focusRing(c())}
               onPress={() => {
                 if (props.detached) {
-                  clearTimeout(followTimer);
-                  following.set(true);
-                  wantEnd = true;
-                  chasingEnd = false;
-                  recoverEnd = false;
+                  scroller.requestStickToBottom({
+                    animated: false,
+                    deferToLayout: true,
+                  });
                   props.onLatest?.();
                   props.onAtEnd?.(true);
                   rememberPosition(true);
-                  clearTimeout(latestTimer);
-                  latestTimer = setTimeout(() => {
-                    if (!disposed && wantEnd)
-                      transcriptList?.scrollToEnd({ animated: false });
-                  }, 0);
-                } else jumpToEnd(animateFollow(reduceMotion()));
+                } else {
+                  jumpToEnd(animateFollow(reduceMotion()));
+                }
               }}
-            />
+              style={{
+                ...row,
+                height: phone() ? control.touch : control.lg,
+                paddingHorizontal: space[12],
+                gap: space[8],
+                borderRadius: radius.pill,
+                borderWidth: border.hair,
+                borderColor: c().border,
+                backgroundColor: c().canvas,
+                boxShadow: shadow().float,
+                cursor: "pointer",
+                ...hoverFade(),
+                ...pillMotion.style(),
+              }}
+            >
+              <If when={unseenActivity()}>
+                <StatusDot color={c().blue} />
+              </If>
+              <Icon name="down" size={icon.sm} tone="mutedInk" />
+              <Label variant="small" weight={weight.medium} tone="ink">
+                {uiText("backToLatest")}
+              </Label>
+            </View>
           </View>
         </If>
         <QuoteSelectionOverlay controller={quoteSelection} />
@@ -961,8 +1020,8 @@ function PendingTaskRunRow(props: {
   const status = () =>
     props.run().status === "starting" ? uiText("starting") : uiText("queued");
   const supportsInterrupt = () =>
-    host.state().ops.length === 0 || host.can("tasks.interrupt");
-  const canStop = () => host.state().status === "open" && supportsInterrupt();
+    host.ops().length === 0 || host.can("tasks.interrupt");
+  const canStop = () => host.status() === "open" && supportsInterrupt();
   function stopRun() {
     if (stopping() || !canStop()) return;
     const { taskId, runId } = props.run();

@@ -981,9 +981,9 @@ export function Workspace(props: {
   effect(() => {
     if (
       !checkedSetup &&
-      host.state().targets.conversations &&
-      host.state().targets.agents &&
-      host.state().status === "open"
+      host.hasTarget("conversations") &&
+      host.hasTarget("agents") &&
+      host.status() === "open"
     ) {
       checkedSetup = true;
       // A phone opens home once. Back must still reveal the list.
@@ -1016,10 +1016,10 @@ export function Workspace(props: {
      */
     const pending = projectChat();
     const from = hostIdentity(host.address());
-    if (from && host.state().targets.conversations) {
+    if (from && host.hasTarget("conversations")) {
       for (const item of all) clearAcceptedConversationDraft(from, item.id);
     }
-    if (host.state().targets.projects && host.state().targets.conversations) {
+    if (host.hasTarget("projects") && host.hasTarget("conversations")) {
       for (const project of host.projects()) {
         const made = mainChatIdOf(project, all);
         if (!made || !from || handed.has(made)) continue;
@@ -1027,7 +1027,7 @@ export function Workspace(props: {
         void handDraft(from, pendingMainChat(project.id), made);
       }
     }
-    if (pending && host.state().targets.projects) {
+    if (pending && host.hasTarget("projects")) {
       // An old entry address resolves to the chat it stood for; a project that has none, or is
       // gone or put away, leaves the chat column empty instead.
       const project = host.projects().find((entry) => entry.id === pending);
@@ -1044,7 +1044,7 @@ export function Workspace(props: {
     }
     if (
       conversation() &&
-      host.state().targets.conversations &&
+      host.hasTarget("conversations") &&
       !all.some((item) => item.id === conversation()) &&
       !isKnownConversationDraft(from, conversation()) &&
       // Archived summaries are only subscribed while the archive is expanded.
@@ -1058,7 +1058,7 @@ export function Workspace(props: {
             (item) =>
               item.kind === "group" &&
               !item.archived &&
-              !host.state().missing[`conversations.${item.id}`],
+              !host.missing(`conversations.${item.id}`),
           );
       conversation.set(next?.id ?? "");
       if (phone()) showConversation(false);
@@ -1069,12 +1069,12 @@ export function Workspace(props: {
       // Stay on the requested chat or project if creation finishes after navigation.
       const id = globalLeader()?.conversationId;
       if (id && all.some((item) => item.id === id)) conversation.set(id);
-    } else if (!phone() && host.state().targets.conversations) {
+    } else if (!phone() && host.hasTarget("conversations")) {
       const first = all.find(
         (item) =>
           item.kind === "group" &&
           !item.archived &&
-          !host.state().missing[`conversations.${item.id}`],
+          !host.missing(`conversations.${item.id}`),
       );
       if (first) conversation.set(first.id);
     }

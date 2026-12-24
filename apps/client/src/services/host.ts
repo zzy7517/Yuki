@@ -31,6 +31,7 @@ import {
   appInfo,
   batch,
   cleanup,
+  computed,
   context,
   effect,
   lifecycle,
@@ -38,6 +39,7 @@ import {
   signal,
   untracked,
   UrlScheme,
+  type Signal,
 } from "nsh";
 import { connect } from "websocket";
 import { reflow } from "../components/motion";
@@ -319,13 +321,104 @@ export interface HostOptions {
   openSocket?: (address: HostAddress, events: WireSocketEvents) => WireSocket;
 }
 
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 export function createHost(options: HostOptions = {}) {
   const open = options.openSocket;
   let cache: ReturnType<typeof createChatCache> | undefined;
   cleanup(() => {
     void cache?.flush();
   });
-  const state = signal<WireState>(initialWireState());
+  const initial = initialWireState();
+  const rawState = signal<WireState>(initial);
+  const statusSignal = signal<WireState["status"]>(initial.status);
+  const opsSignal = signal<string[]>(initial.ops);
+  const opsSet = computed(() => new Set(opsSignal()));
+  const sectionSignals = new Map<string, Map<string, Signal<unknown>>>();
+  const missingSignals = new Map<string, Signal<boolean>>();
+  const presenceSignals = new Map<string, Signal<boolean>>();
+
+  function sectionSignal(target: string, key: string): Signal<unknown> {
+    let sections = sectionSignals.get(target);
+    if (sections === undefined) {
+      sections = new Map();
+      sectionSignals.set(target, sections);
+    }
+    let sig = sections.get(key);
+    if (sig === undefined) {
+      sig = signal<unknown>(untracked(rawState).targets[target]?.sections[key]);
+      sections.set(key, sig);
+    }
+    return sig;
+  }
+
+  function missingSignal(target: string): Signal<boolean> {
+    let sig = missingSignals.get(target);
+    if (sig === undefined) {
+      sig = signal<boolean>(Boolean(untracked(rawState).missing[target]));
+      missingSignals.set(target, sig);
+    }
+    return sig;
+  }
+
+  function presenceSignal(target: string): Signal<boolean> {
+    let sig = presenceSignals.get(target);
+    if (sig === undefined) {
+      sig = signal<boolean>(target in untracked(rawState).targets);
+      presenceSignals.set(target, sig);
+    }
+    return sig;
+  }
+
+  function commitState(next: WireState): void {
+    const previous = untracked(rawState);
+    if (previous === next) return;
+    batch(() => {
+      rawState.set(next);
+      if (previous.status !== next.status) statusSignal.set(next.status);
+      if (
+        previous.ops !== next.ops &&
+        !sameStringArray(previous.ops, next.ops)
+      ) {
+        opsSignal.set(next.ops);
+      }
+      if (previous.missing !== next.missing) {
+        for (const [target, sig] of missingSignals) {
+          const was = Boolean(previous.missing[target]);
+          const now = Boolean(next.missing[target]);
+          if (was !== now) sig.set(now);
+        }
+      }
+      if (previous.targets !== next.targets) {
+        for (const [target, sig] of presenceSignals) {
+          const was = target in previous.targets;
+          const now = target in next.targets;
+          if (was !== now) sig.set(now);
+        }
+        for (const [target, sections] of sectionSignals) {
+          const prevTarget = previous.targets[target];
+          const nextTarget = next.targets[target];
+          if (prevTarget === nextTarget) continue;
+          for (const [key, sig] of sections) {
+            const nextValue = nextTarget?.sections[key];
+            if (!Object.is(untracked(sig), nextValue)) {
+              sig.set(nextValue);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  const state: Signal<WireState> = Object.assign(() => rawState(), {
+    set: (next: WireState) => commitState(next),
+    update: (update: (current: WireState) => WireState) =>
+      commitState(update(untracked(rawState))),
+  });
 
   const error = signal("");
   const errorDetail = signal("");
@@ -392,7 +485,7 @@ export function createHost(options: HostOptions = {}) {
   // Drop stale live-output indicators whenever a connected host leaves `"open"`.
   let wasOpen = false;
   effect(() => {
-    const openNow = state().status === "open";
+    const openNow = statusSignal() === "open";
     if (!openNow && wasOpen) taskOutput.reset();
     wasOpen = openNow;
   });
@@ -401,7 +494,7 @@ export function createHost(options: HostOptions = {}) {
   const disconnected = signal(false);
   let grace: ReturnType<typeof setTimeout> | undefined;
   effect(() => {
-    if (state().status !== "reconnecting") {
+    if (statusSignal() !== "reconnecting") {
       clearTimeout(grace);
       grace = undefined;
       disconnected.set(false);
@@ -475,6 +568,20 @@ export function createHost(options: HostOptions = {}) {
     }
     address.set(next);
     state.set(initialWireState());
+    if (
+      !options.keepWorkspace &&
+      (!next || !sameHostIdentity(previous, next))
+    ) {
+      for (const target of [...sectionSignals.keys()]) {
+        if (target.includes(".")) sectionSignals.delete(target);
+      }
+      for (const target of [...missingSignals.keys()]) {
+        if (target.includes(".")) missingSignals.delete(target);
+      }
+      for (const target of [...presenceSignals.keys()]) {
+        if (target.includes(".")) presenceSignals.delete(target);
+      }
+    }
     error.set("");
     errorDetail.set("");
     errorMachine.set("");
@@ -609,7 +716,7 @@ export function createHost(options: HostOptions = {}) {
   ): StateSectionPayloadOf<T, S> | undefined;
   function section<T>(target: string, key: string): T | undefined;
   function section(target: string, key: string): unknown {
-    return withAhead(state().targets[target]?.sections[key]);
+    return withAhead(sectionSignal(target, key)());
   }
 
   /** Each change ahead of the host by row and field, so an older one's answer does not undo a newer one. */
@@ -866,6 +973,10 @@ export function createHost(options: HostOptions = {}) {
   const api = {
     address,
     state,
+    status: () => statusSignal(),
+    ops: () => opsSignal(),
+    missing: (target: string) => missingSignal(target)(),
+    hasTarget: (target: string) => presenceSignal(target)(),
     disconnected,
     error,
     errorDetail,
@@ -888,7 +999,7 @@ export function createHost(options: HostOptions = {}) {
         "id" | "status" | "runStatus" | "runId" | "usage"
       >,
     ) => {
-      if (state().status !== "open" || !taskOutput.streaming(task))
+      if (statusSignal() !== "open" || !taskOutput.streaming(task))
         return false;
       const liveSession = task.usage?.liveSessionId;
       if (
@@ -919,7 +1030,7 @@ export function createHost(options: HostOptions = {}) {
     reconnect: () => wire?.retryNow(),
     /** Reconnect now if the connection is down, else check the one that looks open. */
     wake: () => wire?.wake(),
-    can: (op: string) => state().ops.includes(op),
+    can: (op: string) => opsSet().has(op),
     names,
     agents: () => list("agents"),
     primaryId,
@@ -1146,7 +1257,7 @@ export function followSession(session: () => string | undefined) {
   effect(() => {
     const id = session();
     const wire = host.subscriptionWire();
-    const isOpen = host.state().status === "open";
+    const isOpen = host.status() === "open";
     if (!id || !isOpen) {
       ready.set(undefined);
       return;

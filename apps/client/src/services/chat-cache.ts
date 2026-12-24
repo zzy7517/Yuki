@@ -28,6 +28,22 @@ interface Snapshot {
 // so interrupted writes and eviction cannot leave unreferenced message blobs behind.
 const maxCharacters = 1_000_000;
 const maxChats = 4;
+/** Idle window before persisting non-urgent updates; streaming resets this so hot loops never stringify. */
+const IDLE_FLUSH_MS = 2_000;
+
+function isStreamingTimeline(timeline: TimelineSection): boolean {
+  for (let i = timeline.messages.length - 1; i >= 0; i--) {
+    const row = timeline.messages[i]!;
+    if (
+      row.author === "agent" &&
+      (row.status === "queued" ||
+        row.status === "working" ||
+        row.status === "stopping")
+    )
+      return true;
+  }
+  return false;
+}
 
 function keyFor(address: HostAddress) {
   return hostStorageKey("yuki.chat-preview.v1", address);
@@ -80,12 +96,93 @@ function parse(raw: string): Snapshot | undefined {
   return saved;
 }
 
+interface SerializedChatEntry {
+  chat: RecentChat;
+  json: string;
+  strippedJson?: string;
+  positionJson?: string;
+}
+
 export function createChatCache(address: HostAddress) {
   const key = keyFor(address);
   let saved: Snapshot | undefined;
   let current: Snapshot | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let switchFlushQueued = false;
+  let dirty = false;
+  let activeChatId: string | undefined;
+  const streamingChats = new Set<string>();
+  let cachedListRef: ConversationSummary[] | undefined;
+  let cachedListJson: string | undefined;
+  const serializedChats = new Map<string, SerializedChatEntry>();
   let writes = Promise.resolve();
+
+  function listJsonOf(
+    list: ConversationSummary[] | undefined,
+  ): string | undefined {
+    if (list === undefined) return undefined;
+    if (cachedListRef !== list || cachedListJson === undefined) {
+      cachedListRef = list;
+      cachedListJson = JSON.stringify(list);
+    }
+    return cachedListJson;
+  }
+
+  function serializedChatOf(chat: RecentChat): SerializedChatEntry {
+    const cached = serializedChats.get(chat.id);
+    if (cached && cached.chat === chat) return cached;
+    const entry: SerializedChatEntry = {
+      chat,
+      json: JSON.stringify(chat),
+    };
+    serializedChats.set(chat.id, entry);
+    return entry;
+  }
+
+  function strippedChatJsonOf(entry: SerializedChatEntry): string | undefined {
+    if (entry.strippedJson !== undefined) return entry.strippedJson;
+    const chat = entry.chat;
+    if (
+      !chat.timeline?.messages.some(
+        (row) => taskMessageMeta(row.data).taskRunId !== null,
+      )
+    )
+      return undefined;
+    const messages = chat.timeline.messages.map((row) => {
+      const { activity } = row.data;
+      if (
+        taskMessageMeta(row.data).taskRunId === null ||
+        !Array.isArray(activity)
+      )
+        return row;
+      return {
+        ...row,
+        data: {
+          ...row.data,
+          activity: activity.map((call) => ({
+            ...call,
+            output: undefined,
+          })),
+        },
+      };
+    });
+    entry.strippedJson = JSON.stringify({
+      ...chat,
+      timeline: { ...chat.timeline, messages },
+    });
+    return entry.strippedJson;
+  }
+
+  function positionOnlyJsonOf(entry: SerializedChatEntry): string | undefined {
+    if (!entry.chat.position) return undefined;
+    if (entry.positionJson === undefined) {
+      entry.positionJson = JSON.stringify({
+        id: entry.chat.id,
+        position: entry.chat.position,
+      });
+    }
+    return entry.positionJson;
+  }
 
   async function load() {
     if (!key) return;
@@ -98,78 +195,114 @@ export function createChatCache(address: HostAddress) {
   }
 
   function flush() {
-    if (timer === undefined) return writes;
-    clearTimeout(timer);
-    timer = undefined;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    switchFlushQueued = false;
+    if (!dirty) return writes;
+    dirty = false;
     if (!current || !key) return writes;
     const { machine, list, recent } = current;
-    const snapshot: Snapshot = { machine, list, recent: [] };
-    let remaining = maxCharacters - JSON.stringify(snapshot).length;
-    if (remaining < 0) {
-      delete snapshot.list;
-      remaining = maxCharacters - JSON.stringify(snapshot).length;
+    const machinePrefix = `{"machine":${JSON.stringify(machine)}`;
+    const suffix = `,"recent":[]}`;
+    let listPart = "";
+    const listJson = listJsonOf(list);
+    if (listJson !== undefined) {
+      const candidate = `,"list":${listJson}`;
+      if (
+        machinePrefix.length + candidate.length + suffix.length <=
+        maxCharacters
+      ) {
+        listPart = candidate;
+      }
     }
-    for (let chat of recent) {
-      let size = JSON.stringify(chat).length + 1;
+    let remaining =
+      maxCharacters - (machinePrefix.length + listPart.length + suffix.length);
+    const recentJsons: string[] = [];
+    const activeIds = new Set<string>();
+    for (const chat of recent) {
+      activeIds.add(chat.id);
+      const entry = serializedChatOf(chat);
+      let chatJson = entry.json;
+      let size = chatJson.length + 1;
       // Several task pages can fit in memory but exceed the disk preview
       // budget together. Keep the answers and process order in preference
       // to tool output. Only the serialized preview loses those details.
-      if (
-        size > remaining &&
-        chat.timeline?.messages.some(
-          (row) => taskMessageMeta(row.data).taskRunId !== null,
-        )
-      ) {
-        const messages = chat.timeline.messages.map((row) => {
-          const { activity } = row.data;
-          if (
-            taskMessageMeta(row.data).taskRunId === null ||
-            !Array.isArray(activity)
-          )
-            return row;
-          return {
-            ...row,
-            data: {
-              ...row.data,
-              activity: activity.map((call) => ({
-                ...call,
-                output: undefined,
-              })),
-            },
-          };
-        });
-        chat = { ...chat, timeline: { ...chat.timeline, messages } };
-        size = JSON.stringify(chat).length + 1;
+      if (size > remaining) {
+        const stripped = strippedChatJsonOf(entry);
+        if (stripped !== undefined) {
+          chatJson = stripped;
+          size = chatJson.length + 1;
+        }
       }
       if (size <= remaining) {
-        snapshot.recent.push(chat);
+        recentJsons.push(chatJson);
         remaining -= size;
-      } else if (chat.position) {
-        const place = { id: chat.id, position: chat.position };
-        const cost = JSON.stringify(place).length + 1;
-        if (cost <= remaining) {
-          snapshot.recent.push(place);
-          remaining -= cost;
+      } else {
+        const placeJson = positionOnlyJsonOf(entry);
+        if (placeJson !== undefined) {
+          const cost = placeJson.length + 1;
+          if (cost <= remaining) {
+            recentJsons.push(placeJson);
+            remaining -= cost;
+          }
         }
       }
     }
-    const value = JSON.stringify(snapshot);
+    // Prune evicted chats from the per-chat serialization cache.
+    for (const cachedId of serializedChats.keys()) {
+      if (!activeIds.has(cachedId)) serializedChats.delete(cachedId);
+    }
+    const value = `${machinePrefix}${listPart},"recent":[${recentJsons.join(",")}]}`;
     writes = writes.then(() => Storage.setItem(key, value)).catch(() => {});
     return writes;
   }
 
-  function schedule() {
-    if (key && timer === undefined) timer = setTimeout(flush, 500);
+  function scheduleIdle() {
+    dirty = true;
+    if (!key) return;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      void flush();
+    }, IDLE_FLUSH_MS);
   }
 
-  function update(id: string, fields: Partial<RecentChat>) {
+  function scheduleSwitchFlush() {
+    dirty = true;
+    if (!key || switchFlushQueued) return;
+    switchFlushQueued = true;
+    queueMicrotask(() => {
+      if (!switchFlushQueued) return;
+      switchFlushQueued = false;
+      void flush();
+    });
+  }
+
+  function update(
+    id: string,
+    fields: Partial<RecentChat>,
+    mode: "idle" | "streaming" | "settled" = "idle",
+  ) {
     if (!current) return;
+    const switched = activeChatId !== undefined && activeChatId !== id;
+    activeChatId = id;
     const recent = current.recent;
     const index = recent.findIndex((chat) => chat.id === id);
     const previous = index < 0 ? undefined : recent.splice(index, 1)[0];
     recent.unshift({ id, ...previous, ...fields });
     recent.length = Math.min(recent.length, maxChats);
-    schedule();
+    if (mode === "settled") {
+      dirty = true;
+      void flush();
+      return;
+    }
+    if (switched && dirty && mode !== "streaming") {
+      scheduleSwitchFlush();
+      return;
+    }
+    scheduleIdle();
   }
 
   return {
@@ -185,27 +318,40 @@ export function createChatCache(address: HostAddress) {
             ? saved
             : { machine, recent: [] };
         saved = undefined;
+        serializedChats.clear();
+        cachedListRef = undefined;
+        cachedListJson = undefined;
+        streamingChats.clear();
+        activeChatId = undefined;
       }
     },
     list: () => current?.list,
     rememberList(list: ConversationSummary[]) {
       if (!current || current.list === list) return;
       current.list = list;
-      schedule();
+      scheduleIdle();
     },
     read: (id: string) => current?.recent.find((chat) => chat.id === id),
     rememberTimeline(id: string, timeline: TimelineSection) {
+      const streaming = isStreamingTimeline(timeline);
+      const wasStreaming = streamingChats.has(id);
+      if (streaming) streamingChats.add(id);
+      else streamingChats.delete(id);
       // Held messages and the outbox belong to the live subscription and composer.
-      update(id, {
-        timeline: {
-          messages: timeline.messages,
-          hasMore: timeline.hasMore,
-          held: [],
+      update(
+        id,
+        {
+          timeline: {
+            messages: timeline.messages,
+            hasMore: timeline.hasMore,
+            held: [],
+          },
         },
-      });
+        streaming ? "streaming" : wasStreaming ? "settled" : "idle",
+      );
     },
     rememberPosition(id: string, position: ReadingPosition | undefined) {
-      update(id, { position });
+      update(id, { position }, "idle");
     },
   };
 }
