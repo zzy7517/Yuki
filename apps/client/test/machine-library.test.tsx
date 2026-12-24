@@ -313,3 +313,151 @@ test("editing a skill holds its target until the draft is discarded", async () =
   expect(app.texts().join("\n")).not.toContain("Draft.");
   expect(app.texts().join("\n")).not.toContain("skills.save ");
 });
+
+async function libraryWithClock(
+  section: "Skills" | "MCP servers",
+  variant = "machines-slow",
+) {
+  const app = await open(
+    section === "Skills"
+      ? "./fixtures/skill-library.tsx"
+      : "./fixtures/mcp-library.tsx",
+    {
+      width: 1200,
+      height: 820,
+      locale: "en-US",
+      platform: "linux",
+      urlScheme: "yuki://fixture/" + variant,
+      clock: {},
+    },
+  );
+  await app.press("label:Settings");
+  await app.press("label:" + section);
+  return app;
+}
+
+test("a single skill update holds the target until it settles", async () => {
+  const app = await libraryWithClock("Skills");
+  await app.press("label:This computer");
+  await app.press("id:skill-row-s-tidy");
+  await app.press("label:Check");
+  await app.waitFor("text:An update is ready");
+  await app.press("label:Update");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("skills.applyUpdate"),
+  );
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.clock!.runFor(1100);
+  await app.waitFor("text:Up to date");
+  expect(app.enabled("label:Edit host")).toBe(true);
+  app.dispose();
+});
+
+test("a temporary drop keeps the remote draft and blocks saving until reconnect", async () => {
+  const app = await libraryWithClock("Skills", "machines-drop");
+  await app.press("label:Build machine");
+  await app.waitFor("label:Edit");
+  await app.press("label:Edit");
+  const editor = "role:dialog >> label:Edit SKILL.md";
+  await app.waitUntil(() => app.value(editor) === "original");
+  await app.type(editor, " draft");
+  await app.clock!.runFor(1100);
+  await app.waitFor("text:Machine offline");
+  expect(app.value(editor)).toBe("original draft");
+  expect(app.enabled("label:Save")).toBe(false);
+  await app.keyboard.press("mod+s");
+  expect(app.texts().join(" ")).not.toContain('"save"');
+  await app.clock!.runFor(1100);
+  expect(app.shows("text:after-restart")).toBe(true);
+  expect(app.value(editor)).toBe("original draft");
+  await app.press("label:Save");
+  await app.waitUntil(() => !app.enabled("label:Save"));
+  const prefix = "agents.library ";
+  const writes = app
+    .texts()
+    .flatMap((line) => line.split("\n"))
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => JSON.parse(line.slice(prefix.length)))
+    .filter((call) => call.action === "save");
+  expect(writes).toEqual([
+    {
+      machineId: "m2",
+      target: "skills",
+      action: "save",
+      input: { id: "s-notes", text: "original draft" },
+    },
+  ]);
+  app.dispose();
+});
+
+test("MCP login holds its host and a retired page never opens the authorization URL", async () => {
+  const app = await libraryWithClock("MCP servers");
+  await app.press("label:This computer");
+  await app.press("id:mcp-row-s-figma");
+  await app.waitFor("text:401 Unauthorized");
+  await app.press("label:Sign in");
+  await app.waitUntil(() => app.texts().join(" ").includes("mcp.login"));
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.press("label:Appearance");
+  await app.clock!.runFor(1100);
+  expect(app.openedUrls()).toEqual([]);
+  app.dispose();
+});
+
+test("MCP removal holds the target after the confirmation closes", async () => {
+  const app = await libraryWithClock("MCP servers");
+  await app.press("label:This computer");
+  await app.press("label:Remove…");
+  await app.press("label:Remove server");
+  await app.waitUntil(() => app.texts().join(" ").includes("mcp.remove"));
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.clock!.runFor(1100);
+  expect(app.enabled("label:Edit host")).toBe(true);
+  app.dispose();
+});
+
+test("a single local library shows login warnings before an editor opens", async () => {
+  const app = await open("./fixtures/mcp-library.tsx", {
+    width: 390,
+    height: 840,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/single",
+  });
+  await app.press("label:More");
+  await app.press("label:Settings");
+  await app.waitFor("label:MCP servers");
+  expect(app.shows("label:MCP servers >> text:1 needs sign-in")).toBe(true);
+  app.dispose();
+});
+
+test("pasting a login callback holds the host until cancelled", async () => {
+  const app = await libraryWithClock("MCP servers", "machines");
+  await app.press("label:This computer");
+  await app.press("id:mcp-row-s-figma");
+  await app.press("label:Sign in");
+  await app.waitFor("label:Paste the address instead");
+  expect(app.openedUrls()).toEqual(["https://example.invalid/oauth"]);
+  await app.press("label:Paste the address instead");
+  await app.type("label:Callback URL", "pending");
+  expect(app.enabled("label:Edit host")).toBe(false);
+  await app.press("label:Cancel");
+  expect(app.enabled("label:Edit host")).toBe(true);
+  app.dispose();
+});
+
+test("an SSH interruption keeps the MCP form but blocks saving and removal", async () => {
+  const app = await libraryWithClock("MCP servers", "machines-drop");
+  await app.press("label:Build machine");
+  await app.waitFor("label:Edit remote-docs");
+  await app.press("label:Edit remote-docs");
+  await app.clear("label:Name");
+  await app.type("label:Name", "my-draft");
+  await app.clock!.runFor(1100);
+  expect(app.shows("text:Machine offline")).toBe(true);
+  expect(app.enabled("label:Save server")).toBe(false);
+  expect(app.enabled("label:Remove server")).toBe(false);
+  await app.clock!.runFor(1100);
+  expect(app.value("label:Name")).toBe("my-draft");
+  expect(app.enabled("label:Save server")).toBe(true);
+  app.dispose();
+});

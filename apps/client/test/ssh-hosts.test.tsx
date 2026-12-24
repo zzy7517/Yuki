@@ -1204,3 +1204,17 @@ test("Beta waits for LayerFS installation before changing the edit target", asyn
   expect(args(app, "layerfs.install")).toEqual({ machineId: "m-lab" });
   expect(args(app, "layerfs.guide")).toEqual({ machineId: "m-lab" });
 });
+
+test("a connected SSH link does not make a failed remote program an online machine", async () => {
+  const app = await pane({
+    urlScheme: "yuki://fixture/combined-program-failed",
+    ready: "text:studio",
+  });
+  await app.press("label:Agents");
+  await app.press("label:View hosts");
+  expect(app.shows("label:lab >> text:SSH · Offline · lab@lab")).toBe(true);
+  await app.press("label:lab");
+  expect(app.shows("label:View hosts >> text:lab · Offline")).toBe(true);
+  expect(count(app, "sshHosts.connect")).toBe(0);
+  app.dispose();
+});

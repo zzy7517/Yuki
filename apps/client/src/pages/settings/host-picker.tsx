@@ -20,8 +20,8 @@ import { emptyStyle, EntityRow } from "./section";
 import {
   sshAddress,
   sshStatus,
+  sshSettling,
   useSshConnections,
-  useSshHosts,
 } from "../../services/ssh-hosts";
 import type { useSettingsOverview } from "./overview";
 import { HostSwitchLocks } from "./host-switch";
@@ -33,18 +33,16 @@ const triggerWidth = 200;
 const hostListWidth = 512;
 type Scope = ReturnType<typeof useSettingsOverview>["scope"];
 
-function useSettingsHostStatus() {
-  const hosts = useSshHosts();
+function useSettingsHostStatus(scope: Scope) {
   const keeps = useSshConnections();
-  const byMachine = computed(
-    () => new Map(hosts().map((host) => [host.machineId, host])),
-  );
   const c = colors();
   return (machine: MachineView) => {
-    const ssh = byMachine().get(machine.id);
-    const status = ssh && sshStatus(ssh, keeps());
-    const tone =
-      status?.tone ?? (machine.status === "online" ? "green" : "strong");
+    const { ssh, online } = scope.machineState(machine);
+    const link = ssh && sshStatus(ssh, keeps());
+    const status = !online && link?.ready ? undefined : link;
+    const failed =
+      status?.tone === "red" || ssh?.connection?.program?.status === "failed";
+    const tone = status?.tone ?? (online ? "green" : "strong");
     const source =
       machine.kind === "primary"
         ? uiText("sshHostLocal")
@@ -52,12 +50,17 @@ function useSettingsHostStatus() {
           ? uiText("sshHostSsh")
           : undefined;
     const address = ssh && sshAddress(ssh);
-    const label = status?.word ?? machineStatus(machine);
+    const label =
+      status?.word ??
+      (online ? machineStatus(machine) : uiText("machineOffline"));
     return {
       label,
+      online,
       meta: [source, address].filter(Boolean).join(" · "),
       detail: [source, label, address].filter(Boolean).join(" · "),
-      color: c()[tone],
+      color: c()[failed ? "red" : tone],
+      failed,
+      running: !!ssh && sshSettling(ssh),
     };
   };
 }
@@ -69,7 +72,7 @@ export function HostChoices(props: {
   phone: boolean;
   testID?: string;
 }) {
-  const hostStatus = useSettingsHostStatus();
+  const hostStatus = useSettingsHostStatus(props.scope);
   const load = useLoadState({ targets: () => ["machines"] });
   return (
     <If
@@ -127,7 +130,7 @@ export function HostChoices(props: {
                       />
                     }
                     meta={status().meta}
-                    status={{ label: status().label, color: status().color }}
+                    status={status()}
                     wideMeta={props.phone}
                     caret
                     onPress={() => props.scope.editId.set(machine().id)}
@@ -148,7 +151,7 @@ export function SettingsHostPicker(props: {
   phone: boolean;
   edit: boolean;
 }) {
-  const hostStatus = useSettingsHostStatus();
+  const hostStatus = useSettingsHostStatus(props.scope);
   const c = colors();
   const locks = HostSwitchLocks();
   const disabled = () => !!locks?.();
@@ -160,9 +163,10 @@ export function SettingsHostPicker(props: {
   const value = () => {
     const machine = current();
     if (!machine) return props.edit ? uiText("settingsChooseHost") : all();
-    return machine.status === "offline"
-      ? [machine.name, hostStatus(machine).label].join(" · ")
-      : machine.name;
+    const status = hostStatus(machine);
+    return status.online
+      ? machine.name
+      : [machine.name, status.label].join(" · ");
   };
   const select = (id: string) => {
     if (disabled()) return;
@@ -182,7 +186,7 @@ export function SettingsHostPicker(props: {
             {uiText(props.edit ? "settingsEdit" : "settingsView")}
           </Label>
           <If when={current()}>
-            {(machine) => <StatusDot color={hostStatus(machine()).color} />}
+            {(machine) => <StatusDot {...hostStatus(machine())} />}
           </If>
         </View>
       }
@@ -224,7 +228,7 @@ export function SettingsHostPicker(props: {
                 gap: space[8],
               }}
             >
-              <StatusDot color={status().color} />
+              <StatusDot {...status()} />
               <Icon
                 name={machine().kind === "primary" ? "monitor" : "hardDrives"}
                 tone="muted"

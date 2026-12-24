@@ -21,8 +21,10 @@
 [设置会话](../../apps/client/src/pages/settings/settings.tsx)关闭或主服务身份改变时清空选择。页内[主机选择器](../../apps/client/src/pages/settings/host-picker.tsx)排除 pending 机器，显示离线状态，选择时不发起 SSH 连接。只有一台可选机器时省去选择器。已选机器被移除后需明确恢复查看范围或重新指定编辑目标，即使只剩一台也不转移写入。
 
 - 查看范围默认是全部主机，运行方式、用量、工作区列表和旧版智能体名册共享筛选。创建智能体以表单选定的机器为准，保存后保持原筛选。支持 `agents.resolveRuntime` 的主服务提供全局 Leader 设置，自定义智能体列表也不随筛选变化。
-- 编辑目标只接受一台机器。Beta 与支持 `agents.library` 的 MCP、技能页共用目标，多机首次进入先选机。切换时按机器重建详情，编辑或提交期间限制切换。旧主服务继续用自己的 MCP、技能资源库。见[资源库测试](../../apps/client/test/machine-library.test.tsx)。
+- 编辑目标只接受一台机器。Beta 与支持 `agents.library` 的 MCP、技能页共用目标，多机首次进入先选机。切换时按机器重建详情，编辑或提交期间限制切换。仅有本机时，打开目录即显示待登录或冲突提示。旧主服务继续用自己的 MCP、技能资源库。见[资源库测试](../../apps/client/test/machine-library.test.tsx)。
 - SSH 日志单独记忆连接。更新页区分客户端和主服务，SSH 主机只展示状态，远端程序随主服务更新。
+
+SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按机器离线处理。[机器资源库](../../apps/client/src/pages/settings/library/machine-library.tsx)在写入期间锁定目标，离开后丢弃旧页面的授权跳转与通知。同一机器短暂离线时保留打开的表单并阻止提交，重连后重新读取列表，保留草稿，等待用户主动保存。[远端程序](../../apps/remote/src/daemon/library.ts)重启后响应序号会重置，客户端按连接区分新旧响应。预览文件时只消费读取结果，避免更新列表再次触发读取。移除机器、切换主服务或关闭设置会结束编辑，草稿不落盘。
 
 [运行方式列表](../../apps/client/src/pages/settings/runtimes/runtime-list.tsx)、[技能与 MCP 共享库](../../apps/client/src/pages/settings/library/machine-library.tsx)及[智能体编辑器运行方式下拉](../../apps/client/src/pages/settings/agents/form.ts)统一按 `status !== "missing"`（`isInstalledRuntime`）过滤未安装的运行方式，保留已登录、未登录与探测异常项；已有智能体若停留在未安装运行方式仍可读且可重试，技能与 MCP 切换或「全部」操作保留隐藏运行方式的底层配置。
 

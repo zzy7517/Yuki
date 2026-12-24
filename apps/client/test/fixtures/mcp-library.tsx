@@ -328,7 +328,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
   function Fixture() {
     const variant = UrlScheme.url()?.split("/").at(-1) ?? "full";
     const multiple =
-      variant === "machines" ||
+      variant.startsWith("machines") ||
       variant === "offline" ||
       variant === "installed-filter";
     const host = createHost();
@@ -435,6 +435,25 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       },
       missing: variant === "missing" ? { mcp: true } : state.missing,
     }));
+    if (variant === "machines-drop") {
+      const change = (status: "connected" | "disconnected") =>
+        host.state.update((state) => ({
+          ...state,
+          targets: {
+            ...state.targets,
+            sshHosts: list([
+              {
+                machineId: "m2",
+                host: "build",
+                port: 22,
+                connection: { status },
+              },
+            ]),
+          },
+        }));
+      setTimeout(() => change("disconnected"), 1000);
+      setTimeout(() => change("connected"), 2000);
+    }
     host.everConnected.set(true);
     host.address.set({ origin: "http://example.invalid" });
     const refuse = (code: string, message: string): never => {
@@ -533,6 +552,11 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           result: { servers: [] },
         } as T;
       if (target !== "mcp") return {} as T;
+      if (
+        variant === "machines-slow" &&
+        (action === "login" || action === "remove")
+      )
+        await new Promise((resolve) => setTimeout(resolve, 1000));
       const id = input.id as string;
       const one = (): McpServerView => {
         const found0 = servers.find((item) => item.id === id);

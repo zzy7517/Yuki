@@ -2,7 +2,7 @@ import type { McpServerView } from "@yuki/client-contracts";
 import type { JSX, TextStyle } from "nsh";
 import { openUrl, signal, View, windowSize } from "nsh";
 import { SmoothScroll } from "../../../components/smooth-scroll";
-import { showToast } from "../../../components/toast";
+import { useLibraryEffects } from "../library/controller";
 import { colors, Fonts, monoFontFamily, row } from "../../../components/theme";
 import { border, icon, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
@@ -90,6 +90,7 @@ export function ServerForm(props: {
   onRemove?: () => void;
 }) {
   const host = useHost();
+  const { notify, online } = useLibraryEffects();
   const existing = props.existing;
   const draft = signal<Draft>(
     props.start ?? (existing ? draftOf(existing) : emptyDraft()),
@@ -202,7 +203,7 @@ export function ServerForm(props: {
   ): { id: string } & Record<string, unknown> => ({ id, ...fields });
 
   async function save(): Promise<void> {
-    if (saving()) return;
+    if (!online() || saving()) return;
     if (mode() === "json") {
       const ones = toAdd();
       if (ones === undefined) return;
@@ -239,7 +240,7 @@ export function ServerForm(props: {
         props.onSaved?.(saved);
         props.onClose();
       } catch (error) {
-        showToast({ title: problemDetail(error) });
+        notify({ title: problemDetail(error) });
       } finally {
         saving.set(false);
       }
@@ -262,7 +263,7 @@ export function ServerForm(props: {
       props.onSaved?.([reply.server]);
       props.onClose();
     } catch (error) {
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
     } finally {
       saving.set(false);
     }
@@ -503,6 +504,9 @@ export function ServerForm(props: {
       dismissible={!saving()}
       onClose={props.onClose}
     >
+      <If when={!online()}>
+        <Label tone="muted">{uiText("reviewOffline")}</Label>
+      </If>
       <SmoothScroll style={{ maxHeight: formHeight() }}>
         <View style={{ gap: space[12], padding: space[16] }}>
           <If when={mode() === "json"} else={form()}>
@@ -548,6 +552,7 @@ export function ServerForm(props: {
           <If when={props.onRemove !== undefined}>
             <Button
               label={uiText("mcpRemove")}
+              disabled={!online() || saving()}
               onPress={() => props.onRemove?.()}
             />
           </If>
@@ -559,7 +564,7 @@ export function ServerForm(props: {
             }
             tone="primary"
             busy={saving()}
-            disabled={mode() === "json" && counts() === 0}
+            disabled={!online() || (mode() === "json" && counts() === 0)}
             onPress={() => void save()}
           />
         </View>

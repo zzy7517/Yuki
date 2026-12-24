@@ -180,6 +180,9 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     ),
   );
   const sshHosts = useSshHosts();
+  const sshByMachine = computed(
+    () => new Map(sshHosts().map((ssh) => [ssh.machineId, ssh])),
+  );
   const machines = () => host.list<MachineView>("machines");
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
@@ -197,11 +200,18 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const editId = signal<string>();
   const viewed = computed(() => choices().find((item) => item.id === viewId()));
   const target = computed(() => choices().find((item) => item.id === editId()));
+  // A live SSH transport can still have no running remote program. Use
+  // the same decision for the picker and the controls that allow writes.
+  const machineState = (machine: MachineView) => {
+    const ssh = sshByMachine().get(machine.id);
+    const online =
+      machine.status === "online" &&
+      (!ssh || (sshUp(ssh) && ssh.connection?.program?.status !== "failed"));
+    return { ssh, online };
+  };
   const online = computed(() => {
     const machine = target();
-    if (machine?.status !== "online") return false;
-    const ssh = sshHosts().find((item) => item.machineId === machine.id);
-    return !ssh || sshUp(ssh);
+    return !!machine && machineState(machine).online;
   });
   const filters = (name: SettingsSection) =>
     (name === "Agents" && !host.can("agents.resolveRuntime")) ||
@@ -225,9 +235,17 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     viewed,
     editId,
     target,
+    machineState,
     online,
     missingView: () => !!viewId() && !viewed(),
     missingTarget: () => !!editId() && !target(),
+  };
+  // The phone directory can show the only local library before an editor
+  // opens. Do not pin an implicit edit target or substitute a removed one.
+  const showsLocalLibrary = () => {
+    if (!host.can("agents.library")) return true;
+    if (editId()) return target()?.kind === "primary";
+    return choices().length === 1 && choices()[0]?.kind === "primary";
   };
   const people = computed(() => {
     const machine = filters("Agents") ? viewed() : undefined;
@@ -275,7 +293,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: relayStatusText(status) };
       }
       case "MCP servers": {
-        if (edits(name) && target()?.kind !== "primary") return { text: "" };
+        if (!showsLocalLibrary()) return { text: "" };
         const servers = host.list<McpServerView>("mcp");
         const needsLogin = servers.filter(
           (item) => item.auth === "needs_login",
@@ -288,7 +306,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: String(servers.length) };
       }
       case "Skills": {
-        if (edits(name) && target()?.kind !== "primary") return { text: "" };
+        if (!showsLocalLibrary()) return { text: "" };
         // How many there are, or how many stand somewhere they were not put, in an agent's
         // folder or a project's.
         const skills = host.list<SkillView>("skills");

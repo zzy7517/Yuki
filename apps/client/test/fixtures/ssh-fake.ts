@@ -452,7 +452,8 @@ export function sshFakeHost(variant: string): {
                   id: one.machineId,
                   name: one.name,
                   status:
-                    one.connection?.status === "connected"
+                    one.connection?.status === "connected" &&
+                    one.connection.program?.status !== "failed"
                       ? "online"
                       : "offline",
                 }),

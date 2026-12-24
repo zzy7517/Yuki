@@ -285,6 +285,15 @@ test("removed filter waits for explicit recovery and a service switch clears bot
   app.dispose();
 });
 
+function libraryCalls(app: Awaited<ReturnType<typeof open>>) {
+  const prefix = "agents.library ";
+  return callsOf(app)
+    .slice("Calls: ".length)
+    .split(" | ")
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => JSON.parse(line.slice(prefix.length)));
+}
+
 test("Skills, MCP and Beta share one explicit target across global pages", async () => {
   const app = await open(fixture, {
     width: 1280,
@@ -295,9 +304,12 @@ test("Skills, MCP and Beta share one explicit target across global pages", async
   await app.press("label:Skills");
   await app.press("id:library-host-chooser >> label:dev");
   await app.waitFor("label:Edit host >> text:dev");
-  expect(callsOf(app)).toContain(
-    'agents.library {"machineId":"m-dev","target":"skills"}',
-  );
+  expect(
+    libraryCalls(app).some(
+      (call) =>
+        call.machineId === "m-dev" && call.target === "skills" && !call.action,
+    ),
+  ).toBe(true);
   await app.press("label:Edit host");
   expect(app.shows("label:All hosts")).toBe(false);
   await app.press("label:dev");
@@ -306,16 +318,21 @@ test("Skills, MCP and Beta share one explicit target across global pages", async
   expect(app.shows("label:View hosts")).toBe(false);
   await app.press("label:MCP servers");
   await app.waitFor("label:Edit host >> text:dev");
-  expect(callsOf(app)).toContain(
-    'agents.library {"machineId":"m-dev","target":"mcp"}',
-  );
+  expect(
+    libraryCalls(app).some(
+      (call) =>
+        call.machineId === "m-dev" && call.target === "mcp" && !call.action,
+    ),
+  ).toBe(true);
   await app.press("label:Beta");
   await app.waitFor("id:layerfs-m-dev");
   await app.press("label:Edit host");
   await app.press("label:MacBook");
   await app.press("label:Skills");
   await app.waitFor("label:Edit host >> text:MacBook");
-  expect(callsOf(app)).not.toContain('agents.library {"machineId":"m-local"');
+  expect(libraryCalls(app).some((call) => call.machineId === "m-local")).toBe(
+    false,
+  );
   app.dispose();
 });
 

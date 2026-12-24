@@ -6,6 +6,7 @@ import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { Button, Field, FormField, Label, Modal } from "../../../ui";
+import { LibraryOnline } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
 /**
@@ -18,6 +19,7 @@ export function NewSkillDialog(props: {
   onClose: () => void;
 }): JSX.Element {
   const host = useHost();
+  const online = LibraryOnline();
   const c = colors();
   const name = signal("");
   const description = signal("");
@@ -25,7 +27,7 @@ export function NewSkillDialog(props: {
   const failure = signal<SkillFailure | undefined>(undefined);
 
   async function make(): Promise<void> {
-    if (making() || name().trim() === "") return;
+    if (!online() || making() || name().trim() === "") return;
     making.set(true);
     failure.set(undefined);
     try {
@@ -80,7 +82,7 @@ export function NewSkillDialog(props: {
           />
         </FormField>
         <Label variant="small" tone="muted">
-          {uiText("libraryNewHint")}
+          {uiText(online() ? "libraryNewHint" : "reviewOffline")}
         </Label>
         <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
         <View
@@ -100,7 +102,7 @@ export function NewSkillDialog(props: {
             label={uiText("libraryMake")}
             tone="primary"
             busy={making()}
-            disabled={name().trim() === ""}
+            disabled={!online() || name().trim() === ""}
             onPress={() => void make()}
           />
         </View>

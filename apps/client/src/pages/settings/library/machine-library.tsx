@@ -1,10 +1,12 @@
 import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
-import { cleanup, computed, signal, View } from "nsh";
+import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import { Button, grow, Header, Label, type Layout } from "../../../components";
 import { ListSkeleton } from "../../../components/loading-skeleton";
 import { uiText } from "../../../i18n";
 import { Host, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
+import { LibraryOnline } from "./controller";
+import { holdHostWhile, HostSwitchLocks } from "../host-switch";
 import { SettingsHostPicker } from "../host-picker";
 import { McpSettings } from "../mcp/server-list";
 import { SkillSettings } from "../skills/skill-list";
@@ -21,6 +23,9 @@ interface Props {
 }
 export function MachineLibrary(props: Props) {
   const host = useHost();
+  const holds = HostSwitchLocks();
+  // Keep a draft mounted through a temporary outage. The outer keyed owner
+  // still retires the entire page when its machine or service disappears.
   return (
     <If when={host.can("agents.library")} else={<Pages {...props} />}>
       <If when={props.scope.target()}>
@@ -28,7 +33,7 @@ export function MachineLibrary(props: Props) {
           <Each of={[selected()]} key={(machine) => machine.id}>
             {(machine) => (
               <If
-                when={props.scope.online()}
+                when={props.scope.online() || !!holds?.()}
                 else={
                   <LibraryHeader {...props} title={uiText("reviewOffline")} />
                 }
@@ -128,9 +133,24 @@ function Pages(props: Props & { machine?: MachineView }) {
     </If>
   );
 }
+
+// File previews are themselves requested by observing the snapshot.
+// Publishing their unchanged sections would trigger the same reads again.
+const contentReads = new Set(["market", "read", "readFile", "files", "probe"]);
+const libraryReads = new Set([
+  ...contentReads,
+  "check",
+  "tools",
+  "checkUpdate",
+  "checkUpdates",
+]);
+
 function Connected(props: Props & { machine: MachineView }) {
   const host = useHost();
-  if (props.machine.kind === "primary") return <Pages {...props} />;
+  const local = props.machine.kind === "primary";
+  const online = props.scope.online;
+  const writes = signal(0);
+  holdHostWhile(() => writes() > 0);
   const machineId = props.machine.id;
   const target = props.target;
   const snapshot = signal<Record<string, unknown>>();
@@ -141,44 +161,68 @@ function Connected(props: Props & { machine: MachineView }) {
       : host.section<T>(name, key);
   const list = <T,>(name: string, key = "list") =>
     section<T[]>(name, key) ?? [];
+  let connection = 0;
   let serial = 0;
   let active = true;
   cleanup(() => {
     active = false;
   });
   async function request(action?: string, input?: unknown) {
+    const started = connection;
     const reply = await host.call(
       "agents",
       "library",
       { machineId, target, ...(action ? { action, input } : {}) },
       { timeoutMs: 125000 },
     );
-    if (active && action !== "market" && reply.sequence > serial) {
+    if (!active || started !== connection)
+      throw new Error(uiText("reviewOffline"));
+    if ((!action || !contentReads.has(action)) && reply.sequence > serial) {
       serial = reply.sequence;
       snapshot.set(reply.sections);
     }
     return reply.result;
   }
-  const call = ((
+  // Both transports pass this boundary, including detail actions such as
+  // login, remove and single-skill updates. Background reads never pin a host.
+  const call = (async (
     name: string,
     action: string,
     input?: unknown,
     options?: { timeoutMs?: number },
-  ) =>
-    name === target
-      ? request(action, input)
-      : host.call(name, action, input, options)) as typeof host.call;
-  const scoped = { ...host, list, section, call };
+  ) => {
+    if (!active || !untracked(online)) throw new Error(uiText("reviewOffline"));
+    if (name !== target) return host.call(name, action, input, options);
+    const write = !libraryReads.has(action);
+    if (write) writes.update((count) => count + 1);
+    try {
+      return await (local
+        ? host.call(name, action, input, options)
+        : request(action, input));
+    } finally {
+      if (write) writes.update((count) => count - 1);
+    }
+  }) as typeof host.call;
+  const scoped = local ? { ...host, call } : { ...host, list, section, call };
   function load() {
     error.set(undefined);
     void request().catch((reason) => {
       if (active) error.set(problemText(reason, host.names));
     });
   }
-  load();
+  // The remote daemon numbers replies from one after a restart. Refresh
+  // the list on reconnect, while the editor keeps its own unsaved text.
+  if (!local)
+    effect(() => {
+      if (online()) untracked(load);
+      else {
+        connection++;
+        serial = 0;
+      }
+    });
   return (
     <If
-      when={snapshot()}
+      when={local || snapshot()}
       else={
         <View style={grow}>
           <LibraryHeader {...props} title={props.machine.name} />
@@ -189,9 +233,11 @@ function Connected(props: Props & { machine: MachineView }) {
         </View>
       }
     >
-      <Host.Provider value={scoped}>
-        <Pages {...props} />
-      </Host.Provider>
+      <LibraryOnline.Provider value={online}>
+        <Host.Provider value={scoped}>
+          <Pages {...props} />
+        </Host.Provider>
+      </LibraryOnline.Provider>
     </If>
   );
 }
