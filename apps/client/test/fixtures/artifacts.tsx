@@ -1197,7 +1197,6 @@ function Fixture() {
               chatRail={false}
               onChatRail={() => {}}
               onFonts={() => {}}
-              onConnect={() => {}}
             />
           </SafeArea>
           <NotificationHost />

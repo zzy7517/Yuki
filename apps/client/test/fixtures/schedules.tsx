@@ -399,7 +399,6 @@ function Fixture() {
                 onChatWidth={() => {}}
                 onChatRail={() => {}}
                 onFonts={() => {}}
-                onConnect={() => {}}
               />
             </View>
             <NotificationHost />

@@ -52,7 +52,6 @@ function lastSeen(address?: HostAddress, lastOnline?: number | null) {
 
 interface RetryProps {
   address?: HostAddress;
-  changeLabel?: string;
   onRetry: () => void;
   onChange?: () => void;
 }
@@ -137,10 +136,7 @@ export function ConnectionDialog(
         <If when={props.onChange}>
           {(change) => (
             <Button
-              label={
-                props.changeLabel ??
-                uiText(lost() ? "useAnotherHost" : "changeConnection")
-              }
+              label={uiText("connectScanAnotherHost")}
               tone="ghost"
               size={lost() ? control.touch : control.md}
               onPress={change()}
@@ -200,7 +196,7 @@ export function LostPhoneConnection(
         />
         <If when={props.onChange}>
           <Button
-            label={props.changeLabel ?? uiText("useAnotherHost")}
+            label={uiText("connectScanAnotherHost")}
             size={control.touch}
             labelVariant="body"
             onPress={props.onChange!}

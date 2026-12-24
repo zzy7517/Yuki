@@ -709,7 +709,6 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                     chatRail={false}
                     onChatRail={noop}
                     onFonts={noop}
-                    onConnect={noop}
                   />
                 </View>
                 <Text>{calls().join("\n")}</Text>

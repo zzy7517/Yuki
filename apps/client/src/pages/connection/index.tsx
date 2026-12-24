@@ -2,100 +2,47 @@ import type { Layout } from "../../components";
 import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
 import { parsePairingOffer } from "@yuki/relay-contract";
-import { cleanup, effect, platform, signal, View } from "nsh";
-import { Button, colors, grow, Label, row } from "../../components";
-import { control, opacity, space } from "../../components/tokens";
+import { cleanup, effect, signal, View } from "nsh";
+import { colors, grow } from "../../components";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
-import { isFlatpak } from "../../services/flatpak";
-import { addressFrom, useHost } from "../../services/host";
-import { isRelayPlaceholderOrigin } from "../../services/host-storage-key";
-import { problemText } from "../../services/problem-text";
+import { useHost } from "../../services/host";
 import { createRelayProfileFromOffer } from "../../services/relay-transport";
 import { ConnectionDialog, LostPhoneConnection } from "./connection-errors";
 import { diagnose } from "./diagnostics";
-import { HostFields } from "./host-fields";
-import { canStartHost, isDesktopPlatform, startLocalHost } from "./local-host";
-import {
-  connectionMode,
-  localHostFailure,
-  type LocalHostFailure,
-  type ConnectionMode,
-} from "./mode";
-import {
-  PhoneConnectionForm,
-  PhonePairingForm,
-  TabletPairingDialog,
-} from "./phone-form";
+import type { LocalHostFailure, ConnectionMode } from "./mode";
+import { PhonePairingForm, TabletPairingDialog } from "./phone-form";
 import { Scanner } from "./scanner";
-import {
-  ConnectionFormDialog,
-  ConnectionMessage,
-  LocationOption,
-} from "./visuals";
 import { WorkspaceSkeleton } from "./workspace-skeleton";
 export { WorkspaceSkeleton } from "./workspace-skeleton";
 
 const failureText = {
   address: ["connectCannotReach", "connectCheckAddress"],
   "not-yuki": ["connectWrongHost", "connectCheckPort"],
-  local: ["connectStartFailed", "connectFixOrSwitch"],
+  local: ["connectStartFailed", "connectLocalRetryHint"],
+  token: ["connectTokenWrong", "connectLocalRetryHint"],
   offline: ["connectDownloadOffline", "connectRetryNetwork"],
   checksum: ["connectChecksumFailure", "connectChecksumDetails"],
   lost: ["connectLostTitle", "connectAgentsContinue"],
 } as const;
 
-function shownAddress(address?: HostAddress | null) {
-  if (!address) return "";
-  if (isRelayPlaceholderOrigin(address.origin)) {
-    return (
-      address.relay?.hostName?.trim() ||
-      address.relay?.url ||
-      address.relay?.relayHostId ||
-      ""
-    );
-  }
-  if (!address.origin) return "";
-  const url = new URL(address.origin);
-  return url.protocol === "http:" ? url.host : address.origin;
-}
-
 export function Connection(props: {
-  initial: HostAddress | null;
   layout: Layout;
   resuming: boolean;
-  openingWeb?: boolean;
-  flatpak?: boolean;
-  mode?: ConnectionMode;
+  mode: ConnectionMode;
   localFailure?: LocalHostFailure;
   offerError?: string;
-  onRetryLocal?: () => void;
+  onRetryLocal: () => void;
   onConnect: (address: HostAddress) => void;
 }) {
   const c = colors();
   const host = useHost();
-  const inFlatpak = props.flatpak ?? isFlatpak;
-  const mode = () =>
-    props.mode ?? connectionMode({ os: platform.os, flatpak: inFlatpak });
-  const localOnlyDesktop = () => mode() === "desktop-local";
-  const mobilePair = () => mode() === "mobile-pair";
-  const allowLocalHost = canStartHost && !inFlatpak;
-  const draft = signal(shownAddress(props.initial));
-  const token = signal(props.initial?.token ?? "");
-  const pendingRelay = signal<HostAddress["relay"]>(props.initial?.relay);
-  const pendingOrigin = signal<string | undefined>(
-    props.initial?.relay ? props.initial.origin : undefined,
-  );
-  const remote = signal(Boolean(props.initial?.origin) || !allowLocalHost);
+  const localOnlyDesktop = () => props.mode === "desktop-local";
+  const mobilePair = () => props.mode === "mobile-pair";
   const pairingLink = signal("");
   const pasteOpen = signal(false);
   const scanned = signal(false);
   const scanFailure = signal<"unavailable" | "invalid" | undefined>(undefined);
-  const unavailable = () =>
-    mobilePair()
-      ? uiText("connectScannerUnavailableLink")
-      : uiText("connectScannerUnavailable");
-  const starting = signal(false);
   const error = signal("");
   const problem = signal<ConnectionFailure | undefined>(
     host.paused() ? "lost" : undefined,
@@ -103,9 +50,7 @@ export function Connection(props: {
   const attempt = signal<HostAddress | undefined>(
     host.paused() ? (host.address() ?? undefined) : undefined,
   );
-  const phone = () => props.layout === "phone" && !isDesktopPlatform;
-  const desktop = () => props.layout === "desktop" || isDesktopPlatform;
-  const tablet = () => !phone() && !desktop();
+  const phone = () => props.layout === "phone" && !localOnlyDesktop();
   const activeProblem = () =>
     problem() ?? (localOnlyDesktop() ? props.localFailure?.kind : undefined);
   const activeError = () =>
@@ -113,7 +58,6 @@ export function Connection(props: {
     (localOnlyDesktop() ? props.localFailure?.detail : props.offerError) ||
     "";
   const remoteFailure = () =>
-    (mobilePair() || !desktop()) &&
     ["token", "address", "not-yuki"].includes(activeProblem() ?? "");
   const remoteReason = () =>
     activeProblem() === "token"
@@ -122,44 +66,24 @@ export function Connection(props: {
         ? uiText("connectAddressNotYuki")
         : uiText("connectNetworkFailed");
   const scanNotice = () =>
-    scanFailure() === "invalid" ? uiText("connectInvalidCode") : unavailable();
-  const connecting = () =>
-    props.openingWeb || (!!host.address() && host.failures() === 0);
-  const localBusy = () => starting() || props.resuming;
-  const busy = () => connecting() || localBusy();
-  const failure = () => {
+    scanFailure() === "invalid"
+      ? uiText("connectInvalidCode")
+      : uiText("connectScannerUnavailableLink");
+  const connecting = () => !!host.address() && host.failures() === 0;
+  const busy = () => connecting() || props.resuming;
+  const message = () => {
     const next = activeProblem();
-    if (!next) return undefined;
-    if (localOnlyDesktop()) {
-      if (next === "local") {
-        return [
-          uiText("connectStartFailed"),
-          uiText("connectLocalRetryHint"),
-        ] as const;
-      }
-      if (next === "token") {
-        return [
-          uiText("connectTokenWrong"),
-          uiText("connectLocalRetryHint"),
-        ] as const;
-      }
-    }
-    return next !== "token"
-      ? failureText[next].map((key) => uiText(key))
-      : undefined;
+    if (next === "token" && props.mode === "web")
+      return [uiText("connectWebUnauthorized"), uiText("connectWebAuthorize")];
+    if (next) return failureText[next].map((key) => uiText(key));
+    return [
+      PRODUCT,
+      uiText(localOnlyDesktop() ? "connectStartingLocalHost" : "connecting"),
+    ];
   };
   let generation = 0;
   let diagnosedFor: HostAddress | undefined;
 
-  effect(() => {
-    if (props.initial) {
-      draft.set(shownAddress(props.initial));
-      token.set(props.initial.token ?? "");
-      pendingRelay.set(props.initial.relay);
-      pendingOrigin.set(props.initial.relay ? props.initial.origin : undefined);
-      remote.set(true);
-    }
-  });
   effect(() => {
     const next = host.address();
     if (
@@ -216,34 +140,6 @@ export function Connection(props: {
     props.onConnect(address);
   }
 
-  function connect() {
-    if (busy() || !draft().trim()) return;
-    const offer = parsePairingOffer(draft());
-    if (offer) {
-      void createRelayProfileFromOffer(offer)
-        .then((profiled) => {
-          draft.set(shownAddress(profiled));
-          token.set("");
-          pendingRelay.set(profiled.relay);
-          pendingOrigin.set(profiled.origin);
-          begin(profiled);
-        })
-        .catch((cause) => error.set(problemText(cause)));
-      return;
-    }
-    try {
-      const relay = pendingRelay();
-      const preservedOrigin = relay ? pendingOrigin() : undefined;
-      begin({
-        origin: preservedOrigin ?? addressFrom(draft()),
-        token: token().trim() || undefined,
-        ...(relay ? { relay } : {}),
-      });
-    } catch (cause) {
-      error.set(problemText(cause));
-    }
-  }
-
   function submitPairingLink() {
     if (busy() || !pairingLink().trim()) return;
     const offer = parsePairingOffer(pairingLink());
@@ -262,33 +158,6 @@ export function Connection(props: {
       .catch(() => error.set(uiText("connectInvalidCode")));
   }
 
-  async function launch() {
-    if (busy() || !allowLocalHost) return;
-    generation++;
-    diagnosedFor = undefined;
-    host.start(null);
-    error.set("");
-    problem.set(undefined);
-    starting.set(true);
-    try {
-      begin({ ...(await startLocalHost()), local: true });
-    } catch (cause) {
-      const failed = localHostFailure(cause);
-      error.set(failed.detail);
-      problem.set(failed.kind);
-    } finally {
-      starting.set(false);
-    }
-  }
-
-  function change() {
-    generation++;
-    diagnosedFor = undefined;
-    host.start(null);
-    problem.set(undefined);
-    error.set("");
-  }
-
   function code(text: string) {
     scanned.set(false);
     const offer = parsePairingOffer(text);
@@ -298,24 +167,11 @@ export function Connection(props: {
     }
     void createRelayProfileFromOffer(offer)
       .then((profiled) => {
-        draft.set(shownAddress(profiled));
-        token.set("");
-        pendingRelay.set(profiled.relay);
-        pendingOrigin.set(profiled.origin);
         pairingLink.set("");
         pasteOpen.set(false);
         begin(profiled);
       })
       .catch(() => scanFailure.set("invalid"));
-  }
-
-  function edit(set: (value: string) => void, value: string) {
-    set(value);
-    pendingRelay.set(undefined);
-    pendingOrigin.set(undefined);
-    if (error()) error.set("");
-    if (scanFailure()) scanFailure.set(undefined);
-    if (problem() === "token") problem.set(undefined);
   }
 
   function editPairingLink(value: string) {
@@ -330,27 +186,22 @@ export function Connection(props: {
       diagnosedFor = undefined;
       problem.set(undefined);
       error.set("");
-      if (props.onRetryLocal) props.onRetryLocal();
-      else void launch();
+      props.onRetryLocal();
       return;
     }
-    if (
-      ["local", "offline", "checksum"].includes(activeProblem() ?? "") ||
-      attempt()?.local
-    )
-      void launch();
-    else if (attempt()) begin(attempt()!);
+    const address = attempt() ?? host.address();
+    if (address) begin(address);
   }
 
-  function useAnotherHost() {
-    change();
+  function scanAnotherHost() {
+    generation++;
+    diagnosedFor = undefined;
+    host.start(null);
+    problem.set(undefined);
+    error.set("");
     attempt.set(undefined);
-    draft.set("");
-    token.set("");
     pairingLink.set("");
     pasteOpen.set(false);
-    pendingRelay.set(undefined);
-    pendingOrigin.set(undefined);
   }
 
   const scanLabel = () => uiText("connectScanComputerCode");
@@ -361,15 +212,15 @@ export function Connection(props: {
         <WorkspaceSkeleton layout={props.layout} backdrop />
       </If>
       <View style={grow}>
-        <If when={localOnlyDesktop()}>
+        <If when={!mobilePair()}>
           <ConnectionDialog
             tablet={false}
-            message={failure() ?? [PRODUCT, uiText("connectStartingLocalHost")]}
+            message={message()}
             problem={activeProblem()}
             address={attempt()}
             error={activeError()}
             lastOnline={host.lastOnline()}
-            busy={!activeProblem() && busy()}
+            busy={!activeProblem()}
             onRetry={retryConnection}
           />
         </If>
@@ -379,22 +230,20 @@ export function Connection(props: {
             <LostPhoneConnection
               address={attempt()}
               lastOnline={host.lastOnline()}
-              changeLabel={uiText("connectScanAnotherHost")}
               onRetry={retryConnection}
-              onChange={useAnotherHost}
+              onChange={scanAnotherHost}
             />
           </If>
-          <If when={!phone() && activeProblem() === "lost" && failure()}>
+          <If when={!phone() && activeProblem() === "lost"}>
             <ConnectionDialog
               tablet
-              message={failure()!}
+              message={message()}
               problem={activeProblem()}
               address={attempt()}
               error={activeError()}
               lastOnline={host.lastOnline()}
-              changeLabel={uiText("connectScanAnotherHost")}
               onRetry={retryConnection}
-              onChange={useAnotherHost}
+              onChange={scanAnotherHost}
             />
           </If>
           {/* The full-screen scanner must have the surface to itself on tablets. */}
@@ -406,9 +255,8 @@ export function Connection(props: {
                   remoteFailure={remoteFailure()}
                   remoteReason={remoteReason()}
                   canRetry={Boolean(attempt())}
-                  connecting={Boolean(connecting())}
-                  busy={Boolean(busy())}
-                  localBusy={Boolean(localBusy())}
+                  connecting={connecting()}
+                  busy={busy()}
                   scanFailure={Boolean(scanFailure())}
                   scanNotice={scanNotice()}
                   scanLabel={scanLabel()}
@@ -428,8 +276,8 @@ export function Connection(props: {
                   remoteFailure={remoteFailure()}
                   remoteReason={remoteReason()}
                   canRetry={Boolean(attempt())}
-                  connecting={Boolean(connecting())}
-                  busy={Boolean(busy())}
+                  connecting={connecting()}
+                  busy={busy()}
                   scanFailure={Boolean(scanFailure())}
                   scanNotice={scanNotice()}
                   scanLabel={scanLabel()}
@@ -447,191 +295,6 @@ export function Connection(props: {
             </If>
           </If>
         </If>
-
-        <If when={!localOnlyDesktop() && !mobilePair()}>
-          <If when={failure() && !phone() && !remoteFailure()}>
-            <ConnectionDialog
-              tablet={tablet()}
-              message={failure()!}
-              problem={activeProblem()}
-              address={attempt()}
-              error={activeError()}
-              lastOnline={host.lastOnline()}
-              onRetry={retryConnection}
-              onChange={
-                tablet() && activeProblem() === "lost" ? useAnotherHost : change
-              }
-            />
-          </If>
-          <If when={phone() && activeProblem() === "lost"}>
-            <LostPhoneConnection
-              address={attempt()}
-              lastOnline={host.lastOnline()}
-              onRetry={retryConnection}
-              onChange={useAnotherHost}
-            />
-          </If>
-          <If
-            when={
-              !failure() ||
-              remoteFailure() ||
-              (phone() && activeProblem() !== "lost")
-            }
-          >
-            <If when={phone()}>
-              <View style={grow}>
-                <PhoneConnectionForm
-                  address={draft()}
-                  remoteFailure={remoteFailure()}
-                  remoteReason={remoteReason()}
-                  connecting={Boolean(connecting())}
-                  busy={Boolean(busy())}
-                  scanFailure={Boolean(scanFailure())}
-                  scanNotice={scanNotice()}
-                  scanLabel={scanLabel()}
-                  error={activeError()}
-                  onConnect={connect}
-                  onDismissScan={() => scanFailure.set(undefined)}
-                  onScan={scan}
-                >
-                  <HostFields
-                    plain
-                    address={draft()}
-                    token={token()}
-                    onAddress={(value) => edit(draft.set, value)}
-                    onToken={(value) => edit(token.set, value)}
-                    onSubmit={connect}
-                  />
-                </PhoneConnectionForm>
-              </View>
-            </If>
-            <If when={!phone() && !scanned()}>
-              <ConnectionFormDialog
-                title={
-                  desktop()
-                    ? uiText("whereShouldHostRun")
-                    : remoteFailure()
-                      ? uiText("cantReachThisHost")
-                      : uiText("connectToOneHostReachEvery")
-                }
-              >
-                <View style={{ gap: tablet() ? space[16] : space[12] }}>
-                  <If
-                    when={desktop()}
-                    else={
-                      <Label tone="mutedInk">
-                        {remoteFailure()
-                          ? remoteReason()
-                          : uiText("thePhoneIsOnlyAScreen")}
-                      </Label>
-                    }
-                  >
-                    <View style={{ gap: space[8] }}>
-                      <LocationOption
-                        title={
-                          localBusy()
-                            ? uiText("starting")
-                            : uiText("runOnThisComputer")
-                        }
-                        description={
-                          inFlatpak
-                            ? uiText("flatpakLocalHostUnavailable")
-                            : uiText("theHostAndItsDataStay")
-                        }
-                        selected={false}
-                        disabled={!allowLocalHost || busy()}
-                        onPress={() => void launch()}
-                      />
-                      <LocationOption
-                        title={uiText("connectToAnExistingHost")}
-                        description={uiText("thisComputerIsOnlyAScreen")}
-                        selected={remote() && !localBusy()}
-                        disabled={busy()}
-                        onPress={() => remote.set(true)}
-                      />
-                    </View>
-                  </If>
-                  <If when={remote() || !desktop()}>
-                    <HostFields
-                      address={draft()}
-                      token={token()}
-                      tablet={tablet()}
-                      tokenWrong={tablet() && activeProblem() === "token"}
-                      onAddress={(value) => edit(draft.set, value)}
-                      onToken={(value) => edit(token.set, value)}
-                      onSubmit={connect}
-                    />
-                    <ConnectionMessage
-                      error={
-                        activeError() ||
-                        (desktop() && activeProblem() === "token"
-                          ? uiText("connectTokenWrong")
-                          : "")
-                      }
-                      detail={
-                        desktop() && activeProblem() === "token"
-                          ? uiText("getANewLinkFromThe")
-                          : undefined
-                      }
-                    />
-                  </If>
-                </View>
-                <View
-                  style={{
-                    ...row,
-                    justifyContent: "space-between",
-                    gap: tablet() ? space[8] : space[12],
-                  }}
-                >
-                  <If when={tablet() && !remoteFailure()}>
-                    <Button
-                      label={scanLabel()}
-                      size={control.touch}
-                      labelVariant="body"
-                      style={{ flex: 1, paddingHorizontal: space[12] }}
-                      onPress={scan}
-                      disabled={busy()}
-                      dimDisabled={false}
-                    />
-                  </If>
-                  <If when={desktop()}>
-                    <Label variant="small" tone="muted" style={{ flex: 1 }}>
-                      {inFlatpak
-                        ? uiText("flatpakLocalHostFooter")
-                        : uiText("theTwoKeepSeparateDataSwitching")}
-                    </Label>
-                  </If>
-                  <If when={tablet() && remoteFailure()}>
-                    <View style={{ flex: 1 }} />
-                  </If>
-                  <If when={remote() || !desktop()}>
-                    <Button
-                      label={
-                        remoteFailure() ? uiText("retry") : uiText("connect")
-                      }
-                      tone="primary"
-                      size={tablet() ? control.touch : undefined}
-                      style={
-                        tablet()
-                          ? {
-                              paddingHorizontal: space[24],
-                              opacity:
-                                !draft().trim() || localBusy()
-                                  ? opacity.disabled
-                                  : 1,
-                            }
-                          : { paddingHorizontal: space[12] }
-                      }
-                      disabled={!draft().trim() || localBusy()}
-                      busy={connecting()}
-                      onPress={connect}
-                    />
-                  </If>
-                </View>
-              </ConnectionFormDialog>
-            </If>
-          </If>
-        </If>
       </View>
       <If when={scanned()}>
         <Scanner
@@ -639,7 +302,8 @@ export function Connection(props: {
           onClose={() => scanned.set(false)}
           onUnavailable={() => {
             scanned.set(false);
-            reportUnavailable();
+            scanFailure.set("unavailable");
+            pasteOpen.set(true);
           }}
         />
       </If>
@@ -649,21 +313,6 @@ export function Connection(props: {
   function scan() {
     error.set("");
     scanFailure.set(undefined);
-    if (platform.os === "web") {
-      reportUnavailable();
-      return;
-    }
     scanned.set(true);
-  }
-
-  function reportUnavailable() {
-    if (mobilePair()) {
-      scanFailure.set("unavailable");
-      pasteOpen.set(true);
-    } else if (phone()) {
-      scanFailure.set("unavailable");
-    } else {
-      error.set(unavailable());
-    }
   }
 }

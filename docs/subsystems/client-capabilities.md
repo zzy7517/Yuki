@@ -62,7 +62,9 @@
 
 非 Flatpak 桌面端由 [App.bootLocalHost](../../apps/client/App.tsx) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或进程权限不足时仍尝试连接已运行的主机，探测共用 3.5 秒时限。无法连接时保留原启动错误。
 
-[ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。Web 和 Flatpak 的主机选择、平板配对共用 [ConnectionFormDialog](../../apps/client/src/pages/connection/visuals.tsx)。平板扫码时让出整个屏幕，手机继续使用全屏表单。验证见[启动链路](../../scripts/mac-desktop-host.test.mjs)和[连接界面](../../apps/client/test/connection-convergence.test.tsx)。
+[ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。Web 默认连接当前站点，保留开发联调用的 `?host=`。断网后重试原地址，授权失败时提示打开主机启动时给出的链接。启动页和重连横幅均不提供手动切换主机、填写地址或令牌的入口。Flatpak 仍禁止启动内置主机，本轮不提供 Linux 桌面发行包。
+
+手机和平板保留扫码和粘贴配对链接。平板使用 [ConnectionFormDialog](../../apps/client/src/pages/connection/visuals.tsx)，扫码时让出整个屏幕，手机继续使用全屏表单。验证见[启动链路](../../scripts/mac-desktop-host.test.mjs)和[连接界面](../../apps/client/test/connection-convergence.test.tsx)。
 
 ## 更新与重连
 

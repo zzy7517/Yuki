@@ -9,7 +9,7 @@ import {
 } from "@yuki/relay-contract";
 import { createRelayProfileFromOffer } from "../src/services/relay-transport";
 
-const fixture = "./fixtures/relay-connection.tsx";
+const fixture = "./fixtures/connection-convergence.tsx";
 
 async function makeOffer(
   overrides: Partial<PairingOfferV2> = {},
@@ -36,44 +36,23 @@ async function makeOffer(
   };
 }
 
-test("Connection preserves initial relay profile on Connect and clears it when user edits the address", async () => {
+test("Retry preserves the mobile pairing profile including its direct origin", async () => {
   const initial = await createRelayProfileFromOffer(
     await makeOffer(),
     "DeepLink Phone",
   );
-
-  // Case 1: Deep link initial address keeps relay profile when clicking Connect.
-  const app1 = await open(fixture, {
-    width: 1440,
-    height: 900,
+  const app = await open(fixture, {
+    width: 1024,
+    height: 768,
     locale: "en-US",
-    platform: "linux",
-    storage: { initial: JSON.stringify(initial) },
+    platform: "android",
+    storage: { initial: JSON.stringify(initial), paused: "1" },
   });
-  await app1.waitFor("label:Connect");
-  await app1.press("label:Connect");
-  await app1.waitFor(
+  await app.waitFor("label:Retry");
+  expect(app.shows("label:Host address")).toBe(false);
+  await app.press("label:Retry");
+  await app.waitFor(
     `text:connected:${initial.origin}|relay:${initial.relay.url}`,
-  );
-  expect(
-    app1.shows(`text:connected:${initial.origin}|relay:${initial.relay.url}`),
-  ).toBe(true);
-
-  // Case 2: Editing the address field clears pendingRelay so Connect does not reuse the old relay profile.
-  const app2 = await open(fixture, {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-    platform: "linux",
-    storage: { initial: JSON.stringify(initial) },
-  });
-  await app2.waitFor("label:Connect");
-  await app2.clear("label:Host address");
-  await app2.type("label:Host address", "192.168.1.50:8788");
-  await app2.press("label:Connect");
-  await app2.waitFor("text:connected:http://192.168.1.50:8788|relay:none");
-  expect(app2.shows("text:connected:http://192.168.1.50:8788|relay:none")).toBe(
-    true,
   );
 });
 
@@ -90,31 +69,29 @@ test("Connection hides .relay.yuki.invalid for relay-only offers, retries safely
   });
   const initial = await createRelayProfileFromOffer(offer, "Mobile Test");
 
-  // Placeholder .relay.yuki.invalid is replaced by hostName in the form and reconnects without addressFrom failing.
   const app1 = await open(fixture, {
     width: 1440,
     height: 900,
     locale: "en-US",
-    platform: "linux",
-    storage: { initial: JSON.stringify(initial) },
+    platform: "android",
+    storage: { initial: JSON.stringify(initial), paused: "1" },
   });
-  await app1.waitFor("label:Connect");
+  await app1.waitFor("label:Retry");
   expect(app1.texts().join("\n")).not.toContain(".relay.yuki.invalid");
-  await app1.press("label:Connect");
+  await app1.press("label:Retry");
   await app1.waitFor(
     `text:connected:${initial.origin}|relay:${initial.relay.url}`,
   );
 
-  // Pasting a yuki://pair?v=2 URI also populates friendly draft and preserves origin on retry.
   const appPaste = await open(fixture, {
     width: 1440,
     height: 900,
     locale: "en-US",
-    platform: "linux",
+    platform: "android",
   });
-  await appPaste.waitFor("label:Connect to an existing host");
-  await appPaste.press("label:Connect to an existing host");
-  await appPaste.type("label:Host address", encodePairingOffer(offer));
+  await appPaste.waitFor("label:Paste pairing link");
+  await appPaste.press("label:Paste pairing link");
+  await appPaste.type("label:Pairing link", encodePairingOffer(offer));
   await appPaste.press("label:Connect");
   await appPaste.waitFor(
     `text:connected:${initial.origin}|relay:${initial.relay.url}`,
@@ -123,12 +100,6 @@ test("Connection hides .relay.yuki.invalid for relay-only offers, retries safely
     .texts()
     .filter((line) => !line.startsWith("connected:"));
   expect(nonDebugTexts.join("\n")).not.toContain(".relay.yuki.invalid");
-  // Clicking Connect again (e.g. manual retry after paste/scan) reuses preserved origin without addressFrom throwing.
-  await appPaste.press("label:Connect");
-  await appPaste.waitFor(
-    `text:connected:${initial.origin}|relay:${initial.relay.url}`,
-  );
-
   // Lost Relay connection auto-recovers on the 5s poll as soon as Relay /up answers 200 "ok".
   let relayHealthy = false;
   const appLost = await open(fixture, {

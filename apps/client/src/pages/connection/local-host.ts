@@ -13,11 +13,6 @@ import { addressFrom } from "../../services/host";
 import { problemDetail } from "../../services/problem-text";
 import { uiText } from "../../i18n";
 
-export const isDesktopPlatform = ["macos", "linux", "windows"].includes(
-  platform.os,
-);
-export const canStartHost = isDesktopPlatform && !isFlatpak;
-
 export class LocalHostError extends Error {
   constructor(
     readonly kind: string,

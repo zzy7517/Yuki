@@ -1697,7 +1697,6 @@ function Fixture(props: { skin: PaletteId }) {
           chatRail={false}
           onChatRail={noop}
           onFonts={noop}
-          onConnect={noop}
         />
       </View>
       <If when={address.includes("quota-log")}>

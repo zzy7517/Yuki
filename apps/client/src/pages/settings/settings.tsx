@@ -62,7 +62,6 @@ export function Settings(
   props: AppearanceProps & {
     initial: SettingsSection;
     layout: Layout;
-    onConnect?: () => void;
     onTask: (id: string, returnToPage?: boolean) => void;
     onConversation?: (id: string) => void;
     /** Start from a template instead: the workspace opens the template gallery; no link without it. */

@@ -238,3 +238,46 @@ test("tablet pairing leaves the full screen to the scanner", async () => {
   await app.press("label:Scan the code on your computer");
   expect(app.count("role:dialog")).toBe(0);
 });
+
+test("Web retries its site without a host picker or manual credentials", async () => {
+  const origin = "https://yuki.example.com";
+  const app = await open(fixture, {
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+    storage: { initial: JSON.stringify({ origin }), preFailed: "1" },
+    network: {
+      [origin + "/up"]: () => ({ error: "network unreachable" }),
+    },
+  });
+  await app.waitFor("text:Can't reach this address");
+  expect(app.shows("label:Change connection")).toBe(false);
+  expect(app.shows("label:Connect to an existing host")).toBe(false);
+  expect(app.shows("label:Host address")).toBe(false);
+  await app.press("label:Retry");
+  await app.waitFor(`text:connected:${origin}|relay:none`);
+});
+
+test("Web keeps the original site for retry after a 401 clears the socket", async () => {
+  const origin = "https://yuki.example.com";
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "web",
+    storage: { initial: JSON.stringify({ origin }), preFailed: "1" },
+    network: {
+      [origin + "/up"]: () => ({ status: 200, body: "ok" }),
+      [origin + "/ws"]: () => ({ status: 401, body: "" }),
+    },
+  });
+  await app.waitFor("text:This site requires authorization");
+  expect(
+    app.shows("text:Open the link shown when the host started, then retry."),
+  ).toBe(true);
+  expect(app.count("role:dialog")).toBe(1);
+  expect(app.shows("label:Host token")).toBe(false);
+  await app.press("label:Retry");
+  await app.waitFor(`text:connected:${origin}|relay:none`);
+});

@@ -1,7 +1,10 @@
-import { mount, signal, Storage, Text, View, windowSize } from "nsh";
+import { platform, mount, signal, Storage, Text, View, windowSize } from "nsh";
 import { Screen } from "../../src/components/theme";
 import { Connection } from "../../src/pages/connection";
-import { localHostFailure } from "../../src/pages/connection/mode";
+import {
+  connectionMode,
+  localHostFailure,
+} from "../../src/pages/connection/mode";
 import { LocalHostError } from "../../src/pages/connection/local-host";
 import { ReconnectingBanner } from "../../src/pages/connection/reconnecting-banner";
 import { createHost, Host, type HostAddress } from "../../src/services/host";
@@ -51,7 +54,7 @@ function Fixture(props: FixtureOptions) {
           </If>
           <If when={props.view === "connection"}>
             <Connection
-              initial={props.paused ? null : props.initial}
+              mode={connectionMode(platform.os)}
               layout={layout()}
               resuming={retries() > 0}
               localFailure={retries() ? undefined : failure}
