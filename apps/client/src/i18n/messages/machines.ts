@@ -12,6 +12,16 @@ export const machinesMessages = {
   layerDevice: ["FUSE device", "FUSE 设备"],
   layerHelper: ["FUSE 3 helper", "FUSE 3 工具"],
   layerProgram: ["LayerFS", "LayerFS"],
+  layerSharedStorage: ["Shared baselines and snapshots", "共享基线与快照"],
+  layerWritableStorage: [
+    "Writable layers ({{count}})",
+    "写入层（{{count}} 个）",
+  ],
+  layerDatabaseTotal: ["Database disk usage", "数据库占用合计"],
+  layerStorageNote: [
+    "Includes all projects on this machine and space reserved by the databases. Disabling LayerFS keeps this data",
+    "含该机所有项目和数据库预留空间，停用 LayerFS 后仍会保留",
+  ],
   layerReady: ["Ready", "可用"],
   layerUnavailable: ["Unavailable", "不可用"],
   layerDetected: ["Detected", "已检测到"],

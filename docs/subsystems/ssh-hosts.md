@@ -24,6 +24,8 @@
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 
+`worktree.leftovers` 在扫描工作区时可附带按路径索引的写入层占用，`worktree.layerGuide` 可附带该执行机的数据库占用汇总。两者均由执行机[读取文件元数据](../../packages/reposcan/src/layerfs/storage.ts)，不传回登记表内容。旧程序省略可选字段时沿用目录大小和环境检查。详见[任务工作空间](tasks.md#layerfs-工作空间)。
+
 主机收到 `layerfs.guide` 时向支持 `worktree.layerGuide` 的远端程序查询执行机检查结果。旧程序仅返回原有状态，无法查询时保留离线或升级提示。主机不会将本机的系统和安装建议套用到远端。
 
 用户在 SSH 主机详情点击安装时，[主机](../../apps/host/src/product.ts) 核对远端程序声明的 `worktree.layerfs` 和平台，先查询执行机状态，仅在缺少程序且条件满足时选择该平台的[安装包](../layerfs-release.md)。传输前后确认仍是原远端程序，断线不会改投本机或新连接。离线包由 [sendLayerPackage](../../apps/host/src/ssh/deploy.ts) 通过 SSH 传到远端用户目录。在线包由[远端服务](../../apps/remote/src/daemon/services.ts)下载。两者都会在远端校验 SHA-256 并试挂载。旧程序提示重连，离线时不能安装。[SSH 测试](../../apps/host/test/layerfs.test.ts)覆盖传输和两端设置隔离。

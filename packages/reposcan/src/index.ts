@@ -81,6 +81,8 @@ export {
   keptForIgnoredFiles,
   type Leftover,
   leftoverWorktrees,
+  worktreeInventory,
+  type WorktreeInventory,
   removeDeadWorktree,
   removeWorktree,
   takeAwayWorktree,

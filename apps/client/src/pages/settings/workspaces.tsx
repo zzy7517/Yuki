@@ -428,7 +428,7 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
           </Label>
         </Selectable>
         <If when={factsText(props.view) !== ""}>
-          <Label variant="small" tone="muted" lines={2}>
+          <Label variant="small" tone="muted">
             {factsText(props.view)}
           </Label>
         </If>

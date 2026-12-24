@@ -215,7 +215,7 @@ function isLayerProjectName(value: string): boolean {
   return /^tasks\/p[a-f0-9]{32}$/.test(value);
 }
 
-function parseLayerRecordData(data: unknown): RecordOfLayer | undefined {
+export function parseLayerRecordData(data: unknown): RecordOfLayer | undefined {
   if (
     data !== null &&
     typeof data === "object" &&

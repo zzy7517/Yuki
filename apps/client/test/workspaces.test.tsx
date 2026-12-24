@@ -38,6 +38,15 @@ test("follows the workspaces target so pushes reach the page", async () => {
   await app.waitFor("text:Watching: workspaces");
 });
 
+test("distinguishes the writable layer from the directory including shared files", async () => {
+  const app = await openIt();
+  const text = app.texts().join(" ");
+  expect(text).toContain("LayerFS writable layer 1.0 KB");
+  expect(text).toContain("Directory size 46.9 KB including shared files");
+  expect(text).toContain("Directory size 11.7 KB");
+  expect(text).toContain("LayerFS writable layer size unknown");
+});
+
 test("lists each worktree with what it holds and what the rules make of it", async () => {
   const app = await openIt();
   // A task's worktree: its number, its title, its machine, its branch, its path, what it holds,
@@ -80,6 +89,10 @@ test("says the same in Chinese", async () => {
     "工作区什么时候删",
     "任务结束就删掉它的工作区",
     "没有未提交的改动",
+    "目录大小 11.7 KB",
+    "LayerFS 写入层占用 1.0 KB",
+    "目录大小 46.9 KB（含共享文件）",
+    "LayerFS 写入层占用未知",
     "提交全部已合并",
     "会被删除：任务结束就删掉它的工作区",
     "已暂存 1，未暂存 0，未跟踪 2",

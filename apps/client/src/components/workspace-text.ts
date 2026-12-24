@@ -84,10 +84,20 @@ export function factsText(view: WorkspaceView): string {
   if (facts === null) return uiText("workspacesNotScanned");
   if (facts.state !== "present") return "";
   // B / KB / MB / GB are the same in both languages; `fileSize` already speaks them.
+  const bytes = facts.layerfsOverlayBytes;
+  let layer = "";
+  if (bytes !== undefined) {
+    layer =
+      bytes !== null && Number.isSafeInteger(bytes) && bytes >= 0
+        ? uiText("workspacesLayerOverlay", { size: fileSize(bytes) })
+        : uiText("workspacesLayerUnknown");
+  }
   const size =
     facts.sizeBytes === null
       ? ""
-      : uiText("workspacesSize", { size: fileSize(facts.sizeBytes) });
+      : uiText(bytes === undefined ? "workspacesSize" : "workspacesLayerSize", {
+          size: fileSize(facts.sizeBytes),
+        });
   const changes = facts.changes;
   const work =
     changes === null
@@ -116,5 +126,7 @@ export function factsText(view: WorkspaceView): string {
       : facts.ahead === 0
         ? uiText("workspacesAheadNone")
         : uiText("workspacesAhead", { ahead: facts.ahead });
-  return [size, work, lost, ahead].filter((part) => part !== "").join(" · ");
+  return [layer, size, work, lost, ahead]
+    .filter((part) => part !== "")
+    .join(" · ");
 }
