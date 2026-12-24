@@ -13,6 +13,7 @@ import {
 } from "../src/pages/chat/widgets/artifact-webview";
 import {
   clearArtifactKv,
+  countScopedArtifacts,
   hasArtifactDrafts,
   hasLiveArtifactsList,
   isArtifactDeleted,
@@ -640,6 +641,24 @@ test("isArtifactDeleted ignores stale hello snapshot (version 0) and reacts to l
   expect(isArtifactDeleted(fakeHost as never, "art-archived")).toBe(true);
   expect(isArtifactDeleted(fakeHost as never, "art-stale")).toBe(false);
   expect(isArtifactDeleted(fakeHost as never, "art-gone")).toBe(true);
+
+  // countScopedArtifacts filters by scope and ignores archived artifacts with zero RPCs.
+  const scopedHost = {
+    can: (op: string) => op === "artifacts.list",
+    section: <T,>(target: string, key: string): T | undefined =>
+      target === "artifacts" && key === "list"
+        ? ([
+            { id: "a1", taskId: "t1", conversationId: "c1", archivedAt: null },
+            { id: "a2", taskId: "t1", conversationId: "c1", archivedAt: 100 },
+            { id: "a3", taskId: null, conversationId: "c1", archivedAt: null },
+          ] as unknown as T)
+        : undefined,
+  };
+  expect(countScopedArtifacts(scopedHost as never, { taskId: "t1" })).toBe(1);
+  expect(
+    countScopedArtifacts(scopedHost as never, { conversationId: "c1" }),
+  ).toBe(2);
+  expect(countScopedArtifacts(scopedHost as never, { taskId: "t2" })).toBe(0);
 });
 
 test("new artifact card under stale hello snapshot stays openable without flashing deleted, then reflects delete and undo", async () => {
@@ -654,8 +673,12 @@ test("new artifact card under stale hello snapshot stays openable without flashi
   await app.press("text:Architecture Review");
   await app.waitFor("id:artifact-card-art-plan");
 
-  // Under stale `hello` snapshot (`version: 0`, empty list), card must NOT show "Artifact deleted".
+  // Under stale `hello` snapshot (`version: 0`, empty list), card must NOT show "Artifact deleted",
+  // and passive header/tab count reads must NOT fire duplicate `artifacts.list` RPCs.
   expect(app.shows("id:artifact-card-art-plan >> text:Artifact deleted")).toBe(
+    false,
+  );
+  expect(calls(app).some((line) => line.startsWith("artifacts.list "))).toBe(
     false,
   );
   await app.waitFor("id:artifact-card-art-plan >> label:Open");

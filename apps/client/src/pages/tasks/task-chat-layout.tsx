@@ -3,7 +3,7 @@ import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
 import {
-  useArtifactsList,
+  countScopedArtifacts,
   type OpenArtifactInput,
 } from "../../services/artifacts";
 import { cleanup, computed, effect, signal, View } from "nsh";
@@ -32,7 +32,7 @@ import {
   pluginActionsOf,
 } from "../../plugins";
 import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
+import { follow, useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
 import { CenterTabBody } from "../chat/center-tab-body";
 import {
@@ -116,14 +116,11 @@ export function TaskChatLayout(props: {
   });
   const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
   const hasArtifacts = () => !props.docked && host.can("artifacts.list");
-  const taskArtifacts = useArtifactsList(host, {
-    scope: () => ({ taskId: props.id }),
-    enabled: hasArtifacts,
-  });
-  const taskArtifactCount = () =>
-    hasArtifacts() ? taskArtifacts.items().length : 0;
+  follow(() => (hasArtifacts() ? "artifacts" : undefined));
   const collapsedArtifactCount = () =>
-    !workspaceOpen() ? taskArtifactCount() : 0;
+    hasArtifacts() && !workspaceOpen()
+      ? countScopedArtifacts(host, { taskId: props.id })
+      : 0;
   const workspaceToggleLabel = () => {
     const count = collapsedArtifactCount();
     if (count <= 0) return uiText("workspacePanel");

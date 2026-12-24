@@ -60,7 +60,7 @@ import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
 import { chatTabs, MAIN_TAB_ID } from "./center-tabs-state";
 import {
-  useArtifactsList,
+  countScopedArtifacts,
   type OpenArtifactInput,
 } from "../../services/artifacts";
 import {
@@ -525,11 +525,6 @@ export function Conversation(props: {
   // The requests between agents a timeline row may be about, kept current while the chat is open.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
   follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
-  const hasChatArtifacts = () => !globalHome() && host.can("artifacts.list");
-  const chatArtifacts = useArtifactsList(host, {
-    scope: () => ({ conversationId: props.id }),
-    enabled: hasChatArtifacts,
-  });
   const approvals = () =>
     host
       .list<CaptainOperationView>("captain", "operations")
@@ -550,8 +545,8 @@ export function Conversation(props: {
     !browsing() && capabilities().panel && props.layout === "desktop";
   const panelOpen = () => panelColumn() && desktopPanel.open();
   const collapsedChatArtifactCount = () =>
-    hasChatArtifacts() && !panelOpen() && !drawer()
-      ? chatArtifacts.items().length
+    !globalHome() && !panelOpen() && !drawer()
+      ? countScopedArtifacts(host, { conversationId: props.id })
       : 0;
   const panelToggleLabel = () => {
     if (panelOpen()) return uiText("hidePanel");

@@ -29,8 +29,8 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { useArtifactsList } from "../../services/artifacts";
-import { useHost } from "../../services/host";
+import { countScopedArtifacts } from "../../services/artifacts";
+import { follow, useHost } from "../../services/host";
 import { Field } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
@@ -73,15 +73,12 @@ export function WorkspacePanel(props: {
   const state = createWorkspaceState(props.target, props.repos ?? []);
   const artifactsTabOpen = signal(false);
   const canArtifacts = () => host.can("artifacts.list");
-  const artifactsList = useArtifactsList(host, {
-    scope: () => ({
+  follow(() => (canArtifacts() ? "artifacts" : undefined));
+  const artifactCount = () =>
+    countScopedArtifacts(host, {
       taskId: props.target.taskId,
       conversationId: props.target.conversationId,
-    }),
-    enabled: canArtifacts,
-  });
-  const artifactCount = () =>
-    canArtifacts() ? artifactsList.items().length : 0;
+    });
   const activeTab = (): PanelModeTab =>
     canArtifacts() && artifactsTabOpen() ? "artifacts" : state.tab();
   const selectTab = (next: PanelModeTab) => {

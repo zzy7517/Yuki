@@ -357,14 +357,21 @@ export async function clearArtifactKv(
 
 const LIVE_ARTIFACTS_LIMIT = 200;
 
+function hasLiveTarget(
+  host: Pick<ClientHost, "state">,
+  targetName: string,
+): boolean {
+  const target = host.state().targets[targetName];
+  return target !== undefined && target.version > 0;
+}
+
 /**
  * Whether `host` holds an actively subscribed live `"artifacts"` snapshot (`version > 0`),
  * as opposed to a static `hello` eager snapshot (`version === 0`) that receives no incremental
  * updates until a subscriber follows `"artifacts"`.
  */
 export function hasLiveArtifactsList(host: Pick<ClientHost, "state">): boolean {
-  const target = host.state().targets.artifacts;
-  return target !== undefined && target.version > 0;
+  return hasLiveTarget(host, "artifacts");
 }
 
 /**
@@ -383,8 +390,7 @@ export function isArtifactDeleted(
   artifactId: string,
 ): boolean {
   const targetName = stateTargets.artifact(artifactId);
-  const itemTarget = host.state().targets[targetName];
-  if (itemTarget !== undefined && itemTarget.version > 0) {
+  if (hasLiveTarget(host, targetName)) {
     const subscribedMeta = host.section<ArtifactDetail | null>(
       targetName,
       "meta",
@@ -416,8 +422,6 @@ export interface ArtifactsListScope {
 export interface UseArtifactsListOptions {
   /** Reactive scope filter (task, conversation, or project). */
   scope?: () => ArtifactsListScope | undefined;
-  /** Whether this consumer is active (default `() => true`). When `false`, skips subscribing and RPCs. */
-  enabled?: () => boolean;
   /** Maximum rows requested when issuing an RPC fallback. */
   limit?: number;
   /** Subscribe to the live `"artifacts"` state target (default `true`). */
@@ -444,6 +448,27 @@ function hasArtifactScope(scope: ArtifactsListScope | undefined): boolean {
 }
 
 /**
+ * Count active (non-archived) artifacts matching `scope` from the host's `"artifacts"` list.
+ * Pure reactive read — avoids duplicate `useArtifactsList` RPCs, signals, and sorting when
+ * a header toggle or tab badge only needs the live count.
+ */
+export function countScopedArtifacts(
+  host: Pick<ClientHost, "can" | "section">,
+  scope: ArtifactsListScope,
+): number {
+  if (!host.can("artifacts.list")) return 0;
+  const list = host.section<ArtifactSummary[]>("artifacts", "list");
+  if (list === undefined) return 0;
+  let count = 0;
+  for (const item of list) {
+    if (item.archivedAt === null && matchesArtifactScope(item, scope)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
  * Unified reactive artifact list hook for global, scoped, and mention-autocomplete consumers.
  *
  * Distinguishes actively subscribed live state (`version > 0`, where `[]` after deleting the
@@ -457,10 +482,8 @@ export function useArtifactsList(
 ) {
   const subscribe = options.subscribe ?? true;
   const eager = options.eager ?? true;
-  const isEnabled = () =>
-    host.can("artifacts.list") && (options.enabled?.() ?? true);
   if (subscribe) {
-    follow(() => (isEnabled() ? "artifacts" : undefined));
+    follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
   }
 
   const fetched = signal<ArtifactSummary[] | undefined>(undefined);
@@ -501,7 +524,7 @@ export function useArtifactsList(
   });
 
   async function refresh(): Promise<void> {
-    if (!isEnabled()) return;
+    if (!host.can("artifacts.list")) return;
     const scope = options.scope?.();
     const mine = ++requestSeq;
     loading.set(true);
@@ -533,7 +556,7 @@ export function useArtifactsList(
    * list is present (not a stale `hello` snapshot), and never permanently locks out future
    * fetches when an earlier fetch returned empty. */
   function request(): void {
-    if (!isEnabled()) return;
+    if (!host.can("artifacts.list")) return;
     if (untracked(() => isLiveSubscribed() && liveList() !== undefined)) return;
     if (untracked(() => loading())) return;
     const existing = untracked(() => fetched());
@@ -543,7 +566,7 @@ export function useArtifactsList(
 
   if (eager) {
     effect(() => {
-      if (!isEnabled()) return;
+      if (!host.can("artifacts.list")) return;
       const scope = options.scope?.();
       const scoped = hasArtifactScope(scope);
       const live = untracked(() => liveList());
@@ -559,7 +582,6 @@ export function useArtifactsList(
   }
 
   const items = computed((): ArtifactSummary[] => {
-    if (!isEnabled()) return [];
     const scope = options.scope?.();
     const scoped = hasArtifactScope(scope);
     const live = liveList();

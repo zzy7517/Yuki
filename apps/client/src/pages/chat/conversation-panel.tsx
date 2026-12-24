@@ -37,7 +37,7 @@ import { LeaderTasks } from "./leader-tasks";
 import { partitionLeaderTasks } from "./leader-tasks-model";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import {
-  useArtifactsList,
+  countScopedArtifacts,
   type OpenArtifactInput,
 } from "../../services/artifacts";
 
@@ -129,12 +129,10 @@ export function ConversationPanel(props: {
       : undefined,
   );
   const hasArtifacts = () => !props.global && host.can("artifacts.list");
-  const artifactsList = useArtifactsList(host, {
-    scope: () => ({ conversationId: props.id }),
-    enabled: hasArtifacts,
-  });
   const artifactCount = () =>
-    hasArtifacts() ? artifactsList.items().length : 0;
+    hasArtifacts()
+      ? countScopedArtifacts(host, { conversationId: props.id })
+      : 0;
   const tabs = () => {
     const base: { value: PanelTab; label: string; count?: number }[] =
       props.global
