@@ -692,8 +692,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
         }),
       }),
     );
-    expect(one.log()).toContain(
-      "a record too large for the connection was left out",
+    await until(
+      () =>
+        one
+          .log()
+          .includes("a record too large for the connection was left out"),
+      "the daemon log to record the left-out frame",
     );
     // A session opened after it is served as ever.
     const next = await client.ask<{ sessionId: string }>(
@@ -2094,8 +2098,10 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(shim.notes.filter((note) => note.method === "mcp.write")).toEqual(
       [],
     );
-    expect(one.log()).toMatch(
-      /\[mcp\] shim connected \{"bridgeId":"bridge-early"/,
+    await until(
+      () =>
+        /\[mcp\] shim connected \{"bridgeId":"bridge-early"/.test(one.log()),
+      "the daemon log to record shim connection",
     );
     expect(one.log()).not.toContain("shim asked for an unknown bridge");
     const status = await host.ask<{
