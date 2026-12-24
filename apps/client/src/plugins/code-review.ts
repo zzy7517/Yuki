@@ -12,22 +12,28 @@ import {
   type WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { signal } from "nsh";
-import { showToast } from "../../components/toast";
-import { uiText } from "../../i18n";
-import { hostIdentity } from "../../services/host-storage-key";
-import {
-  cachedReviewReport,
-  isPluginActionActive,
-  rememberReviewReport,
-  type ClientHost,
-} from "../../services/plugin-triggers";
-import { problemText } from "../../services/problem-text";
+import { showToast } from "../components/toast";
+import { uiText } from "../i18n";
 import {
   annotationBlockedText,
   annotationSendErrorText,
   resolveTaskAnnotationAccess,
   type TaskAnnotationAccess,
-} from "./workspace-annotation";
+} from "../pages/chat/workspace-annotation";
+import { hostIdentity } from "../services/host-storage-key";
+import { problemText } from "../services/problem-text";
+import {
+  cachedReviewReport,
+  isPluginActionActive,
+  rememberReviewReport,
+  type ClientHost,
+} from "./triggers";
+
+const CODE_REVIEW_ACTION_ID = "yuki.code-review:run";
+
+export function isCodeReviewEnabled(host: ClientHost): boolean {
+  return isPluginActionActive(host, CODE_REVIEW_ACTION_ID);
+}
 
 export type FinishingTouchKind =
   | "fix_selected"
@@ -145,7 +151,7 @@ export async function loadTaskReviewReport(
   taskId: string,
   directoryId?: string,
 ): Promise<CodeReviewReport | null> {
-  if (!isPluginActionActive(host, "yuki.code-review:run")) return null;
+  if (!isCodeReviewEnabled(host)) return null;
   try {
     const reply = await host.call<{ report: CodeReviewReport | null }>(
       "codeReview",

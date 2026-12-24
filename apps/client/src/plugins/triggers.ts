@@ -10,9 +10,9 @@ import type {
 import { signal } from "nsh";
 import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
-import type { createHost } from "./host";
-import { hostIdentity } from "./host-storage-key";
-import { problemText } from "./problem-text";
+import type { createHost } from "../services/host";
+import { hostIdentity } from "../services/host-storage-key";
+import { problemText } from "../services/problem-text";
 
 export type ClientHost = ReturnType<typeof createHost>;
 

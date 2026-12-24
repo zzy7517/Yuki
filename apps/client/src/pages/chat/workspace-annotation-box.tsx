@@ -1,7 +1,10 @@
 import type { DiffExplainLocalResult } from "@yuki/client-contracts";
 import { effect, type InputRef, type JSX, signal, untracked, View } from "nsh";
-import { PluginActionSlot } from "../../components/plugin-action-slot";
-import { isLocalExplainResult } from "../../services/plugin-triggers";
+import {
+  PluginActionSlot,
+  diffExplainSelectionLabel,
+  isLocalExplainResult,
+} from "../../plugins";
 import {
   border,
   control,
@@ -159,6 +162,7 @@ function AnnotationLayer(props: {
             slot="diff.annotation"
             compact
             tone="ghost"
+            labelFor={diffExplainSelectionLabel}
             context={() => ({
               ...(access().writable
                 ? { taskId: (access() as { taskId: string }).taskId }

@@ -21,13 +21,13 @@ import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
 import { border } from "../../components/tokens";
 import { StatusDot } from "../../components/status-dot";
-import { PluginActionSlot } from "../../components/plugin-action-slot";
 import {
+  PluginActionSlot,
   cachedReviewReport,
-  isPluginActionActive,
+  isCodeReviewEnabled,
+  loadTaskReviewReport,
   pluginActionsOf,
-} from "../../services/plugin-triggers";
-import { loadTaskReviewReport } from "../chat/workspace-review-bridge";
+} from "../../plugins";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
@@ -379,7 +379,7 @@ export function TaskChatLayout(props: {
         {() => {
           effect(() => {
             const dirId = selected()?.id;
-            if (!isPluginActionActive(host, "yuki.code-review:run")) return;
+            if (!isCodeReviewEnabled(host)) return;
             if (cachedReviewReport(host, props.id, dirId)) return;
             void loadTaskReviewReport(host, props.id, dirId);
           });

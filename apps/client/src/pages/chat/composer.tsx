@@ -89,7 +89,7 @@ import {
   isTaskOnlyPluginAction,
   matchPluginSlash,
   pluginActionsOf,
-} from "../../services/plugin-triggers";
+} from "../../plugins";
 import {
   drainOutbox,
   openComposerDraft,

@@ -1,6 +1,6 @@
 import type { CodeReviewFinding } from "@yuki/client-contracts";
 import { View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
+import { Button, colors, Label, row } from "../components";
 import {
   border,
   control,
@@ -8,10 +8,10 @@ import {
   radius,
   space,
   weight,
-} from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { Badge } from "../../ui/badge";
-import { CheckControl } from "../../ui/selection-controls";
+} from "../components/tokens";
+import { uiText } from "../i18n";
+import { Badge } from "../ui/badge";
+import { CheckControl } from "../ui/selection-controls";
 
 function severityTone(
   severity: CodeReviewFinding["severity"],

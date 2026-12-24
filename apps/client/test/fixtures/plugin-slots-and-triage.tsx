@@ -18,9 +18,9 @@ import { NotificationHost } from "../../src/components/notifications";
 import {
   PluginActionSlot,
   PluginReportModal,
-} from "../../src/components/plugin-action-slot";
+  ReviewFindingCard,
+} from "../../src/plugins";
 import { space } from "../../src/components/tokens";
-import { ReviewFindingCard } from "../../src/pages/chat/review-finding-card";
 import { TaskTriageBadges } from "../../src/pages/tasks/priority-badge";
 import { createHost, Host } from "../../src/services/host";
 

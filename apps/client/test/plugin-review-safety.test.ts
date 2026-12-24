@@ -8,20 +8,18 @@ import type {
 } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
+  cachedExplainReport,
+  cachedReviewReport,
   clearSelectedReviewFindings,
   diffContainsFindingLine,
   isReviewBaselineFresh,
   isReviewFindingSelected,
-  toggleReviewFindingSelected,
-} from "../src/pages/chat/workspace-review-bridge";
-import {
-  cachedExplainReport,
-  cachedReviewReport,
   matchPluginSlash,
   rememberExplainReport,
   rememberReviewReport,
+  toggleReviewFindingSelected,
   type ClientHost,
-} from "../src/services/plugin-triggers";
+} from "../src/plugins";
 
 function fakeHost(
   origin: string,

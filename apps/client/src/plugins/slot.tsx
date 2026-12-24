@@ -19,15 +19,22 @@ import {
   isLocalExplainResult,
   isTriageReport,
   pluginActionsOf,
-} from "../services/plugin-triggers";
+} from "./triggers";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Modal, dialogWidth } from "../ui/dialog";
-import { iconPaths, type IconName } from "./icons";
-import { SmoothScroll } from "./smooth-scroll";
-import { Icon, Label } from "./text";
-import { colors, row } from "./theme";
-import { border, control, icon, radius, space, weight } from "./tokens";
+import { iconPaths, type IconName } from "../components/icons";
+import { SmoothScroll } from "../components/smooth-scroll";
+import { Icon, Label } from "../components/text";
+import { colors, row } from "../components/theme";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../components/tokens";
 
 function safeIcon(name: string | undefined): IconName {
   if (name && Object.hasOwn(iconPaths, name)) return name as IconName;
@@ -62,6 +69,8 @@ export function PluginActionSlot(props: {
   tone?: "plain" | "ghost";
   /** Optional allowlist of action IDs to show in this slot instance. */
   onlyActionIds?: readonly string[];
+  /** Optional slot-specific label override for rendered actions. */
+  labelFor?: (action: PluginActionView) => string | undefined;
   /** Custom handler; when omitted, opens the shared read-only `PluginReportModal`. */
   onResult?: (result: PluginActionResult, action: PluginActionView) => void;
 }) {
@@ -115,10 +124,7 @@ export function PluginActionSlot(props: {
             const busy = () => runningId() === item().id;
             const pill = () => Boolean(props.compact && item().compact);
             const label = () =>
-              props.slot === "diff.annotation" &&
-              item().id === "yuki.diff-explain:run"
-                ? uiText("pluginActionExplainSelection")
-                : pluginActionLabel(item());
+              props.labelFor?.(item()) ?? pluginActionLabel(item());
             return (
               <View
                 testID={`plugin-action-${item().id}`}

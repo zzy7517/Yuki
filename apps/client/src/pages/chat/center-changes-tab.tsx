@@ -11,25 +11,24 @@ import type {
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { ActionItem, ActionMenu } from "../../components";
-import { PluginActionSlot } from "../../components/plugin-action-slot";
 import {
+  PluginActionSlot,
   cachedExplainReport,
   cachedReviewReport,
-  invokePluginAction,
+  directoryIdOfTarget,
+  ensureTaskDiffExplain,
   isCodeReviewReport,
+  isDiffExplainEnabled,
   isDiffExplainReport,
-  isPluginActionActive,
+  isReviewFindingSelected,
   rememberExplainReport,
   rememberReviewReport,
-} from "../../services/plugin-triggers";
-import { CheckControl } from "../../ui/selection-controls";
-import {
-  directoryIdOfTarget,
-  isReviewFindingSelected,
   resolveReviewTaskAccess,
   sendFinishingTouch,
+  setDiffExplainFileViewed,
   taskIdOfTarget,
-} from "./workspace-review-bridge";
+} from "../../plugins";
+import { CheckControl } from "../../ui/selection-controls";
 import {
   cleanup,
   computed,
@@ -228,8 +227,7 @@ export function CenterChangesTabView(props: {
   const taskId = () => taskIdOfTarget(props.tab.target);
   const directoryId = () => directoryIdOfTarget(props.tab.target);
   const explainEnabled = () =>
-    taskId() !== undefined &&
-    isPluginActionActive(host, "yuki.diff-explain:run");
+    taskId() !== undefined && isDiffExplainEnabled(host);
   const explainReport = (): DiffExplainReport | undefined => {
     const id = taskId();
     return id && explainEnabled()
@@ -256,15 +254,12 @@ export function CenterChangesTabView(props: {
     if (!force && cachedExplainReport(host, id, directoryId())) return;
     loadingExplain.set(true);
     try {
-      const result = await invokePluginAction(host, "yuki.diff-explain:run", {
+      await ensureTaskDiffExplain(host, {
         taskId: id,
         ...(directoryId() ? { directoryId: directoryId()! } : {}),
         ...(snapshot() ? { committed: snapshot()! } : {}),
         ...(force ? { force: true } : {}),
       });
-      if (result && isDiffExplainReport(result.data)) {
-        rememberExplainReport(host, result.data);
-      }
     } finally {
       loadingExplain.set(false);
     }
@@ -273,26 +268,7 @@ export function CenterChangesTabView(props: {
   async function toggleFileViewed(path: string, nextViewed: boolean) {
     const report = explainReport();
     if (!report) return;
-    try {
-      const reply = await host.call<{ viewedFiles: string[] }>(
-        "diffExplain",
-        "setViewed",
-        {
-          taskId: report.taskId,
-          directoryId: report.directoryId,
-          baseRef: report.baseRef,
-          headSha: report.headSha,
-          path,
-          viewed: nextViewed,
-        },
-      );
-      rememberExplainReport(host, {
-        ...report,
-        viewedFiles: reply.viewedFiles,
-      });
-    } catch {
-      // Non-fatal: keep existing viewed state on error.
-    }
+    await setDiffExplainFileViewed(host, report, path, nextViewed);
   }
 
   effect(() => {
