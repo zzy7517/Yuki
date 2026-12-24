@@ -27,7 +27,7 @@ import {
 } from "../components";
 import { EmptyState } from "../components/empty-state";
 import { canHover, MenuRule } from "../components/menu";
-import { control, icon, space } from "../components/tokens";
+import { border, control, icon, space } from "../components/tokens";
 import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { uiText, useText } from "../i18n";
 import { follow, useHost } from "../services/host";
@@ -964,6 +964,10 @@ export function ChatList(
           style={{
             ...(phone() ? { flexShrink: 0 } : listHeader),
             ...(!phone() ? { borderColor: c().border } : {}),
+            // Match the inset rows: the capsule starts at 8px, its label at 16px.
+            ...(props.inSidebar && work.available() && !props.collapsed
+              ? { paddingLeft: space[8] }
+              : {}),
             ...(props.collapsed
               ? { justifyContent: "center", paddingHorizontal: 0 }
               : {}),
@@ -994,7 +998,9 @@ export function ChatList(
                       ]}
                       subtle
                       labelVariant="caption"
-                      paddingHorizontal={space[8]}
+                      paddingHorizontal={
+                        props.inSidebar ? space[8] - border.hair : space[8]
+                      }
                       value={sidebarMode.get()}
                       onChange={switchMode}
                     />

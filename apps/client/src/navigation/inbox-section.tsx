@@ -349,7 +349,7 @@ function InboxAction(props: { label: string; onPress: () => void }) {
       labelTone="muted"
       size={headerHeight}
       focusRingKind="inset"
-      style={{ justifyContent: "flex-start", paddingHorizontal: space[12] }}
+      style={{ justifyContent: "flex-start", marginHorizontal: space[8] }}
     />
   );
 }

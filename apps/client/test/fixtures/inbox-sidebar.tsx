@@ -26,7 +26,9 @@ import { answerInbox } from "./inbox-actions";
 // both draw from the state they were given, and inbox actions update that state in place.
 
 const now = Date.now();
-const many = (UrlScheme.url() ?? "").endsWith("/many");
+const url = UrlScheme.url() ?? "";
+const many = url.endsWith("/many");
+const singleLeader = url.endsWith("/single-leader");
 
 const agent = (
   id: string,
@@ -219,10 +221,13 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
     host.state.update((state) => ({
       ...state,
       status: "open",
+      ops: singleLeader
+        ? ["conversations.openProjectChat", "artifacts.list", "schedules.list"]
+        : state.ops,
       targets: {
         ...state.targets,
         agents: target({ list: agents }),
-        projects: target({ list: projects }),
+        projects: target({ list: projects, singleLeader }),
         conversations: target({ list: conversations }),
         tasks: target({ list: tasks }),
         inbox: target({ items: inbox }),
@@ -256,6 +261,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 collapsed={collapsed()}
                 onToggle={() => collapsed.set(!collapsed())}
                 taskId={task()}
+                onOpenTask={singleLeader ? task.set : undefined}
                 onOpenInboxTask={(id) => {
                   task.set(id);
                   page.set("tasks");
