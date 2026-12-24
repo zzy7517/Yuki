@@ -142,6 +142,7 @@ export function WorkspaceRemoveDialog(props: {
         <Each of={views()}>
           {(view) => (
             <Selectable>
+              <Label variant="small">{view().machineName}</Label>
               <Label variant="small" tone="mutedInk" mono lines={2}>
                 {view().path}
               </Label>

@@ -1,3 +1,4 @@
+import { holdHostWhile } from "./host-switch";
 import type {
   RustAccelerationResults,
   RustHostStatusView,
@@ -67,6 +68,7 @@ export function RustAccelerationPanel(props: {
   const busy = signal<
     "" | "detect" | "toggle" | "install" | "update" | "rollback" | "uninstall"
   >("");
+  holdHostWhile(() => busy() !== "" && busy() !== "detect");
   const localView = signal<RustHostStatusView | undefined>(undefined);
   const failure = signal<string | undefined>(undefined);
   const confirmUninstall = signal(false);

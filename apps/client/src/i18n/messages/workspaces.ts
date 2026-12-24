@@ -7,6 +7,11 @@ export const workspacesMessages = {
     "Select All hosts to scan worktrees, manage cleanup rules or view history",
     "切换到「全部主机」可扫描工作区、管理清理规则和查看历史",
   ],
+  workspacesViewAll: ["View global cleanup", "查看全局清理"],
+  workspacesGlobalHint: [
+    "Scan all connected machines or tidy worktrees using the rules above",
+    "扫描所有已连接的机器，或按以上全局规则清理工作区",
+  ],
   workspacesRules: ["When a worktree goes", "工作区什么时候删"],
   workspacesList: ["Worktrees", "工作区列表"],
   cleanupHistory: ["View history", "查看历史"],
@@ -50,9 +55,9 @@ export const workspacesMessages = {
     "Git's safe delete: a branch not landed, or on another worktree, stays.",
     "只用 git 的安全删除：没合并、或另一个工作区在用的分支不删。",
   ],
-  workspacesScan: ["Look at what they hold", "读一下里面的情况"],
+  workspacesScan: ["Scan connected hosts", "扫描已连接主机"],
   workspacesScanning: ["Reading…", "正在读取…"],
-  workspacesLookNow: ["Tidy now", "立刻清理"],
+  workspacesLookNow: ["Apply cleanup rules now", "按规则立即清理"],
   workspacesLooking: ["Tidying…", "正在清理…"],
   workspacesNextLook: ["The next look is at {{time}}.", "下次清理：{{time}}。"],
   workspacesNoNextLook: [

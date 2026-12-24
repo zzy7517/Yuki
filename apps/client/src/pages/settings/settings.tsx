@@ -1,11 +1,7 @@
 import type { Layout } from "../../components";
 import type { AppearanceProps } from "./appearance";
-import {
-  settingSectionsOf,
-  useSettingsOverview,
-  type SettingsSection,
-} from "./overview";
-import { effect, signal, View } from "nsh";
+import { useSettingsOverview, type SettingsSection } from "./overview";
+import { computed, effect, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -25,8 +21,8 @@ import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { SettingCell, SettingGroup } from "../../ui";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
+import { sameHostIdentity } from "../../services/host-storage-key";
 import { useHost } from "../../services/host";
-import { useFeatures } from "../../services/features";
 import { useLoadState } from "../../services/load-status";
 import { LeaderSettings } from "./leader-settings";
 import { AgentEditor } from "./agents/editor";
@@ -38,7 +34,8 @@ import { Machines } from "./machines/machines";
 import { MachineLibrary } from "./library/machine-library";
 import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
-import { SettingsHostPicker } from "./host-picker";
+import { HostSwitchLocks } from "./host-switch";
+import { HostChoices, SettingsHostPicker } from "./host-picker";
 import {
   settingsGroup,
   SettingsNavigation,
@@ -58,17 +55,36 @@ import { UsageSettings } from "./usage";
 import { WorkspaceSettings } from "./workspaces";
 import { checkForUpdates, UpdateSettings } from "./updates/update";
 
-export function Settings(
-  props: AppearanceProps & {
-    initial: SettingsSection;
-    layout: Layout;
-    onTask: (id: string, returnToPage?: boolean) => void;
-    onConversation?: (id: string) => void;
-    /** Start from a template instead: the workspace opens the template gallery; no link without it. */
-    onTemplates?: () => void;
-    onClose: () => void;
-  },
-) {
+type SettingsProps = AppearanceProps & {
+  initial: SettingsSection;
+  layout: Layout;
+  onTask: (id: string, returnToPage?: boolean) => void;
+  onConversation?: (id: string) => void;
+  /** Start from a template instead: the workspace opens the template gallery; no link without it. */
+  onTemplates?: () => void;
+  onClose: () => void;
+};
+
+// Recreate the whole session (including forms, SSH logs and runtime caches)
+// when switching services. A refreshed relay credential keeps its identity.
+export function Settings(props: SettingsProps) {
+  const host = useHost();
+  const service = computed(host.address, { equals: sameHostIdentity });
+  return (
+    <Each of={[service()]}>
+      {() => {
+        const locks = signal(0);
+        return (
+          <HostSwitchLocks.Provider value={locks}>
+            <SettingsSession {...props} />
+          </HostSwitchLocks.Provider>
+        );
+      }}
+    </Each>
+  );
+}
+
+function SettingsSession(props: SettingsProps) {
   const host = useHost();
   const c = colors();
   const chrome = WindowChrome();
@@ -81,31 +97,59 @@ export function Settings(
       ? undefined
       : props.initial,
   );
+  const logHostId = signal<string>();
   const agent = signal<string | undefined>(undefined);
   const phone = () => props.layout === "phone";
-  const features = useFeatures();
+  const { available, machines, runtimes, summary, scope, people } =
+    useSettingsOverview(() => onlyMode(props.paletteId) ?? props.theme);
   effect(() => {
     const current = section();
     if (!current) return;
     if (host.state().status !== "open" && host.state().ops.length === 0) return;
-    const allowed = settingSectionsOf(
-      features,
-      host.can("agents.resolveRuntime") && host.can("agents.update"),
-    );
+    const allowed = available();
     if (!allowed.some(([name]) => name === current)) {
       section.set(allowed[0]?.[0]);
     }
   });
-  const { machines, runtimes, summary, scope, people } = useSettingsOverview(
-    () => onlyMode(props.paletteId) ?? props.theme,
+  // Pin even an implicit single-machine edit, but only once an editor opens.
+  // Adding a machine then keeps the editor. Removing one never redirects it.
+  effect(() => {
+    const name = section();
+    if (
+      name &&
+      scope.edits(name) &&
+      !scope.editId() &&
+      scope.choices().length === 1
+    )
+      scope.editId.set(scope.choices()[0]?.id);
+  });
+  const chooseTarget = (name: SettingsSection) =>
+    scope.edits(name) && !scope.target();
+  const missingView = (name: SettingsSection) =>
+    scope.filters(name) && scope.missingView();
+  const suspended = computed(() => {
+    const name = section();
+    return name && (chooseTarget(name) || missingView(name)) ? name : undefined;
+  });
+  const picker = (name: SettingsSection) => (
+    <If
+      when={
+        scope.choices().length > 1 &&
+        (scope.filters(name) || (scope.edits(name) && scope.target()))
+      }
+    >
+      <SettingsHostPicker
+        scope={scope}
+        edit={scope.edits(name)}
+        phone={phone()}
+      />
+    </If>
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
   const roster = (name: SettingsSection) =>
     name === "Custom agents" ||
     (name === "Agents" && !host.can("agents.resolveRuntime"));
   const sectionCount = (name: SettingsSection) => {
-    if (name === "Beta")
-      return scope.choices().length > 1 ? scope.selected()?.name : undefined;
     return (roster(name) ? people().length : undefined) || undefined;
   };
   const sectionHint = (name: SettingsSection) => {
@@ -193,7 +237,12 @@ export function Settings(
       count={sectionCount(name)}
       description={sectionHint(name)}
       phone={tall()}
-      actions={actions(name)}
+      actions={
+        <>
+          <If when={!phone()}>{picker(name)}</If>
+          {actions(name)}
+        </>
+      }
     />
   );
   const content = () => (
@@ -203,12 +252,67 @@ export function Settings(
           <SettingsNavigation
             current={section()}
             phone={phone()}
+            available={available}
             summary={summary}
-            scope={scope}
             onSelect={(next) => section.set(next)}
           />
         </If>
-        <If when={section()}>
+        <If when={suspended()}>
+          {(name) => (
+            <View style={grow}>
+              <If when={phone()}>
+                <Header
+                  title={text("settings")}
+                  layout="phone"
+                  onBack={() => section.set(undefined)}
+                  backIconSize={icon.md}
+                />
+              </If>
+              <SmoothScroll style={grow} scrollbar={false}>
+                <SettingsPageContainer phone={phone()}>
+                  <SettingsPageHeader
+                    title={sectionTitle(name())}
+                    phone={tall()}
+                    description={sectionHint(name())}
+                  />
+                  <If
+                    when={chooseTarget(name())}
+                    else={
+                      <EmptyState
+                        size="page"
+                        width="narrow"
+                        style={emptyStyle}
+                        status="empty"
+                        loading={null}
+                        error={null}
+                        empty={{
+                          title: uiText("settingsMissingHost"),
+                          actions: [
+                            {
+                              label: uiText("settingsViewAll"),
+                              onPress: () => scope.viewId.set(undefined),
+                            },
+                          ],
+                        }}
+                      />
+                    }
+                  >
+                    <HostChoices
+                      scope={scope}
+                      phone={phone()}
+                      testID={
+                        name() === "Beta"
+                          ? "beta-host-chooser"
+                          : "library-host-chooser"
+                      }
+                    />
+                  </If>
+                </SettingsPageContainer>
+              </SmoothScroll>
+            </View>
+          )}
+        </If>
+        <If when={suspended() ? undefined : section()}>
           {(current) => (
             <View style={grow}>
               <If when={phone() && !ownPhoneHeader(current())}>
@@ -218,9 +322,7 @@ export function Settings(
                   onBack={() => section.set(undefined)}
                   backIconSize={icon.md}
                 >
-                  <If when={scope.includes(current())}>
-                    <SettingsHostPicker scope={scope} phone inline />
-                  </If>
+                  {picker(current())}
                 </Header>
               </If>
               <If
@@ -306,8 +408,8 @@ export function Settings(
               </If>
               <If when={current() === "Logs"}>
                 <LogsSettings
+                  hostId={logHostId}
                   layout={props.layout}
-                  preferredMachineId={scope.selected()?.id}
                   onMachines={() => section.set("Machines")}
                   onBack={() => section.set(undefined)}
                 />
@@ -353,7 +455,7 @@ export function Settings(
               <If when={current() === "Runtimes"}>
                 <SmoothScroll style={grow} scrollbar={false}>
                   <RuntimeList
-                    machineId={scope.selected()?.id}
+                    machineId={scope.viewId()}
                     listing={runtimes}
                     phone={phone()}
                     header={pageHeader(current())}
@@ -371,7 +473,8 @@ export function Settings(
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings
-                  machineId={scope.selected()?.id}
+                  onViewAll={() => scope.viewId.set(undefined)}
+                  machineId={scope.viewId()}
                   phone={phone()}
                   header={pageHeader(current())}
                 />
@@ -384,7 +487,8 @@ export function Settings(
               </If>
               <If when={current() === "Usage"}>
                 <UsageSettings
-                  machineId={scope.selected()?.id}
+                  picker={<If when={!phone()}>{picker("Usage")}</If>}
+                  machineId={scope.viewId()}
                   phone={phone()}
                 />
               </If>
@@ -434,14 +538,10 @@ export function Settings(
             mode="named"
             id={value() === "new" ? undefined : value()}
             machineId={
-              value() === "new" && scope.includes("Agents")
-                ? scope.selected()?.id
+              value() === "new" && scope.filters("Agents")
+                ? scope.viewId()
                 : undefined
             }
-            onCreated={(made) => {
-              if (scope.selected())
-                scope.select(made.machineId ?? host.primaryId());
-            }}
             phone={phone()}
             tablet={props.layout === "tablet"}
             onClose={() => agent.set(undefined)}
@@ -485,7 +585,7 @@ export function Settings(
                     <>
                       <Icon name="right" size={icon.sm} tone="faint" />
                       <Label variant="small" tone="muted">
-                        {settingsGroup(current(), scope)}
+                        {settingsGroup(current())}
                       </Label>
                       <Icon name="right" size={icon.sm} tone="faint" />
                       <Label

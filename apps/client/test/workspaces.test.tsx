@@ -240,4 +240,16 @@ test("a single host keeps per-worktree actions and hides shared cleanup controls
   expect(app.texts()).not.toContain("When a worktree goes");
   expect(app.texts()).not.toContain("View history");
   expect(shows(app, "Select All hosts")).toBe(true);
+  await app.press("label:Remove #15 Remote fix");
+  await app.waitFor(dialog);
+  await app.press("label:Remove");
+  await sent(app, 'workspaces.remove {"keys":["task:t4:p1"]}');
+  await app.press("label:View global cleanup");
+  await app.waitFor("text:When a worktree goes");
+  expect(app.texts()).toContain("Calls: 1");
+  await app.press("label:Scan connected hosts");
+  await sent(app, "workspaces.scan {}");
+  await app.press("label:Apply cleanup rules now");
+  await sent(app, "workspaces.runNow {}");
+  app.dispose();
 });

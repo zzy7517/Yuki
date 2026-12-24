@@ -1,7 +1,9 @@
+import { holdHostWhile } from "../host-switch";
 import {
   createLibrarySelection,
   createPendingReconciler,
   sameStringSet,
+  useLibraryEffects,
 } from "../library/controller";
 import type {
   AgentRuntimeInfo,
@@ -20,7 +22,6 @@ import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import { colors, grow, row } from "../../../components";
 import { StatusDot } from "../../../components/status-dot";
 import { EmptyState } from "../../../components/empty-state";
-import { showToast } from "../../../components/toast";
 import { control, space, weight } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
@@ -188,6 +189,7 @@ export function McpSettings(props: {
   onBack: () => void;
 }) {
   const host = useHost();
+  const { notify, current, online } = useLibraryEffects();
   const text = useText();
   follow(() => (host.can("mcp.add") ? "mcp" : undefined));
   follow(() => "agents");
@@ -227,6 +229,7 @@ export function McpSettings(props: {
       (wait.agents === undefined || sameStringSet(wait.agents, now.agents)) &&
       (wait.enabled === undefined || wait.enabled === now.enabled),
   );
+  holdHostWhile(() => !!editor() || !!renaming() || !!removing());
   const pendingOf = (id: string): Pending => pending.get(id) ?? {};
   const setPending = (id: string, next: Pending | undefined): void =>
     pending.set(
@@ -345,7 +348,8 @@ export function McpSettings(props: {
     void host
       .call("mcp", "check", { ids })
       .catch((error: unknown) => {
-        showToast({ title: problemDetail(error) });
+        if (!current()) return;
+        notify({ title: problemDetail(error) });
         // Keep the slot marked in `asked` across backoff so a failing RPC never spins in a tight loop.
         const handle = setTimeout(() => {
           retryTimers.delete(handle);
@@ -527,7 +531,7 @@ export function McpSettings(props: {
       if (handoffShareId === id) handoffShareId = undefined;
       setPending(id, undefined);
       undo?.();
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
       return undefined;
     }
   };
@@ -551,7 +555,7 @@ export function McpSettings(props: {
     target: ChipAgent,
     kind: "native" | "shared" | "diff" = "native",
   ): void => {
-    showToast({
+    notify({
       title: uiText(
         kind === "diff" ? "mcpDiffCannotOverwrite" : "mcpOwnCannotRemove",
         { runtime: target.name },
@@ -584,7 +588,7 @@ export function McpSettings(props: {
         if (res !== undefined) updated += 1;
       }
       if (updated > 0) {
-        showToast({
+        notify({
           title: uiText(on ? "libraryBatchShared" : "libraryBatchUnshared", {
             count: updated,
             runtime: target.name,
@@ -618,7 +622,7 @@ export function McpSettings(props: {
 
   async function saveRename(): Promise<void> {
     const state = renaming();
-    if (!state || state.busy) return;
+    if (!state || state.busy || !online()) return;
     const trimmed = state.name.trim();
     if (trimmed === state.item.name) {
       renaming.set(undefined);
@@ -1021,9 +1025,9 @@ export function McpSettings(props: {
             value={state().name}
             phone={phone()}
             busy={state().busy}
-            valid={state().name.trim() !== ""}
+            valid={online() && state().name.trim() !== ""}
             selectAll
-            error={state().error}
+            error={online() ? state().error : uiText("reviewOffline")}
             onChange={(value) =>
               renaming.set({ ...state(), name: value, error: undefined })
             }
@@ -1074,7 +1078,7 @@ export function McpSettings(props: {
               void host
                 .call("mcp", "remove", { id })
                 .catch((error: unknown) =>
-                  showToast({ title: problemDetail(error) }),
+                  notify({ title: problemDetail(error) }),
                 );
             }}
             onClose={() => removing.set(undefined)}
@@ -1103,6 +1107,7 @@ function ServerDetail(props: {
   onRemove: () => void;
 }) {
   const host = useHost();
+  const { notify, current } = useLibraryEffects();
   const c = colors();
   const text = useText();
   const item = () => props.item;
@@ -1111,6 +1116,8 @@ function ServerDetail(props: {
   const loading = signal(false);
   const off = signal(new Set<string>(props.item.disabledTools));
   const reconnecting = signal(false);
+  const pendingTools = signal(false);
+  holdHostWhile(pendingTools);
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
 
   const status = () => statusOf(item());
@@ -1144,7 +1151,7 @@ function ServerDetail(props: {
       const result = await host.call("mcp", "tools", { id: item().id });
       tools.set(result.tools);
     } catch (error) {
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
     } finally {
       loading.set(false);
     }
@@ -1156,9 +1163,9 @@ function ServerDetail(props: {
     tools.set(undefined);
     try {
       const result = await host.call("mcp", "reconnect", { id: item().id });
-      if (result.health?.state === "ok") await loadTools();
+      if (current() && result.health?.state === "ok") await loadTools();
     } catch (error) {
-      showToast({ title: problemDetail(error) });
+      notify({ title: problemDetail(error) });
     } finally {
       reconnecting.set(false);
     }
@@ -1170,7 +1177,9 @@ function ServerDetail(props: {
     else next.add(name);
     off.set(next);
     clearTimeout(toolTimer);
+    pendingTools.set(true);
     toolTimer = setTimeout(() => {
+      pendingTools.set(false);
       toolTimer = undefined;
       void props.onWrite({ disabledTools: [...off()] }, {}, () =>
         off.set(new Set(item().disabledTools)),

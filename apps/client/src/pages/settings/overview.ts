@@ -18,33 +18,39 @@ import { computed, effect, signal } from "nsh";
 import { agentsOnMachine } from "../../services/agent-machine";
 import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
+import { sshUp, useSshHosts } from "../../services/ssh-hosts";
 import { standingOf, standingWord } from "./updates/view-model";
 import { follow, useHost } from "../../services/host";
 import { createRuntimeListing } from "./runtimes/listing";
 import { type Given, inConflict } from "./skills/library";
 
 export const sections = [
-  ["Agents", "robot", "agents"],
-  ["Custom agents", "robot", "customAgents"],
-  ["Machines", "monitor", "machines"],
-  ["Logs", "scroll", "logs"],
-  ["Messaging", "chat", "channels"],
-  ["Remote access", "globe", "remoteAccess"],
-  ["Chats", "chat", "chats"],
-  ["Memory", "book", "memoryTitle"],
-  ["MCP servers", "plug", "mcpServers"],
-  ["Skills", "book", "skills"],
-  ["Plugins", "plugins", "plugins"],
-  ["Tasks", "tasks", "tasks"],
-  ["Usage", "cpu", "usage"],
-  ["Workspaces", "folder", "workspaces"],
-  ["Runtimes", "cpu", "runtimes"],
-  ["Archived", "archive", "archived"],
-  ["Notifications", "bell", "notifications"],
-  ["Appearance", "palette", "appearance"],
-  ["Beta", "flask", "beta"],
-  ["Update", "arrowCircleUp", "update"],
-] as const satisfies readonly (readonly [string, IconName, Message])[];
+  ["Agents", "robot", "agents", "settingsExecution"],
+  ["Custom agents", "robot", "customAgents", "settingsExecution"],
+  ["Runtimes", "cpu", "runtimes", "settingsExecution"],
+  ["MCP servers", "plug", "mcpServers", "settingsExecution"],
+  ["Skills", "book", "skills", "settingsExecution"],
+  ["Plugins", "plugins", "plugins", "settingsExecution"],
+  ["Chats", "chat", "chats", "settingsWork"],
+  ["Memory", "book", "memoryTitle", "settingsWork"],
+  ["Tasks", "tasks", "tasks", "settingsWork"],
+  ["Workspaces", "folder", "workspaces", "settingsWork"],
+  ["Archived", "archive", "archived", "settingsWork"],
+  ["Machines", "monitor", "machines", "settingsConnections"],
+  ["Messaging", "chat", "channels", "settingsConnections"],
+  ["Remote access", "globe", "remoteAccess", "settingsConnections"],
+  ["Appearance", "palette", "appearance", "settingsDevice"],
+  ["Notifications", "bell", "notifications", "settingsDevice"],
+  ["Usage", "cpu", "usage", "settingsMaintenance"],
+  ["Logs", "scroll", "logs", "settingsMaintenance"],
+  ["Beta", "flask", "beta", "settingsMaintenance"],
+  ["Update", "arrowCircleUp", "update", "settingsMaintenance"],
+] as const satisfies readonly (readonly [
+  string,
+  IconName,
+  Message,
+  Parameters<typeof uiText>[0],
+])[];
 
 export type SettingsSection = (typeof sections)[number][0];
 
@@ -167,6 +173,16 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const host = useHost();
   const text = useText();
   const features = useFeatures();
+  const available = computed(() =>
+    settingSectionsOf(
+      features,
+      host.can("agents.resolveRuntime") && host.can("agents.update"),
+    ),
+  );
+  const sshHosts = useSshHosts();
+  const sshByMachine = computed(
+    () => new Map(sshHosts().map((ssh) => [ssh.machineId, ssh])),
+  );
   const machines = () => host.list<MachineView>("machines");
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
@@ -177,36 +193,62 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   follow(() => (features.workspaces() ? "workspaces" : undefined));
   follow(() => (features.relay() ? "relay" : undefined));
   const runtimes = createRuntimeListing();
-  const chosen = signal<string>();
   const choices = computed(() =>
     runtimes.machines().filter((machine) => machine.status !== "pending"),
   );
-  const enabled = () => choices().length > 1 || features.sshHosts();
-  const selected = computed(() =>
-    enabled()
-      ? choices().find((machine) => machine.id === chosen())
-      : undefined,
-  );
+  const viewId = signal<string>();
+  const editId = signal<string>();
+  const viewed = computed(() => choices().find((item) => item.id === viewId()));
+  const target = computed(() => choices().find((item) => item.id === editId()));
+  // A live SSH transport can still have no running remote program. Use
+  // the same decision for the picker and the controls that allow writes.
+  const machineState = (machine: MachineView) => {
+    const ssh = sshByMachine().get(machine.id);
+    const online =
+      machine.status === "online" &&
+      (!ssh || (sshUp(ssh) && ssh.connection?.program?.status !== "failed"));
+    return { ssh, online };
+  };
+  const online = computed(() => {
+    const machine = target();
+    return !!machine && machineState(machine).online;
+  });
+  const filters = (name: SettingsSection) =>
+    (name === "Agents" && !host.can("agents.resolveRuntime")) ||
+    name === "Usage" ||
+    name === "Runtimes" ||
+    name === "Workspaces";
+  const edits = (name: SettingsSection) =>
+    name === "Beta" ||
+    (host.can("agents.library") &&
+      (name === "MCP servers" || name === "Skills"));
+  // An existing filter becomes redundant on the last remaining machine. A
+  // missing filter, however, needs explicit recovery before showing totals.
   effect(() => {
-    if (chosen() && !selected()) chosen.set(undefined);
+    if (choices().length === 1 && viewed()) viewId.set(undefined);
   });
   const scope = {
     choices,
-    selected,
-    includes: (name: SettingsSection) =>
-      enabled() &&
-      ((name === "Agents" && !host.can("agents.resolveRuntime")) ||
-        (host.can("agents.library") &&
-          (name === "MCP servers" || name === "Skills")) ||
-        name === "Runtimes" ||
-        name === "Usage" ||
-        name === "Workspaces" ||
-        name === "Beta"),
-    select: chosen.set,
-    enabled,
+    filters,
+    edits,
+    viewId,
+    viewed,
+    editId,
+    target,
+    machineState,
+    online,
+    missingView: () => !!viewId() && !viewed(),
+    missingTarget: () => !!editId() && !target(),
+  };
+  // The phone directory can show the only local library before an editor
+  // opens. Do not pin an implicit edit target or substitute a removed one.
+  const showsLocalLibrary = () => {
+    if (!host.can("agents.library")) return true;
+    if (editId()) return target()?.kind === "primary";
+    return choices().length === 1 && choices()[0]?.kind === "primary";
   };
   const people = computed(() => {
-    const machine = scope.includes("Agents") ? selected() : undefined;
+    const machine = filters("Agents") ? viewed() : undefined;
     return machine
       ? agentsOnMachine(host.people(), machine.id, host.primaryId()).filter(
           (one) => !one.runtimeOnly,
@@ -216,6 +258,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const summary = (
     name: SettingsSection,
   ): { text: string; tone?: "warning" | "red" } => {
+    if (filters(name) && scope.missingView()) return { text: "" };
     switch (name) {
       case "Custom agents":
         return { text: String(people().length) };
@@ -250,8 +293,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: relayStatusText(status) };
       }
       case "MCP servers": {
-        if (scope.includes(name) && selected()?.kind !== "primary")
-          return { text: "" };
+        if (!showsLocalLibrary()) return { text: "" };
         const servers = host.list<McpServerView>("mcp");
         const needsLogin = servers.filter(
           (item) => item.auth === "needs_login",
@@ -264,8 +306,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: String(servers.length) };
       }
       case "Skills": {
-        if (scope.includes(name) && selected()?.kind !== "primary")
-          return { text: "" };
+        if (!showsLocalLibrary()) return { text: "" };
         // How many there are, or how many stand somewhere they were not put, in an agent's
         // folder or a project's.
         const skills = host.list<SkillView>("skills");
@@ -295,7 +336,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "Usage":
         return { text: "" };
       case "Workspaces": {
-        const id = selected()?.id;
+        const id = viewId();
         const list =
           host.section<WorkspaceSections["list"]>("workspaces", "list") ?? [];
         return {
@@ -307,7 +348,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "Runtimes":
         return {
           text: uiText("runtimesAvailableCount", {
-            count: runtimes.available(selected()),
+            count: runtimes.available(viewed()),
           }),
         };
       case "Archived": {
@@ -333,5 +374,5 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     }
   };
 
-  return { machines, runtimes, summary, people, scope };
+  return { available, machines, runtimes, summary, people, scope };
 }

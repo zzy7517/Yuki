@@ -3,7 +3,7 @@ import type {
   UsageHourBucket,
   UsagePricingStatus,
 } from "@yuki/client-contracts";
-import { mount, signal, UrlScheme, View, windowSize } from "nsh";
+import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
 import { Screen } from "../../src/components";
 
@@ -115,6 +115,7 @@ function Fixture() {
   const now = Date.now();
   const host = createHost();
   const variant = UrlScheme.url() ?? "";
+  const writes = variant.includes("writes");
   const scoped = variant.includes("machines");
   host.everConnected.set(true);
   const noop = () => {};
@@ -133,7 +134,9 @@ function Fixture() {
       status: "open",
       ops: variant.includes("runtime-mode")
         ? ["agents.resolveRuntime"]
-        : state.ops,
+        : writes
+          ? ["agents.create", "sshHosts.connect", "subscription.setMagpie"]
+          : state.ops,
       targets: {
         ...state.targets,
         machines: {
@@ -147,10 +150,30 @@ function Fixture() {
                 kind: "primary",
                 status: "online",
               },
-              { id: "remote", name: "devbox", kind: "ssh", status: "offline" },
+              {
+                id: "remote",
+                name: "devbox",
+                kind: "ssh",
+                status: writes ? "online" : "offline",
+              },
             ],
           },
         },
+        ...(writes
+          ? {
+              subscription: {
+                version: 1,
+                revisions: {},
+                sections: {
+                  list: ["local", "remote"].map((machineId) => ({
+                    machineId,
+                    magpieDetected: true,
+                    useMagpie: false,
+                  })),
+                },
+              },
+            }
+          : {}),
         agents: {
           version: 1,
           revisions: {},
@@ -202,7 +225,11 @@ function Fixture() {
   pushUsage();
 
   host.call = (async (target: string, action: string, args: unknown) => {
-    calls.update((prev) => [...prev, `${target}.${action}`]);
+    calls.update((prev) => [
+      ...prev,
+      `${target}.${action} ${JSON.stringify(args)}`,
+    ]);
+    if (target === "agents" && action === "create") return { agent: args };
     if (target === "usage" && action === "refreshPricing") {
       return { ok: true, models: 425, updatedAt: now };
     }
@@ -272,7 +299,9 @@ function Fixture() {
               onClose={noop}
             />
           </If>
-          <View testID="call-log" />
+          <If when={writes}>
+            <Text testID="call-log">{calls().join("\n")}</Text>
+          </If>
         </View>
       </Screen.Provider>
     </Host.Provider>

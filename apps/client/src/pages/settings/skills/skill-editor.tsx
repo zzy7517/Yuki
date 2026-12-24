@@ -10,7 +10,6 @@ import {
   textFaces,
   textStyle,
 } from "../../../components";
-import { showToast } from "../../../components/toast";
 import {
   border,
   control,
@@ -31,7 +30,7 @@ import {
   Modal,
 } from "../../../ui";
 import { createDismissable } from "../../../ui/behaviors";
-import { createLatestRequest } from "../library/controller";
+import { createLatestRequest, useLibraryEffects } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
 /** How tall the text stands off a phone: a file's worth of lines. */
@@ -39,9 +38,8 @@ const editorHeight = 480;
 
 /**
  * `SKILL.md` as the library keeps it, in a field of its own face, saved with the button or with
- * Ctrl/Cmd+S. What is typed is kept until it is saved; the way out (Cancel, the close, Esc) is
- * quiet and asks nothing (docs/DESIGN.md §12). A new session reads what was saved; one that is
- * open does not.
+ * Ctrl/Cmd+S. The open editor owns the draft until save or explicit discard,
+ * even if the remote library reconnects and publishes a new snapshot.
  */
 export function SkillEditor(props: {
   skillId: string;
@@ -50,6 +48,7 @@ export function SkillEditor(props: {
   onClose: () => void;
 }) {
   const host = useHost();
+  const { notify, online } = useLibraryEffects();
   const c = colors();
   const type = textFaces();
   const fonts = Fonts();
@@ -85,7 +84,7 @@ export function SkillEditor(props: {
     );
   });
   async function save() {
-    if (saving() || !dirty()) return;
+    if (!online() || saving() || !dirty()) return;
     const sent = text();
     saving.set(true);
     failure.set(undefined);
@@ -97,7 +96,7 @@ export function SkillEditor(props: {
       // What was typed meanwhile is still not saved.
       saved.set(sent);
       props.onSaved?.(sent);
-      showToast({ title: uiText("librarySaved") });
+      notify({ title: uiText("librarySaved") });
     } catch (problem) {
       failure.set(skillFailure(problem));
     } finally {
@@ -126,7 +125,7 @@ export function SkillEditor(props: {
         size={props.phone ? control.touch : undefined}
         style={props.phone ? { justifyContent: "center" } : undefined}
         disabled={saving()}
-        onPress={props.onClose}
+        onPress={requestClose}
       />
       <Button
         label={uiText("save")}
@@ -135,7 +134,7 @@ export function SkillEditor(props: {
         style={props.phone ? { justifyContent: "center" } : undefined}
         shortcut={props.phone ? undefined : keymap.label("mod+s")}
         busy={saving()}
-        disabled={!dirty()}
+        disabled={!online() || !dirty()}
         onPress={() => void save()}
       />
     </View>
@@ -190,7 +189,7 @@ export function SkillEditor(props: {
       >
         <View style={{ gap: space[8], padding: space[16] }}>
           <Label variant="small" tone="muted">
-            {uiText("libraryEditorHint")}
+            {uiText(online() ? "libraryEditorHint" : "reviewOffline")}
           </Label>
           <Field
             label={uiText("libraryEditFile")}

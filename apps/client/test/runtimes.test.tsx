@@ -405,7 +405,7 @@ test("host selection limits runtimes and account requests to the selected machin
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Host");
+  await app.press("label:View hosts");
   await app.press("label:gpu-box");
   expect(app.count("label:Claude Code, Available")).toBe(1);
   expect(app.count("label:Pi, Not installed")).toBe(0);
@@ -414,7 +414,7 @@ test("host selection limits runtimes and account requests to the selected machin
     'agents.runtimeAccount {"runtime":"claude","machineId":"m-gpu"}',
   );
   expect(app.texts().join("\n")).not.toContain("every machine together");
-  await app.press("label:Host");
+  await app.press("label:View hosts");
   await app.press("label:attic");
   expect(app.texts()).toContain(
     "The runtimes on attic are listed here once it's back online.",

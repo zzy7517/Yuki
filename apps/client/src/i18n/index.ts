@@ -14,7 +14,7 @@ const messages = {
   customAgents: ["Custom agents", "自定义智能体"],
   modelServices: ["Model services", "模型服务"],
   machines: ["Machines", "机器"],
-  logs: ["Logs", "日志"],
+  logs: ["SSH logs", "SSH 日志"],
   sshHosts: ["SSH hosts", "SSH 主机"],
   channels: ["Messaging", "外部聊天"],
   remoteAccess: ["Remote access", "手机远程连接"],

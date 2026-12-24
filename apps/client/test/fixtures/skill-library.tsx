@@ -450,6 +450,17 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
   const fonts = signal({ interface: "", mono: "" });
   function Fixture() {
     const variant = UrlScheme.url()?.split("/").at(-1) ?? "full";
+    const multiple =
+      variant.startsWith("machines") || variant === "installed-filter";
+    const build: MachineView = {
+      ...machine,
+      id: "m2",
+      kind: "ssh",
+      name: "Build machine",
+    };
+    let remoteName = "remote-notes";
+    let sequence = 100;
+    let dropped = false;
     const host = createHost();
     const calls = signal<string[]>([]);
     let skills = initialSkills(variant);
@@ -476,9 +487,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       ...state,
       status: "open",
       ops: [
-        ...(variant === "machines" || variant === "installed-filter"
-          ? ["agents.library", "agents.runtimes"]
-          : []),
+        ...(multiple ? ["agents.library", "agents.runtimes"] : []),
         "skills.add",
         "skills.remove",
         "skills.read",
@@ -515,17 +524,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         agents: list(agents),
         machines: list([
           machine,
-          ...(variant === "machines" || variant === "installed-filter"
-            ? [
-                {
-                  ...machine,
-                  id: "m2",
-                  name: "Build machine",
-                  kind: "ssh",
-                  status: "online",
-                },
-              ]
-            : []),
+          ...(multiple ? [build] : []),
           ...(variant === "installed-filter"
             ? [
                 {
@@ -633,15 +632,35 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           ],
         } as T;
       }
-      if (target === "agents" && action === "library")
+      if (target === "agents" && action === "library") {
+        if (
+          variant === "machines-drop" &&
+          input.action === "read" &&
+          !dropped
+        ) {
+          dropped = true;
+          const change = (status: "offline" | "online") =>
+            host.state.update((state) => ({
+              ...state,
+              targets: {
+                ...state.targets,
+                machines: list([machine, { ...build, status }]),
+              },
+            }));
+          setTimeout(() => change("offline"), 1000);
+          setTimeout(() => {
+            sequence = 0;
+            remoteName = "after-restart";
+            change("online");
+          }, 2000);
+        }
         return {
-          sequence: 1,
+          sequence: variant === "machines-drop" ? ++sequence : 1,
           sections: {
             list: [
               {
                 ...skills[0],
-                name:
-                  input.machineId === "m3" ? "empty-box-notes" : "remote-notes",
+                name: input.machineId === "m3" ? "empty-box-notes" : remoteName,
                 agents: [],
               },
             ],
@@ -651,8 +670,10 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
               machineId: String(input.machineId ?? "m2"),
             },
           },
-          result: { skills: [] },
+          result:
+            input.action === "read" ? { text: "original" } : { skills: [] },
         } as T;
+      }
       if (target === "places") {
         if (action === "capabilities")
           return {
@@ -781,6 +802,8 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "checkUpdate":
           return put({ ...one(), update: checkResult(variant) });
         case "applyUpdate":
+          if (variant === "machines-slow")
+            await new Promise((resolve) => setTimeout(resolve, 1000));
           one();
           if (variant === "check-failed")
             refuse(
@@ -1134,11 +1157,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           <Screen.Provider value={layout}>
             <Host.Provider value={host}>
               <If
-                when={
-                  variant === "workspace" ||
-                  variant === "machines" ||
-                  variant === "installed-filter"
-                }
+                when={variant === "workspace" || multiple}
                 else={
                   <View style={{ flex: 1 }}>
                     <FeatureLine />

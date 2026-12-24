@@ -1,6 +1,6 @@
 import type { SshHostResults, SshHostView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
-import { cleanup, computed, effect, signal, View } from "nsh";
+import { cleanup, computed, effect, signal, type Signal, View } from "nsh";
 import {
   ActionMenu,
   Button,
@@ -60,7 +60,7 @@ interface LogState {
  */
 export function LogsSettings(props: {
   layout: Layout;
-  preferredMachineId?: string | undefined;
+  hostId?: Signal<string | undefined>;
   onMachines: () => void;
   onBack: () => void;
 }) {
@@ -72,26 +72,23 @@ export function LogsSettings(props: {
   const phone = () => props.layout === "phone";
   const tall = () => props.layout !== "desktop";
   const supported = () => host.can("sshHosts.details");
-  const selectedId = signal<string | undefined>(undefined);
+  const selectedId = props.hostId ?? signal<string>();
   const state = signal<LogState | undefined>(undefined);
 
   const active = computed<SshHostView | undefined>(() => {
     const list = hosts();
-    if (!list.length) return undefined;
     const picked = selectedId();
-    if (picked) {
-      const match = list.find((one) => one.id === picked);
-      if (match) return match;
-    }
-    if (props.preferredMachineId) {
-      const preferred = list.find(
-        (one) => one.machineId === props.preferredMachineId,
-      );
-      if (preferred) return preferred;
-    }
-    return list[0];
+    return picked
+      ? list.find((one) => one.id === picked)
+      : list.length === 1
+        ? list[0]
+        : undefined;
   });
   const activeId = computed(() => active()?.id);
+  // Keep the sole connection when another one is added later in the session.
+  effect(() => {
+    if (!selectedId() && activeId()) selectedId.set(activeId());
+  });
 
   let seq = 0;
   let alive = true;
@@ -180,7 +177,8 @@ export function LogsSettings(props: {
     };
   }
 
-  function hostSummary(item: SshHostView) {
+  function hostSummary(item?: SshHostView) {
+    if (!item) return undefined;
     return [sshAddress(item), hostStatus(item).word]
       .filter(Boolean)
       .join(" · ");
@@ -254,7 +252,7 @@ export function LogsSettings(props: {
             }
           >
             <If
-              when={active()}
+              when={hosts().length}
               else={
                 <EmptyState
                   size="page"
@@ -276,18 +274,28 @@ export function LogsSettings(props: {
                 />
               }
             >
-              {(selected) => (
-                <>
-                  <SettingGroup>
-                    <SettingRow
-                      name={uiText("sshHostLabel")}
-                      hint={hostSummary(selected())}
-                      wide
+              <>
+                <SettingGroup>
+                  <SettingRow
+                    name={uiText("sshHostLabel")}
+                    hint={hostSummary(active())}
+                    wide
+                  >
+                    <If
+                      when={hosts().length > 1 || !active()}
+                      else={<Label lines={1}>{active()?.name}</Label>}
                     >
                       <ActionMenu
                         label={uiText("logsChooseHost")}
                         sheetTitle={uiText("logsChooseHost")}
-                        value={selected().name}
+                        value={
+                          active()?.name ??
+                          uiText(
+                            selectedId()
+                              ? "settingsMissingHost"
+                              : "logsChooseHost",
+                          )
+                        }
                         truncateValue
                         leading={<Icon name="hardDrives" tone="mutedInk" />}
                         popupWidth={hostPickerWidth}
@@ -295,7 +303,7 @@ export function LogsSettings(props: {
                       >
                         <Each of={hosts()} key={(item) => item.id}>
                           {(item) => {
-                            const chosen = () => item().id === selected().id;
+                            const chosen = () => item().id === activeId();
                             const status = () => hostStatus(item());
                             return (
                               <MenuRow
@@ -341,75 +349,79 @@ export function LogsSettings(props: {
                           }}
                         </Each>
                       </ActionMenu>
-                    </SettingRow>
-                  </SettingGroup>
-                  <View
-                    style={{
-                      paddingHorizontal: space[16],
-                      gap: space[12],
-                    }}
-                  >
-                    <If when={refreshProblem()}>
-                      {(problem) => (
-                        <Callout
-                          tone="danger"
-                          inline
-                          title={uiText("logsDidNotLoad")}
-                          description={problemText(problem(), host.names)}
-                        />
-                      )}
                     </If>
-                    <If
-                      when={hasLog()}
-                      else={
-                        <EmptyState
-                          size="page"
-                          width="narrow"
-                          style={emptyStyle}
-                          status={
-                            currentLog()?.loading
-                              ? "loading"
-                              : currentLog()?.error !== undefined
-                                ? "error"
-                                : "empty"
-                          }
-                          loading={
-                            <ListSkeleton label={uiText("logsLoading")} />
-                          }
-                          error={{
-                            title: uiText("logsDidNotLoad"),
-                            description: problemText(
-                              currentLog()?.error,
-                              host.names,
-                            ),
-                            problem: currentLog()?.error,
-                            retry: refresh,
-                            retrying: Boolean(currentLog()?.refreshing),
-                          }}
-                          empty={{
-                            title: uiText("logsNoLog"),
-                            description: uiText("logsEmptyHint"),
-                          }}
-                        />
-                      }
+                  </SettingRow>
+                </SettingGroup>
+                <If when={active()}>
+                  {(selected) => (
+                    <View
+                      style={{
+                        paddingHorizontal: space[16],
+                        gap: space[12],
+                      }}
                     >
-                      <Each of={[selected()]} key={(item) => item.id}>
-                        {(item) => (
-                          <CodeBlock
-                            title={uiText("logsEntryTitle", {
-                              name: item().name,
-                            })}
-                            code={currentLog()?.log ?? ""}
-                            copyLabel={uiText("logsCopy")}
-                            tailLines={logPreviewLines}
-                            size="page"
+                      <If when={refreshProblem()}>
+                        {(problem) => (
+                          <Callout
+                            tone="danger"
+                            inline
+                            title={uiText("logsDidNotLoad")}
+                            description={problemText(problem(), host.names)}
                           />
                         )}
-                      </Each>
-                    </If>
-                  </View>
-                </>
-              )}
+                      </If>
+                      <If
+                        when={hasLog()}
+                        else={
+                          <EmptyState
+                            size="page"
+                            width="narrow"
+                            style={emptyStyle}
+                            status={
+                              currentLog()?.loading
+                                ? "loading"
+                                : currentLog()?.error !== undefined
+                                  ? "error"
+                                  : "empty"
+                            }
+                            loading={
+                              <ListSkeleton label={uiText("logsLoading")} />
+                            }
+                            error={{
+                              title: uiText("logsDidNotLoad"),
+                              description: problemText(
+                                currentLog()?.error,
+                                host.names,
+                              ),
+                              problem: currentLog()?.error,
+                              retry: refresh,
+                              retrying: Boolean(currentLog()?.refreshing),
+                            }}
+                            empty={{
+                              title: uiText("logsNoLog"),
+                              description: uiText("logsEmptyHint"),
+                            }}
+                          />
+                        }
+                      >
+                        <Each of={[selected()]} key={(item) => item.id}>
+                          {(item) => (
+                            <CodeBlock
+                              title={uiText("logsEntryTitle", {
+                                name: item().name,
+                              })}
+                              code={currentLog()?.log ?? ""}
+                              copyLabel={uiText("logsCopy")}
+                              tailLines={logPreviewLines}
+                              size="page"
+                            />
+                          )}
+                        </Each>
+                      </If>
+                    </View>
+                  )}
+                </If>
+              </>
             </If>
           </If>
         </SettingsPageContainer>

@@ -1,5 +1,23 @@
-import { cleanup, computed, effect, signal, untracked } from "nsh";
+import { cleanup, computed, context, effect, signal, untracked } from "nsh";
+import { showToast } from "../../../components/toast";
 import { createRovingFocus } from "../../../ui/behaviors";
+
+// Standalone and legacy libraries use the main service directly.
+export const LibraryOnline = context<() => boolean>(() => true);
+
+/** Browser launches and toasts outlive a page. Only its mounted owner may emit them. */
+export function useLibraryEffects() {
+  const online = LibraryOnline();
+  let mounted = true;
+  cleanup(() => {
+    mounted = false;
+  });
+  const current = () => mounted && online();
+  const notify = (note: Parameters<typeof showToast>[0]) => {
+    if (current()) showToast(note);
+  };
+  return { current, notify, online };
+}
 
 /** Default initial row budget for long MCP & Skills lists (aligned with Magpie's progressive fold). */
 export const LIST_INITIAL_VISIBLE = 15;
