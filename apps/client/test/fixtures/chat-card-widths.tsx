@@ -204,6 +204,18 @@ function Fixture() {
     { ...summary, id: "general", name: "Ada", projectId: "home" },
     { ...summary, id: "archived", name: "Old discussion", archived: true },
   ];
+  if (parsed.searchParams.has("routed")) {
+    task.dispatch = {
+      tier: "simple",
+      runtime: "pi",
+      model: "pi:small",
+      thinkingLevel: "low",
+    };
+    const draft = messages.find((entry) => entry.kind === "task_draft");
+    if (draft) {
+      draft.data.dispatch = task.dispatch;
+    }
+  }
   const timeline: TimelineSection = { messages, hasMore: false, held: [] };
   host.state.update((state) => ({
     ...state,

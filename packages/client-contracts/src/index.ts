@@ -36,6 +36,7 @@ export * from "./system-notice";
 export * from "./task-order";
 export * from "./task-workspace";
 export * from "./tasks";
+export * from "./dispatch-tiers";
 export * from "./thinking";
 export * from "./workspaces";
 export type * from "./types";

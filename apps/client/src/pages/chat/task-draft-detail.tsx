@@ -33,6 +33,7 @@ import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { landTaskFiles } from "../../services/upload-queue";
+import { dispatchLabel } from "../tasks/dispatch";
 import { createDescription, DescriptionBox } from "../tasks/description-box";
 import { Segmented } from "../../ui/tabs";
 
@@ -92,6 +93,10 @@ export function TaskDraftDetail(props: {
   const override = signal<string | null>(data().modelOverride ?? null);
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
   const projectMachineIds = () => {
+    const machine = data().dispatch && host.agent(data().assignee)?.machineId;
+    if (typeof machine === "string") {
+      return [machine];
+    }
     const projects = host.projects();
     const parent = host.tasks().find((one) => one.id === data().parentId);
     if (!data().projectId && parent?.machineId) return [parent.machineId];
@@ -241,6 +246,10 @@ export function TaskDraftDetail(props: {
         at === 0 ? uiText(names.length > 1 ? "draftProjects" : "project2") : "",
       value: name,
     }));
+    const dispatch = data().dispatch;
+    if (dispatch) {
+      items.push({ label: uiText("executor"), value: dispatchLabel(dispatch) });
+    }
     const base = data().base;
     if (base) items.push({ label: uiText("draftBase"), value: base });
     return items;

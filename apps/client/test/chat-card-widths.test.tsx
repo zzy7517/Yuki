@@ -49,10 +49,17 @@ for (const [setting, expectedWidth] of [
       width: 1920,
       height: 1000,
       locale: "en-US",
-      urlScheme: `yuki://fixture?width=${setting}&theme=light`,
+      urlScheme: `yuki://fixture?width=${setting}&theme=light${setting === "compact" ? "&routed" : ""}`,
     });
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
+    if (setting === "compact") {
+      expect(
+        app
+          .texts()
+          .filter((text) => text === "At dispatch · simple · Pi · small · low"),
+      ).toHaveLength(2);
+    }
     if (setting === "wide") {
       expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(
         1040,

@@ -70,6 +70,7 @@ export interface NewTaskInput {
   /** Who executes it: an agent's name or id. */
   assignee: string;
   modelOverride?: string | undefined;
+  dispatch?: BoardTaskView["dispatch"];
   dependsOn?: readonly DependencyInput[] | undefined;
   /** Earlier tasks of the batch it waits for, by index. */
   after?: readonly number[] | undefined;
@@ -301,6 +302,7 @@ const viewOf = (
     status: task.status,
     createdBy: task.createdBy,
     assigneeAgentId: task.assigneeAgentId,
+    ...(task.dispatch ? { dispatch: task.dispatch } : {}),
     ...(task.modelOverride ? { modelOverride: task.modelOverride } : {}),
     conversationId: task.conversationId,
     originConversationId: task.originConversationId,
@@ -765,6 +767,7 @@ export class TaskBoard {
         description,
         assigneeAgent,
         modelOverride,
+        dispatch: entry.dispatch,
         dependsOn: this.#dependenciesOf(entry.dependsOn),
         after: [...new Set(entry.after ?? [])],
         under: entry.under,
@@ -796,6 +799,7 @@ export class TaskBoard {
           status,
           assigneeAgent: entry.assigneeAgent,
           modelOverride: entry.modelOverride,
+          dispatch: entry.dispatch,
           ...(input.madeBy === undefined
             ? {}
             : { createdByAgent: input.madeBy }),

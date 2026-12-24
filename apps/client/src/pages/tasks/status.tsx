@@ -8,6 +8,7 @@ import { uiText } from "../../i18n";
 import { Badge, Card, Disclosure, Icon } from "../../ui";
 import { StatusDot } from "../../components/status-dot";
 import { useHost } from "../../services/host";
+import { dispatchLabel } from "./dispatch";
 import { runLine, runTone, runUnderWay } from "./facts";
 import { runStateText } from "./run-state";
 import { UsageLine } from "./usage";
@@ -416,6 +417,17 @@ export function TaskSummary(props: {
           </View>
           <TaskCardStatus task={props.task} />
         </Disclosure.Trigger>
+        <If when={props.task.dispatch}>
+          {(dispatch) => (
+            <Label
+              variant="caption"
+              tone="muted"
+              style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
+            >
+              {dispatchLabel(dispatch())}
+            </Label>
+          )}
+        </If>
         <Disclosure.Content>
           <View
             onPress={() => props.onPress()}

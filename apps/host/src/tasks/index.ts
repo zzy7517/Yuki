@@ -13,7 +13,7 @@
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
-import { workerRuntime } from "./worker-runtime";
+import { dispatchToolsFor, workerRuntime } from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
@@ -39,6 +39,7 @@ import type {
   WorkspacesSetSettingsResult,
 } from "@yuki/client-contracts";
 import {
+  configuredTiers,
   isExecutingRunStatus,
   TASK_ARCHIVED_FILTERS,
   TASK_OUTPUT_EVENT,
@@ -107,6 +108,7 @@ import {
 import {
   boardSettings,
   createTasksDirectly,
+  dispatchTiers,
   saveBoardSettings,
   TaskArchiver,
 } from "./archiver";
@@ -562,6 +564,8 @@ export class Tasks {
   readonly board: TaskBoard;
   readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
+  #tiers: ReturnType<typeof configuredTiers>;
+  readonly #refreshTools = new Set<() => void>();
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
   readonly #runner: TaskRunner;
@@ -592,6 +596,7 @@ export class Tasks {
 
   constructor(deps: TasksDeps) {
     this.#deps = deps;
+    this.#tiers = configuredTiers(dispatchTiers(deps.settings));
     this.#attachments = deps.attachments;
     this.#dedup = new MutationDedup(deps.store, {
       ...(deps.now === undefined ? {} : { now: deps.now }),
@@ -1585,6 +1590,10 @@ export class Tasks {
         this.#deps.agents,
         this.#deps.projects,
         this.#deps.primary.id,
+        {
+          read: () => dispatchTiers(this.#deps.settings),
+          hostRuntimes: this.#deps.hostRuntimes,
+        },
       ),
       board: this.board,
       agents: this.#deps.agents,
@@ -1706,20 +1715,45 @@ export class Tasks {
       extra?.tools.filter((tool) => !builtInNames.has(tool.name)) ?? [];
     const allTools =
       pluginTools.length > 0 ? [...tools, ...pluginTools] : tools;
+    const tiers = this.#tiers;
     const instructionsParts = [
       ...(taskId
         ? this.#deps.artifacts !== undefined
           ? [ARTIFACT_TOOLS_INSTRUCTIONS]
           : []
         : [DISPATCH_INSTRUCTIONS]),
+      ...(tiers.length > 0 && builtInNames.has("draft_task")
+        ? [
+            "When the current tool schema offers tier, choose by task difficulty for automatic Worker selection.",
+          ]
+        : []),
       ...(extra?.instructions ? [extra.instructions] : []),
     ];
     return serveMcpTools({
       name: TOOLS_SERVER,
-      tools: allTools,
+      tools: dispatchToolsFor(allTools, tiers),
       ...(instructionsParts.length === 0
         ? {}
         : { instructions: instructionsParts.join("\n\n") }),
+    }).then((served) => {
+      if (!builtInNames.has("draft_task")) {
+        return served;
+      }
+      const refresh = (): void => {
+        served.setTools(dispatchToolsFor(allTools, this.#tiers));
+      };
+      // Settings may have changed while the HTTP server was opening.
+      if (tiers !== this.#tiers) {
+        refresh();
+      }
+      this.#refreshTools.add(refresh);
+      return {
+        server: served.server,
+        close: async () => {
+          this.#refreshTools.delete(refresh);
+          await served.close();
+        },
+      };
     });
   }
 
@@ -1754,6 +1788,8 @@ export class Tasks {
       throw new Error(`no such conversation: ${conversationId}`);
     const place = this.board.whereTheyWork({
       conversationId,
+      machineId:
+        this.#deps.agents.get(agentId)?.machineId ?? this.#deps.primary.id,
       ...(parentId === undefined ? {} : { parent: parentId }),
       ...(projectId === undefined ? {} : { projectId }),
     });
@@ -2626,6 +2662,7 @@ export class Tasks {
                 {
                   title: edits.title ?? latest.data.title,
                   description: edits.description ?? latest.data.description,
+                  dispatch: latest.data.dispatch,
                   assignee,
                   modelOverride:
                     edits.modelOverride === undefined
@@ -2927,7 +2964,14 @@ export class Tasks {
           autoAnswerAsks: args.raw("autoAnswerAsks"),
           createTasksDirectly: args.raw("createTasksDirectly"),
           draftTimeout: args.raw("draftTimeout"),
+          dispatchTiers: args.raw("dispatchTiers"),
         });
+        if (args.raw("dispatchTiers") !== undefined) {
+          this.#tiers = configuredTiers(settings.dispatchTiers ?? {});
+          for (const refresh of this.#refreshTools) {
+            refresh();
+          }
+        }
         wire.pushNow("tasks");
         // What is due under the new setting is put away now, not at the next hour: the archive
         // says so itself on the board and on each timeline.

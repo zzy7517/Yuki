@@ -28,6 +28,7 @@ import type {
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
 import type { DependencyInput, NewTaskInput, TaskBoard } from "./board";
+import { dispatchText } from "./worker-runtime";
 import type { TaskDrafts } from "./drafts";
 import { finished } from "./status";
 import { landingStatus } from "./drafts";
@@ -133,10 +134,13 @@ export class TaskProposals {
    */
   async write(proposal: Proposal): Promise<ProposalWritten> {
     const { data, agentId, conversationId } = proposal;
+    const assignee = data.assignee ?? agentId;
+    const machineId = this.#deps.machineForAgent?.(assignee);
     // Enforce the duplicate-title invariant at the proposal seam so no caller can bypass it.
     requireNoDuplicate({
       board: this.#deps.board,
       title: data.title,
+      machineId,
       parentId: data.parentId ?? null,
       conversationId,
       ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
@@ -153,14 +157,11 @@ export class TaskProposals {
             : { turnMessageId: proposal.turnMessageId }),
         }),
       };
-    const assignee = data.assignee ?? agentId;
     const places = this.#deps.board.whereTheyWork({
       ...(data.parentId === undefined ? {} : { parent: data.parentId }),
       conversationId,
       ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
-      ...(this.#deps.machineForAgent === undefined
-        ? {}
-        : { machineId: this.#deps.machineForAgent(assignee) }),
+      machineId,
     });
     const workspace = await this.#deps.workspaceFor(
       places.projectId,
@@ -170,6 +171,7 @@ export class TaskProposals {
     requireNoDuplicate({
       board: this.#deps.board,
       title: data.title,
+      machineId,
       parentId: data.parentId ?? null,
       conversationId,
       ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
@@ -212,6 +214,7 @@ export class TaskProposals {
       description: data.description,
       assignee: data.assignee ?? agentId,
       modelOverride: data.modelOverride,
+      dispatch: data.dispatch,
       ...(data.dependsOn === undefined || data.dependsOn.length === 0
         ? {}
         : {
@@ -235,6 +238,7 @@ export class TaskProposals {
  */
 export function proposalSaid(input: {
   written: ProposalWritten;
+  dispatch?: TaskDraftData["dispatch"];
   title: string;
   /** The agent that does the work, as the reader knows it. */
   executor: string;
@@ -248,25 +252,25 @@ export function proposalSaid(input: {
   sayDraftWaits?: boolean | undefined;
 }): string {
   const { task } = input.written;
+  const executor = input.dispatch
+    ? dispatchText(input.dispatch)
+    : input.executor;
   const under =
     input.subtaskOf === undefined
       ? ""
       : ` It is a subtask of #${input.subtaskOf.number}.`;
-  if (task === undefined)
-    return (
-      `Drafted "${input.title}" for the user to confirm, for ${input.executor}.${under}` +
-      (input.sayDraftWaits === true
+  if (task === undefined) {
+    return `Drafted "${input.title}" for the user to confirm, for ${executor}.${under}${
+      input.sayDraftWaits === true
         ? " Nothing has started: say that they decide, and wait for them."
-        : "")
-    );
-  return (
-    `Created #${task.number} "${task.title}" and assigned it to ${input.executor} ` +
-    `[${task.status}].${
-      task.status === "backlog"
-        ? " It waits on the board until someone starts it."
-        : " It starts now."
-    }${under} Its card is in this conversation.`
-  );
+        : ""
+    }`;
+  }
+  return `Created #${task.number} "${task.title}" and assigned it to ${executor} [${task.status}].${
+    task.status === "backlog"
+      ? " It waits on the board until someone starts it."
+      : " It starts now."
+  }${under} Its card is in this conversation.`;
 }
 
 /**
@@ -318,6 +322,7 @@ export function requireNoDuplicate(input: {
   conversationId: string;
   /** Explicit target project when the proposal targets one directly. */
   projectId?: string | undefined;
+  machineId?: string | undefined;
   allowDuplicate?: boolean | undefined;
 }): void {
   if (input.allowDuplicate === true) return;
@@ -325,6 +330,7 @@ export function requireNoDuplicate(input: {
   const { projectId } = input.board.whereTheyWork({
     ...(parent === null ? {} : { parent }),
     conversationId: input.conversationId,
+    machineId: input.machineId,
     ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
   });
   const same = duplicateOf({

@@ -226,12 +226,17 @@ describe("one agent as global Leader and task executor", () => {
     await askIn(world, chat.id, "Reset");
     verify("base", "BRONZE-PRESET", "AZURE-PRESET");
     const board = world.host.product.tasks.board;
-    for (const [title, selection] of [
-      ["Review", { assignee: a, model: "review" }],
-      ["Ordinary", { assignee: a }],
-      ["Check", { assignee: b }],
-      ["Proposer fallback", {}],
-      ["Fresh", { runtime: "claude", model: "base" }],
+    // Even with automatic dispatch enabled, only an explicit tier can draw a Worker.
+    await world.call("tasks", "setSettings", {
+      dispatchTiers: { simple: [{ runtime: "claude", model: "routed" }] },
+    });
+    for (const [title, selection, executor] of [
+      ["Review", { assignee: a, model: "review" }, a],
+      ["Ordinary", { assignee: a }, a],
+      ["Check", { assignee: b }, b],
+      ["By name", { assignee: "Ben", model: "quick" }, b],
+      ["Proposer fallback", {}, a],
+      ["Fresh", { runtime: "claude", model: "base" }, auto],
     ] as const) {
       const result = await askIn(
         world,
@@ -254,23 +259,21 @@ describe("one agent as global Leader and task executor", () => {
         "confirmDraft",
         { conversationId: id, messageId: draft?.id },
       );
-      expect(task.assigneeAgentId).toBe(
-        "assignee" in selection
-          ? selection.assignee
-          : "runtime" in selection
-            ? auto
-            : a,
-      );
+      expect(task.assigneeAgentId).toBe(executor);
+      expect(task.dispatch).toBeUndefined();
       await until(
         () => board.find(task.id)?.status === "in_review",
         "report from " + title,
       );
-      if (title === "Review") verify("review", "AZURE-PRESET", "BRONZE-PRESET");
-      else if (title === "Ordinary" || title === "Proposer fallback")
+      if (title === "By name") {
+        verify("quick", "BRONZE-PRESET", "AZURE-PRESET");
+      } else if (title === "Review") {
+        verify("review", "AZURE-PRESET", "BRONZE-PRESET");
+      } else if (title === "Ordinary" || title === "Proposer fallback") {
         verify("base", "AZURE-PRESET", "BRONZE-PRESET");
-      else if (title === "Check")
+      } else if (title === "Check") {
         verify("base", "BRONZE-PRESET", "AZURE-PRESET");
-      else {
+      } else {
         expect(opened.at(-1)?.model).toBe("base");
         expect(opened.at(-1)?.appendSystemPrompt ?? "").not.toMatch(
           /AZURE-PRESET|BRONZE-PRESET/,

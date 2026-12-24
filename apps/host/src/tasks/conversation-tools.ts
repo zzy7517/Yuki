@@ -935,11 +935,6 @@ export function conversationTools(
             "The target project, by name, name@host, path, or id, as list_projects names them. Required when this " +
             "chat is not bound to a project; optional in a project chat to dispatch work to another project",
         },
-        machine: {
-          type: "string",
-          description:
-            "Optional target machine id for a cross-machine Git project when using a runtime configuration without an explicit assignee",
-        },
         ...workerProperties,
         assignee: {
           type: "string",
@@ -985,11 +980,6 @@ export function conversationTools(
         if (title === "") throw new Error("a task needs a title");
         const description = withSkills(proposedDescription(input), input);
         const asked = stringOf(input, "assignee")?.trim() ?? "";
-        const resolved =
-          asked === "" ? undefined : resolveAssignee(asked, agents);
-        if (asked !== "" && resolved === undefined)
-          throw new Error(`no agent is ${asked}`);
-
         const askedParent = stringOf(input, "parent")?.trim() ?? "";
         const parent = askedParent === "" ? undefined : taskOf(askedParent);
         const askedProject = stringOf(input, "project")?.trim() ?? "";
@@ -1029,11 +1019,13 @@ export function conversationTools(
           projectId,
           who.agentId,
           leaderAtOpen,
+          parent?.machineId ?? undefined,
         );
         if (role() !== leaderAtOpen || conversation().id !== source)
           throw new Error("Leader changed. Retry in a new turn.");
         if (projectId) authorize(projectId);
-        const assignee = selected?.id ?? resolved ?? who.agentId;
+        const assignee =
+          selected?.id ?? resolveAssignee(asked, agents) ?? who.agentId;
         const modelOverride = selected?.modelOverride;
         deps.assigneeFits(
           conversation().id,
@@ -1061,6 +1053,7 @@ export function conversationTools(
         }
         requireNoDuplicate({
           board,
+          machineId: selected?.machineId,
           title,
           parentId: parent?.id ?? null,
           conversationId: conversation().id,
@@ -1070,6 +1063,7 @@ export function conversationTools(
           allowDuplicate: input.allow_duplicate === true,
         });
         const data: TaskDraftData = {
+          ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
           title,
           description,
           status,
@@ -1101,6 +1095,7 @@ export function conversationTools(
         return proposalSaid({
           written,
           title,
+          dispatch: data.dispatch,
           executor: nameOf(assignee),
           ...(parent === undefined ? {} : { subtaskOf: parent }),
           sayDraftWaits: true,

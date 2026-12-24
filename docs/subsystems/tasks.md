@@ -8,7 +8,16 @@
 
 - 指定 `assignee`（名称或 ID）保留具名智能体身份和专属提示词。可附带同一运行时的 `model`，只覆盖本任务。不能再指定 `runtime` 或 `thinkingLevel`。
 - 直接指定 `runtime` 可附带 `model` 和 `thinkingLevel`。更换运行时时，未指定的模型和思考等级回到运行时默认值。更换模型时也会重置未指定的思考等级。
-- 省略 `assignee` 和 `runtime` 时，同机派活沿用调用者自身配置；跨机器派活（目标项目在另一台主机上）必须显式指定 `runtime`（通过 `list_host_runtimes` 查询目标主机实际可用的运行时）或目标机器上的具名 `assignee`，否则直接拒绝，绝不静默替换。等待机器响应后，工具重新确认项目和调用者状态。两条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
+- 指定 `tier` 时不能同时提供 `assignee`、`runtime`、`model` 或 `thinkingLevel`。跨机器 Git 项目可以用 `machine` 指定目标机器，同项目子任务沿用父任务的机器。
+- 省略 `tier`、`assignee` 和 `runtime` 时，同机派活沿用原有默认配置。跨机器派活需要选择目标机器上的具名智能体、显式运行方式或已配置档位。等待机器响应后，工具重新确认项目和调用者状态。各条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
+
+### 按难度派单
+
+[任务设置](../../apps/client/src/pages/settings/dispatch-tiers.tsx)通过 `tasks.setSettings` 整体替换 [`tasks.dispatchTiers`](../../apps/host/src/tasks/archiver.ts)，省略该字段保留原值。按 [契约](../../packages/client-contracts/src/dispatch-tiers.ts) 从易到难依次是 `simple`、`normal`、`complex`、`ultra`。每档可添加多个候选，运行方式必填，模型和思考档留空时使用运行方式的默认值。旧主机没有该设置时客户端隐藏这组控件。
+
+[工具服务](../../apps/host/src/tasks/index.ts)只列出有候选的档位，全部为空时省去 `tier` 和对应提示。保存后对已打开的派单工具调用 OAR 的 `setTools`，通过 `notifications/tools/list_changed` 通知客户端重读列表。运行方式是否立即重读由各客户端决定。调用时总是按最新设置检查，过期或非法档位只提示当前可选项。
+
+[解析器](../../apps/host/src/tasks/worker-runtime.ts)先查目标机器，只保留运行方式为 `available` 的候选，再逐项等概率抽取并交给 [RuntimeBindings.resolve](../../apps/host/src/runtime-bindings.ts)。全不可用时拒绝派单并列出配置和可用的运行方式。选择不考虑用量和失败历史。工具回执、草稿和任务记录派单时的档位、运行方式、模型和思考档。确认、续聊及设置变化都不会重新抽取。用户仍能手动更换执行者，历史记录保留原选择。验证见[派单测试](../../apps/host/test/dispatch-tiers.test.ts)和[设置页测试](../../apps/client/test/task-draft-timeout.test.tsx)。
 
 ## 跨项目与跨 Host Worker 协同
 

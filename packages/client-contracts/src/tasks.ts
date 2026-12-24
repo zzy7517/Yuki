@@ -21,6 +21,7 @@
  * Times are epoch milliseconds. Names carry a `Board`/`Task` prefix because `Task` and
  * `TaskStatus` already mean the session's todo items.
  */
+import type { TaskDispatch, TaskDispatchTiersConfig } from "./dispatch-tiers";
 import type { TaskStatus } from "./data";
 import type { AttachmentView, MessageView, TimelineSection } from "./product";
 import type { CacheReportMetrics, TokenBreakdownWithRetention } from "./usage";
@@ -252,6 +253,7 @@ export interface BoardTaskView {
    */
   assigneeAgentId: string | null;
   modelOverride?: string;
+  dispatch?: TaskDispatch;
   /** Original proposal chat, unchanged by relinking. Older boards only send conversationId. */
   originConversationId?: string | null;
   /** Legacy Worker proposal made in this task’s execution chat. Navigation only. */
@@ -416,6 +418,8 @@ export interface TaskBoardSettings {
   createTasksDirectly?: boolean | undefined;
   /** What happens to a draft nobody confirmed or discarded in time. Absent from a host that predates it. */
   draftTimeout?: TaskDraftTimeout | undefined;
+  /** Absent on older hosts. A write replaces the whole routing table. */
+  dispatchTiers?: TaskDispatchTiersConfig;
 }
 
 /** The newest version of an artifact published for a task. */
@@ -1198,6 +1202,7 @@ export interface TaskDraftData {
    */
   assignee?: string | undefined;
   modelOverride?: string;
+  dispatch?: TaskDispatch;
   /**
    * The tasks it will wait for, checked and resolved to ids when it was drafted and checked again
    * when it is confirmed. Absent is none, as it always was.
@@ -1240,6 +1245,7 @@ export interface TaskDraftData {
  * and the facts it had.
  */
 export interface TaskCardData {
+  dispatch?: TaskDispatch;
   taskId: string;
   number: number;
   title: string;

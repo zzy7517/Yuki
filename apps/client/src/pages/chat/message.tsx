@@ -26,6 +26,7 @@ import {
   askOf,
   captainProposalOf,
   isArtifactKind,
+  isTaskDispatch,
   isPictureType,
   messageArtifactsOf,
   runBlocks,
@@ -86,6 +87,7 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { PictureModes } from "../../services/picture-mode";
 import { problemReason, problemText } from "../../services/problem-text";
 import { Card, Disclosure, Popover, WarningLine } from "../../ui";
+import { dispatchLabel } from "../tasks/dispatch";
 import { subtasksOf, TaskGlyph, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
 import { Proposal, Question } from "./approvals";
@@ -1380,6 +1382,10 @@ export function Message(props: {
     if (target) props.onTask(target.id);
     else showToast({ title: uiText("taskUnavailable"), tone: "red" });
   }
+  const draftDispatch = (): string | undefined => {
+    const dispatch = item().data.dispatch;
+    return isTaskDispatch(dispatch) ? dispatchLabel(dispatch) : undefined;
+  };
   const draftDescription = () =>
     typeof item().data.description === "string"
       ? (item().data.description as string)
@@ -1827,6 +1833,20 @@ export function Message(props: {
             {/* Folded to one line, as a turn's process is: what it is, its
              * title, that it waits for you and the way to the form. */}
             <Card style={{ alignSelf: "stretch" }}>
+              <If when={draftDispatch()}>
+                {(label) => (
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    style={{
+                      paddingHorizontal: space[12],
+                      paddingTop: space[8],
+                    }}
+                  >
+                    {label()}
+                  </Label>
+                )}
+              </If>
               <Disclosure.Root open={cardIsOpen} onOpenChange={toggleCard}>
                 {draftDescription() ? (
                   <Disclosure.Trigger

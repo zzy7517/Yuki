@@ -28,6 +28,7 @@
  */
 import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 import {
+  dispatchText,
   workerProperties,
   withSkills,
   type WorkerRuntime,
@@ -519,6 +520,7 @@ export function readingTool(
                 )
                 .join("\n");
         const graph = [
+          detail.dispatch ? dispatchText(detail.dispatch) : undefined,
           (detail.ancestors ?? []).length === 0
             ? undefined
             : `Part of: ${detail.ancestors!.map(refLine).join(" › ")}`,
@@ -1349,6 +1351,7 @@ function runTools(
         // many: the one already open is named, unless the caller says it meant another.
         requireNoDuplicate({
           board,
+          machineId: selected?.machineId,
           title,
           parentId: who.taskId,
           conversationId,
@@ -1358,6 +1361,7 @@ function runTools(
           allowDuplicate: input.allow_duplicate === true,
         });
         const data: TaskDraftData = {
+          ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
           title,
           description,
           status,
@@ -1391,6 +1395,7 @@ function runTools(
           proposalSaid({
             written,
             title,
+            dispatch: data.dispatch,
             executor: assignee?.name ?? nameOf(who.agentId),
             subtaskOf: taskOf(who.taskId),
           }) + (archived?.after() ?? "")

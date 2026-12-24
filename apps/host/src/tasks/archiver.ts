@@ -1,5 +1,5 @@
 /*
- * The board settings live in `settings.ts`; the four writes that keep the settings are one
+ * The board settings live in `settings.ts`; the writes that keep the settings are one
  * transaction; and the timer can be left off for a test, which then hands in the time (`now`).
  */
 /**
@@ -18,6 +18,7 @@ import type {
   TaskArchiveDays,
   TaskBoardSettings,
   TaskDraftTimeout,
+  TaskDispatchTiersConfig,
 } from "@yuki/client-contracts";
 import type { Settings } from "../settings";
 import type { DepsTidy } from "@yuki/reposcan";
@@ -25,6 +26,7 @@ import type { TaskBoard } from "./board";
 import type { TaskQuestions } from "./questions";
 import {
   DEFAULT_TASK_ARCHIVE_DAYS,
+  isTaskDispatchTiers,
   TASK_ARCHIVE_DAYS,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
@@ -44,6 +46,15 @@ const AUTO_ANSWER_ASKS_SETTING = "tasks.autoAnswerAsks";
 const CREATE_TASKS_DIRECTLY_SETTING = "tasks.createTasksDirectly";
 /** The setting's key: a `TaskDraftTimeout`; off, 10 minutes, discard when never set. */
 const DRAFT_TIMEOUT_SETTING = "tasks.draftTimeout";
+
+const DISPATCH_TIERS_SETTING = "tasks.dispatchTiers";
+
+export function dispatchTiers(
+  settings: Pick<Settings, "get">,
+): TaskDispatchTiersConfig {
+  const stored = settings.get(DISPATCH_TIERS_SETTING);
+  return isTaskDispatchTiers(stored) ? stored : {};
+}
 
 const HOUR = 60 * 60 * 1000;
 
@@ -118,12 +129,14 @@ export function boardSettings(
   const createTasksDirectly =
     settings.get(CREATE_TASKS_DIRECTLY_SETTING) === true;
   const draftTimeout = draftTimeoutOf(settings.get(DRAFT_TIMEOUT_SETTING));
+  const tiers = dispatchTiers(settings);
   if (stored === null)
     return {
       archiveAfterDays: null,
       reactToResults,
       autoAnswerAsks,
       createTasksDirectly,
+      dispatchTiers: tiers,
       draftTimeout,
     };
   if ((TASK_ARCHIVE_DAYS as readonly unknown[]).includes(stored)) {
@@ -132,6 +145,7 @@ export function boardSettings(
       reactToResults,
       autoAnswerAsks,
       createTasksDirectly,
+      dispatchTiers: tiers,
       draftTimeout,
     };
   }
@@ -141,6 +155,7 @@ export function boardSettings(
     reactToResults,
     autoAnswerAsks,
     createTasksDirectly,
+    dispatchTiers: tiers,
     draftTimeout,
   };
 }
@@ -156,7 +171,7 @@ export function createTasksDirectly(settings: Pick<Settings, "get">): boolean {
 
 /**
  * Check and keep what a caller asked for; a value the setting does not offer is refused. The
- * writes are one transaction, so a failure halfway leaves all four as they were.
+ * writes are one transaction, so a failure halfway leaves all settings as they were.
  */
 export function saveBoardSettings(
   settings: Pick<Settings, "get" | "set" | "transaction">,
@@ -166,6 +181,7 @@ export function saveBoardSettings(
     autoAnswerAsks?: unknown;
     createTasksDirectly?: unknown;
     draftTimeout?: unknown;
+    dispatchTiers?: unknown;
   },
 ): TaskBoardSettings {
   // Everything is checked before anything is kept, so a refused call changes nothing.
@@ -197,6 +213,12 @@ export function saveBoardSettings(
     throw new Error(
       `createTasksDirectly is true or false, not ${JSON.stringify(input.createTasksDirectly)}`,
     );
+  const tiers = input.dispatchTiers;
+  if (tiers !== undefined && !isTaskDispatchTiers(tiers)) {
+    throw new Error(
+      "dispatchTiers must map task tiers to lists of valid runtime, model and thinkingLevel choices",
+    );
+  }
   const days = input.archiveAfterDays;
   if (
     days !== undefined &&
@@ -207,6 +229,9 @@ export function saveBoardSettings(
       `archiveAfterDays is one of ${TASK_ARCHIVE_DAYS.join(", ")} or null, not ${JSON.stringify(days)}`,
     );
   return settings.transaction(() => {
+    if (tiers !== undefined) {
+      settings.set(DISPATCH_TIERS_SETTING, tiers);
+    }
     if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);
     if (input.reactToResults !== undefined)
       settings.set(REACT_TO_RESULTS_SETTING, input.reactToResults);
