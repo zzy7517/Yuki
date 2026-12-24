@@ -285,8 +285,8 @@ describe("what a project shares of its agents' task reports", () => {
     const third = await make(cal, "R3 documented the flag", {
       status: "blocked",
     });
-    const fourth = await make(cal, "R4 added the migration");
     await done(third.id);
+    const fourth = await make(cal, "R4 added the migration");
     await done(fourth.id);
     const several = await askIn(world, main, "RAW");
     expect(several.indexOf("R4 added")).toBeGreaterThan(0);
@@ -394,9 +394,11 @@ describe("what a project shares of its agents' task reports", () => {
 
     // Eight tasks report: the newest five are told, the rest are counted and left to get_task.
     const eight: BoardTaskDetail[] = [];
-    for (let at = 1; at <= 8; at++)
-      eight.push(await make(cal, `B${at} piece ${at}`));
-    for (const one of eight) await done(one.id);
+    for (let at = 1; at <= 8; at++) {
+      const one = await make(cal, `B${at} piece ${at}`);
+      await done(one.id);
+      eight.push(one);
+    }
     const bounded = await askIn(world, main, "RAW");
     for (const one of eight.slice(3))
       expect(bounded).toContain(

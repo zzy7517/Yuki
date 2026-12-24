@@ -351,8 +351,10 @@ describe("the global Leader asking agents of its projects", () => {
             "collaboration",
             "list",
           ) ?? []
-        ).length === 1,
-      "the list to be pushed",
+        ).some(
+          (item) => item.id === requests[0]!.id && item.status === "answered",
+        ),
+      "the answered request to be pushed to the list",
     );
     expect(
       (
