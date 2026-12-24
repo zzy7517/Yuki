@@ -1,26 +1,31 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import {
   DARWIN_NODE,
   NODE_VERSION,
   assertEmbedded,
   assertUniversalRuntime,
+  checkHostEntry,
   deployHostArgs,
   findMachOBinaries,
   hostLayout,
   isMachOHeader,
   launcherScript,
+  linkBrokerHostSource,
   verifyArchive,
 } from "./mac-desktop-host.mjs";
 
@@ -192,4 +197,77 @@ test("a bundle without the host payload or universal native packages is not a pa
 
   mkdirSync(join(pnpmDir, "@esbuild+darwin-x64@0.28.2"), { recursive: true });
   assert.equal(assertEmbedded(bundle).runtime, layout.runtime);
+});
+
+test("the relocated host loads its real entry and local broker outside the workspace", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki isolated "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = join(dir, "runtime");
+  const root = resolve(import.meta.dirname, "..");
+  // Reproduce pnpm's private package directories without fetching anything.
+  function stage(source, dest) {
+    const from = join(root, source);
+    cpSync(join(from, "src"), join(dest, "src"), { recursive: true });
+    const manifest = readFileSync(join(from, "package.json"), "utf8");
+    writeFileSync(join(dest, "package.json"), manifest);
+    for (const name of Object.keys(JSON.parse(manifest).dependencies)) {
+      const link = join(dest, "node_modules", name);
+      mkdirSync(dirname(link), { recursive: true });
+      if (name === "@yuki/remote" || name === "@yuki/places") {
+        const folder = name.split("/")[1];
+        const pkg = join(
+          dest,
+          "node_modules/.pnpm",
+          folder,
+          "node_modules",
+          name,
+        );
+        stage(folder === "remote" ? "apps/remote" : "packages/places", pkg);
+        symlinkSync(relative(dirname(link), pkg), link);
+      } else {
+        symlinkSync(join(from, "node_modules", name), link);
+      }
+    }
+  }
+  stage("apps/host", runtime);
+  cpSync(
+    join(root, "apps/remote/library-migrations.json"),
+    join(runtime, "node_modules/@yuki/remote/library-migrations.json"),
+  );
+  linkBrokerHostSource(runtime);
+  const moved = join(dir, "installed");
+  renameSync(runtime, moved);
+  const version = checkHostEntry(process.execPath, moved, dir);
+  assert.match(version, /^\d+\.\d+\.\d+/u);
+});
+
+test("desktop launch keeps the first startup error before a long stack trace", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-launch-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(
+    resolve(import.meta.dirname, "../apps/host/desktop-launch.mjs"),
+    join(dir, "desktop-launch.mjs"),
+  );
+  writeFileSync(
+    join(dir, "supervisor.mjs"),
+    `
+    console.error("Error [ERR_MODULE_NOT_FOUND]: cannot find host/src/store");
+    console.error("    at loader".repeat(600));
+    process.exitCode = 1;
+  `,
+  );
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "data:text/javascript,globalThis.fetch=async()=>({ok:false})",
+      "desktop-launch.mjs",
+    ],
+    { cwd: dir, encoding: "utf8", env: { HOME: dir }, timeout: 10000 },
+  );
+  assert.equal(result.status, 1, result.stderr);
+  const frame = JSON.parse(result.stdout.trim().split("\n").at(-1));
+  assert.equal(frame.failure, "start");
+  assert.match(frame.detail, /ERR_MODULE_NOT_FOUND.*host\/src\/store/u);
+  assert.ok(frame.detail.length < 6000);
 });

@@ -4,7 +4,6 @@ import { showsWorkspace } from "../src/app/workspace-gate";
 const warm = {
   connected: true,
   everConnected: true,
-  changingHost: false,
   settled: true,
 };
 
@@ -28,13 +27,6 @@ test("a reconnect in progress is not a reason to throw the workspace away", () =
 test("the retry loop giving up is not a reason either", () => {
   const retriesGaveUp = { ...warm, connected: false, everConnected: true };
   expect(showsWorkspace(retriesGaveUp)).toBe(true);
-});
-
-test("asking for another host shows the connection page", () => {
-  expect(showsWorkspace({ ...warm, changingHost: true })).toBe(false);
-  expect(
-    showsWorkspace({ ...warm, connected: false, changingHost: true }),
-  ).toBe(false);
 });
 
 test("nothing is drawn before the web workspace has settled", () => {

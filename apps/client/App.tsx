@@ -1,5 +1,4 @@
 import type { Layout } from "./src/components";
-import type { ConnectionFailure } from "./src/pages/connection/diagnostics";
 import type { HostAddress } from "./src/services/host";
 import { parsePairingOffer } from "@yuki/relay-contract";
 import {
@@ -9,7 +8,6 @@ import {
   computed,
   effect,
   mount,
-  openUrl,
   platform,
   signal,
   Storage,
@@ -64,10 +62,10 @@ import { SshPromptDialog } from "./src/pages/settings/ssh/ssh-prompt-dialog";
 import { startLocalHost } from "./src/pages/connection/local-host";
 import {
   connectionMode,
-  localFailureKind,
+  localHostFailure,
+  type LocalHostFailure,
   shouldShowLoadingSkeleton,
 } from "./src/pages/connection/mode";
-import { isFlatpak } from "./src/services/flatpak";
 import {
   requestedTemplate,
   takeTemplateFromPage,
@@ -85,7 +83,6 @@ import { createHost, defaultAddress, Host } from "./src/services/host";
 import { shouldPersistHostAddress } from "./src/services/host-storage-key";
 import { createRelayProfileFromOffer } from "./src/services/relay-transport";
 import { createPictureMode, PictureModes } from "./src/services/picture-mode";
-import { problemText } from "./src/services/problem-text";
 import {
   createNotificationPreferences,
   NotificationPreferences,
@@ -133,35 +130,25 @@ function App() {
       : windowSize().width < 1200
         ? "tablet"
         : "desktop";
-  const mode = connectionMode({ os: platform.os, flatpak: isFlatpak });
+  const mode = connectionMode(platform.os);
   const localOnlyDesktop = mode === "desktop-local";
-  const allowHostChange = mode === "remote";
   const openedOffer =
-    platform.os === "web" || localOnlyDesktop
-      ? undefined
-      : parsePairingOffer(UrlScheme.url() ?? "");
-  const forcedConnect = signal(false);
+    mode === "mobile-pair"
+      ? parsePairingOffer(UrlScheme.url() ?? "")
+      : undefined;
   requestedTemplate.set(takeTemplateFromPage());
   const userConnecting = signal(false);
-  const openingWeb = signal(false);
   const startingLocal = signal(false);
   const resolvingOffer = signal(false);
-  const localStartFailure = signal<ConnectionFailure | undefined>(undefined);
-  const localStartError = signal("");
+  const localStartFailure = signal<LocalHostFailure | undefined>(undefined);
   const offerError = signal("");
   const loadingWorkspace = () =>
     shouldShowLoadingSkeleton({
-      mode,
-      os: platform.os,
-      pageUrl: UrlScheme.url(),
-      forcedConnect: forcedConnect(),
       userConnecting: userConnecting(),
       startingLocal: startingLocal(),
       resolvingOffer: resolvingOffer(),
       hasLocalStartFailure: Boolean(localStartFailure()),
       hasAddress: Boolean(host.address()),
-      isRelay: Boolean(host.address()?.relay),
-      addressOrigin: host.address()?.origin,
       failures: host.failures(),
       hasConnected: host.hasConnected(),
     });
@@ -174,7 +161,6 @@ function App() {
     const revision = ++localBootGeneration;
     host.start(null);
     localStartFailure.set(undefined);
-    localStartError.set("");
     startingLocal.set(true);
     void (async () => {
       let storedLocal: HostAddress | undefined;
@@ -193,7 +179,7 @@ function App() {
       try {
         const resumed = await startLocalHost();
         if (revision !== localBootGeneration) return;
-        if (!host.address() && !forcedConnect()) {
+        if (!host.address()) {
           host.start({ ...resumed, local: true });
         }
       } catch (cause) {
@@ -202,8 +188,7 @@ function App() {
           host.start(storedLocal);
         } else {
           host.watchUpgrade(null);
-          localStartError.set(problemText(cause));
-          localStartFailure.set(localFailureKind(cause));
+          localStartFailure.set(localHostFailure(cause));
         }
       } finally {
         if (revision === localBootGeneration) startingLocal.set(false);
@@ -229,7 +214,6 @@ function App() {
         resolvingOffer.set(false);
         if (!host.everConnected()) {
           offerError.set(uiText("connectInvalidCode"));
-          forcedConnect.set(true);
         }
       });
   }
@@ -246,10 +230,10 @@ function App() {
     bootLocalHost();
   } else if (openedOffer) {
     applyPairingOffer(openedOffer);
-  } else {
+  } else if (mode === "mobile-pair") {
     void readStored(connectKey)
       .then((stored) => {
-        if (!stored || host.address() || forcedConnect()) return;
+        if (!stored || host.address() || offerGeneration > 0) return;
         const address = JSON.parse(stored) as HostAddress;
         if (!address.local) {
           host.start(address);
@@ -258,52 +242,16 @@ function App() {
       .catch(() => {});
   }
   function connect(address: HostAddress) {
-    if (openingWeb()) return;
     userConnecting.set(true);
-    const current = UrlScheme.url();
-    if (
-      platform.os === "web" &&
-      !address.relay &&
-      (address.token || (current && address.origin !== new URL(current).origin))
-    ) {
-      void openWebHost(address);
-      return;
-    }
     connectInApp(address);
   }
 
   function connectInApp(address: HostAddress) {
     offerError.set("");
     localStartFailure.set(undefined);
-    localStartError.set("");
-    forcedConnect.set(false);
     host.start(address);
   }
 
-  async function openWebHost(address: HostAddress) {
-    openingWeb.set(true);
-    try {
-      if (!address.token) {
-        try {
-          await fetch(new URL("/up", address.origin), {
-            mode: "no-cors",
-            signal: AbortSignal.timeout(3000),
-          });
-        } catch {
-          connectInApp(address);
-          return;
-        }
-      }
-      const next = new URL(address.origin);
-      if (address.token) next.searchParams.set("token", address.token);
-      await host.action(async () => {
-        if (!(await openUrl(next.href)).opened)
-          throw new Error(uiText("connectCouldNotOpenAddress"));
-      });
-    } finally {
-      openingWeb.set(false);
-    }
-  }
   if (platform.os !== "web")
     cleanup(
       UrlScheme.on("open", ({ url }) => {
@@ -384,7 +332,6 @@ function App() {
                             when={showsWorkspace({
                               connected: host.hasConnected(),
                               everConnected: host.everConnected(),
-                              changingHost: forcedConnect(),
                               settled: workspaceSettled(),
                             })}
                             else={
@@ -426,19 +373,12 @@ function App() {
                                   }
                                   else={
                                     <Connection
-                                      initial={host.address()}
                                       layout={layout()}
                                       mode={mode}
                                       resuming={startingLocal()}
-                                      openingWeb={openingWeb()}
                                       localFailure={localStartFailure()}
-                                      localError={localStartError()}
                                       offerError={offerError()}
-                                      onRetryLocal={
-                                        localOnlyDesktop
-                                          ? bootLocalHost
-                                          : undefined
-                                      }
+                                      onRetryLocal={bootLocalHost}
                                       onConnect={connect}
                                     />
                                   }
@@ -461,14 +401,6 @@ function App() {
                               chatRail={chatRail()}
                               onChatRail={changeChatRail}
                               onFonts={changeFonts}
-                              onConnect={
-                                allowHostChange
-                                  ? () => {
-                                      forcedConnect.set(true);
-                                      host.start(null);
-                                    }
-                                  : undefined
-                              }
                             />
                           </If>
                           {/* Over whatever is open: the word ssh is waiting for, while an SSH

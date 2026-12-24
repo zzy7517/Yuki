@@ -1127,7 +1127,6 @@ function Fixture() {
               chatRail={false}
               onChatRail={() => {}}
               onFonts={() => {}}
-              onConnect={() => {}}
             />
           </View>
         </Palette.Provider>

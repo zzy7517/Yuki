@@ -364,7 +364,6 @@ void Promise.all([
                 chatRail={false}
                 onChatRail={noop}
                 onFonts={noop}
-                onConnect={noop}
               />
               <NotificationHost />
             </SafeArea>

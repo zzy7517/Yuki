@@ -1,51 +1,56 @@
 import { expect, test } from "nsh/test";
-import { LocalHostError } from "../src/pages/connection/local-host";
+import {
+  localHostDetail,
+  LocalHostError,
+} from "../src/pages/connection/local-host";
 import {
   connectionMode,
-  localFailureKind,
+  localHostFailure,
   shouldShowLoadingSkeleton,
 } from "../src/pages/connection/mode";
 import { scannerDocument } from "../src/pages/connection/scanner-document";
 
-test("connectionMode selects desktop-local, mobile-pair, and remote by platform", () => {
-  expect(connectionMode({ os: "macos", flatpak: false })).toBe("desktop-local");
-  expect(connectionMode({ os: "windows", flatpak: false })).toBe(
-    "desktop-local",
-  );
-  expect(connectionMode({ os: "linux", flatpak: false })).toBe("desktop-local");
-  expect(connectionMode({ os: "linux", flatpak: true })).toBe("remote");
-  expect(connectionMode({ os: "ios", flatpak: false })).toBe("mobile-pair");
-  expect(connectionMode({ os: "android", flatpak: false })).toBe("mobile-pair");
-  expect(connectionMode({ os: "web", flatpak: false })).toBe("remote");
+test("connectionMode selects local startup, pairing, or the Web site", () => {
+  expect(connectionMode("macos")).toBe("desktop-local");
+  expect(connectionMode("windows")).toBe("desktop-local");
+  expect(connectionMode("ios")).toBe("mobile-pair");
+  expect(connectionMode("android")).toBe("mobile-pair");
+  expect(connectionMode("web")).toBe("web");
 });
 
-test("localFailureKind maps LocalHostError kinds and generic errors", () => {
-  expect(localFailureKind(new LocalHostError("checksum", "bad"))).toBe(
+test("localHostFailure maps LocalHostError kinds and generic errors", () => {
+  expect(localHostFailure(new LocalHostError("checksum", "bad")).kind).toBe(
     "checksum",
   );
-  expect(localFailureKind(new LocalHostError("offline", "net"))).toBe(
+  expect(localHostFailure(new LocalHostError("offline", "net")).kind).toBe(
     "offline",
   );
-  expect(localFailureKind(new LocalHostError("interrupted", "net"))).toBe(
+  expect(localHostFailure(new LocalHostError("interrupted", "net")).kind).toBe(
     "offline",
   );
-  expect(localFailureKind(new LocalHostError("start", "boom"))).toBe("local");
-  expect(localFailureKind(new Error("generic"))).toBe("local");
+  expect(localHostFailure(new LocalHostError("start", "boom")).kind).toBe(
+    "local",
+  );
+  expect(localHostFailure(new Error("generic")).kind).toBe("local");
+});
+
+test("local host details retain the bootstrap exception and native process code", () => {
+  const detail =
+    "supervisor.mjs: exit 1\nError [ERR_MODULE_NOT_FOUND]: missing host/src/store";
+  expect(localHostDetail(new LocalHostError("start", detail))).toBe(detail);
+  expect(localHostDetail({ code: "EPERM" })).toBe("EPERM");
+  expect(localHostDetail({ code: "EACCES", message: "yuki-bootstrap" })).toBe(
+    "EACCES: yuki-bootstrap",
+  );
 });
 
 test("shouldShowLoadingSkeleton holds skeleton during desktop auto-start, deep-link pairing, mobile resume, and web load", () => {
   const base = {
-    mode: "desktop-local" as const,
-    os: "macos",
-    pageUrl: null,
-    forcedConnect: false,
     userConnecting: false,
     startingLocal: false,
     resolvingOffer: false,
     hasLocalStartFailure: false,
     hasAddress: false,
-    isRelay: false,
-    addressOrigin: undefined,
     failures: 0,
     hasConnected: false,
   };
@@ -72,36 +77,15 @@ test("shouldShowLoadingSkeleton holds skeleton during desktop auto-start, deep-l
     }),
   ).toBe(false);
 
-  const mobile = { ...base, mode: "mobile-pair" as const, os: "ios" };
-  expect(shouldShowLoadingSkeleton(mobile)).toBe(false);
-  expect(shouldShowLoadingSkeleton({ ...mobile, resolvingOffer: true })).toBe(
+  expect(shouldShowLoadingSkeleton(base)).toBe(false);
+  expect(shouldShowLoadingSkeleton({ ...base, resolvingOffer: true })).toBe(
     true,
   );
-  expect(shouldShowLoadingSkeleton({ ...mobile, hasAddress: true })).toBe(true);
   expect(
     shouldShowLoadingSkeleton({
-      ...mobile,
+      ...base,
       hasAddress: true,
       userConnecting: true,
-    }),
-  ).toBe(false);
-  expect(
-    shouldShowLoadingSkeleton({ ...mobile, hasAddress: true, failures: 1 }),
-  ).toBe(false);
-
-  const web = {
-    ...base,
-    mode: "remote" as const,
-    os: "web",
-    pageUrl: "http://127.0.0.1:8788/chat",
-    hasAddress: true,
-    addressOrigin: "http://127.0.0.1:8788",
-  };
-  expect(shouldShowLoadingSkeleton(web)).toBe(true);
-  expect(
-    shouldShowLoadingSkeleton({
-      ...web,
-      addressOrigin: "http://192.168.1.5:8788",
     }),
   ).toBe(false);
 });

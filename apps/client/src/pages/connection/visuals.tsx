@@ -1,19 +1,42 @@
-import { Image, View } from "nsh";
+import { Image, type JSX, View } from "nsh";
 import photo from "../../../assets/onboard.jpg";
-import { colors, fill, Label } from "../../components";
+import { fill, Label, Modal, SmoothScroll } from "../../components";
 import { media } from "../../components/theme";
-import { opacity, space, weight } from "../../components/tokens";
+import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 
-/** The connection card's width off phones (the form, an error, a download). */
-export const cardWidth = 480;
+/** Room for the pairing actions side by side. */
+const formWidth = 480;
+
+export function ConnectionFormDialog(props: {
+  title: string;
+  children?: JSX.Element;
+}) {
+  return (
+    <Modal
+      title={props.title}
+      width={formWidth}
+      compact
+      dismissible={false}
+      onClose={() => {}}
+    >
+      <SmoothScroll
+        style={{ flexShrink: 1, minHeight: 0 }}
+        contentStyle={{ paddingTop: space[12], gap: space[16] }}
+      >
+        {props.children}
+      </SmoothScroll>
+    </Modal>
+  );
+}
+
 /** The phone hero's photograph, and how wide its headline runs over it. */
 const heroHeight = 296;
 const headlineWidth = 320;
 
-export function ConnectionIntro(props: { phone: boolean }) {
+export function ConnectionIntro() {
   return (
-    <View style={{ gap: props.phone ? space[12] : space[4] }}>
+    <View style={{ gap: space[12] }}>
       <Label variant="subtitle">{uiText("connectToOneHostReachEvery")}</Label>
       <Label variant="small" tone="muted">
         {uiText("thePhoneIsOnlyAScreen")}
@@ -22,56 +45,13 @@ export function ConnectionIntro(props: { phone: boolean }) {
   );
 }
 
-export function ConnectionMessage(props: { error: string; detail?: string }) {
+export function ConnectionMessage(props: { error: string }) {
   return (
     <If when={props.error}>
-      <View style={{ gap: space[2], paddingVertical: space[4] }}>
+      <View style={{ paddingVertical: space[4] }}>
         <Label>{props.error}</Label>
-        <If when={props.detail}>
-          <Label variant="small" tone="muted">
-            {props.detail}
-          </Label>
-        </If>
       </View>
     </If>
-  );
-}
-
-export function LocationOption(props: {
-  title: string;
-  description: string;
-  selected: boolean;
-  disabled: boolean;
-  onPress: () => void;
-}) {
-  const c = colors();
-  return (
-    <View
-      role="button"
-      accessibilityLabel={props.title}
-      accessibilityState={{
-        disabled: props.disabled,
-        selected: props.selected,
-      }}
-      onPress={() => {
-        if (!props.disabled) props.onPress();
-      }}
-      hoverStyle={props.disabled ? undefined : { backgroundColor: c().surface }}
-      style={{
-        borderColor: props.selected ? c().ink : c().strong,
-        borderWidth: 1,
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-        gap: space[2],
-        cursor: props.disabled ? "default" : "pointer",
-        opacity: props.disabled ? opacity.disabled : 1,
-      }}
-    >
-      <Label>{props.title}</Label>
-      <Label variant="small" tone="muted">
-        {props.description}
-      </Label>
-    </View>
   );
 }
 

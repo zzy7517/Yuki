@@ -53,7 +53,6 @@ function Fixture() {
         {showsWorkspace({
           connected: host.hasConnected(),
           everConnected: host.everConnected(),
-          changingHost: false,
           settled: true,
         })
           ? "Workspace"
