@@ -29,7 +29,8 @@
     "test:client": "pnpm --filter @yuki/client test",
     "format": "dprint fmt",
     "format:check": "dprint check",
-    "tla": "node tools/tla/run.mjs"
+    "tla": "node tools/tla/run.mjs",
+    "tla:ts": "node tools/tla-ts/run.mjs"
   },
   "devDependencies": {
     "@resvg/resvg-wasm": "^2.6.2",

@@ -95,7 +95,7 @@
 
 ## 4. 重放确认的
 
-这些模块检查器加载不了。做法是用仓库自己的测试桩（[`packages/browser-engine/test/fake-cdp.ts`](../packages/browser-engine/test/fake-cdp.ts) 里的假 CDP 服务，内存里的 SSH 节点和桌面客户端，注入了时钟和调度的 `createWire`）在普通 Node 里驱动真实源码，每一步打印状态。重放脚本没有进仓库；每个用例的驱动方式写在「证据」里，用现有的测试文件就能重建。没有启动浏览器、socket、数据库或子进程。
+这些模块检查器加载不了。做法是用仓库自己的测试桩（[`packages/browser-engine/test/fake-cdp.ts`](../packages/browser-engine/test/fake-cdp.ts) 里的假 CDP 服务，内存里的 SSH 节点和桌面客户端，注入了时钟和调度的 `createWire`）在普通 Node 里驱动真实源码，每一步打印状态。重放脚本在 `tools/tla-ts/replay/`，跑法见 [`tools/tla-ts/README.md`](../tools/tla-ts/README.md)。没有启动浏览器、socket、数据库或子进程。
 
 ### V4 接管被拒后，页签卡在「agent 控制」，不能被驱逐
 
@@ -282,7 +282,7 @@
 
 - screencast 的 settle 那一步被排除了。检查器在那个回调里报它自己的 `TypeError`，同一路径在普通 Node 里正常，没有查清是工具的问题还是代码的问题。这一步**没有验证**。
 - 帧数、事件数、调用次数都限制在 3 到 6 次；数字参数只能是检查器给出的那些值。
-- 有三个模型加载的是仓库外的副本：插件管理器（改了一行 import 路径）、原生子智能体（把 `Buffer.byteLength` 换成行为相同的本地函数，改了两条 import 路径）、stick-to-bottom（逐字节复制）。原因见第 9 节。
+- 有三个模型加载的不是仓库里的原件，而是 `tools/tla-ts/run.mjs` 每次运行前从当前源码重建的副本：插件管理器（改了一行 import 路径）、原生子智能体（把 `Buffer.byteLength` 换成行为相同的本地函数，改了两条 import 路径）、stick-to-bottom（逐字节复制）。原因见第 9 节。
 
 ## 8. 没有验证的线索
 
@@ -302,11 +302,11 @@
 
 ## 9. 复现与工具限制
 
-复现穷举的结论：把对应的模块 import 进一个 `*.tla.ts` 模型（写法见 [TLA-ts 文档](https://tla-ts.com/docs/separate-models)），用 `npx tla <模型>.ts -workers 1` 跑。这一轮的模型和重放脚本没有进仓库。
+复现：模型在 `tools/tla-ts/models/`，重放脚本在 `tools/tla-ts/replay/`，都用 `pnpm tla:ts` 跑，见 [`tools/tla-ts/README.md`](../tools/tla-ts/README.md)。名字以 `v<N>-` 开头的检查对应这里的 V<N>：修好之前失败，修好之后通过。模型文件本身的写法见 [TLA-ts 文档](https://tla-ts.com/docs/separate-models)。
 
 这一轮在验证机上遇到的限制，记下来省时间：
 
-- 静态依赖里有任何 `node:` 内置模块的文件，检查器都加载不了。`apps/client/tsconfig.json` 继承了一个生成的 `.nsh/tsconfig.json`，检查器读不了，客户端的代码也就加载不了。绕法是仓库外的副本。
+- 静态依赖里有任何 `node:` 内置模块的文件，检查器都加载不了。`apps/client/tsconfig.json` 继承了一个生成的 `.nsh/tsconfig.json`，检查器读不了，客户端的代码也就加载不了。绕法是副本，由 `tools/tla-ts/run.mjs` 生成在不进版本控制的 `.scratch/` 里。
 - `d408a94c`（#314 合入）之后改动的非测试 `.ts` 文件有 150 个，检查器能加载的只有 49 个。
 - `-workers` 必须是 1。两个 worker 会报检查器自己的错误。
 - `Intl` 相关的函数（`localeCompare`）和带延迟的 `setTimeout` 跑不了。0 延迟的可以；全局的 `setTimeout`、`Date.now` 可以在模型里替换。

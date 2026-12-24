@@ -19,6 +19,7 @@
     "**/.tanstack",
     "**/.turbo",
     "**/.nsh",
+    "tools/tla-ts/.scratch",
     "**/*.gen.ts",
     "packages/TOBEREFR/eta-plugin-akhook/presets",
     "**/*-lock.json",

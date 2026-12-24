@@ -102,7 +102,7 @@ dprint 和 `client:lint` 仍在。
 - `apps/remote/src/run.ts`、`login-env.ts`、`main.ts`、`daemon/daemon.ts`
 - `packages/runtimes/src/cursor-cli.ts`
 - `packages/reposcan/src/cleanup.ts`、`deps.ts`
-- `apps/host/supervisor.mjs`、`scripts/nsh.mjs`、`apps/client/scripts/check-design-values.ts`、`tools/tla/run.mjs`
+- `apps/host/supervisor.mjs`、`scripts/nsh.mjs`、`apps/client/scripts/check-design-values.ts`、`tools/tla/run.mjs`、`tools/tla-ts/run.mjs`
 
 没有唯一的包装。测试和夹具里还有更多直接调用。不加扫描守卫。
 
