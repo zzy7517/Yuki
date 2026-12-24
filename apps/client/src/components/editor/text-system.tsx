@@ -21,7 +21,6 @@ import { docToStoredMarkdown, markdownToDoc } from "./markdown";
 import { selectedText } from "./selected-text";
 import { selectShown, takeShownCopies } from "./shown-selection";
 import {
-  lineEnds,
   neededExtensions,
   readsDirectly,
   standNode,
@@ -81,10 +80,7 @@ export interface TextSystem {
 
 /** The view half of `plugins`: their syntax, their drawings by node name, the code blocks'. */
 function viewOf(plugins: TextPlugin[]) {
-  const extensions = [
-    lineEnds,
-    ...plugins.flatMap((plugin) => plugin.view?.extensions ?? []),
-  ];
+  const extensions = plugins.flatMap((plugin) => plugin.view?.extensions ?? []);
   const renderers: NonNullable<ViewPart["renderCustom"]> = {};
   for (const plugin of plugins)
     Object.assign(renderers, plugin.view?.renderCustom);
@@ -97,8 +93,9 @@ function viewOf(plugins: TextPlugin[]) {
   };
 }
 
-/** The view's styles for a theme, made once per theme, plugin instances and size: a transcript
- * shows many texts, while two systems with plugins of the same name stay distinct. */
+/** The view's styles for a theme, made once per theme, style-bearing plugin instances and size:
+ * a transcript shows many texts, while two systems with styled plugins of the same name stay
+ * distinct and view-only plugins without styles share the same cached look. */
 const looks = new WeakMap<object, Map<string, TextViewStyles>>();
 const pluginIds = new WeakMap<TextPlugin, number>();
 let nextPluginId = 1;
@@ -109,6 +106,11 @@ function idOfPlugin(plugin: TextPlugin): number {
     pluginIds.set(plugin, id);
   }
   return id;
+}
+
+/** Number of cached `TextViewStyles` entries for a theme palette (for tests). */
+export function lookCacheSize(themeColors: object): number {
+  return looks.get(themeColors)?.size ?? 0;
 }
 
 function styles(
@@ -125,7 +127,9 @@ function styles(
     theme.font,
     theme.mono,
     variant,
-    ...plugins.map((plugin) => `${plugin.name}#${idOfPlugin(plugin)}`),
+    ...plugins
+      .filter((plugin) => plugin.styles)
+      .map((plugin) => `${plugin.name}#${idOfPlugin(plugin)}`),
   ].join("|");
   let look = byTheme.get(key);
   if (!look) {
@@ -231,7 +235,11 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         return viewDocument(
           TextView.parse(
             markdown,
-            { html: false, streaming: props.streaming },
+            {
+              html: false,
+              preserveLineBreaks: true,
+              streaming: props.streaming,
+            },
             extensions,
           ),
           stands,
@@ -250,7 +258,11 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         return readSelectionFrom(text, direct(), document(), () =>
           direct()
             ? viewDocument(
-                TextView.parse(markdown, { html: false }, extensions),
+                TextView.parse(
+                  markdown,
+                  { html: false, preserveLineBreaks: true },
+                  extensions,
+                ),
                 stands,
               )
             : read(),
@@ -273,7 +285,11 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
                 ? neededExtensions(extensions, source().stands)
                 : undefined
             }
-            options={{ html: false, streaming: props.streaming }}
+            options={{
+              html: false,
+              preserveLineBreaks: true,
+              streaming: props.streaming,
+            }}
             selectable={props.selectable ?? true}
             onSelectionChange={(event) => {
               const read = () => untracked(() => readSelection(event.text));

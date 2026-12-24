@@ -1,17 +1,19 @@
 import type { RunBlock } from "@yuki/client-contracts";
 import { computed, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
-import { control, radius, space, weight } from "../../components/tokens";
+import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui/disclosure";
 import { ThinkingShimmer } from "../../ui/thinking-shimmer";
 import { ProcessStep, ProcessWindow } from "./process-step";
+import { processFailureCount, processSummary } from "./run/tool-line";
 
 /** Reserving the process window keeps the answer still as steps arrive. */
 const processWindowHeight = 176;
 
 /**
- * Each process starts closed. The latest keeps Stop even when closed.
+ * Each process starts closed as a quiet semantic summary line. Expanded, its steps sit along a
+ * hairline left rail instead of a boxed card. The latest live segment keeps Stop even when closed.
  */
 export function ReasoningPanel(props: {
   steps: () => RunBlock[];
@@ -28,30 +30,17 @@ export function ReasoningPanel(props: {
   sendNowBusy?: () => boolean;
 }) {
   const c = colors();
-  const count = () => props.steps().length;
-  const failures = computed(
-    () =>
-      props
-        .steps()
-        .filter((step) => step.type === "tool" && step.status === "failed")
-        .length,
+  const failures = computed(() => processFailureCount(props.steps()));
+  const title = computed(() =>
+    processSummary(props.steps(), {
+      live: props.live(),
+      status: props.status(),
+    }),
   );
-  const title = () =>
-    count() === 1
-      ? uiText("processOneStep")
-      : count()
-        ? uiText("processSteps", { length: count() })
-        : props.status();
   return (
     <View
       testID={props.live() ? "process-window" : "process-earlier"}
-      style={{
-        borderWidth: 1,
-        borderColor: c().border,
-        borderRadius: radius.lg,
-        backgroundColor: c().surface,
-        overflow: "hidden",
-      }}
+      style={{ alignSelf: "stretch" }}
     >
       <Disclosure.Root open={props.open} onOpenChange={props.onOpenChange}>
         <View
@@ -59,15 +48,17 @@ export function ReasoningPanel(props: {
             ...row,
             alignItems: "stretch",
             height: control.sm,
-            paddingLeft: space[12],
             justifyContent: "space-between",
-            borderBottomWidth: props.open() ? 1 : 0,
-            borderColor: c().border,
           }}
         >
           <Disclosure.Trigger
             label={uiText("thinkingProcess")}
-            style={{ paddingRight: space[8], flex: 1, minWidth: 0 }}
+            style={{
+              paddingLeft: space[2],
+              paddingRight: space[8],
+              flex: 1,
+              minWidth: 0,
+            }}
           >
             <If
               when={props.live()}
@@ -90,7 +81,7 @@ export function ReasoningPanel(props: {
               />
             </If>
             <If when={failures() > 0}>
-              <Label variant="caption" tone="red">
+              <Label variant="caption" tone="red" style={{ flexShrink: 0 }}>
                 {uiText("processFailures", { count: failures() })}
               </Label>
             </If>
@@ -137,11 +128,21 @@ export function ReasoningPanel(props: {
             />
           </If>
         </View>
-        <Disclosure.Content>
+        <Disclosure.Content
+          style={{
+            marginLeft: space[8],
+            paddingLeft: space[12],
+            marginTop: space[4],
+            borderLeftWidth: border.hair,
+            borderColor: c().border,
+          }}
+        >
           <ProcessWindow height={processWindowHeight}>
-            <Each of={props.steps()} key={(step) => step.id}>
-              {(step) => <ProcessStep value={step()} />}
-            </Each>
+            <View style={{ gap: space[2] }}>
+              <Each of={props.steps()} key={(step) => step.id}>
+                {(step) => <ProcessStep value={step()} />}
+              </Each>
+            </View>
           </ProcessWindow>
         </Disclosure.Content>
       </Disclosure.Root>

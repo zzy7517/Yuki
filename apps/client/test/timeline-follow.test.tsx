@@ -187,7 +187,7 @@ test("streaming thinking text inside an expanded process window stays scrolled t
   await app.press("label:Start thinking");
   await app.waitFor("id:process-window");
   await app.press("label:Stream thought");
-  await app.waitFor("text:Process · 1 step");
+  await app.waitFor("id:process-window >> text:Thinking…");
   await app.press("label:Thinking process");
   await app.scroll(messages, 500);
   await app.wait(150);

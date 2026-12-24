@@ -3,6 +3,8 @@ import { expect, test } from "nsh/test";
 import {
   callsLine,
   fileName,
+  processFailureCount,
+  processSummary,
   toolLine,
   toolText,
 } from "../src/pages/chat/run/tool-line";
@@ -139,4 +141,38 @@ test("a collapsed tool label does not repeat reports or expose arbitrary argumen
       call("mcp__yuki__finish_task", { summary: "submitted" }),
     ]),
   ).toBe("inspect · mcp__yuki__finish_task");
+});
+
+test("processSummary groups tool calls semantically and surfaces running actions and failures", () => {
+  const r1 = call("read", { path: "src/a.ts" });
+  const r2 = call("read", { path: "src/b.ts" });
+  const r3 = call("read", { path: "src/c.ts" });
+  const c1 = call("bash", { command: "pnpm lint" });
+  const c2: ToolBlock = {
+    ...call("bash", { command: "pnpm test" }),
+    id: "c2",
+    status: "failed",
+  };
+  const running: ToolBlock = {
+    ...call("read", { path: "src/config.ts" }),
+    id: "r-live",
+    status: "running",
+  };
+  const thought: RunBlock = { type: "thinking", id: "t1", text: "checking" };
+
+  expect(processSummary([], { live: true, status: "Working…" })).toBe(
+    "Working…",
+  );
+  expect(processSummary([thought], { live: true })).toBe("Thinking…");
+  expect(processSummary([thought], { live: false })).toBe("Thinking");
+  expect(processSummary([r1], { live: false })).toBe("Read a.ts");
+  expect(processSummary([r1, r2, r3, c1, c2], { live: false })).toBe(
+    "Read 3 files · Ran 2 commands",
+  );
+  expect(processFailureCount([r1, r2, r3, c1, c2])).toBe(1);
+  expect(processSummary([r1, running], { live: true })).toBe(
+    "Reading config.ts…",
+  );
+  // Once no longer live, a trailing tool uses the settled summary instead of a live progressive verb.
+  expect(processSummary([r1, running], { live: false })).toBe("Read 2 files");
 });

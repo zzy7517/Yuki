@@ -6,6 +6,7 @@ import { colors, focusRing, Icon, Label, row } from "../../../components";
 import { canHover, touchScreen } from "../../../components/menu";
 import { Spinner } from "../../../components/spinner";
 import {
+  border,
   control,
   icon,
   radius,
@@ -38,7 +39,7 @@ export function ToolCallCard(props: {
     <View
       style={
         props.compact
-          ? { borderBottomWidth: 1, borderColor: c().border }
+          ? undefined
           : {
               marginTop: props.first ? 0 : space[4],
               borderWidth: 1,
@@ -58,14 +59,25 @@ export function ToolCallCard(props: {
       />
       <If when={props.expanded && expandable()}>
         <View
-          style={{
-            paddingHorizontal: space[12],
-            paddingVertical: space[8],
-            gap: space[8],
-            backgroundColor: c().canvas,
-            borderTopWidth: 1,
-            borderColor: c().border,
-          }}
+          style={
+            props.compact
+              ? {
+                  marginLeft: space[8],
+                  paddingLeft: space[12],
+                  paddingVertical: space[4],
+                  gap: space[8],
+                  borderLeftWidth: border.hair,
+                  borderColor: c().border,
+                }
+              : {
+                  paddingHorizontal: space[12],
+                  paddingVertical: space[8],
+                  gap: space[8],
+                  backgroundColor: c().canvas,
+                  borderTopWidth: 1,
+                  borderColor: c().border,
+                }
+          }
         >
           <ToolResult
             tool={props.tool}
@@ -138,12 +150,16 @@ function ToolTraceStep(props: {
         minHeight: touchScreen
           ? control.touch
           : props.compact
-            ? control.lg
+            ? control.md
             : space[40],
-        paddingHorizontal: space[12],
+        paddingHorizontal: props.compact ? space[4] : space[12],
         gap: space[8],
         cursor: props.onToggle ? "pointer" : "default",
-        backgroundColor: props.selected ? c().selected : c().surface,
+        backgroundColor: props.selected
+          ? c().selected
+          : props.compact
+            ? undefined
+            : c().surface,
       }}
     >
       <View style={{ width: icon.sm }}>
