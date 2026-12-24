@@ -128,7 +128,7 @@ describe("Git remote sanitization and canonical identity", () => {
 });
 
 describe("Git projects host operations", () => {
-  it("uses the requested Git machine for tier discovery, duplicate checks and creation", async () => {
+  it("checks duplicates on the selected Git machine for tiers, named agents and explicit runtimes", async () => {
     const runtime = "acp.dispatch";
     const lab = await yard({
       runtimes: registryOf(
@@ -181,7 +181,6 @@ describe("Git projects host operations", () => {
         host.machineId,
       );
       await world.call("tasks", "setSettings", {
-        createTasksDirectly: true,
         dispatchTiers: { normal: [{ runtime }] },
       });
       const server = await world.host.product.tasks.serveConversationTools(
@@ -196,19 +195,34 @@ describe("Git projects host operations", () => {
           goal: "Inspect",
           acceptance: "Verified",
           status: "backlog",
-          tier: "normal",
           project: project.id,
         };
         const remote = await tools.call("draft_task", {
           ...args,
+          tier: "normal",
           machine: host.machineId,
         });
         expect(remote.refused).toBe(true);
         expect(remote.text).toContain(
           `No usable Worker for tier normal on machine ${host.machineId}`,
         );
+        // Drafts leave last_used_at untouched. Exercise all three choices before
+        // task creation changes the default to the machine with a checkout.
+        for (const selection of [
+          { assignee: "Ada", model: "review" },
+          { runtime, machine: checkout.machineId },
+        ]) {
+          const draft = await tools.call("draft_task", {
+            ...args,
+            ...selection,
+          });
+          expect(draft.refused, draft.text).toBe(false);
+          expect(draft.text).toContain("Drafted");
+        }
+        await world.call("tasks", "setSettings", { createTasksDirectly: true });
         const local = await tools.call("draft_task", {
           ...args,
+          tier: "normal",
           machine: checkout.machineId,
         });
         expect(local.text).toContain("tier=normal");
@@ -224,6 +238,22 @@ describe("Git projects host operations", () => {
             },
           },
         ]);
+        const named = { ...args, assignee: "Ada", model: "review" };
+        const duplicate = await tools.call("draft_task", named);
+        expect(duplicate.refused).toBe(true);
+        expect(duplicate.text).toContain("already open with this title");
+        const allowed = await tools.call("draft_task", {
+          ...named,
+          allow_duplicate: true,
+        });
+        expect(allowed.refused).toBe(false);
+        expect(world.host.product.tasks.board.list()).toContainEqual(
+          expect.objectContaining({
+            machineId: checkout.machineId,
+            assigneeAgentId: agent.id,
+            modelOverride: "claude:review",
+          }),
+        );
       } finally {
         await server.close();
       }

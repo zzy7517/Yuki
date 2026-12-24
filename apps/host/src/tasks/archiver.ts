@@ -15,7 +15,6 @@
  * (`runner.ts`, `questions.ts`, `proposals.ts`).
  */
 import type {
-  TaskArchiveDays,
   TaskBoardSettings,
   TaskDraftTimeout,
   TaskDispatchTiersConfig,
@@ -129,33 +128,16 @@ export function boardSettings(
   const createTasksDirectly =
     settings.get(CREATE_TASKS_DIRECTLY_SETTING) === true;
   const draftTimeout = draftTimeoutOf(settings.get(DRAFT_TIMEOUT_SETTING));
-  const tiers = dispatchTiers(settings);
-  if (stored === null)
-    return {
-      archiveAfterDays: null,
-      reactToResults,
-      autoAnswerAsks,
-      createTasksDirectly,
-      dispatchTiers: tiers,
-      draftTimeout,
-    };
-  if ((TASK_ARCHIVE_DAYS as readonly unknown[]).includes(stored)) {
-    return {
-      archiveAfterDays: stored as TaskArchiveDays,
-      reactToResults,
-      autoAnswerAsks,
-      createTasksDirectly,
-      dispatchTiers: tiers,
-      draftTimeout,
-    };
-  }
-  // Never-configured uses the default (7 days); unreadable or unrecognized stored values fail closed (`null`).
+  // Never configured uses the default. Null or unreadable disables archiving.
+  const archiveAfterDays =
+    TASK_ARCHIVE_DAYS.find((days) => days === stored) ??
+    (hasStoredKey || stored === null ? null : DEFAULT_TASK_ARCHIVE_DAYS);
   return {
-    archiveAfterDays: hasStoredKey ? null : DEFAULT_TASK_ARCHIVE_DAYS,
+    archiveAfterDays,
     reactToResults,
     autoAnswerAsks,
     createTasksDirectly,
-    dispatchTiers: tiers,
+    dispatchTiers: dispatchTiers(settings),
     draftTimeout,
   };
 }

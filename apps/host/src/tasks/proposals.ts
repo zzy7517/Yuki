@@ -81,7 +81,7 @@ const USER: TaskActor = { kind: "user", agentId: null };
 /** What a proposal needs of the board and of the conversation. */
 interface ProposalDeps {
   board: Pick<TaskBoard, "make" | "list" | "whereTheyWork">;
-  drafts: Pick<TaskDrafts, "propose" | "confirmed" | "made">;
+  drafts: Pick<TaskDrafts, "propose" | "made">;
   /** Whether a proposal is made at once, read at each proposal (`boardSettings().createTasksDirectly`). */
   directly: () => boolean;
   /** Resolve the host-determined workspace mode for a direct task creation. */
@@ -134,18 +134,21 @@ export class TaskProposals {
    */
   async write(proposal: Proposal): Promise<ProposalWritten> {
     const { data, agentId, conversationId } = proposal;
-    const assignee = data.assignee ?? agentId;
-    const machineId = this.#deps.machineForAgent?.(assignee);
-    // Enforce the duplicate-title invariant at the proposal seam so no caller can bypass it.
-    requireNoDuplicate({
-      board: this.#deps.board,
-      title: data.title,
-      machineId,
-      parentId: data.parentId ?? null,
-      conversationId,
-      ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
-      allowDuplicate: proposal.allowDuplicate,
-    });
+    // All dispatch paths have resolved the executor by now. Use its checkout for
+    // both duplicate detection and workspace selection, including named agents.
+    const placement = (): ReturnType<TaskBoard["whereTheyWork"]> => {
+      const place = this.#deps.board.whereTheyWork({
+        parent: data.parentId,
+        conversationId,
+        projectId: data.projectId,
+        machineId: this.#deps.machineForAgent?.(data.assignee ?? agentId),
+      });
+      if (proposal.allowDuplicate !== true) {
+        requireNoDuplicate(this.#deps.board, place.projectId, data);
+      }
+      return place;
+    };
+    const places = placement();
     if (!this.direct)
       return {
         message: this.#deps.drafts.propose({
@@ -157,26 +160,13 @@ export class TaskProposals {
             : { turnMessageId: proposal.turnMessageId }),
         }),
       };
-    const places = this.#deps.board.whereTheyWork({
-      ...(data.parentId === undefined ? {} : { parent: data.parentId }),
-      conversationId,
-      ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
-      machineId,
-    });
     const workspace = await this.#deps.workspaceFor(
       places.projectId,
       places.directoryIds,
     );
     proposal.beforeCreate?.();
-    requireNoDuplicate({
-      board: this.#deps.board,
-      title: data.title,
-      machineId,
-      parentId: data.parentId ?? null,
-      conversationId,
-      ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
-      allowDuplicate: proposal.allowDuplicate,
-    });
+    // A competing proposal may have created the task while the workspace was probed.
+    placement();
     // The task in the maker's name, as the user's own confirmation makes it: the board still acts
     // for the user, since the setting is what says a proposal may become a task unasked.
     const [task] = this.#deps.board.make(
@@ -286,60 +276,25 @@ export const projectsOf = (task: BoardTaskView): readonly string[] =>
 const foldedTitle = (title: string): string =>
   title.trim().replace(/\s+/g, " ").toLowerCase();
 
-/**
- * The open task a proposal would duplicate: one in the tasks' project and under the same parent,
- * with a title that reads the same. `tasks` is the whole board, archived ones included, since a
- * task put away by hand may still be open; only done and cancelled are over.
- */
-function duplicateOf(input: {
-  tasks: readonly BoardTaskView[];
-  title: string;
-  parentId: string | null;
-  projectIds: readonly string[];
-}): BoardTaskView | undefined {
-  const wanted = foldedTitle(input.title);
-  const projects = new Set(input.projectIds);
-  return input.tasks.find((task) => {
-    if (finished(task.status)) return false;
-    if ((task.parentId ?? null) !== input.parentId) return false;
-    if (!projectsOf(task).some((id) => projects.has(id))) return false;
-    return foldedTitle(task.title) === wanted;
-  });
-}
-
-/**
- * Refuse a proposal whose work is already on the board: the same project and parent, an open task
- * with a title that reads the same (Multica's `issue create`). The caller says what it found, so
- * the model can tell the user of the task that is there, or propose it anyway with
- * `allow_duplicate`. A caller that asked for the duplicate goes ahead.
- */
-export function requireNoDuplicate(input: {
-  board: Pick<TaskBoard, "list" | "whereTheyWork">;
-  title: string;
-  /** The task it would go under, by id; null for none. */
-  parentId?: string | null | undefined;
-  /** The conversation it was asked in, which says the projects when there is no parent. */
-  conversationId: string;
-  /** Explicit target project when the proposal targets one directly. */
-  projectId?: string | undefined;
-  machineId?: string | undefined;
-  allowDuplicate?: boolean | undefined;
-}): void {
-  if (input.allowDuplicate === true) return;
-  const parent = input.parentId ?? null;
-  const { projectId } = input.board.whereTheyWork({
-    ...(parent === null ? {} : { parent }),
-    conversationId: input.conversationId,
-    machineId: input.machineId,
-    ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
-  });
-  const same = duplicateOf({
-    tasks: input.board.list({ archived: "include" }),
-    title: input.title,
-    parentId: parent,
-    projectIds: [projectId],
-  });
-  if (same === undefined) return;
+/** Archived tasks may still be open. Only done and cancelled are over. */
+function requireNoDuplicate(
+  board: Pick<TaskBoard, "list">,
+  projectId: string,
+  data: TaskDraftData,
+): void {
+  const wanted = foldedTitle(data.title);
+  const same = board
+    .list({ archived: "include" })
+    .find(
+      (task) =>
+        task.projectId === projectId &&
+        (task.parentId ?? null) === (data.parentId ?? null) &&
+        !finished(task.status) &&
+        foldedTitle(task.title) === wanted,
+    );
+  if (!same) {
+    return;
+  }
   throw new Error(
     `#${same.number} is already open with this title [${same.status}] "${same.title}": ` +
       `this would be a second task for the same work. Say so, or pass allow_duplicate: true ` +

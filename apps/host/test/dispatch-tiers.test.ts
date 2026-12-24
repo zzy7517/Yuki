@@ -94,6 +94,15 @@ describe("dispatch tiers", () => {
         updatedAt: 0,
       })),
     };
+    let current: TaskDispatchTiersConfig = {
+      simple: [
+        { runtime: "codex" },
+        candidate,
+        { runtime: "pi" },
+        { runtime: "claude", model: "claude:large" },
+      ],
+      ultra: [{ runtime: "codex" }],
+    };
     let draw = 0;
     const calls: unknown[] = [];
     const resolve = workerRuntime(
@@ -114,15 +123,7 @@ describe("dispatch tiers", () => {
       { get: () => project },
       "local",
       {
-        read: () => ({
-          simple: [
-            { runtime: "codex" },
-            candidate,
-            { runtime: "pi" },
-            { runtime: "claude", model: "claude:large" },
-          ],
-          ultra: [{ runtime: "codex" }],
-        }),
+        read: () => current,
         random: () => draw,
         hostRuntimes: async (machine) => [
           {
@@ -165,7 +166,23 @@ describe("dispatch tiers", () => {
     await expect(
       resolve({ tier: "ultra", machine: "remote" }, "git", "leader"),
     ).rejects.toThrow(/ultra.*remote.*codex.*Available: claude/u);
+    // Settings can change while the machine is answering discovery.
+    const pending = resolve(
+      { tier: "simple", machine: "remote" },
+      "git",
+      "leader",
+    );
+    current = { ultra: [{ runtime: "codex" }] };
+    await expect(pending).rejects.toThrow(/Configured tiers: ultra$/u);
     expect(calls).toHaveLength(4);
+    const updated = resolve(
+      { tier: "ultra", machine: "remote" },
+      "git",
+      "leader",
+    );
+    current = { ultra: [candidate] };
+    await expect(updated).rejects.toThrow("binding reached");
+    expect(calls.at(-1)).toMatchObject({ model: "claude:tiny" });
   });
 
   it("refreshes a live Leader over SSE, validates stale calls, and freezes a draft through confirmation", async () => {
@@ -206,8 +223,12 @@ describe("dispatch tiers", () => {
           world.call<TaskResults["setSettings"]>("tasks", "setSettings", {
             dispatchTiers,
           });
-        const saved = await set(config);
-        expect(saved.settings.dispatchTiers).toEqual(config);
+        const first = {
+          ...config,
+          simple: [{ ...candidate, model: "original" }],
+        };
+        const saved = await set(first);
+        expect(saved.settings.dispatchTiers).toEqual(first);
         let notification = "";
         while (!notification.includes("\n\n")) {
           const chunk = await reader.read();
@@ -246,6 +267,9 @@ describe("dispatch tiers", () => {
           expect(reply.refused).toBe(true);
           expect(reply.text).toMatch(/Configured tiers: simple, ultra$/u);
         }
+        // Replacing a candidate within a visible tier leaves the schema unchanged.
+        await set(config);
+        expect(await draft(tools)).toEqual(refreshed);
         const reply = await call({});
         expect(reply.refused).toBe(false);
         expect(reply.text).toMatch(

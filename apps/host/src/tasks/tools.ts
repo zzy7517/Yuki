@@ -87,7 +87,6 @@ import {
   proposalSaid,
   proposedDescription,
   rejectWorkspaceArg,
-  requireNoDuplicate,
   type TaskProposals,
 } from "./proposals";
 import type { TaskRunner } from "./runner";
@@ -1347,19 +1346,6 @@ function runTools(
               );
           }
         }
-        // Two tasks for one piece of work, in one project and under one parent, are one too
-        // many: the one already open is named, unless the caller says it meant another.
-        requireNoDuplicate({
-          board,
-          machineId: selected?.machineId,
-          title,
-          parentId: who.taskId,
-          conversationId,
-          ...(explicitProjectId === undefined
-            ? {}
-            : { projectId: explicitProjectId }),
-          allowDuplicate: input.allow_duplicate === true,
-        });
         const data: TaskDraftData = {
           ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
           title,

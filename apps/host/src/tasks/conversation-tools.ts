@@ -74,7 +74,6 @@ import {
   proposalSaid,
   proposedDescription,
   rejectWorkspaceArg,
-  requireNoDuplicate,
 } from "./proposals";
 import { executorOf } from "./store";
 import {
@@ -1051,17 +1050,6 @@ export function conversationTools(
           seenDeps.add(task.id);
           dependsOn.push({ taskId: task.id, requireDone: false });
         }
-        requireNoDuplicate({
-          board,
-          machineId: selected?.machineId,
-          title,
-          parentId: parent?.id ?? null,
-          conversationId: conversation().id,
-          ...(parent === undefined && targetProject !== undefined
-            ? { projectId: targetProject.id }
-            : {}),
-          allowDuplicate: input.allow_duplicate === true,
-        });
         const data: TaskDraftData = {
           ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
           title,

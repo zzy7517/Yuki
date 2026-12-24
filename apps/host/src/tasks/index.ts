@@ -25,6 +25,7 @@ import type {
   TaskActor,
   TaskArchivedFilter,
   TaskArgs,
+  TaskDispatchTiersConfig,
   TaskDraftEdits,
   TaskFields,
   TaskResults,
@@ -564,7 +565,7 @@ export class Tasks {
   readonly board: TaskBoard;
   readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
-  #tiers: ReturnType<typeof configuredTiers>;
+  #dispatchTiers: TaskDispatchTiersConfig;
   readonly #refreshTools = new Set<() => void>();
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
@@ -596,7 +597,7 @@ export class Tasks {
 
   constructor(deps: TasksDeps) {
     this.#deps = deps;
-    this.#tiers = configuredTiers(dispatchTiers(deps.settings));
+    this.#dispatchTiers = dispatchTiers(deps.settings);
     this.#attachments = deps.attachments;
     this.#dedup = new MutationDedup(deps.store, {
       ...(deps.now === undefined ? {} : { now: deps.now }),
@@ -1591,7 +1592,7 @@ export class Tasks {
         this.#deps.projects,
         this.#deps.primary.id,
         {
-          read: () => dispatchTiers(this.#deps.settings),
+          read: () => this.#dispatchTiers,
           hostRuntimes: this.#deps.hostRuntimes,
         },
       ),
@@ -1713,9 +1714,12 @@ export class Tasks {
     const builtInNames = new Set(tools.map((tool) => tool.name));
     const pluginTools =
       extra?.tools.filter((tool) => !builtInNames.has(tool.name)) ?? [];
-    const allTools =
-      pluginTools.length > 0 ? [...tools, ...pluginTools] : tools;
-    const tiers = this.#tiers;
+    const initial = this.#dispatchTiers;
+    const tiers = configuredTiers(initial);
+    const allTools = (enabled: typeof tiers): readonly HostTool[] => [
+      ...dispatchToolsFor(tools, enabled),
+      ...pluginTools,
+    ];
     const instructionsParts = [
       ...(taskId
         ? this.#deps.artifacts !== undefined
@@ -1731,7 +1735,7 @@ export class Tasks {
     ];
     return serveMcpTools({
       name: TOOLS_SERVER,
-      tools: dispatchToolsFor(allTools, tiers),
+      tools: allTools(tiers),
       ...(instructionsParts.length === 0
         ? {}
         : { instructions: instructionsParts.join("\n\n") }),
@@ -1740,10 +1744,10 @@ export class Tasks {
         return served;
       }
       const refresh = (): void => {
-        served.setTools(dispatchToolsFor(allTools, this.#tiers));
+        served.setTools(allTools(configuredTiers(this.#dispatchTiers)));
       };
       // Settings may have changed while the HTTP server was opening.
-      if (tiers !== this.#tiers) {
+      if (initial !== this.#dispatchTiers) {
         refresh();
       }
       this.#refreshTools.add(refresh);
@@ -2966,10 +2970,16 @@ export class Tasks {
           draftTimeout: args.raw("draftTimeout"),
           dispatchTiers: args.raw("dispatchTiers"),
         });
-        if (args.raw("dispatchTiers") !== undefined) {
-          this.#tiers = configuredTiers(settings.dispatchTiers ?? {});
-          for (const refresh of this.#refreshTools) {
-            refresh();
+        if (args.raw("dispatchTiers") !== undefined && settings.dispatchTiers) {
+          const before = configuredTiers(this.#dispatchTiers);
+          this.#dispatchTiers = settings.dispatchTiers;
+          // Candidate details never appear in the schema.
+          if (
+            before.join(",") !== configuredTiers(this.#dispatchTiers).join(",")
+          ) {
+            for (const refresh of this.#refreshTools) {
+              refresh();
+            }
           }
         }
         wire.pushNow("tasks");
