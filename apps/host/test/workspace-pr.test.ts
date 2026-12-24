@@ -49,6 +49,7 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 function panel(machineId = "local", baseBranch?: string) {
+  let remoteName = "origin";
   let pushUrl = "git@github.com:team/demo.git\n";
   const ask = gitHere("git").ask;
   const calls: string[][] = [];
@@ -61,7 +62,11 @@ function panel(machineId = "local", baseBranch?: string) {
     async (_prompt: string): Promise<string | undefined> => undefined,
   );
   const checkpoint = vi.fn(async () => undefined);
-  const badge = vi.fn(async () => ({ pullRequest: null }));
+  const badge = vi.fn(
+    async (): Promise<{ pullRequest: typeof pr | null }> => ({
+      pullRequest: null,
+    }),
+  );
   const machine = {
     git: (
       args: readonly string[],
@@ -106,6 +111,9 @@ function panel(machineId = "local", baseBranch?: string) {
         id: "p",
         machineId,
         directories: [{ id: "dir", path: work, machineId }],
+        checkouts: [
+          { remoteName, directory: { id: "dir", path: work, machineId } },
+        ],
       },
     ],
     reviewContext: () => ({
@@ -129,6 +137,9 @@ function panel(machineId = "local", baseBranch?: string) {
     checkpoint,
     generate,
     badge,
+    setRemote: (name: string) => {
+      remoteName = name;
+    },
     setPushUrl: (url: string) => {
       pushUrl = url;
     },
@@ -536,4 +547,39 @@ it("does not open a PR for a remote head replaced while the description is gener
     problem: { code: "pr_head_changed" },
   });
   expect(run).toHaveBeenCalledOnce();
+});
+
+it("does not reuse a created PR after changing the checkout remote", async () => {
+  const { workspace, create, badge, setRemote } = panel();
+  const read = () => workspace.pullRequest("task", "dir", { branch: "topic" });
+  await create();
+  expect(await read()).toEqual({ pullRequest: pr });
+  setRemote("upstream");
+  expect(await read()).toEqual({ pullRequest: null });
+  expect(badge).toHaveBeenCalledWith(
+    expect.objectContaining({ remoteName: "upstream" }),
+  );
+});
+
+it("does not revive an old badge when a newer refresh found no PR", async () => {
+  const { workspace, badge } = panel();
+  const gate = Promise.withResolvers<void>();
+  badge.mockImplementationOnce(async () => {
+    await gate.promise;
+    return { pullRequest: pr };
+  });
+  const read = (refresh = false) =>
+    workspace.pullRequest("task", "dir", { branch: "topic", refresh });
+  const old = [read(), read()];
+  try {
+    await vi.waitFor(() => expect(badge).toHaveBeenCalledOnce());
+    expect(await read(true)).toEqual({ pullRequest: null });
+  } finally {
+    gate.resolve();
+  }
+  expect(await Promise.all(old)).toEqual([
+    { pullRequest: null },
+    { pullRequest: null },
+  ]);
+  expect(badge).toHaveBeenCalledTimes(2);
 });

@@ -35,6 +35,7 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         join(bin, "git"),
         `#!/bin/sh
 case " $* " in
+  *" remote get-url upstream "*) echo git@github.com:team/another.git ;;
   *" remote get-url "*) echo git@github.com:team/demo.git ;;
   *) exec "${execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim()}" "$@" ;;
 esac
@@ -45,7 +46,12 @@ esac
         join(bin, "gh"),
         `#!/bin/sh
 case "$1 $2" in
-  "pr list") echo '[]' ;;
+  "pr list")
+    if test -e "$HOME/body"; then
+      echo '[{"number":47,"url":"https://github.com/team/demo/pull/47","state":"OPEN","title":"Remote PR","headRefName":"yuki/task-1","isCrossRepository":false}]'
+    else
+      echo '[]'
+    fi ;;
   "pr create") pwd > "$HOME/where"; cat > "$HOME/body"; echo https://github.com/team/demo/pull/47 ;;
   *) exit 1 ;;
 esac
@@ -113,6 +119,32 @@ esac
           branch: created.branch,
         }),
       ).toEqual({ pullRequest: created.pullRequest });
+      // A different remote must not display the origin badge, even with the same branch name.
+      expect(
+        await world.host.ssh.workspacePullRequest(host.machineId, {
+          root: checkout,
+          scope: "test",
+          branch: created.branch,
+          remoteName: "upstream",
+        }),
+      ).toEqual({ pullRequest: null });
+      // Exercise the daemon's badge lookup after cache invalidation and a user retry.
+      expect(
+        await world.call("taskWorkspace", "pullRequest", {
+          taskId,
+          branch: created.branch,
+          refresh: true,
+        }),
+      ).toEqual({ pullRequest: created.pullRequest });
+      expect(
+        await world.call("taskWorkspace", "createPullRequest", {
+          taskId,
+          branch: created.branch,
+          title: "Do not create again",
+          body: "Second write",
+        }),
+      ).toMatchObject({ existing: true, pullRequest: created.pullRequest });
+      expect(readFileSync(join(home, "body"), "utf8")).toBe(body);
     } finally {
       await lab.close();
     }

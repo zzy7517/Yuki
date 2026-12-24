@@ -2482,6 +2482,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.workspacePullRequest({
           root: text(params, "root"),
+          ...(params.remoteName === undefined
+            ? {}
+            : { remoteName: text(params, "remoteName") }),
           scope: text(params, "scope"),
           ...(params.branch === undefined
             ? {}

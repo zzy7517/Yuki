@@ -354,6 +354,8 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
               state: "OPEN",
               isDraft: false,
               title: "Fix sidebar",
+              headRefName: "yuki/task-47",
+              isCrossRepository: false,
             },
           ]),
         };
@@ -368,6 +370,63 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
       },
     });
     expect(calls[0]).toContain("gh pr list --head=yuki/task-47");
+
+    expect(calls[0]).toContain("--repo github.com/org/app");
+
+    // A checkout may publish to GitLab even if origin points to a GitHub fork.
+    git(
+      root,
+      "remote",
+      "add",
+      "upstream",
+      "git@gitlab.example.com:team/app.git",
+    );
+    const pinned = {
+      root,
+      scope: "test",
+      remoteName: "upstream",
+      branch: "topic",
+    };
+    const gitlab = makeDeps(async (cmd, args) => {
+      expect(cmd).toBe("glab");
+      expect(args.join(" ")).toContain(
+        "--repo https://gitlab.example.com/team/app",
+      );
+      const mr = {
+        source_branch: "topic",
+        state: "opened",
+        source_project_id: 7,
+        target_project_id: 7,
+      };
+      return {
+        ok: true,
+        stdout: JSON.stringify([
+          {
+            ...mr,
+            iid: 19,
+            source_project_id: 8,
+            web_url: "https://gitlab.example.com/team/app/-/merge_requests/19",
+          },
+          {
+            ...mr,
+            iid: 10,
+            web_url: "https://gitlab.example.com/team/app/-/merge_requests/10",
+          },
+        ]),
+      };
+    });
+    expect(await workspacePullRequest(pinned, gitlab)).toMatchObject({
+      pullRequest: { number: 10 },
+    });
+    const missing = await workspacePullRequest(
+      { ...pinned, remoteName: "gone" },
+      makeDeps(async () => {
+        calls.push("unexpected");
+        return { ok: true, stdout: "[]" };
+      }),
+    );
+    expect(missing).toEqual({ pullRequest: null });
+    expect(calls).toHaveLength(1);
 
     // Default branches (main/master) never query gh/glab to avoid spurious fork PR matches.
     calls.length = 0;

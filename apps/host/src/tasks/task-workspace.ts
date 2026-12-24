@@ -193,6 +193,8 @@ export interface TaskWorkspaceDeps {
 const PR_CACHE_TTL_MS = 60_000;
 const PR_CACHE_EMPTY_TTL_MS = 15_000;
 const PR_CACHE_MAX = 64;
+const prCacheKey = (where: BoundCheckout, branch: string) =>
+  JSON.stringify([where.machineId, where.path, where.remoteName, branch]);
 
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
@@ -201,11 +203,7 @@ export class TaskWorkspace {
   readonly #busyWorkspaces = new Set<string>();
   readonly #prCache = new Map<
     string,
-    { value: WorkspacePullRequestView | null; expiresAt: number }
-  >();
-  readonly #prInFlight = new Map<
-    string,
-    Promise<WorkspacePullRequestView | null>
+    { result: Promise<TaskWorkspacePullRequestResult>; expiresAt: number }
   >();
 
   constructor(deps: TaskWorkspaceDeps) {
@@ -226,17 +224,27 @@ export class TaskWorkspace {
     return this.#statusFast(where, refreshRemote);
   }
 
-  #rememberPr(key: string, value: WorkspacePullRequestView | null) {
+  // One entry serves all readers, both while the CLI is running and during its TTL.
+  #rememberPr(key: string, read: Promise<WorkspacePullRequestView | null>) {
+    const result: Promise<TaskWorkspacePullRequestResult> = read.then(
+      (pullRequest) => {
+        const latest = this.#prCache.get(key);
+        // A refresh or creation supersedes this lookup, including an explicit null.
+        if (latest?.result !== result)
+          return latest?.result ?? { pullRequest: null };
+        latest.expiresAt =
+          Date.now() + (pullRequest ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS);
+        return { pullRequest };
+      },
+    );
     this.#prCache.delete(key);
-    this.#prCache.set(key, {
-      value,
-      expiresAt: Date.now() + (value ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS),
-    });
+    this.#prCache.set(key, { result, expiresAt: Infinity });
     while (this.#prCache.size > PR_CACHE_MAX) {
       const oldest = this.#prCache.keys().next().value;
       if (oldest === undefined) break;
       this.#prCache.delete(oldest);
     }
+    return result;
   }
 
   /**
@@ -253,39 +261,20 @@ export class TaskWorkspace {
       return { pullRequest: null };
     }
     const branch = options.branch?.trim() || "";
-    const cacheKey = JSON.stringify([where.machineId, where.path, branch]);
-    const now = Date.now();
-    if (!options.refresh) {
-      const cached = this.#prCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        return { pullRequest: cached.value };
-      }
-      const pending = this.#prInFlight.get(cacheKey);
-      if (pending) {
-        const value = await pending;
-        return { pullRequest: this.#prCache.get(cacheKey)?.value ?? value };
-      }
-    }
+    const cacheKey = prCacheKey(where, branch);
+    const cached = this.#prCache.get(cacheKey);
+    if (!options.refresh && cached && cached.expiresAt > Date.now())
+      return cached.result;
     const lookup = where.machine
       .workspacePullRequest({
         root: where.path,
+        ...(where.remoteName ? { remoteName: where.remoteName } : {}),
         scope: where.scope,
         ...(branch ? { branch } : {}),
       })
       .then((reply) => reply?.pullRequest ?? null)
       .catch(() => null);
-    this.#prInFlight.set(cacheKey, lookup);
-    try {
-      const value = await lookup;
-      if (this.#prInFlight.get(cacheKey) !== lookup)
-        return { pullRequest: this.#prCache.get(cacheKey)?.value ?? value };
-      this.#rememberPr(cacheKey, value);
-      return { pullRequest: value };
-    } finally {
-      if (this.#prInFlight.get(cacheKey) === lookup) {
-        this.#prInFlight.delete(cacheKey);
-      }
-    }
+    return this.#rememberPr(cacheKey, lookup);
   }
 
   async pullRequestProgress(taskId: string, directoryId?: string) {
@@ -350,12 +339,11 @@ export class TaskWorkspace {
           await this.#commit(where, taskId, message, beforeCommit);
         },
       );
-      for (const branch of ["", result.branch]) {
-        const key = JSON.stringify([where.machineId, where.path, branch]);
-        this.#prInFlight.delete(key);
-        this.#prCache.delete(key);
-        if (branch) this.#rememberPr(key, result.pullRequest);
-      }
+      this.#prCache.delete(prCacheKey(where, ""));
+      this.#rememberPr(
+        prCacheKey(where, result.branch),
+        Promise.resolve(result.pullRequest),
+      );
       return result;
     });
   }
@@ -975,7 +963,9 @@ export class TaskWorkspace {
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: BoundCheckout = {
-      remoteName: checkoutRemote,
+      ...(typeof owner === "string" || matchedCheckout?.remoteName
+        ? { remoteName: checkoutRemote }
+        : {}),
       key: "workspace.compare." + JSON.stringify([project.id, directory.id]),
       base,
       defaultBranch,

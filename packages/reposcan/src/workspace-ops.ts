@@ -11,19 +11,23 @@ import {
   type WorkspaceDiffHunk,
   type WorkspaceDiffLine,
   type WorkspaceDiffView,
-  type WorkspacePullRequestState,
   type WorkspacePullRequestView,
   type WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { gitEnv } from "./git";
 import { isValidBranchRef } from "./remote-git";
 import { validWorkspacePath, workspaceFile } from "./workspace-file";
 
 export { isValidBranchRef };
+export {
+  defaultExec,
+  detectPullRequestProvider,
+  parseGhPullRequests,
+  parseGlabMergeRequests,
+  workspacePullRequest,
+} from "./hosted-review";
 
 export type WorkspaceOpError =
   | "no_workspace"
@@ -96,6 +100,7 @@ export type WorkspaceDiffBatchReply =
   | { readonly error: WorkspaceOpError; readonly detail?: string };
 
 export type WorkspacePullRequestRequest = {
+  readonly remoteName?: string;
   readonly root: string;
   readonly scope: string;
   readonly branch?: string | null;
@@ -1693,285 +1698,4 @@ export async function workspaceDiffBatch(
   }
 
   return { results, ...(truncated ? { truncated: true } : {}) };
-}
-
-const PR_CLI_TIMEOUT_MS = 5_000;
-const PR_CLI_MAX_BUFFER = 256 * 1024;
-
-export function defaultExec(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-  options: WorkspaceExecOptions = {},
-  environment: NodeJS.ProcessEnv = process.env,
-): Promise<WorkspaceExecResult> {
-  return new Promise((resolve) => {
-    const child = execFile(
-      command,
-      [...args],
-      {
-        cwd,
-        timeout: options.timeoutMs ?? PR_CLI_TIMEOUT_MS,
-        maxBuffer: options.maxBuffer ?? PR_CLI_MAX_BUFFER,
-        windowsHide: true,
-        env: {
-          ...gitEnv(environment),
-          GH_PROMPT_DISABLED: "1",
-          GLAB_NO_PROMPT: "1",
-          GIT_TERMINAL_PROMPT: "0",
-        },
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const failure =
-            error.code === "ENOENT"
-              ? "missing"
-              : /auth login|not logged in|authentication|HTTP 401|bad credentials/i.test(
-                    stderr,
-                  )
-                ? "auth"
-                : "failed";
-          resolve({ ok: false, stdout: "", failure });
-          return;
-        }
-        resolve({
-          ok: true,
-          stdout: typeof stdout === "string" ? stdout : String(stdout),
-        });
-      },
-    );
-    // A CLI may exit before consuming stdin (e.g. old glab, missing authentication).
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(options.stdin);
-  });
-}
-
-function isSafeHttpUrl(url: unknown): url is string {
-  return (
-    typeof url === "string" &&
-    (url.startsWith("https://") || url.startsWith("http://"))
-  );
-}
-
-/** Detect whether a Git remote URL points to GitLab or GitHub (default). */
-export function detectPullRequestProvider(
-  remoteUrl: string,
-): "github" | "gitlab" {
-  const trimmed = remoteUrl.trim();
-  let host = "";
-  const sshMatch = /^[^@\s]+@([^:/\s]+):/.exec(trimmed);
-  if (sshMatch?.[1]) {
-    host = sshMatch[1].toLowerCase();
-  } else {
-    try {
-      host = new URL(trimmed).hostname.toLowerCase();
-    } catch {
-      host = trimmed.toLowerCase();
-    }
-  }
-  return host.includes("gitlab") ? "gitlab" : "github";
-}
-
-function selectPullRequest(
-  candidates: readonly WorkspacePullRequestView[],
-): WorkspacePullRequestView | null {
-  let bestOpen: WorkspacePullRequestView | null = null;
-  let bestMerged: WorkspacePullRequestView | null = null;
-  for (const item of candidates) {
-    if (item.state === "open" || item.state === "draft") {
-      if (!bestOpen || item.number > bestOpen.number) bestOpen = item;
-    } else if (item.state === "merged") {
-      if (!bestMerged || item.number > bestMerged.number) bestMerged = item;
-    }
-  }
-  return bestOpen ?? bestMerged;
-}
-
-/** Parse `gh pr list --json number,url,state,isDraft,title` output safely. */
-export function parseGhPullRequests(
-  raw: string,
-): WorkspacePullRequestView | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(parsed)) return null;
-  const items: WorkspacePullRequestView[] = [];
-  for (const entry of parsed) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const row = entry as Record<string, unknown>;
-    const num = row.number;
-    if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-    if (!isSafeHttpUrl(row.url)) continue;
-    const rawState =
-      typeof row.state === "string" ? row.state.toUpperCase() : "";
-    let state: WorkspacePullRequestState | undefined;
-    if (rawState === "OPEN") {
-      state = row.isDraft === true ? "draft" : "open";
-    } else if (rawState === "MERGED") {
-      state = "merged";
-    } else if (rawState === "CLOSED") {
-      state = "closed";
-    }
-    if (!state) continue;
-    const title =
-      typeof row.title === "string" && row.title.trim() !== ""
-        ? row.title.trim()
-        : undefined;
-    items.push({
-      number: num,
-      url: row.url,
-      state,
-      ...(title !== undefined ? { title } : {}),
-    });
-  }
-  return selectPullRequest(items);
-}
-
-/** Parse `glab mr list -F json` output safely. */
-export function parseGlabMergeRequests(
-  raw: string,
-): WorkspacePullRequestView | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(parsed)) return null;
-  const items: WorkspacePullRequestView[] = [];
-  for (const entry of parsed) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const row = entry as Record<string, unknown>;
-    const num = row.iid;
-    if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-    if (!isSafeHttpUrl(row.web_url)) continue;
-    const rawState =
-      typeof row.state === "string" ? row.state.toLowerCase() : "";
-    let state: WorkspacePullRequestState | undefined;
-    if (rawState === "opened" || rawState === "open") {
-      state =
-        row.draft === true || row.work_in_progress === true ? "draft" : "open";
-    } else if (rawState === "merged") {
-      state = "merged";
-    } else if (rawState === "closed") {
-      state = "closed";
-    }
-    if (!state) continue;
-    const title =
-      typeof row.title === "string" && row.title.trim() !== ""
-        ? row.title.trim()
-        : undefined;
-    items.push({
-      number: num,
-      url: row.web_url,
-      state,
-      ...(title !== undefined ? { title } : {}),
-    });
-  }
-  return selectPullRequest(items);
-}
-
-/**
- * Best-effort, non-throwing lookup of the PR/MR associated with the checkout's current branch.
- * Degrades silently to `{ pullRequest: null }` when no remote exists, CLI is unavailable/unauthenticated,
- * or the query times out.
- */
-export async function workspacePullRequest(
-  req: WorkspacePullRequestRequest,
-  deps: WorkspaceOpsDeps,
-): Promise<WorkspacePullRequestReply> {
-  let branch =
-    typeof req.branch === "string" && isValidBranchRef(req.branch.trim())
-      ? req.branch.trim()
-      : "";
-  if (!branch) {
-    const head = await deps.git(
-      ["symbolic-ref", "--short", "HEAD"],
-      req.root,
-      "reading current branch",
-      { limitMs: 3_000 },
-    );
-    if (!head.ok) return { pullRequest: null };
-    branch = head.stdout.trim();
-    if (!branch || !isValidBranchRef(branch)) return { pullRequest: null };
-  }
-
-  let remoteUrl = "";
-  const origin = await deps.git(
-    ["config", "--get", "remote.origin.url"],
-    req.root,
-    "reading origin remote url",
-    { limitMs: 3_000 },
-  );
-  if (origin.ok && origin.stdout.trim() !== "") {
-    remoteUrl = origin.stdout.trim();
-  } else {
-    const remotes = await deps.git(["remote"], req.root, "listing remotes", {
-      limitMs: 3_000,
-    });
-    const first = remotes.ok
-      ? (remotes.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .find(Boolean) ?? "")
-      : "";
-    if (!first) return { pullRequest: null };
-    const fallback = await deps.git(
-      ["config", "--get", `remote.${first}.url`],
-      req.root,
-      "reading remote url",
-      { limitMs: 3_000 },
-    );
-    if (!fallback.ok || fallback.stdout.trim() === "")
-      return { pullRequest: null };
-    remoteUrl = fallback.stdout.trim();
-  }
-
-  const runExec = deps.exec ?? defaultExec;
-  // Avoid spurious PR matches on default branches (e.g. fork PRs targeting main/master).
-  if (branch === "main" || branch === "master") {
-    return { pullRequest: null };
-  }
-  const provider = detectPullRequestProvider(remoteUrl);
-  if (provider === "gitlab") {
-    const res = await runExec(
-      "glab",
-      [
-        "mr",
-        "list",
-        `--source-branch=${branch}`,
-        "--all",
-        "--per-page",
-        "5",
-        "-F",
-        "json",
-      ],
-      req.root,
-      { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: PR_CLI_MAX_BUFFER },
-    );
-    if (!res.ok) return { pullRequest: null };
-    return { pullRequest: parseGlabMergeRequests(res.stdout) };
-  }
-
-  const res = await runExec(
-    "gh",
-    [
-      "pr",
-      "list",
-      `--head=${branch}`,
-      "--state",
-      "all",
-      "--limit",
-      "5",
-      "--json",
-      "number,url,state,isDraft,title",
-    ],
-    req.root,
-    { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: PR_CLI_MAX_BUFFER },
-  );
-  if (!res.ok) return { pullRequest: null };
-  return { pullRequest: parseGhPullRequests(res.stdout) };
 }

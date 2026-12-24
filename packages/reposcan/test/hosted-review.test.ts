@@ -15,7 +15,7 @@ import {
   reviewTemplate,
   reviewTree,
 } from "../src/hosted-review";
-import { defaultExec } from "../src/workspace-ops";
+import { defaultExec, workspacePullRequest } from "../src/workspace-ops";
 
 const input = {
   root: "/checkout",
@@ -183,4 +183,65 @@ it("predicts the exact Git tree without staging files or leaving objects in the 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it("never badges an unrelated same-name branch or another project's link", async () => {
+  const row = {
+    headRefName: "topic",
+    isCrossRepository: false,
+    number: 14,
+    url: "https://github.com/team/demo/pull/14",
+    state: "MERGED",
+  };
+  const rows = [
+    {
+      ...row,
+      number: 20,
+      state: "OPEN",
+      isCrossRepository: true,
+      url: "https://github.com/team/demo/pull/20",
+    },
+    {
+      ...row,
+      number: 19,
+      state: "OPEN",
+      url: "https://github.com/other/demo/pull/19",
+    },
+    {
+      ...row,
+      number: 18,
+      state: "OPEN",
+      headRefName: "other",
+      url: "https://github.com/team/demo/pull/18",
+    },
+    row,
+  ];
+  const result = await workspacePullRequest(
+    { root: input.root, scope: "s", branch: input.branch },
+    {
+      git: async () => ({
+        ok: true,
+        stdout: "git@github.com:team/demo.git",
+        said: "",
+      }),
+      exec: async () => ({ ok: true, stdout: JSON.stringify(rows) }),
+    },
+  );
+  expect(result.pullRequest).toMatchObject({ number: 14, state: "merged" });
+});
+
+it("rejects an ambiguous open result rather than binding the first row", async () => {
+  const rows = [12, 13].map((number) => ({
+    headRefName: "topic",
+    isCrossRepository: false,
+    number,
+    state: "OPEN",
+    url: "https://github.com/team/demo/pull/" + number,
+  }));
+  expect(
+    await hostedReview(input, async () => ({
+      ok: true,
+      stdout: JSON.stringify(rows),
+    })),
+  ).toEqual({ error: "pr_lookup_failed" });
 });
