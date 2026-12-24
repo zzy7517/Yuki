@@ -1,46 +1,105 @@
 import { expect, open, test } from "nsh/test";
+import { palette } from "../src/components/theme";
 
 const workspaceFixture = "./fixtures/task-dispatch-overview.tsx";
 const pageFixture = "./fixtures/task-dispatch-page.tsx";
 
-test("navigates from Global Leader right rail into the rotatable Astrolabe overview, opens a task chat, and returns", async () => {
+test("finds an exact number among 215 completed tasks", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/?tasksOnly=1&scenario=crowded",
+  });
+  await app.waitFor("label:Search tasks");
+  await app.type("label:Search tasks", "#21");
+  expect(app.shows("text:历史已完成任务 #21")).toBe(true);
+  expect(app.shows("text:历史已完成任务 #210")).toBe(false);
+  await app.press("text:历史已完成任务 #21");
+  await app.waitFor("text:Working on #21: 历史已完成任务 #21");
+});
+
+test("opens from Leader, goes straight to review and returns to the same queue", async () => {
   const app = await open(workspaceFixture, {
     width: 1440,
     height: 900,
     locale: "zh-CN",
     colorScheme: "dark",
-    urlScheme: "yuki://fixture/?controls=1",
   });
   await app.waitFor("id:leader-tasks");
   await app.press("label:打开任务总览");
-  await app.waitFor("id:task-astrolabe-view");
-
-  // Overview (Astrolabe) is the default view on global Tasks; Board, List, Plan remain switchable.
+  await app.waitFor("id:task-overview");
   expect(app.accessibility("label:总览")?.selected).toBe(true);
-  expect(app.shows("label:看板")).toBe(true);
-  expect(app.shows("label:列表")).toBe(true);
-  expect(app.shows("label:计划")).toBe(true);
-  expect(app.shows("id:astrolabe-yuki-core")).toBe(true);
-
-  // Real constellations appear in the top sky filter bar.
-  expect(app.shows("id:astrolabe-filter-ursa-major")).toBe(true);
-  expect(app.shows("id:astrolabe-filter-cassiopeia")).toBe(true);
-  expect(app.shows("id:astrolabe-filter-orion")).toBe(true);
-  expect(app.shows("id:astrolabe-filter-cygnus")).toBe(true);
-  expect(app.shows("id:astrolabe-filter-lyra")).toBe(true);
-
-  // Select the first attention star (mapped right after the 2 done stars onto Phecda) and enter its task chat.
-  await app.press("id:astrolabe-next-attention");
-  await app.waitFor("id:astrolabe-focus-bar");
-  await app.press("label:进入任务对话");
+  await app.press("label:待我处理 · 3");
+  expect(app.shows("id:overview-row-t-191")).toBe(false);
+  await app.press("id:overview-row-t-182");
   await app.waitFor(
     "text:Working on #182: Render honeycomb agent workstations & status conduits",
   );
   await app.press("label:返回");
-  await app.waitFor("id:task-astrolabe-view");
+  await app.waitFor("id:task-overview");
+  expect(app.accessibility("id:overview-attention")?.selected).toBe(true);
 });
 
-test("supports constellation filtering, rotation controls, reduced motion, and switching to Board, List, Plan, and Archived", async () => {
+test("combines title, project and status, including archived hits without clearing the live counters", async () => {
+  const app = await open(pageFixture, {
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("id:task-overview");
+  await app.press("label:Project");
+  await app.press("label:LayerFS");
+  await app.press("label:All statuses");
+  await app.press("label:Blocked");
+  expect(app.shows("id:overview-row-t-192")).toBe(true);
+  expect(app.shows("id:overview-row-t-191")).toBe(false);
+  await app.type("label:Search tasks", "setsuna");
+  await app.waitFor("text:No tasks match “setsuna”");
+  expect(app.shows("label:Needs you · 1")).toBe(true);
+  await app.press("text:Clear search");
+  expect(app.shows("id:overview-row-t-192")).toBe(true);
+  await app.press("label:Remove Project: LayerFS");
+  await app.press("label:Blocked");
+  await app.press("label:All statuses");
+  await app.type("label:Search tasks", "SETsuna protocol");
+  expect(app.shows("id:overview-row-t-181")).toBe(true);
+  expect(app.shows("id:overview-row-t-182")).toBe(false);
+  await app.press("label:Clear search");
+  await app.type("label:Search tasks", "#150");
+  await app.waitFor("id:overview-row-t-150");
+  expect(app.shows("label:Needs you · 3")).toBe(true);
+  await app.press("id:overview-row-t-150");
+  await app.waitFor("text:Working on #150: Initial task board prototype");
+});
+
+test("follows real run, review and acceptance changes without losing the last cleared queue", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    reducedMotion: true,
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1&scenario=single",
+  });
+  await app.waitFor("label:Running · 1");
+  await app.press("label:queued");
+  await app.waitFor("label:Running · 0");
+  expect(app.shows("label:Waiting · 1")).toBe(true);
+  await app.press("label:completed");
+  await app.waitFor("label:Needs you · 1");
+  expect(app.shows("label:Done today · 0")).toBe(true);
+  await app.press("id:overview-attention");
+  await app.press("label:Accept");
+  await app.waitFor("text:Nothing needs you right now");
+  expect(app.shows("label:Done today · 1")).toBe(true);
+  await app.press("label:See today’s deliveries");
+  expect(app.shows("id:overview-row-t-101")).toBe(true);
+  await app.press("label:running");
+  await app.waitFor("label:Done today · 0");
+  expect(app.shows("id:overview-row-t-101")).toBe(false);
+});
+
+test("keeps Board, List, Plan and Archived available", async () => {
   const app = await open(workspaceFixture, {
     width: 1440,
     height: 900,
@@ -48,18 +107,7 @@ test("supports constellation filtering, rotation controls, reduced motion, and s
     reducedMotion: true,
     urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
   });
-  await app.waitFor("id:task-astrolabe-view");
-
-  // Filter to Ursa Major, rotate left/right, and realign via Yuki core.
-  await app.press("id:astrolabe-filter-ursa-major");
-  expect(app.accessibility("id:astrolabe-filter-ursa-major")?.selected).toBe(
-    true,
-  );
-  await app.press("label:Rotate astrolabe right");
-  await app.press("label:Rotate astrolabe left");
-  await app.press("id:astrolabe-yuki-core");
-  await app.press("id:astrolabe-filter-all");
-
+  await app.waitFor("id:task-overview");
   // Board, List, Plan, and Archived remain intact.
   await app.press("label:Board");
   await app.waitFor("label:In progress · 4");
@@ -68,26 +116,19 @@ test("supports constellation filtering, rotation controls, reduced motion, and s
   await app.press("label:Plan");
   await app.waitFor("text:#180 · 2 steps to go");
   await app.press("label:Overview");
-  await app.waitFor("id:task-astrolabe-view");
+  await app.waitFor("id:task-overview");
+  await app.press("id:overview-running");
+  await app.type("label:Search tasks", "layerfs");
   await app.press("label:Archived 1");
   await app.waitFor("text:Initial task board prototype");
-  await app.press("label:Back to board");
-  await app.waitFor("id:task-astrolabe-view");
+  await app.press("label:Back to overview");
+  await app.waitFor("id:task-overview");
+  expect(app.value("label:Search tasks")).toBe("layerfs");
+  expect(app.accessibility("id:overview-running")?.selected).toBe(true);
+  expect(app.shows("id:overview-row-t-191")).toBe(true);
 });
 
-test("handles dark and light themes, empty board, and narrow phone layout cleanly", async () => {
-  for (const scheme of ["dark", "light"] as const) {
-    const app = await open(pageFixture, {
-      width: 1440,
-      height: 900,
-      locale: "en-US",
-      colorScheme: scheme,
-    });
-    await app.waitFor("id:task-astrolabe-view");
-    expect(app.shows("id:astrolabe-star-uma-dubhe")).toBe(true);
-    app.dispose();
-  }
-
+test("keeps a way to start on an empty board", async () => {
   // Empty board: shows standard EmptyState with New task CTA.
   const empty = await open(workspaceFixture, {
     width: 1280,
@@ -98,156 +139,60 @@ test("handles dark and light themes, empty board, and narrow phone layout cleanl
   await empty.waitFor("text:No tasks yet");
   expect(empty.shows("label:New task")).toBe(true);
   empty.dispose();
-
-  // Narrow phone layout: renders project sector strip + practical list and filters by sector tap.
-  const phone = await open(pageFixture, {
-    width: 390,
-    height: 844,
-    locale: "zh-CN",
-    colorScheme: "dark",
-  });
-  await phone.waitFor("id:phone-sector-strip");
-  expect(
-    phone.shows(
-      "text:Stream incremental checkpoint deltas during active turns",
-    ),
-  ).toBe(true);
-  expect(phone.shows("text:Orchestrate multi-project dispatch pipeline")).toBe(
-    true,
-  );
-  await phone.press("id:phone-sector-strip >> label:定位到 LayerFS");
-  expect(
-    phone.shows(
-      "text:Stream incremental checkpoint deltas during active turns",
-    ),
-  ).toBe(true);
-  expect(phone.shows("text:Orchestrate multi-project dispatch pipeline")).toBe(
-    false,
-  );
-  phone.dispose();
 });
 
-test("renders 215 done + 16 active tasks serenely in light and dark modes with static SVG layers, progressive hover/click disclosure, zero duplicate #N, and zero overlap", async () => {
-  for (const scheme of ["light", "dark"] as const) {
-    const app = await open(workspaceFixture, {
-      width: 1440,
-      height: 900,
-      platform: "macos",
-      locale: "zh-CN",
-      colorScheme: scheme,
-      reducedMotion: true,
-      urlScheme: "yuki://fixture/?tasksOnly=1&scenario=crowded",
-    });
-    await app.waitFor("id:task-astrolabe-view");
-
-    // All three static SVG layers must be mounted with positive layout dimensions.
-    for (const id of [
-      "id:astrolabe-mater-svg",
-      "id:astrolabe-wheel-svg",
-      "id:astrolabe-inner-ring-svg",
-    ]) {
-      const box = app.layout(id);
-      expect(box).not.toBeNull();
-      expect(box!.width).toBeGreaterThan(100);
-      expect(box!.height).toBeGreaterThan(100);
-    }
-
-    // Idle sky stays calm and uncluttered: no permanent per-task titles or duplicate `#N #N`.
-    const idleTexts = app.texts();
-    for (const line of idleTexts) {
-      expect(/#\d+\s+#\d+/.test(line)).toBe(false);
-    }
-    expect(
-      idleTexts.some((line) => line.includes("29/29 颗星 · 5/5 星座")),
-    ).toBe(true);
-    expect(app.shows("id:astrolabe-hover-pill")).toBe(false);
-    expect(
-      idleTexts.some((line) =>
-        line.includes("bot 缓存改造：加载瘦身与冷启动优化"),
-      ),
-    ).toBe(false);
-
-    // All 16 active outer-ring star hit-targets must be spread across BOTH left and right halves.
-    const dome = app.layout("id:task-astrolabe-dome")!;
-    const core = app.layout("id:astrolabe-yuki-core")!;
-    expect(dome).not.toBeNull();
-    expect(core).not.toBeNull();
-
-    const activeNumbers = [
-      247, 251, 267, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286,
-      287,
-    ];
-    const starBoxes: Array<{
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-    }> = [];
-    for (const num of activeNumbers) {
-      const box = app.layout(`id:astrolabe-star-outer-t-open-${num}`);
-      expect(box).not.toBeNull();
-      starBoxes.push(box!);
-    }
-    const domeMidX = dome.x + dome.width / 2;
-    const onLeft = starBoxes.filter((b) => b.x + b.width / 2 < domeMidX);
-    const onRight = starBoxes.filter((b) => b.x + b.width / 2 > domeMidX);
-    expect(onLeft.length).toBeGreaterThanOrEqual(6);
-    expect(onRight.length).toBeGreaterThanOrEqual(6);
-
-    // Constellation labels must have zero overlaps with each other or the centered Yuki core.
-    const overlaps = (
-      a: { x: number; y: number; width: number; height: number },
-      b: { x: number; y: number; width: number; height: number },
-    ) =>
-      a.x < b.x + b.width &&
-      a.x + a.width > b.x &&
-      a.y < b.y + b.height &&
-      a.y + a.height > b.y;
-
-    const constBoxes: Array<{
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-    }> = [];
-    for (const cid of ["ursa-major", "cassiopeia", "orion", "cygnus", "lyra"]) {
-      const box = app.layout(`id:astrolabe-constellation-label-${cid}`);
-      expect(box).not.toBeNull();
-      constBoxes.push(box!);
-    }
-    for (let i = 0; i < constBoxes.length; i += 1) {
-      expect(overlaps(constBoxes[i]!, core)).toBe(false);
-      for (let j = i + 1; j < constBoxes.length; j += 1) {
-        expect(overlaps(constBoxes[i]!, constBoxes[j]!)).toBe(false);
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`keeps search, status and rows inside each viewport in ${colorScheme} mode`, async () => {
+    for (const width of [1220, 600, 390, 320]) {
+      const app = await open(pageFixture, {
+        width,
+        height: 820,
+        locale: "en-US",
+        colorScheme,
+        reducedMotion: true,
+      });
+      await app.waitFor("id:overview-row-t-182");
+      expect(app.viewStyle("id:task-page")?.backgroundColor).toBe(
+        `${palette(colorScheme, "default").canvas}ff`,
+      );
+      const first = app.layout("id:overview-row-t-182")!;
+      const second = app.layout("id:overview-row-t-192")!;
+      expect(first.y + first.height).toBeLessThanOrEqual(second.y);
+      expect(first.height).toBeGreaterThanOrEqual(44);
+      expect(first.x + first.width).toBeLessThanOrEqual(width);
+      const input = app.layout("label:Search tasks")!;
+      const status = app.layout("label:All statuses")!;
+      expect(input.width).toBeGreaterThan(100);
+      expect(input.x + input.width).toBeLessThanOrEqual(status.x);
+      expect(status.x + status.width).toBeLessThanOrEqual(width);
+      expect(app.shows("id:overview-hours")).toBe(width >= 600);
+      if (width >= 600) {
+        const heading = app.layout("text:Done today")!;
+        const start = app.layout("text:00")!;
+        expect(heading.x + heading.width).toBeLessThanOrEqual(start.x);
       }
+      await app.type("label:Search tasks", "layerfs #191");
+      expect(app.shows("id:overview-row-t-191")).toBe(true);
+      expect(app.shows("id:overview-row-t-180")).toBe(false);
+      app.dispose();
     }
+  });
+}
 
-    // Hovering a star progressively discloses ONLY that star's minimal `#N title` pill with 0 overlap.
-    await app.hover("id:astrolabe-star-outer-t-open-247");
-    await app.waitFor("id:astrolabe-hover-pill");
-    const hoverBox = app.layout("id:astrolabe-hover-pill")!;
-    expect(overlaps(hoverBox, core)).toBe(false);
-    for (const cb of constBoxes) {
-      expect(overlaps(hoverBox, cb)).toBe(false);
-    }
-    const hoverTexts = app.texts();
-    expect(hoverTexts.some((t) => t === "#247")).toBe(true);
-    expect(
-      hoverTexts.some((t) => t.includes("bot 缓存改造：加载瘦身与冷启动优化")),
-    ).toBe(true);
-    for (const line of hoverTexts) {
-      expect(/#\d+\s+#\d+/.test(line)).toBe(false);
-    }
-
-    // Clicking an outer-ring star opens the focus bar cleanly without duplicate `深空 · 深空` or `#247 #247`.
-    await app.press("id:astrolabe-star-outer-t-open-247");
-    await app.waitFor("id:astrolabe-focus-bar");
-    const focusTexts = app.texts();
-    expect(focusTexts.some((t) => t.includes("深空星环 · #247"))).toBe(true);
-    for (const line of focusTexts) {
-      expect(/#\d+\s+#\d+/.test(line)).toBe(false);
-    }
-
-    app.dispose();
-  }
+test("tablet retains the review queue when returning from the condensed task list", async () => {
+  const app = await open(pageFixture, {
+    width: 600,
+    height: 820,
+    locale: "en-US",
+  });
+  await app.waitFor("id:overview-attention");
+  await app.press("id:overview-attention");
+  await app.press("id:overview-row-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  await app.press("label:Back");
+  await app.waitFor("id:overview-row-t-182");
+  expect(app.accessibility("id:overview-attention")?.selected).toBe(true);
+  expect(app.shows("id:overview-row-t-180")).toBe(false);
 });

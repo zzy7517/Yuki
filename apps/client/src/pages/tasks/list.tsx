@@ -298,7 +298,7 @@ export function PhoneTaskList(props: {
  * The end of a phone's (or a narrow tablet list's) row: its time, and under it what it used while
  * the setting is on. A run that is going says tokens over its live rate instead.
  */
-function PhoneRowEnd(props: { task: BoardTaskView; time: string }) {
+export function PhoneRowEnd(props: { task: BoardTaskView; time: string }) {
   const usage = () => (usageShown() ? cardUsage(props.task) : undefined);
   const rate = useLiveRate(() =>
     usage() && !usage()!.withSubtasks

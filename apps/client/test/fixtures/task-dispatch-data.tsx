@@ -29,6 +29,7 @@ import { setUsageShown } from "../../src/pages/tasks/usage";
 import { createHost, Host } from "../../src/services/host";
 
 const fixedNow = Date.now();
+const today = new Date(fixedNow).setHours(0, 0, 0, 0);
 
 function layoutOf(width: number): Layout {
   return width >= 1200 ? "desktop" : width >= 600 ? "tablet" : "phone";
@@ -153,6 +154,7 @@ function buildCrowdedTasks(): BoardTaskView[] {
       return {
         id: `t-done-${num}`,
         number: num,
+        completedAt: fixedNow - (300 - i) * 3_600_000,
         title: `历史已完成任务 #${num}`,
         status: "done",
         projectId: proj.id,
@@ -450,6 +452,7 @@ function buildTasks(scenario: string): BoardTaskView[] {
     {
       id: "t-181",
       number: 181,
+      completedAt: Math.max(today, fixedNow - 40 * 60_000),
       title: "Normalize wire protocol task graph snapshot",
       status: "done",
       parentId: "t-180",
@@ -487,6 +490,7 @@ function buildTasks(scenario: string): BoardTaskView[] {
     {
       id: "t-182",
       number: 182,
+      downstreamBlockCount: 1,
       title: "Render honeycomb agent workstations & status conduits",
       status: "in_review",
       parentId: "t-180",
@@ -586,6 +590,7 @@ function buildTasks(scenario: string): BoardTaskView[] {
     {
       id: "t-190",
       number: 190,
+      completedAt: Math.max(today, fixedNow - 90 * 60_000),
       title: "Mount copy-on-write LayerFS store on ext4",
       status: "done",
       projectId: "p-layerfs",
@@ -790,6 +795,7 @@ export function DispatchFixture(props: {
     {
       id: "t-150",
       number: 150,
+      completedAt: today - 1,
       title: "Initial task board prototype",
       status: "done",
       projectId: "p-setsuna",
@@ -1047,6 +1053,20 @@ export function DispatchFixture(props: {
       ...previous,
       `${target}.${action}:${JSON.stringify(args)}`,
     ]);
+    if (target === "taskWorkspace" && action === "status") {
+      const task = [...tasks, ...archivedTasks].find(
+        (item) => item.id === (args as { taskId: string }).taskId,
+      );
+      if (task)
+        return {
+          branch: `yuki/task-${task.number}`,
+          path: `/w/${task.id}`,
+          changes: [],
+          plus: 0,
+          minus: 0,
+          truncated: false,
+        };
+    }
     if (target === "tasks" && action === "update") {
       const payload = args as { taskId: string; status?: BoardTaskStatus };
       if (payload.status)
@@ -1206,6 +1226,18 @@ export function DispatchFixture(props: {
                     onPress={toolResult}
                   >
                     <Text>Tool result</Text>
+                  </View>
+                  <View
+                    role="button"
+                    accessibilityLabel="Accept"
+                    onPress={() =>
+                      mutateTask(`t-${targetNumber}`, {
+                        status: "done",
+                        completedAt: Date.now(),
+                      })
+                    }
+                  >
+                    <Text>Accept</Text>
                   </View>
                   <Text testID="fixture-calls">{calls().join(" | ")}</Text>
                 </View>

@@ -321,6 +321,8 @@ export interface BoardTaskView {
   subtasks?: { total: number; done: number } | null;
   comments: number;
   createdAt: number;
+  /** Latest transition into done, only while done. Absent on older hosts or without a status record. */
+  completedAt?: number;
   /** Newest timeline entry, excluding maintenance that only touches the task row. Absent on older hosts. */
   lastActivityAt?: number;
   /** Moves on every change, comment and artifact: the board is ordered by it, newest first. */

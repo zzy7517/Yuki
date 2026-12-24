@@ -24,10 +24,10 @@ test("the Project filter keeps one project's tasks; the search and the archive's
   expect(app.shows("text:Tidy the notes")).toBe(true);
   expect(app.shows("text:Ship the site")).toBe(false);
   expect(app.shows("text:Orphan")).toBe(false);
-  // Overview also respects the Project filter without cluttering the dome with permanent labels.
+  // Overview also respects the Project filter on every visible row.
   await app.press("label:Overview");
-  await app.waitFor("id:task-astrolabe-view");
-  expect(app.accessibility("id:astrolabe-star-uma-merak")?.label).toContain(
+  await app.waitFor("id:task-overview");
+  expect(app.accessibility("id:overview-row-t1")?.label).toContain(
     "Write the notes",
   );
   expect(app.shows("text:Ship the site")).toBe(false);

@@ -26,7 +26,7 @@ test("a list that did not load says so with Retry, and Retry asks again", async 
   expect(app.shows("Retries 1")).toBe(true);
   // What came after the retry takes the failure's place.
   await app.press("Load two");
-  await app.waitFor("id:task-astrolabe-view");
+  await app.waitFor("id:task-overview");
   await app.press("label:Board");
   await app.waitFor("text:Fix the footer");
   expect(app.shows("Tasks didn't load")).toBe(false);
