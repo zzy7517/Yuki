@@ -524,7 +524,6 @@ export function Conversation(props: {
   });
   // The requests between agents a timeline row may be about, kept current while the chat is open.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
-  follow(() => (host.can("artifacts.list") ? "artifacts" : undefined));
   const approvals = () =>
     host
       .list<CaptainOperationView>("captain", "operations")
@@ -544,10 +543,11 @@ export function Conversation(props: {
   const panelColumn = () =>
     !browsing() && capabilities().panel && props.layout === "desktop";
   const panelOpen = () => panelColumn() && desktopPanel.open();
-  const collapsedChatArtifactCount = () =>
+  const collapsedChatArtifactCount = computed(() =>
     !globalHome() && !panelOpen() && !drawer()
       ? countScopedArtifacts(host, { conversationId: props.id })
-      : 0;
+      : 0,
+  );
   const panelToggleLabel = () => {
     if (panelOpen()) return uiText("hidePanel");
     const count = collapsedChatArtifactCount();

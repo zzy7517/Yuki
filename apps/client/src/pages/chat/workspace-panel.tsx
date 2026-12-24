@@ -1,5 +1,6 @@
 import type { WorkspaceTarget } from "@yuki/client-contracts";
 import {
+  computed,
   effect,
   type JSX,
   Scroll,
@@ -30,7 +31,7 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { countScopedArtifacts } from "../../services/artifacts";
-import { follow, useHost } from "../../services/host";
+import { useHost } from "../../services/host";
 import { Field } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
@@ -73,12 +74,12 @@ export function WorkspacePanel(props: {
   const state = createWorkspaceState(props.target, props.repos ?? []);
   const artifactsTabOpen = signal(false);
   const canArtifacts = () => host.can("artifacts.list");
-  follow(() => (canArtifacts() ? "artifacts" : undefined));
-  const artifactCount = () =>
+  const artifactCount = computed(() =>
     countScopedArtifacts(host, {
       taskId: props.target.taskId,
       conversationId: props.target.conversationId,
-    });
+    }),
+  );
   const activeTab = (): PanelModeTab =>
     canArtifacts() && artifactsTabOpen() ? "artifacts" : state.tab();
   const selectTab = (next: PanelModeTab) => {

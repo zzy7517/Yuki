@@ -1219,13 +1219,6 @@ export function Message(props: {
       return widget ? [widget] : [];
     });
   const artifacts = (): MessageArtifactRef[] => messageArtifactsOf(item().data);
-  follow(() =>
-    host.can("artifacts.list") && artifacts().length > 0
-      ? "artifacts"
-      : undefined,
-  );
-  const artifactDeleted = (artifactId: string): boolean =>
-    isArtifactDeleted(host, artifactId);
   const savingMessageArtifact = signal(false);
   async function saveReplyAsArtifact() {
     const text = answer()?.trim();
@@ -2427,7 +2420,7 @@ export function Message(props: {
             {(entry) => (
               <ArtifactCard
                 artifact={entry()}
-                deleted={artifactDeleted(entry().artifactId)}
+                deleted={isArtifactDeleted(host, entry().artifactId)}
                 onOpen={props.onOpenArtifact}
               />
             )}

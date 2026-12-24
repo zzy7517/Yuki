@@ -13,6 +13,7 @@ import type {
 import { buildArtifactDiffView } from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import {
+  cleanup,
   colorScheme,
   mount,
   signal,
@@ -620,6 +621,7 @@ function Fixture() {
   const single = variant.includes("single");
   const staleHello = variant.includes("stale-hello");
   const taskMode = variant.includes("task-artifacts");
+  const wireSub = variant.includes("wire-sub");
   const calls = signal<string[]>([]);
   const record = (name: string, payload: unknown) =>
     calls.update((list) => [
@@ -663,7 +665,81 @@ function Fixture() {
   const summaryList = (): ArtifactSummary[] =>
     [...detailsMap().values()].map(({ versions: _v, ...rest }) => rest);
 
-  const host = createHost();
+  const host = wireSub
+    ? createHost({
+        openSocket: (_address, events) => {
+          let closed = false;
+          queueMicrotask(() => {
+            if (closed) return;
+            events.open();
+            events.message(
+              JSON.stringify({
+                type: "hello",
+                ops: (legacy
+                  ? ["conversations.send", "inbox.read", "projects.add"]
+                  : [
+                      "conversations.send",
+                      "inbox.read",
+                      "projects.add",
+                      "artifacts.list",
+                    ]
+                ).map((name) => ({ name })),
+                mounted: [],
+                state: {
+                  machines: {
+                    sections: { list: [primaryMachine] },
+                    revisions: {},
+                  },
+                  agents: { sections: { list: [agent] }, revisions: {} },
+                  projects: { sections: { list: [project] }, revisions: {} },
+                  conversations: {
+                    sections: { list: [chat, emptyChat] },
+                    revisions: {},
+                  },
+                  inbox: {
+                    sections: { items: [], archived: [] },
+                    revisions: {},
+                  },
+                  ...(legacy
+                    ? {}
+                    : {
+                        artifacts: { sections: { list: [] }, revisions: {} },
+                      }),
+                },
+              }),
+            );
+          });
+          return {
+            send: (raw) => {
+              if (closed) return;
+              const frame = JSON.parse(raw) as {
+                op?: string;
+                target?: string;
+              };
+              if (frame.op === "subscribe" && frame.target) {
+                record("wire.subscribe", { target: frame.target });
+                if (frame.target === "artifacts") {
+                  events.message(
+                    JSON.stringify({
+                      type: "state",
+                      target: "artifacts",
+                      version: 1,
+                      snapshot: {
+                        sections: { list: summaryList() },
+                        revisions: { list: "1" },
+                      },
+                    }),
+                  );
+                }
+              }
+            },
+            close: () => {
+              closed = true;
+            },
+          };
+        },
+      })
+    : createHost();
   const syncHost = () => {
     const plan = detailsMap().get("art-plan") ?? null;
     const pushedList = artifactsTargetList() ?? summaryList();
@@ -752,10 +828,14 @@ function Fixture() {
       },
     }));
   };
-  syncHost();
-
-  host.address.set({ origin: "http://example.invalid" });
-  host.everConnected.set(true);
+  if (wireSub) {
+    host.start({ origin: "http://example.invalid" });
+    cleanup(() => host.start(null));
+  } else {
+    syncHost();
+    host.address.set({ origin: "http://example.invalid" });
+    host.everConnected.set(true);
+  }
   inboxSectionFolded.set(false);
   inboxTrail.set(null);
 

@@ -357,7 +357,11 @@ export async function clearArtifactKv(
 
 const LIVE_ARTIFACTS_LIMIT = 200;
 
-function hasLiveTarget(
+/**
+ * Whether `host` holds an actively subscribed live snapshot (`version > 0`) for `targetName`,
+ * as opposed to an unsubscribed `hello` eager snapshot (`version === 0`) or absent target.
+ */
+export function hasLiveTarget(
   host: Pick<ClientHost, "state">,
   targetName: string,
 ): boolean {

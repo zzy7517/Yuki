@@ -789,3 +789,32 @@ test("task right workspace panel shows live Artifacts tab count, omits 0, and su
   expect(app.shows("id:workspace-tab-artifacts >> text:1")).toBe(true);
   app.dispose();
 });
+
+test("Workspace subscribes to live artifacts target on Wire hello when supported, and skips it on legacy hosts", async () => {
+  const supported = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/wire-sub",
+  });
+  await supported.waitUntil(() =>
+    calls(supported).includes('wire.subscribe {"target":"artifacts"}'),
+  );
+  supported.dispose();
+
+  const legacy = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/wire-sub-legacy",
+  });
+  await legacy.waitUntil(() =>
+    calls(legacy).includes('wire.subscribe {"target":"conversations"}'),
+  );
+  expect(calls(legacy).includes('wire.subscribe {"target":"artifacts"}')).toBe(
+    false,
+  );
+  legacy.dispose();
+});

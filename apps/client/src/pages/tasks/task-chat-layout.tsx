@@ -32,7 +32,7 @@ import {
   pluginActionsOf,
 } from "../../plugins";
 import { uiText } from "../../i18n";
-import { follow, useHost } from "../../services/host";
+import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
 import { CenterTabBody } from "../chat/center-tab-body";
 import {
@@ -116,11 +116,11 @@ export function TaskChatLayout(props: {
   });
   const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
   const hasArtifacts = () => !props.docked && host.can("artifacts.list");
-  follow(() => (hasArtifacts() ? "artifacts" : undefined));
-  const collapsedArtifactCount = () =>
+  const collapsedArtifactCount = computed(() =>
     hasArtifacts() && !workspaceOpen()
       ? countScopedArtifacts(host, { taskId: props.id })
-      : 0;
+      : 0,
+  );
   const workspaceToggleLabel = () => {
     const count = collapsedArtifactCount();
     if (count <= 0) return uiText("workspacePanel");

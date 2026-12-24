@@ -129,10 +129,11 @@ export function ConversationPanel(props: {
       : undefined,
   );
   const hasArtifacts = () => !props.global && host.can("artifacts.list");
-  const artifactCount = () =>
+  const artifactCount = computed(() =>
     hasArtifacts()
       ? countScopedArtifacts(host, { conversationId: props.id })
-      : 0;
+      : 0,
+  );
   const tabs = () => {
     const base: { value: PanelTab; label: string; count?: number }[] =
       props.global
