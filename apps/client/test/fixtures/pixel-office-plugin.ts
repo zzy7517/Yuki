@@ -12,3 +12,13 @@ export function pixelOfficePlugin(enabled: boolean): HostPluginView {
     enabled,
   };
 }
+
+export function trainPlugin(enabled: boolean): HostPluginView {
+  return {
+    ...pixelOfficePlugin(enabled),
+    id: "yuki.train",
+    name: "Train",
+    description:
+      "Adds a train view to the task overview. Today's deliveries change the scenery.",
+  };
+}

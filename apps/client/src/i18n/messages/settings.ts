@@ -740,6 +740,10 @@ export const settingsMessages = {
   pluginsManagedElsewhere: ["Managed separately", "独立管理"],
   pluginsOpenMemory: ["Open Memory", "前往记忆设置"],
   pluginsTaskViewsGroup: ["Task views", "任务视图"],
+  pluginsTrainDescription: [
+    "Open tasks by the train window. Each task you finish today changes the scenery",
+    "在车窗边处理任务，今天每完成一项，窗外就换一段风景",
+  ],
   pluginsPixelOfficeDescription: [
     "Adds a room to the task overview. Select a worker to open its task conversation",
     "在任务总览的搜索框旁添加房间入口。点小人就能查看和回复对应任务的消息",

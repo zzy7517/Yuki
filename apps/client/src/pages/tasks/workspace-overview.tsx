@@ -38,7 +38,8 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { PixelOffice } from "../../plugins/pixel-office";
-import { pixelOfficeView, usePixelOffice } from "../../plugins/task-views";
+import { Train } from "../../plugins/train";
+import { useTaskViews } from "../../plugins/task-views";
 import { justCompleted } from "../../services/completed";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
@@ -284,6 +285,7 @@ function ActivityStrip(props: {
 
 function OverviewRow(props: {
   entry: ClassifiedLeaderTask;
+  selected: boolean;
   compact: boolean;
   phone: boolean;
   names: ReadonlyMap<string, string>;
@@ -345,6 +347,7 @@ function OverviewRow(props: {
       testID={`overview-row-${task().id}`}
       role="button"
       accessibilityLabel={full()}
+      accessibilityState={{ selected: props.selected }}
       tooltip={hint(full(), c)}
       onPress={() => props.onOpen(task().id)}
       hoverStyle={{ backgroundColor: c().selectedSoft }}
@@ -358,7 +361,8 @@ function OverviewRow(props: {
         borderBottomWidth: border.hair,
         borderColor: c().border,
         cursor: "pointer",
-        backgroundColor: justCompleted(task().id) ? c().selected : undefined,
+        backgroundColor:
+          props.selected || justCompleted(task().id) ? c().selected : undefined,
         ...hoverFade(),
       }}
     >
@@ -479,7 +483,8 @@ export function TaskWorkspaceOverview(props: {
   onCreate?: (() => void) | undefined;
 }) {
   const host = useHost();
-  const office = usePixelOffice();
+  const views = useTaskViews();
+  const train = () => views.active() === "yuki.train";
   const phone = () => props.layout === "phone";
   const compact = () => !!props.officeLayout || props.layout !== "desktop";
   const now = signal(Date.now());
@@ -499,6 +504,18 @@ export function TaskWorkspaceOverview(props: {
   const summary = computed(() =>
     overviewOf(props.items, props.archived, questions(), day()),
   );
+  // Project, executor and parent filters scope the strip, never the journey.
+  const journey = computed(() => {
+    const board = host.confirmedTasks("list");
+    const archive = host.confirmedTasks("archived");
+    // Reuse the strip unless a filter or optimistic edit changed its inputs.
+    const same = (rows: readonly BoardTaskView[], shown: BoardTaskView[]) =>
+      rows.length === shown.length &&
+      rows.every((item, index) => item === shown[index]);
+    return same(board, props.items) && same(archive, props.archived)
+      ? summary()
+      : overviewOf(board, archive, questions(), day());
+  });
   const filter = props.filter;
   const open = signal(false);
   const rows = computed(() =>
@@ -521,13 +538,14 @@ export function TaskWorkspaceOverview(props: {
     props.activeFilters.map((item) => item.label).join("\n"),
   );
   const openEntry = (entry: ClassifiedLeaderTask) =>
-    office.active() && !entry.archived && entry.group !== "history"
+    views.active() && !entry.archived && entry.group !== "history"
       ? props.onOfficeOpen
       : props.onOpen;
   const renderRecord = (entry: () => ClassifiedLeaderTask) => (
     <OverviewRow
       entry={entry()}
-      compact={compact() || office.active()}
+      selected={train() && props.selected === entry().task.id}
+      compact={compact() || views.active() === "yuki.pixel-office"}
       phone={phone()}
       names={props.names}
       now={now()}
@@ -570,7 +588,11 @@ export function TaskWorkspaceOverview(props: {
           <SearchField
             label={uiText("searchTasks")}
             placeholder={uiText(
-              compact() ? "overviewCompactSearch" : "overviewSearch",
+              phone() && views.available().length > 1
+                ? "searchTasks"
+                : compact()
+                  ? "overviewCompactSearch"
+                  : "overviewSearch",
             )}
             clearLabel={uiText("clearSearch")}
             value={props.query}
@@ -586,18 +608,22 @@ export function TaskWorkspaceOverview(props: {
               {uiText("overviewResults", { count: rows().length })}
             </Label>
           </If>
-          <If when={!props.officeLayout && office.available()}>
-            <Button
-              icon={pixelOfficeView.icon}
-              label={uiText(pixelOfficeView.name)}
-              tooltip={uiText(pixelOfficeView.name)}
-              iconOnly={compact()}
-              selected={office.active()}
-              testID="overview-pixel-toggle"
-              tone="ghost"
-              size={phone() ? control.touch : control.lg}
-              onPress={office.toggle}
-            />
+          <If when={!props.officeLayout}>
+            <Each of={views.available()} key={(view) => view.id}>
+              {(view) => (
+                <Button
+                  icon={view().icon}
+                  label={uiText(view().name)}
+                  tooltip={uiText(view().name)}
+                  iconOnly={compact()}
+                  selected={views.active() === view().id}
+                  testID={view().testID}
+                  tone="ghost"
+                  size={phone() ? control.touch : control.lg}
+                  onPress={() => views.toggle(view().id)}
+                />
+              )}
+            </Each>
           </If>
           <TaskMenu
             width={statusMenuWidth}
@@ -607,6 +633,7 @@ export function TaskWorkspaceOverview(props: {
             trigger={
               <FilterTrigger
                 label={filterName(filter())}
+                iconOnly={phone() && views.available().length > 1}
                 tablet={compact()}
                 active={open() || filter() !== "all"}
               />
@@ -634,6 +661,16 @@ export function TaskWorkspaceOverview(props: {
           items={props.activeFilters}
           clear={props.clearFilters}
           style={{ paddingBottom: space[8] }}
+        />
+      </If>
+      <If when={train()}>
+        <Train
+          counts={journey().counts}
+          scoped={!!props.activeFilters.length}
+          missingTime={journey().missingTime}
+          hidden={props.hidden}
+          shared={props.officeLayout}
+          onExpand={props.onExpand}
         />
       </If>
       <If
@@ -666,7 +703,7 @@ export function TaskWorkspaceOverview(props: {
         }
       >
         <If
-          when={office.active()}
+          when={views.active() === "yuki.pixel-office"}
           else={
             <List
               style={grow}

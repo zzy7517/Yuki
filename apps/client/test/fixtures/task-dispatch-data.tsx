@@ -28,7 +28,7 @@ import { Workspace } from "../../src/app/workspace";
 import { TaskWorkspace } from "../../src/pages/tasks/task-workspace";
 import { setUsageShown } from "../../src/pages/tasks/usage";
 import { createHost, Host } from "../../src/services/host";
-import { pixelOfficePlugin } from "./pixel-office-plugin";
+import { pixelOfficePlugin, trainPlugin } from "./pixel-office-plugin";
 
 const fixedNow = Date.now();
 const today = new Date(fixedNow).setHours(0, 0, 0, 0);
@@ -344,6 +344,11 @@ function buildCrowdedTasks(): BoardTaskView[] {
 }
 
 function buildTasks(scenario: string): BoardTaskView[] {
+  if (scenario === "train") {
+    return buildTasks("dense").filter((task) =>
+      [182, 191, 183].includes(task.number),
+    );
+  }
   if (scenario === "empty") return [];
   if (scenario === "crowded") return buildCrowdedTasks();
   if (scenario === "long") {
@@ -945,10 +950,17 @@ export function DispatchFixture(props: {
     };
   }
 
+  const toggleTrain = bootQuery.get("pluginControl") === "train";
   const officeTarget = (enabled: boolean, version: number) => ({
     version,
     revisions: {},
-    sections: { list: [pixelOfficePlugin(enabled)], actions: [] },
+    sections: {
+      list: [
+        pixelOfficePlugin(toggleTrain || enabled),
+        trainPlugin(!toggleTrain || enabled),
+      ],
+      actions: [],
+    },
   });
   const togglePlugin = () =>
     host.state.update((state) => ({
@@ -956,7 +968,8 @@ export function DispatchFixture(props: {
       targets: {
         ...state.targets,
         plugins: officeTarget(
-          !host.list<{ enabled: boolean }>("plugins")[0]?.enabled,
+          !host.list<{ enabled: boolean }>("plugins")[toggleTrain ? 1 : 0]
+            ?.enabled,
           (state.targets.plugins?.version ?? 0) + 1,
         ),
       },
@@ -1118,9 +1131,16 @@ export function DispatchFixture(props: {
         };
     }
     if (target === "tasks" && action === "update") {
+      if (bootQuery.has("rejectUpdate")) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        throw new Error("Status change rejected");
+      }
       const payload = args as { taskId: string; status?: BoardTaskStatus };
       if (payload.status)
-        mutateTask(payload.taskId, { status: payload.status });
+        mutateTask(payload.taskId, {
+          status: payload.status,
+          ...(payload.status === "done" ? { completedAt: Date.now() } : {}),
+        });
       return { ok: true };
     }
     if (target === "tasks" && action === "removeDependency") {

@@ -191,18 +191,21 @@ export function TaskMenuItem(props: {
 export function FilterTrigger(props: {
   label: string;
   tablet: boolean;
+  iconOnly?: boolean;
   active?: boolean;
 }) {
   const c = colors();
   return (
     <View
       accessibilityLabel={props.label}
-      hitSlop={touchSlop(control.sm)}
+      hitSlop={touchSlop(props.iconOnly ? control.touch : control.sm)}
       hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
       expandedStyle={{ backgroundColor: c().selected }}
       style={{
         ...row,
-        height: control.sm,
+        height: props.iconOnly ? control.touch : control.sm,
+        width: props.iconOnly ? control.touch : undefined,
+        justifyContent: "center",
         paddingHorizontal: space[8],
         gap: space[4],
         flexShrink: 0,
@@ -212,14 +215,31 @@ export function FilterTrigger(props: {
         backgroundColor: props.active ? c().selected : undefined,
       }}
     >
-      <Label
-        variant="small"
-        weight={weight.regular}
-        tone={props.active ? "ink" : "muted"}
+      <If
+        when={props.iconOnly}
+        else={
+          <>
+            <Label
+              variant="small"
+              weight={weight.regular}
+              tone={props.active ? "ink" : "muted"}
+            >
+              {props.label}
+            </Label>
+            <Icon
+              name="down"
+              size={icon.sm}
+              tone={props.active ? "ink" : "muted"}
+            />
+          </>
+        }
       >
-        {props.label}
-      </Label>
-      <Icon name="down" size={icon.sm} tone={props.active ? "ink" : "muted"} />
+        <Icon
+          name="funnel"
+          size={icon.md}
+          tone={props.active ? "ink" : "muted"}
+        />
+      </If>
     </View>
   );
 }

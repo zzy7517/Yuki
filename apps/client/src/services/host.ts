@@ -1074,6 +1074,11 @@ export function createHost(options: HostOptions = {}) {
             ? captainConversation()
             : undefined))
         : undefined,
+    /** The last published snapshot, before optimistic status and archive edits. */
+    confirmedTasks: (key: "list" | "archived"): readonly BoardTaskView[] => {
+      const rows = sectionSignal("tasks", key)();
+      return Array.isArray(rows) ? rows : [];
+    },
     /** The tasks, less one archived ahead of the host (`optimistic`), as the host will send them. */
     tasks: () =>
       list("tasks").filter(

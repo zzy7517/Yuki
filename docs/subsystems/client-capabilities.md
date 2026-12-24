@@ -58,9 +58,11 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 ## 任务视图插件
 
-[registerBuiltinPlugins](../../apps/host/src/plugins/index.ts) 默认启用 [yuki.pixel-office](../../apps/host/src/plugins/pixel-office.ts)。它只提供任务视图，不申请宿主权限，不注册工具、动作或命令。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)用现有的 `plugins.setEnabled` 切换，主机[保存选择并推送插件清单](../../apps/host/src/plugins/wire.ts)，重启后沿用。客户端只渲染随应用发布的视图。
+[registerBuiltinPlugins](../../apps/host/src/plugins/index.ts) 默认启用 [yuki.pixel-office](../../apps/host/src/plugins/pixel-office.ts) 和 [yuki.train](../../apps/host/src/plugins/train.ts)。两者独立开关，只提供任务视图，不申请宿主权限，不注册工具、动作或命令。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)用现有的 `plugins.setEnabled` 切换，主机[保存选择并推送插件清单](../../apps/host/src/plugins/wire.ts)，重启后沿用。客户端只渲染随应用发布的视图。
 
-[usePixelOffice](../../apps/client/src/plugins/task-views.ts) 同时检查 `hello.ops` 中的 `plugins.setEnabled` 和 `plugins` 目标的 `list` 中对应插件的启用状态。旧主机缺少操作、清单未到或插件停用时，隐藏入口并回到[标准总览](tasks.md#全局任务总览)。设备上的视图偏好只在插件可用时生效，初始为标准总览。验证见[主机启停与重启](../../apps/host/test/host-plugins-suite.test.ts)、[设置开关](../../apps/client/test/plugins-settings.test.tsx)及[总览与会话](../../apps/client/test/task-dispatch-overview.test.tsx)。
+[useTaskViews](../../apps/client/src/plugins/task-views.ts) 同时检查 `hello.ops` 中的 `plugins.setEnabled` 和 `plugins` 目标的 `list` 中对应插件的启用状态。旧主机缺少操作、清单未到或插件停用时，隐藏入口并回到[标准总览](tasks.md#全局任务总览)。设备上的视图偏好只在插件可用时生效，初始为标准总览。原有布尔偏好为真时继续使用 pixels。插件停用不清除偏好，也不切换到另一个插件。验证见[主机启停与重启](../../apps/host/test/host-plugins-suite.test.ts)、[设置开关](../../apps/client/test/plugins-settings.test.tsx)及[总览与会话](../../apps/client/test/task-dispatch-overview.test.tsx)。
+
+[列车播放控制](../../apps/client/src/plugins/train-media.tsx)仅在客户端执行。Mac 通过系统 osascript 调用 AppKit 发送[媒体键](https://github.com/apple-oss-distributions/IOHIDFamily/blob/main/IOHIDSystem/IOKit/hidsystem/ev_keymap.h)，没有发事件权限时提示辅助功能设置。非 Flatpak 的 Linux 桌面端调用 [/usr/bin/playerctl](https://github.com/altdesktop/playerctl)，需要已安装该工具并运行支持 MPRIS 的播放器。[客户端进程环境](../../apps/client/nsh.json)允许传递桌面会话总线地址和运行目录。命令失败或超时提示用户，不自动重发。网页、手机、Windows 和 Flatpak 隐藏音符。控制不经任务主机，不读曲库，不注册远程操作。见[命令与失败测试](../../apps/client/test/train-media.test.ts)和[入口测试](../../apps/client/test/train.test.tsx)。
 
 ## 主要运行路径
 

@@ -47,6 +47,8 @@
       "execute": ["env", "cmd.exe"],
       "env": [
         "XDG_DATA_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
         "YUKI_HOST_ORIGIN",
         "YUKI_BROWSER_AGENT_PATH",
         "FLATPAK_ID"

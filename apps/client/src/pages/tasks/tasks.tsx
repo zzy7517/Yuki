@@ -34,6 +34,7 @@ import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
 import { TaskWorkspaceList } from "./workspace-list";
+import { useTaskViews } from "../../plugins/task-views";
 import { TaskWorkspaceOverview } from "./workspace-overview";
 import { type OverviewFilter, taskMatcher } from "./overview-model";
 
@@ -68,6 +69,7 @@ export function Tasks(props: {
   onCreate: () => void;
 }) {
   const host = useHost();
+  const views = useTaskViews();
   const c = colors();
   follow(() => "tasks");
   const canCreate = () => props.canCreate !== false;
@@ -560,7 +562,7 @@ export function Tasks(props: {
             when={
               overview() &&
               load.status() === "ready" &&
-              (shown().length || archivedCount())
+              (shown().length || archivedCount() || views.available().length)
             }
             else={
               <>

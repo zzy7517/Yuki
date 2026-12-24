@@ -27,7 +27,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { pixelOfficeView } from "../../plugins/task-views";
+import { taskView } from "../../plugins/task-views";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
@@ -37,7 +37,8 @@ import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
 
 function pluginIcon(id: string): IconName {
-  if (id === pixelOfficeView.id) return pixelOfficeView.icon;
+  const view = taskView(id);
+  if (view) return view.icon;
   if (id === "yuki.generative-ui") return "panel";
   if (id === "yuki.memory-log") return "database";
   if (id === "yuki.code-review") return "search";
@@ -47,8 +48,8 @@ function pluginIcon(id: string): IconName {
 }
 
 function pluginDescription(plugin: HostPluginView): string {
-  if (plugin.id === pixelOfficeView.id)
-    return uiText(pixelOfficeView.description);
+  const view = taskView(plugin.id);
+  if (view) return uiText(view.description);
   if (plugin.id === "yuki.generative-ui") {
     return uiText("pluginsGenerativeUiDescription");
   }
@@ -130,10 +131,10 @@ function PluginRow(props: {
   onOpenSection?: (section: SettingsSection) => void;
 }) {
   const c = colors();
-  const name = () =>
-    props.plugin.id === pixelOfficeView.id
-      ? uiText(pixelOfficeView.name)
-      : props.plugin.name;
+  const name = () => {
+    const view = taskView(props.plugin.id);
+    return view ? uiText(view.name) : props.plugin.name;
+  };
   const targetSection = () => managedTargetSection(props.plugin.managedBy);
   const canJump = () => Boolean(targetSection() && props.onOpenSection);
   const description = () => pluginDescription(props.plugin);
@@ -298,16 +299,12 @@ export function PluginsSettings(props: {
       {
         id: "plugins-session-group",
         title: uiText("pluginsSessionGroup"),
-        items: items.filter(
-          (item) => item.toggleable && item.id !== pixelOfficeView.id,
-        ),
+        items: items.filter((item) => item.toggleable && !taskView(item.id)),
       },
       {
         id: "plugins-task-views-group",
         title: uiText("pluginsTaskViewsGroup"),
-        items: items.filter(
-          (item) => item.toggleable && item.id === pixelOfficeView.id,
-        ),
+        items: items.filter((item) => item.toggleable && !!taskView(item.id)),
       },
       {
         id: "plugins-managed-group",
