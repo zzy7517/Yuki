@@ -51,7 +51,11 @@ import {
   type UserQuestionAnswer,
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
-import { leaderOptions, SessionWork } from "@yuki/runtimes";
+import {
+  bugReviewRuntimeOptions,
+  leaderOptions,
+  SessionWork,
+} from "@yuki/runtimes";
 import { bridgeLocalMcpServers, bridgeLocalTools } from "../mcp/local-bridge";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type { LocalDaemon } from "../local-daemon";
@@ -240,7 +244,7 @@ export interface SessionRecord {
 
 const COLUMNS = `id, agent_id, conversation_id, project_id,
    CASE WHEN conversation_id IS NULL THEN task_id
-     ELSE (SELECT c.task_id FROM conversation c WHERE c.id = session.conversation_id) END AS task_id,
+     ELSE (SELECT COALESCE(c.task_id,c.bug_review_task_id) FROM conversation c WHERE c.id = session.conversation_id) END AS task_id,
    purpose, runtime, native_id, native_session_file, native_file_verified_at, cwd, model, model_override, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
@@ -2802,7 +2806,7 @@ export class Sessions {
       projectId: null,
       taskId:
         this.#store.value<string | null>(
-          "SELECT task_id FROM conversation WHERE id = ?",
+          "SELECT COALESCE(task_id,bug_review_task_id) FROM conversation WHERE id = ?",
           conversationId,
         ) ?? null,
       purpose: "chat",
@@ -3295,12 +3299,24 @@ export class Sessions {
     return await ask.call(live.session, requestId, answer);
   }
 
+  #bugReview(record: SessionRecord): boolean {
+    return (
+      record.conversationId !== null &&
+      record.taskId !== null &&
+      !!this.#store.value(
+        "SELECT 1 FROM conversation WHERE id=? AND bug_review_task_id IS NOT NULL",
+        record.conversationId,
+      )
+    );
+  }
+
   #browserToolsFor(
     record: SessionRecord,
     leader: boolean,
   ): Promise<TaskToolServer | undefined> | undefined {
     // Leader sessions and naming turns are strictly barred from `yuki-browser`.
-    if (leader || record.purpose !== "chat") return undefined;
+    if (leader || this.#bugReview(record) || record.purpose !== "chat")
+      return undefined;
     const isLeader = (): boolean => this.isLeader(record);
     if (record.conversationId) {
       const own = record.conversationId;
@@ -3575,7 +3591,7 @@ export class Sessions {
       const served = remote.servedOf(browserServer);
       if (served !== undefined) named.set(browserServer.name, served);
     }
-    for (const server of this.isLeader(record)
+    for (const server of this.isLeader(record) || this.#bugReview(record)
       ? []
       : (this.#mcp?.serversFor(record.agentId, record.runtime) ?? [])) {
       if (!("type" in server) || server.type !== "http") continue;
@@ -4516,12 +4532,13 @@ export class Sessions {
               ]);
             },
           };
-    let catalogServers: readonly McpServer[] = leader
-      ? []
-      : [
-          ...(rawBrowserTools === undefined ? [] : [rawBrowserTools.server]),
-          ...(this.#mcp?.serversFor(agent.id, first.runtime) ?? []),
-        ];
+    let catalogServers: readonly McpServer[] =
+      leader || this.#bugReview(first)
+        ? []
+        : [
+            ...(rawBrowserTools === undefined ? [] : [rawBrowserTools.server]),
+            ...(this.#mcp?.serversFor(agent.id, first.runtime) ?? []),
+          ];
     if (
       machineId === null &&
       refused.mcpServers === undefined &&
@@ -4742,6 +4759,7 @@ export class Sessions {
     canDropOptionalEnv: boolean;
   } {
     const refused = refusalsOf(runtime, installation);
+    const bugReview = this.#bugReview(record);
     // A task's session that would be opened without its tools could never report: it is not opened.
     if (record.taskId !== null && tools?.server === undefined)
       throw new Unavailable(
@@ -4830,6 +4848,7 @@ export class Sessions {
         const model = modelForLaunch(record.model, agent.model);
         // Pending native `toApp` requests are tracked by the daemon and replayed on reattach.
         const asks =
+          !bugReview &&
           hostQuestions &&
           kept.userQuestions &&
           refused.userQuestions === undefined;
@@ -4837,13 +4856,15 @@ export class Sessions {
         const mcpServers = mergeMcpServers(tools?.server, catalogServers, {
           leader,
         });
-        const leaderExtra = leader
-          ? leaderOptions(record.runtime, refused, asks)
-          : undefined;
+        const restrictions = bugReview
+          ? bugReviewRuntimeOptions(record.runtime)
+          : leader
+            ? leaderOptions(record.runtime, refused, asks)
+            : undefined;
         const env =
           kept.env && localOptionalEnv !== undefined
-            ? { ...localOptionalEnv, ...(leaderExtra?.env ?? {}) }
-            : leaderExtra?.env;
+            ? { ...localOptionalEnv, ...(restrictions?.env ?? {}) }
+            : restrictions?.env;
         const systemParts = [
           ...(kept.appendSystemPrompt && instructed ? [instructions] : []),
           ...(kept.appendSystemPrompt && kept.env && localRustNote !== undefined
@@ -4890,8 +4911,8 @@ export class Sessions {
           refused.additionalDirectories === undefined
             ? { additionalDirectories: directories }
             : {}),
-          ...(leaderExtra !== undefined
-            ? leaderExtra
+          ...(restrictions !== undefined
+            ? restrictions
             : disallowed === undefined
               ? {}
               : { disallowedTools: disallowed }),
@@ -4946,7 +4967,10 @@ export class Sessions {
               ...remoteRust,
               rustSignature: rust.signature,
               runtimeLibrary:
-                isSsh && record.purpose !== "naming" && !this.isLeader(record),
+                isSsh &&
+                record.purpose !== "naming" &&
+                !this.isLeader(record) &&
+                !this.#bugReview(record),
             })
         : (built: SessionOptions) => runtime.session(installation, built);
     const kept: Kept = {

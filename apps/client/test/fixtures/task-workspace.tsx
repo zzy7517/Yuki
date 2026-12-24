@@ -250,6 +250,31 @@ function taskOf(scenario: string): BoardTaskDetail {
     branch: path === null || scenario === "plain" ? null : "yuki/task-2",
   };
   return {
+    ...(scenario === "bug-review"
+      ? {
+          bugReview: {
+            spec: { enabled: true as const },
+            phase: "reviewing" as const,
+            agentId: "ada",
+            round: 1,
+            maxRounds: 2,
+            conversationId: "review",
+            verdict: null,
+            summary: "Checking input",
+            warning: null,
+            fixedCount: 0,
+            findings: [
+              {
+                id: "1",
+                severity: "major" as const,
+                file: "input.ts",
+                title: "Invalid length",
+                evidence: "Empty input crashes",
+              },
+            ],
+          },
+        }
+      : {}),
     executionConversationId: "execution",
     id: "t2",
     number: 2,
@@ -395,6 +420,7 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(scenario === "bug-review" ? ["tasks.skipBugReview"] : []),
       ...(props.reply && scenario !== "old"
         ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
         : switchable
@@ -495,6 +521,36 @@ function Fixture(props: {
         revisions: {},
         sections: { task, activity: [] },
       },
+      "conversations.review": {
+        version: 1,
+        revisions: {},
+        sections: {
+          timeline: {
+            messages: [
+              {
+                id: "check",
+                conversationId: "review",
+                seq: 1,
+                kind: "message",
+                author: "agent",
+                agentId: "ada",
+                text: "Inspecting the parser",
+                thinking: "",
+                status: "done",
+                revision: 1,
+                rootMessageId: null,
+                replyToId: null,
+                mentions: [],
+                createdAt: start,
+                updatedAt: start,
+                data: {},
+              },
+            ],
+            hasMore: false,
+            held: [],
+          },
+        },
+      },
       "conversations.execution": {
         version: 1,
         revisions: {},
@@ -553,6 +609,7 @@ function Fixture(props: {
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
+    if (target === "tasks" && action === "skipBugReview") return { task };
     if (target === "agents" && action === "resolveRuntime") {
       sent.set([...sent(), JSON.stringify(args)]);
       return { agent: { id: "fresh", runtimeOnly: true } };

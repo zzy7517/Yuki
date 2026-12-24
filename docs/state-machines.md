@@ -445,6 +445,12 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 ---
 
+### 附属 Bug Review
+
+[有界模型](../tools/tla-ts/models/bug-review-gate.tla.ts)与[任务执行器](../apps/host/src/tasks/bug-review-gate.ts)共用工作区互斥、轮次和结论判断。单任务两轮范围内检查工作区互斥、轮次上限、工具出口、恢复前禁止交接、人类抢占和终止后无孤儿评审六条不变量。模型将文件恢复抽象成一步，实际字节与索引由 Reposcan 测试覆盖。
+
+运行 `pnpm tla:ts models bug-review-gate --verbose --expect-clean`。
+
 ## 11. 「模型里的动作 ↔ 代码里的函数」对照表
 
 防的是模型和实现各说各话。每个规格头注释里也写了同一份对应关系。

@@ -174,3 +174,9 @@ export {
   type LayerPackages,
   type PruneLayerOptions,
 } from "./layerfs";
+export {
+  captureSnapshot,
+  verifyAndRestoreIfMutated,
+  isWorkspaceSnapshot,
+  type WorkspaceSnapshot,
+} from "./workspace-guard";

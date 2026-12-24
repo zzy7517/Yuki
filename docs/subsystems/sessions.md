@@ -43,6 +43,8 @@
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
 4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
 
+[附属 Bug Review](tasks.md#附属-bug-review) 通过 `conversation.bug_review_task_id` 关联主任务。新开和接回评审会话时仅向运行时提供 `submit_bug_review`，跳过浏览器与 MCP 目录。[运行时限制](../../packages/runtimes/src/bug-review.ts)为 Codex 指定只读沙箱，为 Claude 禁用写入、派工和提问工具。其余运行时共用宿主工作区守门。
+
 ## 聊天里的说明和答复
 
 [Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。

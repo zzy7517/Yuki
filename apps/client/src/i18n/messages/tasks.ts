@@ -1,4 +1,23 @@
 export const tasksMessages = {
+  bugReview: ["Bug Review", "Bug 评审"],
+  bugReviewDefault: ["Worker runtime", "沿用任务运行配置"],
+  bugReviewIdle: ["Bug Review · Waiting", "Bug 评审 · 等待提交"],
+  bugReviewRepair: ["Bug Review · Fixing bugs", "Bug 评审 · 正在修复…"],
+  bugReviewCancelled: ["Bug Review · Stopped", "Bug 评审 · 已停止"],
+  bugReviewRound: [
+    "Bug Review · Checking {{round}}/{{max}}…",
+    "Bug 评审 · 正在检查第 {{round}}/{{max}} 轮…",
+  ],
+  bugReviewPassed: [
+    "Bug Review · Passed · {{count}} fixed",
+    "Bug 评审 · 已通过 · 已修复 {{count}} 个",
+  ],
+  bugReviewEscalated: [
+    "Bug Review · {{count}} unresolved",
+    "Bug 评审 · {{count}} 个未解决",
+  ],
+  bugReviewCheck: ["Bug Review · Needs attention", "Bug 评审 · 需要确认"],
+  bugReviewSkip: ["Skip Bug Review", "跳过 Bug 评审"],
   taskJustNow: ["Just now", "刚刚"],
   taskMinuteAgo: ["1 minute ago", "1 分钟前"],
   taskMinutesAgo: ["{{count}} minutes ago", "{{count}} 分钟前"],

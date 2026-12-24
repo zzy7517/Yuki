@@ -77,3 +77,4 @@ export {
   type ResolvedSkillRoot,
   type RuntimeEnv,
 } from "./native-library";
+export { bugReviewRuntimeOptions } from "./bug-review";

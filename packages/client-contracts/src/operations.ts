@@ -53,6 +53,7 @@ import type {
   TaskArchivedFilter,
   TaskBoardSettings,
   TaskDraftEdits,
+  TaskBugReviewSpec,
   TaskDraftTimeout,
   TaskFields,
   TaskResults,
@@ -319,6 +320,7 @@ export const OPERATION_ACTIONS = {
     "setParent",
     "list",
     "archive",
+    "skipBugReview",
     "interrupt",
     "rerun",
     "unarchive",
@@ -593,6 +595,7 @@ export type BrowserOperationCall<
 
 /** One task of a `tasks.create` batch: what the board reads, as a client writes it. */
 export interface NewTaskInput {
+  bugReview?: TaskBugReviewSpec;
   title: string;
   description?: string;
   /** Who does it: an agent's id, or its name as the user typed it. */
@@ -680,6 +683,7 @@ export interface TaskArgs {
   list: { archived?: TaskArchivedFilter };
   /** Refused while a run is going, unless `stopRuns` stops it first. */
   archive: { taskId: string; stopRuns?: boolean };
+  skipBugReview: { taskId: string };
   interrupt: { taskId: string; runId: string };
   rerun: { taskId: string; clientMutationId?: string };
   /** One id or a list of them, and at least one. */

@@ -9089,3 +9089,310 @@ it("stops before preparing the next directory and remembers the first worktree",
     await world.stop();
   }
 }, 30000);
+
+describe("attached Bug Review", () => {
+  const finding = {
+    severity: "major",
+    file: "a.ts",
+    line: 2,
+    title: "Empty input crashes",
+    evidence: "Calling read([]) throws at items[0].name",
+  };
+  const review =
+    (verdict: string, findings: unknown[]): Act =>
+    async (turn, tools) => {
+      const response = await served(tools).call("submit_bug_review", {
+        verdict,
+        summary: "checked",
+        findings,
+      });
+      turn.say(response.text);
+    };
+  it.each(["clean", "needs_fix"])(
+    "keeps one workspace and private MCP session through repair and %s",
+    async (verdict) => {
+      const names: string[][] = [];
+      let nit = false;
+      const worker = model(
+        finishes("first"),
+        async (turn, tools) => {
+          names.push(await served(tools).names());
+          nit = (
+            await served(tools).call("submit_bug_review", {
+              verdict: "needs_fix",
+              summary: "nit",
+              findings: [{ ...finding, severity: "nit" }],
+            })
+          ).refused;
+          writeFileSync(join(turn.options.cwd, "review-junk"), "oops");
+          await review("needs_fix", [finding])(turn, tools);
+        },
+        async (turn, tools) => {
+          if (existsSync(join(turn.options.cwd, "review-junk")))
+            throw new Error("unrestored");
+          writeFileSync(join(turn.options.cwd, "repair"), "repaired");
+          await finishes("second")(turn, tools);
+        },
+        review(verdict, verdict === "clean" ? [] : [finding]),
+      );
+      const { world, task, repo } = await yard({
+        runtimes: [runtimeOf("claude", worker.turn)],
+        others: [{ name: "Lin", runtime: "claude" }],
+      });
+      try {
+        const made = await task({
+          title: "repair",
+          bugReview: { enabled: true, assignee: "Lin" },
+        });
+        await page(world, made.id);
+        const done = await taskIs(world, made.id, "in_review");
+        expect(done.bugReview).toMatchObject({
+          phase: verdict === "clean" ? "passed" : "escalated",
+          round: 2,
+          fixedCount: verdict === "clean" ? 1 : 0,
+        });
+        expect(done.bugReview?.conversationId).not.toBe(
+          done.executionConversationId,
+        );
+        expect(done.runs.map((r) => r.role)).toEqual([
+          "executor",
+          "bug_review",
+          "executor",
+          "bug_review",
+        ]);
+        expect(done.runs[3]?.continuesRunId).toBe(done.runs[1]?.id);
+        expect(done.runs[3]?.sessionId).toBe(done.runs[1]?.sessionId);
+        expect(worker.told[2]?.input).toContain(finding.evidence);
+        expect(worker.told[3]?.input).toContain("+repaired");
+        expect(worker.told[1]?.disallowed).toContain("Write");
+        expect(names).toEqual([["submit_bug_review"]]);
+        expect(nit).toBe(true);
+        expect(new Set(worker.told.map((w) => w.cwd)).size).toBe(1);
+        expect(worktrees(repo)).toHaveLength(2);
+        expect(done.bugReview?.warning).toContain("restored");
+        expect(boardOf(world)).toHaveLength(1);
+      } finally {
+        await world.stop();
+      }
+    },
+  );
+  it("escalates an expired review instead of wedging the task", async () => {
+    const worker = model(finishes("submitted"), holds);
+    const { world, task } = await yard({
+      runtimes: [runtimeOf("claude", worker.turn)],
+    });
+    try {
+      // Simulate an entry that spent eleven minutes offline, without changing the clock.
+      world.host.store.run(`CREATE TEMP TRIGGER expired_review AFTER INSERT ON task_run
+        WHEN NEW.role = 'bug_review' BEGIN
+          UPDATE task_run SET created_at = NEW.created_at - 660000 WHERE id = NEW.id;
+        END`);
+      const made = await task({
+        title: "expired",
+        bugReview: { enabled: true, assignee: "Ada" },
+      });
+      await page(world, made.id);
+      const done = await taskIs(world, made.id, "in_review");
+      expect(done.bugReview).toMatchObject({
+        phase: "escalated",
+        warning: "Bug Review timed out.",
+      });
+      expect(
+        world.host.store.value("SELECT snapshot_json FROM task_bug_review"),
+      ).toBeNull();
+    } finally {
+      await world.stop();
+    }
+  });
+  it("recovers a stale workspace snapshot before handing a restarted review to the user", async () => {
+    const worker = model(finishes("submitted"), async (turn, tools) => {
+      writeFileSync(join(turn.options.cwd, "unwanted"), "x");
+      await holds(turn, tools);
+    });
+    const runtimes = [runtimeOf("claude", worker.turn)];
+    const before = await yard({ runtimes });
+    try {
+      const made = await before.task({
+        title: "restart",
+        bugReview: { enabled: true, assignee: "Ada" },
+      });
+      const junk = () => join(worker.told[1]?.cwd ?? "", "unwanted");
+      await before.world.follow("inbox");
+      await page(before.world, made.id);
+      await until(
+        () => worker.told.length === 2 && existsSync(junk()),
+        "in review",
+      );
+      expect(
+        inboxItems(before.world).filter((row) => row.taskId === made.id),
+      ).toEqual([]);
+      before.world.client.close();
+      const after = await yard({
+        runtimes,
+        dataDir: before.world.dataDir,
+        name: "Bob",
+      });
+      try {
+        await page(after.world, made.id);
+        const done = await taskIs(after.world, made.id, "in_review");
+        expect(done.bugReview?.phase).toBe("escalated");
+        expect(existsSync(junk())).toBe(false);
+        expect(
+          after.world.host.store.value(
+            "SELECT snapshot_json FROM task_bug_review",
+          ),
+        ).toBeNull();
+      } finally {
+        await after.world.halt();
+      }
+    } finally {
+      await before.world.halt();
+      rmSync(before.world.dataDir, { recursive: true, force: true });
+    }
+  });
+  it.each(["steer", "skip", "done", "cancelled", "archive"])(
+    "drains and restores before %s",
+    async (action) => {
+      const worker = model(
+        finishes("first"),
+        async (turn, tools) => {
+          writeFileSync(join(turn.options.cwd, "junk"), "x");
+          await holds(turn, tools);
+        },
+        says("new work"),
+      );
+      const { world, task } = await yard({
+        runtimes: [runtimeOf("claude", worker.turn)],
+      });
+      try {
+        const made = await task({
+          title: "preemption",
+          bugReview: { enabled: true, assignee: "Ada" },
+        });
+        await page(world, made.id);
+        await until(
+          () =>
+            worker.told.length === 2 &&
+            existsSync(join(worker.told[1]?.cwd ?? "", "junk")),
+          "review is writing",
+        );
+        expect(heldTask(world, made.id)?.status).toBe("in_progress");
+        if (action === "steer")
+          await world.send({
+            conversationId: made.executionConversationId!,
+            text: "new instructions",
+          });
+        else if (action === "skip")
+          await world.call("tasks", "skipBugReview", { taskId: made.id });
+        else if (action === "archive")
+          await world.call("tasks", "archive", {
+            taskId: made.id,
+            stopRuns: true,
+          });
+        else
+          await world.call("tasks", "update", {
+            taskId: made.id,
+            status: action,
+          });
+        await runIs(world, made.id, "interrupted", 1);
+        expect(existsSync(join(worker.told[1]?.cwd ?? "", "junk"))).toBe(false);
+        const current = heldTask(world, made.id);
+        expect(current?.bugReview?.phase).toBe(
+          action === "steer" ? "idle" : "cancelled",
+        );
+        if (action === "archive") expect(current?.archivedAt).toBeTruthy();
+        if (action === "steer") {
+          await runIs(world, made.id, "completed", 2);
+          expect(worker.told[2]?.input).toContain("new instructions");
+        }
+        if (action === "skip") expect(current?.status).toBe("in_review");
+      } finally {
+        await world.stop();
+      }
+    },
+  );
+});
+
+it("limits attached Bug Review to one selected sibling and never inherits it", async () => {
+  const { world, task, agent, conversation } = await yard({
+    runtimes: [runtimeOf("claude", model(holds).turn)],
+  });
+  try {
+    const parent = await task({
+      title: "parent",
+      bugReview: { enabled: true, assignee: agent.id },
+    });
+    const child = (title: string, enabled: boolean) =>
+      world.call<TaskResults["create"]>("tasks", "create", {
+        conversationId: conversation.id,
+        parent: parent.id,
+        tasks: [
+          {
+            title,
+            assignee: agent.id,
+            ...(enabled
+              ? { bugReview: { enabled: true, assignee: agent.id } }
+              : {}),
+          },
+        ],
+      });
+    expect((await child("first", false)).tasks[0]?.bugReview).toBeUndefined();
+    expect((await child("selected", true)).tasks[0]?.bugReview?.phase).toBe(
+      "idle",
+    );
+    await expect(child("second", true)).rejects.toThrow(/one subtask/);
+  } finally {
+    await world.stop();
+  }
+});
+
+it("carries the draft Bug Review configuration into confirmation and escalates a missing verdict", async () => {
+  const worker = model(
+    async (turn, tools) => {
+      const result = await served(tools).call("draft_task", {
+        title: "Check",
+        goal: "Test the logic",
+        acceptance: "Works",
+        assignee: "Ada",
+        bug_review: { enabled: true, runtime: "claude", max_rounds: 1 },
+      });
+      turn.say(result.text);
+    },
+    finishes("submitted"),
+    says("No tool call"),
+  );
+  const { world, conversation } = await yard({
+    runtimes: [runtimeOf("claude", worker.turn)],
+  });
+  try {
+    const conversationId = conversation.id;
+    const { replies } = await world.send({
+      conversationId,
+      text: "Draft a task",
+    });
+    await world.settled(conversationId, replies[0]!.id, "done");
+    const draft = world
+      .timeline(conversationId)
+      .find((row) => row.kind === "task_draft");
+    expect(draft?.data.bugReview).toMatchObject({
+      enabled: true,
+      runtime: "claude",
+      maxRounds: 1,
+    });
+    const { task } = await world.call<TaskResults["confirmDraft"]>(
+      "tasks",
+      "confirmDraft",
+      { conversationId, messageId: draft?.id },
+    );
+    await page(world, task.id);
+    const done = await taskIs(world, task.id, "in_review");
+    expect(done.bugReview).toMatchObject({
+      phase: "escalated",
+      round: 1,
+      maxRounds: 1,
+      warning: expect.stringContaining("without a verdict"),
+    });
+  } finally {
+    await world.stop();
+  }
+});

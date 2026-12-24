@@ -264,6 +264,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0063-artifacts",
         "0064-task-priority",
         "0065-task-dispatch",
+        "0066-task-bug-review",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

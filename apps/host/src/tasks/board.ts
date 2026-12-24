@@ -65,6 +65,8 @@ export interface DependencyInput {
 
 /** One task of a batch the user makes (`TaskBoard.make`). */
 export interface NewTaskInput {
+  bugReview?: import("@yuki/client-contracts").TaskBugReviewSpec | undefined;
+  review?: import("./worker-runtime").ReviewAssignment | undefined;
   title: string;
   description?: string | undefined;
   /** Who executes it: an agent's name or id. */
@@ -167,6 +169,7 @@ interface TaskBoardDeps {
     | ((taskId: string, includeSubtasks: boolean) => TaskUsageBrief | null)
     | undefined;
   tasks: TaskStore;
+  reviews?: import("./bug-review").BugReviews;
   /** The files a comment carries: the ones it claims, and the ones it has already. */
   attachments: Attachments;
   /** Persistent artifacts published for tasks, projected into `BoardTaskDetail.artifacts`. */
@@ -753,6 +756,18 @@ export class TaskBoard {
           { agentId: agent.id, machineId },
         );
       }
+      if (entry.review) {
+        const reviewer = this.#deps.agents.get(entry.review.agentId);
+        if (
+          !reviewer ||
+          reviewer.systemRole ||
+          (reviewer.machineId ?? this.#deps.primaryMachineId) !==
+            (agent.machineId ?? this.#deps.primaryMachineId)
+        )
+          throw new Error("Choose a reviewer on the task machine");
+        if (workspace !== "worktree")
+          throw new Error("Bug Review requires a Git workspace");
+      }
       const modelOverride = scopedModel(agent, entry.modelOverride);
       for (const at of [
         ...(entry.after ?? []),
@@ -766,6 +781,7 @@ export class TaskBoard {
         title,
         description,
         assigneeAgent,
+        review: entry.review,
         modelOverride,
         dispatch: entry.dispatch,
         dependsOn: this.#dependenciesOf(entry.dependsOn),
@@ -819,6 +835,11 @@ export class TaskBoard {
         const id = rows[index]!.id;
         const above =
           entry.under === undefined ? parent?.id : rows[entry.under]!.id;
+        if (entry.review) {
+          if (parents.has(index))
+            throw new Error("Choose an executable task for Bug Review");
+          this.#deps.reviews?.create(id, entry.review);
+        }
         if (above !== undefined) this.#setParent(id, above, actor);
       });
       planned.forEach((entry, index) => {
@@ -1030,10 +1051,16 @@ export class TaskBoard {
     return this.#detailOf(this.#existing(task.id));
   }
 
-  report(id: string, runId: string, summary: string, actor: TaskActor): void {
+  report(
+    id: string,
+    runId: string,
+    summary: string,
+    actor: TaskActor,
+    staged = false,
+  ): void {
     this.#commit(id, "changed", () => {
       const messageId = this.#deps.chats.report(id, runId, summary, actor);
-      this.#deps.tasks.record(id, "comment", actor, { messageId });
+      if (!staged) this.#deps.tasks.record(id, "comment", actor, { messageId });
     });
   }
 
@@ -1251,6 +1278,7 @@ export class TaskBoard {
     this.#write(() => {
       for (const t of tree)
         this.#commit(t.id, "changed", () => {
+          this.#deps.reviews?.stop(t.id, false);
           this.#deps.tasks.archive(t.id, by, actor, {
             reason: "manual",
             // A queued run ended as it was stopped; only one that was going ends later.
@@ -1534,6 +1562,7 @@ export class TaskBoard {
     if (parentId !== null) graph.checkParent(taskId, parentId);
     const from = task.parentId === null ? undefined : graph.task(task.parentId);
     const to = parentId === null ? undefined : graph.task(parentId);
+    if (parentId) this.#deps.reviews?.checkSibling(taskId, parentId);
     this.#deps.tasks.setParent(taskId, parentId);
     this.#deps.tasks.record(taskId, "parent", actor, {
       data: {
@@ -1843,6 +1872,7 @@ export class TaskBoard {
             })),
           }),
       artifacts: this.#deps.artifacts?.ofTask(task.id) ?? [],
+      bugReview: this.#deps.reviews?.view(task.id),
       runs: this.#deps.runs.ofTask(task.id).map(runViewOf),
       dependents: graph
         .dependentsOf(task.id)

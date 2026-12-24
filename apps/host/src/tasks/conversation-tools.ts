@@ -37,6 +37,8 @@
  * guidance there would drown the message it is about.
  */
 import {
+  bugReviewProperty,
+  bugReviewSpec,
   workerProperties,
   withSkills,
   type WorkerRuntime,
@@ -935,6 +937,7 @@ export function conversationTools(
             "chat is not bound to a project; optional in a project chat to dispatch work to another project",
         },
         ...workerProperties,
+        bug_review: bugReviewProperty,
         assignee: {
           type: "string",
           description:
@@ -1050,8 +1053,10 @@ export function conversationTools(
           seenDeps.add(task.id);
           dependsOn.push({ taskId: task.id, requireDone: false });
         }
+        const review = bugReviewSpec(input.bug_review);
         const data: TaskDraftData = {
           ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
+          ...(review ? { bugReview: review } : {}),
           title,
           description,
           status,

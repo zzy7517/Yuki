@@ -29,6 +29,8 @@
 import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 import {
   dispatchText,
+  bugReviewProperty,
+  bugReviewSpec,
   workerProperties,
   withSkills,
   type WorkerRuntime,
@@ -1229,6 +1231,7 @@ function runTools(
             "Optional target active project by name, name@host, path, or id, as list_projects names them, to run in another project (including on another host). Omit to stay in this task's project.",
         },
         ...workerProperties,
+        bug_review: bugReviewProperty,
         assignee: {
           type: "string",
           description:
@@ -1346,8 +1349,10 @@ function runTools(
               );
           }
         }
+        const review = bugReviewSpec(input.bug_review);
         const data: TaskDraftData = {
           ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
+          ...(review ? { bugReview: review } : {}),
           title,
           description,
           status,

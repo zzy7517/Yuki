@@ -8,6 +8,8 @@ import {
   isAgentRuntime,
   isThinkingLevel,
 } from "@yuki/client-contracts";
+import type { TaskBugReviewSpec } from "@yuki/client-contracts";
+import type { AgentSnapshot } from "../agents";
 import { resolveAssignee } from "./assignee";
 import { type Agents, scopedModel } from "../agents";
 import type { Projects } from "../projects";
@@ -301,24 +303,193 @@ export function workerRuntime(
       throw new Error(
         "Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.",
       );
-    const read = (key: string) => {
-      const value = input[key];
-      if (value === undefined) return;
-      if (typeof value !== "string" || !value.trim())
-        throw new Error("Invalid " + key);
-      return value.trim();
-    };
-    const runtime = read("runtime") ?? defaults.runtime;
-    if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
-    const useDefault =
-      runtime === defaults.runtime && defaultMachine === targetMachineId;
-    const model =
-      modelId(runtime, read("model")) ?? (useDefault ? defaults.model : null);
-    const thinkingLevel =
-      read("thinkingLevel") ??
-      (useDefault && model === defaults.model ? defaults.thinkingLevel : null);
-    if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
-      throw new Error("Unknown thinking level");
-    return bind(runtime, model, thinkingLevel);
+    const agent = await resolveExecutorSpec(
+      bindings,
+      input,
+      defaults,
+      targetMachineId,
+      defaultMachine === targetMachineId,
+    );
+    const latest = projects.get(project.id);
+    if (!latest || latest.archived)
+      throw new Error("Project changed. Retry the task.");
+    return { id: agent.id };
   };
+}
+
+export const bugReviewProperty = {
+  type: "object",
+  additionalProperties: false,
+  required: ["enabled"],
+  description:
+    "Optional read-only bug review after completion. Prefer one integrated review for a group of subtasks. Never inherited.",
+  properties: {
+    enabled: { type: "boolean", enum: [true] },
+    assignee: { type: "string" },
+    runtime: workerProperties.runtime,
+    model: workerProperties.model,
+    thinkingLevel: workerProperties.thinkingLevel,
+    max_rounds: { type: "integer", minimum: 1, maximum: 2 },
+  },
+};
+
+export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
+  if (raw === undefined) return;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    throw new Error("Invalid bug_review");
+  const input: Record<string, unknown> = Object.fromEntries(
+    Object.entries(raw),
+  );
+  if (
+    input.enabled !== true ||
+    Object.keys(input).some(
+      (k) =>
+        ![
+          "enabled",
+          "assignee",
+          "tier",
+          "runtime",
+          "model",
+          "thinkingLevel",
+          "maxRounds",
+          "max_rounds",
+        ].includes(k),
+    )
+  )
+    throw new Error(
+      "Expected bug_review with enabled: true and an optional executor",
+    );
+  const { assignee, tier, runtime, model, thinkingLevel } = input;
+  const maxRounds = input.maxRounds ?? input.max_rounds ?? 2;
+  if (maxRounds !== 1 && maxRounds !== 2)
+    throw new Error("Choose one or two review rounds");
+  const spec: TaskBugReviewSpec = { enabled: true, maxRounds };
+  if (assignee !== undefined) {
+    if (
+      typeof assignee !== "string" ||
+      !assignee.trim() ||
+      [tier, runtime, model, thinkingLevel].some((x) => x !== undefined)
+    )
+      throw new Error("Choose only one Bug Review executor");
+    spec.assignee = assignee.trim();
+  }
+  if (tier !== undefined)
+    throw new Error("No dispatch tiers are configured on this host");
+  if (
+    runtime !== undefined ||
+    model !== undefined ||
+    thinkingLevel !== undefined
+  ) {
+    if (typeof runtime !== "string" || !isAgentRuntime(runtime))
+      throw new Error("Choose a review runtime");
+    spec.runtime = runtime;
+    if (model !== undefined) {
+      if (
+        typeof model !== "string" ||
+        !model.trim() ||
+        (model.includes(":") && !model.startsWith(runtime + ":"))
+      )
+        throw new Error("Invalid review model");
+      spec.model = model.trim();
+    }
+    if (thinkingLevel !== undefined) {
+      if (typeof thinkingLevel !== "string" || !isThinkingLevel(thinkingLevel))
+        throw new Error("Invalid review thinking level");
+      spec.thinkingLevel = thinkingLevel;
+    }
+  }
+  return spec;
+}
+
+export interface ReviewAssignment {
+  spec: TaskBugReviewSpec;
+  agentId: string;
+  label: string;
+}
+export type ResolveReview = (
+  spec: TaskBugReviewSpec,
+  executor: string,
+  modelOverride?: string,
+) => Promise<ReviewAssignment>;
+
+/** Dispatch tiers supply already available, same-machine candidates. */
+export function heterogeneousCandidates<
+  T extends { runtime: string; model?: string | null },
+>(
+  usable: readonly T[],
+  main: { runtime: string; model?: string | null },
+): readonly T[] {
+  const runtimes = usable.filter((c) => c.runtime !== main.runtime);
+  if (runtimes.length) return runtimes;
+  const models = usable.filter((c) => c.model !== main.model);
+  return models.length ? models : usable;
+}
+
+export function reviewResolver(
+  bindings: Pick<RuntimeBindings, "resolve" | "has">,
+  agents: Agents,
+  primary: string,
+): ResolveReview {
+  return async (spec, executor, modelOverride) => {
+    const main = agents.require(resolveAssignee(executor, agents) ?? executor);
+    const target = main.machineId ?? primary;
+    const named = resolveAssignee(spec.assignee, agents);
+    if (named && bindings.has(named))
+      throw new Error("Choose a named agent or an explicit review runtime");
+    const reviewer = named
+      ? agents.require(named)
+      : await resolveExecutorSpec(
+          bindings,
+          { ...spec },
+          { ...main, model: modelOverride ?? main.model },
+          target,
+          true,
+        );
+    if (reviewer.systemRole || (reviewer.machineId ?? primary) !== target)
+      throw new Error("Choose an ordinary reviewer on the task's machine");
+    return {
+      spec: named ? { ...spec, assignee: named } : spec,
+      agentId: reviewer.id,
+      label: reviewer.name,
+    };
+  };
+}
+
+/** Shared launch defaults for a Worker and its optional Bug Review. */
+export async function resolveExecutorSpec(
+  bindings: Pick<RuntimeBindings, "resolve" | "has">,
+  input: Input,
+  defaults: Pick<AgentSnapshot, "runtime" | "model" | "thinkingLevel">,
+  targetMachineId: string,
+  sameMachine: boolean,
+) {
+  const read = (key: string) => {
+    const value = input[key];
+    if (value === undefined) return;
+    if (typeof value !== "string" || !value.trim())
+      throw new Error("Invalid " + key);
+    return value.trim();
+  };
+  const runtime = read("runtime") ?? defaults.runtime;
+  if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
+  const useDefault = runtime === defaults.runtime && sameMachine;
+  const raw = read("model");
+  const model = raw
+    ? raw.includes(":")
+      ? raw
+      : runtime + ":" + raw
+    : useDefault
+      ? defaults.model
+      : null;
+  const thinkingLevel =
+    read("thinkingLevel") ??
+    (useDefault && model === defaults.model ? defaults.thinkingLevel : null);
+  if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
+    throw new Error("Unknown thinking level");
+  return bindings.resolve({
+    runtime,
+    machineId: targetMachineId,
+    model,
+    thinkingLevel,
+  });
 }

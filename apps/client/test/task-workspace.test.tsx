@@ -1165,3 +1165,14 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
     await merged.dispose();
   }
 });
+
+test("Bug Review keeps findings and its own timeline collapsed until opened", async () => {
+  const app = await openAt("bug-review");
+  await app.waitFor("id:bug-review-badge");
+  expect(app.texts().join(" ")).not.toContain("Empty input crashes");
+  await app.press("id:bug-review-badge");
+  await app.waitFor("text:Empty input crashes");
+  await app.waitFor("text:Inspecting the parser");
+  await app.press("label:Skip Bug Review");
+  await app.waitUntil(() => sent(app).includes("tasks.skipBugReview"));
+});

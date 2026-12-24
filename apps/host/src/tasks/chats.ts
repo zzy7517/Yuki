@@ -124,6 +124,49 @@ export class TaskChats {
     });
   }
 
+  reviewChat(task: TaskRecord, agentId: string): string {
+    const project = task.projectId
+      ? this.projects.get(task.projectId)
+      : undefined;
+    if (!project) throw new Error("Review project is missing");
+    const directories = task.workspaces.flatMap(
+      (w) => this.projects.directory?.(w.directoryId) ?? [],
+    );
+    const chat = this.engine.conversations.draft(
+      {
+        name: "Bug Review #" + task.number,
+        agentIds: [agentId],
+        directoryIds: directories.map((d) => d.id),
+        ownContext: true,
+      },
+      {
+        taskId: task.id,
+        project,
+        directories,
+        agentOf: (id) => this.agents.get(id),
+      },
+    );
+    delete chat.taskId;
+    this.store.transaction(() => {
+      this.engine.conversations.insertDraft(chat, [agentId]);
+      this.store.run(
+        "UPDATE conversation SET bug_review_task_id=? WHERE id=?",
+        task.id,
+        chat.id,
+      );
+      this.store.run(
+        "UPDATE task_bug_review SET conversation_id=? WHERE task_id=?",
+        chat.id,
+        task.id,
+      );
+      this.engine.timeline.append({
+        ...taskRequest(task, chat.id),
+        data: { woke: [agentId] },
+      });
+    });
+    return chat.id;
+  }
+
   /** New-task images can finish uploading just after creation. Keep the initial
    * request in sync with the board, without scheduling a second turn. */
   updateRequest(task: TaskRecord) {
