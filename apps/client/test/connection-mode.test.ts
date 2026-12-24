@@ -5,7 +5,7 @@ import {
 } from "../src/pages/connection/local-host";
 import {
   connectionMode,
-  localFailureKind,
+  localHostFailure,
   shouldShowLoadingSkeleton,
 } from "../src/pages/connection/mode";
 import { scannerDocument } from "../src/pages/connection/scanner-document";
@@ -22,24 +22,27 @@ test("connectionMode selects desktop-local, mobile-pair, and remote by platform"
   expect(connectionMode({ os: "web", flatpak: false })).toBe("remote");
 });
 
-test("localFailureKind maps LocalHostError kinds and generic errors", () => {
-  expect(localFailureKind(new LocalHostError("checksum", "bad"))).toBe(
+test("localHostFailure maps LocalHostError kinds and generic errors", () => {
+  expect(localHostFailure(new LocalHostError("checksum", "bad")).kind).toBe(
     "checksum",
   );
-  expect(localFailureKind(new LocalHostError("offline", "net"))).toBe(
+  expect(localHostFailure(new LocalHostError("offline", "net")).kind).toBe(
     "offline",
   );
-  expect(localFailureKind(new LocalHostError("interrupted", "net"))).toBe(
+  expect(localHostFailure(new LocalHostError("interrupted", "net")).kind).toBe(
     "offline",
   );
-  expect(localFailureKind(new LocalHostError("start", "boom"))).toBe("local");
-  expect(localFailureKind(new Error("generic"))).toBe("local");
+  expect(localHostFailure(new LocalHostError("start", "boom")).kind).toBe(
+    "local",
+  );
+  expect(localHostFailure(new Error("generic")).kind).toBe("local");
 });
 
 test("local host details retain the bootstrap exception and native process code", () => {
   const detail =
     "supervisor.mjs: exit 1\nError [ERR_MODULE_NOT_FOUND]: missing host/src/store";
   expect(localHostDetail(new LocalHostError("start", detail))).toBe(detail);
+  expect(localHostDetail({ code: "EPERM" })).toBe("EPERM");
   expect(localHostDetail({ code: "EACCES", message: "yuki-bootstrap" })).toBe(
     "EACCES: yuki-bootstrap",
   );

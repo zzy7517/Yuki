@@ -1,5 +1,5 @@
 import type { ConnectionFailure } from "./diagnostics";
-import { LocalHostError } from "./local-host";
+import { localHostDetail, LocalHostError } from "./local-host";
 
 /**
  * How the client chooses its host:
@@ -23,14 +23,19 @@ export function connectionMode(options: {
   return "mobile-pair";
 }
 
-/** Map a local-host launch error to the user-facing failure kind. */
-export function localFailureKind(
-  cause: unknown,
-): Extract<ConnectionFailure, "local" | "offline" | "checksum"> {
+export interface LocalHostFailure {
+  kind: Extract<ConnectionFailure, "local" | "offline" | "checksum">;
+  detail: string;
+}
+
+/** Keep the failure category and the diagnostic from the same launch attempt. */
+export function localHostFailure(cause: unknown): LocalHostFailure {
   const kind = cause instanceof LocalHostError ? cause.kind : "start";
-  if (kind === "checksum") return "checksum";
-  if (kind === "offline" || kind === "interrupted") return "offline";
-  return "local";
+  const detail = localHostDetail(cause);
+  if (kind === "checksum") return { kind, detail };
+  if (kind === "offline" || kind === "interrupted")
+    return { kind: "offline", detail };
+  return { kind: "local", detail };
 }
 
 export interface LoadingSkeletonState {

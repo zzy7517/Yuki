@@ -1,5 +1,4 @@
 import type { Layout } from "./src/components";
-import type { ConnectionFailure } from "./src/pages/connection/diagnostics";
 import type { HostAddress } from "./src/services/host";
 import { parsePairingOffer } from "@yuki/relay-contract";
 import {
@@ -61,13 +60,11 @@ import {
 } from "./src/pages/chat/composer-draft";
 import { Connection, WorkspaceSkeleton } from "./src/pages/connection";
 import { SshPromptDialog } from "./src/pages/settings/ssh/ssh-prompt-dialog";
-import {
-  localHostDetail,
-  startLocalHost,
-} from "./src/pages/connection/local-host";
+import { startLocalHost } from "./src/pages/connection/local-host";
 import {
   connectionMode,
-  localFailureKind,
+  localHostFailure,
+  type LocalHostFailure,
   shouldShowLoadingSkeleton,
 } from "./src/pages/connection/mode";
 import { isFlatpak } from "./src/services/flatpak";
@@ -148,8 +145,7 @@ function App() {
   const openingWeb = signal(false);
   const startingLocal = signal(false);
   const resolvingOffer = signal(false);
-  const localStartFailure = signal<ConnectionFailure | undefined>(undefined);
-  const localStartError = signal("");
+  const localStartFailure = signal<LocalHostFailure | undefined>(undefined);
   const offerError = signal("");
   const loadingWorkspace = () =>
     shouldShowLoadingSkeleton({
@@ -176,7 +172,6 @@ function App() {
     const revision = ++localBootGeneration;
     host.start(null);
     localStartFailure.set(undefined);
-    localStartError.set("");
     startingLocal.set(true);
     void (async () => {
       let storedLocal: HostAddress | undefined;
@@ -204,8 +199,7 @@ function App() {
           host.start(storedLocal);
         } else {
           host.watchUpgrade(null);
-          localStartError.set(localHostDetail(cause));
-          localStartFailure.set(localFailureKind(cause));
+          localStartFailure.set(localHostFailure(cause));
         }
       } finally {
         if (revision === localBootGeneration) startingLocal.set(false);
@@ -277,7 +271,6 @@ function App() {
   function connectInApp(address: HostAddress) {
     offerError.set("");
     localStartFailure.set(undefined);
-    localStartError.set("");
     forcedConnect.set(false);
     host.start(address);
   }
@@ -434,7 +427,6 @@ function App() {
                                       resuming={startingLocal()}
                                       openingWeb={openingWeb()}
                                       localFailure={localStartFailure()}
-                                      localError={localStartError()}
                                       offerError={offerError()}
                                       onRetryLocal={
                                         localOnlyDesktop

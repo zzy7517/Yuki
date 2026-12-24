@@ -40,7 +40,6 @@ test("desktop local-only mode hides remote host selection and offers only local 
     locale: "en-US",
     platform: "macos",
     storage: {
-      localFailure: "local",
       localError: "The packaged Yuki host is missing.",
     },
   });
@@ -60,6 +59,8 @@ test("desktop local-only mode hides remote host selection and offers only local 
   await app.press("label:Retry");
   await app.waitFor("text:retries:1");
   expect(app.shows("text:retries:1")).toBe(true);
+  expect(app.shows("text:The packaged Yuki host is missing.")).toBe(false);
+  expect(app.enabled("label:Retry")).toBe(false);
 });
 
 test("desktop bootstrap diagnostics keep the module error and retry reachable on short windows", async () => {
@@ -72,7 +73,7 @@ test("desktop bootstrap diagnostics keep the module error and retry reachable on
     height: 440,
     locale: "en-US",
     platform: "macos",
-    storage: { localFailure: "local", localError: detail },
+    storage: { localError: detail },
   });
   await app.waitFor("text:Yuki couldn't start the host");
   expect(

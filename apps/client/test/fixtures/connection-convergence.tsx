@@ -1,7 +1,8 @@
 import { mount, signal, Storage, Text, View, windowSize } from "nsh";
 import { Screen } from "../../src/components/theme";
 import { Connection } from "../../src/pages/connection";
-import type { ConnectionFailure } from "../../src/pages/connection/diagnostics";
+import { localHostFailure } from "../../src/pages/connection/mode";
+import { LocalHostError } from "../../src/pages/connection/local-host";
 import { ReconnectingBanner } from "../../src/pages/connection/reconnecting-banner";
 import { createHost, Host, type HostAddress } from "../../src/services/host";
 
@@ -10,7 +11,6 @@ interface FixtureOptions {
   initial: HostAddress | null;
   paused: boolean;
   preFailed: boolean;
-  localFailure?: ConnectionFailure;
   localError?: string;
 }
 
@@ -32,6 +32,9 @@ function Fixture(props: FixtureOptions) {
         : "desktop";
   const connected = signal<HostAddress | null>(null);
   const retries = signal(0);
+  const failure = props.localError
+    ? localHostFailure(new LocalHostError("start", props.localError))
+    : undefined;
 
   return (
     <Host.Provider value={host}>
@@ -50,9 +53,8 @@ function Fixture(props: FixtureOptions) {
             <Connection
               initial={props.paused ? null : props.initial}
               layout={layout()}
-              resuming={false}
-              localFailure={props.localFailure}
-              localError={props.localError}
+              resuming={retries() > 0}
+              localFailure={retries() ? undefined : failure}
               onRetryLocal={() => retries.update((count) => count + 1)}
               onConnect={(address) => connected.set(address)}
             />
@@ -68,9 +70,8 @@ void Promise.all([
   Storage.getItem("initial"),
   Storage.getItem("paused"),
   Storage.getItem("preFailed"),
-  Storage.getItem("localFailure"),
   Storage.getItem("localError"),
-]).then(([view, rawInitial, paused, preFailed, localFailure, localError]) => {
+]).then(([view, rawInitial, paused, preFailed, localError]) => {
   const initial = rawInitial ? (JSON.parse(rawInitial) as HostAddress) : null;
   mount(() => (
     <Fixture
@@ -78,7 +79,6 @@ void Promise.all([
       initial={initial}
       paused={paused === "1"}
       preFailed={preFailed === "1"}
-      localFailure={(localFailure as ConnectionFailure | null) ?? undefined}
       localError={localError ?? undefined}
     />
   ));

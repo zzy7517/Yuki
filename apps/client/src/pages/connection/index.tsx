@@ -15,13 +15,13 @@ import { createRelayProfileFromOffer } from "../../services/relay-transport";
 import { ConnectionDialog, LostPhoneConnection } from "./connection-errors";
 import { diagnose } from "./diagnostics";
 import { HostFields } from "./host-fields";
+import { canStartHost, isDesktopPlatform, startLocalHost } from "./local-host";
 import {
-  canStartHost,
-  isDesktopPlatform,
-  localHostDetail,
-  startLocalHost,
-} from "./local-host";
-import { connectionMode, localFailureKind, type ConnectionMode } from "./mode";
+  connectionMode,
+  localHostFailure,
+  type LocalHostFailure,
+  type ConnectionMode,
+} from "./mode";
 import {
   PhoneConnectionForm,
   PhonePairingForm,
@@ -63,8 +63,7 @@ export function Connection(props: {
   openingWeb?: boolean;
   flatpak?: boolean;
   mode?: ConnectionMode;
-  localFailure?: ConnectionFailure;
-  localError?: string;
+  localFailure?: LocalHostFailure;
   offerError?: string;
   onRetryLocal?: () => void;
   onConnect: (address: HostAddress) => void;
@@ -104,9 +103,11 @@ export function Connection(props: {
   const desktop = () => props.layout === "desktop" || isDesktopPlatform;
   const tablet = () => !phone() && !desktop();
   const activeProblem = () =>
-    problem() ?? (localOnlyDesktop() ? props.localFailure : undefined);
+    problem() ?? (localOnlyDesktop() ? props.localFailure?.kind : undefined);
   const activeError = () =>
-    error() || (localOnlyDesktop() ? props.localError : props.offerError) || "";
+    error() ||
+    (localOnlyDesktop() ? props.localFailure?.detail : props.offerError) ||
+    "";
   const remoteFailure = () =>
     (mobilePair() || !desktop()) &&
     ["token", "address", "not-yuki"].includes(activeProblem() ?? "");
@@ -268,8 +269,9 @@ export function Connection(props: {
     try {
       begin({ ...(await startLocalHost()), local: true });
     } catch (cause) {
-      error.set(localHostDetail(cause));
-      problem.set(localFailureKind(cause));
+      const failed = localHostFailure(cause);
+      error.set(failed.detail);
+      problem.set(failed.kind);
     } finally {
       starting.set(false);
     }

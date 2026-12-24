@@ -60,7 +60,7 @@
 
 ## 桌面启动
 
-非 Flatpak 桌面端由 [App.bootLocalHost](../../apps/client/App.tsx) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或不可执行时仍尝试连接已运行的主机，无法连接则保留启动错误。
+非 Flatpak 桌面端由 [App.bootLocalHost](../../apps/client/App.tsx) 自动启动本机主机。[Mac 独立包](../mac-updates.md)的 [desktop-launch.mjs](../../apps/host/desktop-launch.mjs) 先检查本机服务，未就绪时才启动监督进程。失败时返回退出信息或超时原因，并保留标准错误开头的诊断信息。[startLocalHost](../../apps/client/src/pages/connection/local-host.ts) 在启动器缺失或进程权限不足时仍尝试连接已运行的主机，探测共用 3.5 秒时限。无法连接时保留原启动错误。
 
 [ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。验证见[启动链路](../../scripts/mac-desktop-host.test.mjs)和[连接界面](../../apps/client/test/connection-convergence.test.tsx)。
 

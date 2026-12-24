@@ -6,7 +6,7 @@ import {
   bootstrapExitKind,
   desktopHostLauncherCommand,
 } from "@yuki/client-contracts/host-launcher";
-import { appInfo, platform, signal } from "nsh";
+import { appInfo, platform } from "nsh";
 import { packagedHostBootstrap } from "../../../packaged-host-bootstrap";
 import { isFlatpak } from "../../services/flatpak";
 import { addressFrom } from "../../services/host";
@@ -17,9 +17,6 @@ export const isDesktopPlatform = ["macos", "linux", "windows"].includes(
   platform.os,
 );
 export const canStartHost = isDesktopPlatform && !isFlatpak;
-export const localProgress = signal<
-  { version?: string; received?: number; total?: number } | undefined
->(undefined);
 
 export class LocalHostError extends Error {
   constructor(
@@ -32,17 +29,16 @@ export class LocalHostError extends Error {
 
 /** Bootstrap and process errors belong in Details, before generic RPC mapping. */
 export function localHostDetail(cause: unknown): string {
-  if (
-    cause &&
-    typeof cause === "object" &&
-    "message" in cause &&
-    typeof cause.message === "string"
-  ) {
+  if (cause && typeof cause === "object") {
     const code =
       "code" in cause && typeof cause.code === "string" ? cause.code : "";
-    if (code && !cause.message.includes(code))
-      return `${code}: ${cause.message}`;
-    if (cause.message) return cause.message;
+    const message =
+      "message" in cause && typeof cause.message === "string"
+        ? cause.message.trim()
+        : "";
+    if (code && !message.includes(code))
+      return message ? `${code}: ${message}` : code;
+    return message || uiText("localHostCouldNotStart");
   }
   return problemDetail(cause) || uiText("localHostCouldNotStart");
 }
@@ -52,39 +48,33 @@ let pending: Promise<HostAddress> | undefined;
 const launchDeadlineMs = 40_000;
 const localOrigin = "http://127.0.0.1:8788";
 
-function missing(error: unknown): boolean {
+function launcherUnavailable(error: unknown): boolean {
+  if (error instanceof LocalHostError) return error.kind === "missing";
   return Boolean(
     error &&
       typeof error === "object" &&
       "code" in error &&
-      error.code === "ENOENT",
+      (error.code === "ENOENT" ||
+        error.code === "EACCES" ||
+        error.code === "EPERM"),
   );
 }
 
-function accessDenied(error: unknown): boolean {
-  return Boolean(
-    error &&
-      typeof error === "object" &&
-      "code" in error &&
-      (error.code === "EACCES" || error.code === "EPERM"),
-  );
-}
-
-function bootstrap(): DesktopHostCommand[] {
-  const version = appInfo().version ?? "0.1.0";
-  if (appInfo().development) return [];
+function bootstrap(): DesktopHostCommand | undefined {
+  const app = appInfo();
+  if (app.development) return undefined;
   const launcher = packagedHostBootstrap();
-  const command = launcher
-    ? desktopHostLauncherCommand(platform.os, launcher, version)
+  return launcher
+    ? desktopHostLauncherCommand(platform.os, launcher, app.version ?? "0.1.0")
     : undefined;
-  return command ? [command] : [];
 }
 
 async function runningLocalHost(): Promise<HostAddress | undefined> {
   try {
-    const up = await fetch(`${localOrigin}/up`);
+    const signal = AbortSignal.timeout(3500);
+    const up = await fetch(`${localOrigin}/up`, { signal });
     if (!up.ok) return undefined;
-    const version = await fetch(`${localOrigin}/version`);
+    const version = await fetch(`${localOrigin}/version`, { signal });
     if (!version.ok) return undefined;
     const body = (await version.json()) as { name?: string };
     if (body?.name !== "yuki") return undefined;
@@ -98,34 +88,25 @@ async function prepare(): Promise<HostAddress> {
   if (isFlatpak) {
     throw new LocalHostError("sandbox", uiText("localHostFlatpak"));
   }
-  let launchError: unknown;
-  for (const launch of bootstrap()) {
-    const result = await spawnHost(launch).catch((cause: unknown) => {
-      if (
-        missing(cause) ||
-        accessDenied(cause) ||
-        (cause instanceof LocalHostError && cause.kind === "missing")
-      ) {
-        launchError = cause;
-        return undefined;
-      }
-      throw cause;
-    });
-    if (result) return result;
+  const launch = bootstrap();
+  let unavailable: unknown;
+  if (launch) {
+    try {
+      return await spawnHost(launch);
+    } catch (cause) {
+      if (!launcherUnavailable(cause)) throw cause;
+      unavailable = cause;
+    }
   }
   const running = await runningLocalHost();
   if (running) return running;
-  if (launchError) throw launchError;
-  throw new Error(uiText("localHostInstallFirst"));
+  throw unavailable ?? new Error(uiText("localHostInstallFirst"));
 }
 
 interface HostLine {
   phase?: "download" | "start";
   failure?: string;
   detail?: string;
-  version?: string;
-  total?: number;
-  received?: number;
   address?: string;
   token?: string;
   host?: string;
@@ -142,7 +123,6 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
     function setDeadline(ms: number) {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        localProgress.set(undefined);
         reject(
           new Error(
             [uiText("localHostStartTimeout"), detail.trim()]
@@ -155,7 +135,6 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
     }
     function ready(address: HostAddress) {
       clearTimeout(timer);
-      localProgress.set(undefined);
       resolve(address);
     }
     setDeadline(launchDeadlineMs);
@@ -170,18 +149,17 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
         return;
       }
       if (frame?.phase === "download") {
-        localProgress.set(frame);
         setDeadline(100_000);
       } else if (frame?.phase === "start") {
-        localProgress.set(undefined);
         setDeadline(launchDeadlineMs);
       } else if (frame?.failure) {
         clearTimeout(timer);
-        localProgress.set(undefined);
         reject(
           new LocalHostError(
             frame.failure,
-            frame.detail ?? uiText("localHostCouldNotStart"),
+            (typeof frame.detail === "string" && frame.detail.trim()) ||
+              detail.trim() ||
+              uiText("localHostCouldNotStart"),
           ),
         );
       } else if (frame?.address) {
@@ -196,7 +174,6 @@ function spawnHost(launch: DesktopHostCommand): Promise<HostAddress> {
     });
     owned.on("exit", (result) => {
       clearTimeout(timer);
-      localProgress.set(undefined);
       reject(
         new LocalHostError(
           bootstrapExitKind(platform.os, result.code),
