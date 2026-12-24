@@ -47,6 +47,7 @@ import {
   effect,
   reduceMotion,
   signal,
+  untracked,
   View,
 } from "nsh";
 import {
@@ -867,12 +868,20 @@ function TurnSegment(props: {
     processSummary(props.steps(), { live: false }),
   );
   const failures = computed(() => processFailureCount(props.steps()));
+  const isOpen = computed(() => props.open());
   effect(() => {
-    if (props.open() && props.detail.deferred()) void props.detail.load();
+    // Load deferred process once when this segment opens (including when mounted already open
+    // after a live-to-settled transition) without tracking detail.state, so a stale or failed
+    // response settles to Retry instead of looping.
+    if (isOpen()) {
+      untracked(() => {
+        if (props.detail.deferred()) void props.detail.load();
+      });
+    }
   });
   return (
     <Disclosure.Root
-      open={props.open}
+      open={isOpen}
       onOpenChange={(open) => {
         props.onOpenChange(open);
         if (open) void props.detail.load();
