@@ -105,6 +105,16 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 主机核对原执行者后，在同一事务里更换任务指派和执行聊天成员。切换本身不启动任务。重试最后一条失败回复时，调度器把原请求交给新执行者，沿用任务工作目录。后续消息在新执行者自己的会话里处理，换人后的首次续聊通过 [聊天交接](../../apps/host/src/conversations/handoff.ts) 附上有限的历史。旧消息保留原作者，项目的运行配置和智能体设置不变。
 
+## 全局任务总览
+
+[任务页](../../apps/client/src/pages/tasks/tasks.tsx)沿用 `tasks.list` 和 `tasks.archived`，按项目、执行者、父任务限定范围。[overviewOf](../../apps/client/src/pages/tasks/overview-model.ts) 按任务 ID 去重，未归档记录优先。默认列出未归档任务，包括已取消项。输入搜索词时也检索范围内的归档记录。各视图共用 `taskMatcher`，空格分隔的词需全部命中，单独的 `#数字` 只匹配任务本身的编号。
+
+[需求与运行分类](../../apps/client/src/pages/chat/leader-tasks-model.ts)沿用 `classifyLeaderTask`。待回复取自主机 `nextAction`、收件箱问题或执行会话的待答交互。可验收、前置取消待决定和运行失败也排入待我处理。只有启动或运行中的执行任务算运行中。其他未结束项在等待中，已归档项不计入这些队列。
+
+[BoardTaskView.completedAt](../../packages/client-contracts/src/tasks.ts) 仅在当前状态为 `done` 且有状态记录时提供。[SELECT_TASK](../../apps/host/src/tasks/store.ts) 按写入顺序取最近一条状态记录的时间，[viewOf](../../apps/host/src/tasks/board.ts) 随原列表下发。按客户端本地自然日计数，归档保留，评论不改写，重开移出，再完成按新时间计一次。旧主机缺失时间时不从更新时间推断。仅有时间未知的完成记录时显示未知，有当日记录时只计可证实的数量。
+
+验证见[主机看板](../../apps/host/test/tasks.test.ts)、[检索和日期边界](../../apps/client/test/task-overview-model.test.ts)、[总览交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
+
 ## Priority 与 Next Action 解耦及可选 Triage 插件
 
 核心任务契约（[tasks.ts](../../packages/client-contracts/src/tasks.ts)、[inbox.ts](../../packages/client-contracts/src/inbox.ts)）将「Priority（人工置顶 `pinned` 与下游阻塞任务数 `downstreamBlockCount`）」与「Next Action（`deriveTaskNextAction` 派生的 `answer_question` / `unblock` / `review` / `fix_failure` / `in_progress` / `queued` / `backlog` / `done`）」清晰解耦，分别由 [TaskBoard](../../apps/host/src/tasks/board.ts) 与 [Tasks](../../apps/host/src/tasks/index.ts) 投影至看板与收件箱，并通过 [TaskTriageBadges](../../apps/client/src/pages/tasks/priority-badge.tsx) 展示。

@@ -184,6 +184,7 @@ interface TaskRow extends Row {
   archived_at: number | null;
   archived_by: string | null;
   comments: number;
+  completed_at: number | null;
   last_activity_at: number | null;
 }
 
@@ -378,6 +379,7 @@ const recordOf = (
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   pinned: row.pinned === 1,
+  ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
   lastActivityAt: row.last_activity_at ?? row.created_at,
   archivedAt: row.archived_at,
   archivedBy: row.archived_by,
@@ -439,6 +441,11 @@ const SELECT_TASK = `
                AND c.deleted_at IS NULL AND c.task_id <> t.id
                AND NOT EXISTS (SELECT 1 FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'parent'))
          END AS origin_task_id,
+         -- Same insertion order as lastStatusEntry, using task_activity_task (task_id, kind).
+         CASE WHEN t.status = 'done' THEN
+           (SELECT a.created_at FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'status'
+             ORDER BY a.rowid DESC LIMIT 1)
+         END AS completed_at,
          (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
          (SELECT r.id FROM task_run r

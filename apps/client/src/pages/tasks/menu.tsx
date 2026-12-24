@@ -10,6 +10,7 @@ import {
   MenuRow,
   MenuRule,
   touchRow,
+  touchSlop,
   touchScreen,
 } from "../../components/menu";
 import { control, icon, radius, space, weight } from "../../components/tokens";
@@ -196,6 +197,7 @@ export function FilterTrigger(props: {
   return (
     <View
       accessibilityLabel={props.label}
+      hitSlop={touchSlop(control.sm)}
       hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
       expandedStyle={{ backgroundColor: c().selected }}
       style={{

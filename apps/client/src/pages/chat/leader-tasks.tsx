@@ -5,10 +5,7 @@ import { colors, Label, row } from "../../components";
 import { canHover } from "../../components/menu";
 import { hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
-import {
-  LinearStatusIcon,
-  type LinearStatusKind,
-} from "../../components/status-dot";
+import { LinearStatusIcon } from "../../components/status-dot";
 import {
   border,
   control,
@@ -30,7 +27,7 @@ import {
   formatLeaderTaskTime,
   type LeaderTaskGroup,
   type LeaderTaskPartitions,
-  type LeaderTaskStateKind,
+  linearKindOf,
   partitionLeaderTasks,
 } from "./leader-tasks-model";
 
@@ -41,38 +38,6 @@ interface MicroAction {
   danger: boolean;
   busy: boolean;
   run: () => void;
-}
-
-function linearKindOf(kind: LeaderTaskStateKind): LinearStatusKind {
-  switch (kind) {
-    case "running":
-    case "starting":
-      return "running";
-    case "review":
-    case "review_parent":
-      return "review";
-    case "question":
-      return "question";
-    case "failed":
-    case "blocked_decision":
-      return "failed";
-    case "blocked":
-      return "blocked";
-    case "queued":
-    case "waiting":
-    case "backlog":
-      return "queued";
-    case "paused":
-      return "paused";
-    case "stopped":
-      return "stopped";
-    case "todo":
-      return "todo";
-    case "done":
-      return "done";
-    case "cancelled":
-      return "cancelled";
-  }
 }
 
 function GroupSection(props: {

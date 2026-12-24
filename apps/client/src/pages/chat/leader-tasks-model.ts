@@ -4,6 +4,7 @@ import type {
   InteractionView,
 } from "@yuki/client-contracts";
 import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
+import type { LinearStatusKind } from "../../components/status-dot";
 import { uiText } from "../../i18n";
 import { isWaiting } from "../tasks/facts";
 import { statusName, taskNeedsAttention } from "../tasks/status";
@@ -38,6 +39,38 @@ export type LeaderTaskTone =
   | "warningInk"
   | "red"
   | "green";
+
+export function linearKindOf(kind: LeaderTaskStateKind): LinearStatusKind {
+  switch (kind) {
+    case "running":
+    case "starting":
+      return "running";
+    case "review":
+    case "review_parent":
+      return "review";
+    case "question":
+      return "question";
+    case "failed":
+    case "blocked_decision":
+      return "failed";
+    case "blocked":
+      return "blocked";
+    case "queued":
+    case "waiting":
+    case "backlog":
+      return "queued";
+    case "paused":
+      return "paused";
+    case "stopped":
+      return "stopped";
+    case "todo":
+      return "todo";
+    case "done":
+      return "done";
+    case "cancelled":
+      return "cancelled";
+  }
+}
 
 export interface ClassifiedLeaderTask {
   task: BoardTaskView;
@@ -120,7 +153,8 @@ function hasPendingQuestion(
   task: BoardTaskView,
   questions: LeaderTaskQuestionIndex,
 ): boolean {
-  if (questions.taskIds.has(task.id)) return true;
+  if (task.nextAction === "answer_question" || questions.taskIds.has(task.id))
+    return true;
   const liveSession = task.usage?.liveSessionId;
   return Boolean(liveSession && questions.sessionIds.has(liveSession));
 }

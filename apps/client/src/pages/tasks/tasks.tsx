@@ -20,7 +20,6 @@ import {
   Icon,
   Label,
   row,
-  textFaces,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
@@ -34,7 +33,6 @@ import { taskDropZones } from "./drag";
 import { PhoneTaskList, TabletTaskList } from "./list";
 import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
 import { Segmented } from "../../ui/tabs";
-import { StatusDot } from "../../components/status-dot";
 import { TaskListSkeleton } from "./skeleton";
 import { PluginActionSlot } from "../../plugins";
 import { TaskGlyph } from "./status";
@@ -42,10 +40,8 @@ import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
 import { TaskWorkspaceBoard } from "./workspace-board";
 import { TaskWorkspaceList } from "./workspace-list";
-import {
-  PhoneSectorStrip,
-  TaskWorkspaceAstrolabe,
-} from "./workspace-astrolabe";
+import { TaskWorkspaceOverview } from "./workspace-overview";
+import { type OverviewFilter, taskMatcher } from "./overview-model";
 
 const taskViews = {
   Overview: "overviewView",
@@ -78,7 +74,6 @@ export function Tasks(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const type = textFaces();
   follow(() => "tasks");
   const canCreate = () => props.canCreate !== false;
   const foldedColumns = signal<BoardTaskStatus[]>([]);
@@ -108,10 +103,15 @@ export function Tasks(props: {
   );
   const shownView = (): keyof typeof taskViews =>
     !hasOverview() && view() === "Overview" ? "Board" : view();
+  const overview = () =>
+    hasOverview() && !archive() && (phone() || shownView() === "Overview");
   const listGrouping = signal<"Part of" | "Status">("Part of");
   const foldedParents = signal<string[]>([]);
   const query = signal("");
   const archive = signal(false);
+  const archiveQuery = signal("");
+  // A tablet swaps out the overview while a task is open. Keep its selection here.
+  const overviewFilter = signal<OverviewFilter>("all");
   const executor = signal("");
   const filterOpen = signal(false);
   const expanded = signal<string[]>([]);
@@ -126,30 +126,39 @@ export function Tasks(props: {
    * host does not say the project of (a host older than this field) is nowhere's.
    */
   const own = () => props.projectId;
-  const inProject = (task: BoardTaskView) =>
-    !own() || projectsOf(task).includes(own()!);
+  const inProject = (task: BoardTaskView) => {
+    const id = own();
+    return !id || projectsOf(task).includes(id);
+  };
   /** The Project filter's choice, on the board; the page's own project is not offered there. */
   const inFilter = (task: BoardTaskView) =>
     !project() || projectsOf(task).includes(project());
-  const shown = () =>
-    (archive()
-      ? host.list<BoardTaskView>("tasks", "archived")
-      : host.tasks()
-    ).filter(inProject);
+  // Keep the archive by section identity. Unrelated streaming updates must not re-index it.
+  const archived = computed(() => host.section("tasks", "archived"));
+  const archivedProjects = computed(
+    () => new Set((archived() ?? []).flatMap(projectsOf)),
+  );
+  const shown = computed(() =>
+    (archive() ? (archived() ?? []) : host.tasks()).filter(inProject),
+  );
   const parents = () => shown().filter((entry) => entry.subtasks?.total);
-  const archivedCount = () =>
-    host.list<BoardTaskView>("tasks", "archived").filter(inProject).length;
+  const archivedCount = computed(
+    () => (archived() ?? []).filter(inProject).length,
+  );
   /** The projects with a task on the board, for the Project filter; the one chosen stays in it
    * when its last task leaves the board, so the filter still says which is chosen. */
-  const projectsWithTasks = () => {
+  const projectsWithTasks = computed(() => {
     // Every project a task works in, in any position: a task of several is under each of them.
     const ids = new Set(shown().flatMap(projectsOf));
+    if (overview()) {
+      for (const id of archivedProjects()) ids.add(id);
+    }
     if (project()) ids.add(project());
     return host
       .projects()
       .filter((entry) => entry.kind === "project" && ids.has(entry.id))
       .sort((a, b) => a.name.localeCompare(b.name));
-  };
+  });
   /** The agents that execute a task on the board, and the one picked, once each. */
   const executors = () => {
     const ids = shown().map(executorOf);
@@ -159,17 +168,25 @@ export function Tasks(props: {
       return agent ? [agent] : [];
     });
   };
-  // Read by every row, card and plan below: filtered once per change, not on each read.
-  const filtered = computed(() => {
-    const words = query().trim().toLowerCase();
-    return shown().filter(
-      (task) =>
-        (!executor() || executorOf(task) === executor()) &&
-        (!part() || task.parentId === part() || task.id === part()) &&
-        inFilter(task) &&
-        `${task.title} #${task.number}`.toLowerCase().includes(words),
-    );
-  });
+  const inScope = (task: BoardTaskView) =>
+    (!executor() || executorOf(task) === executor()) &&
+    (!part() || task.parentId === part() || task.id === part()) &&
+    inFilter(task);
+  const projectNames = computed(
+    () =>
+      new Map([
+        ...host.deletedProjects().map((p) => [p.id, p.name] as const),
+        ...host.projects().map((p) => [p.id, p.name] as const),
+      ]),
+  );
+  const scopedArchive = computed(() => (archived() ?? []).filter(inScope));
+  const scoped = computed(() => shown().filter(inScope));
+  const filtered = computed(() =>
+    scoped().filter(taskMatcher(query(), projectNames())),
+  );
+  const archivedMatches = computed(() =>
+    shown().filter(taskMatcher(archiveQuery(), projectNames())),
+  );
   const groupByParent = () =>
     shownView() === "List" &&
     !archive() &&
@@ -214,7 +231,7 @@ export function Tasks(props: {
         parents().find((entry) => entry.id === part())?.title ??
         (part() || uiText("allItems")),
     });
-  const activeFilters = () => {
+  const activeFilters = computed(() => {
     const items: ActiveFilter[] = [];
     if (project())
       items.push({
@@ -236,7 +253,7 @@ export function Tasks(props: {
         remove: () => part.set(""),
       });
     return items;
-  };
+  });
   /** The Project filter's rows: the same off a phone, where its trigger is a folder to press. */
   const ProjectItems = () => (
     <>
@@ -257,6 +274,83 @@ export function Tasks(props: {
           />
         )}
       </Each>
+    </>
+  );
+  const Filters = () => (
+    <>
+      <ExecutorMenu
+        tablet={tablet()}
+        open={filterOpen()}
+        onOpenChange={filterOpen.set}
+        executors={executors()}
+        value={executor()}
+        onChange={executor.set}
+        trigger={
+          <FilterTrigger
+            tablet={tablet()}
+            active={filterOpen()}
+            label={
+              overview()
+                ? uiText("executor")
+                : (host.agentDisplay(executor())?.name ?? uiText("executor"))
+            }
+          />
+        }
+      />
+      <If when={!own()}>
+        <TaskMenu
+          width={menuWidth.project}
+          caption={uiText("filterProject")}
+          open={projectOpen()}
+          onOpenChange={projectOpen.set}
+          empty={
+            projectsWithTasks().length ? undefined : uiText("noProjectTasksYet")
+          }
+          trigger={
+            <FilterTrigger
+              tablet={tablet()}
+              active={projectOpen()}
+              label={overview() ? uiText("filterProject") : projectLabel()}
+            />
+          }
+        >
+          <ProjectItems />
+        </TaskMenu>
+      </If>
+      <TaskMenu
+        width={menuWidth.partOf}
+        caption={uiText("partOfCaption")}
+        open={partOpen()}
+        onOpenChange={partOpen.set}
+        empty={parents().length ? undefined : uiText("noParentTasksYet")}
+        trigger={
+          <FilterTrigger
+            tablet={tablet()}
+            active={partOpen()}
+            label={overview() ? uiText("partOfCaption") : partLabel()}
+          />
+        }
+      >
+        <TaskMenuItem
+          label={uiText("allItems")}
+          checked={!part()}
+          onSelect={() => part.set("")}
+        />
+        <If when={parents().length}>
+          <TaskMenuRule />
+        </If>
+        <Each of={parents()} key={(task) => task.id}>
+          {(entry) => (
+            <TaskMenuItem
+              label={entry().title}
+              suffix={`#${entry().number}`}
+              leading={<TaskGlyph status={entry().status} size={icon.sm} />}
+              checked={part() === entry().id}
+              onSelect={() => part.set(entry().id)}
+            />
+          )}
+        </Each>
+      </TaskMenu>
     </>
   );
   return (
@@ -370,7 +464,10 @@ export function Tasks(props: {
             />
           </If>
           <If when={!phone()}>
-            <If when={!archive()} else={<View style={{ flex: 1 }} />}>
+            <If
+              when={!archive() && !overview()}
+              else={<View style={{ flex: 1 }} />}
+            >
               <SearchField
                 label={uiText("searchTasks")}
                 placeholder={uiText("search")}
@@ -390,85 +487,8 @@ export function Tasks(props: {
               />
             </If>
             <View style={{ ...row, gap: tablet() ? space[12] : space[8] }}>
-              <If when={!archive()}>
-                <ExecutorMenu
-                  tablet={tablet()}
-                  open={filterOpen()}
-                  onOpenChange={filterOpen.set}
-                  executors={executors()}
-                  value={executor()}
-                  onChange={executor.set}
-                  trigger={
-                    <FilterTrigger
-                      tablet={tablet()}
-                      active={filterOpen()}
-                      label={
-                        host.agentDisplay(executor())?.name ??
-                        uiText("executor")
-                      }
-                    />
-                  }
-                />
-                <If when={!own()}>
-                  <TaskMenu
-                    width={menuWidth.project}
-                    caption={uiText("filterProject")}
-                    open={projectOpen()}
-                    onOpenChange={projectOpen.set}
-                    empty={
-                      projectsWithTasks().length
-                        ? undefined
-                        : uiText("noProjectTasksYet")
-                    }
-                    trigger={
-                      <FilterTrigger
-                        tablet={tablet()}
-                        active={projectOpen()}
-                        label={projectLabel()}
-                      />
-                    }
-                  >
-                    <ProjectItems />
-                  </TaskMenu>
-                </If>
-                <TaskMenu
-                  width={menuWidth.partOf}
-                  caption={uiText("partOfCaption")}
-                  open={partOpen()}
-                  onOpenChange={partOpen.set}
-                  empty={
-                    parents().length ? undefined : uiText("noParentTasksYet")
-                  }
-                  trigger={
-                    <FilterTrigger
-                      tablet={tablet()}
-                      active={partOpen()}
-                      label={partLabel()}
-                    />
-                  }
-                >
-                  <TaskMenuItem
-                    label={uiText("allItems")}
-                    checked={!part()}
-                    onSelect={() => part.set("")}
-                  />
-                  <If when={parents().length}>
-                    <TaskMenuRule />
-                  </If>
-                  <Each of={parents()} key={(task) => task.id}>
-                    {(entry) => (
-                      <TaskMenuItem
-                        label={entry().title}
-                        suffix={`#${entry().number}`}
-                        leading={
-                          <TaskGlyph status={entry().status} size={icon.sm} />
-                        }
-                        checked={part() === entry().id}
-                        onSelect={() => part.set(entry().id)}
-                      />
-                    )}
-                  </Each>
-                </TaskMenu>
+              <If when={!archive() && !overview()}>
+                <Filters />
               </If>
               <ArchiveToggle
                 tablet={tablet()}
@@ -477,7 +497,7 @@ export function Tasks(props: {
                 })}
                 selected={archive()}
                 onPress={() => {
-                  query.set("");
+                  archiveQuery.set("");
                   archive.set(!archive());
                 }}
               />
@@ -551,7 +571,7 @@ export function Tasks(props: {
         </Header>
       </If>
       {props.unread?.()}
-      <If when={!archive() && filtered().length > 0}>
+      <If when={!archive() && !overview() && filtered().length > 0}>
         <FilterBar
           items={activeFilters()}
           clear={clearFilters}
@@ -561,98 +581,86 @@ export function Tasks(props: {
       <If
         when={archive() && !phone() && !props.condensed}
         else={
-          <>
-            <If
-              when={filtered().length && load.status() === "ready"}
-              else={
-                <EmptyState
-                  size="page"
-                  width="wide"
-                  status={load.shown()}
-                  loading={<TaskListSkeleton label={uiText("loadingTasks")} />}
-                  error={{
-                    title: uiText("tasksDidNotLoad"),
-                    description: load.why(),
-                    retry: load.retry,
-                    retrying: load.retrying(),
-                  }}
-                  empty={
-                    shown().length
-                      ? {
-                          title: query().trim()
-                            ? uiText("noTasksMatchQuery", {
-                                query: query().trim(),
-                              })
-                            : uiText("noTasksMatchTheFilters"),
-                          actions: noMatchActions(),
-                        }
-                      : {
-                          title: uiText("noTasksYet"),
-                          // On a project's page the task needs no conversation: the project
-                          // is where it works. Where none can be started, that is said.
-                          description: uiText(
-                            !canCreate()
-                              ? "projectRemoteNoTasks"
-                              : own()
-                                ? "noTasksYetInProjectDescription"
-                                : "noTasksYetDescription",
-                          ),
-                          actions: canCreate()
-                            ? [
-                                {
-                                  label: uiText("newTask"),
-                                  icon: "plus",
-                                  onPress: props.onCreate,
-                                },
-                              ]
-                            : undefined,
-                        }
-                  }
-                  announce={shown().length > 0}
-                />
-              }
-            >
-              <If
-                when={!phone() && !props.condensed}
-                else={
-                  <If
-                    when={props.condensed}
-                    else={
-                      <View style={grow}>
-                        <If
-                          when={
-                            !own() &&
-                            !archive() &&
-                            projectsWithTasks().length > 0
-                          }
-                        >
-                          <PhoneSectorStrip
-                            projects={projectsWithTasks()}
-                            tasks={shown()}
-                            selectedProject={project()}
-                            onSelectProject={(id) =>
-                              project.set(project() === id ? "" : id)
+          <If
+            when={
+              overview() &&
+              load.status() === "ready" &&
+              (shown().length || archivedCount())
+            }
+            else={
+              <>
+                <If
+                  when={filtered().length && load.status() === "ready"}
+                  else={
+                    <EmptyState
+                      size="page"
+                      width="wide"
+                      status={load.shown()}
+                      loading={
+                        <TaskListSkeleton label={uiText("loadingTasks")} />
+                      }
+                      error={{
+                        title: uiText("tasksDidNotLoad"),
+                        description: load.why(),
+                        retry: load.retry,
+                        retrying: load.retrying(),
+                      }}
+                      empty={
+                        shown().length
+                          ? {
+                              title: query().trim()
+                                ? uiText("noTasksMatchQuery", {
+                                    query: query().trim(),
+                                  })
+                                : uiText("noTasksMatchTheFilters"),
+                              actions: noMatchActions(),
                             }
+                          : {
+                              title: uiText("noTasksYet"),
+                              // On a project's page the task needs no conversation: the project
+                              // is where it works. Where none can be started, that is said.
+                              description: uiText(
+                                !canCreate()
+                                  ? "projectRemoteNoTasks"
+                                  : own()
+                                    ? "noTasksYetInProjectDescription"
+                                    : "noTasksYetDescription",
+                              ),
+                              actions: canCreate()
+                                ? [
+                                    {
+                                      label: uiText("newTask"),
+                                      icon: "plus",
+                                      onPress: props.onCreate,
+                                    },
+                                  ]
+                                : undefined,
+                            }
+                      }
+                      announce={shown().length > 0}
+                    />
+                  }
+                >
+                  <If
+                    when={!phone() && !props.condensed}
+                    else={
+                      <If
+                        when={props.condensed}
+                        else={
+                          <PhoneTaskList
+                            tasks={filtered()}
+                            onOpen={props.onOpen}
                           />
-                        </If>
-                        <PhoneTaskList
+                        }
+                      >
+                        <TabletTaskList
                           tasks={filtered()}
+                          selected={props.selected}
                           onOpen={props.onOpen}
                         />
-                      </View>
+                      </If>
                     }
                   >
-                    <TabletTaskList
-                      tasks={filtered()}
-                      selected={props.selected}
-                      onOpen={props.onOpen}
-                    />
-                  </If>
-                }
-              >
-                <If
-                  when={shownView() === "Overview" && !archive()}
-                  else={
                     <If
                       when={shownView() === "Board" && !archive()}
                       else={
@@ -685,21 +693,26 @@ export function Tasks(props: {
                         onOpen={props.onOpen}
                       />
                     </If>
-                  }
-                >
-                  <TaskWorkspaceAstrolabe
-                    hidden={props.hidden}
-                    layout={props.layout}
-                    items={filtered()}
-                    selected={props.selected}
-                    canCreate={canCreate()}
-                    onOpen={props.onOpen}
-                    onCreate={props.onCreate}
-                  />
+                  </If>
                 </If>
-              </If>
-            </If>
-          </>
+              </>
+            }
+          >
+            <TaskWorkspaceOverview
+              filter={overviewFilter}
+              items={scoped()}
+              archived={scopedArchive()}
+              names={projectNames()}
+              query={query()}
+              onQuery={query.set}
+              layout={props.layout}
+              filters={() => <Filters />}
+              activeFilters={activeFilters()}
+              clearFilters={clearFilters}
+              onOpen={props.onOpen}
+              onCreate={canCreate() ? props.onCreate : undefined}
+            />
+          </If>
         }
       >
         {/* None of the board's filters applies here: their triggers are not drawn in this view, and
@@ -708,18 +721,16 @@ export function Tasks(props: {
           load={load}
           tablet={tablet()}
           count={archivedCount()}
-          items={shown().filter((task) =>
-            `${task.title} #${task.number}`
-              .toLowerCase()
-              .includes(query().trim().toLowerCase()),
+          items={archivedMatches()}
+          query={archiveQuery()}
+          onQuery={archiveQuery.set}
+          backLabel={uiText(
+            shownView() === "Overview" ? "overviewBack" : "backToBoard",
           )}
-          query={query()}
-          onQuery={query.set}
           expanded={expanded()}
           foldedParents={foldedParents}
           onFoldStatus={collapse}
           onBack={() => {
-            query.set("");
             archive.set(false);
           }}
           onOpen={props.onOpen}
@@ -826,11 +837,11 @@ function ArchivedTasks(props: {
   foldedParents: Signal<string[]>;
   onQuery: (value: string) => void;
   onFoldStatus: (status: string) => void;
+  backLabel: string;
   onBack: () => void;
   onOpen: (id: string) => void;
 }) {
   const c = colors();
-  const type = textFaces();
   return (
     <View
       style={{
@@ -854,7 +865,7 @@ function ArchivedTasks(props: {
         </View>
         <View
           role="button"
-          accessibilityLabel={uiText("backToBoard")}
+          accessibilityLabel={props.backLabel}
           onPress={props.onBack}
           hoverStyle={{ backgroundColor: c().selected }}
           style={{
@@ -866,12 +877,12 @@ function ArchivedTasks(props: {
           }}
         >
           <Icon name="arrowLeft" size={icon.sm} />
-          <Label variant="small">{uiText("backToBoard")}</Label>
+          <Label variant="small">{props.backLabel}</Label>
         </View>
       </View>
       <SearchField
         label={uiText("searchTitleOrNumber")}
-        placeholder={uiText("searchTitleOrNumber")}
+        placeholder={uiText("overviewSearch")}
         clearLabel={uiText("clearSearch")}
         value={props.query}
         compact
