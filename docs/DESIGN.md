@@ -569,6 +569,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 17. 决定记录
 
+**2026-12-25 · 快捷键的按键只写一次，提示由 `keymap.label` 给出。** 对照 11 个同类工具的快捷键体系做的一版收敛，没有加新的快捷键，也没有做改键的界面。`mod+k`、`mod+s`、`mod+enter` 写进 `ui/behaviors/shortcuts.ts`，绑定和提示读同一个名字；`Button` 的 `shortcut` 收按键名；文案里的按键改成 `{{key}}`。修掉的：发送按钮的提示自己拼修饰键，只看 `platform.os`，在 Mac 的浏览器里显示 `Ctrl+⏎`，实际要按 `⌘`。随之变化的写法：Mac 上回车是 `↩`，和 `⌘↩` 一致；Windows、Linux 上是 `Enter`、`Ctrl+Enter`。Esc 和方向键不变。命令面板、可搜索的下拉、分支选择三处相同的方向键绑定合成 `bindListKeys`。侧栏搜索按钮的提示写上打开它的键；工作区编辑器的保存按钮和技能编辑器一样写出保存的键。新增 `key-label` 检查（§12、§15）。各家的对照和没有做的事见[快捷键调研](shortcuts-research.md)。**待用户确认**。
+
 **2026-12-24 · 设置目录固定五组，查看范围与编辑目标分开（#377）。** 目录和面包屑按「智能体与工具、工作流、连接、此设备、用量与维护」排列。机器选择放在相关页内，单机直接进入，多机默认汇总查看，写入前选定具体机器。全局价格和工作区清理明确标注影响范围。见[主机能力和设置作用域](subsystems/client-capabilities.md)。
 
 **2026-12-24 · 任务页移除看板与计划视图，只保留总览与列表（#374）。** 删除[任务页](../apps/client/src/pages/tasks/tasks.tsx)的看板（`workspace-board.tsx`、`board-card.tsx`）、计划图（`plan.tsx`）与拖拽辅助（`drag.tsx`）及其专属文案、`SubtreeGlyph`、`motion.lift` 与 `standaloneDependencyChains`。全局任务页在桌面和平板仅保留「总览 / 列表」切换及已归档视图，单项目页直接展示任务列表并隐藏多余的分段切换器。核心任务管理、定时任务、项目页、聊天内智能体原生 `InlinePlan`、后端 `TaskBoard` 契约与 SQLite 表结构均保持不变。
