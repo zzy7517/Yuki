@@ -7,15 +7,11 @@ note: |
   in a browser on one, Ctrl elsewhere; Enter is ↩ there and Enter elsewhere. A string with a key
   written by hand (⌘, ⌃, ⌥, ⇧, ⏎, ↩, ⎋, `Ctrl+`) can name the key that does not work where the
   app runs. Give a button the keystroke (`shortcut={shortcuts.save}`), or put `{{key}}` in the
-  copy and pass `keymap.label(keystroke)`. Esc and the arrows read the same on every platform,
-  so the copy says them itself.
+  copy and pass `keymap.label(keystroke)`. Esc and the arrows are not passed through it: the
+  copy says `Esc` and `↑` on every platform, where it would write `⎋` on a Mac.
 rule:
+  regex: '[⌘⌃⌥⇧⏎↩⎋]|Ctrl\+'
   any:
-    - kind: string
-      regex: '[⌘⌃⌥⇧⏎↩⎋]|Ctrl\+'
-    - kind: template_string
-      regex: '[⌘⌃⌥⇧⏎↩⎋]|Ctrl\+'
+    # The text of a quoted string or of a template literal's static part.
     - kind: string_fragment
-      regex: '[⌘⌃⌥⇧⏎↩⎋]|Ctrl\+'
     - kind: jsx_text
-      regex: '[⌘⌃⌥⇧⏎↩⎋]|Ctrl\+'
