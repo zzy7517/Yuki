@@ -68,7 +68,6 @@ function Fixture() {
           chatRail={false}
           onChatRail={noop}
           onFonts={noop}
-          onConnect={noop}
         />
       </View>
     </Host.Provider>

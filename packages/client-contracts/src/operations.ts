@@ -1143,9 +1143,14 @@ export interface LayerChecks {
   device?: boolean;
   helper?: "ready" | "permissions" | "missing";
 }
+/** Allocated SQLite file blocks on one machine, across all its projects. */
+export interface LayerStorage {
+  sharedBytes: number;
+  overlays?: { count: number; bytes: number };
+}
 export interface LayerGuide {
   status: LayerStatus;
-  checks?: LayerChecks & { installed: boolean };
+  checks?: LayerChecks & { installed: boolean; storage?: LayerStorage };
   installDir?: string;
   buildDir?: string;
 }

@@ -19,7 +19,7 @@ import {
   isValidBranchRef,
   NON_INTERACTIVE_SSH_COMMAND,
   sanitizeGitErrorDetail,
-} from "../../reposcan/src/remote-git";
+} from "@yuki/reposcan/remote-git";
 import { PlaceError } from "./system";
 
 /** A clone that writes nothing for this long is stuck, and is stopped like a cancelled one. */

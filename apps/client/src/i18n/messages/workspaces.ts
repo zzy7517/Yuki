@@ -69,7 +69,19 @@ export const workspacesMessages = {
     "这台主机不提供工作区的情况",
   ],
   workspacesNotScanned: ["Not read yet", "还没读过"],
-  workspacesSize: ["{{size}}", "{{size}}"],
+  workspacesSize: ["Directory size {{size}}", "目录大小 {{size}}"],
+  workspacesLayerSize: [
+    "Directory size {{size}} including shared files",
+    "目录大小 {{size}}（含共享文件）",
+  ],
+  workspacesLayerOverlay: [
+    "LayerFS writable layer {{size}}",
+    "LayerFS 写入层占用 {{size}}",
+  ],
+  workspacesLayerUnknown: [
+    "LayerFS writable layer size unknown",
+    "LayerFS 写入层占用未知",
+  ],
   workspacesChanges: [
     "{{staged}} staged, {{unstaged}} unstaged, {{untracked}} untracked",
     "已暂存 {{staged}}，未暂存 {{unstaged}}，未跟踪 {{untracked}}",

@@ -97,8 +97,10 @@ export interface WorkspaceFactsView {
   /** Commits its base has not; none is every commit of it landed. Null when there is no base to measure. */
   ahead: number | null;
   atRisk: WorkspaceAtRisk | null;
-  /** Bytes the worktree takes on disk; null until a scan could not say. */
+  /** Directory size from du, including visible shared files. */
   sizeBytes: number | null;
+  /** Allocated writable database blocks in bytes. Null for an unmeasured LayerFS workspace. */
+  layerfsOverlayBytes?: number | null;
 }
 
 /** One worktree, as the page reads it. */

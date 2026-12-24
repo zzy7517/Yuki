@@ -175,7 +175,7 @@ export const nodeRunner: PlaceRunner = async (command, args, options = {}) => {
   };
 };
 
-import { classifyRemoteGitOutput } from "../../reposcan/src/remote-git";
+import { classifyRemoteGitOutput } from "@yuki/reposcan/remote-git";
 
 /** Whether a program's complaint is about the network. */
 export function classifyNetwork(stderr: string): "network" | undefined {

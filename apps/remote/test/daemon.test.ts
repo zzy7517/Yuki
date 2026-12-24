@@ -1335,6 +1335,28 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.end();
   });
 
+  it("reports shared LayerFS blocks from the remote task root even without a running daemon store", async () => {
+    const one = await daemon({ env: { YUKI_LAYERFS_BIN: undefined } });
+    const store = join(
+      one.paths.root,
+      "worktrees",
+      ".layerfs",
+      "runtime",
+      "home",
+      "store",
+      "tasks",
+    );
+    mkdirSync(store, { recursive: true });
+    const file = join(store, "store.sqlite");
+    writeFileSync(file, "fixture");
+    const client = await Client.open(one.paths.socket);
+    const guide = await client.ask("worktree.layerGuide", { packages: {} });
+    expect(guide).toMatchObject({
+      checks: { storage: { sharedBytes: lstatSync(file).blocks * 512 } },
+    });
+    client.end();
+  });
+
   it("reads what a task's worktree holds, takes it away as asked, and finds the ones no task claims", async () => {
     const one = await daemon();
     const client = await Client.open(one.paths.socket);

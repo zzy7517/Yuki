@@ -1,4 +1,9 @@
-import type { LayerGuide, LayerStatus } from "@yuki/client-contracts";
+import type {
+  LayerGuide,
+  LayerStatus,
+  LayerStorage,
+} from "@yuki/client-contracts";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { openUrl, View } from "nsh";
 import { Button, Label, row } from "../../components";
 import { control, space } from "../../components/tokens";
@@ -50,8 +55,21 @@ function Check(props: { name: string; value: string; issue?: boolean }) {
   );
 }
 
+const validSize = (bytes: number): boolean =>
+  Number.isSafeInteger(bytes) && bytes >= 0;
+
 export function LayerChecklist(props: { checks: Checks }) {
   const data = () => props.checks;
+  const storage = (): LayerStorage | undefined => {
+    const usage = data().storage;
+    return usage && validSize(usage.sharedBytes) ? usage : undefined;
+  };
+  const overlays = (): LayerStorage["overlays"] => {
+    const value = storage()?.overlays;
+    return value && validSize(value.bytes) && validSize(value.count)
+      ? value
+      : undefined;
+  };
   return (
     <View style={{ gap: space[4] }}>
       <Check
@@ -83,6 +101,35 @@ export function LayerChecklist(props: { checks: Checks }) {
         name={uiText("layerProgram")}
         value={uiText(data().installed ? "layerDetected" : "layerMissing")}
       />
+      <If when={storage()}>
+        {(usage) => (
+          <>
+            <Check
+              name={uiText("layerSharedStorage")}
+              value={fileSize(usage().sharedBytes)}
+            />
+            <If when={overlays()}>
+              {(layers) => (
+                <>
+                  <Check
+                    name={uiText("layerWritableStorage", {
+                      count: layers().count,
+                    })}
+                    value={fileSize(layers().bytes)}
+                  />
+                  <Check
+                    name={uiText("layerDatabaseTotal")}
+                    value={fileSize(usage().sharedBytes + layers().bytes)}
+                  />
+                </>
+              )}
+            </If>
+            <Label variant="small" tone="muted">
+              {uiText("layerStorageNote")}
+            </Label>
+          </>
+        )}
+      </If>
     </View>
   );
 }

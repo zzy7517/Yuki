@@ -1,17 +1,16 @@
-import type { Layout } from "../../components";
 import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
 import { View } from "nsh";
 import {
   Button,
-  colors,
   Fonts,
   grow,
-  Header,
   Label,
+  Modal,
   monoFontFamily,
   row,
   Selectable,
+  SmoothScroll,
 } from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -21,7 +20,10 @@ import {
   hostDisplayOrigin,
 } from "../../services/host-storage-key";
 import { clock24 } from "../../services/time-format";
-import { cardWidth } from "./visuals";
+import { hostSentence } from "../../services/problem-text";
+import { Disclosure } from "../../ui/disclosure";
+
+const detailMaxHeight = 240;
 
 function Mono(props: { children?: string }) {
   const fonts = Fonts();
@@ -50,43 +52,43 @@ function lastSeen(address?: HostAddress, lastOnline?: number | null) {
 
 interface RetryProps {
   address?: HostAddress;
-  allowChange?: boolean;
-  changeLabel?: string;
   onRetry: () => void;
   onChange?: () => void;
 }
 
-export function ConnectionError(
+export function ConnectionDialog(
   props: RetryProps & {
     message: readonly string[];
     problem?: ConnectionFailure;
     error: string;
-    layout: Layout;
+    busy?: boolean;
     tablet: boolean;
     lastOnline: number | null;
   },
 ) {
-  const c = colors();
   const lost = () => props.tablet && props.problem === "lost";
-  const showChange = () =>
-    props.allowChange !== false && Boolean(props.onChange);
+  const launchError = () =>
+    props.problem === "local" ||
+    props.problem === "offline" ||
+    props.problem === "checksum"
+      ? props.error
+      : "";
+  const reason = () => {
+    if (lost()) return uiText("agentsKeepRunningOnTheHost");
+    if (props.problem !== "local" || !props.error) return props.message[1];
+    if (/\b(?:ERR_)?MODULE_NOT_FOUND\b/.test(props.error))
+      return uiText("localHostMissingModule");
+    return hostSentence(props.error);
+  };
+  const detail = () => (launchError() !== reason() ? launchError() : "");
   return (
-    <View
-      style={{
-        width: "100%",
-        maxWidth: cardWidth,
-        borderWidth: 1,
-        borderColor: c().strong,
-        backgroundColor: c().canvas,
-      }}
+    <Modal
+      title={lost() ? uiText("lostTheConnectionToTheHost") : props.message[0]}
+      compact
+      dismissible={false}
+      onClose={() => {}}
     >
-      <Header
-        title={lost() ? uiText("lostTheConnectionToTheHost") : props.message[0]}
-        layout={props.layout}
-        inset={space[16]}
-        dialog
-      />
-      <View style={{ padding: space[16], gap: lost() ? space[8] : space[12] }}>
+      <View style={{ paddingTop: space[8], gap: space[8], flexShrink: 1 }}>
         <If
           when={lost()}
           else={
@@ -106,66 +108,51 @@ export function ConnectionError(
             {lastSeen(props.address, props.lastOnline)}
           </Label>
         </If>
-        <Label tone="mutedInk">
-          {lost() ? uiText("agentsKeepRunningOnTheHost") : props.message[1]}
-        </Label>
-        <If when={props.problem === "local" && props.error}>
-          <Mono>{props.error}</Mono>
+        <If when={reason()}>
+          <Label tone="mutedInk">{reason()}</Label>
+        </If>
+        <If when={detail()}>
+          <Disclosure.Root defaultOpen>
+            <Disclosure.Trigger label={uiText("showDetails")} />
+            <Disclosure.Content style={{ flexShrink: 1 }}>
+              <SmoothScroll
+                style={{ flexShrink: 1, maxHeight: detailMaxHeight }}
+              >
+                <Mono>{detail()}</Mono>
+              </SmoothScroll>
+            </Disclosure.Content>
+          </Disclosure.Root>
         </If>
       </View>
       <View
         style={{
           ...row,
           justifyContent: "flex-end",
-          borderTopWidth: 1,
-          borderColor: c().border,
           gap: space[8],
-          padding: space[12],
-          paddingHorizontal: space[16],
+          paddingTop: space[16],
+          flexShrink: 0,
         }}
       >
-        <If
-          when={lost()}
-          else={
-            <>
-              <Button
-                label={uiText("retry")}
-                tone="primary"
-                size={control.sm}
-                style={{ paddingHorizontal: space[12] }}
-                onPress={props.onRetry}
-              />
-              <If when={showChange()}>
-                <Button
-                  label={props.changeLabel ?? uiText("changeConnection")}
-                  size={control.sm}
-                  style={{ paddingHorizontal: space[12] }}
-                  onPress={props.onChange!}
-                />
-              </If>
-            </>
-          }
-        >
-          <If when={showChange()}>
+        <If when={props.onChange}>
+          {(change) => (
             <Button
-              label={props.changeLabel ?? uiText("useAnotherHost")}
-              size={control.touch}
-              labelVariant="body"
-              style={{ paddingHorizontal: space[24] }}
-              onPress={props.onChange!}
+              label={uiText("connectScanAnotherHost")}
+              tone="ghost"
+              size={lost() ? control.touch : control.md}
+              onPress={change()}
             />
-          </If>
-          <Button
-            label={uiText("retry")}
-            tone="primary"
-            size={control.touch}
-            labelVariant="body"
-            style={{ paddingHorizontal: space[24] }}
-            onPress={props.onRetry}
-          />
+          )}
         </If>
+        <Button
+          label={uiText("retry")}
+          tone="primary"
+          size={lost() ? control.touch : control.md}
+          disabled={props.busy}
+          busy={props.busy}
+          onPress={props.onRetry}
+        />
       </View>
-    </View>
+    </Modal>
   );
 }
 
@@ -209,7 +196,7 @@ export function LostPhoneConnection(
         />
         <If when={props.onChange}>
           <Button
-            label={props.changeLabel ?? uiText("useAnotherHost")}
+            label={uiText("connectScanAnotherHost")}
             size={control.touch}
             labelVariant="body"
             onPress={props.onChange!}

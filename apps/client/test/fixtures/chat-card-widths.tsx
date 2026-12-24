@@ -288,7 +288,6 @@ function Fixture() {
                     chatRail={chatRail()}
                     onChatRail={chatRail.set}
                     onFonts={fonts.set}
-                    onConnect={() => {}}
                   />
                 </SafeArea>
               </Screen.Provider>

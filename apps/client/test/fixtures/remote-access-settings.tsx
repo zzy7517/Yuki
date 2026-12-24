@@ -334,7 +334,6 @@ function Fixture() {
                 onChatWidth={noop}
                 onChatRail={noop}
                 onFonts={noop}
-                onConnect={noop}
                 onTask={noop}
                 onClose={noop}
               />

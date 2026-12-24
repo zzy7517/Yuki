@@ -441,9 +441,6 @@ export function WorkspaceSkeleton(props: {
           <View style={{ ...bar(), height: space[40] }} />
         </View>
       </If>
-      <If when={props.backdrop}>
-        <View style={{ ...fill, backgroundColor: c().scrim }} />
-      </If>
     </View>
   );
 }

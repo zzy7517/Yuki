@@ -143,7 +143,6 @@ export function Workspace(props: {
   chatRail: boolean;
   onChatRail: (on: boolean) => void;
   onFonts: (fonts: { interface: string; mono: string }) => void;
-  onConnect?: () => void;
 }) {
   const host = useHost();
   const features = useFeatures();
@@ -1220,7 +1219,7 @@ export function Workspace(props: {
                   !(page() === "chat" && mobileOpen() && conversation()))
               }
             >
-              <ReconnectingBanner phone={phone()} onConnect={props.onConnect} />
+              <ReconnectingBanner phone={phone()} />
             </If>
             {/* Keep the current page and its draft mounted for Back. The outer flex wrapper holds
               the vertical space while desktop Settings is open so the bottom bar never jumps. */}
@@ -1562,7 +1561,6 @@ export function Workspace(props: {
                         openTask(id);
                         if (returnToPage) taskOrigin = origin;
                       }}
-                      onConnect={props.onConnect}
                       onClose={() => closeSettings(section())}
                       onTemplates={() => {
                         closeSettings(section());

@@ -1264,7 +1264,6 @@ export function DispatchFixture(props: {
                   chatRail={chatRail()}
                   onChatRail={chatRail.set}
                   onFonts={fonts.set}
-                  onConnect={() => {}}
                 />
               </If>
             </View>
