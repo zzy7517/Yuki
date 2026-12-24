@@ -1,3 +1,9 @@
+import { execFile } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { gitEnv } from "./git";
 import type { WorkspacePullRequestView } from "@yuki/client-contracts";
 import { isValidBranchRef } from "./remote-git";
 import {
@@ -222,4 +228,39 @@ export async function reviewTemplate(
     if (!template.includes("\0") && template.trim()) return template.trim();
   }
   return "";
+}
+
+/** Predict commitAll's tree, including untracked files, Git filters, modes and
+ * symlinks. Neither the index nor new blobs belong in the user's repo on preview. */
+export async function reviewTree(
+  root: string,
+  git = "git",
+  environment = process.env,
+): Promise<string> {
+  const env = gitEnv(environment);
+  const run = async (...args: string[]) =>
+    (
+      await promisify(execFile)(git, ["--no-replace-objects", ...args], {
+        cwd: root,
+        env,
+        timeout: 30_000,
+        windowsHide: true,
+      })
+    ).stdout.trimEnd();
+  const path = (name: string) =>
+    run("rev-parse", "--path-format=absolute", "--git-path", name);
+  const [index, objects] = await Promise.all([path("index"), path("objects")]);
+  const dir = await mkdtemp(join(tmpdir(), "yuki-review-"));
+  try {
+    env.GIT_INDEX_FILE = join(dir, "index");
+    env.GIT_OBJECT_DIRECTORY = join(dir, "objects");
+    env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
+    await mkdir(env.GIT_OBJECT_DIRECTORY);
+    await copyFile(index, env.GIT_INDEX_FILE);
+    // Preview must not fire a repository's post-index-change hook.
+    await run("-c", "core.hooksPath=" + dir, "add", "-A");
+    return await run("-c", "core.hooksPath=" + dir, "write-tree");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }

@@ -948,6 +948,7 @@ function Fixture(props: {
           changeCount: status.changes.length,
           paths: status.changes.map((change) => change.path),
           version: "current",
+          repo: "github.com/team/demo",
           title: "Login update",
           body: "Verify login",
           base: "main",

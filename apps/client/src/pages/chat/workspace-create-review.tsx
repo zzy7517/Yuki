@@ -59,6 +59,10 @@ function failure(error: unknown) {
       return uiText("workspacePrRemote");
     case "remote_upgrade":
       return uiText("workspacePrUpgrade");
+    case "pr_head_changed":
+      return uiText("workspacePrHeadChanged");
+    case "pr_commit_changed":
+      return uiText("workspacePrCommitChanged");
     case "branch_changed":
     case "dirty_workspace":
       return uiText("workspacePrStale");
@@ -78,7 +82,6 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
   const host = useHost();
   const screen = Screen();
   const stage = signal<WorkspacePrStage | null>(null);
-  const editing = signal(false);
   const title = signal("");
   const body = signal("");
   const draft = signal(false);
@@ -98,36 +101,40 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
   });
   const branch = () => props.section.answer?.branch;
 
-  // A different client (or this one, before a reload) may own the outstanding call.
-  async function resume() {
+  // The original call owns its completion. After a reload we only observe it.
+  async function observe(token: number, head: string) {
     const target = props.section.repo.target;
-    const head = branch();
+    const current = () =>
+      !disposed && token === generation && head === branch();
     if (
+      !current() ||
       !target.taskId ||
-      !head ||
-      generation ||
-      disposed ||
       !host.can("taskWorkspace.pullRequestProgress")
     )
       return;
     const progress = await host
       .call("taskWorkspace", "pullRequestProgress", { ...target, branch: head })
       .catch(() => undefined);
-    if (disposed || generation || head !== branch()) return;
-    if (progress?.stage) {
-      stage.set(progress.stage);
-      timer = setTimeout(resume, 600);
-    } else if (busy()) {
-      stage.set(null);
-      props.state.refreshReview?.(target, head);
+    if (!current()) return;
+    if (progress?.stage) stage.set(progress.stage);
+    else if (token === 0 && progress) {
+      if (busy()) {
+        stage.set(null);
+        props.state.refreshReview?.(target, head);
+      }
+      return;
     }
+    if (busy()) timer = setTimeout(() => void observe(token, head), 500);
   }
-  void resume();
+  const initial = branch();
+  if (initial) void observe(0, initial);
+
   async function run(preview: boolean) {
     const target = props.section.repo.target;
     const head = branch();
     if (!target.taskId || !head || busy()) return;
-    if (editing() && previewed()?.branch !== head) {
+    const confirmed = previewed();
+    if (confirmed && confirmed.branch !== head) {
       issue.set(uiText("workspacePrStale"));
       return;
     }
@@ -137,17 +144,7 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
     issue.set("");
     const current = () =>
       !disposed && generation === token && head === branch();
-    const poll = async () => {
-      if (!current()) return;
-      const progress = await host
-        .call("taskWorkspace", "pullRequestProgress", args)
-        .catch(() => undefined);
-      if (!current()) return;
-      if (progress?.stage) stage.set(progress.stage);
-      timer = setTimeout(poll, 400);
-    };
-    if (host.can("taskWorkspace.pullRequestProgress"))
-      timer = setTimeout(poll, 300);
+    timer = setTimeout(() => void observe(token, head), 300);
     try {
       if (preview) {
         const result = await host.call(
@@ -157,32 +154,30 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
           { timeoutMs: 150_000 },
         );
         if (!current()) return;
-        previewed.set(result);
         title.set(result.title);
         body.set(result.body);
-
         draft.set(false);
-        editing.set(true);
+        previewed.set(result);
       } else {
         await props.state.createPullRequest?.(
           target,
           head,
-          editing()
+          confirmed
             ? {
                 title: title().trim(),
                 body: body(),
-                base: previewed()?.base,
-                previewVersion: previewed()?.version,
+                base: confirmed.base,
+                previewVersion: confirmed.version,
                 draft: draft(),
-                autoCommit: willCommit(),
+                autoCommit: confirmed.changeCount > 0,
               }
             : { autoCommit: false },
         );
-        if (current()) editing.set(false);
+        if (current()) previewed.set(undefined);
       }
     } catch (error) {
       if (current()) {
-        if (editing()) issue.set(failure(error));
+        if (confirmed) issue.set(failure(error));
         else showToast({ title: failure(error), tone: "warning" });
       }
     } finally {
@@ -232,15 +227,18 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
           onPress={() => void run(true)}
         />
       </View>
-      <If when={editing()}>
+      <If when={Boolean(previewed())}>
         <Modal
           title={uiText("workspacePrCreate")}
           phone={screen() === "phone"}
           dismissible={!busy()}
-          onClose={() => editing.set(false)}
+          onClose={() => previewed.set(undefined)}
         >
           <SmoothScroll style={{ flexShrink: 1, minHeight: 0 }}>
             <View style={{ padding: space[16], gap: space[12] }}>
+              <Label variant="caption" mono tone="muted">
+                {previewed()?.repo}
+              </Label>
               <Label variant="small" mono>
                 {uiText("workspacePrTarget", {
                   branch: previewed()?.branch,
@@ -300,7 +298,7 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
                   label={uiText("cancel")}
                   tone="ghost"
                   disabled={busy()}
-                  onPress={() => editing.set(false)}
+                  onPress={() => previewed.set(undefined)}
                 />
                 <Button
                   label={

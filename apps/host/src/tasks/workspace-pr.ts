@@ -22,7 +22,7 @@ import { sanitizeSecretText } from "../redact";
 import { Refusal } from "../wire";
 import type { BoundCheckout } from "./task-workspace";
 import { gitFailed } from "./workspace-git";
-import { requireIdleGit } from "./workspace-sync";
+import { isAncestor, requireIdleGit } from "./workspace-sync";
 
 export interface ReviewContext {
   title: string;
@@ -38,6 +38,7 @@ const line = (text: string) =>
     .split(/[\r\n]/)[0]
     ?.slice(0, 100)
     .trim() ?? "";
+const isOid = (value: string) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 const validTitle = (title: string) =>
   title.trim() && !/[\r\n\0]/.test(title) && title.length <= 240;
 const validBody = (body: string) =>
@@ -109,6 +110,11 @@ async function describe(
   };
 }
 
+type Commit = (
+  message: string,
+  beforeCommit: () => Promise<void>,
+) => Promise<void>;
+
 interface Source {
   branch: string;
   base: string;
@@ -116,14 +122,14 @@ interface Source {
   network: string[];
   head: string;
   baseOid: string;
+  remoteHead: string | undefined;
   dirty: string;
 }
 
-// A status token covers paths and staging state, not a snapshot of every file's bytes.
-function previewVersion(source: Source, repo: string) {
+function previewVersion(source: Source, repo: string, tree: string) {
   const { branch, base, head, baseOid, dirty } = source;
   return createHash("sha256")
-    .update(JSON.stringify([repo, branch, base, head, baseOid, dirty]))
+    .update(JSON.stringify([repo, branch, base, head, baseOid, dirty, tree]))
     .digest("hex");
 }
 
@@ -131,11 +137,11 @@ export class WorkspaceReview {
   constructor(
     readonly where: BoundCheckout,
     readonly options: WorkspacePrOptions,
-    readonly context: ReviewContext,
-    readonly stage: (stage: WorkspacePrStage) => void,
+    readonly context: ReviewContext = { title: "", description: "" },
+    readonly stage: (stage: WorkspacePrStage) => void = () => {},
   ) {}
 
-  async git(args: string[]) {
+  async #git(args: string[]) {
     const reply = await this.where.machine.git(
       ["--no-replace-objects", ...args],
       this.where.path,
@@ -147,8 +153,8 @@ export class WorkspaceReview {
     return reply.stdout;
   }
 
-  async branch() {
-    const branch = (await this.git(["branch", "--show-current"])).trim();
+  async #branch() {
+    const branch = (await this.#git(["branch", "--show-current"])).trim();
     if (!branch || !isValidBranchRef(branch))
       throw new Refusal("detached_head", "Switch to a branch first");
     if (this.options.branch && this.options.branch !== branch)
@@ -156,17 +162,25 @@ export class WorkspaceReview {
     return branch;
   }
 
-  async inspect(): Promise<Source> {
+  async #inspect(): Promise<Source> {
     if (this.where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
-    const branch = await this.branch();
+    const branch = await this.#branch();
     const remote = this.where.remoteName ?? "origin";
     if (!isValidBranchRef(remote))
       throw new Refusal("no_target", "Invalid remote name");
-    const plain = (value: string) =>
-      value.startsWith(remote + "/") ? value.slice(remote.length + 1) : value;
+    const plain = (ref: string) => {
+      const value = ref.replace(/^refs\/(heads|remotes)\//, "");
+      return value.startsWith(remote + "/")
+        ? value.slice(remote.length + 1)
+        : value;
+    };
     const configured = plain(this.where.defaultBranch ?? "");
-    const requested = this.options.base;
+    const requested =
+      this.options.base ??
+      (this.where.explicitBase && this.where.base
+        ? plain(this.where.base)
+        : undefined);
     if (requested !== undefined && !isValidBranchRef(requested))
       throw new Refusal("bad_args", "Invalid base branch");
     if (
@@ -176,20 +190,15 @@ export class WorkspaceReview {
       branch === "master"
     )
       throw new Refusal("default_branch", "Switch to a feature branch first");
-    const dirty = await this.git([
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-    ]);
-    if (await this.git(["ls-files", "-u", "-z"]))
+    const dirty = await this.#status();
+    if (await this.#git(["ls-files", "-u", "-z"]))
       throw new Refusal(
         "unresolved_conflicts",
         "Resolve the merge conflicts first",
       );
     await requireIdleGit(this.where);
     const head = (
-      await this.git(["rev-parse", "--verify", "HEAD^{commit}"])
+      await this.#git(["rev-parse", "--verify", "HEAD^{commit}"])
     ).trim();
     const config = await this.where.machine.git(
       ["config", "--get", "core.sshCommand"],
@@ -202,12 +211,21 @@ export class WorkspaceReview {
     const base = requested ?? (configured || undefined);
     if (base && !isValidBranchRef(base))
       throw new Refusal("no_target", "Invalid base branch");
-    const refs = await this.git([
+    const source = { branch, remote, network, dirty, head };
+    return { ...source, ...(await this.#remoteTips(source, base)) };
+  }
+
+  async #remoteTips(
+    { branch, remote, network }: Pick<Source, "branch" | "remote" | "network">,
+    base?: string,
+  ) {
+    const refs = await this.#git([
       ...network,
       "ls-remote",
       "--symref",
       remote,
       "HEAD",
+      "refs/heads/" + branch,
       ...(base ? ["refs/heads/" + base] : []),
     ]).catch(() => {
       throw new Refusal("pr_remote", "Cannot read the remote branch");
@@ -220,45 +238,78 @@ export class WorkspaceReview {
       );
     if (actual === branch)
       throw new Refusal("default_branch", "Switch to a feature branch first");
-    const ref = base ? "refs/heads/" + base : "HEAD";
-    const baseOid = refs
-      .split("\n")
-      .find((row) => row.endsWith("\t" + ref) && !row.startsWith("ref:"))
-      ?.split("\t")[0];
-    if (!baseOid || !/^[a-f0-9]{40,64}$/.test(baseOid))
+    const oid = (ref: string) =>
+      refs
+        .split("\n")
+        .find((row) => row.endsWith("\t" + ref) && !row.startsWith("ref:"))
+        ?.split("\t")[0];
+    const baseOid = oid(base ? "refs/heads/" + base : "HEAD");
+    const remoteHead = oid("refs/heads/" + branch);
+    if (
+      !baseOid ||
+      !isOid(baseOid) ||
+      (remoteHead !== undefined && !isOid(remoteHead))
+    )
       throw new Refusal("no_target", "Remote base branch not found");
-    return {
-      branch,
-      remote,
-      network,
-      dirty,
-      base: base ?? actual,
-      head,
-      baseOid,
-    };
+    return { base: base ?? actual, baseOid, remoteHead };
   }
 
-  async repo(remote: string) {
-    const url = (await this.git(["remote", "get-url", remote])).trim();
+  #status() {
+    return this.#git([
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+    ]);
+  }
+
+  async #repo(remote: string, hosted = true) {
+    const url = (await this.#git(["remote", "get-url", remote])).trim();
     const push = (
-      await this.git(["remote", "get-url", "--push", "--all", remote])
+      await this.#git(["remote", "get-url", "--push", "--all", remote])
     ).trim();
+    // Standalone push may also target a local bare repository.
+    if (!hosted && url && url === push && !push.includes("\n")) return url;
     const repo = reviewRepo(url);
     if (!repo || push.includes("\n") || reviewRepo(push) !== repo)
       throw new Refusal("pr_remote", "Check the remote and push URLs");
     return repo;
   }
 
-  async verify(source: Source) {
+  async #tree(source: Source) {
+    if (!source.dirty) return "";
+    const snapshot = this.where.machine.reviewTree;
+    if (!snapshot)
+      throw new Refusal("remote_upgrade", "Upgrade the remote program");
+    const tree = await snapshot(this.where.path).catch((error: unknown) => {
+      if (error instanceof Refusal) throw error;
+      throw new Refusal("git_failed", "Could not verify the files to commit");
+    });
+    if (!isOid(tree))
+      throw new Refusal(
+        "branch_changed",
+        "Could not verify the files to commit",
+      );
+    return tree;
+  }
+
+  async #verify(source: Source) {
     if (
-      (await this.branch()) !== source.branch ||
-      (await this.git(["rev-parse", "HEAD"])).trim() !== source.head
+      (await this.#branch()) !== source.branch ||
+      (await this.#git(["rev-parse", "HEAD"])).trim() !== source.head
     )
       throw new Refusal("branch_changed", "The workspace branch changed");
   }
 
-  async push(source: Source) {
-    await this.verify(source);
+  async push() {
+    return this.#pushBranch(await this.#inspect());
+  }
+
+  async #pushBranch(source: Source, expectedRepo?: string) {
+    const repo = await this.#repo(source.remote, expectedRepo !== undefined);
+    if (expectedRepo && repo !== expectedRepo)
+      throw new Refusal("pr_remote", "Remote changed");
+    await this.#verify(source);
     const ref = "refs/heads/" + source.branch;
     const result = await this.where.machine.git(
       [
@@ -266,6 +317,7 @@ export class WorkspaceReview {
         "-c",
         "push.followTags=false",
         "push",
+        "--recurse-submodules=no",
         "-u",
         source.remote,
         ref + ":" + ref,
@@ -289,7 +341,7 @@ export class WorkspaceReview {
     return { branch: source.branch };
   }
 
-  async loadBase(source: Source, fetchMissing = true) {
+  async #loadBase(source: Source, fetchMissing = true) {
     const local = await this.where.machine.git(
       ["cat-file", "-e", source.baseOid + "^{commit}"],
       this.where.path,
@@ -301,7 +353,7 @@ export class WorkspaceReview {
         "Fetch the remote base before previewing",
       );
     if (!local.ok)
-      await this.git([
+      await this.#git([
         ...source.network,
         "fetch",
         "--no-tags",
@@ -310,29 +362,33 @@ export class WorkspaceReview {
         "refs/heads/" + source.base,
       ]);
     const mergeBase = (
-      await this.git(["merge-base", source.baseOid, source.head])
+      await this.#git(["merge-base", source.baseOid, source.head])
     ).trim();
     if (mergeBase === source.head && !source.dirty)
       throw new Refusal("no_changes", "No commits to propose");
     return mergeBase;
   }
 
-  async preview(
-    source: Source,
-    repo: string,
-    mergeBase: string,
-  ): Promise<WorkspacePrPreview> {
-    const { branch, base, head, dirty } = source;
-    const { title, body } = this.options;
-    const changes = readStatusOutput(dirty).entries;
-    const scope = {
-      branch,
-      base,
-      version: previewVersion(source, repo),
+  async preview(): Promise<WorkspacePrPreview> {
+    const source = await this.#inspect();
+    const repo = await this.#repo(source.remote);
+    const mergeBase = await this.#loadBase(source, false);
+    const changes = readStatusOutput(source.dirty).entries;
+    return {
+      repo,
+      branch: source.branch,
+      base: source.base,
+      version: previewVersion(source, repo, await this.#tree(source)),
       changeCount: changes.length,
       paths: changes.slice(0, 6).map((change) => change.path),
+      ...(await this.#description(source, repo, mergeBase)),
     };
-    if (title && body !== undefined) return { ...scope, title, body };
+  }
+
+  async #description(source: Source, repo: string, mergeBase: string) {
+    const { branch, base, head, dirty } = source;
+    const { title, body } = this.options;
+    if (title && body !== undefined) return { title, body };
     this.stage("generating");
     const diff = [
       "diff",
@@ -343,12 +399,12 @@ export class WorkspaceReview {
       ...(dirty ? [] : [head]),
     ];
     const template = await reviewTemplate(
-      (args) => this.git(args),
+      (args) => this.#git(args),
       head,
       detectPullRequestProvider("https://" + repo) === "gitlab",
     );
     const commits = (
-      await this.git([
+      await this.#git([
         "log",
         "-30",
         "--format=%s",
@@ -358,18 +414,18 @@ export class WorkspaceReview {
     )
       .trim()
       .slice(0, 4000);
-    const untracked = changes
-      .filter((change) => change.change === "untracked")
+    const untracked = readStatusOutput(dirty)
+      .entries.filter((change) => change.change === "untracked")
       .map((change) => "+ " + change.path);
     const stat = [
-      (await this.git([...diff, "--stat=100,70,40", "--"])).trim(),
+      (await this.#git([...diff, "--stat=100,70,40", "--"])).trim(),
       ...untracked,
     ]
       .filter(Boolean)
       .join("\n")
       .slice(0, 5000);
     const patch = this.context.generate
-      ? await this.git([...diff, "--unified=1", "--"]).catch(() => "")
+      ? await this.#git([...diff, "--unified=1", "--"]).catch(() => "")
       : "";
     const generated = await describe(this.context, {
       branch,
@@ -380,14 +436,69 @@ export class WorkspaceReview {
       diff: patch.slice(0, 12000),
     });
     return {
-      ...scope,
       title: title ?? generated.title,
       body: body ?? generated.body,
     };
   }
 
+  async #commitChanges(
+    source: Source,
+    tree: string,
+    commit: Commit,
+  ): Promise<Source> {
+    // Refuse before staging if the remote branch is already known to need a sync.
+    const { remoteHead } = source;
+    if (remoteHead && remoteHead !== source.head) {
+      const canPush = await isAncestor(
+        this.where,
+        remoteHead,
+        source.head,
+      ).catch(() => {
+        throw new Refusal(
+          "pr_remote",
+          "Fetch the remote branch to verify its history",
+        );
+      });
+      if (!canPush)
+        throw new Refusal(
+          "needs_force_push",
+          "Check the remote history before committing",
+        );
+    }
+    this.stage("committing");
+    await this.#verify(source);
+    if (source.dirty !== (await this.#status()))
+      throw new Refusal("branch_changed", "Changes have been updated");
+    await commit(
+      sanitizeSecretText(
+        line(this.options.title ?? this.context.title) ||
+          "Update " + source.branch,
+      ),
+      async () => {
+        await this.#verify(source);
+        if ((await this.#git(["write-tree"])).trim() !== tree)
+          throw new Refusal(
+            "branch_changed",
+            "Staged files changed before commit",
+          );
+      },
+    );
+    // Hooks can alter the commit, or another writer can move HEAD. Never publish either.
+    const [head, actual, parent, extra] = (
+      await this.#git(["log", "-1", "--format=%H %T %P", "HEAD", "--"])
+    )
+      .trim()
+      .split(" ");
+    if (!head || actual !== tree || parent !== source.head || extra)
+      throw new Refusal(
+        "pr_commit_changed",
+        "The local commit differs from the confirmed changes",
+      );
+    return { ...source, head, dirty: "" };
+  }
+
   async create(
-    commit: (message: string) => Promise<void>,
+    commit: Commit,
   ): Promise<TaskWorkspaceResults["createPullRequest"]> {
     const { title, body, draft, autoCommit } = this.options;
     if (
@@ -395,9 +506,9 @@ export class WorkspaceReview {
       (body !== undefined && !validBody(body))
     )
       throw new Refusal("bad_args", "Invalid review title or description");
-    const source = await this.inspect();
+    const source = await this.#inspect();
     const { branch, remote } = source;
-    const repo = await this.repo(remote);
+    const repo = await this.#repo(remote);
     const run = this.where.machine.hostedReview;
     if (!run) throw new Refusal("remote_upgrade", "Upgrade the remote program");
     const request: HostedReviewRequest = {
@@ -413,54 +524,40 @@ export class WorkspaceReview {
     };
     const existing = await lookup();
     if (existing) return { pullRequest: existing, branch, existing: true };
-    if (
-      this.options.previewVersion !== undefined &&
-      this.options.previewVersion !== previewVersion(source, repo)
-    )
-      throw new Refusal(
-        "branch_changed",
-        "Reopen the preview to confirm the current changes",
-      );
     if (source.dirty && !autoCommit)
       throw new Refusal(
         "dirty_workspace",
         "Confirm committing all changes first",
       );
-    const mergeBase = await this.loadBase(source);
-    if (source.dirty) {
-      this.stage("committing");
-      await this.verify(source);
-      if (
-        source.dirty !==
-        (await this.git([
-          "status",
-          "--porcelain=v1",
-          "-z",
-          "--untracked-files=all",
-        ]))
-      )
-        throw new Refusal("branch_changed", "Changes have been updated");
-      await commit(
-        sanitizeSecretText(
-          line(title ?? this.context.title) || "Update " + branch,
-        ),
+    const tree = await this.#tree(source);
+    if (
+      this.options.previewVersion !== undefined &&
+      this.options.previewVersion !== previewVersion(source, repo, tree)
+    )
+      throw new Refusal(
+        "branch_changed",
+        "Reopen the preview to confirm the current changes",
       );
-      source.head = (await this.git(["rev-parse", "HEAD"])).trim();
-      source.dirty = "";
-    }
+    const mergeBase = await this.#loadBase(source);
+    const ready = source.dirty
+      ? await this.#commitChanges(source, tree, commit)
+      : source;
     this.stage("pushing");
-    if (repo !== (await this.repo(remote)))
-      throw new Refusal("pr_remote", "Remote changed");
-    await this.push(source);
-    const preview = await this.preview(source, repo, mergeBase);
+    await this.#pushBranch(ready, repo);
+    const description = await this.#description(ready, repo, mergeBase);
     this.stage("creating");
-    await this.verify(source);
+    await this.#verify(ready);
+    // A hosted review refers to a branch name. It may have moved during generation.
+    if ((await this.#remoteTips(ready, ready.base)).remoteHead !== ready.head)
+      throw new Refusal(
+        "pr_head_changed",
+        "The remote branch changed after pushing",
+      );
     const created = await run({
       ...request,
       create: {
         base: source.base,
-        title: preview.title,
-        body: preview.body,
+        ...description,
         draft: draft === true,
       },
     }).catch(() => undefined);

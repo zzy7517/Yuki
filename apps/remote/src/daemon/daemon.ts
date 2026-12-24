@@ -2444,6 +2444,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         }),
       );
     },
+    "workspace.reviewTree": async (client, id, params) => {
+      respond(client, id, await services.reviewTree(text(params, "root")));
+    },
     "workspace.hostedReview": async (client, id, params) => {
       const input = params.create as Record<string, unknown> | undefined;
       if (

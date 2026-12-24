@@ -922,6 +922,20 @@ export class SshHosts {
     }
   }
 
+  async reviewTree(machineId: string, root: string) {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.reviewTree"))
+      throw new Refusal(
+        "remote_upgrade",
+        "Reconnect to upgrade the remote program",
+      );
+    try {
+      return await program.request("workspace.reviewTree", { root }, 65_000);
+    } catch (error) {
+      throw this.#unreached(error);
+    }
+  }
+
   async hostedReview(
     machineId: string,
     req: HostedReviewRequest,

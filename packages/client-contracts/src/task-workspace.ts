@@ -411,7 +411,7 @@ export interface WorkspacePrOptions {
   title?: string | undefined;
   body?: string | undefined;
   draft?: boolean | undefined;
-  /** Bind confirmation to the previewed repository, branch tips and Git status entries. */
+  /** Bind confirmation to the previewed repository, branch tips, status and proposed Git tree. */
   previewVersion?: string | undefined;
   /** Explicit consent to stage and commit the entire checkout. */
   autoCommit?: boolean | undefined;
@@ -424,6 +424,8 @@ export type WorkspacePrTarget = {
   branch?: string | undefined;
 };
 export type WorkspacePrPreview = {
+  /** Credential-free host and project path. */
+  repo: string;
   version: string;
   /** All status entries count, including untracked files. Only the first few names are shown. */
   changeCount: number;

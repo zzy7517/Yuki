@@ -13,6 +13,7 @@
  */
 import {
   hostedReview,
+  reviewTree,
   type HostedReviewRequest,
   type HostedReviewReply,
 } from "@yuki/reposcan/hosted-review";
@@ -110,6 +111,7 @@ export interface Machine {
   workspaceDiffBatch?(
     req: WorkspaceDiffBatchRequest,
   ): Promise<WorkspaceDiffBatchReply | undefined>;
+  reviewTree?(root: string): Promise<string>;
   hostedReview?(req: HostedReviewRequest): Promise<HostedReviewReply>;
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
@@ -245,6 +247,7 @@ function here(deps: MachineDeps): Machine {
     workspaceStatus: (req) => workspaceStatus(req, localWorkspaceOps),
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
+    reviewTree: (root) => reviewTree(root, deps.git),
     hostedReview: (req) => hostedReview(req),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
     artifactReadLocal: (root, relPath) => readLocalArtifact(root, relPath),
@@ -343,6 +346,7 @@ function there(
     workspaceStatus: (req) => ssh.workspaceStatus(machineId, req),
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
+    reviewTree: (root) => ssh.reviewTree(machineId, root),
     hostedReview: (req) => ssh.hostedReview(machineId, req),
     workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
     artifactPullChunk: (req, timeoutMs) =>

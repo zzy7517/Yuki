@@ -71,7 +71,7 @@ async function hasRebaseInProgress(where: Checkout): Promise<boolean> {
   return patch.ok;
 }
 
-async function isAncestor(
+export async function isAncestor(
   where: Checkout,
   ancestor: string,
   descendant: string,

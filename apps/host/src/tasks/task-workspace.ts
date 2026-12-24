@@ -312,16 +312,9 @@ export class TaskWorkspace {
 
   async push(taskId: string, directoryId?: string, branch?: string) {
     const where = await this.#where(taskId, directoryId);
-    return this.#exclusive(where, async () => {
-      const review = new WorkspaceReview(
-        where,
-        { branch },
-        { title: "", description: "" },
-        () => {},
-      );
-      const source = await review.inspect();
-      return review.push(source);
-    });
+    return this.#exclusive(where, () =>
+      new WorkspaceReview(where, { branch }).push(),
+    );
   }
 
   #review(taskId: string, where: BoundCheckout, options: WorkspacePrOptions) {
@@ -329,10 +322,7 @@ export class TaskWorkspace {
     return new WorkspaceReview(
       where,
       options,
-      this.#deps.reviewContext?.(taskId, where) ?? {
-        title: "",
-        description: "",
-      },
+      this.#deps.reviewContext?.(taskId, where),
       (stage) => this.#prProgress.set(where.scope, stage),
     );
   }
@@ -343,15 +333,9 @@ export class TaskWorkspace {
     options: WorkspacePrOptions,
   ) {
     const where = await this.#where(taskId, directoryId);
-    return this.#exclusive(where, async () => {
-      const review = this.#review(taskId, where, options);
-      const source = await review.inspect();
-      return review.preview(
-        source,
-        await review.repo(source.remote),
-        await review.loadBase(source, false),
-      );
-    });
+    return this.#exclusive(where, () =>
+      this.#review(taskId, where, options).preview(),
+    );
   }
 
   async createPullRequest(
@@ -362,8 +346,8 @@ export class TaskWorkspace {
     const where = await this.#where(taskId, directoryId);
     return this.#exclusive(where, async () => {
       const result = await this.#review(taskId, where, options).create(
-        async (message) => {
-          await this.#commit(where, taskId, message);
+        async (message, beforeCommit) => {
+          await this.#commit(where, taskId, message, beforeCommit);
         },
       );
       for (const branch of ["", result.branch]) {
@@ -795,8 +779,13 @@ export class TaskWorkspace {
     return this.#exclusive(where, () => this.#commit(where, taskId, words));
   }
 
-  async #commit(where: BoundCheckout, taskId: string, words: string) {
-    const commit = await commitAll(where, words);
+  async #commit(
+    where: BoundCheckout,
+    taskId: string,
+    words: string,
+    beforeCommit?: () => Promise<void>,
+  ) {
+    const commit = await commitAll(where, words, beforeCommit);
     if (
       this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
       "worktree"

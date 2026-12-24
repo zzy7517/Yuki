@@ -9,7 +9,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { hostedReview, reviewRepo, reviewTemplate } from "../src/hosted-review";
+import {
+  hostedReview,
+  reviewRepo,
+  reviewTemplate,
+  reviewTree,
+} from "../src/hosted-review";
 import { defaultExec } from "../src/workspace-ops";
 
 const input = {
@@ -154,3 +159,28 @@ it.skipIf(process.platform === "win32")(
     }
   },
 );
+
+it("predicts the exact Git tree without staging files or leaving objects in the checkout", async () => {
+  const root = mkdtempSync(join(tmpdir(), "review tree "));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q");
+    writeFileSync(join(root, ".gitignore"), "private\n");
+    writeFileSync(join(root, "private"), "ignored");
+    writeFileSync(join(root, "file"), "staged");
+    git("add", "-A");
+    writeFileSync(join(root, "file"), "unstaged");
+    writeFileSync(join(root, "new"), Buffer.from([0, 1, 2]));
+    const before = git("ls-files", "--stage");
+    const objects = git("count-objects");
+    const tree = await reviewTree(root);
+    expect(git("ls-files", "--stage")).toBe(before);
+    expect(git("count-objects")).toBe(objects);
+    git("add", "-A");
+    expect(git("write-tree")).toBe(tree);
+    expect(git("ls-tree", "--name-only", tree)).not.toContain("private");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

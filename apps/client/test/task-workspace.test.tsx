@@ -1063,6 +1063,7 @@ test("dirty PR creation requires confirmation, passes edits and draft choice to 
   await app.press("label:Create PR");
   await app.waitFor("label:Commit, push and create PR");
   expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
+  expect(app.texts()).toContain("github.com/team/demo");
   expect(app.texts().join(" ")).toContain(
     "All 4 changed files will be committed",
   );

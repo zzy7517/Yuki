@@ -221,8 +221,8 @@ export const taskWorkspaceMessages = {
     "在工作区所在机器上检查 GitLab CLI 并运行 glab auth login",
   ],
   workspacePrForce: [
-    "Push rejected. Check remote commits and sync, or explicitly confirm a force push in the terminal",
-    "推送被拒绝。请核对远端提交并同步，如需强推请在终端确认",
+    "Check remote commits and sync, or explicitly confirm a force push in the terminal",
+    "请核对远端提交并同步，如需强推请在终端确认",
   ],
   workspacePrLookup: [
     "Could not verify existing PRs. Check CLI access and the remote repository",
@@ -247,6 +247,14 @@ export const taskWorkspaceMessages = {
   workspacePrUpgrade: [
     "Reconnect to upgrade the remote program",
     "请重新连接以升级远端程序",
+  ],
+  workspacePrHeadChanged: [
+    "The remote branch changed after the push. Check the latest commits before creating a PR",
+    "推送后远端分支又有变化，请先核对最新提交再创建 PR",
+  ],
+  workspacePrCommitChanged: [
+    "The local commit differs from the preview. Nothing was pushed. Review the commit before retrying",
+    "本地提交与预览不一致，未推送。请先核对本地提交",
   ],
   workspacePrStale: [
     "Workspace changed. Check the branch and changes again",

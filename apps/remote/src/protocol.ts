@@ -412,7 +412,7 @@ export interface Methods extends BrowserMethods {
     WorkspaceDiffBatchRequest,
     WorkspaceDiffBatchReply
   >;
-  /** Non-blocking lookup of the PR/MR associated with the checkout's current branch. */
+  readonly "workspace.reviewTree": Method<{ root: string }, string>;
   readonly "workspace.hostedReview": Method<
     HostedReviewRequest,
     HostedReviewReply

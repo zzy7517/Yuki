@@ -517,11 +517,15 @@ describe("daemon workspace RPC capabilities", () => {
         expect.arrayContaining([
           "workspace.status",
           "workspace.diff",
+          "workspace.reviewTree",
           "workspace.hostedReview",
           "workspace.diffBatch",
         ]),
       );
 
+      expect(await call("workspace.reviewTree", { root: work })).toMatch(
+        /^[a-f0-9]{40,64}$/,
+      );
       const review = await call("workspace.hostedReview", {
         root: work,
         repo: "github.com/team/project",

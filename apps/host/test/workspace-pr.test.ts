@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
-import type {
-  HostedReviewRequest,
-  HostedReviewReply,
+import {
+  reviewTree,
+  type HostedReviewRequest,
+  type HostedReviewReply,
 } from "@yuki/reposcan/hosted-review";
 import type { Machine } from "../src/machine-work";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
@@ -47,7 +48,8 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-function panel(machineId = "local") {
+function panel(machineId = "local", baseBranch?: string) {
+  let pushUrl = "git@github.com:team/demo.git\n";
   const ask = gitHere("git").ask;
   const calls: string[][] = [];
   const run = vi.fn(
@@ -72,10 +74,13 @@ function panel(machineId = "local") {
       if (args.includes("get-url"))
         return Promise.resolve({
           ok: true,
-          stdout: "git@github.com:team/demo.git\n",
+          stdout: args.includes("--push")
+            ? pushUrl
+            : "git@github.com:team/demo.git\n",
         });
       return ask(args, cwd, what, timeout);
     },
+    reviewTree,
     hostedReview: run,
     checkpoint,
     workspacePullRequest: badge,
@@ -91,6 +96,7 @@ function panel(machineId = "local") {
       {
         id: "task",
         projectId: "p",
+        ...(baseBranch ? { baseBranch } : {}),
         workspaceMode: "worktree",
         workspaces: [{ directoryId: "dir", path: work }],
       },
@@ -115,7 +121,18 @@ function panel(machineId = "local") {
       autoCommit: true,
       draft: true,
     });
-  return { workspace, create, run, calls, checkpoint, generate, badge };
+  return {
+    workspace,
+    create,
+    run,
+    calls,
+    checkpoint,
+    generate,
+    badge,
+    setPushUrl: (url: string) => {
+      pushUrl = url;
+    },
+  };
 }
 
 it.each(["local", "ssh-1"])(
@@ -416,3 +433,107 @@ esac
   },
   30_000,
 );
+
+it.each(["file", "new.bin"])(
+  "refuses changed bytes at the same path %s before staging",
+  async (path) => {
+    const { workspace, calls } = panel();
+    writeFileSync(join(work, path), Buffer.from([0, 1, 2]));
+    const preview = await workspace.previewPullRequest("task", "dir", {});
+    writeFileSync(join(work, path), Buffer.from([0, 1, 3]));
+    await expect(
+      workspace.createPullRequest("task", "dir", {
+        autoCommit: true,
+        previewVersion: preview.version,
+      }),
+    ).rejects.toMatchObject({ problem: { code: "branch_changed" } });
+    expect(calls.flat()).not.toContain("add");
+    expect(git("diff", "--cached", "--name-only")).toBe("");
+  },
+);
+
+it("uses an explicitly selected task base and never silently substitutes the default", async () => {
+  const { workspace, run } = panel("local", "origin/release");
+  await expect(
+    workspace.previewPullRequest("task", "dir", {}),
+  ).rejects.toMatchObject({ problem: { code: "no_target" } });
+  git("push", "origin", "main:release");
+  const preview = await workspace.previewPullRequest("task", "dir", {});
+  expect(preview.base).toBe("release");
+  expect(
+    (await workspace.previewPullRequest("task", "dir", { base: "main" })).base,
+  ).toBe("main");
+  await workspace.createPullRequest("task", "dir", {
+    autoCommit: true,
+    previewVersion: preview.version,
+  });
+  expect(run.mock.calls.at(-1)?.[0].create?.base).toBe("release");
+});
+
+it.skipIf(process.platform === "win32")(
+  "does not publish an extra file staged by a commit hook",
+  async () => {
+    const { workspace, run, calls } = panel();
+    const preview = await workspace.previewPullRequest("task", "dir", {});
+    writeFileSync(
+      join(work, ".git/hooks/pre-commit"),
+      "#!/bin/sh\necho surprise > extra && git add extra\n",
+      { mode: 0o755 },
+    );
+    await expect(
+      workspace.createPullRequest("task", "dir", {
+        autoCommit: true,
+        previewVersion: preview.version,
+      }),
+    ).rejects.toMatchObject({ problem: { code: "pr_commit_changed" } });
+    expect(calls.flat()).not.toContain("push");
+    expect(run).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  "git@github.com:other/demo.git",
+  "git@github.com:team/demo.git\ngit@github.com:other/demo.git",
+])(
+  "blocks a mismatched or additional push destination %s for both actions",
+  async (url) => {
+    const { workspace, create, calls, setPushUrl, run } = panel();
+    setPushUrl(url);
+    await expect(create()).rejects.toMatchObject({
+      problem: { code: "pr_remote" },
+    });
+    await expect(workspace.push("task", "dir")).rejects.toMatchObject({
+      problem: { code: "pr_remote" },
+    });
+    expect(calls.flat()).not.toContain("push");
+    expect(calls.flat()).not.toContain("add");
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+it("leaves local edits unstaged if the remote branch already diverged", async () => {
+  const { workspace, create, calls } = panel();
+  git("commit", "-am", "before");
+  await workspace.push("task", "dir");
+  git("commit", "--amend", "-m", "after");
+  writeFileSync(join(work, "file"), "uncommitted\n");
+  const head = git("rev-parse", "HEAD");
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "needs_force_push" },
+  });
+  expect(git("rev-parse", "HEAD")).toBe(head);
+  expect(calls.flat()).not.toContain("add");
+  expect(git("diff", "--name-only")).toBe("file");
+});
+
+it("does not open a PR for a remote head replaced while the description is generated", async () => {
+  const { generate, create, run } = panel();
+  generate.mockImplementationOnce(async () => {
+    gitAt(remote, "update-ref", "refs/heads/topic", git("rev-parse", "main"));
+    return undefined;
+  });
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "pr_head_changed" },
+  });
+  expect(run).toHaveBeenCalledOnce();
+});
