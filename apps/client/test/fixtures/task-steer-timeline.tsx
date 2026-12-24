@@ -361,6 +361,10 @@ function Fixture() {
       USER_PURE_IMAGE,
       USER_MIXED_IMAGE,
     ]);
+    syncHost();
+  }
+
+  function syncUserTranscript() {
     transcriptRows.set([
       ...transcriptRows(),
       userSteerRow(7, USER_TEXT_1.text),
@@ -400,6 +404,7 @@ function Fixture() {
           <View style={{ flexDirection: "row", gap: 4, padding: 4 }}>
             <Button label="Leader steer" onPress={addLeaderSteer} />
             <Button label="User steers" onPress={addUserSteers} />
+            <Button label="Sync transcript" onPress={syncUserTranscript} />
             <Button label="Stream more" onPress={streamMore} />
             <Button label="Finish run" onPress={finishRun} />
             <Button

@@ -1165,20 +1165,17 @@ export function Message(props: {
   const pieces = computed(() =>
     runFlowPieces(content().steps, inserts(), progressNotes(), active()),
   );
-  const lastSegmentId = () => {
-    const list = pieces();
-    for (let index = list.length - 1; index >= 0; index--) {
-      const piece = list[index];
-      if (piece?.type === "segment") return piece.segment.id;
-    }
-    return undefined;
-  };
+  // Inserts can follow the active process until the session records their steers.
+  const lastSegmentId = computed(
+    () => pieces().findLast((piece) => piece.type === "segment")?.segment.id,
+  );
   /** Steps across every thinking process; an insert is the boundary, not a step. */
-  const stepCount = () =>
-    content().steps.filter((step) => step.type !== "steer").length;
+  const hasSteps = computed(() =>
+    content().steps.some((step) => step.type !== "steer"),
+  );
   const hasFlow = () =>
     active() ||
-    stepCount() > 0 ||
+    hasSteps() ||
     inserts().length > 0 ||
     progressNotes().length > 0;
   /** Suppress the top header if the very first piece is an insert or progress report (which renders
@@ -1486,6 +1483,54 @@ export function Message(props: {
         if (result === undefined) stopping.set(false);
       });
   }
+
+  const renderProcessSegment = (
+    segment: () => ProcessSegment,
+    ordinal: () => number,
+  ) => {
+    const live = () => lastSegmentId() === segment().id;
+    return (
+      <>
+        <ReasoningPanel
+          steps={() => segment().steps}
+          open={() => processOpen()[ordinal()] ?? false}
+          onOpenChange={(next) => setProcessSegmentOpen(ordinal(), next)}
+          live={live}
+          status={liveStatus}
+          stopBusy={() => stopping() && item().status !== "stopping"}
+          stopDisabled={() => item().status === "stopping"}
+          onStop={stopRun}
+          onSendNow={canSendNow() ? sendQueued : undefined}
+          sendNowBusy={sendingNow}
+        />
+        {/* Reserve the row before the first step so the answer stays put. */}
+        <If when={live()}>
+          <View
+            style={{
+              ...row,
+              justifyContent: "flex-end",
+              paddingRight: space[8],
+              opacity: hasSteps() ? 1 : 0,
+            }}
+          >
+            <View
+              role="button"
+              accessibilityLabel={uiText("processViewMore")}
+              onPress={hasSteps() ? () => process.set(true) : undefined}
+              hoverStyle={{ opacity: opacity.muted }}
+              focusVisibleStyle={focusRing(c())}
+              style={{ cursor: hasSteps() ? "pointer" : undefined }}
+            >
+              <Label variant="caption" tone="muted">
+                {uiText("processViewMore")}
+              </Label>
+            </View>
+          </View>
+        </If>
+      </>
+    );
+  };
+
   async function discard() {
     if (busy()) return;
     busy.set(true);
@@ -1992,7 +2037,7 @@ export function Message(props: {
             else={
               <If
                 when={
-                  stepCount() > 0 ||
+                  hasSteps() ||
                   inserts().length > 0 ||
                   progressNotes().length > 0
                 }
@@ -2039,7 +2084,7 @@ export function Message(props: {
               </If>
             }
           >
-            {/* Public notes and inserts separate collapsed processes. Only the last keeps Stop. */}
+            {/* Public notes and inserts separate collapsed processes. Only the last keeps Stop and View more. */}
             <ProcessFlow
               pieces={pieces()}
               phone={props.phone}
@@ -2089,47 +2134,8 @@ export function Message(props: {
               )}
               textOf={stored}
               pluginsFor={pluginsFor}
-              segment={(segment, ordinal) => (
-                <ReasoningPanel
-                  steps={() => segment().steps}
-                  open={() => processOpen()[ordinal()] ?? false}
-                  onOpenChange={(next) =>
-                    setProcessSegmentOpen(ordinal(), next)
-                  }
-                  live={() => lastSegmentId() === segment().id}
-                  status={liveStatus}
-                  stopBusy={() => stopping() && item().status !== "stopping"}
-                  stopDisabled={() => item().status === "stopping"}
-                  onStop={stopRun}
-                  onSendNow={canSendNow() ? sendQueued : undefined}
-                  sendNowBusy={sendingNow}
-                />
-              )}
+              segment={renderProcessSegment}
             />
-            {/* The whole run, in the panel a task run is read in. Before the
-             * first step there is nothing more to see: kept, so the first step
-             * moves nothing. */}
-            <View
-              style={{
-                ...row,
-                justifyContent: "flex-end",
-                paddingRight: space[8],
-                opacity: stepCount() ? 1 : 0,
-              }}
-            >
-              <View
-                role="button"
-                accessibilityLabel={uiText("processViewMore")}
-                onPress={stepCount() ? () => process.set(true) : undefined}
-                hoverStyle={{ opacity: opacity.muted }}
-                focusVisibleStyle={focusRing(c())}
-                style={{ cursor: stepCount() ? "pointer" : undefined }}
-              >
-                <Label variant="caption" tone="muted">
-                  {uiText("processViewMore")}
-                </Label>
-              </View>
-            </View>
           </If>
           <If
             when={

@@ -47,7 +47,7 @@
 
 [Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。
 
-所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
+所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。运行中，「查看全部」紧跟带有「停止」的过程段。即使[插话先于会话记录到达](../../apps/client/test/task-steer-timeline.test.tsx)，按钮也留在该段下方。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
 
 ## 运行中收到排队消息
 
