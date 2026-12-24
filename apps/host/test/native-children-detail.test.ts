@@ -856,8 +856,9 @@ describe("native subagent routing across runtimes", () => {
     )!;
     expect(toolStep.outputTruncated).toBe(true);
     expect((toolStep.output ?? "").length).toBeLessThanOrEqual(120);
-    expect(detail.truncated).toBe(true);
-    expect(detail.truncationReasons).toContain("size_limit");
+    // Per-step output clipping marks only the step itself, not the child-wide retention banner.
+    expect(detail.truncated).toBe(false);
+    expect(detail.truncationReasons).toEqual([]);
 
     // Push many more steps to verify step_limit + byte cap enforcement
     for (let i = 0; i < 20; i++) {
@@ -880,9 +881,172 @@ describe("native subagent routing across runtimes", () => {
     expect(
       Buffer.byteLength(JSON.stringify(capped.steps), "utf8"),
     ).toBeLessThanOrEqual(2048 + 512);
+    expect(capped.truncated).toBe(true);
+    expect(
+      capped.truncationReasons.includes("size_limit") ||
+        capped.truncationReasons.includes("step_limit"),
+    ).toBe(true);
     expect(MAX_CHILD_STEPS).toBe(200);
     expect(MAX_TOOL_OUTPUT_CHARS).toBe(4000);
     expect(MAX_CHILD_TOTAL_BYTES).toBe(128 * 1024);
+  });
+
+  it("keeps child-wide truncationReasons empty for per-step clipping until total byte or step limits are hit", () => {
+    const tracker = new NativeChildren("codex", {
+      limits: {
+        maxSteps: 50,
+        maxStepTextChars: 120,
+        maxToolInputChars: 120,
+        maxToolOutputChars: 120,
+        maxTotalBytes: 8 * 1024,
+      },
+    });
+    tracker.see(
+      {
+        kind: "task_started",
+        taskId: "child-review",
+        childSessionId: "child-review",
+        taskType: "agent",
+        description: "/root/review",
+        background: true,
+        sessionId: "root",
+        agentPath: [],
+        seq: 1,
+        receivedAt: 1000,
+      },
+      "root",
+    );
+    const id = tracker.view()[0]!.id;
+
+    // 1. Per-step text clipping (single chunk and streamed continuation) within total budget.
+    tracker.see(
+      {
+        kind: "text_delta",
+        messageId: "m-1",
+        text: "a".repeat(200),
+        sessionId: "child-review",
+        agentPath: [],
+        seq: 2,
+        receivedAt: 1001,
+      },
+      "root",
+    );
+    const seqAfterFirstText = tracker.detail("sess-1", id, "s1", true)!.seq;
+    tracker.see(
+      {
+        kind: "text_delta",
+        messageId: "m-2",
+        text: "b".repeat(120),
+        sessionId: "child-review",
+        agentPath: [],
+        seq: 3,
+        receivedAt: 1002,
+      },
+      "root",
+    );
+    const seqBeforeOverflowDelta = tracker.detail(
+      "sess-1",
+      id,
+      "s1",
+      true,
+    )!.seq;
+    tracker.see(
+      {
+        kind: "text_delta",
+        messageId: "m-2",
+        text: "overflow",
+        sessionId: "child-review",
+        agentPath: [],
+        seq: 4,
+        receivedAt: 1003,
+      },
+      "root",
+    );
+    const afterTextClip = tracker.detail("sess-1", id, "s1", true)!;
+    expect(afterTextClip.seq).toBeGreaterThan(seqAfterFirstText);
+    expect(afterTextClip.seq).toBeGreaterThan(seqBeforeOverflowDelta);
+    expect(
+      afterTextClip.steps.every(
+        (step) => step.kind === "text" && step.truncated === true,
+      ),
+    ).toBe(true);
+    expect(afterTextClip.truncated).toBe(false);
+    expect(afterTextClip.truncationReasons).toEqual([]);
+
+    // 2. Per-step tool input & output clipping within total budget (mirrors /root/review).
+    tracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "exec-1",
+        tool: "commandExecution",
+        input: JSON.stringify({ cmd: "c".repeat(240) }),
+        sessionId: "child-review",
+        agentPath: [],
+        seq: 5,
+        receivedAt: 1004,
+      },
+      "root",
+    );
+    tracker.see(
+      {
+        kind: "tool_call_ended",
+        callId: "exec-1",
+        content: [{ type: "text", text: "d".repeat(500) }],
+        result: "ok",
+        exitCode: 0,
+        sessionId: "child-review",
+        agentPath: [],
+        seq: 6,
+        receivedAt: 1005,
+      },
+      "root",
+    );
+
+    const afterStepClips = tracker.detail("sess-1", id, "s1", true)!;
+    const toolStep = afterStepClips.steps.find(
+      (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+        step.kind === "tool" && step.callId === "exec-1",
+    )!;
+    expect(toolStep.outputTruncated).toBe(true);
+    expect((toolStep.output ?? "").length).toBe(120);
+    expect(afterStepClips.truncated).toBe(false);
+    expect(afterStepClips.truncationReasons).toEqual([]);
+    expect(tracker.view()[0]!.truncated).toBeUndefined();
+    expect(tracker.view()[0]!.truncationReasons).toBeUndefined();
+
+    // 3. Exhausting maxTotalBytes genuinely triggers child-wide size_limit.
+    for (let i = 0; i < 40; i++) {
+      tracker.see(
+        {
+          kind: "tool_call_started",
+          callId: `exec-fill-${i}`,
+          tool: "commandExecution",
+          input: `cmd-${i}`,
+          sessionId: "child-review",
+          agentPath: [],
+          seq: 100 + i * 2,
+          receivedAt: 2000 + i * 2,
+        },
+        "root",
+      );
+      tracker.see(
+        {
+          kind: "tool_call_ended",
+          callId: `exec-fill-${i}`,
+          content: [{ type: "text", text: "z".repeat(120) }],
+          result: "ok",
+          exitCode: 0,
+          sessionId: "child-review",
+          agentPath: [],
+          seq: 101 + i * 2,
+          receivedAt: 2001 + i * 2,
+        },
+        "root",
+      );
+    }
+    const exhausted = tracker.detail("sess-1", id, "s1", true)!;
+    expect(exhausted.truncated).toBe(true);
+    expect(exhausted.truncationReasons).toContain("size_limit");
   });
 });
 

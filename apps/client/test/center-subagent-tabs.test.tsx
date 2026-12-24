@@ -45,10 +45,15 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   expect(sent(app)).not.toContain("conversations.send");
 
   // Expand the collapsible tool summary and Read tool card inside the unified timeline.
+  // Per-step outputTruncated shows the local preview-truncated note inside the card without a tab-wide banner.
+  expect(app.shows("text:输出或步骤数已达保留上限，部分内容已截断")).toBe(
+    false,
+  );
   await app.press("text:读取 auth.ts");
   await app.waitFor("text:Read · src/auth.ts");
   await app.press("text:Read · src/auth.ts");
   await app.waitFor("text:export function verifyToken() {}");
+  expect(app.shows("text:预览已截断")).toBe(true);
 
   // Push a live update while subagent 1 is open -> appears immediately!
   await app.press("label:Push live");
