@@ -296,18 +296,21 @@ test("high-res, ultra-wide, and ultra-tall message pictures stay within viewport
   // Underlying chat message remains interactive after closing.
   expect(app.shows(hiresChip)).toBe(true);
 
-  // 4. Explicit high-res (2400×1600), ultra-wide (3200×400), and ultra-tall (400×3200)
-  // dimensions stay proportionally fitted strictly inside the bounded stage.
+  // 4. Explicit high-res (2400×1600), ultra-wide (3200×400), ultra-tall (400×3200),
+  // and degenerate 0×0 dimensions stay proportionally fitted strictly inside the bounded stage.
+  await app.press("label:Open invalid index");
+  expect(app.shows("id:picture-stage")).toBe(false);
+
   await app.press("label:Open sized gallery");
-  await app.waitFor(bar("1 / 3 · sized-hires.png · 2400×1600"));
+  await app.waitFor(bar("1 / 4 · sized-hires.png · 2400×1600"));
   await app.wait(50);
   assertBounded(2400 / 1600);
   await app.press("label:Next");
-  await app.waitFor(bar("2 / 3 · sized-wide.png · 3200×400"));
+  await app.waitFor(bar("2 / 4 · sized-wide.png · 3200×400"));
   await app.wait(50);
   assertBounded(3200 / 400);
   await app.press("label:Next");
-  await app.waitFor(bar("3 / 3 · sized-tall.png · 400×3200"));
+  await app.waitFor(bar("3 / 4 · sized-tall.png · 400×3200"));
   await app.wait(50);
   assertBounded(400 / 3200);
   // Zooming an ultra-tall 3200px image to 1:1 never pushes Close button or dialog off screen.
@@ -322,7 +325,49 @@ test("high-res, ultra-wide, and ultra-tall message pictures stay within viewport
   expect(tallZoomedClose!.x + tallZoomedClose!.width).toBeLessThanOrEqual(
     width - 24,
   );
-  await app.press("id:lightbox-backdrop", { position: { x: 8, y: 8 } });
+  // Degenerate 0×0 metadata falls back to a visible bounded box instead of 1×1 or NaN.
+  await app.press("label:Next");
+  await app.waitFor(bar("4 / 4 · sized-zero.png · 0×0"));
+  await app.wait(50);
+  const zeroImg = app.layout("id:picture-stage >> id:picture-image");
+  expect(zeroImg).toBeTruthy();
+  expect(zeroImg!.width).toBeGreaterThan(100);
+  expect(zeroImg!.height).toBeGreaterThan(100);
+  // Bottom-right backdrop corner also dismisses cleanly without any wrapper blocking hit-tests.
+  await app.press("id:lightbox-backdrop", {
+    position: { x: width - 8, y: height - 8 },
+  });
+  await app.waitUntil(() => !app.shows("id:picture-stage"));
+});
+
+test("tiny window clamps outer margins so the dialog and Close button stay usable inside the viewport", async () => {
+  const width = 260;
+  const height = 260;
+  const app = await open("./fixtures/lightbox.tsx", {
+    platform: "macos",
+    width,
+    height,
+    network: largeNetwork,
+  });
+
+  await app.press("label:Open sized gallery");
+  await app.waitFor(bar("1 / 4 · sized-hires.png · 2400×1600"));
+  await app.wait(50);
+
+  const dialog = app.layout("id:lightbox-dialog");
+  expect(dialog).toBeTruthy();
+  expect(dialog!.x).toBeGreaterThanOrEqual(0);
+  expect(dialog!.y).toBeGreaterThanOrEqual(0);
+  expect(dialog!.width).toBeGreaterThanOrEqual(200);
+  expect(dialog!.height).toBeGreaterThanOrEqual(200);
+  expect(dialog!.x + dialog!.width).toBeLessThanOrEqual(width);
+  expect(dialog!.y + dialog!.height).toBeLessThanOrEqual(height);
+
+  const closeBtn = app.layout("label:Close");
+  expect(closeBtn).toBeTruthy();
+  expect(closeBtn!.x + closeBtn!.width).toBeLessThanOrEqual(width);
+  expect(closeBtn!.y + closeBtn!.height).toBeLessThanOrEqual(height);
+  await app.press("label:Close");
   await app.waitUntil(() => !app.shows("id:picture-stage"));
 });
 

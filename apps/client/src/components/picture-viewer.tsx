@@ -15,12 +15,12 @@ import { border, control, icon, radius, shadow, space } from "./tokens";
 const headerHeight = { desktop: 40, phone: 44 } as const;
 
 /** Safe outer margin around the viewer frame so the scrim stays visible and clickable. */
-const frameInset = { desktop: 40, tablet: 32, phone: 16 } as const;
+const frameInset = { desktop: 48, tablet: 32, phone: 16 } as const;
 
 /** Minimum top clearance on desktop to stay below hidden title bars and macOS traffic lights. */
 const desktopTopClearance = 48;
 
-/** Minimum viewer frame size when computing viewport-inset dimensions. */
+/** Minimum viewer frame size reserved before clamping outer margins on tiny windows. */
 const minFrameSize = 200;
 
 /** Default box before an image's natural dimensions are known. */
@@ -52,6 +52,16 @@ interface PixelSize {
 // lightbox size it at once the next time.
 const sizes = new Map<string, PixelSize>();
 
+function validSize(size?: PixelSize): PixelSize | undefined {
+  return size &&
+    Number.isFinite(size.width) &&
+    Number.isFinite(size.height) &&
+    size.width > 0 &&
+    size.height > 0
+    ? size
+    : undefined;
+}
+
 /** `size` scaled down, never up, to fit strictly within `width` × `height`. */
 function fit(size: PixelSize, width: number, height: number): PixelSize {
   const boundWidth = Math.max(1, Math.floor(width));
@@ -73,7 +83,9 @@ function PictureImage(props: {
   maxHeight: number;
   actual?: boolean;
 }) {
-  const size = signal(props.picture.size ?? sizes.get(props.picture.key));
+  const size = signal(
+    validSize(props.picture.size) ?? sizes.get(props.picture.key),
+  );
   const maxW = () => Math.max(1, Math.floor(props.maxWidth));
   const maxH = () => Math.max(1, Math.floor(props.maxHeight));
   const box = () => {
@@ -118,9 +130,11 @@ function PictureImage(props: {
             objectFit: "contain",
           }}
           onLoad={(event) => {
-            if (event.size.width <= 0 || event.size.height <= 0) return;
-            if (!props.picture.size) sizes.set(props.picture.key, event.size);
-            size.set(event.size);
+            const loaded = validSize(event.size);
+            if (!loaded) return;
+            if (!validSize(props.picture.size))
+              sizes.set(props.picture.key, loaded);
+            size.set(loaded);
           }}
         />
       )}
@@ -191,13 +205,17 @@ export function Lightbox(props: {
   index: () => number | undefined;
   onIndex: (index: number | undefined) => void;
 }) {
+  const activeIndex = () => {
+    const i = props.index();
+    const len = props.pictures().length;
+    if (i === undefined || i < 0 || len === 0) return undefined;
+    return Math.min(i, len - 1);
+  };
   return (
-    <If when={props.index() !== undefined && props.pictures().length > 0}>
+    <If when={activeIndex() !== undefined}>
       <LightboxDialog
         pictures={props.pictures}
-        index={() =>
-          Math.min(props.index() ?? 0, Math.max(0, props.pictures().length - 1))
-        }
+        index={() => activeIndex() ?? 0}
         onIndex={props.onIndex}
       />
     </If>
@@ -311,7 +329,12 @@ function LightboxDialog(props: {
   const actual = signal(false);
   const count = () => props.pictures().length;
   const picture = () => props.pictures()[props.index()]!;
-  const close = () => props.onIndex(undefined);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    props.onIndex(undefined);
+  };
   const step = (by: number) => {
     const next = props.index() + by;
     if (next < 0 || next >= count()) return;
@@ -325,24 +348,31 @@ function LightboxDialog(props: {
   );
   const phone = () => layout() === "phone" || windowSize().width < 600;
   const tablet = () => !phone() && windowSize().width < 1200;
-  const inset = () =>
-    phone()
+  const margin = () => {
+    const win = windowSize();
+    const safe = insets();
+    const base = phone()
       ? frameInset.phone
       : tablet()
         ? frameInset.tablet
         : frameInset.desktop;
-  const marginTop = () =>
-    phone()
-      ? insets().top + frameInset.phone
-      : Math.max(insets().top + inset(), desktopTopClearance);
-  const marginBottom = () => Math.max(insets().bottom + inset(), inset());
-  const marginLeft = () => Math.max(insets().left + inset(), inset());
-  const marginRight = () => Math.max(insets().right + inset(), inset());
+    const capX = Math.max(0, Math.floor((win.width - minFrameSize) / 2));
+    const capY = Math.max(0, Math.floor((win.height - minFrameSize) / 2));
+    const topTarget = phone()
+      ? safe.top + base
+      : Math.max(safe.top + base, desktopTopClearance);
+    return {
+      top: Math.min(topTarget, Math.max(safe.top, capY)),
+      bottom: Math.min(safe.bottom + base, Math.max(safe.bottom, capY)),
+      left: Math.min(safe.left + base, Math.max(safe.left, capX)),
+      right: Math.min(safe.right + base, Math.max(safe.right, capX)),
+    };
+  };
   const bar = () => (phone() ? headerHeight.phone : headerHeight.desktop);
-  const frameWidth = () =>
-    Math.max(minFrameSize, windowSize().width - marginLeft() - marginRight());
-  const frameHeight = () =>
-    Math.max(minFrameSize, windowSize().height - marginTop() - marginBottom());
+  const stageFallbackWidth = () =>
+    Math.max(1, windowSize().width - margin().left - margin().right);
+  const stageFallbackHeight = () =>
+    Math.max(1, windowSize().height - margin().top - margin().bottom - bar());
   const title = () =>
     uiText("pictureTitle", {
       index: props.index() + 1,
@@ -356,7 +386,7 @@ function LightboxDialog(props: {
       phone={phone()}
       accessibilityLabel={title()}
       accessibilityDescription={uiText("pictureHint")}
-      style={{ ...fill }}
+      style={fill}
       onOpenChange={({ open }) => {
         if (!open) close();
       }}
@@ -375,97 +405,85 @@ function LightboxDialog(props: {
             onPress={close}
           />
           <View
+            role="dialog"
+            testID="lightbox-dialog"
+            desktop={{ windowDrag: false }}
+            accessibilityLabel={title()}
             style={{
-              ...fill,
-              paddingTop: marginTop(),
-              paddingBottom: marginBottom(),
-              paddingLeft: marginLeft(),
-              paddingRight: marginRight(),
-              alignItems: "center",
-              justifyContent: "center",
-              pointerEvents: "box-none",
+              position: "absolute",
+              top: margin().top,
+              right: margin().right,
+              bottom: margin().bottom,
+              left: margin().left,
+              backgroundColor: c().canvas,
+              borderWidth: border.hair,
+              borderColor: c().border,
+              borderRadius: radius.xl,
+              overflow: "hidden",
+              boxShadow: shadow().modal,
             }}
           >
             <View
-              role="dialog"
-              testID="lightbox-dialog"
+              testID="lightbox-header"
               desktop={{ windowDrag: false }}
-              accessibilityLabel={title()}
               style={{
-                width: frameWidth(),
-                height: frameHeight(),
-                maxWidth: "100%",
-                maxHeight: "100%",
-                backgroundColor: c().canvas,
-                borderWidth: border.hair,
+                ...row,
+                gap: space[12],
+                height: bar(),
+                flexShrink: 0,
+                paddingLeft: space[16],
+                paddingRight: space[8],
+                borderBottomWidth: border.hair,
                 borderColor: c().border,
-                borderRadius: radius.xl,
-                overflow: "hidden",
-                boxShadow: shadow().modal,
+                backgroundColor: c().canvas,
               }}
             >
-              <View
-                testID="lightbox-header"
-                desktop={{ windowDrag: false }}
-                style={{
-                  ...row,
-                  gap: space[12],
-                  height: bar(),
-                  flexShrink: 0,
-                  paddingLeft: space[16],
-                  paddingRight: space[8],
-                  borderBottomWidth: border.hair,
-                  borderColor: c().border,
-                  backgroundColor: c().canvas,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <PictureCaption>
-                    {`${count() > 1 ? `${props.index() + 1} / ${count()} · ` : ""}${picture().caption}`}
-                  </PictureCaption>
-                </View>
-                <If when={count() > 1}>
-                  <Button
-                    label={uiText("previous")}
-                    tone="ghost"
-                    labelVariant="caption"
-                    disabled={props.index() === 0}
-                    onPress={() => step(-1)}
-                  />
-                  <Button
-                    label={uiText("next")}
-                    tone="ghost"
-                    labelVariant="caption"
-                    disabled={props.index() === count() - 1}
-                    onPress={() => step(1)}
-                  />
-                </If>
-                <CloseButton
-                  onPress={close}
-                  size={phone() ? control.lg : control.md}
-                  iconSize={icon.md}
-                />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <PictureCaption>
+                  {`${count() > 1 ? `${props.index() + 1} / ${count()} · ` : ""}${picture().caption}`}
+                </PictureCaption>
               </View>
-              <View
-                desktop={{ windowDrag: false }}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  minHeight: 0,
-                  overflow: "hidden",
-                  backgroundColor: c().surface,
-                }}
-              >
-                <PictureStage
-                  picture={picture}
-                  actual={actual}
-                  inset={phone() ? space[8] : space[16]}
-                  fallbackWidth={frameWidth}
-                  fallbackHeight={() => Math.max(1, frameHeight() - bar())}
-                  onToggleActual={() => actual.update((was) => !was)}
-                  onSwipe={(delta) => step(delta)}
+              <If when={count() > 1}>
+                <Button
+                  label={uiText("previous")}
+                  tone="ghost"
+                  labelVariant="caption"
+                  disabled={props.index() === 0}
+                  onPress={() => step(-1)}
                 />
-              </View>
+                <Button
+                  label={uiText("next")}
+                  tone="ghost"
+                  labelVariant="caption"
+                  disabled={props.index() === count() - 1}
+                  onPress={() => step(1)}
+                />
+              </If>
+              <CloseButton
+                onPress={close}
+                size={phone() ? control.lg : control.md}
+                iconSize={icon.md}
+              />
+            </View>
+            <View
+              desktop={{ windowDrag: false }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                minHeight: 0,
+                overflow: "hidden",
+                backgroundColor: c().surface,
+              }}
+            >
+              <PictureStage
+                picture={picture}
+                actual={actual}
+                inset={phone() ? space[8] : space[16]}
+                fallbackWidth={stageFallbackWidth}
+                fallbackHeight={stageFallbackHeight}
+                onToggleActual={() => actual.update((was) => !was)}
+                onSwipe={(delta) => step(delta)}
+              />
             </View>
           </View>
         </Regular>

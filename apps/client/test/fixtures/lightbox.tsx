@@ -44,6 +44,13 @@ const sizedPictures: ViewedPicture[] = [
     src: () => tinyDataUrl,
     failed: () => false,
   },
+  {
+    key: "sized-zero",
+    caption: "sized-zero.png · 0×0",
+    size: { width: 0, height: 0 },
+    src: () => tinyDataUrl,
+    failed: () => false,
+  },
 ];
 
 /**
@@ -116,6 +123,10 @@ function Fixture() {
             <Button
               label="Open sized gallery"
               onPress={() => sizedIndex.set(0)}
+            />
+            <Button
+              label="Open invalid index"
+              onPress={() => sizedIndex.set(-1)}
             />
             <Message
               item={item}
