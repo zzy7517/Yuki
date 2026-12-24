@@ -85,8 +85,10 @@ export function ComposerRecipients(props: {
   /** The agents whose reply is running in this chat, with the reply to stop. */
   running: { id: string; activeReplyId?: string | undefined }[];
   names: string;
-  /** Busy recipients a new message would join (steer), by name. */
+  /** Busy recipients a new message would join (steer) or wait behind (queue), by name. */
   waitsFor: string;
+  /** How a message meets a busy recipient's turn (`steer` joins immediately, `queue` waits). */
+  sendMode?: "steer" | "queue";
   onChangeMentions: (mentions: string[] | null) => void;
   onToggleRecipient: (agentId: string) => void;
   conversationId: string;
@@ -116,7 +118,9 @@ export function ComposerRecipients(props: {
         : uiText("agentBusyOneTitle", { names: name });
     }
     if (props.waitsFor)
-      return uiText("waitsUntilFinishes", { names: props.waitsFor });
+      return props.sendMode === "queue"
+        ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: props.waitsFor })}`
+        : uiText("waitsUntilFinishes", { names: props.waitsFor });
     if (!props.names) return uiText("chooseWhoShouldReply");
     if (!props.everyone) return uiText("sendingTo", { names: props.names });
     return uiText(

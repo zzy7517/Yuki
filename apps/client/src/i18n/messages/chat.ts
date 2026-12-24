@@ -617,4 +617,14 @@ export const chatMessages = {
   ],
   composerGoalPill: ["Goal", "目标"],
   composerInspectAgent: ["Inspect session", "查看会话详情"],
+  composerMoreActions: ["More actions", "更多操作"],
+  composerDictation: ["Dictation", "听写"],
+  composerDictationToggle: ["Voice dictation", "语音听写"],
+  queuePullBackShortcut: ["Pull back to edit (Esc / ↑)", "撤回编辑 (Esc / ↑)"],
+  queueModeNextTurn: ["Next turn", "下轮发送"],
+  steerModeImmediate: ["Immediate", "立即介入"],
+  typingGuardDockedNotice: [
+    "New request waiting above. Keep typing.",
+    "上方有新的待处理请求，可继续输入",
+  ],
 } as const;

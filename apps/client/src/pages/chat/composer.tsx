@@ -1,16 +1,5 @@
-import { changeGoal, goalDetail, type Goal } from "./native-goal";
-import { StewardMenu } from "./members";
-import { rememberChatAgent } from "./last-chat-agent";
-import {
-  PromptComposerActions,
-  AttachmentSummary,
-  ComposerStatusBar,
-} from "./prompt-composer";
-import { ComposerSessionTray } from "./composer-session-details";
-import { useSessionDetails, type SessionPillKind } from "./session-details";
 import type {
   BusyView,
-  ConversationResults,
   ConversationType,
   MemberView,
   MessageView,
@@ -18,95 +7,54 @@ import type {
   ProjectResults,
   ProjectView,
 } from "@yuki/client-contracts";
-import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import type {
   MenuArtifact,
   MenuItem,
 } from "@yuki/client-contracts/composer-menu";
-import type { Outgoing } from "./composer-draft";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
-import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
 import {
   composerTarget,
   mentionLabel,
 } from "@yuki/client-contracts/composer-target";
 import { routeMessage } from "@yuki/client-contracts/routing";
-import { isPendingMainChat } from "../../services/conversation-kind";
-import {
-  computed,
-  effect,
-  keyboardFrame,
-  platform,
-  signal,
-  untracked,
-  View,
-  windowSize,
-} from "nsh";
-import { focus } from "nsh/base";
-import { overlayShowing } from "../../ui/behaviors/dismissable";
-import { useFocusArea } from "../../app/focus-areas";
-
-import {
-  ActionMenu,
-  Button,
-  colors,
-  grow,
-  Icon,
-  Label,
-  row,
-  textFaces,
-} from "../../components";
-import { MenuRow } from "../../components/menu";
+import { computed, effect, signal, untracked, View } from "nsh";
+import { Button, colors, Label, row, textFaces } from "../../components";
+import { chatText } from "../../components/editor";
 import { StatusDot } from "../../components/status-dot";
-import {
-  attachment,
-  chatText,
-  draft,
-  limit,
-  mention,
-  quote,
-  serialize,
-  submitKeys,
-} from "../../components/editor";
-import { showToast } from "../../components/toast";
-import {
-  border,
-  control,
-  icon,
-  opacity,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../../components/tokens";
-import { localizedText as t, uiText } from "../../i18n";
-import { useFeatures } from "../../services/features";
-import { followSession, useHost } from "../../services/host";
-import { hostIdentity } from "../../services/host-storage-key";
-import { problemText } from "../../services/problem-text";
-import {
-  invokePluginSlash,
-  isTaskOnlyPluginAction,
-  matchPluginSlash,
-  pluginActionsOf,
-} from "../../plugins";
-import {
-  drainOutbox,
-  openComposerDraft,
-  placeOutgoing,
-  discardOutgoing,
-  retryOutgoing,
-} from "./composer-draft";
-
-import { Dictation } from "./dictation";
-import { ComposerRecipients } from "./composer-recipients";
-import { HeldMessages } from "./held-messages";
-import { activeReply } from "./member-status";
-
+import { border, control, radius, space } from "../../components/tokens";
+import { uiText } from "../../i18n";
 import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
-import { extractArtifactCitations } from "./artifact-annotation";
-import { deliveries } from "./outbox";
+import { useFeatures } from "../../services/features";
+import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
+import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { addressedIn, type Addressing } from "./addressing";
+import { ultraNarrowThreshold } from "./composer-action-bar";
+import { openComposerDraft } from "./composer-draft";
+import {
+  ComposerEditorCard,
+  editorPad,
+  useComposerEditorHost,
+} from "./composer-editor-host";
+import {
+  blocksOf,
+  createComposerOutboxController,
+} from "./composer-outbox-controller";
+import { ComposerRecipients } from "./composer-recipients";
+import { ComposerSessionTray } from "./composer-session-details";
+import { ComposerSlashPanel, useComposerSlash } from "./composer-slash";
+import { Dictation } from "./dictation";
+import { HeldMessages } from "./held-messages";
+import { rememberChatAgent } from "./last-chat-agent";
+import { activeReply } from "./member-status";
+import { StewardMenu } from "./members";
+import {
+  AttachmentSummary,
+  ComposerStatusBar,
+  PromptComposerActions,
+} from "./prompt-composer";
+import { useSessionDetails, type SessionPillKind } from "./session-details";
 
 interface ComposerProps {
   active?: boolean;
@@ -190,6 +138,10 @@ export interface AddressableAgent {
 /** Quotes already put in a draft: a composer made again (the chat opened again) skips them. */
 const quoted = new WeakSet<object>();
 
+const footHeight = space[40];
+/** Width below which the secondary status row folds cost & cache details into the usage tray. */
+const narrowStatusAt = 520;
+
 function sameAddressing(
   a: Addressing | undefined,
   b: Addressing | undefined,
@@ -223,18 +175,11 @@ export function Composer(props: ComposerProps) {
   );
 }
 
-/** The editor's padding: comfortable inset inside the floating composer card. */
-const editorPad = { top: space[12], bottom: space[8], left: space[12] };
-const footHeight = space[40];
-/** Width below which the secondary status row folds cost & cache details into the usage tray. */
-const narrowStatusAt = 520;
-
 /** The box while the saved draft loads: its outline at the empty box's height, so the layout
  * does not jump. */
 function ComposerShell(props: { phone: boolean }) {
   const c = colors();
   const type = textFaces();
-  // Match the inset field's two edges even before the draft has loaded.
   const height = () =>
     type("body").prose +
     editorPad.top +
@@ -270,28 +215,22 @@ function ComposerBody(
 ) {
   const host = useHost();
   const c = colors();
+  const { store, origin } = props;
+  const conversationId = props.id;
+
   const switching = signal(false);
   const composerWidth = signal<number | undefined>(undefined);
+  const cardWidth = signal<number | undefined>(undefined);
+  const dictationOpen = signal(false);
+  const expandedDetail = signal<SessionPillKind | "usage" | null>(null);
+  const delivery = signal<"steer" | "queue">("steer");
+
   const narrow = () =>
     props.phone ||
     (composerWidth() !== undefined && composerWidth()! < narrowStatusAt);
-  const field = () => ({
-    borderWidth: border.hair,
-    borderColor: editor.focused() ? c().ink : c().border,
-    borderRadius: radius.xl,
-    backgroundColor: c().input,
-  });
-  const { store, origin } = props;
-  const conversationId = props.id;
-  const flush = () =>
-    void drainOutbox(store, host, origin, conversationId, (answer) =>
-      props.onSent?.(answer.message.conversationId),
-    );
-  const { edit } = store;
   const offline = () => props.phone && host.disconnected();
   const blocked = () => !!props.blocked || offline();
 
-  /** Who took part: a name, and whether each is answering in this chat now. */
   const members = computed(() =>
     props.members.map((member) => ({
       id: member.agentId,
@@ -299,10 +238,6 @@ function ComposerBody(
       busy: activeReply(member.status),
     })),
   );
-  /**
-   * Who `@` can name, as `composerTarget` and `routeMessage` read a chat's "members": everyone
-   * that can work in the project on this host's version, else (an older host) whoever took part.
-   */
   const addressable = computed((): AddressableAgent[] => {
     if (props.addressable) return props.addressable;
     return props.members
@@ -312,7 +247,6 @@ function ComposerBody(
         name: host.agent(member.agentId)?.name ?? member.agentId,
       }));
   });
-  /** The Leader as the target's default recipient. */
   const leader = () =>
     props.leader
       ? {
@@ -320,6 +254,7 @@ function ComposerBody(
           name: host.agentDisplay(props.leader)?.name ?? props.leader,
         }
       : undefined;
+
   const files = signal<string[]>([]);
   const artifactsList = useArtifactsList(host, {
     subscribe: false,
@@ -339,9 +274,6 @@ function ComposerBody(
       .catch(() => {
         filesAsked = false;
       });
-  }
-  function askArtifacts() {
-    artifactsList.request();
   }
   const menuArtifacts = computed((): MenuArtifact[] => {
     if (!host.can("artifacts.list")) return [];
@@ -377,7 +309,6 @@ function ComposerBody(
         version: item.version,
         kind: artifactKindLabel(item.artifactKind),
       });
-    // Working in another chat of this project: said where it is, as the chip says it.
     const elsewhere = addressable().find(
       (agent) => agent.id === item.memberId,
     )?.busyIn;
@@ -385,145 +316,72 @@ function ComposerBody(
     return uiText(item.hint ? "memberWorking" : "askForAReply");
   }
 
-  const uploads = store.uploads(host, conversationId);
-  const files$ = attachment({ uploads, blocked });
-  const limits = limit();
-  const out = serialize(uploads);
-  const quotes = quote();
-  const draftPlugin = draft({
-    save: (doc) => edit({ doc }),
-    flush: () => void store.flush(),
-  });
-  // Upload states change without the document changing: re-read them for the Send button.
-  effect(() => {
-    store.states();
-    out.refresh();
-  });
-  /** The agents `@` names, for reading a message's mentions back. */
   const mentionRefs = () =>
     addressable().map((agent) => ({
       id: agent.id,
       label: mentionLabel(agent, addressable()),
     }));
-  // The chat's text (formatted, Markdown as you type; long pastes folded; code as code) with the
-  // composer's own: the send keys, `@`, files, the draft, the length limit, quotes.
-  const editor = chatText.createEditor({
-    doc: untracked(() => store.doc()),
-    plugins: [
-      submitKeys({
-        onSubmit: () => send(),
-        escape: () =>
-          props.writing && out.state().blank ? stopConversation : undefined,
-      }),
-      // Where no other agent can be addressed, `@` offers the project's files and `#` the tasks
-      // there, not people.
-      mention({
-        members: props.group
-          ? () =>
-              addressable().map((agent) => ({
-                id: agent.id,
-                name: mentionLabel(agent, addressable()),
-                busy: members().some(
-                  (member) => member.id === agent.id && member.busy,
-                ),
-              }))
-          : undefined,
-        files,
-        artifacts: menuArtifacts,
-        onFiles: askFiles,
-        onArtifacts: askArtifacts,
-        tasks: () => host.tasks(),
-        groupId: conversationId,
-        describe,
-        wide: () => props.tablet,
-      }),
-      files$,
-      draftPlugin,
-      limits,
-      quotes,
-      out,
-    ],
-  });
-  // Flush debounced draft writes when leaving the editor or switching away from this chat.
-  let wasFocused = untracked(editor.focused);
-  effect(() => {
-    const nowFocused = editor.focused();
-    if (wasFocused && !nowFocused) untracked(() => draftPlugin.flush());
-    wasFocused = nowFocused;
-  });
-  let wasActive = props.active !== false;
-  effect(() => {
-    const nowActive = props.active !== false;
-    if (wasActive && !nowActive) untracked(() => draftPlugin.flush());
-    wasActive = nowActive;
-  });
-  // The page asked for the box to be emptied (a `/clear` agreed to after the host asked what it
-  // would reach).
-  let asks = untracked(() => store.clearing());
-  effect(() => {
-    if (store.clearing() === asks) return;
-    asks = store.clearing();
-    untracked(() => editor.clear());
-  });
-  // Central tabs keep their editors mounted. Only the visible one owns the
-  // composer stop. A refresh or a question being answered is not a tab switch.
-  const canFocus = () =>
-    props.active !== false && !props.deferFocus && !blocked();
-  effect(() => {
-    if (props.active === false) return;
-    untracked(() => {
-      useFocusArea({
-        id: "composer",
-        focus: () => {
-          if (canFocus()) editor.focus();
-        },
-        focused: () => editor.focused(),
-      });
-    });
-  });
-  // Choose the initial caret before mounting. A later refresh must not move it.
-  const resume = untracked(() => !isBlankDoc(editor.doc()));
-  const initialFocus = (props.autoFocus || resume) && canFocus();
-  if (initialFocus && props.autoFocus && resume)
-    editor.session.run(focus("end"));
 
-  // Closing the last extra tab removes its focus target. Preserve roving focus
-  // while any tabs remain and never summon the phone keyboard on return.
-  if (props.hasTaskTabs) {
-    let hadTabs = props.hasTaskTabs();
-    effect(() => {
-      const open = Boolean(props.hasTaskTabs?.());
-      const returning = hadTabs && !open;
-      hadTabs = open;
-      if (!returning) return;
-      const restore = () => {
-        if (
-          !props.hasTaskTabs?.() &&
-          props.autoFocus &&
-          canFocus() &&
-          !overlayShowing()
-        )
-          editor.focus();
-      };
-      // In a browser the editor cannot take focus until the display change
-      // has reached the DOM. Cancel a pending handoff on navigation.
-      if (platform.os === "web") {
-        const timer = setTimeout(restore, 0);
-        return () => clearTimeout(timer);
-      }
-      queueMicrotask(restore);
-    });
+  function stopConversation() {
+    void host.action(() =>
+      host.call("conversations", "stop", { conversationId }),
+    );
   }
+
+  const outboxSignal = signal<
+    ReturnType<typeof createComposerOutboxController> | undefined
+  >(undefined);
+
+  const editorHost = useComposerEditorHost({
+    host,
+    store,
+    conversationId,
+    active: () => props.active !== false,
+    deferFocus: () => Boolean(props.deferFocus),
+    autoFocus: () => Boolean(props.autoFocus),
+    blocked,
+    group: () => props.group,
+    tablet: () => props.tablet,
+    hasTaskTabs: props.hasTaskTabs,
+    mentionMembers: () =>
+      addressable().map((agent) => ({
+        id: agent.id,
+        name: mentionLabel(agent, addressable()),
+        busy: members().some((member) => member.id === agent.id && member.busy),
+      })),
+    files,
+    artifacts: menuArtifacts,
+    onFiles: askFiles,
+    onArtifacts: () => artifactsList.request(),
+    tasks: () => host.tasks(),
+    describe,
+    onSubmit: () => outboxSignal()?.send(),
+    escape: ({ isBlank }) => {
+      // Unified Escape stack: overlays -> open tray/panel -> cancel rewind -> pull latest held -> stop reply.
+      if (overlayShowing()) return undefined;
+      if (expandedDetail()) return () => expandedDetail.set(null);
+      if (dictationOpen()) return () => dictationOpen.set(false);
+      const currentOutbox = outboxSignal();
+      if (store.rewinding()) return () => currentOutbox?.cancelRewind();
+      const boxEmpty = isBlank();
+      if (boxEmpty && currentOutbox?.heldQueue.canPullLatest()) {
+        return () => void currentOutbox.heldQueue.pullLatest();
+      }
+      if (props.writing && boxEmpty) return stopConversation;
+      return undefined;
+    },
+    canPullHeld: () => Boolean(outboxSignal()?.heldQueue.canPullLatest()),
+    onPullHeld: () => void outboxSignal()?.heldQueue.pullLatest(),
+  });
+
+  const { editor, files$, limits, out, quotes, draftPlugin, typingGuard } =
+    editorHost;
+
   const text = computed(() => {
     editor.revision();
     return out.text();
   });
-  /**
-   * On this host's version of a project's chat (`addressable` given) who the draft addresses is
-   * read from its document: an `@` is for the one message it is in, and what the chips keep is
-   * only a chip's own choice. An older host's is read from the Markdown (`composerTarget`), as
-   * before, where an `@` was kept for the next message too.
-   */
+
   const namedOnly = () => props.group && props.addressable !== undefined;
   const addressed = computed(
     (): Addressing | undefined => {
@@ -532,8 +390,6 @@ function ComposerBody(
     },
     { equals: sameAddressing },
   );
-  // Keep invalid selections until the person removes them. Filtering them on
-  // a subscription update would turn a private choice into a default send.
   const kept = () => {
     const sticky = store.sticky();
     return sticky && sticky !== "everyone" ? sticky : [];
@@ -551,14 +407,11 @@ function ComposerBody(
     if (found) {
       const hold = kept();
       const steward = leader();
-      // Who goes: those the words name, for this message alone; else those the chips keep; else
-      // the Leader, whom the host picks by itself (a new Leader just applies).
       const named = found.ids.length ? found.ids : hold;
       return {
         kind: "members" as const,
         ids: named.length ? named : steward ? [steward.id] : [],
         mentions: named,
-        // What the chips keep is what they kept: an `@` in the words changes no choice.
         sticky: hold.length ? hold : undefined,
         nameless: found.nameless,
       };
@@ -573,7 +426,7 @@ function ComposerBody(
       nameless: [],
     };
   });
-  /** An `@name` in the words that names nobody: the message waits until it is fixed or taken out. */
+
   const nameless = () => target().nameless;
   const unavailable = computed(() =>
     namedOnly()
@@ -601,8 +454,7 @@ function ComposerBody(
       .filter((member) => member.busy && target().ids.includes(member.id))
       .map((member) => member.name)
       .join(", ");
-  /** Steer unless this send was chosen to wait. The choice only matters while someone is replying. */
-  const delivery = signal<"steer" | "queue">("steer");
+
   const joining = () => {
     const targets = routeMessage(props.kind ?? "group", {
       members: addressable().map((agent) => agent.id),
@@ -616,17 +468,82 @@ function ComposerBody(
   const sendMode = (): "steer" | "queue" =>
     joining().length > 0 && delivery() === "queue" ? "queue" : "steer";
 
-  /** Markdown as blocks to put in the box. */
-  const blocksOf = (doc: DocNode) => doc.content ?? [];
-  /** Text put in from outside (a held message pulled back, a widget's prompt): above the draft. */
-  function prepend(value: string) {
-    const nodes = blocksOf(
-      chatText.read({ text: value, mentions: mentionRefs() }),
+  const answering = () => {
+    if (namedOnly()) {
+      const ids = target().ids;
+      return ids.length === 1
+        ? props.members.find((member) => member.agentId === ids[0])
+        : undefined;
+    }
+    return (
+      props.members.find((member) => member.agentId === props.leader) ??
+      props.members[0]
     );
-    if (isBlankDoc(editor.doc())) editor.insert(nodes);
-    else editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
-    editor.focus();
-  }
+  };
+
+  const slash = useComposerSlash({
+    conversationId,
+    projectId: () => props.projectId,
+    commandsEnabled: () => props.commandsEnabled,
+    membersCount: () => props.members.length,
+    isTaskChat: () => props.agentPicker === "task",
+    namedOnly,
+    answering,
+    text,
+    onClear: editorHost.clearProgrammatically,
+  });
+
+  const state = () => out.state();
+  const routingBlocked = () =>
+    switching() ||
+    props.missingDirectory ||
+    (props.type === "project" && !props.group && !props.leader) ||
+    (namedOnly() && !target().ids.length) ||
+    nameless().length > 0 ||
+    unavailable().length > 0 ||
+    !!occupied() ||
+    slash.goalUnavailable();
+  const sendable = () =>
+    !limits.tooLong() &&
+    !state().blank &&
+    !state().uploading &&
+    !state().failed &&
+    !blocked() &&
+    !routingBlocked() &&
+    state().files <= MAX_ATTACHMENTS;
+
+  const outbox = createComposerOutboxController({
+    host,
+    store,
+    origin,
+    conversationId,
+    projectId: () => props.projectId,
+    kind: () => props.kind ?? "group",
+    group: () => props.group,
+    leader: () => props.leader,
+    agentPicker: () => props.agentPicker,
+    members: () => props.members,
+    addressableIds: () => addressable().map((agent) => agent.id),
+    mentionRefs,
+    held: () => props.held,
+    writing: () => props.writing,
+    sendable,
+    sendMode,
+    target,
+    editor: () => editor,
+    out,
+    flushDraft: (immediate) => draftPlugin.flush(immediate),
+    clearEditorProgrammatically: editorHost.clearProgrammatically,
+    setDocProgrammatically: editorHost.setDocProgrammatically,
+    artifactsList,
+    controlGoal: slash.controlGoal,
+    onResetContext: props.onResetContext,
+    onRewind: props.onRewind,
+    onSent: props.onSent,
+  });
+  outboxSignal.set(outbox);
+
+  // External drafts (widget suggestions, quotes, edit/retract triggers).
   let appliedWidgetDraft: typeof props.widgetDraft;
   effect(() => {
     const suggestion = props.widgetDraft;
@@ -637,7 +554,7 @@ function ComposerBody(
     )
       return;
     appliedWidgetDraft = suggestion;
-    untracked(() => prepend(suggestion.text));
+    untracked(() => outbox.prepend(suggestion.text));
   });
   effect(() => {
     const selected = props.quote;
@@ -651,469 +568,43 @@ function ComposerBody(
     quoted.add(selected);
     untracked(() => quotes.append(selected.text));
   });
-
-  function stopConversation() {
-    void host.action(() =>
-      host.call("conversations", "stop", { conversationId }),
-    );
-  }
-  const state = () => out.state();
-  /** Only a single resolved recipient can supply a session for local commands. */
-  const answering = () => {
-    if (namedOnly()) {
-      const ids = target().ids;
-      return ids.length === 1
-        ? props.members.find((member) => member.agentId === ids[0])
-        : undefined;
-    }
-    return (
-      props.members.find((member) => member.agentId === props.leader) ??
-      props.members[0]
-    );
-  };
-  const isTaskChat = () => props.agentPicker === "task";
-  const pluginSlashEntries = computed<
-    ConversationResults["commands"]["commands"]
-  >(() =>
-    host.can("plugins.runSlash")
-      ? pluginActionsOf(host)
-          .filter(
-            (action) =>
-              Boolean(action.slash) &&
-              (isTaskChat() || !isTaskOnlyPluginAction(action)),
-          )
-          .map((action) => ({
-            name: action.slash!,
-            ...(action.description === undefined
-              ? { description: action.label }
-              : { description: action.description }),
-            ...(action.slashHint === undefined
-              ? {}
-              : { argumentHint: action.slashHint }),
-          }))
-      : [],
-  );
-  /** The page enables commands. Older hosts only have them in a chat of one.
-   * Host-intercepted plugin slash commands also work in task chats without leaking to Worker CLI. */
-  const slashHint = () =>
-    ((props.commandsEnabled ?? props.members.length === 1) ||
-      pluginSlashEntries().length > 0) &&
-    !text().includes("\n") &&
-    text().trim().startsWith("/");
-  const menu = signal<ConversationResults["commands"] | undefined>(undefined);
-  const page = signal(0);
-  const reload = signal(0);
-  let sequence = 0;
-  let previous = "";
-  effect(() => {
-    const id = answering()?.agentId;
-    const agent = id ? host.agent(id) : undefined;
-    const enabled =
-      slashHint() && (!host.ops().length || host.can("conversations.commands"));
-    const key = enabled
-      ? JSON.stringify([
-          conversationId,
-          props.projectId,
-          id,
-          agent?.runtime,
-          agent?.machineId,
-          reload(),
-        ])
-      : "";
-    if (key === previous) return;
-    previous = key;
-    const token = ++sequence;
-    page.set(0);
-    menu.set(undefined);
-    if (!enabled) return;
-    void host
-      .call<ConversationResults["commands"]>(
-        "conversations",
-        "commands",
-        { conversationId },
-        { timeoutMs: 125000 },
-      )
-      .then((value) => {
-        if (sequence === token) menu.set(value);
-      })
-      .catch(() => {
-        if (sequence === token)
-          menu.set({ commands: [], status: "unavailable" });
-      });
-  });
-  const goalSession = () =>
-    slashHint() && /^\/goal(?:\s|$)/i.test(text().trim())
-      ? (answering()?.sessionId ?? undefined)
-      : undefined;
-  followSession(goalSession);
-  // Goal control acts directly on a session. Never pick a historical
-  // participant or send a control command as ordinary text to another agent.
-  const goalUnavailable = () =>
-    namedOnly() &&
-    /^\/goal(?:\s+(?:clear|pause|resume))?$/i.test(text().trim()) &&
-    !goalSession();
-  const changingGoal = signal(false);
-  // A live pause/clear must not queue behind the work it is meant to control.
-  function controlGoal(command: string) {
-    const session = goalSession();
-    const match = /^\/goal(?:\s+(pause|resume|clear))?$/.exec(command);
-    if (
-      !session ||
-      !match ||
-      !host.section<{ goals: boolean }>("sessions." + session, "liveFacts")
-        ?.goals
-    )
-      return false;
-    const goal = host.section<Goal | null>("sessions." + session, "nativeGoal");
-    if (!goal) return false;
-    const action = match[1];
-    if (action !== "pause" && action !== "resume" && action !== "clear") {
-      showToast({ title: goal.objective, body: goalDetail(goal) });
-      editor.clear();
-    } else if (!changingGoal()) {
-      changingGoal.set(true);
-      void host
-        .action(() => changeGoal(host, session, goal, action))
-        .then((title) => {
-          if (!title) return;
-          showToast({ title });
-          if (text().trim().toLowerCase() === command) editor.clear();
-        })
-        .finally(() => changingGoal.set(false));
-    }
-    return true;
-  }
-  // Structured goal controls and host-intercepted plugin commands may exist even when the CLI has no slash catalog.
-  const commandList = computed<ConversationResults["commands"]["commands"]>(
-    () => {
-      const plugins = pluginSlashEntries();
-      const rawEntries =
-        props.commandsEnabled === false ? [] : (menu()?.commands ?? []);
-      const seen = new Set(plugins.map((entry) => entry.name.toLowerCase()));
-      const entries = [
-        ...plugins,
-        ...rawEntries.filter((entry) => !seen.has(entry.name.toLowerCase())),
-      ];
-      const member = answering();
-      const runtime = member && host.agent(member.agentId)?.runtime;
-      if (
-        props.commandsEnabled === false ||
-        (runtime !== "codex" && runtime !== "dsh") ||
-        !host.can("sessions.setGoal")
-      )
-        return entries;
-      const facts = member?.sessionId
-        ? host.section<{ goals?: boolean }>(
-            "sessions." + member.sessionId,
-            "liveFacts",
-          )
-        : undefined;
-      if (facts?.goals === false) return entries;
-      return [
-        {
-          name: "goal",
-          argumentHint: t(
-            "<objective> | pause | resume | clear",
-            "<目标> | pause | resume | clear",
-          ),
-          description:
-            runtime === "codex"
-              ? t(
-                  "Optional token budget: /goal --tokens 5000 <objective>",
-                  "可选预算：/goal --tokens 5000 <目标>",
-                )
-              : t("Set, inspect or manage a goal", "设置、查看或管理目标"),
-        },
-        ...entries.filter((entry) => entry.name.toLowerCase() !== "goal"),
-      ];
-    },
-  );
-  const statusLabel = () => {
-    const value = menu();
-    if (!value) return t("Reading commands…", "读取命令中…");
-    if (value.status === "unavailable")
-      return t("Command lookup failed", "命令查询失败");
-    if (value.status === "unsupported")
-      return t("Command discovery unavailable", "不支持命令查询");
-    if (value.status === "partial")
-      return t("Incomplete results", "结果不完整");
-    return commandList().length === 0
-      ? t("No commands found", "没有发现命令")
-      : "";
-  };
-  const slashName = () =>
-    text().trim().slice(1).split(/\s/, 1)[0]?.toLowerCase() ?? "";
-  effect(() => {
-    slashName();
-    page.set(0);
-  });
-  const filtered = computed(() =>
-    commandList().filter((command) =>
-      command.name.toLowerCase().startsWith(slashName()),
-    ),
-  );
-  const commandMatches = () => filtered().slice(page(), page() + 6);
-  const routingBlocked = () =>
-    switching() ||
-    props.missingDirectory ||
-    (props.type === "project" && !props.group && !props.leader) ||
-    (namedOnly() && !target().ids.length) ||
-    nameless().length > 0 ||
-    unavailable().length > 0 ||
-    !!occupied() ||
-    goalUnavailable();
-  const sendable = () =>
-    !limits.tooLong() &&
-    !state().blank &&
-    !state().uploading &&
-    !state().failed &&
-    !blocked() &&
-    !routingBlocked() &&
-    state().files <= MAX_ATTACHMENTS;
-  const outgoing = () => store.outgoing();
-  /**
-   * Messages on their way that wait in the queue (every agent they go to was answering as they
-   * went, or the host said so): after the held ones, until the host's rows take their place.
-   */
-  const queuing = computed(() =>
-    deliveries({
-      outgoing: outgoing(),
-      landed: store.landed(),
-      shown: new Set(props.held.map((message) => message.id)),
-    }).filter((entry) => entry.waitsFor.length),
-  );
-  function removeOutgoing(id: string) {
-    return outgoing().filter((item) => item.id !== id);
-  }
-  async function runSlashReset() {
-    if (props.onResetContext) {
-      const ok = await props.onResetContext();
-      if (ok) {
-        editor.clear();
-        editor.focus();
-      }
-      return;
-    }
-    if (props.writing) {
-      showToast({
-        title: uiText("resetContextBusyToast"),
-        tone: "warning",
-      });
-      return;
-    }
-    try {
-      await host.call("conversations", "resetContext", { conversationId });
-      editor.clear();
-      editor.focus();
-      showToast({ title: uiText("contextClearedToast") });
-    } catch (problem) {
-      showToast({
-        title: uiText("resetContextFailed"),
-        body: problemText(problem),
-        tone: "red",
-      });
-    }
-  }
-  function send() {
-    if (!sendable()) return;
-    draftPlugin.flush();
-    const rewindId = store.rewinding();
-    if (rewindId && props.onRewind) {
-      const sent = out.read();
-      store.rewinding.set(undefined);
-      store.forget(
-        host,
-        conversationId,
-        sent.attachments.map((file) => file.id),
-      );
-      editor.clear();
-      draftPlugin.flush(true);
-      flush();
-      props.onRewind(rewindId, sent.text);
-      editor.focus();
-      return;
-    }
-    const targetAtSend = target();
-    const sent = out.read();
-    const slash =
-      sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
-    const matchedPluginSlash =
-      sent.attachments.length === 0
-        ? matchPluginSlash(host, sent.text, { isTaskChat: isTaskChat() })
-        : undefined;
-    if (matchedPluginSlash) {
-      editor.clear();
-      draftPlugin.flush(true);
-      flush();
-      editor.focus();
-      void invokePluginSlash(host, matchedPluginSlash.command, {
-        conversationId,
-        ...(props.projectId ? { projectId: props.projectId } : {}),
-      });
-      return;
-    }
-    if (slash && controlGoal(slash)) return;
-    if (slash === "/clear" || slash === "/new") {
-      // A main chat before its first message has no context to clear, and no chat to clear it of.
-      if (isPendingMainChat(conversationId)) {
-        editor.clear();
-        draftPlugin.flush(true);
-        editor.focus();
-        showToast({ title: uiText("nothingToClearYet") });
-        return;
-      }
-      if (
-        props.onResetContext ||
-        (props.group &&
-          (host.ops().length === 0 || host.can("conversations.resetContext")))
-      ) {
-        void runSlashReset();
-        return;
-      }
-    }
-    store.forget(
-      host,
-      conversationId,
-      sent.attachments.map((file) => file.id),
-    );
-    const mentions = props.group ? targetAtSend.mentions : undefined;
-    const artifactRefs = extractArtifactCitations(
-      sent.text,
-      artifactsList.items(),
-    );
-    edit({
-      sticky: props.group ? targetAtSend.sticky : undefined,
-      outgoing: [
-        ...outgoing(),
-        placeOutgoing(
-          {
-            id: crypto.randomUUID(),
-            text: sent.text,
-            ...((props.agentPicker === "project" ||
-              props.agentPicker === "task") &&
-            props.leader
-              ? { expectedAgentId: props.leader }
-              : {}),
-            blocks: sent.blocks,
-            mentions,
-            attachments: sent.attachments,
-            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
-            at: Date.now(),
-            mode: sendMode(),
-          },
-          {
-            kind: props.kind ?? "group",
-            members: props.members,
-            addressable: props.group
-              ? addressable().map((agent) => agent.id)
-              : undefined,
-            steward: props.leader,
-          },
-        ),
-      ],
-    });
-    editor.clear();
-    draftPlugin.flush(true);
-    flush();
-    editor.focus();
-  }
-  /** A failed send back in the box to edit, above what is there. */
-  function restore(message: Outgoing) {
-    store.remember(message.attachments);
-    // Its words as they were written (formatting, folded pastes, mentions), its files after them.
-    const nodes = blocksOf(
-      chatText.read({
-        text: message.text,
-        blocks: message.blocks,
-        mentions: mentionRefs(),
-      }),
-    );
-    if (message.attachments.length)
-      nodes.push({
-        type: DOC_NODES.paragraph,
-        content: message.attachments.map((file) => ({
-          type: DOC_NODES.file,
-          attrs: {
-            id: file.id,
-            name: file.name,
-            contentType: file.contentType,
-            size: file.size,
-          },
-        })),
-      });
-    edit({ outgoing: removeOutgoing(message.id) });
-    if (isBlankDoc(editor.doc()))
-      editor.setDoc({ type: DOC_NODES.doc, content: nodes });
-    else editor.insert(nodes, 0);
-    editor.focus();
-  }
-  // A failed message the reader chose to edit, from its row in the transcript or the queue.
   effect(() => {
     const message = store.editing();
     if (!message) return;
     store.editing.set(undefined);
-    untracked(() => restore(message));
+    untracked(() => outbox.restore(message));
   });
-  /**
-   * A tail message whose reply was stopped before producing any output: retract it back into an
-   * empty composer, or leave it in the timeline without overwriting an existing draft.
-   */
-  async function handleRetracted(message: Outgoing) {
-    const boxEmpty =
-      isBlankDoc(editor.doc()) && state().files === 0 && !store.rewinding();
-    const canRetract =
-      host.ops().length === 0 || host.can("conversations.retract");
-    if (!boxEmpty) {
-      if (canRetract && host.status() === "open") {
-        await host
-          .call("conversations", "retract", {
-            conversationId,
-            messageId: message.id,
-            keepMessage: true,
-          })
-          .catch(() => {});
-      }
-      showToast({ title: uiText("stoppedKeptInTimeline") });
-      return;
-    }
-    if (canRetract && host.status() === "open") {
-      try {
-        const answer = await host.call<ConversationResults["retract"]>(
-          "conversations",
-          "retract",
-          {
-            conversationId,
-            messageId: message.id,
-          },
-        );
-        if (answer && answer.retracted === false) return;
-      } catch {
-        return;
-      }
-    }
-    restore(message);
-  }
   effect(() => {
     const message = store.retracting();
     if (!message) return;
     store.retracting.set(undefined);
-    untracked(() => void handleRetracted(message));
+    untracked(() => void outbox.handleRetracted(message));
   });
-  function toggle(id: string) {
-    // On this host's version an `@` in the words is for one message and is not the chips' to
-    // change: while there is one, a chip changes only what the chips keep; with none, it changes
-    // who goes (the Leader, or those kept), as it always did.
+
+  function toggleRecipient(id: string) {
     const selected =
       namedOnly() && addressed()?.ids.length ? kept() : target().ids;
     const next = selected.includes(id)
       ? selected.filter((entry) => entry !== id)
       : [...selected, id];
-    edit({ sticky: next.length ? next : undefined });
+    store.edit({ sticky: next.length ? next : undefined });
   }
+
   const pickFiles = () => void host.action(() => files$.pick(editor));
-  /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
-  /** Single resolved agent for session metrics and details. */
+  const dictationAgentId = () =>
+    props.commandsEnabled &&
+    !blocked() &&
+    props.members.length === 1 &&
+    props.type !== "project" &&
+    host.agent(props.members[0]!.agentId)?.runtime === "dsh" &&
+    host.can("conversations.dictation")
+      ? props.members[0]?.agentId
+      : undefined;
+  effect(() => {
+    if (!dictationAgentId()) dictationOpen.set(false);
+  });
+
   const activeAgentId = computed(() => {
     if (namedOnly()) {
       const ids = target().ids;
@@ -1141,9 +632,6 @@ function ComposerBody(
     contextSessionId,
     () => props.showContext !== false,
   );
-  const expandedDetail = signal<SessionPillKind | null>(null);
-  // A status or output patch replaces the member row, not the session.
-  // Keep the tray open while the child being inspected is still reporting.
   let shownAgent: string | undefined;
   let shownSession: string | undefined;
   effect(() => {
@@ -1154,8 +642,13 @@ function ComposerBody(
     shownAgent = agent;
     shownSession = session;
   });
+  const ultraNarrow = () => {
+    const w = cardWidth() ?? composerWidth();
+    return w !== undefined && w < ultraNarrowThreshold;
+  };
   const toggleDetail = (kind: SessionPillKind) =>
     expandedDetail.set(expandedDetail() === kind ? null : kind);
+
   return (
     <View
       testID="conversation-composer"
@@ -1195,6 +688,32 @@ function ComposerBody(
           />
         </View>
       </If>
+      <If when={typingGuard.dockedNotice()}>
+        <View
+          testID="composer-typing-guard-notice"
+          role="status"
+          style={{
+            ...row,
+            gap: space[8],
+            paddingHorizontal: space[12],
+            paddingVertical: space[4],
+            borderWidth: 1,
+            borderColor: c().border,
+            borderRadius: radius.md,
+            backgroundColor: c().surface,
+          }}
+        >
+          <StatusDot color={c().warning} />
+          <Label
+            variant="caption"
+            tone="mutedInk"
+            lines={1}
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            {uiText("typingGuardDockedNotice")}
+          </Label>
+        </View>
+      </If>
       <If when={store.rewinding()}>
         <View
           testID="rewind-banner"
@@ -1209,27 +728,22 @@ function ComposerBody(
             tone="ghost"
             size={control.sm}
             labelVariant="caption"
-            onPress={() => {
-              store.rewinding.set(undefined);
-              editor.clear();
-              draftPlugin.flush(true);
-              flush();
-            }}
+            onPress={outbox.cancelRewind}
           />
         </View>
       </If>
       <HeldMessages
         messages={props.held}
-        sending={queuing()}
-        onRetry={(id) => retryOutgoing(store, host, origin, conversationId, id)}
-        onEdit={restore}
-        onDiscard={(id) => discardOutgoing(store, host, conversationId, id)}
+        sending={outbox.queuing()}
+        controller={outbox.heldQueue}
+        onRetry={outbox.retry}
+        onEdit={outbox.restore}
+        onDiscard={outbox.discard}
         conversationId={conversationId}
         phone={props.phone}
-        onPullBack={prepend}
+        onPullBack={outbox.prepend}
         onSettled={() => editor.focus()}
       />
-      {/* A bot has one agent: there is no one to choose, and no one to share with. */}
       <If
         when={
           props.group &&
@@ -1244,13 +758,9 @@ function ComposerBody(
           agents={addressable()}
           leader={props.leader}
           occupied={occupied()}
-          unavailable={!!unavailable().length || goalUnavailable()}
+          unavailable={!!unavailable().length || slash.goalUnavailable()}
           tablet={props.tablet}
-          everyone={
-            // "Everyone" is everyone in the chat: a choice only where the chat's agents are
-            // exactly those who took part (an older host).
-            !props.addressable
-          }
+          everyone={!props.addressable}
           mentions={
             target().kind === "everyone"
               ? addressable().map((agent) => agent.id)
@@ -1264,10 +774,11 @@ function ComposerBody(
           )}
           names={names()}
           waitsFor={waitsFor()}
+          sendMode={sendMode()}
           onChangeMentions={(mentions) =>
-            edit({ sticky: mentions ? "everyone" : undefined })
+            store.edit({ sticky: mentions ? "everyone" : undefined })
           }
-          onToggleRecipient={toggle}
+          onToggleRecipient={toggleRecipient}
         />
       </If>
       <If when={unavailable().length}>
@@ -1291,12 +802,12 @@ function ComposerBody(
               const remaining = kept().filter(
                 (id) => !unavailable().includes(id),
               );
-              edit({ sticky: remaining.length ? remaining : undefined });
+              store.edit({ sticky: remaining.length ? remaining : undefined });
             }}
           />
         </View>
       </If>
-      <If when={goalUnavailable()}>
+      <If when={slash.goalUnavailable()}>
         <Label tone="warning" variant="small">
           {uiText("goalNeedsSession")}
         </Label>
@@ -1307,8 +818,6 @@ function ComposerBody(
           {uiText("composerTooLong")}
         </Label>
       </If>
-      {/* An `@name` that names nobody is not dropped (the Leader would then answer as if nobody
-          was named): it is said here, and the message waits. */}
       <If when={nameless().length > 0}>
         <View role="alert" testID="composer-nameless" style={{ gap: space[2] }}>
           <Each of={nameless()} key={(one) => `${one.id ?? ""}@${one.label}`}>
@@ -1322,19 +831,7 @@ function ComposerBody(
           </Each>
         </View>
       </If>
-      <If
-        when={
-          // Dictation is for a chat with the one agent that answers it.
-          props.commandsEnabled &&
-          !blocked() &&
-          props.members.length === 1 &&
-          props.type !== "project" &&
-          host.agent(props.members[0]!.agentId)?.runtime === "dsh" &&
-          host.can("conversations.dictation")
-            ? props.members[0]?.agentId
-            : undefined
-        }
-      >
+      <If when={dictationOpen() ? dictationAgentId() : undefined}>
         {(id) => (
           <Dictation
             agentId={id()}
@@ -1350,88 +847,22 @@ function ComposerBody(
           />
         )}
       </If>
-      <If when={slashHint()}>
-        <Label variant="small" tone="muted">
-          {uiText("slashHint")}
-        </Label>
-        <If when={host.can("conversations.commands")}>
-          <View style={{ ...row, gap: space[4] }}>
-            <Label variant="caption" tone="muted" style={{ flex: 1 }}>
-              {statusLabel()}
-            </Label>
-            <If when={page() > 0}>
-              <Button
-                tone="ghost"
-                size={control.sm}
-                label={t("Previous", "上一页")}
-                onPress={() => page.set(page() - 6)}
-              />
-            </If>
-            <If when={filtered().length > page() + 6}>
-              <Button
-                tone="ghost"
-                size={control.sm}
-                label={t("Next", "下一页")}
-                onPress={() => page.set(page() + 6)}
-              />
-            </If>
-            <Button
-              tone="ghost"
-              size={control.sm}
-              label={t("Refresh", "刷新")}
-              onPress={() => reload.set(reload() + 1)}
-            />
-          </View>
-        </If>
-      </If>
-      <If when={slashHint() && commandMatches().length > 0}>
-        <View style={{ gap: space[2] }}>
-          <Each of={commandMatches()}>
-            {(command) => (
-              <View
-                role="button"
-                accessibilityLabel={`/${command().name}`}
-                onPress={() => {
-                  editor.clear();
-                  editor.insert(
-                    blocksOf(
-                      chatText.read({
-                        text: `/${command().name} `,
-                        mentions: mentionRefs(),
-                      }),
-                    ),
-                  );
-                  editor.focus();
-                }}
-                hoverStyle={{ backgroundColor: c().selected }}
-                style={{
-                  paddingHorizontal: space[8],
-                  paddingVertical: space[4],
-                }}
-              >
-                <Label variant="small">
-                  {[
-                    "/" + command().name,
-                    command().argumentHint,
-                    command().uncertain
-                      ? t("Manual invocation unknown", "手动调用权限未知")
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                </Label>
-                <If when={command().description}>
-                  {(description) => (
-                    <Label variant="caption" tone="muted" lines={1}>
-                      {description()}
-                    </Label>
-                  )}
-                </If>
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
+      <ComposerSlashPanel
+        slash={slash}
+        canListCommands={host.can("conversations.commands")}
+        onSelectCommand={(name) => {
+          editorHost.clearProgrammatically();
+          editor.insert(
+            blocksOf(
+              chatText.read({
+                text: `/${name} `,
+                mentions: mentionRefs(),
+              }),
+            ),
+          );
+          editor.focus();
+        }}
+      />
       <ComposerSessionTray
         details={details}
         kind={expandedDetail()}
@@ -1439,39 +870,17 @@ function ComposerBody(
         onClose={() => expandedDetail.set(null)}
         onOpenSubagent={props.onOpenSubagent}
       />
-      <View
-        accessibilityState={{ disabled: offline() }}
-        style={{
-          position: "relative",
-          ...field(),
-          boxShadow: shadow().card,
-          opacity: offline() ? opacity.disabled : 1,
-          pointerEvents: offline() ? "none" : undefined,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "column",
-            alignItems: "stretch",
-          }}
-        >
-          <chatText.Editor
-            editor={editor}
-            label={uiText("message")}
-            placeholder={uiText("messageWithCount", { name: props.name })}
-            editable={!props.blocked && !offline()}
-            autoFocus={initialFocus}
-            maxHeight={
-              // Of the screen above the keyboard while it is up.
-              (windowSize().height - keyboardFrame().height) * 0.4
-            }
-            padding={{
-              ...editorPad,
-              right: space[12],
-            }}
-          />
+      <ComposerEditorCard
+        editor={editor}
+        name={props.name}
+        editable={!props.blocked && !offline()}
+        offline={offline()}
+        initialFocus={editorHost.initialFocus}
+        onCardWidth={cardWidth.set}
+        actions={
           <PromptComposerActions
             phone={props.phone}
+            width={cardWidth() ?? composerWidth()}
             height={
               props.phone && props.agentPicker ? control.touch : footHeight
             }
@@ -1480,6 +889,33 @@ function ComposerBody(
             writing={props.writing}
             blank={state().blank && state().files === 0}
             canMention={!!props.group}
+            hasAgentPicker={Boolean(props.agentPicker)}
+            canDictation={Boolean(dictationAgentId())}
+            dictationOpen={dictationOpen()}
+            onToggleDictation={() => dictationOpen.set(!dictationOpen())}
+            sendMode={
+              joining().length > 0
+                ? {
+                    value: delivery(),
+                    name: joining()
+                      .map((member) => member.name)
+                      .join(", "),
+                    onChange: delivery.set,
+                  }
+                : undefined
+            }
+            contextEntry={
+              details.available("usage")
+                ? {
+                    label: uiText("chatContext"),
+                    detail: details.context()?.shortLabel,
+                    onSelect: () =>
+                      expandedDetail.set(
+                        expandedDetail() === "usage" ? null : "usage",
+                      ),
+                  }
+                : undefined
+            }
             onMention={() => {
               if (blocked() || editor.composing()) return;
               editor.focus();
@@ -1493,7 +929,7 @@ function ComposerBody(
             canAttach={takesFiles() && props.canAttach !== false}
             onAttach={pickFiles}
             disabled={!sendable()}
-            onSend={send}
+            onSend={outbox.send}
             onStop={props.writing ? stopConversation : undefined}
           >
             <If when={props.agentPicker}>
@@ -1512,7 +948,7 @@ function ComposerBody(
                   blocked() ||
                   switching() ||
                   props.writing ||
-                  !!outgoing().length
+                  !!outbox.outgoing().length
                 }
                 onSwitching={switching.set}
                 onChosen={(id) => {
@@ -1521,118 +957,23 @@ function ComposerBody(
                 }}
               />
             </If>
-            <If when={joining().length > 0}>
-              <SendMode
-                phone={props.phone}
-                value={delivery()}
-                name={joining()
-                  .map((member) => member.name)
-                  .join(", ")}
-                onChange={delivery.set}
-              />
-            </If>
           </PromptComposerActions>
-        </View>
-      </View>
-      <ComposerStatusBar
-        editor={editor}
-        details={details}
-        rateSessionId={rateSessionId()}
-        narrow={narrow()}
-        expandedDetail={expandedDetail()}
-        onToggleDetail={toggleDetail}
+        }
       />
-    </View>
-  );
-}
-
-const sendModeWidth = 280;
-
-/** Steer into the reply that is running, or hold the message for the turn after it. */
-function SendMode(props: {
-  phone?: boolean;
-  value: "steer" | "queue";
-  name: string;
-  onChange: (next: "steer" | "queue") => void;
-}) {
-  const c = colors();
-  const label = () =>
-    uiText(props.value === "queue" ? "sendModeQueue" : "sendModeSteer");
-  return (
-    <ActionMenu
-      label={uiText("sendModeLabel")}
-      value={label}
-      valueTone="muted"
-      truncateValue
-      sheetTitle={uiText("sendModeLabel")}
-      popupWidth={sendModeWidth}
-      triggerStyle={{
-        height: props.phone ? control.lg : control.md,
-        borderWidth: 0,
-        paddingHorizontal: space[8],
-        gap: space[4],
-      }}
-    >
-      <View
-        style={{
-          ...row,
-          gap: space[8],
-          paddingHorizontal: space[12],
-          paddingVertical: space[8],
-        }}
-      >
-        <StatusDot color={c().green} running />
-        <Label variant="caption" tone="muted" lines={1} style={grow}>
-          {uiText("sendModeRunning", { name: props.name })}
-        </Label>
-      </View>
-      <ModeOption
-        label={uiText("sendModeSteer")}
-        hint={uiText("sendModeSteerHint")}
-        checked={props.value === "steer"}
-        onSelect={() => props.onChange("steer")}
-      />
-      <ModeOption
-        label={uiText("sendModeQueue")}
-        hint={uiText("sendModeQueueHint")}
-        checked={props.value === "queue"}
-        onSelect={() => props.onChange("queue")}
-      />
-    </ActionMenu>
-  );
-}
-
-function ModeOption(props: {
-  label: string;
-  hint: string;
-  checked: boolean;
-  onSelect: () => void;
-}) {
-  return (
-    <MenuRow
-      label={props.label}
-      role="menuitemradio"
-      checked={props.checked}
-      style={{
-        ...row,
-        alignItems: "flex-start",
-        gap: space[8],
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-      }}
-      onSelect={props.onSelect}
-    >
-      <View style={{ flex: 1, gap: space[2] }}>
-        <Label variant="small" weight={weight.medium}>
-          {props.label}
-        </Label>
-        <Label variant="caption" tone="muted">
-          {props.hint}
-        </Label>
-      </View>
-      <If when={props.checked}>
-        <Icon name="check" size={icon.sm} />
+      <If when={!ultraNarrow()}>
+        <ComposerStatusBar
+          editor={editor}
+          details={details}
+          rateSessionId={rateSessionId()}
+          narrow={narrow()}
+          expandedDetail={
+            expandedDetail() === "usage"
+              ? null
+              : (expandedDetail() as SessionPillKind | null)
+          }
+          onToggleDetail={toggleDetail}
+        />
       </If>
-    </MenuRow>
+    </View>
   );
 }
