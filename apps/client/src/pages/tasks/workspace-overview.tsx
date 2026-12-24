@@ -37,7 +37,8 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { PixelOffice, pixelOffice } from "../../plugins/pixel-office";
+import { PixelOffice } from "../../plugins/pixel-office";
+import { pixelOfficeView, usePixelOffice } from "../../plugins/task-views";
 import { justCompleted } from "../../services/completed";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
@@ -478,6 +479,7 @@ export function TaskWorkspaceOverview(props: {
   onCreate?: (() => void) | undefined;
 }) {
   const host = useHost();
+  const office = usePixelOffice();
   const phone = () => props.layout === "phone";
   const compact = () => !!props.officeLayout || props.layout !== "desktop";
   const now = signal(Date.now());
@@ -519,13 +521,13 @@ export function TaskWorkspaceOverview(props: {
     props.activeFilters.map((item) => item.label).join("\n"),
   );
   const openEntry = (entry: ClassifiedLeaderTask) =>
-    pixelOffice.get() && !entry.archived && entry.group !== "history"
+    office.active() && !entry.archived && entry.group !== "history"
       ? props.onOfficeOpen
       : props.onOpen;
   const renderRecord = (entry: () => ClassifiedLeaderTask) => (
     <OverviewRow
       entry={entry()}
-      compact={compact() || pixelOffice.get()}
+      compact={compact() || office.active()}
       phone={phone()}
       names={props.names}
       now={now()}
@@ -584,17 +586,17 @@ export function TaskWorkspaceOverview(props: {
               {uiText("overviewResults", { count: rows().length })}
             </Label>
           </If>
-          <If when={!props.officeLayout}>
+          <If when={!props.officeLayout && office.available()}>
             <Button
-              icon="robot"
-              label={uiText("overviewPixelOffice")}
-              tooltip={uiText("overviewPixelOffice")}
+              icon={pixelOfficeView.icon}
+              label={uiText(pixelOfficeView.name)}
+              tooltip={uiText(pixelOfficeView.name)}
               iconOnly={compact()}
-              selected={pixelOffice.get()}
+              selected={office.active()}
               testID="overview-pixel-toggle"
               tone="ghost"
               size={phone() ? control.touch : control.lg}
-              onPress={() => pixelOffice.set(!pixelOffice.get())}
+              onPress={office.toggle}
             />
           </If>
           <TaskMenu
@@ -664,7 +666,7 @@ export function TaskWorkspaceOverview(props: {
         }
       >
         <If
-          when={pixelOffice.get()}
+          when={office.active()}
           else={
             <List
               style={grow}

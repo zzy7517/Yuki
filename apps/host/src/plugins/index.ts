@@ -2,6 +2,7 @@ import { CODE_REVIEW_PLUGIN_ID, CodeReviewPlugin } from "./code-review";
 import { DIFF_EXPLAIN_PLUGIN_ID, DiffExplainPlugin } from "./diff-explain";
 import { GENERATIVE_UI_PLUGIN_ID, GenerativeUiPlugin } from "./generative-ui";
 import type { HostPluginManager } from "./manager";
+import { pixelOfficePlugin } from "./pixel-office";
 import { TRIAGE_PLUGIN_ID, TriagePlugin } from "./triage";
 
 /** Default enablement map for top-level built-in host plugins. */
@@ -10,6 +11,7 @@ export const BUILTIN_PLUGIN_DEFAULTS: Readonly<Record<string, boolean>> = {
   [CODE_REVIEW_PLUGIN_ID]: true,
   [DIFF_EXPLAIN_PLUGIN_ID]: true,
   [TRIAGE_PLUGIN_ID]: true,
+  [pixelOfficePlugin.manifest.id]: true,
 };
 
 /** Register all top-level built-in host plugins on the shared manager. */
@@ -18,6 +20,7 @@ export function registerBuiltinPlugins(plugins: HostPluginManager): void {
   plugins.register(new CodeReviewPlugin());
   plugins.register(new DiffExplainPlugin());
   plugins.register(new TriagePlugin());
+  plugins.register(pixelOfficePlugin);
 }
 
 export {

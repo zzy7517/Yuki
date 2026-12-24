@@ -393,3 +393,52 @@ test("a reply from the office goes only to the selected execution conversation",
   await app.press("label:Back");
   await app.press("id:overview-pixel-toggle");
 });
+
+test("the office needs both plugin support and a registered view", async () => {
+  for (const flag of ["legacy", "noOffice"]) {
+    const app = await open(workspaceFixture, {
+      width: 1220,
+      height: 820,
+      locale: "en-US",
+      reducedMotion: true,
+      urlScheme: "yuki://fixture/?tasksOnly=1&" + flag,
+    });
+    await app.waitFor("id:overview-row-t-191");
+    expect(app.shows("id:overview-pixel-toggle")).toBe(false);
+    await app.press("id:overview-row-t-191");
+    await app.waitFor("id:task-chat");
+    expect(app.shows("id:pixel-room")).toBe(false);
+    app.dispose();
+  }
+});
+
+for (const width of [390, 1220]) {
+  test(`disabling the view preserves the open conversation, draft, search and device preference at ${width}px`, async () => {
+    const app = await open(workspaceFixture, {
+      width,
+      height: 820,
+      locale: "en-US",
+      reducedMotion: true,
+      urlScheme: "yuki://fixture/?tasksOnly=1&controls=1&pluginControl=1",
+    });
+    await app.waitFor("id:overview-pixel-toggle");
+    await app.press("id:overview-pixel-toggle");
+    await app.type("label:Search tasks", "#191");
+    await app.press("id:pixel-task-t-191");
+    await app.waitFor("label:Message");
+    await app.type("label:Message", "Draft while switching views");
+    await app.press("label:Toggle plugin");
+    await app.waitUntil(() => !app.shows("id:pixel-room"));
+    expect(app.shows("id:task-chat")).toBe(true);
+    expect(app.texts().join("\n")).toContain("Draft while switching views");
+    await app.press("label:Back");
+    await app.waitFor("id:overview-row-t-191");
+    expect(app.shows("id:overview-pixel-toggle")).toBe(false);
+    expect(app.shows("id:overview-row-t-182")).toBe(false);
+    await app.press("label:Toggle plugin");
+    await app.waitFor("id:pixel-task-t-191");
+    expect(app.shows("id:pixel-task-t-182")).toBe(false);
+    await app.press("id:overview-pixel-toggle");
+    app.dispose();
+  });
+}

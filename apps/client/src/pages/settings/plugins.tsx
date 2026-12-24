@@ -4,7 +4,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { IconName } from "../../components/icons";
 import type { SettingsSection } from "./overview";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -27,6 +27,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { pixelOfficeView } from "../../plugins/task-views";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
@@ -36,6 +37,7 @@ import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
 
 function pluginIcon(id: string): IconName {
+  if (id === pixelOfficeView.id) return pixelOfficeView.icon;
   if (id === "yuki.generative-ui") return "panel";
   if (id === "yuki.memory-log") return "database";
   if (id === "yuki.code-review") return "search";
@@ -45,6 +47,8 @@ function pluginIcon(id: string): IconName {
 }
 
 function pluginDescription(plugin: HostPluginView): string {
+  if (plugin.id === pixelOfficeView.id)
+    return uiText(pixelOfficeView.description);
   if (plugin.id === "yuki.generative-ui") {
     return uiText("pluginsGenerativeUiDescription");
   }
@@ -126,6 +130,10 @@ function PluginRow(props: {
   onOpenSection?: (section: SettingsSection) => void;
 }) {
   const c = colors();
+  const name = () =>
+    props.plugin.id === pixelOfficeView.id
+      ? uiText(pixelOfficeView.name)
+      : props.plugin.name;
   const targetSection = () => managedTargetSection(props.plugin.managedBy);
   const canJump = () => Boolean(targetSection() && props.onOpenSection);
   const description = () => pluginDescription(props.plugin);
@@ -184,7 +192,7 @@ function PluginRow(props: {
               tone={props.plugin.enabled ? "ink" : "mutedInk"}
               lines={1}
             >
-              {props.plugin.name}
+              {name()}
             </Label>
             <If when={props.plugin.version !== ""}>
               <Label variant="caption" tone="faint" mono lines={1}>
@@ -244,7 +252,7 @@ function PluginRow(props: {
         <If when={props.plugin.toggleable}>
           <View style={{ paddingTop: space[4], flexShrink: 0 }}>
             <ToggleSwitch
-              label={props.plugin.name}
+              label={name()}
               checked={props.plugin.enabled}
               disabled={props.busy}
               onChange={props.onToggle}
@@ -284,10 +292,30 @@ export function PluginsSettings(props: {
   const busy = signal<Record<string, boolean>>({});
   const plugins = () => host.list<HostPluginView>("plugins");
   const enabledCount = () => plugins().filter((item) => item.enabled).length;
-  const sessionPlugins = () => plugins().filter((item) => item.toggleable);
-  const managedPlugins = () => plugins().filter((item) => !item.toggleable);
-  const hasBothGroups = () =>
-    sessionPlugins().length > 0 && managedPlugins().length > 0;
+  const groups = computed(() => {
+    const items = plugins();
+    return [
+      {
+        id: "plugins-session-group",
+        title: uiText("pluginsSessionGroup"),
+        items: items.filter(
+          (item) => item.toggleable && item.id !== pixelOfficeView.id,
+        ),
+      },
+      {
+        id: "plugins-task-views-group",
+        title: uiText("pluginsTaskViewsGroup"),
+        items: items.filter(
+          (item) => item.toggleable && item.id === pixelOfficeView.id,
+        ),
+      },
+      {
+        id: "plugins-managed-group",
+        title: uiText("pluginsManagedGroup"),
+        items: items.filter((item) => !item.toggleable),
+      },
+    ].filter((group) => group.items.length > 0);
+  });
 
   async function toggle(plugin: HostPluginView, next: boolean) {
     if (busy()[plugin.id] || !plugin.toggleable) return;
@@ -354,45 +382,26 @@ export function PluginsSettings(props: {
             />
           }
         >
-          <If when={sessionPlugins().length > 0}>
-            <SettingGroup
-              title={
-                hasBothGroups() ? uiText("pluginsSessionGroup") : undefined
-              }
-              testID="plugins-session-group"
-            >
-              <Each of={sessionPlugins()} key={(item) => item.id}>
-                {(item) => (
-                  <PluginRow
-                    plugin={item()}
-                    busy={busy()[item().id] === true}
-                    phone={props.phone}
-                    onToggle={(next) => void toggle(item(), next)}
-                  />
-                )}
-              </Each>
-            </SettingGroup>
-          </If>
-          <If when={managedPlugins().length > 0}>
-            <SettingGroup
-              title={
-                hasBothGroups() ? uiText("pluginsManagedGroup") : undefined
-              }
-              testID="plugins-managed-group"
-            >
-              <Each of={managedPlugins()} key={(item) => item.id}>
-                {(item) => (
-                  <PluginRow
-                    plugin={item()}
-                    busy={false}
-                    phone={props.phone}
-                    onToggle={() => {}}
-                    onOpenSection={props.onOpenSection}
-                  />
-                )}
-              </Each>
-            </SettingGroup>
-          </If>
+          <Each of={groups()} key={(group) => group.id}>
+            {(group) => (
+              <SettingGroup
+                title={groups().length > 1 ? group().title : undefined}
+                testID={group().id}
+              >
+                <Each of={group().items} key={(item) => item.id}>
+                  {(item) => (
+                    <PluginRow
+                      plugin={item()}
+                      busy={busy()[item().id] === true}
+                      phone={props.phone}
+                      onToggle={(next) => void toggle(item(), next)}
+                      onOpenSection={props.onOpenSection}
+                    />
+                  )}
+                </Each>
+              </SettingGroup>
+            )}
+          </Each>
         </If>
       </SettingsPageContainer>
     </SmoothScroll>

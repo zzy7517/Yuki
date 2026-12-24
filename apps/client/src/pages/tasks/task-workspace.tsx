@@ -4,6 +4,7 @@ import { effect, signal, View } from "nsh";
 import { colors, fill, grow, row } from "../../components";
 import { border } from "../../components/tokens";
 import { pushed } from "../../components/motion";
+import { usePixelOffice } from "../../plugins/task-views";
 import { TaskDetail } from "./task-detail";
 import { Tasks } from "./tasks";
 
@@ -36,6 +37,7 @@ export function TaskWorkspace(props: {
   const push = pushed();
   // Only a selection inside the room keeps it on screen. Deep links, history
   // and related tasks keep their normal workspace and navigation behaviour.
+  const office = usePixelOffice();
   const roomTask = signal("");
   const size = signal({ width: 0, height: 0 });
   const sideBySide = () => size().width >= minimumSplitWidth;
@@ -44,7 +46,7 @@ export function TaskWorkspace(props: {
   const sharing = () => inOffice() && canShare();
   const stacked = () => sharing() && !sideBySide();
   effect(() => {
-    if (!props.taskId) roomTask.set("");
+    if (!props.taskId || !office.available()) roomTask.set("");
   });
   /** The task going back off the list, drawn while it goes. */
   let leaving = "";

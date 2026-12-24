@@ -47,15 +47,8 @@ import { taskExecutorRuntime } from "../pages/tasks/facts";
 import { projectNames } from "../pages/tasks/overview-model";
 import { useHost } from "../services/host";
 import { runtimeName } from "../services/machine-refusal";
-import { createStoredSignal } from "../services/stored";
 import { hint } from "../ui";
 import { createRovingFocus } from "../ui/behaviors";
-
-export const pixelOffice = createStoredSignal<boolean>({
-  key: "yuki.tasks.pixelOffice",
-  initial: false,
-  parse: (value) => value === "true",
-});
 
 // Projected floor positions in the two 1120 × 1000 renders. The first two
 // positions are at the monitors. Movement stays within each free patch of floor.
