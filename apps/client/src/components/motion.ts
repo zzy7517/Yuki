@@ -76,9 +76,6 @@ export const motion = {
   error: 160,
   /** A jump briefly marks the target before returning to its resting surface. */
   highlight: { hold: 1200, fade: 220 },
-  /** A card lifted off a board by the pointer: how much bigger it is held, how long it takes to
-   * come up, and how long it takes to land where it was dropped. */
-  lift: { scale: 1.02, up: 160, down: 220 },
   /** The pointer coming on something that takes clicks: the ground of a row, the fill and the
    * line of a button. Shorter than a movement, so it reads as the view answering the pointer. */
   hover: 90,

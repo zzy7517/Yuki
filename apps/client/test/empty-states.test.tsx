@@ -27,7 +27,7 @@ test("a list that did not load says so with Retry, and Retry asks again", async 
   // What came after the retry takes the failure's place.
   await app.press("Load two");
   await app.waitFor("id:task-overview");
-  await app.press("label:Board");
+  await app.press("label:List");
   await app.waitFor("text:Fix the footer");
   expect(app.shows("Tasks didn't load")).toBe(false);
 });
@@ -59,8 +59,8 @@ test("the empty page is grey text in the regular weight, one line under it, one 
 test("a search that found nothing names it, keeps it, and clearing it brings the list back", async () => {
   const app = await tasksPage();
   await app.press("Load two");
-  await app.waitFor("label:Board");
-  await app.press("label:Board");
+  await app.waitFor("label:List");
+  await app.press("label:List");
   await app.waitFor("text:Fix the footer");
   await app.type("label:Search tasks", "zzqx");
   expect(app.shows("No tasks match “zzqx”")).toBe(true);

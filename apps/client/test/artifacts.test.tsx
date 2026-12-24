@@ -749,8 +749,8 @@ test("task right workspace panel shows live Artifacts tab count, omits 0, and su
     locale: "en-US",
     urlScheme: "yuki://fixture/tasks?variant=task-artifacts",
   });
-  await app.waitFor("label:Board");
-  await app.press("label:Board");
+  await app.waitFor("label:List");
+  await app.press("label:List");
   await app.waitFor("text:Deliver architecture report");
   await app.press("text:Deliver architecture report");
 

@@ -199,17 +199,6 @@ export function TaskGlyph(props: {
   );
 }
 
-/** A parent's mark on its board card: the tree of its subtasks. */
-export function SubtreeGlyph(props: { size?: number }) {
-  const c = colors();
-  return (
-    <ShapeImage
-      shape={`<path d="M2 3h4v3H2zM2 10h4v3H2zM6 4.5h4M6 11.5h4M10 4.5v7" fill="none" stroke="${c().mutedInk}"/>`}
-      size={props.size}
-    />
-  );
-}
-
 function ShapeImage(props: { shape: string; size?: number; testID?: string }) {
   const src = () =>
     `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${props.shape}</svg>`)}`;

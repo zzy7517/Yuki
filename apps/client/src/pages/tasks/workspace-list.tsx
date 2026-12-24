@@ -15,10 +15,19 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Disclosure } from "../../ui";
 import { TaskTableRow } from "./list";
-import { TaskPlanBoard } from "./plan";
 import { progressColor, statusName, TaskGlyph } from "./status";
 import { UsageLine } from "./usage";
-import { visibleStatuses } from "./workspace-board";
+
+/** Order of status groups when the list is grouped by status. */
+const statusOrder: BoardTaskStatus[] = [
+  "todo",
+  "in_progress",
+  "in_review",
+  "blocked",
+  "done",
+  "backlog",
+  "cancelled",
+];
 
 /** A parent's heading row over its subtasks (and the orphans'); its progress bar. */
 const groupHeight = { tablet: 32, desktop: 28 } as const;
@@ -27,7 +36,6 @@ const parentTitleMaxWidth = "55%";
 
 export function TaskWorkspaceList(props: {
   layout: Layout;
-  view: string;
   items: BoardTaskView[];
   groupByParent: boolean;
   foldedParents: Signal<string[]>;
@@ -37,7 +45,6 @@ export function TaskWorkspaceList(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
   const tablet = () => props.layout === "tablet";
   const column = (status: BoardTaskStatus) =>
     props.items.filter((task) => task.status === status);
@@ -98,17 +105,10 @@ export function TaskWorkspaceList(props: {
     <SmoothScroll style={grow}>
       <View
         style={{
-          padding: props.groupByParent || props.view === "Plan" ? 0 : space[24],
+          padding: props.groupByParent ? 0 : space[24],
           gap: props.groupByParent ? 0 : space[12],
         }}
       >
-        <If when={props.view === "Plan" && !phone()}>
-          <TaskPlanBoard
-            items={props.items}
-            tablet={tablet()}
-            onOpen={props.onOpen}
-          />
-        </If>
         <If when={props.groupByParent}>
           <Each of={byParent().groups} key={(group) => group.parent.id}>
             {(group) => {
@@ -273,8 +273,8 @@ export function TaskWorkspaceList(props: {
             </View>
           </If>
         </If>
-        <If when={(props.view !== "Plan" || phone()) && !props.groupByParent}>
-          <Each of={visibleStatuses}>
+        <If when={!props.groupByParent}>
+          <Each of={statusOrder}>
             {(status) => (
               <Disclosure.Root
                 open={() => !props.expanded.includes(status())}

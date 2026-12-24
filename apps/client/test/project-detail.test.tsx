@@ -156,6 +156,10 @@ for (const [width, height] of [
         ?.slice(13);
     await opened(app);
     if (width === 390) await app.press("label:Tasks");
+    if (width === 1280) {
+      expect(app.shows("label:Board")).toBe(false);
+      expect(app.shows("label:Plan")).toBe(false);
+    }
     await app.press(card("Write the notes"));
     await app.waitFor(note);
     expect(openedTask()).toBe("t1");
