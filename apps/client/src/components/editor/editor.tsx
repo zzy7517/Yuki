@@ -190,6 +190,20 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     }
     return files;
   }
+  // Share one `session.getJSON()` snapshot per session revision across plugins and computeds.
+  let cachedDocRevision: number | undefined;
+  let cachedDoc: DocNode | undefined;
+  const readDoc = (): DocNode => {
+    const rev = session.revision;
+    if (typeof rev === "number") {
+      if (cachedDoc === undefined || cachedDocRevision !== rev) {
+        cachedDoc = session.getJSON() as DocNode;
+        cachedDocRevision = rev;
+      }
+      return cachedDoc;
+    }
+    return session.getJSON() as DocNode;
+  };
   const handle: EditorHandle = {
     session,
     revision,
@@ -201,7 +215,7 @@ export function createEditor(profile: EditorProfile): EditorHandle {
     has: (name) => plugins.some((plugin) => plugin.name === name),
     rich,
     addFiles,
-    doc: () => session.getJSON() as DocNode,
+    doc: readDoc,
     clear: () =>
       session.setContent({ type: "doc", content: [{ type: "paragraph" }] }),
     setDoc: (doc) => session.setContent(asRich(doc)),

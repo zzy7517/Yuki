@@ -45,17 +45,43 @@ const aName = /^[\p{L}\p{N}_·]/u;
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Where `@label` is written in `text`: the offset of each `@`. */
-const writtenAt = (text: string, label: string): number[] => {
-  const out: number[] = [];
-  const pattern = new RegExp(
-    String.raw`(?:^|${boundary})@${escaped(label)}(?=${boundary}|$)`,
-    "gu",
-  );
-  for (let match = pattern.exec(text); match; match = pattern.exec(text))
-    out.push(match.index + match[0].length - 1 - label.length);
-  return out;
-};
+interface CompiledMember {
+  id: string;
+  label: string;
+  pattern: RegExp;
+}
+
+interface CompiledMembers {
+  labels: CompiledMember[];
+  addressable: ReadonlySet<string>;
+}
+
+const compiledByMembers = new WeakMap<readonly Member[], CompiledMembers>();
+
+function compileMembers(members: readonly Member[]): CompiledMembers {
+  const cached = compiledByMembers.get(members);
+  if (cached) return cached;
+  const labels = members
+    .map((member) => {
+      const label = mentionLabel(member, members);
+      return {
+        id: member.id,
+        label,
+        pattern: new RegExp(
+          String.raw`(?:^|${boundary})@${escaped(label)}(?=${boundary}|$)`,
+          "gu",
+        ),
+      };
+    })
+    // The longest first, so `Sam·c0ffee` is read before a `Sam` that is another agent.
+    .sort((a, b) => b.label.length - a.label.length);
+  const compiled: CompiledMembers = {
+    labels,
+    addressable: new Set(members.map((member) => member.id)),
+  };
+  compiledByMembers.set(members, compiled);
+  return compiled;
+}
 
 /** The marks of a text node, as the editor's document carries them. */
 const marksOf = (node: DocNode): string[] =>
@@ -69,8 +95,17 @@ const textOf = (node: DocNode): string =>
     : (node.content ?? []).map(textOf).join("");
 
 /** A paragraph that is a quote written as its line (`> …`, as a quote is put into plain text). */
-const quoteLine = (node: DocNode): boolean =>
-  node.type === DOC_NODES.paragraph && /^>(?:\s|$)/.test(textOf(node));
+const quoteLine = (node: DocNode): boolean => {
+  if (node.type !== DOC_NODES.paragraph) return false;
+  const first = node.content?.[0];
+  if (
+    first?.type === DOC_NODES.text &&
+    first.text &&
+    first.text.charCodeAt(0) !== 62
+  )
+    return false;
+  return /^>(?:\s|$)/.test(textOf(node));
+};
 
 /** One `@name` as it stands in the document. */
 interface Named {
@@ -92,20 +127,22 @@ export function addressedIn(
   doc: DocNode,
   members: readonly Member[],
 ): Addressing {
-  const labels = members
-    .map((member) => ({ id: member.id, label: mentionLabel(member, members) }))
-    // The longest first, so `Sam·c0ffee` is read before a `Sam` that is another agent.
-    .sort((a, b) => b.label.length - a.label.length);
-  const addressable = new Set(members.map((member) => member.id));
+  let compiled: CompiledMembers | undefined;
+  const getCompiled = () => (compiled ??= compileMembers(members));
   const found: Named[] = [];
   /** Where this node stands in the draft: what puts the names in the order they are written. */
   let at = 0;
   const scan = (text: string, start: number) => {
+    if (!text.includes("@")) return;
+    const { labels } = getCompiled();
     const known = new Map<number, string>();
-    for (const { id, label } of labels)
-      for (const offset of writtenAt(text, label)) {
+    for (const { id, label, pattern } of labels) {
+      pattern.lastIndex = 0;
+      for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+        const offset = match.index + match[0].length - 1 - label.length;
         if (!known.has(offset)) known.set(offset, id);
       }
+    }
     atWord.lastIndex = 0;
     for (let match = atWord.exec(text); match; match = atWord.exec(text)) {
       const label = match[1] ?? "";
@@ -131,7 +168,7 @@ export function addressedIn(
           at,
           label: String(node.attrs?.label ?? id),
         };
-        if (addressable.has(id)) named.id = id;
+        if (getCompiled().addressable.has(id)) named.id = id;
         else if (id) named.gone = id;
         found.push(named);
         at++;

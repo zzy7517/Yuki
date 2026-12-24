@@ -190,6 +190,27 @@ export interface AddressableAgent {
 /** Quotes already put in a draft: a composer made again (the chat opened again) skips them. */
 const quoted = new WeakSet<object>();
 
+function sameAddressing(
+  a: Addressing | undefined,
+  b: Addressing | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.ids.length !== b.ids.length || a.nameless.length !== b.nameless.length)
+    return false;
+  for (let i = 0; i < a.ids.length; i++) {
+    if (a.ids[i] !== b.ids[i]) return false;
+  }
+  for (let i = 0; i < a.nameless.length; i++) {
+    if (
+      a.nameless[i]!.label !== b.nameless[i]!.label ||
+      a.nameless[i]!.id !== b.nameless[i]!.id
+    )
+      return false;
+  }
+  return true;
+}
+
 /** The chat's composer: its outbox and queue above, the editor (`chatText.Editor`) and its bar. */
 export function Composer(props: ComposerProps) {
   const host = useHost();
@@ -369,6 +390,10 @@ function ComposerBody(
   const limits = limit();
   const out = serialize(uploads);
   const quotes = quote();
+  const draftPlugin = draft({
+    save: (doc) => edit({ doc }),
+    flush: () => void store.flush(),
+  });
   // Upload states change without the document changing: re-read them for the Send button.
   effect(() => {
     store.states();
@@ -383,7 +408,7 @@ function ComposerBody(
   // The chat's text (formatted, Markdown as you type; long pastes folded; code as code) with the
   // composer's own: the send keys, `@`, files, the draft, the length limit, quotes.
   const editor = chatText.createEditor({
-    doc: untracked(() => store.value().doc),
+    doc: untracked(() => store.doc()),
     plugins: [
       submitKeys({
         onSubmit: () => send(),
@@ -413,11 +438,24 @@ function ComposerBody(
         wide: () => props.tablet,
       }),
       files$,
-      draft({ save: (doc) => edit({ doc }) }),
+      draftPlugin,
       limits,
       quotes,
       out,
     ],
+  });
+  // Flush debounced draft writes when leaving the editor or switching away from this chat.
+  let wasFocused = untracked(editor.focused);
+  effect(() => {
+    const nowFocused = editor.focused();
+    if (wasFocused && !nowFocused) untracked(() => draftPlugin.flush());
+    wasFocused = nowFocused;
+  });
+  let wasActive = props.active !== false;
+  effect(() => {
+    const nowActive = props.active !== false;
+    if (wasActive && !nowActive) untracked(() => draftPlugin.flush());
+    wasActive = nowActive;
   });
   // The page asked for the box to be emptied (a `/clear` agreed to after the host asked what it
   // would reach).
@@ -487,14 +525,17 @@ function ComposerBody(
    * before, where an `@` was kept for the next message too.
    */
   const namedOnly = () => props.group && props.addressable !== undefined;
-  const addressed = computed((): Addressing | undefined => {
-    editor.revision();
-    return namedOnly() ? addressedIn(editor.doc(), addressable()) : undefined;
-  });
+  const addressed = computed(
+    (): Addressing | undefined => {
+      editor.revision();
+      return namedOnly() ? addressedIn(editor.doc(), addressable()) : undefined;
+    },
+    { equals: sameAddressing },
+  );
   // Keep invalid selections until the person removes them. Filtering them on
   // a subscription update would turn a private choice into a default send.
   const kept = () => {
-    const sticky = store.value().sticky;
+    const sticky = store.sticky();
     return sticky && sticky !== "everyone" ? sticky : [];
   };
   const target = computed(() => {
@@ -526,7 +567,7 @@ function ComposerBody(
       ...composerTarget({
         text: text(),
         members: addressable(),
-        sticky: props.group ? store.value().sticky : undefined,
+        sticky: props.group ? store.sticky() : undefined,
         steward: leader(),
       }),
       nameless: [],
@@ -668,8 +709,7 @@ function ComposerBody(
     const id = answering()?.agentId;
     const agent = id ? host.agent(id) : undefined;
     const enabled =
-      slashHint() &&
-      (!host.state().ops.length || host.can("conversations.commands"));
+      slashHint() && (!host.ops().length || host.can("conversations.commands"));
     const key = enabled
       ? JSON.stringify([
           conversationId,
@@ -830,7 +870,7 @@ function ComposerBody(
     !blocked() &&
     !routingBlocked() &&
     state().files <= MAX_ATTACHMENTS;
-  const outgoing = () => store.value().outgoing;
+  const outgoing = () => store.outgoing();
   /**
    * Messages on their way that wait in the queue (every agent they go to was answering as they
    * went, or the host said so): after the held ones, until the host's rows take their place.
@@ -876,6 +916,7 @@ function ComposerBody(
   }
   function send() {
     if (!sendable()) return;
+    draftPlugin.flush();
     const rewindId = store.rewinding();
     if (rewindId && props.onRewind) {
       const sent = out.read();
@@ -886,6 +927,7 @@ function ComposerBody(
         sent.attachments.map((file) => file.id),
       );
       editor.clear();
+      draftPlugin.flush(true);
       flush();
       props.onRewind(rewindId, sent.text);
       editor.focus();
@@ -901,6 +943,7 @@ function ComposerBody(
         : undefined;
     if (matchedPluginSlash) {
       editor.clear();
+      draftPlugin.flush(true);
       flush();
       editor.focus();
       void invokePluginSlash(host, matchedPluginSlash.command, {
@@ -914,6 +957,7 @@ function ComposerBody(
       // A main chat before its first message has no context to clear, and no chat to clear it of.
       if (isPendingMainChat(conversationId)) {
         editor.clear();
+        draftPlugin.flush(true);
         editor.focus();
         showToast({ title: uiText("nothingToClearYet") });
         return;
@@ -921,8 +965,7 @@ function ComposerBody(
       if (
         props.onResetContext ||
         (props.group &&
-          (host.state().ops.length === 0 ||
-            host.can("conversations.resetContext")))
+          (host.ops().length === 0 || host.can("conversations.resetContext")))
       ) {
         void runSlashReset();
         return;
@@ -970,6 +1013,7 @@ function ComposerBody(
       ],
     });
     editor.clear();
+    draftPlugin.flush(true);
     flush();
     editor.focus();
   }
@@ -1018,9 +1062,9 @@ function ComposerBody(
     const boxEmpty =
       isBlankDoc(editor.doc()) && state().files === 0 && !store.rewinding();
     const canRetract =
-      host.state().ops.length === 0 || host.can("conversations.retract");
+      host.ops().length === 0 || host.can("conversations.retract");
     if (!boxEmpty) {
-      if (canRetract && host.state().status === "open") {
+      if (canRetract && host.status() === "open") {
         await host
           .call("conversations", "retract", {
             conversationId,
@@ -1032,7 +1076,7 @@ function ComposerBody(
       showToast({ title: uiText("stoppedKeptInTimeline") });
       return;
     }
-    if (canRetract && host.state().status === "open") {
+    if (canRetract && host.status() === "open") {
       try {
         const answer = await host.call<ConversationResults["retract"]>(
           "conversations",
@@ -1168,6 +1212,7 @@ function ComposerBody(
             onPress={() => {
               store.rewinding.set(undefined);
               editor.clear();
+              draftPlugin.flush(true);
               flush();
             }}
           />
