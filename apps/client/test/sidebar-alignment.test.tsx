@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { paneLimits } from "../src/app/pane-width";
 import { border, control, icon, sizes, space } from "../src/components/tokens";
 import { PRODUCT } from "../src/product";
 
@@ -154,5 +155,53 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
+  }
+});
+
+test("sidebar mode switch and inbox action align with row edges and content", async () => {
+  for (const colorScheme of ["light", "dark"] as const) {
+    const app = await open("./fixtures/inbox-sidebar.tsx", {
+      platform: "web",
+      width: 1440,
+      height: 900,
+      locale: "zh-CN",
+      colorScheme,
+      urlScheme: "yuki://fixture/inbox-sidebar/single-leader",
+    });
+    await app.waitFor("label:经典");
+    const check = (width: number) => {
+      const sidebar = app.layout("id:desktop-sidebar")!;
+      expect(sidebar.width).toBe(width);
+      const header = app.layout("id:chat-list-head")!;
+      const classic = app.layout("label:经典")!;
+      const tasks = app.layout("id:chat-list-head >> label:任务")!;
+      const search = app.layout("label:搜索和命令")!;
+      const more = app.layout("label:再显示 1 条")!;
+      const preview = app.layout(
+        "id:sidebar-inbox-section >> label:#480 Row 1",
+      )!;
+      const left = sidebar.x + space[16];
+      expect(preview.x).toBe(sidebar.x + space[8]);
+      expect(classic.x).toBe(preview.x);
+      expect(more.x).toBe(preview.x);
+      expect(app.layout("text:经典")!.x).toBe(left);
+      expect(app.layout("text:再显示 1 条")!.x).toBe(left);
+      for (const page of ["projects", "artifacts", "schedules", "pending"])
+        expect(app.layout(`id:sidebar-nav-icon-${page}`)!.x).toBe(left);
+      for (const button of [classic, tasks, search]) {
+        expect(button.height).toBe(control.sm);
+        expect(button.y + button.height / 2).toBe(header.y + header.height / 2);
+      }
+    };
+    check(sizes.sidebar);
+    await app.drag("label:调整侧栏宽度", { x: -40 });
+    await app.press("id:chat-list-head >> label:任务");
+    check(paneLimits.sidebar.min);
+    await app.drag("label:调整侧栏宽度", { x: 200 });
+    check(paneLimits.sidebar.max);
+    await app.press("label:收起侧栏");
+    expect(app.shows("label:经典")).toBe(false);
+    expect(app.shows("label:再显示 1 条")).toBe(false);
+    app.dispose();
   }
 });
