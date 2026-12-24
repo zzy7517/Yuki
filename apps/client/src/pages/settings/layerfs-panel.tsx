@@ -41,6 +41,7 @@ export function LayerPanel(props: {
   online: boolean;
   machineName?: string;
   projectId?: string;
+  grouped?: boolean;
   phone?: boolean;
   onTask?: (id: string) => void;
   onConversation?: (id: string) => void;
@@ -329,11 +330,11 @@ export function LayerPanel(props: {
         style={{
           padding: props.projectId ? 0 : space[16],
           gap: space[8],
-          borderTopWidth: props.projectId ? 0 : 1,
+          borderTopWidth: props.projectId || props.grouped ? 0 : 1,
           borderColor: c().border,
         }}
       >
-        <If when={!props.projectId}>
+        <If when={!props.projectId && !props.grouped}>
           <Label weight={weight.strong}>{uiText("layerTitle")}</Label>
         </If>
         <View style={{ ...row, gap: space[8], alignItems: "center" }}>

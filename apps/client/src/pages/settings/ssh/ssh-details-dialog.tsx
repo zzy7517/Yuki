@@ -4,10 +4,7 @@ import { dialogWidth, Modal, SmoothScroll } from "../../../components";
 import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { sshUp } from "../../../services/ssh-hosts";
 import { Descriptions } from "../../../ui";
-import { LayerPanel } from "../layerfs-panel";
-import { RustAccelerationPanel } from "../rust-acceleration-panel";
 
 /**
  * The program's build as a fact says it: a digest is named by its first characters, as the
@@ -32,13 +29,12 @@ const systemOf = (os: string | null): string | undefined =>
 
 /**
  * A host's Details: what the program on the computer said of itself and of the
- * computer once connected, plus the machine's LayerFS and Rust acceleration
- * panels. Host logs live in Settings › Logs.
+ * computer once connected. Host logs live in Settings › Logs, and per-host
+ * experimental features live in Settings › Beta.
  */
 export function SshDetailsDialog(props: {
   item: SshHostView;
   phone: boolean;
-  onConversation?: (id: string) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -126,19 +122,6 @@ export function SshDetailsDialog(props: {
             ]}
           />
         </View>
-        <LayerPanel
-          phone={phone()}
-          onConversation={props.onConversation}
-          machineName={props.item.name}
-          machineId={props.item.machineId}
-          online={sshUp(props.item)}
-        />
-        <RustAccelerationPanel
-          machineId={props.item.machineId}
-          machineName={props.item.name}
-          online={sshUp(props.item)}
-          phone={phone()}
-        />
       </SmoothScroll>
     </Modal>
   );

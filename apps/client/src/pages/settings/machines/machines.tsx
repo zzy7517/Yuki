@@ -99,7 +99,6 @@ export function Machines(props: {
   machines: MachineView[];
   layout: Layout;
   onTask: (id: string, returnToPage?: boolean) => void;
-  onConversation?: (id: string) => void;
   onBack: () => void;
 }) {
   const features = useFeatures();
@@ -195,7 +194,6 @@ export function Machines(props: {
           <SshDetailsDialog
             item={item()}
             phone={phone()}
-            onConversation={props.onConversation}
             onClose={() => sshId.set("")}
           />
         )}
@@ -206,7 +204,6 @@ export function Machines(props: {
             item={item()}
             phone={phone()}
             onTask={props.onTask}
-            onConversation={props.onConversation}
             onClose={() => machineId.set("")}
           />
         )}

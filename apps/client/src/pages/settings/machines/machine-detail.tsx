@@ -25,8 +25,6 @@ import { problemText } from "../../../services/problem-text";
 import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
 import { Icon, ListRow } from "../../../ui";
-import { LayerPanel } from "../layerfs-panel";
-import { RustAccelerationPanel } from "../rust-acceleration-panel";
 import { RemoveMachine } from "./machine-dialogs";
 
 /** A machine's detail dialog off phones. */
@@ -36,7 +34,6 @@ export function MachineDetail(props: {
   item: MachineView;
   phone: boolean;
   onTask: (id: string, returnToPage?: boolean) => void;
-  onConversation?: (id: string) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -274,22 +271,6 @@ export function MachineDetail(props: {
               {problemText(props.item.updateError ?? "")}
             </Label>
           </Selectable>
-        </If>
-        <If when={props.item.kind === "primary"}>
-          <LayerPanel
-            phone={props.phone}
-            onTask={(id) => props.onTask(id, true)}
-            onConversation={props.onConversation}
-            machineName={props.item.name}
-            machineId={props.item.id}
-            online={props.item.status === "online"}
-          />
-          <RustAccelerationPanel
-            machineId={props.item.id}
-            machineName={props.item.name}
-            online={props.item.status === "online"}
-            phone={props.phone}
-          />
         </If>
       </SmoothScroll>
       <If when={removing()}>

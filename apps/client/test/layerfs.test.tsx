@@ -227,9 +227,8 @@ for (const width of [1440, 390]) {
         await app.press("label:More");
       }
       await app.press("label:Settings");
-      await app.waitFor("label:Machines");
-      await app.press("label:Machines");
-      await app.press("label:Studio");
+      await app.waitFor("label:Beta");
+      await app.press("label:Beta");
       await app.waitFor("label:Ask the agent to install");
       await app.press("label:Ask the agent to install");
       await app.waitFor("id:task-chat");
@@ -288,8 +287,7 @@ test("returns to the open project when settings covered its overview", async () 
   await app.press("text:Website");
   await app.waitFor("label:Ask the agent to install");
   await app.press("label:Settings");
-  await app.press("label:Machines");
-  await app.press("label:Studio");
+  await app.press("label:Beta");
   await app.waitFor("label:Ask the agent to install");
   await app.press("label:Ask the agent to install");
   await app.waitFor("id:task-chat");

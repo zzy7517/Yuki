@@ -25,6 +25,7 @@ const messages = {
   runtimes: ["Runtimes", "运行方式"],
   archived: ["Archived", "已归档"],
   notifications: ["Notifications", "通知"],
+  beta: ["Beta", "Beta"],
   update: ["Update", "更新"],
   network: ["Network", "网络"],
   more: ["More", "更多"],
