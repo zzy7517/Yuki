@@ -10,7 +10,6 @@ import { useHost } from "../../services/host";
 import { DeliveryLine } from "./composer-delivery";
 import {
   createHeldQueueController,
-  type HeldBusyKind,
   type HeldQueueController,
 } from "./composer-outbox-controller";
 
@@ -19,6 +18,8 @@ const MAX_NAMES = 3;
 
 /** How wide the tooltip naming who a held message waits for runs before it wraps. */
 const tooltipWidth = 520;
+/** Cap the status prefix so the message preview keeps room on phones and narrow panes. */
+const queueHeadMaxWidth = { phone: "36%", desktop: "45%" } as const;
 
 /** The agents a held message waits for (`data.woke`), as one phrase. */
 function waitingNames(
@@ -65,32 +66,33 @@ export function HeldMessages(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const queue =
-    props.controller ??
-    createHeldQueueController({
-      host,
-      conversationId: props.conversationId,
-      held: () => props.messages,
-      onPullBack: props.onPullBack,
-      onSettled: props.onSettled,
-    });
+  const fallbackQueue = createHeldQueueController({
+    host,
+    conversationId: () => props.conversationId,
+    held: () => props.messages,
+    onPullBack: (text) => props.onPullBack(text),
+    onSettled: () => props.onSettled(),
+  });
+  const queue = () => props.controller ?? fallbackQueue;
   const nameOf = (agentId: string) => host.agent(agentId)?.name ?? agentId;
   const rowHeight = () => (props.phone ? control.touch : control.lg);
   const actionSize = () => (props.phone ? control.lg : control.sm);
 
   return (
-    <If when={props.messages.length || props.sending.length || queue.notice()}>
+    <If
+      when={props.messages.length || props.sending.length || queue().notice()}
+    >
       <View
         role="list"
         testID="composer-held-queue"
         accessibilityLabel={uiText("queueLane")}
         style={{ gap: space[4] }}
       >
-        <If when={queue.notice()}>
+        <If when={queue().notice()}>
           <View role="alert" style={{ ...row, gap: space[4] }}>
             <StatusDot color={c().warning} />
             <Label variant="small" tone="warningInk" style={{ flex: 1 }}>
-              {queue.notice()}
+              {queue().notice()}
             </Label>
           </View>
         </If>
@@ -98,34 +100,33 @@ export function HeldMessages(props: {
           {(message, index) => {
             const id = message().id;
             const focused = signal(false);
-            const mine = () =>
-              queue.busy()?.id === id
-                ? queue.busy()!.kind
-                : (undefined as HeldBusyKind | undefined);
+            const mine = () => queue().busyKind(id);
             const names = () => waitingNames(message(), nameOf);
             effect(() => {
               if (!focused()) return;
               return keymap.bind(
                 {
-                  e: () => void queue.take(message(), "pull"),
-                  delete: () => void queue.take(message(), "drop"),
+                  e: () => void queue().take(message(), "pull"),
+                  delete: () => void queue().take(message(), "drop"),
                 },
                 { when: "always" },
               );
             });
+            const detail = () =>
+              index() === 0
+                ? uiText("queueWaitsFor", { names: names() })
+                : uiText("queueAfterPrevious");
             const head = () => {
               const kind = mine();
-              const where =
-                index() === 0
-                  ? uiText("queueWaitsFor", { names: names() })
-                  : uiText("queueAfterPrevious");
               const doing =
                 kind === "pull"
                   ? ` · ${uiText("queuePulling")}`
                   : kind === "drop"
                     ? ` · ${uiText("queueDropping")}`
                     : "";
-              return `${uiText("queueQueued")} · ${where}${doing}`;
+              return props.phone
+                ? `${uiText("queueQueued")}${doing}`
+                : `${uiText("queueQueued")} · ${detail()}${doing}`;
             };
             return (
               <View
@@ -156,7 +157,12 @@ export function HeldMessages(props: {
                   variant="caption"
                   tone="muted"
                   lines={1}
-                  style={{ flexShrink: 0 }}
+                  style={{
+                    flexShrink: 1,
+                    maxWidth: props.phone
+                      ? queueHeadMaxWidth.phone
+                      : queueHeadMaxWidth.desktop,
+                  }}
                 >
                   {head()}
                 </Label>
@@ -172,7 +178,7 @@ export function HeldMessages(props: {
                       }}
                     >
                       <Label variant="small" tone="canvas">
-                        {message().text}
+                        {`${detail()} — ${message().text}`}
                       </Label>
                     </View>
                   }
@@ -207,7 +213,7 @@ export function HeldMessages(props: {
                     size={actionSize()}
                     disabled={!!mine()}
                     onPress={() => {
-                      if (!mine()) void queue.take(message(), "pull");
+                      if (!mine()) void queue().take(message(), "pull");
                     }}
                   />
                   <Button
@@ -225,7 +231,7 @@ export function HeldMessages(props: {
                     size={actionSize()}
                     disabled={!!mine()}
                     onPress={() => {
-                      if (!mine()) void queue.take(message(), "drop");
+                      if (!mine()) void queue().take(message(), "drop");
                     }}
                   />
                 </View>
@@ -243,9 +249,11 @@ export function HeldMessages(props: {
             };
             // Taken by the host: queued as any other, until its row comes.
             const head = () =>
-              entry().landed
-                ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: names() })}`
-                : `${uiText("sendingQueued")} · ${uiText("sendingWillQueue", { names: names() })}`;
+              props.phone
+                ? uiText(entry().landed ? "queueQueued" : "sendingQueued")
+                : entry().landed
+                  ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: names() })}`
+                  : `${uiText("sendingQueued")} · ${uiText("sendingWillQueue", { names: names() })}`;
             return (
               <View
                 accessibilityLabel={uiText(
@@ -277,7 +285,12 @@ export function HeldMessages(props: {
                     variant="caption"
                     tone="muted"
                     lines={1}
-                    style={{ flexShrink: 0 }}
+                    style={{
+                      flexShrink: 1,
+                      maxWidth: props.phone
+                        ? queueHeadMaxWidth.phone
+                        : queueHeadMaxWidth.desktop,
+                    }}
                   >
                     {head()}
                   </Label>

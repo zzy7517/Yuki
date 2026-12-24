@@ -1,12 +1,11 @@
 import { expect, test } from "nsh/test";
 import {
   createStickToBottom,
-  HAND_WINDOW_MS,
   TAP_FOLD_WINDOW_MS,
   UPWARD_DETACH_PX,
 } from "../src/pages/chat/stick-to-bottom";
 
-test("upward user scroll >= 24px during streaming immediately detaches and never fights back", () => {
+test("upward displacement >= 24px (wheel, touch, or scrollbar thumb drag) immediately detaches and never fights back", () => {
   let clock = 1000;
   const stickingEvents: boolean[] = [];
   const scroller = createStickToBottom({
@@ -24,9 +23,8 @@ test("upward user scroll >= 24px during streaming immediately detaches and never
   });
   expect(scroller.snapshot().sticking).toBe(true);
 
-  // User scrolls up by UPWARD_DETACH_PX (24px) inside the interaction window.
-  clock += 16;
-  scroller.markUserScroll();
+  // User scrolls up by UPWARD_DETACH_PX (24px) — e.g. dragging desktop scrollbar thumb with no wheel/touch event.
+  clock += 1000;
   const res = scroller.onScroll({
     scrollTop: 1400 - UPWARD_DETACH_PX,
     contentHeight: 2000,
@@ -53,7 +51,6 @@ test("smooth trackpad / touch drag accumulates upward deltas and detaches once r
     viewportHeight: 600,
   });
 
-  scroller.markDragStart();
   // Three 8px upward frames (= 24px total).
   clock += 16;
   scroller.onScroll({
@@ -77,10 +74,9 @@ test("smooth trackpad / touch drag accumulates upward deltas and detaches once r
   });
   expect(third.detachedByUser).toBe(true);
   expect(scroller.snapshot().sticking).toBe(false);
-  scroller.markDragEnd();
 });
 
-test("same-frame streaming height growth and non-user scroll jitter never falsely detach", () => {
+test("same-frame streaming growth, content shrink clamping, and rubber-band overscroll never falsely detach", () => {
   let clock = 3000;
   const scroller = createStickToBottom({ now: () => clock });
   scroller.onLayout(600);
@@ -91,9 +87,7 @@ test("same-frame streaming height growth and non-user scroll jitter never falsel
     viewportHeight: 600,
   });
 
-  // Streaming grows contentHeight by 120px in the same frame even if handAt was recent:
-  // scrollTop did NOT move upward (1400 -> 1400), so it stays locked.
-  scroller.markUserScroll();
+  // Streaming grows contentHeight by 120px while scrollTop stays flat (1400 -> 1400): stays locked.
   clock += 16;
   scroller.onScroll({
     scrollTop: 1400,
@@ -101,32 +95,46 @@ test("same-frame streaming height growth and non-user scroll jitter never falsel
     viewportHeight: 600,
   });
   expect(scroller.snapshot().sticking).toBe(true);
-  expect(scroller.onContentSizeChange(2120)).toEqual({
-    type: "none",
-  });
+  expect(scroller.onContentSizeChange(2120)).toEqual({ type: "none" });
 
-  // Next streaming growth triggers immediate scrollToEnd.
+  // Next streaming growth at bottom is handled natively by List's maintainVisibleContentPosition
+  // without queuing a redundant JS scrollToEnd.
   clock += 16;
   expect(scroller.onContentSizeChange(2280)).toEqual({
-    type: "scrollToEnd",
-    animated: false,
+    type: "none",
   });
+  expect(scroller.snapshot().sticking).toBe(true);
 
-  // Upward offset clamping OUTSIDE the user interaction window never detaches.
-  clock += HAND_WINDOW_MS + 100;
+  // Content shrinks (e.g. a row collapses) and browser clamps scrollTop 1680 -> 1500 while still at bottom (distance = 0).
   scroller.onScroll({
-    scrollTop: 1300,
+    scrollTop: 1680,
     contentHeight: 2280,
+    viewportHeight: 600,
+  });
+  scroller.onScroll({
+    scrollTop: 1500,
+    contentHeight: 2100,
     viewportHeight: 600,
   });
   expect(scroller.snapshot().sticking).toBe(true);
 
-  // Small upward jitter (< 24px) inside interaction window also does not detach.
-  scroller.markUserScroll();
-  clock += 16;
+  // Rubber-band bounce past bottom (1500 -> 1530 -> 1500) never detaches.
   scroller.onScroll({
-    scrollTop: 1285,
-    contentHeight: 2280,
+    scrollTop: 1530,
+    contentHeight: 2100,
+    viewportHeight: 600,
+  });
+  scroller.onScroll({
+    scrollTop: 1500,
+    contentHeight: 2100,
+    viewportHeight: 600,
+  });
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Small upward jitter (< 24px) also does not detach.
+  scroller.onScroll({
+    scrollTop: 1485,
+    contentHeight: 2100,
     viewportHeight: 600,
   });
   expect(scroller.snapshot().sticking).toBe(true);
@@ -151,8 +159,7 @@ test("viewport shrinkage from composer growth keeps bottom locked when sticking,
   });
   expect(scroller.snapshot().sticking).toBe(true);
 
-  // Now detach by user upward scroll.
-  scroller.markUserScroll();
+  // Now detach by upward scroll.
   clock += 16;
   scroller.onScroll({
     scrollTop: 1000,
@@ -192,7 +199,6 @@ test("scroll callbacks fire strictly on boolean edges, not per scrolled pixel", 
 
   // Scroll up 300px in 10px increments (crossing sticking at 24px and nearEnd at 64px,
   // never crossing farFromEnd at 500px).
-  scroller.markDragStart();
   for (let i = 1; i <= 30; i++) {
     clock += 16;
     scroller.onScroll({
@@ -201,15 +207,12 @@ test("scroll callbacks fire strictly on boolean edges, not per scrolled pixel", 
       viewportHeight: 500,
     });
   }
-  scroller.markDragEnd();
 
-  // Only 1 edge flip for sticking (true -> false) and 1 for nearEnd (true -> false), 0 for far.
   expect(stickingCalls).toBe(1);
   expect(nearEndCalls).toBe(1);
   expect(farCalls).toBe(0);
 
   // Scroll another 400px up (crossing farFromEnd once at distance > 500).
-  scroller.markDragStart();
   for (let i = 1; i <= 40; i++) {
     clock += 16;
     scroller.onScroll({
@@ -218,7 +221,6 @@ test("scroll callbacks fire strictly on boolean edges, not per scrolled pixel", 
       viewportHeight: 500,
     });
   }
-  scroller.markDragEnd();
 
   expect(stickingCalls).toBe(1);
   expect(nearEndCalls).toBe(1);
@@ -266,9 +268,8 @@ test("prepend / history navigation detaches cleanly without jumping, and returni
   expect(scroller.snapshot().sticking).toBe(false);
   expect(scroller.onContentSizeChange(3200)).toEqual({ type: "none" });
 
-  // Scrolling all the way back to the bottom re-locks sticking.
+  // Scrolling all the way back to the bottom re-locks sticking (native maintainVisibleContentPosition resumes).
   clock += 20;
-  scroller.markUserScroll();
   scroller.onScroll({
     scrollTop: 2600,
     contentHeight: 3200,
@@ -276,14 +277,12 @@ test("prepend / history navigation detaches cleanly without jumping, and returni
   });
   expect(scroller.snapshot().sticking).toBe(true);
   expect(scroller.onContentSizeChange(3400)).toEqual({
-    type: "scrollToEnd",
-    animated: false,
+    type: "none",
   });
 });
 
-test("pending send / return-to-latest settles via onContentSizeChange without timers and freezes while inactive", () => {
-  let clock = 8000;
-  const scroller = createStickToBottom({ now: () => clock });
+test("returning from detached history defers pendingFollow until live rows lay out in onContentSizeChange", () => {
+  const scroller = createStickToBottom();
   scroller.onLayout(600);
   scroller.onContentSizeChange(2000);
   scroller.onScroll({
@@ -293,27 +292,17 @@ test("pending send / return-to-latest settles via onContentSizeChange without ti
   });
   scroller.detachForNavigation();
 
-  // Request jump deferred until detached history rejoins live tail.
   scroller.setDetached(true);
   expect(
     scroller.requestStickToBottom({ animated: false, deferToLayout: true }),
   ).toEqual({ type: "none" });
-  expect(scroller.setDetached(false)).toEqual({
+
+  // setDetached(false) preserves pendingFollow so the jump fires AFTER the live tail mounts.
+  scroller.setDetached(false);
+  expect(scroller.snapshot().pendingFollow).toBe(true);
+  expect(scroller.onContentSizeChange(2400)).toEqual({
     type: "scrollToEnd",
     animated: false,
   });
-
-  // While offscreen (inactive), geometry zeroing from display:none is ignored,
-  // and streaming growth is synced once active again.
-  expect(scroller.setActive(false)).toEqual({ type: "none" });
-  expect(scroller.onLayout(0)).toEqual({ type: "none" });
-  scroller.onScroll({ scrollTop: 0, contentHeight: 0, viewportHeight: 0 });
-  expect(scroller.snapshot().sticking).toBe(true);
-  expect(scroller.onContentSizeChange(2500)).toEqual({ type: "none" });
-
-  // Returning to active immediately syncs to the new bottom.
-  expect(scroller.setActive(true)).toEqual({
-    type: "scrollToEnd",
-    animated: false,
-  });
+  expect(scroller.snapshot().pendingFollow).toBe(false);
 });

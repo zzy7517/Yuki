@@ -9,10 +9,6 @@ import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import {
-  ComposerActionBar,
-  type ComposerActionBarProps,
-} from "./composer-action-bar";
-import {
   ComposerSessionPills,
   ComposerUsageCard,
 } from "./composer-session-details";
@@ -46,14 +42,6 @@ export function AttachmentSummary(props: {
       </View>
     </If>
   );
-}
-
-/**
- * Unified composer action bar adapted from Tone UI `TonePromptComposer`.
- * Delegates to `ComposerActionBar` for deterministic priority-overflow degradation.
- */
-export function PromptComposerActions(props: ComposerActionBarProps) {
-  return <ComposerActionBar {...props} />;
 }
 
 /** Secondary telemetry and controls for the current session. */

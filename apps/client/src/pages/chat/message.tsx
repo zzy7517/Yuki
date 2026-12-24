@@ -92,7 +92,6 @@ import { Proposal, Question } from "./approvals";
 import { CaptainReview, reviewItemsOf } from "./captain-review";
 import { cardOpen, setCardOpen } from "./card-folds";
 import {
-  ChatActive,
   chatViewScope,
   getProcessFolds,
   setProcessFold,
@@ -133,10 +132,9 @@ const CARET_BLINK_MS = 900;
 /** 2px accent caret shown at the end of a streaming AI answer (steady under reduced motion). */
 function StreamingCaret() {
   const c = colors();
-  const chatActive = ChatActive();
   const blink = createMotion();
   effect(() => {
-    if (!chatActive() || reduceMotion()) {
+    if (reduceMotion()) {
       blink.stop();
       blink.reset();
       return;
@@ -157,7 +155,7 @@ function StreamingCaret() {
         height: space[16],
         backgroundColor: c().blue,
         marginTop: space[2],
-        ...(!chatActive() || reduceMotion() ? {} : blink.style),
+        ...(reduceMotion() ? {} : blink.style),
       }}
     />
   );
@@ -1508,7 +1506,7 @@ export function Message(props: {
     const id =
       typeof named === "string" && named !== "" ? named : item().agentId;
     if (id === null || id === "") return "";
-    const name = host.state().missing.agents
+    const name = host.missing("agents")
       ? id
       : (host.agentDisplay(id)?.name ?? id);
     return uiText("draftFor", { name });
@@ -1617,7 +1615,7 @@ export function Message(props: {
         <Button
           label={uiText("discard")}
           size={control.sm}
-          disabled={host.state().status !== "open"}
+          disabled={host.status() !== "open"}
           busy={busy()}
           onPress={() => void discard()}
         />
@@ -1796,7 +1794,7 @@ export function Message(props: {
               )}
             </If>
           </If>
-          <If when={isTaskCard() && !task() && !!host.state().targets.tasks}>
+          <If when={isTaskCard() && !task() && host.hasTarget("tasks")}>
             <EmptyState
               size="row"
               status="empty"

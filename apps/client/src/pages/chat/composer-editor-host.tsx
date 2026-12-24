@@ -50,11 +50,15 @@ type DraftStore = ReturnType<typeof openComposerDraft>;
 export const editorPad = { top: space[12], bottom: space[8], left: space[12] };
 
 /**
- * Captures `ArrowUp` ONLY when the composer is blank, not composing, no overlay is open,
- * and a queued/held message is available to pull back into the editor. Runs at priority 950
- * (below `mentionSuggestion` 1100 and `submitKeys` 1000) so mention navigation and multiline
- * cursor movement are never intercepted.
+ * Captures `ArrowUp` ONLY when the composer is a single blank paragraph, not composing,
+ * no overlay is open, and a queued/held message is available to pull back into the editor.
+ * Runs at priority 950 (below `mentionSuggestion` 1100 and `submitKeys` 1000) so mention
+ * navigation and multiline cursor movement are never intercepted.
  */
+function isSingleEmptyParagraph(doc: DocNode): boolean {
+  return isBlankDoc(doc) && (doc.content?.length ?? 0) <= 1;
+}
+
 function queueRecallKey(options: {
   canPull: () => boolean;
   onPull: () => void;
@@ -64,6 +68,7 @@ function queueRecallKey(options: {
     ["ArrowUp"],
     () => {
       if (!handle || handle.session.composing || handle.composing()) return;
+      if (!isSingleEmptyParagraph(handle.doc())) return;
       if (options.canPull()) options.onPull();
     },
   );
@@ -80,7 +85,11 @@ function queueRecallKey(options: {
       setup(editor) {
         handle = editor;
         effect(() => {
-          arrowUp.capturing = !editor.composing() && options.canPull();
+          editor.revision();
+          arrowUp.capturing =
+            !editor.composing() &&
+            isSingleEmptyParagraph(editor.doc()) &&
+            options.canPull();
         });
       },
     },
@@ -152,7 +161,8 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
         onPull: options.onPullHeld,
       }),
       mention({
-        members: options.group() ? options.mentionMembers : undefined,
+        members: () =>
+          options.group() ? (options.mentionMembers?.() ?? []) : [],
         files: options.files,
         artifacts: options.artifacts,
         onFiles: options.onFiles,
@@ -170,22 +180,21 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     ],
   });
 
-  function clearProgrammatically() {
+  function runProgrammaticEdit(fn: () => void) {
     programmaticEditDepth++;
     try {
-      editor.clear();
+      fn();
     } finally {
       programmaticEditDepth--;
     }
   }
 
+  function clearProgrammatically() {
+    runProgrammaticEdit(() => editor.clear());
+  }
+
   function setDocProgrammatically(doc: DocNode) {
-    programmaticEditDepth++;
-    try {
-      editor.setDoc(doc);
-    } finally {
-      programmaticEditDepth--;
-    }
+    runProgrammaticEdit(() => editor.setDoc(doc));
   }
 
   // Sync typing & IME activity into the shared guard without introducing any controlled round-trip.
@@ -270,29 +279,27 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
 
   // Closing the last extra tab removes its focus target. Preserve roving focus
   // while any tabs remain and never summon the phone keyboard on return.
-  if (options.hasTaskTabs) {
-    let hadTabs = options.hasTaskTabs();
-    effect(() => {
-      const open = Boolean(options.hasTaskTabs?.());
-      const returning = hadTabs && !open;
-      hadTabs = open;
-      if (!returning) return;
-      const restore = () => {
-        if (
-          !options.hasTaskTabs?.() &&
-          options.autoFocus() &&
-          canFocus() &&
-          !overlayShowing()
-        )
-          editor.focus();
-      };
-      if (platform.os === "web") {
-        const timer = setTimeout(restore, 0);
-        return () => clearTimeout(timer);
-      }
-      queueMicrotask(restore);
-    });
-  }
+  let hadTabs = untracked(() => Boolean(options.hasTaskTabs?.()));
+  effect(() => {
+    const open = Boolean(options.hasTaskTabs?.());
+    const returning = hadTabs && !open;
+    hadTabs = open;
+    if (!returning) return;
+    const restore = () => {
+      if (
+        !options.hasTaskTabs?.() &&
+        options.autoFocus() &&
+        canFocus() &&
+        !overlayShowing()
+      )
+        editor.focus();
+    };
+    if (platform.os === "web") {
+      const timer = setTimeout(restore, 0);
+      return () => clearTimeout(timer);
+    }
+    queueMicrotask(restore);
+  });
 
   return {
     editor,
@@ -303,6 +310,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     draftPlugin,
     typingGuard,
     initialFocus,
+    runProgrammaticEdit,
     clearProgrammatically,
     setDocProgrammatically,
   };

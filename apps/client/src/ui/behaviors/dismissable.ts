@@ -95,17 +95,17 @@ export function dismissStackSize() {
 
 // Native menus, popovers and dialogs can own Escape themselves. Track their
 // lifetime without taking Escape away from them or changing the back stack.
-let popups = 0;
+const popups = signal(0);
 export function trackPopup(open: () => boolean): void {
   effect(() => {
     if (!open()) return;
-    popups++;
+    popups.update((count) => count + 1);
     return () => {
-      popups--;
+      popups.update((count) => Math.max(0, count - 1));
     };
   });
 }
 
 export function overlayShowing(): boolean {
-  return popups > 0 || dismissStackSize() > 0;
+  return popups() > 0 || dismissStackSize() > 0;
 }

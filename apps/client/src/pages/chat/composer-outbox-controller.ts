@@ -33,7 +33,8 @@ type ArtifactsList = ReturnType<typeof useArtifactsList>;
 export type HeldBusyKind = "pull" | "drop";
 
 export interface HeldQueueController {
-  busy: () => { id: string; kind: HeldBusyKind } | undefined;
+  busyKind: (id: string) => HeldBusyKind | undefined;
+  isBusy: () => boolean;
   notice: () => string;
   take: (message: MessageView, kind: HeldBusyKind) => Promise<boolean>;
   canPullLatest: () => boolean;
@@ -43,41 +44,42 @@ export interface HeldQueueController {
 /**
  * Shared recall/drop controller for held (server-queued) messages and failed queued sends.
  * Both `HeldMessages` row controls and empty-composer `Esc` / `↑` pull-back share one
- * `inFlight` set and error notice so rapid presses never double-recall the same row.
+ * reactive per-message `busyMap` and error notice so rapid presses never double-recall the
+ * same row and concurrent row actions never clobber each other's busy state.
  */
 export function createHeldQueueController(options: {
   host: Host;
-  conversationId: string;
+  conversationId: () => string;
   held: () => readonly MessageView[];
   queuing?: () => readonly Delivery[];
   onPullBack: (text: string) => void;
   onRestoreFailed?: (message: Outgoing) => void;
   onSettled: () => void;
 }): HeldQueueController {
-  const busy = signal<{ id: string; kind: HeldBusyKind } | undefined>(
-    undefined,
-  );
+  const busyMap = signal<ReadonlyMap<string, HeldBusyKind>>(new Map());
   const notice = signal("");
   effect(() => {
     if (!notice()) return;
     const timer = setTimeout(() => notice.set(""), 6000);
     return () => clearTimeout(timer);
   });
-  const inFlight = new Set<string>();
 
   async function take(
     message: MessageView,
     kind: HeldBusyKind,
   ): Promise<boolean> {
-    if (inFlight.has(message.id)) return false;
-    inFlight.add(message.id);
-    busy.set({ id: message.id, kind });
+    if (busyMap().has(message.id)) return false;
+    busyMap.update((current) => {
+      const next = new Map(current);
+      next.set(message.id, kind);
+      return next;
+    });
     notice.set("");
     try {
       const answer = await options.host.call<ConversationResults["recall"]>(
         "conversations",
         "recall",
-        { conversationId: options.conversationId, messageId: message.id },
+        { conversationId: options.conversationId(), messageId: message.id },
       );
       if (!answer.recalled) {
         notice.set(
@@ -98,8 +100,12 @@ export function createHeldQueueController(options: {
       options.onSettled();
       return false;
     } finally {
-      inFlight.delete(message.id);
-      busy.set(undefined);
+      busyMap.update((current) => {
+        if (!current.has(message.id)) return current;
+        const next = new Map(current);
+        next.delete(message.id);
+        return next;
+      });
     }
   }
 
@@ -116,7 +122,7 @@ export function createHeldQueueController(options: {
     const held = options.held();
     if (held.length > 0) {
       const latest = held[held.length - 1]!;
-      return !inFlight.has(latest.id);
+      return !busyMap().has(latest.id);
     }
     return Boolean(options.onRestoreFailed && latestFailedQueued());
   };
@@ -135,7 +141,8 @@ export function createHeldQueueController(options: {
   }
 
   return {
-    busy,
+    busyKind: (id) => busyMap().get(id),
+    isBusy: () => busyMap().size > 0,
     notice,
     take,
     canPullLatest,
@@ -176,20 +183,21 @@ export function createComposerOutboxController(options: {
   editor: () => EditorHandle;
   out: ReturnType<typeof serialize>;
   flushDraft: (immediate?: boolean) => void;
+  runProgrammaticEdit: (fn: () => void) => void;
   clearEditorProgrammatically: () => void;
   setDocProgrammatically: (doc: DocNode) => void;
   artifactsList: ArtifactsList;
   controlGoal: (command: string) => boolean;
-  onResetContext?: () => Promise<boolean>;
-  onRewind?: (messageId: string, text: string) => void;
-  onSent?: (conversationId: string) => void;
+  onResetContext?: () => (() => Promise<boolean>) | undefined;
+  onRewind?: () => ((messageId: string, text: string) => void) | undefined;
+  onSent?: () => ((conversationId: string) => void) | undefined;
 }) {
   const { host, store, origin, conversationId } = options;
   const outgoing = () => store.outgoing();
 
   const flush = () =>
     void drainOutbox(store, host, origin, conversationId, (answer) =>
-      options.onSent?.(answer.message.conversationId),
+      options.onSent?.()?.(answer.message.conversationId),
     );
 
   const queuing = computed(() =>
@@ -209,8 +217,10 @@ export function createComposerOutboxController(options: {
     const nodes = blocksOf(
       chatText.read({ text: value, mentions: options.mentionRefs() }),
     );
-    if (isBlankDoc(editor.doc())) editor.insert(nodes);
-    else editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
+    options.runProgrammaticEdit(() => {
+      if (isBlankDoc(editor.doc())) editor.insert(nodes);
+      else editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
+    });
     editor.focus();
   }
 
@@ -241,7 +251,7 @@ export function createComposerOutboxController(options: {
     store.edit({ outgoing: removeOutgoing(message.id) });
     if (isBlankDoc(editor.doc()))
       options.setDocProgrammatically({ type: DOC_NODES.doc, content: nodes });
-    else editor.insert(nodes, 0);
+    else options.runProgrammaticEdit(() => editor.insert(nodes, 0));
     editor.focus();
   }
 
@@ -254,8 +264,9 @@ export function createComposerOutboxController(options: {
 
   async function runSlashReset() {
     const editor = options.editor();
-    if (options.onResetContext) {
-      const ok = await options.onResetContext();
+    const onResetContext = options.onResetContext?.();
+    if (onResetContext) {
+      const ok = await onResetContext();
       if (ok) {
         options.clearEditorProgrammatically();
         editor.focus();
@@ -288,7 +299,8 @@ export function createComposerOutboxController(options: {
     const editor = options.editor();
     options.flushDraft();
     const rewindId = store.rewinding();
-    if (rewindId && options.onRewind) {
+    const onRewind = options.onRewind?.();
+    if (rewindId && onRewind) {
       const sent = options.out.read();
       store.rewinding.set(undefined);
       store.forget(
@@ -299,7 +311,7 @@ export function createComposerOutboxController(options: {
       options.clearEditorProgrammatically();
       options.flushDraft(true);
       flush();
-      options.onRewind(rewindId, sent.text);
+      onRewind(rewindId, sent.text);
       editor.focus();
       return;
     }
@@ -334,7 +346,7 @@ export function createComposerOutboxController(options: {
         return;
       }
       if (
-        options.onResetContext ||
+        options.onResetContext?.() ||
         (options.group() &&
           (host.ops().length === 0 || host.can("conversations.resetContext")))
       ) {
@@ -432,7 +444,7 @@ export function createComposerOutboxController(options: {
 
   const heldQueue = createHeldQueueController({
     host,
-    conversationId,
+    conversationId: () => conversationId,
     held: options.held,
     queuing,
     onPullBack: prepend,

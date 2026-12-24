@@ -30,7 +30,7 @@ import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { addressedIn, type Addressing } from "./addressing";
-import { ultraNarrowThreshold } from "./composer-action-bar";
+import { ComposerActionBar } from "./composer-action-bar";
 import { openComposerDraft } from "./composer-draft";
 import {
   ComposerEditorCard,
@@ -49,11 +49,7 @@ import { HeldMessages } from "./held-messages";
 import { rememberChatAgent } from "./last-chat-agent";
 import { activeReply } from "./member-status";
 import { StewardMenu } from "./members";
-import {
-  AttachmentSummary,
-  ComposerStatusBar,
-  PromptComposerActions,
-} from "./prompt-composer";
+import { AttachmentSummary, ComposerStatusBar } from "./prompt-composer";
 import { useSessionDetails, type SessionPillKind } from "./session-details";
 
 interface ComposerProps {
@@ -342,7 +338,7 @@ function ComposerBody(
     blocked,
     group: () => props.group,
     tablet: () => props.tablet,
-    hasTaskTabs: props.hasTaskTabs,
+    hasTaskTabs: () => Boolean(props.hasTaskTabs?.()),
     mentionMembers: () =>
       addressable().map((agent) => ({
         id: agent.id,
@@ -364,6 +360,10 @@ function ComposerBody(
       const currentOutbox = outboxSignal();
       if (store.rewinding()) return () => currentOutbox?.cancelRewind();
       const boxEmpty = isBlank();
+      if (boxEmpty && currentOutbox?.heldQueue.isBusy()) {
+        // Consume repeat Escape presses while a recall RPC is in flight so they never fall through to Stop.
+        return () => {};
+      }
       if (boxEmpty && currentOutbox?.heldQueue.canPullLatest()) {
         return () => void currentOutbox.heldQueue.pullLatest();
       }
@@ -533,13 +533,14 @@ function ComposerBody(
     editor: () => editor,
     out,
     flushDraft: (immediate) => draftPlugin.flush(immediate),
+    runProgrammaticEdit: editorHost.runProgrammaticEdit,
     clearEditorProgrammatically: editorHost.clearProgrammatically,
     setDocProgrammatically: editorHost.setDocProgrammatically,
     artifactsList,
     controlGoal: slash.controlGoal,
-    onResetContext: props.onResetContext,
-    onRewind: props.onRewind,
-    onSent: props.onSent,
+    onResetContext: () => props.onResetContext,
+    onRewind: () => props.onRewind,
+    onSent: () => props.onSent,
   });
   outboxSignal.set(outbox);
 
@@ -566,7 +567,9 @@ function ComposerBody(
     )
       return;
     quoted.add(selected);
-    untracked(() => quotes.append(selected.text));
+    untracked(() =>
+      editorHost.runProgrammaticEdit(() => quotes.append(selected.text)),
+    );
   });
   effect(() => {
     const message = store.editing();
@@ -642,10 +645,6 @@ function ComposerBody(
     shownAgent = agent;
     shownSession = session;
   });
-  const ultraNarrow = () => {
-    const w = cardWidth() ?? composerWidth();
-    return w !== undefined && w < ultraNarrowThreshold;
-  };
   const toggleDetail = (kind: SessionPillKind) =>
     expandedDetail.set(expandedDetail() === kind ? null : kind);
 
@@ -837,9 +836,11 @@ function ComposerBody(
             agentId={id()}
             conversationId={conversationId}
             insert={(value) => {
-              editor.insert(
-                blocksOf(
-                  chatText.read({ text: value, mentions: mentionRefs() }),
+              editorHost.runProgrammaticEdit(() =>
+                editor.insert(
+                  blocksOf(
+                    chatText.read({ text: value, mentions: mentionRefs() }),
+                  ),
                 ),
               );
               editor.focus();
@@ -851,15 +852,17 @@ function ComposerBody(
         slash={slash}
         canListCommands={host.can("conversations.commands")}
         onSelectCommand={(name) => {
-          editorHost.clearProgrammatically();
-          editor.insert(
-            blocksOf(
-              chatText.read({
-                text: `/${name} `,
-                mentions: mentionRefs(),
-              }),
-            ),
-          );
+          editorHost.runProgrammaticEdit(() => {
+            editor.clear();
+            editor.insert(
+              blocksOf(
+                chatText.read({
+                  text: `/${name} `,
+                  mentions: mentionRefs(),
+                }),
+              ),
+            );
+          });
           editor.focus();
         }}
       />
@@ -878,7 +881,7 @@ function ComposerBody(
         initialFocus={editorHost.initialFocus}
         onCardWidth={cardWidth.set}
         actions={
-          <PromptComposerActions
+          <ComposerActionBar
             phone={props.phone}
             width={cardWidth() ?? composerWidth()}
             height={
@@ -919,12 +922,14 @@ function ComposerBody(
             onMention={() => {
               if (blocked() || editor.composing()) return;
               editor.focus();
-              editor.insert([
-                {
-                  type: DOC_NODES.text,
-                  text: state().blank || /\s$/.test(text()) ? "@" : " @",
-                },
-              ]);
+              editorHost.runProgrammaticEdit(() =>
+                editor.insert([
+                  {
+                    type: DOC_NODES.text,
+                    text: state().blank || /\s$/.test(text()) ? "@" : " @",
+                  },
+                ]),
+              );
             }}
             canAttach={takesFiles() && props.canAttach !== false}
             onAttach={pickFiles}
@@ -957,23 +962,21 @@ function ComposerBody(
                 }}
               />
             </If>
-          </PromptComposerActions>
+          </ComposerActionBar>
         }
       />
-      <If when={!ultraNarrow()}>
-        <ComposerStatusBar
-          editor={editor}
-          details={details}
-          rateSessionId={rateSessionId()}
-          narrow={narrow()}
-          expandedDetail={
-            expandedDetail() === "usage"
-              ? null
-              : (expandedDetail() as SessionPillKind | null)
-          }
-          onToggleDetail={toggleDetail}
-        />
-      </If>
+      <ComposerStatusBar
+        editor={editor}
+        details={details}
+        rateSessionId={rateSessionId()}
+        narrow={narrow()}
+        expandedDetail={
+          expandedDetail() === "usage"
+            ? null
+            : (expandedDetail() as SessionPillKind | null)
+        }
+        onToggleDetail={toggleDetail}
+      />
     </View>
   );
 }

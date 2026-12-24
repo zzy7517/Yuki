@@ -568,6 +568,20 @@ export function createHost(options: HostOptions = {}) {
     }
     address.set(next);
     state.set(initialWireState());
+    if (
+      !options.keepWorkspace &&
+      (!next || !sameHostIdentity(previous, next))
+    ) {
+      for (const target of [...sectionSignals.keys()]) {
+        if (target.includes(".")) sectionSignals.delete(target);
+      }
+      for (const target of [...missingSignals.keys()]) {
+        if (target.includes(".")) missingSignals.delete(target);
+      }
+      for (const target of [...presenceSignals.keys()]) {
+        if (target.includes(".")) presenceSignals.delete(target);
+      }
+    }
     error.set("");
     errorDetail.set("");
     errorMachine.set("");

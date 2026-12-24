@@ -26,11 +26,7 @@ import {
   retryOutgoing,
   discardOutgoing,
 } from "./composer-draft";
-import {
-  ChatActive,
-  chatViewScope,
-  getChatScrollMemory,
-} from "./chat-view-memory";
+import { chatViewScope, getChatScrollMemory } from "./chat-view-memory";
 import { indexInserts } from "./insert-message";
 import { keptMessages } from "./kept-messages";
 import { deliveries, outgoingRow } from "./outbox";
@@ -74,10 +70,8 @@ export function createConversationState(props: {
   access?: ConversationAccess;
   taskRunStarts?: ReadonlyMap<string, number>;
   captain?: boolean;
-  active?: boolean;
 }) {
   const host = useHost();
-  const chatActive = ChatActive();
   let generation = 0;
   const older = signal<MessageView[]>([]);
   const detached = signal(false);
@@ -566,8 +560,7 @@ export function createConversationState(props: {
         : 0;
     if (
       !shouldMarkRead({
-        active:
-          lifecycle() === "active" && props.active !== false && chatActive(),
+        active: lifecycle() === "active",
         atEnd:
           atEnd() &&
           !detached() &&

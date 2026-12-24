@@ -139,7 +139,15 @@ test("empty composer pulls back latest held message with ArrowUp and Escape befo
   await app.keyboard.press("up");
   expect(app.shows("label:Queued message: first queued task")).toBe(true);
 
-  // Clear editor, then press Escape -> recalls held-1 instead of stopping the reply.
+  // Clear editor, then press Escape during active IME composition -> must NOT recall or stop.
+  await app.clear(input);
+  await app.compose(input, "ni");
+  await app.keyboard.press("escape");
+  expect(app.shows("label:Queued message: first queued task")).toBe(true);
+  expect(app.texts().join("\n")).not.toContain("conversations.stop");
+  await app.compose(input, "");
+
+  // With IME idle and box empty, Escape recalls held-1 instead of stopping the reply.
   await app.clear(input);
   await app.keyboard.press("escape");
   await app.waitUntil(() =>

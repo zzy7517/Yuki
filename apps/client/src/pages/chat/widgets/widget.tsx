@@ -18,7 +18,6 @@ import { showToast } from "../../../components/toast";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import type { OpenArtifactInput } from "../../../services/artifacts";
-import { ChatActive } from "../chat-view-memory";
 import { widgetDocument } from "./widget-document";
 
 const MAX_CODE = 60_000;
@@ -70,7 +69,6 @@ export function Widget(props: {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
-  const chatActive = ChatActive();
   const savingArtifact = signal(false);
   const savedArtifact = signal<
     { artifactId: string; title: string; version: number } | undefined
@@ -145,9 +143,8 @@ export function Widget(props: {
 
   function armTimeout() {
     clearTimeout(startup);
-    if (!chatActive()) return;
     startup = setTimeout(() => {
-      if (!ready() && chatActive()) problem.set(true);
+      if (!ready()) problem.set(true);
     }, 8_000);
   }
   armTimeout();
@@ -155,25 +152,6 @@ export function Widget(props: {
     disposed = true;
     clearTimeout(startup);
     clearTimeout(timer);
-  });
-
-  // Freeze and unmount offscreen WebViews when a keep-alive conversation slot is hidden,
-  // preserving the measured height placeholder so returning never shifts scroll position.
-  let wasChatActive = chatActive();
-  effect(() => {
-    const active = chatActive();
-    if (active === wasChatActive) return;
-    wasChatActive = active;
-    if (!active) {
-      clearTimeout(startup);
-      clearTimeout(timer);
-      timer = undefined;
-      ready.set(false);
-      sent = undefined;
-      themeSent = undefined;
-    } else if (!problem()) {
-      armTimeout();
-    }
   });
 
   function retryWidget() {
@@ -197,7 +175,7 @@ export function Widget(props: {
     post({ kind: "content", html: code, final });
   }
   effect(() => {
-    if (!chatActive() || !ready()) return;
+    if (!ready()) return;
     const theme = c();
     // The frame receives family names, not the app's font files. It uses locally installed
     // faces and the same system fallbacks as the app.
@@ -378,16 +356,7 @@ export function Widget(props: {
           </Revealed>
         </View>
       </If>
-      <If when={!problem() && !chatActive() && height() > 0}>
-        <View
-          testID="widget-offscreen-placeholder"
-          style={{
-            alignSelf: "stretch",
-            height: height(),
-          }}
-        />
-      </If>
-      <If when={!problem() && chatActive()}>
+      <If when={!problem()}>
         <Each of={[attempt()]} key={(n) => String(n)}>
           {() => (
             <WebView

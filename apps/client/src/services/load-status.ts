@@ -47,15 +47,14 @@ export function useLoadState(options: {
     const list = names();
     return (
       list.length > 0 &&
-      list.every((name) => name !== undefined && !!host.state().targets[name])
+      list.every((name) => name !== undefined && host.hasTarget(name))
     );
   };
   const failure = (): LoadFailure | undefined => {
     if (here()) return undefined;
-    const state = host.state();
-    if (options.op && state.ops.length && !state.ops.includes(options.op))
+    if (options.op && host.ops().length && !host.can(options.op))
       return "unsupported";
-    if (names().some((name) => name !== undefined && state.missing[name]))
+    if (names().some((name) => name !== undefined && host.missing(name)))
       return "missing";
     if (host.disconnected() || host.paused()) return "offline";
     if (late()) return "slow";
@@ -77,7 +76,7 @@ export function useLoadState(options: {
   let seen = "";
   effect(() => {
     const now = names()
-      .map((name) => Number(name !== undefined && !!host.state().targets[name]))
+      .map((name) => Number(name !== undefined && host.hasTarget(name)))
       .join(",");
     if (now === seen) return;
     seen = now;

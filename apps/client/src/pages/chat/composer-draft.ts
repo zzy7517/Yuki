@@ -19,6 +19,7 @@ import {
   cleanup,
   computed,
   effect,
+  lifecycle,
   signal,
   Storage,
   untracked,
@@ -90,24 +91,6 @@ type Host = ReturnType<typeof useHost>;
 
 /** How long doc-only typing edits wait before persisting to `Storage`. */
 const DRAFT_DEBOUNCE_MS = 300;
-
-/** Whether a document tree holds any content node worth persisting (without JSON.stringify). */
-function hasDocContent(node: DocNode | null | undefined): boolean {
-  if (!node) return false;
-  if (
-    node.type === "text" ||
-    node.type === "attachment" ||
-    node.type === "pasteBlock" ||
-    node.type === "mention" ||
-    typeof node.text === "string"
-  )
-    return true;
-  if (!node.content) return false;
-  for (const child of node.content) {
-    if (hasDocContent(child)) return true;
-  }
-  return false;
-}
 
 /** What one draft needs of another to take over what it kept. */
 interface DraftSource {
@@ -323,7 +306,7 @@ function createDraft(
     writes = writes
       .then(async () => {
         if (writeVersion !== version) return;
-        const blank = !hasDocContent(next.doc);
+        const blank = !next.doc || isBlankDoc(next.doc);
         if (
           !blank ||
           Object.keys(next.uploads).length ||
@@ -773,6 +756,14 @@ export function retryOutgoing(
 
 // A queued send belongs to its conversation even when another chat is on screen.
 export function resumeComposerOutbox(host: Host) {
+  let wasActive = untracked(lifecycle) === "active";
+  effect(() => {
+    const active = lifecycle() === "active";
+    if (!active && wasActive) {
+      for (const draft of opened.values()) void draft.flush();
+    }
+    wasActive = active;
+  });
   const connected = computed(() =>
     host.status() === "open" ? hostIdentity(host.address()) : undefined,
   );

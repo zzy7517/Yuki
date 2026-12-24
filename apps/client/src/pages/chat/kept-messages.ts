@@ -2,8 +2,8 @@ import type { MessageView } from "@yuki/client-contracts";
 
 const hasOwn = Object.prototype.hasOwnProperty;
 
-/** Compare a single element of a data array (e.g. `activity`, `process`, `attachments`, `blocks`) in O(1). */
-function sameElementSummary(a: unknown, b: unknown): boolean {
+/** Exact zero-allocation recursive structural equality for plain JSON-like `MessageView.data`. */
+function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (
     typeof a !== "object" ||
@@ -14,8 +14,8 @@ function sameElementSummary(a: unknown, b: unknown): boolean {
     return false;
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length && i < 4; i++) {
-      if (!Object.is(a[i], b[i])) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
     }
     return true;
   }
@@ -27,37 +27,7 @@ function sameElementSummary(a: unknown, b: unknown): boolean {
     if (!hasOwn.call(recA, key)) continue;
     countA++;
     if (!hasOwn.call(recB, key)) return false;
-    const va = recA[key];
-    const vb = recB[key];
-    if (Object.is(va, vb)) continue;
-    if (typeof va === "string" && typeof vb === "string") {
-      if (va.length !== vb.length) return false;
-      // Short metadata strings (id, status, type, name) compare exact; long outputs compare length + ends.
-      if (va.length <= 128) {
-        if (va !== vb) return false;
-      } else if (
-        va.charCodeAt(0) !== vb.charCodeAt(0) ||
-        va.charCodeAt(va.length - 1) !== vb.charCodeAt(vb.length - 1)
-      ) {
-        return false;
-      }
-      continue;
-    }
-    if (Array.isArray(va) && Array.isArray(vb)) {
-      if (va.length !== vb.length) return false;
-      continue;
-    }
-    if (
-      typeof va === "object" &&
-      va !== null &&
-      typeof vb === "object" &&
-      vb !== null &&
-      !Array.isArray(va) &&
-      !Array.isArray(vb)
-    ) {
-      continue;
-    }
-    return false;
+    if (!deepEqual(recA[key], recB[key])) return false;
   }
   let countB = 0;
   for (const key in recB) {
@@ -66,64 +36,10 @@ function sameElementSummary(a: unknown, b: unknown): boolean {
   return countA === countB;
 }
 
-/** O(1) bounded shallow comparison for `MessageView.data` entries without `JSON.stringify`. */
-function sameDataValue(a: unknown, b: unknown, depth: number): boolean {
-  if (Object.is(a, b)) return true;
-  if (
-    typeof a !== "object" ||
-    a === null ||
-    typeof b !== "object" ||
-    b === null
-  )
-    return false;
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    if (a.length === 0) return true;
-    // Small arrays of primitives (e.g. `woke`, `joined`) compare directly.
-    if (a.length <= 8 && typeof a[0] !== "object") {
-      for (let i = 0; i < a.length; i++) {
-        if (!Object.is(a[i], b[i])) return false;
-      }
-      return true;
-    }
-    return (
-      sameElementSummary(a[0], b[0]) &&
-      (a.length === 1 || sameElementSummary(a[a.length - 1], b[b.length - 1]))
-    );
-  }
-  if (Array.isArray(b)) return false;
-  if (depth >= 2) return sameElementSummary(a, b);
-  return sameDataRecord(
-    a as Record<string, unknown>,
-    b as Record<string, unknown>,
-    depth + 1,
-  );
-}
-
-function sameDataRecord(
-  a: Record<string, unknown>,
-  b: Record<string, unknown>,
-  depth = 0,
-): boolean {
-  if (a === b) return true;
-  let countA = 0;
-  for (const key in a) {
-    if (!hasOwn.call(a, key)) continue;
-    countA++;
-    if (!hasOwn.call(b, key)) return false;
-    if (!sameDataValue(a[key], b[key], depth)) return false;
-  }
-  let countB = 0;
-  for (const key in b) {
-    if (hasOwn.call(b, key)) countB++;
-  }
-  return countA === countB;
-}
-
 /**
- * O(1) lightweight equality check for `MessageView` rows without full `JSON.stringify`.
- * Unchanged settled rows reuse their previous object reference so Web `<List>` preserves
- * measured heights and scroll position.
+ * Exact, zero-allocation equality check for `MessageView` rows without `JSON.stringify`.
+ * Rejects changed rows in O(1) on scalar/length mismatches while guaranteeing no nested
+ * mutation in `data` can silently freeze stale UI.
  */
 export function sameMessage(a: MessageView, b: MessageView): boolean {
   if (a === b) return true;
@@ -149,7 +65,7 @@ export function sameMessage(a: MessageView, b: MessageView): boolean {
   for (let i = 0; i < a.mentions.length; i++) {
     if (a.mentions[i] !== b.mentions[i]) return false;
   }
-  return sameDataRecord(a.data, b.data);
+  return deepEqual(a.data, b.data);
 }
 
 /**

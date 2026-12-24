@@ -518,6 +518,46 @@ test("keptMessages preserves object identity without JSON.stringify and detects 
     const third = keep(mutatedCard);
     expect(third[20]).not.toBe(second[20]);
     expect(third[10]).toBe(second[10]);
+
+    // Deeply nested object, middle array element, and >128-char mid-string mutations are all detected.
+    const nestedBase = makeMessage("nested-1", {
+      data: {
+        process: [
+          { id: "s0", input: { cmd: "ls" } },
+          { id: "s1", input: { cmd: "git status" } },
+          { id: "s2", input: { cmd: "pwd" } },
+        ],
+        longOutput: `${"a".repeat(200)}X${"b".repeat(200)}`,
+      },
+    });
+    const [baseRow] = keep([nestedBase]);
+    const [mutatedMiddle] = keep([
+      makeMessage("nested-1", {
+        data: {
+          process: [
+            { id: "s0", input: { cmd: "ls" } },
+            { id: "s1", input: { cmd: "git diff" } },
+            { id: "s2", input: { cmd: "pwd" } },
+          ],
+          longOutput: `${"a".repeat(200)}X${"b".repeat(200)}`,
+        },
+      }),
+    ]);
+    expect(mutatedMiddle).not.toBe(baseRow);
+    const [mutatedMidString] = keep([
+      makeMessage("nested-1", {
+        data: {
+          process: [
+            { id: "s0", input: { cmd: "ls" } },
+            { id: "s1", input: { cmd: "git diff" } },
+            { id: "s2", input: { cmd: "pwd" } },
+          ],
+          longOutput: `${"a".repeat(200)}Y${"b".repeat(200)}`,
+        },
+      }),
+    ]);
+    expect(mutatedMidString).not.toBe(mutatedMiddle);
+    expect(stringifyCalls).toBe(0);
   } finally {
     JSON.stringify = originalStringify;
   }

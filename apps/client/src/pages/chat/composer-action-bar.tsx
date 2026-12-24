@@ -1,4 +1,4 @@
-import { type JSX, View } from "nsh";
+import { computed, type JSX, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -18,7 +18,6 @@ const sendModeWidth = 280;
 const overflowMenuWidth = 224;
 const defaultPhoneWidth = 368;
 const defaultDesktopWidth = 640;
-const compactBarThreshold = 460;
 const agentPickerMinPhone = 124;
 const agentPickerMinDesktop = 148;
 const sendModeMinWidth = 88;
@@ -51,8 +50,6 @@ export interface ComposerBarLayout {
   useOverflowMenu: boolean;
   /** Whether the leading `+` button is rendered at all. */
   showPlus: boolean;
-  /** Tight horizontal spacing for narrow split panes and phones. */
-  compact: boolean;
 }
 
 /**
@@ -68,7 +65,6 @@ export function resolveComposerBarLayout(
 ): ComposerBarLayout {
   const effectiveWidth =
     input.width ?? (input.phone ? defaultPhoneWidth : defaultDesktopWidth);
-  const compact = input.phone || effectiveWidth < compactBarThreshold;
   const foldContextInMenu =
     Boolean(input.hasContextEntry) && effectiveWidth < ultraNarrowThreshold;
   const buttonStep = (input.phone ? control.lg : control.md) + space[4];
@@ -136,7 +132,6 @@ export function resolveComposerBarLayout(
     foldContextInMenu,
     useOverflowMenu,
     showPlus,
-    compact,
   };
 }
 
@@ -185,9 +180,11 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
   const controlSize = () => (props.phone ? control.lg : control.md);
   // Running with nothing drafted: the primary button stops the reply directly.
   // Running with a draft: Send stays primary (steer/queue) and a secondary Stop sits beside it.
+  // Reserve the inline-stop width budget whenever `writing && onStop` (not gated on `!blank`)
+  // so typing the first character never shifts the bar or unmounts an open `+` overflow menu.
   const primaryStop = () => props.writing && props.blank && !!props.onStop;
   const inlineStop = () => props.writing && !props.blank && !!props.onStop;
-  const layout = () =>
+  const layout = computed(() =>
     resolveComposerBarLayout({
       width: props.width,
       phone: props.phone,
@@ -196,13 +193,10 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
       hasAgentPicker: Boolean(props.hasAgentPicker),
       hasSendMode: Boolean(props.sendMode),
       hasDictation: Boolean(props.canDictation && props.onToggleDictation),
-      hasInlineStop: inlineStop(),
+      hasInlineStop: Boolean(props.writing && props.onStop),
       hasContextEntry: Boolean(props.contextEntry),
-    });
-  const sendModeTooltip = () =>
-    props.sendMode?.value === "queue"
-      ? `${uiText("sendModeQueue")} · ${uiText("queueModeNextTurn")}`
-      : `${uiText("sendModeSteer")} · ${uiText("steerModeImmediate")}`;
+    }),
+  );
   const primarySendLabel = () =>
     props.sendMode
       ? props.sendMode.value === "queue"
@@ -252,6 +246,7 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
             <ActionMenu
               label={uiText("composerMoreActions")}
               sheetTitle={uiText("composerMoreActions")}
+              align="start"
               icon="plus"
               iconSize={icon.md}
               valueTone="muted"
@@ -365,7 +360,6 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
               phone={props.phone}
               value={mode().value}
               name={mode().name}
-              tooltip={sendModeTooltip()}
               onChange={mode().onChange}
             />
           )}
@@ -445,7 +439,6 @@ export function SendModeMenu(props: {
   phone?: boolean;
   value: "steer" | "queue";
   name: string;
-  tooltip?: string;
   onChange: (next: "steer" | "queue") => void;
 }) {
   const c = colors();
@@ -454,6 +447,7 @@ export function SendModeMenu(props: {
   return (
     <ActionMenu
       label={uiText("sendModeLabel")}
+      align="start"
       value={label}
       leading={
         props.value === "queue" ? (

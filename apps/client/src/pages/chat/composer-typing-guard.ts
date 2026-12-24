@@ -40,8 +40,6 @@ export interface ComposerTypingGuard {
   focused: () => boolean;
   /** Quiet non-focus-stealing notice shown when a card docks while typing/composing. */
   dockedNotice: () => boolean;
-  /** Dismiss the docked notice manually (e.g., once the user finishes or clicks). */
-  clearDockedNotice: () => void;
   /**
    * Observe `deferFocus` transitions (e.g., an approval or question card arriving).
    * When `deferFocus` becomes true while the user is actively typing/composing or focused,
@@ -100,10 +98,6 @@ export function createComposerTypingGuard(options?: {
     focused.set(value);
   }
 
-  function clearDockedNotice() {
-    dockedNotice.set(false);
-  }
-
   function onDeferFocusChange(
     nextDeferFocus: boolean,
     restoreFocus: () => void,
@@ -123,9 +117,7 @@ export function createComposerTypingGuard(options?: {
     // without touching an active IME composition or an explicitly opened overlay.
     queueMicrotask(() => {
       if (disposed || overlayShowing()) return;
-      if (!isEditorFocused() && (composing() || isTyping() || focused())) {
-        restoreFocus();
-      }
+      if (!isEditorFocused()) restoreFocus();
     });
   }
 
@@ -146,7 +138,6 @@ export function createComposerTypingGuard(options?: {
     composing,
     focused,
     dockedNotice,
-    clearDockedNotice,
     onDeferFocusChange,
     dispose,
   };

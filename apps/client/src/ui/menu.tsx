@@ -63,6 +63,8 @@ export function ActionMenu(props: {
   /** As a popup: its width, and room above and below its rows (the design's tablet menus). The
    * corner and the shadow of what floats are every menu's (`MenuFrame`). */
   popupWidth?: number;
+  /** Horizontal alignment of the desktop/tablet popup relative to its trigger (default `"end"`). */
+  align?: "start" | "end";
   lifted?: boolean;
   disabled?: boolean;
   /** What it says while it has no options: pass it only then. */
@@ -82,7 +84,7 @@ export function ActionMenu(props: {
     menuPresentation(layout()) === "sheet" && !!props.sheetTitle;
   return (
     <MenuFrame
-      align="end"
+      align={props.align ?? "end"}
       disabled={props.disabled}
       empty={props.empty}
       open={titled() ? open() : undefined}

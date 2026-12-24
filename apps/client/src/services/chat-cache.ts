@@ -298,7 +298,7 @@ export function createChatCache(address: HostAddress) {
       void flush();
       return;
     }
-    if (switched && dirty) {
+    if (switched && dirty && mode !== "streaming") {
       scheduleSwitchFlush();
       return;
     }
