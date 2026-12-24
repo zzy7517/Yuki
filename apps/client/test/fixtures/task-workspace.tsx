@@ -347,6 +347,11 @@ function Fixture(props: {
   let compareFetchCount = 0;
   let releaseCompareFetch: (() => void) | undefined;
   let releasePrLookup: (() => void) | undefined;
+  const pendingChanges: (() => void)[] = [];
+  const holdChange = () =>
+    new Promise<void>((done) => {
+      pendingChanges.push(done);
+    });
   const prScenario = scenario.startsWith("pr-");
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
@@ -629,7 +634,7 @@ function Fixture(props: {
         const key = `diff:${call.path}`;
         const n = (readCounts.get(key) ?? 0) + 1;
         readCounts.set(key, n);
-        if (n >= 2) await new Promise((done) => setTimeout(done, 250));
+        if (n >= 2) await holdChange();
         return {
           ...loginDiff,
           path: call.path!,
@@ -646,7 +651,7 @@ function Fixture(props: {
         const n = (readCounts.get(key) ?? 0) + 1;
         readCounts.set(key, n);
         if (call.path === "src/editable.ts") {
-          if (n >= 2) await new Promise((done) => setTimeout(done, 150));
+          if (n >= 2) await holdChange();
           return {
             path: call.path,
             kind: "text",
@@ -664,7 +669,7 @@ function Fixture(props: {
             edit: { version: `v${n}`, finalNewline: false },
           };
         }
-        if (n >= 2) await new Promise((done) => setTimeout(done, 250));
+        if (n >= 2) await holdChange();
         return {
           path: call.path!,
           kind: "text",
@@ -1258,6 +1263,14 @@ function Fixture(props: {
                     });
                   }}
                 />
+                <If when={scenario === "changing"}>
+                  <Button
+                    label="Release change"
+                    onPress={() => {
+                      for (const release of pendingChanges.splice(0)) release();
+                    }}
+                  />
+                </If>
                 <If when={scenario === "compare-refresh"}>
                   <Button
                     label="Finish fetch"
