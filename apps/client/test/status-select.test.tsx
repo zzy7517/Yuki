@@ -166,3 +166,34 @@ test("panel at 390px: the status opens the phone's sheet, the same seven, and a 
   expect(app.texts()).toContain("In review");
   checkPhoneStable();
 });
+
+for (const width of [1440, 390]) {
+  test(
+    "cancel confirms only unfinished explicit descendants at " + width + "px",
+    async () => {
+      const app = await openOn("parent", width);
+      await app.press(trigger);
+      await app.press("label:Cancelled");
+      await app.waitFor("label:Cancel tasks");
+      expect(app.texts().join(" ")).toContain("1 unfinished subtask");
+      expect(app.texts().join(" ")).toContain("Setsuna");
+      expect(app.texts().join(" ")).not.toContain("tasks.update");
+      await app.press("label:Keep it");
+      await app.press(trigger);
+      await app.press("label:Cancelled");
+      await app.press("label:Cancel tasks");
+      await app.waitFor('text:Sent: ["t5"], tasks.update cancelled');
+      await app.press("text:Answer");
+      app.dispose();
+    },
+  );
+}
+
+test("cancelling a leaf does not require confirmation and guards against a new child", async () => {
+  const app = await openOn("page", 1440);
+  await app.press(trigger);
+  await app.press("label:Cancelled");
+  await app.waitFor("text:Sent: [], tasks.update cancelled");
+  await app.press("text:Answer");
+  app.dispose();
+});

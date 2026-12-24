@@ -93,6 +93,11 @@ function Fixture(props: { surface: string }) {
     status: "open",
     targets: {
       ...state.targets,
+      projects: {
+        version: 1,
+        revisions: {},
+        sections: { list: [{ id: "p2", name: "Setsuna" }] },
+      },
       agents: {
         version: 1,
         revisions: {},
@@ -101,7 +106,37 @@ function Fixture(props: { surface: string }) {
       tasks: {
         version: 1,
         revisions: {},
-        sections: { list: [task] },
+        sections: {
+          list:
+            props.surface === "parent"
+              ? [
+                  task,
+                  {
+                    ...task,
+                    id: "t4",
+                    number: 4,
+                    status: "done",
+                    parentId: "t2",
+                  },
+                  {
+                    ...task,
+                    id: "t5",
+                    number: 5,
+                    status: "backlog",
+                    parentId: "t4",
+                    projectId: "p2",
+                  },
+                  { ...task, id: "t6", number: 6, originTaskId: "t2" },
+                  {
+                    ...task,
+                    id: "t7",
+                    number: 7,
+                    status: "cancelled",
+                    parentId: "t2",
+                  },
+                ]
+              : [task],
+        },
       },
       "tasks.t2": {
         version: 1,
@@ -111,6 +146,12 @@ function Fixture(props: { surface: string }) {
     },
   }));
   host.call = (async (target: string, action: string, args: unknown) => {
+    if ((args as { status?: string }).status === "cancelled")
+      sent.set([
+        JSON.stringify(
+          (args as { expectedCancelledIds?: string[] }).expectedCancelledIds,
+        ) ?? "missing",
+      ]);
     const status = (args as { status?: BoardTaskStatus }).status;
     sent.set([...sent(), `${target}.${action} ${status ?? ""}`.trim()]);
     if (!status) return undefined;

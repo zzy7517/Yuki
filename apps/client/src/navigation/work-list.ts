@@ -104,7 +104,7 @@ export function createWorkList(
     last = key;
     untracked(() => {
       if (byTask()) {
-        if (filter() && task.projectId !== filter()) project.set("");
+        if (filter() && !tree().nodes.get(id)?.visible) project.set("");
         const ancestors: string[] = [];
         let parent = tree().nodes.get(id)?.parent;
         while (parent) {

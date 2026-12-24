@@ -320,3 +320,17 @@ test("a cross-project draft shows its target project, filters executors to that 
   expect(sent).toContain('"projectId":"gpu-repo"');
   expect(sent).toContain('"assignee":"Bo"');
 });
+
+test("a same-project Git draft inherits the parent machine even in a chat on another machine", async () => {
+  const app = await open("./fixtures/draft-conversation.tsx", {
+    urlScheme: "yuki://fixture/inherit-machine",
+    locale: "en-US",
+  });
+  await app.press("label:Edit and confirm");
+  await app.waitFor("label:Executor >> text:Bo");
+  await app.press("label:Executor");
+  await app.waitFor("label:Bo");
+  expect(app.shows("label:Ada")).toBe(false);
+  expect(app.shows("label:Lin")).toBe(false);
+  app.dispose();
+});

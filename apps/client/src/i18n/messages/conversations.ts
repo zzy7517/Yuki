@@ -37,6 +37,8 @@ export const conversationsMessages = {
   sidebarExpandTasks: ["Expand all tasks", "全部展开"],
   sidebarFoldTask: ["Collapse #{{number}}", "收起 #{{number}}"],
   sidebarExpandTask: ["Expand #{{number}}", "展开 #{{number}}"],
+  sidebarFromConversation: ["From #{{number}} chat", "来自 #{{number}} 会话"],
+  sidebarRelatedTasks: ["{{count}} related tasks", "{{count}} 个关联任务"],
   sidebarChildren: ["{{count}} subtasks", "{{count}} 个子任务"],
   sidebarFilterProject: ["Filter by project", "按项目筛选"],
   chatWorkLocation: ["Work location", "工作位置"],

@@ -1295,6 +1295,7 @@ function runTools(
           effectiveProjectId,
           who.agentId,
           crossProject ? "cross_project" : undefined,
+          crossProject ? undefined : (source.machineId ?? undefined),
         );
         runner.requireGoing(run, "the draft was not written");
         if (targetProject !== undefined) {

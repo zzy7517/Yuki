@@ -506,7 +506,11 @@ function ProjectTask(props: {
     const above = parent();
     const showProject = !above || above.task.projectId !== props.task.projectId;
     return [
-      above?.parent ? `#${above.task.number}` : undefined,
+      above && !props.task.parentId
+        ? uiText("sidebarFromConversation", { number: above.task.number })
+        : above?.parent
+          ? `#${above.task.number}`
+          : undefined,
       showProject ? (project() ?? uiText("chatUnknownFolder")) : undefined,
       ["backlog", "done", "cancelled"].includes(props.task.status)
         ? state()
@@ -638,7 +642,12 @@ function ProjectTask(props: {
           <If when={count()}>
             <View
               style={{ ...row, gap: space[4], flexShrink: 0 }}
-              accessibilityLabel={uiText("sidebarChildren", { count: count() })}
+              accessibilityLabel={uiText(
+                branch()?.children.some((child) => !child.task.parentId)
+                  ? "sidebarRelatedTasks"
+                  : "sidebarChildren",
+                { count: count() },
+              )}
             >
               <If when={folded() && branch()?.active}>
                 <StatusDot color={c().blue} running />

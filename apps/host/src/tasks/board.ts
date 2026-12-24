@@ -137,6 +137,7 @@ interface BoardChange {
 
 /** The fields of a task as a caller sends them; anything that came off the wire is a `string`. */
 export interface FieldsInput {
+  expectedCancelledIds?: readonly string[];
   title?: string | undefined;
   description?: string | undefined;
   /** Files the description carries; only read when `description` is set. */
@@ -870,6 +871,22 @@ export class TaskBoard {
       parent && fields.status === "cancelled"
         ? graph.descendantsOf(id).filter((t) => !finished(t.status))
         : [];
+    // A new descendant may have been delegated while the confirmation was open.
+    if (
+      fields.status === "cancelled" &&
+      input.expectedCancelledIds !== undefined
+    ) {
+      const expected = new Set(input.expectedCancelledIds);
+      if (
+        cancelled.length !== expected.size ||
+        cancelled.some((child) => !expected.has(child.id))
+      )
+        throw new Refusal(
+          "task_subtasks_changed",
+          "The subtasks changed. Check them before cancelling again.",
+          { taskId: id },
+        );
+    }
     // Its parent takes its status again in the same write: a parent's status is a copy of what
     // its subtasks make, and a copy written apart from them is one a crash in between leaves stale.
     this.#commit(

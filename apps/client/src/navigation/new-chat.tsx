@@ -1,9 +1,18 @@
-import { signal, View } from "nsh";
-import { Button, Label, row, type Layout } from "../components";
+import type { MachineView } from "@yuki/client-contracts";
+import { computed, signal, View } from "nsh";
+import {
+  ActionMenu,
+  ActionItem,
+  Button,
+  Label,
+  row,
+  type Layout,
+} from "../components";
 import { control, space } from "../components/tokens";
 import { uiText } from "../i18n";
 import { AddProjectDialog } from "../pages/projects/add/add-project-dialog";
 import { RuntimePicker } from "../pages/settings/agents/runtime";
+import { preferredCheckoutMachine } from "../services/agent-machine";
 import { useHost } from "../services/host";
 import { hasProjectChats, singleLeader } from "../services/project-chats";
 import { ProjectSelect } from "./project-select";
@@ -23,13 +32,40 @@ export function NewChatPicker(props: {
     host
       .projects()
       .find((p) => p.id === projectId() && !p.archived && p.kind === "project");
-  const machine = () =>
-    projectId() ? (project()?.machineId ?? host.primaryId()) : undefined;
-  const machineName = () => {
-    const id = machine();
-    return id ? host.names.machine?.(id) : undefined;
+  const picked = signal("");
+  const isGit = () => project()?.mode === "git";
+  const bound = computed(() => [
+    ...new Set(project()?.checkouts?.map((one) => one.machineId)),
+  ]);
+  const online = computed(() =>
+    host
+      .list<MachineView>("machines")
+      .filter((m) => m.kind === "primary" || m.status === "online")
+      .map((m) => m.id),
+  );
+  const machine = computed(() => {
+    const current = project();
+    if (!current) return undefined;
+    if (!isGit()) return current.machineId ?? host.primaryId();
+    if (bound().includes(picked())) return picked();
+    return preferredCheckoutMachine(current, online());
+  });
+  const name = (id: string) => host.names.machine?.(id) ?? id;
+  const unavailable = () =>
+    !!projectId() && (!project() || (isGit() && !machine()));
+  const chooseProject = (id: string) => {
+    picked.set("");
+    projectId.set(id);
   };
-  const unavailable = () => !!projectId() && !project();
+  const locationText = () => {
+    const id = machine();
+    if (unavailable()) return uiText("gitCheckoutMissing");
+    const current = project();
+    const path = isGit()
+      ? current?.checkouts?.find((c) => c.machineId === id)?.directory?.display
+      : current?.display;
+    return [id && name(id), path].filter(Boolean).join(" · ");
+  };
   const location = () => (
     <If
       when={
@@ -43,7 +79,7 @@ export function NewChatPicker(props: {
           {uiText("chatWorkLocation")}
         </Label>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <ProjectSelect value={projectId()} onChange={projectId.set} />
+          <ProjectSelect value={projectId()} onChange={chooseProject} />
         </View>
         <If when={host.can("projects.add")}>
           <Button
@@ -58,11 +94,33 @@ export function NewChatPicker(props: {
         </If>
       </View>
       <If when={project()}>
-        {(current) => (
-          <Label variant="caption" tone="muted" lines={1}>
-            {[machineName(), current().display].filter(Boolean).join(" · ")}
-          </Label>
-        )}
+        <If
+          when={isGit() && bound().length > 1}
+          else={
+            <Label variant="caption" tone="muted" lines={1}>
+              {locationText()}
+            </Label>
+          }
+        >
+          <ActionMenu
+            label={uiText("taskMachine")}
+            value={name(machine() ?? "")}
+            truncateValue
+          >
+            <Each of={bound()} key={(id) => id}>
+              {(id) => (
+                <ActionItem
+                  label={name(id())}
+                  checked={machine() === id()}
+                  detail={
+                    online().includes(id()) ? "" : uiText("gitMachineOffline")
+                  }
+                  onSelect={() => picked.set(id())}
+                />
+              )}
+            </Each>
+          </ActionMenu>
+        </If>
       </If>
     </If>
   );
@@ -89,7 +147,7 @@ export function NewChatPicker(props: {
         layout={props.layout}
         onClose={() => adding.set(false)}
         onAdded={(id) => {
-          projectId.set(id);
+          chooseProject(id);
           adding.set(false);
         }}
       />

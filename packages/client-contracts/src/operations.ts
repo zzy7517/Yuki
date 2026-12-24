@@ -652,7 +652,11 @@ export interface TaskArgs {
     edits?: TaskDraftEdits;
   };
   discardDraft: { conversationId: string; messageId: string };
-  update: { taskId: string } & TaskFields;
+  update: {
+    taskId: string;
+    /** Refuse cancellation if the unfinished descendants differ from those shown for confirmation. */
+    expectedCancelledIds?: string[];
+  } & TaskFields;
   /**
    * One chunk of a file on its way to the task, in the order of `index`: the protocol a
    * conversation's attachments take (`ConversationArgs["attach"]`).

@@ -988,8 +988,20 @@ describe("the task board", () => {
       const was = [draft!, review!, read!, ship!, party!].map(
         (step) => activity(world, step.id).length,
       );
+      await expect(
+        update(world, launch[0]!.id, {
+          status: "cancelled",
+          expectedCancelledIds: [review!.id, ship!.id],
+        }),
+      ).rejects.toThrow(/subtasks changed/i);
+      expect(held(world, read!.id)?.status).toBe("in_progress");
       expect(
-        (await update(world, launch[0]!.id, { status: "cancelled" })).task,
+        (
+          await update(world, launch[0]!.id, {
+            status: "cancelled",
+            expectedCancelledIds: [ship!.id, read!.id, review!.id],
+          })
+        ).task,
       ).toMatchObject({ status: "cancelled", subtasks: { total: 1, done: 1 } });
       await Promise.all(
         [review!, read!, ship!].map((step) =>
