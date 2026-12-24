@@ -148,6 +148,38 @@ const DEFAULTS: TaskBoardSettings = {
 };
 
 describe("the task board", () => {
+  it("keeps the completion timestamp through edits and archive, dropping it on reopen", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, project } = await place(world);
+      const {
+        tasks: [task],
+      } = await make(world, {
+        projectId: project.id,
+        tasks: [{ title: "Ship", assignee: agent.id }],
+      });
+      const id = task!.id;
+      await page(world, id);
+      await update(world, id, { status: "done" });
+      await statusOf(world, id, "done");
+      const at = activity(world, id).find(
+        (entry) => entry.kind === "status",
+      )?.createdAt;
+      expect(at).toBeTypeOf("number");
+      expect(listed(world)[0]?.completedAt).toBe(at);
+      await update(world, id, { title: "Shipped" });
+      await archive(world, id);
+      expect((await putAway(world, 1))[0]?.completedAt).toBe(at);
+      await update(world, id, { status: "todo" });
+      expect((await board(world, 1))[0]?.completedAt).toBeUndefined();
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("makes a task only with a project, an executor and a starting status", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),

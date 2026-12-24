@@ -331,6 +331,9 @@ const viewOf = (
     comments: task.comments,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
+    ...(task.completedAt !== undefined
+      ? { completedAt: task.completedAt }
+      : {}),
     pinned: task.pinned === true,
     downstreamBlockCount,
     nextAction,
