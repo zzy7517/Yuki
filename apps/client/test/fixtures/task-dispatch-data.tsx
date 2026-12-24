@@ -4,6 +4,7 @@ import type {
   BoardTaskStatus,
   BoardTaskView,
   ConversationSummary,
+  SendResult,
   InboxItemView,
   MachineView,
   MessageView,
@@ -1053,6 +1054,36 @@ export function DispatchFixture(props: {
       ...previous,
       `${target}.${action}:${JSON.stringify(args)}`,
     ]);
+    if (target === "conversations" && action === "send") {
+      const { conversationId, text, clientId } = args as {
+        conversationId: string;
+        text: string;
+        clientId: string;
+      };
+      return {
+        message: {
+          id: clientId,
+          conversationId,
+          seq: 2,
+          kind: "message",
+          author: "user",
+          agentId: null,
+          text,
+          thinking: "",
+          status: "done",
+          revision: 1,
+          rootMessageId: null,
+          replyToId: null,
+          mentions: [],
+          createdAt: fixedNow,
+          updatedAt: fixedNow,
+          data: {},
+        },
+        replies: [],
+        joined: [],
+        nobody: false,
+      } satisfies SendResult;
+    }
     if (target === "taskWorkspace" && action === "status") {
       const task = [...tasks, ...archivedTasks].find(
         (item) => item.id === (args as { taskId: string }).taskId,

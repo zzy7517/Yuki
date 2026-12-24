@@ -212,11 +212,12 @@ test("pixel office tracks the executor, separates tasks on one runtime and opens
   expect(app.shows("id:pixel-unbranded-t-193")).toBe(true);
   const logo = app.layout("id:pixel-runtime-t-191-claude")!;
   const shirt = app.layout("text:191")!;
-  const desk = app.layout("id:pixel-desk-t-191")!;
+  const room = app.layout("id:pixel-room")!;
   expect(logo.y + logo.height).toBeLessThanOrEqual(shirt.y);
-  expect(shirt.y - (logo.y + logo.height)).toBeLessThan(12);
-  expect(shirt.y + shirt.height).toBeLessThanOrEqual(desk.y);
-  expect(desk.width).toBeGreaterThan(logo.width);
+  expect(logo.y).toBeGreaterThan(room.y);
+  expect(shirt.y + shirt.height).toBeLessThan(room.y + room.height);
+  expect(shirt.x).toBeGreaterThan(room.x);
+  expect(shirt.x + shirt.width).toBeLessThan(room.x + room.width);
   expect(app.shows("text:191")).toBe(true);
   expect(app.shows("text:184")).toBe(true);
   expect(app.shows("id:pixel-hand-t-184")).toBe(true);
@@ -266,7 +267,7 @@ test("clearing attention keeps a running worker, then acceptance moves the task 
   await app.press("id:overview-pixel-toggle");
 });
 
-test("pixel office preserves two distinct seats and search on a narrow dark phone", async () => {
+test("pixel office keeps workers above the active conversation on a narrow dark phone", async () => {
   const app = await open(pageFixture, {
     width: 320,
     height: 820,
@@ -279,14 +280,109 @@ test("pixel office preserves two distinct seats and search on a narrow dark phon
   await app.waitFor("id:pixel-task-t-182");
   const first = app.layout("id:pixel-task-t-182")!;
   const second = app.layout("id:pixel-task-t-192")!;
-  expect(first.y).toBe(second.y);
   expect(first.x + first.width).toBeLessThanOrEqual(second.x);
   expect(second.x + second.width).toBeLessThanOrEqual(320);
-  const desk = app.layout("id:pixel-desk-t-182")!;
-  expect(desk.x).toBeGreaterThanOrEqual(first.x);
-  expect(desk.x + desk.width).toBeLessThanOrEqual(second.x);
+  await app.press("id:pixel-task-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  expect(app.viewStyle("id:task-chat")?.backgroundColor).toBe(
+    `${palette("dark", "default").canvas}ff`,
+  );
+  const room = app.layout("id:pixel-room")!;
+  const chat = app.layout("id:task-chat")!;
+  expect(room.y + room.height).toBeLessThanOrEqual(chat.y);
+  expect(chat.x + chat.width).toBeLessThanOrEqual(320);
+  await app.press("id:pixel-index-t-180");
+  await app.waitFor("id:pixel-task-t-180");
+  expect(app.accessibility("id:pixel-task-t-180")?.selected).toBe(true);
+  await app.press("id:office-camera");
+  await app.waitFor("label:俯视");
+  await app.press("label:返回");
+  await app.waitFor("label:搜索任务");
   await app.type("label:搜索任务", "#191");
   await app.waitFor("id:pixel-task-t-191");
   expect(app.shows("id:pixel-task-t-182")).toBe(false);
   await app.press("label:像素事务所");
+});
+
+test("selecting a worker keeps the office beside its conversation and switches by task id", async () => {
+  const app = await open(pageFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    reducedMotion: true,
+  });
+  await app.waitFor("id:overview-pixel-toggle");
+  await app.press("id:overview-pixel-toggle");
+  await app.waitFor("id:pixel-task-t-191");
+  expect(app.shows("id:task-chat")).toBe(false);
+  await app.press("id:pixel-task-t-191");
+  await app.waitFor(
+    "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+  );
+  expect(app.shows("id:pixel-task-t-182")).toBe(true);
+  await app.type("label:Message", "Keep this draft on task 191");
+  expect(app.texts().join("\n")).toContain("Keep this draft on task 191");
+  const room = app.layout("id:pixel-room")!;
+  const chat = app.layout("id:task-chat")!;
+  expect(app.viewStyle("id:task-chat")?.backgroundColor).toBe(
+    `${palette("light", "default").canvas}ff`,
+  );
+  expect(room.x + room.width).toBeLessThanOrEqual(chat.x);
+  expect(app.accessibility("id:pixel-task-t-191")?.selected).toBe(true);
+  await app.press("id:pixel-task-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  expect(
+    app.shows(
+      "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+    ),
+  ).toBe(false);
+  expect(app.texts().join("\n")).not.toContain("Keep this draft on task 191");
+  expect(app.layout("id:pixel-room")?.width).toBe(room.width);
+  await app.press("id:pixel-index-t-191");
+  await app.waitFor(
+    "text:Working on #191: Stream incremental checkpoint deltas during active turns",
+  );
+  expect(app.texts().join("\n")).toContain("Keep this draft on task 191");
+  await app.type("label:Search tasks", "#191");
+  expect(app.shows("id:pixel-index-t-182")).toBe(false);
+  await app.press("label:Full task");
+  expect(app.shows("id:pixel-room")).toBe(false);
+  expect(app.shows("id:task-chat")).toBe(true);
+  await app.press("label:Back");
+  await app.waitFor("id:pixel-room");
+  expect(app.shows("id:task-chat")).toBe(false);
+  await app.press("id:overview-pixel-toggle");
+});
+
+test("a reply from the office goes only to the selected execution conversation", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1220,
+    height: 820,
+    locale: "en-US",
+    reducedMotion: true,
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
+  });
+  await app.waitFor("id:overview-pixel-toggle");
+  await app.press("id:overview-pixel-toggle");
+  await app.waitFor("id:pixel-task-t-191");
+  await app.press("id:pixel-task-t-191");
+  await app.waitFor("id:pixel-index-t-182");
+  await app.press("id:pixel-index-t-182");
+  await app.waitFor(
+    "text:Working on #182: Render honeycomb agent workstations & status conduits",
+  );
+  await app.type("label:Message", "Please check the layout");
+  await app.press("label:Send");
+  const sent = () =>
+    app.texts().join("\n").split("conversations.send:").slice(1);
+  await app.waitUntil(() => sent().length > 0);
+  expect(sent().length).toBe(1);
+  expect(sent()[0]).toContain('"conversationId":"exec-t-182"');
+  expect(sent()[0]).toContain('"text":"Please check the layout"');
+  await app.press("label:Back");
+  await app.press("id:overview-pixel-toggle");
 });

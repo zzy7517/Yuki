@@ -3,6 +3,7 @@ import {
   computed,
   createMotion,
   effect,
+  Image,
   lifecycle,
   List,
   reduceMotion,
@@ -11,12 +12,35 @@ import {
   type JSX,
   type ListRef,
 } from "nsh";
-import { colors, focusRing, grow, Icon, Label, row } from "../components";
-import { hoverFade, motion } from "../components/motion";
+import top from "../../assets/office-top.png";
+import side from "../../assets/office-side.png";
+import raised from "../../assets/worker-raise.png";
+import resting from "../../assets/worker-rest.png";
+import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+} from "../components";
+import { motion } from "../components/motion";
 import { RuntimeMark, runtimeHasMark } from "../components/runtime-mark";
-import { avatar, radius, space, weight } from "../components/tokens";
+import { linearStatusSvg } from "../components/status-dot";
+import {
+  avatar,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../components/tokens";
+import { uiText } from "../i18n";
 import {
   describeLeaderTaskState,
+  linearKindOf,
   type ClassifiedLeaderTask,
 } from "../pages/chat/leader-tasks-model";
 import { taskExecutorRuntime } from "../pages/tasks/facts";
@@ -25,6 +49,7 @@ import { useHost } from "../services/host";
 import { runtimeName } from "../services/machine-refusal";
 import { createStoredSignal } from "../services/stored";
 import { hint } from "../ui";
+import { createRovingFocus } from "../ui/behaviors";
 
 export const pixelOffice = createStoredSignal<boolean>({
   key: "yuki.tasks.pixelOffice",
@@ -32,372 +57,551 @@ export const pixelOffice = createStoredSignal<boolean>({
   parse: (value) => value === "true",
 });
 
-const seatWidth = 184;
-const compactSeatWidth = 144;
-const deskHeight = 180;
+// Projected floor positions in the two 1120 × 1000 renders. The first two
+// positions are at the monitors. Movement stays within each free patch of floor.
+const topSpots = [
+  [296, 465],
+  [770, 465],
+  [411, 729],
+  [895, 754],
+  [505, 420],
+  [634, 914],
+  [214, 878],
+  [978, 443],
+  [634, 659],
+] as const;
+const sideSpots = [
+  [408, 490],
+  [780, 546],
+  [400, 755],
+  [780, 824],
+  [596, 431],
+  [594, 923],
+  [210, 688],
+  [965, 640],
+  [592, 677],
+] as const;
+// In a narrow pane leave the aisle free for the 44-point touch targets.
+const smallTop = [
+  [296, 440],
+  [770, 440],
+  [354, 847],
+  [797, 847],
+] as const;
+const smallSide = [
+  [359, 435],
+  [785, 500],
+  [330, 823],
+  [726, 889],
+] as const;
+const aspect = 1120 / 1000;
+const railWidth = 72;
+const resultsWidth = "42%";
+const wideOffice = 800;
+const indexHeight = 60;
+const tinyRoom = 208;
+const smallRoom = 360;
+const fullRoom = 480;
+const workerWidth = 80;
+const walkDuration = 6400;
 
-const tableWidth = 116;
+type OfficeProps = {
+  entries: ClassifiedLeaderTask[];
+  names: ReadonlyMap<string, string>;
+  selected?: string | undefined;
+  hidden: boolean;
+  onOpen: (id: string) => void;
+  onRecord: (id: string) => void;
+  onExpand?: (() => void) | undefined;
+  recordHeight: number;
+  listRef: (node: ListRef) => void;
+  renderRecord: (entry: () => ClassifiedLeaderTask) => JSX.Element;
+};
 
-// The runtime mark is the head. A missing brand gets no invented identity.
-function WorkerHead(props: { runtime: string | undefined; taskId: string }) {
+function workerDescription(
+  entry: () => ClassifiedLeaderTask,
+  names: () => ReadonlyMap<string, string>,
+) {
+  const host = useHost();
+  const task = () => entry().task;
+  const runtime = computed(() =>
+    taskExecutorRuntime(task(), host.agentDisplay),
+  );
+  const label = computed(() => {
+    const id = runtime();
+    const state = describeLeaderTaskState(entry(), {
+      agent: host.agent,
+      machineName: host.names.machine,
+    });
+    return [
+      `#${task().number}`,
+      task().title,
+      projectNames(task(), names()),
+      id && runtimeName(id),
+      state.meaning,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  });
+  return { task, runtime, label };
+}
+
+function Head(props: {
+  runtime: string | undefined;
+  size: number;
+  id?: string;
+}) {
   const mark = () =>
     props.runtime && runtimeHasMark(props.runtime) ? props.runtime : undefined;
   return (
+    <If
+      when={mark()}
+      else={
+        <Icon
+          name="terminal"
+          tone="ink"
+          size={props.size}
+          testID={props.id ? `pixel-unbranded-${props.id}` : undefined}
+        />
+      }
+    >
+      {(id) => (
+        <RuntimeMark
+          runtime={id()}
+          size={props.size}
+          testID={props.id ? `pixel-runtime-${props.id}-${id()}` : undefined}
+        />
+      )}
+    </If>
+  );
+}
+
+function StateMark(props: { entry: ClassifiedLeaderTask }) {
+  const c = colors();
+  const color = () =>
+    props.entry.kind === "done"
+      ? c().green
+      : props.entry.kind === "failed"
+        ? c().red
+        : props.entry.group === "attention"
+          ? c().warning
+          : props.entry.group === "running"
+            ? c().blue
+            : c().muted;
+  return (
+    <Image
+      accessibilityElementsHidden
+      fadeDuration={0}
+      src={linearStatusSvg(
+        props.entry.kind === "blocked_decision"
+          ? "question"
+          : linearKindOf(props.entry.kind),
+        color(),
+      )}
+      style={{ width: icon.md, height: icon.md }}
+    />
+  );
+}
+
+function Worker(props: {
+  entry: ClassifiedLeaderTask;
+  office: OfficeProps;
+  width: number;
+  slot: number;
+  angled: boolean;
+  paused: boolean;
+  focus: ReturnType<typeof createRovingFocus<string>>;
+}) {
+  const c = colors();
+  const { task, runtime, label } = workerDescription(
+    () => props.entry,
+    () => props.office.names,
+  );
+  const selected = () => task().id === props.office.selected;
+  const spot = () => {
+    const spots =
+      props.width < smallRoom
+        ? props.angled
+          ? smallSide
+          : smallTop
+        : props.angled
+          ? sideSpots
+          : topSpots;
+    return spots[props.slot] ?? spots[0];
+  };
+  const width = () =>
+    Math.min(workerWidth, Math.max(control.touch, Math.round(props.width / 8)));
+  const head = () =>
+    width() >= space[64]
+      ? avatar.xl
+      : width() >= space[48]
+        ? avatar.lg
+        : avatar.md;
+  const body = () => Math.round(width() * 0.9);
+  const attention = () => props.entry.group === "attention";
+  const travel = createMotion();
+  effect(() => {
+    if (
+      props.paused ||
+      props.width < smallRoom ||
+      selected() ||
+      attention() ||
+      reduceMotion() ||
+      lifecycle() === "background"
+    )
+      return;
+    const running = props.entry.group === "running";
+    const step = props.width < fullRoom || props.angled ? space[4] : space[8];
+    const dx = props.slot % 2 === 0 ? step : -step;
+    void travel.play(
+      running
+        ? {
+            keyframes: { translateY: [0, -space[2], 0] },
+            duration: motion.spin,
+            iterations: "infinite",
+            easing: "linear",
+          }
+        : {
+            keyframes: {
+              translateX: [0, 0, dx, dx, 0, -dx, -dx, 0],
+              translateY: [0, 0, -step, 0, 0, step, step, 0],
+            },
+            duration: walkDuration + (task().number % 5) * motion.spin,
+            iterations: "infinite",
+            easing: "linear",
+          },
+    );
+    cleanup(() => {
+      travel.stop();
+      travel.reset();
+    });
+  });
+  return (
     <View
+      testID={`pixel-task-${task().id}`}
+      role="button"
+      accessibilityLabel={label()}
+      tooltip={hint(`#${task().number} · ${task().title}`, c)}
+      ref={(node) => props.focus.register(task().id, node)}
+      focusable={props.focus.isTabStop(task().id)}
+      accessibilityState={{ selected: selected() }}
+      onPress={() => {
+        props.focus.focusId(task().id);
+        props.office.onOpen(task().id);
+      }}
+      hoverStyle={{ backgroundColor: c().selectedSoft }}
+      focusVisibleStyle={focusRing(c(), "inset")}
       style={{
-        width: avatar.xl,
-        height: avatar.xl,
-        justifyContent: "center",
+        position: "absolute",
+        left: Math.round((spot()[0] * props.width) / 1120 - width() / 2),
+        top: Math.round(
+          (spot()[1] * props.width) / 1120 - head() - body() + space[8],
+        ),
+        width: width(),
+        height: head() + body(),
+        cursor: "pointer",
         alignItems: "center",
+        borderRadius: radius.sm,
+        ...travel.style,
       }}
     >
-      <If
-        when={mark()}
-        else={
-          <Icon
-            name="terminal"
-            tone="muted"
-            size={avatar.lg}
-            testID={`pixel-unbranded-${props.taskId}`}
-          />
-        }
+      <View
+        accessibilityElementsHidden
+        style={{
+          width: head(),
+          height: head(),
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: c().canvas,
+          borderRadius: radius.md,
+          zIndex: 1,
+        }}
       >
-        {(id) => (
-          <RuntimeMark
-            runtime={id()}
-            size={avatar.xl}
-            testID={`pixel-runtime-${props.taskId}-${id()}`}
-          />
-        )}
+        <Head id={task().id} runtime={runtime()} size={head()} />
+      </View>
+      <View
+        accessibilityElementsHidden
+        testID={attention() ? `pixel-hand-${task().id}` : undefined}
+        style={{
+          width: width(),
+          height: body(),
+          marginTop: -space[4],
+          alignItems: "center",
+        }}
+      >
+        <Image
+          fadeDuration={0}
+          src={attention() ? raised : resting}
+          style={{ position: "absolute", width: width(), height: body() }}
+        />
+        <View
+          style={{
+            marginTop: Math.round(body() * 0.32),
+            paddingHorizontal: space[2],
+            backgroundColor: c().button,
+            borderRadius: radius.sm,
+          }}
+        >
+          <Label
+            mono
+            lines={1}
+            variant="caption"
+            weight={weight.strong}
+            tone="buttonInk"
+          >
+            {String(task().number)}
+          </Label>
+        </View>
+      </View>
+      <View
+        accessibilityElementsHidden
+        style={{
+          position: "absolute",
+          right: 0,
+          top: 0,
+          padding: space[1],
+          borderRadius: radius.pill,
+          backgroundColor: c().canvas,
+          zIndex: 1,
+        }}
+      >
+        <StateMark entry={props.entry} />
+      </View>
+      <If when={selected()}>
+        <View
+          testID="pixel-selected"
+          style={{
+            position: "absolute",
+            bottom: 0,
+            width: width(),
+            height: space[16],
+            borderRadius: radius.pill,
+            borderColor: c().canvas,
+            borderWidth: border.thick,
+          }}
+        />
       </If>
     </View>
   );
 }
 
-function Workstation(props: {
+function IndexItem(props: {
   entry: ClassifiedLeaderTask;
-  runtime: string | undefined;
+  office: OfficeProps;
 }) {
   const c = colors();
-  const raised = () => props.entry.group === "attention";
-  const working = () => props.entry.group === "running";
-  const ink = () => (props.entry.group === "queued" ? c().muted : c().ink);
-  const hand = createMotion();
-  effect(() => {
-    if (!working() || reduceMotion() || lifecycle() === "background") return;
-    void hand.play({
-      keyframes: { translateY: [0, -space[4], 0] },
-      duration: motion.spin,
-      iterations: "infinite",
-      easing: "linear",
-    });
-    cleanup(() => {
-      hand.stop();
-      hand.reset();
-    });
-  });
-  return (
-    <View accessibilityElementsHidden style={{ alignItems: "center" }}>
-      <View style={{ ...row, alignItems: "flex-end", gap: space[4] }}>
-        <View style={{ alignItems: "center" }}>
-          <WorkerHead runtime={props.runtime} taskId={props.entry.task.id} />
-          <View style={{ ...row, gap: space[2] }}>
-            <If
-              when={raised()}
-              else={
-                <View
-                  style={{
-                    width: space[8],
-                    height: space[16],
-                    marginLeft: space[8],
-                    backgroundColor: ink(),
-                  }}
-                />
-              }
-            >
-              <View
-                testID={`pixel-hand-${props.entry.task.id}`}
-                style={{
-                  width: space[16],
-                  height: space[24],
-                  bottom: space[16],
-                  borderLeftWidth: space[8],
-                  borderBottomWidth: space[8],
-                  borderColor:
-                    props.entry.kind === "failed" ? c().red : c().warning,
-                }}
-              />
-            </If>
-            <View
-              style={{
-                minWidth: space[40],
-                paddingHorizontal: space[4],
-                height: space[24],
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: ink(),
-              }}
-            >
-              <Label mono variant="small" weight={weight.strong} tone="canvas">
-                {String(props.entry.task.number)}
-              </Label>
-            </View>
-            <View
-              style={{
-                width: space[16],
-                height: space[16],
-                borderLeftWidth: space[8],
-                borderBottomWidth: space[8],
-                borderColor: ink(),
-                ...hand.style,
-              }}
-            />
-          </View>
-        </View>
-        <View style={{ alignItems: "center" }}>
-          <View
-            style={{
-              width: space[32],
-              height: space[24],
-              borderWidth: space[4],
-              borderColor: c().mutedInk,
-              justifyContent: "center",
-              paddingHorizontal: space[4],
-              gap: space[2],
-            }}
-          >
-            <If when={working()}>
-              <View
-                style={{
-                  width: space[16],
-                  height: space[2],
-                  backgroundColor: c().blue,
-                }}
-              />
-              <View
-                style={{
-                  width: space[8],
-                  height: space[2],
-                  backgroundColor: c().blue,
-                }}
-              />
-            </If>
-          </View>
-          <View
-            style={{
-              width: space[4],
-              height: space[4],
-              backgroundColor: c().mutedInk,
-            }}
-          />
-          <View
-            style={{
-              width: space[16],
-              height: space[2],
-              backgroundColor: c().mutedInk,
-            }}
-          />
-        </View>
-      </View>
-      <View
-        testID={`pixel-desk-${props.entry.task.id}`}
-        style={{
-          width: tableWidth,
-          height: space[4],
-          backgroundColor: c().ink,
-        }}
-      />
-      <View
-        style={{
-          width: tableWidth - space[16],
-          height: space[20],
-          borderLeftWidth: space[4],
-          borderRightWidth: space[4],
-          borderColor: c().mutedInk,
-          ...row,
-          alignItems: "flex-start",
-          paddingLeft: space[12],
-          gap: space[8],
-        }}
-      >
-        <View
-          style={{
-            width: space[12],
-            height: space[12],
-            backgroundColor: ink(),
-          }}
-        />
-        <View
-          style={{
-            width: space[12],
-            height: space[12],
-            backgroundColor: ink(),
-          }}
-        />
-      </View>
-    </View>
+  const { task, runtime, label } = workerDescription(
+    () => props.entry,
+    () => props.office.names,
   );
-}
-
-function Seat(props: {
-  entry: ClassifiedLeaderTask;
-  columns: number;
-  names: ReadonlyMap<string, string>;
-  onOpen: (id: string) => void;
-}) {
-  const host = useHost();
-  const c = colors();
-  const task = () => props.entry.task;
-  const runtime = computed(() =>
-    taskExecutorRuntime(task(), host.agentDisplay),
-  );
-  const state = computed(() =>
-    describeLeaderTaskState(props.entry, {
-      agent: host.agent,
-      machineName: host.names.machine,
-    }),
-  );
-  const full = () => {
-    const id = runtime();
-    return [
-      `#${task().number}`,
-      task().title,
-      projectNames(task(), props.names),
-      id && runtimeName(id),
-      state().meaning,
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  };
+  const selected = () => props.office.selected === task().id;
   return (
     <View
-      testID={`pixel-task-${task().id}`}
+      testID={`pixel-index-${task().id}`}
       role="button"
-      accessibilityLabel={full()}
-      tooltip={hint(full(), c)}
-      onPress={() => props.onOpen(task().id)}
-      hoverStyle={{ backgroundColor: c().selectedSoft }}
-      activeStyle={{ backgroundColor: c().selected }}
+      accessibilityLabel={label()}
+      accessibilityState={{ selected: selected() }}
+      tooltip={hint(label(), c)}
+      onPress={() =>
+        props.entry.archived || props.entry.group === "history"
+          ? props.office.onRecord(task().id)
+          : props.office.onOpen(task().id)
+      }
       focusVisibleStyle={focusRing(c(), "inset")}
+      hoverStyle={{ backgroundColor: c().selectedSoft }}
       style={{
-        width: `${100 / props.columns}%`,
-        height: deskHeight,
+        height: indexHeight,
         alignItems: "center",
-        paddingTop: space[12],
-        paddingHorizontal: space[8],
+        justifyContent: "center",
+        gap: space[2],
         borderRadius: radius.md,
         cursor: "pointer",
-        ...hoverFade(),
+        backgroundColor: selected() ? c().selected : undefined,
       }}
     >
-      <Workstation entry={props.entry} runtime={runtime()} />
+      <View style={{ ...row, gap: space[4] }}>
+        <Head runtime={runtime()} size={avatar.md} />
+        <StateMark entry={props.entry} />
+      </View>
       <Label
-        variant="small"
-        lines={2}
-        style={{ width: "100%", textAlign: "center", marginTop: space[8] }}
-      >
-        {task().title}
-      </Label>
-      <Label
-        variant="caption"
+        mono
         lines={1}
-        tone={props.entry.kind === "failed" ? "red" : "mutedInk"}
-        style={{ maxWidth: "100%" }}
-      >
-        {props.entry.group === "running"
-          ? state().meaning
-          : (state().inlineLabel ?? state().meaning)}
-      </Label>
+        variant="caption"
+        weight={selected() ? weight.strong : weight.medium}
+      >{`#${task().number}`}</Label>
     </View>
   );
 }
 
-type Line = {
-  key: string;
-  seats: ClassifiedLeaderTask[];
-  record?: ClassifiedLeaderTask;
-};
-
-/** Preserve the overview's result order and keep history in its compact, searchable rows. */
-function officeLines(
-  entries: ClassifiedLeaderTask[],
-  columns: number,
-  recordHeight: number,
-) {
-  let height = 0;
-  const lines: Line[] = [];
-  for (const entry of entries) {
-    const last = lines.at(-1);
-    if (entry.archived || entry.group === "history") {
-      height += recordHeight;
-      lines.push({ key: `record:${entry.task.id}`, seats: [], record: entry });
-    } else if (last && !last.record && last.seats.length < columns) {
-      last.seats.push(entry);
-    } else {
-      height += deskHeight;
-      lines.push({ key: `desk:${entry.task.id}`, seats: [entry] });
-    }
-  }
-  return {
-    lines,
-    estimate: lines.length ? Math.round(height / lines.length) : deskHeight,
-  };
+function OfficeScene(props: {
+  office: OfficeProps;
+  active: ClassifiedLeaderTask[];
+}) {
+  const angled = signal(false);
+  const paused = signal(false);
+  const width = signal(0);
+  const visible = computed(() => {
+    // Bring a selection outside the first room into view without constructing
+    // a scene for every record on a large board.
+    const capacity =
+      width() < tinyRoom
+        ? 2
+        : width() < smallRoom
+          ? 4
+          : width() < fullRoom
+            ? 6
+            : topSpots.length;
+    const index = props.active.findIndex(
+      (entry) => entry.task.id === props.office.selected,
+    );
+    const start = Math.floor(Math.max(0, index) / capacity) * capacity;
+    const page = props.active.slice(start, start + capacity);
+    return width() < smallRoom
+      ? page
+      : page.sort(
+          (a, b) =>
+            Number(b.group === "running") - Number(a.group === "running"),
+        );
+  });
+  const focus = createRovingFocus({
+    items: () => visible().map((entry) => ({ id: entry.task.id })),
+  });
+  return (
+    <View style={grow}>
+      <View
+        style={{ ...grow, alignItems: "center", justifyContent: "center" }}
+        onLayout={({ bounds }) =>
+          width.set(
+            Math.floor(
+              Math.min(bounds.size.width, bounds.size.height * aspect),
+            ),
+          )
+        }
+      >
+        <If when={width() > 0}>
+          <View
+            testID="pixel-room"
+            captureKeys={focus.captureKeys}
+            onKeyDown={focus.onKeyDown}
+            style={{ width: width(), height: Math.round(width() / aspect) }}
+          >
+            <Image
+              src={angled() ? side : top}
+              accessibilityElementsHidden
+              fadeDuration={0}
+              style={{ width: width(), height: Math.round(width() / aspect) }}
+            />
+            <Each of={visible()} key={(entry) => entry.task.id}>
+              {(entry, i) => (
+                <Worker
+                  entry={entry()}
+                  office={props.office}
+                  slot={i()}
+                  width={width()}
+                  angled={angled()}
+                  paused={paused() || props.office.hidden}
+                  focus={focus}
+                />
+              )}
+            </Each>
+          </View>
+        </If>
+      </View>
+      <View style={{ ...row, justifyContent: "center", flexShrink: 0 }}>
+        <Button
+          tone="ghost"
+          size={control.lg}
+          testID="office-camera"
+          label={uiText(angled() ? "officeTop" : "officeSide")}
+          onPress={() => angled.set(!angled())}
+        />
+        <If when={!reduceMotion() && width() >= smallRoom}>
+          <Button
+            tone="ghost"
+            size={control.lg}
+            label={uiText(paused() ? "officeResume" : "officePause")}
+            onPress={() => paused.set(!paused())}
+          />
+        </If>
+        <If when={props.office.selected}>
+          <Button
+            tone="ghost"
+            size={control.lg}
+            label={uiText("officeExpand")}
+            onPress={() => props.office.onExpand?.()}
+          />
+        </If>
+      </View>
+    </View>
+  );
 }
 
-export function PixelOffice(props: {
-  entries: ClassifiedLeaderTask[];
-  names: ReadonlyMap<string, string>;
-  onOpen: (id: string) => void;
-  recordHeight: number;
-  listRef: (node: ListRef) => void;
-  renderRecord: (entry: () => ClassifiedLeaderTask) => JSX.Element;
-}) {
-  const columns = signal(0);
-  const office = computed(() =>
-    officeLines(props.entries, columns(), props.recordHeight),
+export function PixelOffice(props: OfficeProps) {
+  const size = signal({ width: 0, height: 0 });
+  const active = computed(() =>
+    props.entries.filter(
+      (entry) => !entry.archived && entry.group !== "history",
+    ),
   );
+  const rail = () => !!props.selected && active().length > 0;
+  const across = () => rail() || size().width >= wideOffice;
+  const selectedIndex = computed(() =>
+    props.selected
+      ? props.entries.findIndex((entry) => entry.task.id === props.selected)
+      : -1,
+  );
+  let indexList: ListRef | undefined;
+  effect(() => {
+    const index = selectedIndex();
+    if (rail() && index >= 0)
+      indexList?.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+  });
   return (
     <View
-      style={grow}
-      onLayout={({ bounds }) =>
-        columns.set(
-          Math.max(
-            bounds.size.width >= compactSeatWidth * 2 ? 2 : 1,
-            Math.floor(bounds.size.width / seatWidth),
-          ),
-        )
-      }
+      testID="pixel-office"
+      style={{
+        ...grow,
+        flexDirection: across() ? "row" : "column",
+        gap: space[8],
+      }}
+      onLayout={({ bounds }) => size.set(bounds.size)}
     >
-      <If when={columns() > 0}>
-        <List
-          style={grow}
-          testID="pixel-office"
-          ref={props.listRef}
-          each={office().lines}
-          keyExtractor={(line) => line.key}
-          estimatedItemSize={office().estimate}
+      <If when={active().length > 0}>
+        <View
+          style={across() ? grow : { height: Math.floor(size().height * 0.59) }}
         >
-          {(line) => (
-            <If
-              when={line().record}
-              else={
-                <View style={row}>
-                  <Each of={line().seats} key={(entry) => entry.task.id}>
-                    {(entry) => (
-                      <Seat
-                        entry={entry()}
-                        columns={columns()}
-                        names={props.names}
-                        onOpen={props.onOpen}
-                      />
-                    )}
-                  </Each>
-                </View>
-              }
-            >
-              {(record) => props.renderRecord(record)}
-            </If>
-          )}
+          <OfficeScene office={props} active={active()} />
+        </View>
+      </If>
+      <If
+        when={rail()}
+        else={
+          <List
+            style={across() && active().length ? { width: resultsWidth } : grow}
+            testID="pixel-results"
+            each={props.entries}
+            keyExtractor={(entry) => entry.task.id}
+            ref={props.listRef}
+            estimatedItemSize={props.recordHeight}
+            maintainVisibleContentPosition={{}}
+          >
+            {props.renderRecord}
+          </List>
+        }
+      >
+        <List
+          style={{ width: railWidth }}
+          testID="pixel-index"
+          each={props.entries}
+          keyExtractor={(entry) => entry.task.id}
+          ref={(node) => {
+            indexList = node;
+            props.listRef(node);
+          }}
+          estimatedItemSize={indexHeight}
+          maintainVisibleContentPosition={{}}
+        >
+          {(entry) => <IndexItem entry={entry()} office={props} />}
         </List>
       </If>
     </View>

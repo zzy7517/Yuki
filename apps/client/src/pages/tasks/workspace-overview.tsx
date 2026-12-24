@@ -460,6 +460,11 @@ function OverviewRow(props: {
 
 export function TaskWorkspaceOverview(props: {
   filter: Signal<OverviewFilter>;
+  officeLayout?: "stack" | "side" | undefined;
+  hidden: boolean;
+  selected?: string | undefined;
+  onOfficeOpen: (id: string) => void;
+  onExpand?: (() => void) | undefined;
   items: BoardTaskView[];
   archived: BoardTaskView[];
   names: ReadonlyMap<string, string>;
@@ -474,7 +479,7 @@ export function TaskWorkspaceOverview(props: {
 }) {
   const host = useHost();
   const phone = () => props.layout === "phone";
-  const compact = () => props.layout !== "desktop";
+  const compact = () => !!props.officeLayout || props.layout !== "desktop";
   const now = signal(Date.now());
   effect(() => {
     if (lifecycle() === "background") return;
@@ -513,14 +518,18 @@ export function TaskWorkspaceOverview(props: {
   const scopeKey = computed(() =>
     props.activeFilters.map((item) => item.label).join("\n"),
   );
+  const openEntry = (entry: ClassifiedLeaderTask) =>
+    pixelOffice.get() && !entry.archived && entry.group !== "history"
+      ? props.onOfficeOpen
+      : props.onOpen;
   const renderRecord = (entry: () => ClassifiedLeaderTask) => (
     <OverviewRow
       entry={entry()}
-      compact={compact()}
+      compact={compact() || pixelOffice.get()}
       phone={phone()}
       names={props.names}
       now={now()}
-      onOpen={props.onOpen}
+      onOpen={openEntry(entry())}
     />
   );
   let list: ListRef | undefined;
@@ -542,85 +551,89 @@ export function TaskWorkspaceOverview(props: {
         paddingHorizontal: compact() ? space[12] : space[24],
       }}
     >
-      <ActivityStrip
-        summary={summary()}
-        compact={phone()}
-        filter={filter()}
-        onChange={filter.set}
-      />
-      <View
-        style={{
-          ...row,
-          gap: compact() ? space[2] : space[8],
-          paddingVertical: space[12],
-        }}
-      >
-        <SearchField
-          label={uiText("searchTasks")}
-          placeholder={uiText(
-            compact() ? "overviewCompactSearch" : "overviewSearch",
-          )}
-          clearLabel={uiText("clearSearch")}
-          value={props.query}
-          onChange={props.onQuery}
-          onSubmit={() => {
-            const first = rows()[0];
-            if (searching() && first) props.onOpen(first.task.id);
+      <If when={props.officeLayout !== "stack"}>
+        <ActivityStrip
+          summary={summary()}
+          compact={phone() || !!props.officeLayout}
+          filter={filter()}
+          onChange={filter.set}
+        />
+        <View
+          style={{
+            ...row,
+            gap: compact() ? space[2] : space[8],
+            paddingVertical: space[12],
           }}
-          style={{ flex: 1 }}
-        />
-        <If when={!compact() && (searching() || narrowed())}>
-          <Label variant="caption" tone="muted">
-            {uiText("overviewResults", { count: rows().length })}
-          </Label>
-        </If>
-        <Button
-          icon="robot"
-          label={uiText("overviewPixelOffice")}
-          tooltip={uiText("overviewPixelOffice")}
-          iconOnly={compact()}
-          selected={pixelOffice.get()}
-          testID="overview-pixel-toggle"
-          tone="ghost"
-          size={phone() ? control.touch : control.lg}
-          onPress={() => pixelOffice.set(!pixelOffice.get())}
-        />
-        <TaskMenu
-          width={statusMenuWidth}
-          open={open()}
-          onOpenChange={open.set}
-          align="end"
-          trigger={
-            <FilterTrigger
-              label={filterName(filter())}
-              tablet={compact()}
-              active={open() || filter() !== "all"}
-            />
-          }
         >
-          <TaskMenuItem
-            label={filterName("all")}
-            checked={filter() === "all"}
-            onSelect={() => filter.set("all")}
-          />
-          <Each of={TASK_STATUSES}>
-            {(status) => (
-              <TaskMenuItem
-                label={statusName(status())}
-                checked={filter() === status()}
-                leading={<TaskGlyph status={status()} size={icon.sm} />}
-                onSelect={() => filter.set(status())}
-              />
+          <SearchField
+            label={uiText("searchTasks")}
+            placeholder={uiText(
+              compact() ? "overviewCompactSearch" : "overviewSearch",
             )}
-          </Each>
-        </TaskMenu>
-        <If when={!phone()}>{props.filters()}</If>
-      </View>
-      <FilterBar
-        items={props.activeFilters}
-        clear={props.clearFilters}
-        style={{ paddingBottom: space[8] }}
-      />
+            clearLabel={uiText("clearSearch")}
+            value={props.query}
+            onChange={props.onQuery}
+            onSubmit={() => {
+              const first = rows()[0];
+              if (searching() && first) openEntry(first)(first.task.id);
+            }}
+            style={{ flex: 1 }}
+          />
+          <If when={!compact() && (searching() || narrowed())}>
+            <Label variant="caption" tone="muted">
+              {uiText("overviewResults", { count: rows().length })}
+            </Label>
+          </If>
+          <If when={!props.officeLayout}>
+            <Button
+              icon="robot"
+              label={uiText("overviewPixelOffice")}
+              tooltip={uiText("overviewPixelOffice")}
+              iconOnly={compact()}
+              selected={pixelOffice.get()}
+              testID="overview-pixel-toggle"
+              tone="ghost"
+              size={phone() ? control.touch : control.lg}
+              onPress={() => pixelOffice.set(!pixelOffice.get())}
+            />
+          </If>
+          <TaskMenu
+            width={statusMenuWidth}
+            open={open()}
+            onOpenChange={open.set}
+            align="end"
+            trigger={
+              <FilterTrigger
+                label={filterName(filter())}
+                tablet={compact()}
+                active={open() || filter() !== "all"}
+              />
+            }
+          >
+            <TaskMenuItem
+              label={filterName("all")}
+              checked={filter() === "all"}
+              onSelect={() => filter.set("all")}
+            />
+            <Each of={TASK_STATUSES}>
+              {(status) => (
+                <TaskMenuItem
+                  label={statusName(status())}
+                  checked={filter() === status()}
+                  leading={<TaskGlyph status={status()} size={icon.sm} />}
+                  onSelect={() => filter.set(status())}
+                />
+              )}
+            </Each>
+          </TaskMenu>
+          <If when={!phone() && !props.officeLayout}>{props.filters()}</If>
+        </View>
+        <FilterBar
+          items={props.activeFilters}
+          clear={props.clearFilters}
+          style={{ paddingBottom: space[8] }}
+        />
+      </If>
       <If
         when={rows().length}
         else={
@@ -670,9 +683,13 @@ export function TaskWorkspaceOverview(props: {
         >
           <PixelOffice
             entries={rows()}
-            recordHeight={compact() ? compactRow : control.touch}
+            recordHeight={compactRow}
             names={props.names}
-            onOpen={props.onOpen}
+            selected={props.officeLayout ? props.selected : undefined}
+            hidden={props.hidden}
+            onOpen={props.onOfficeOpen}
+            onRecord={props.onOpen}
+            onExpand={props.onExpand}
             listRef={(node) => {
               list = node;
             }}

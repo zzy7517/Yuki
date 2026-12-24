@@ -66,6 +66,9 @@ export function Tasks(props: {
   unread?: () => JSX.Element;
   /** The task open beside the list, highlighted in it. */
   selected?: string;
+  officeLayout?: "stack" | "side" | undefined;
+  onOfficeOpen?: (id: string) => void;
+  onExpand?: () => void;
   hidden?: boolean;
   /** Off for a project where no task can be started (one on an SSH host): New is closed, and says why. */
   canCreate?: boolean;
@@ -356,52 +359,56 @@ export function Tasks(props: {
   return (
     <View testID="task-page" style={{ ...grow, backgroundColor: c().canvas }}>
       <If
-        when={!props.condensed}
+        when={!props.condensed && !props.officeLayout}
         else={
-          <Header
-            title={uiText("tasks2")}
-            count={shown().length}
-            layout={props.layout}
-            inset={space[16]}
-            end={space[12]}
-            countVariant="body"
-          >
-            <View style={{ flex: 1 }} />
-            <ExecutorMenu
-              tablet
-              align="end"
-              open={filterOpen()}
-              onOpenChange={filterOpen.set}
-              executors={executors()}
-              value={executor()}
-              onChange={executor.set}
-              trigger={
-                <View
-                  accessibilityLabel={uiText("executor")}
-                  hoverStyle={{ backgroundColor: c().selected }}
-                  style={{
-                    ...row,
-                    justifyContent: "center",
-                    width: space[24],
-                    height: space[24],
-                    cursor: "pointer",
-                    backgroundColor:
-                      filterOpen() || executor() ? c().selected : undefined,
-                  }}
-                >
-                  <Icon name="funnel" size={icon.md} />
-                </View>
-              }
-            />
-            <Button
-              label={uiText("new")}
-              icon="plus"
-              iconOnly
-              disabled={!canCreate()}
-              tooltip={canCreate() ? undefined : uiText("projectRemoteNoTasks")}
-              onPress={props.onCreate}
-            />
-          </Header>
+          <If when={!props.officeLayout}>
+            <Header
+              title={uiText("tasks2")}
+              count={shown().length}
+              layout={props.layout}
+              inset={space[16]}
+              end={space[12]}
+              countVariant="body"
+            >
+              <View style={{ flex: 1 }} />
+              <ExecutorMenu
+                tablet
+                align="end"
+                open={filterOpen()}
+                onOpenChange={filterOpen.set}
+                executors={executors()}
+                value={executor()}
+                onChange={executor.set}
+                trigger={
+                  <View
+                    accessibilityLabel={uiText("executor")}
+                    hoverStyle={{ backgroundColor: c().selected }}
+                    style={{
+                      ...row,
+                      justifyContent: "center",
+                      width: space[24],
+                      height: space[24],
+                      cursor: "pointer",
+                      backgroundColor:
+                        filterOpen() || executor() ? c().selected : undefined,
+                    }}
+                  >
+                    <Icon name="funnel" size={icon.md} />
+                  </View>
+                }
+              />
+              <Button
+                label={uiText("new")}
+                icon="plus"
+                iconOnly
+                disabled={!canCreate()}
+                tooltip={
+                  canCreate() ? undefined : uiText("projectRemoteNoTasks")
+                }
+                onPress={props.onCreate}
+              />
+            </Header>
+          </If>
         }
       >
         <Header
@@ -700,6 +707,11 @@ export function Tasks(props: {
           >
             <TaskWorkspaceOverview
               filter={overviewFilter}
+              officeLayout={props.officeLayout}
+              selected={props.selected}
+              hidden={props.hidden || (!!props.selected && !props.officeLayout)}
+              onOfficeOpen={props.onOfficeOpen ?? props.onOpen}
+              onExpand={props.onExpand}
               items={scoped()}
               archived={scopedArchive()}
               names={projectNames()}
