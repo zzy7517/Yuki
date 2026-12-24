@@ -362,7 +362,17 @@ export function ConversationPanel(props: {
               <If when={!props.global}>
                 <If when={memory()}>
                   {(scope) => (
-                    <MemoryPanel id={props.id} scope={scope()} phone={false} />
+                    <MemoryPanel
+                      id={props.id}
+                      scope={scope()}
+                      source={
+                        props.info?.type === "project" &&
+                        props.info.isMain !== true
+                          ? "log_index"
+                          : undefined
+                      }
+                      phone={false}
+                    />
                   )}
                 </If>
                 <ConversationMembers

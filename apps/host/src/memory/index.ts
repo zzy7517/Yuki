@@ -11,6 +11,7 @@ import type {
   ConversationResults,
   MemoryChange,
   MemorySettings,
+  MemorySource,
 } from "@yuki/client-contracts";
 import type { Settings } from "../settings";
 import { messageOf } from "../store";
@@ -34,6 +35,7 @@ interface Configuration {
   enabled: boolean;
   provider: MemorySettings["provider"];
   agentId: string | null;
+  logIndexEnabled: boolean;
   owner: string;
 }
 interface SqliteDelegate {
@@ -121,6 +123,7 @@ export class LeaderMemory {
   #notReadSaid = false;
   #queue: Pending[];
   #status: MemorySettings["status"] = "idle";
+  #logIndexStatus: "idle" | "failed" = "idle";
   #controller = new AbortController();
   #provider: Promise<Provider> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -145,6 +148,14 @@ export class LeaderMemory {
     const kept = keyFile ? keptSecret(join(deps.dir, keyFile)) : "absent";
     this.#key = typeof kept === "object" ? kept.key : "";
     this.#keyUnreadable = kept === "unreadable";
+    const legacySqlite = raw.provider === "sqlite";
+    const provider: MemorySettings["provider"] =
+      raw.provider === "everos" ? "everos" : "mastra";
+    const logIndexEnabled =
+      owner !== null &&
+      (typeof raw.logIndexEnabled === "boolean"
+        ? raw.logIndexEnabled
+        : legacySqlite && raw.enabled === true);
     this.#config = {
       keyFile,
       revision:
@@ -152,19 +163,15 @@ export class LeaderMemory {
           ? raw.revision
           : 0,
       enabled:
+        !legacySqlite &&
         raw.enabled === true &&
         owner !== null &&
-        (raw.provider === "sqlite"
-          ? true
-          : raw.provider === "mastra"
-            ? agentId !== null
-            : raw.provider === "everos" &&
-              (this.#key.length > 0 || this.#keyUnreadable)),
-      provider:
-        raw.provider === "everos" || raw.provider === "sqlite"
-          ? raw.provider
-          : "mastra",
+        (provider === "mastra"
+          ? agentId !== null
+          : this.#key.length > 0 || this.#keyUnreadable),
+      provider,
       agentId,
+      logIndexEnabled,
       owner: owner ?? `yuki-${randomUUID()}`,
     };
     const pending = deps.settings.get(PENDING);
@@ -187,7 +194,7 @@ export class LeaderMemory {
   }
 
   view(): MemorySettings {
-    const { enabled, provider, agentId } = this.#config;
+    const { enabled, provider, agentId, logIndexEnabled } = this.#config;
     return {
       enabled,
       provider,
@@ -196,10 +203,19 @@ export class LeaderMemory {
       hasKey: Boolean(this.#key) || this.#keyUnreadable,
       pending: this.#queue.length,
       status: this.#status,
+      logIndex: {
+        enabled: logIndexEnabled,
+        status: this.#logIndexStatus,
+      },
     };
   }
 
   configure(input: MemoryChange): MemorySettings {
+    const hasLongTermInput =
+      input.provider !== undefined ||
+      input.agentId !== undefined ||
+      input.apiKey !== undefined ||
+      input.enabled !== undefined;
     const provider = input.provider ?? this.#config.provider;
     const agentId =
       input.agentId === undefined ? this.#config.agentId : input.agentId;
@@ -207,24 +223,34 @@ export class LeaderMemory {
     if (key && !/^[!-~]{1,4096}$/u.test(key)) {
       throw new Error("Invalid API key");
     }
-    const changed = provider !== this.#config.provider || key !== this.#key;
-    const enabled =
-      input.enabled ??
-      (!changed && agentId === this.#config.agentId && this.#config.enabled);
-    // A key that is there and cannot be read is not known to be no key.
-    const keyMissing = !key && !this.#keyUnreadable;
-    if (
-      enabled &&
-      provider !== "sqlite" &&
-      (provider === "mastra"
-        ? agentId === null || this.#deps.available(agentId) === "missing"
-        : keyMissing)
-    ) {
-      throw new Error("Choose a memory runtime or enter the service key first");
+    const logIndexEnabled =
+      input.logIndexEnabled ?? this.#config.logIndexEnabled;
+    const longTermBackendChanged =
+      provider !== this.#config.provider || key !== this.#key;
+    const enabled = hasLongTermInput
+      ? (input.enabled ??
+        (!longTermBackendChanged &&
+          agentId === this.#config.agentId &&
+          this.#config.enabled))
+      : this.#config.enabled;
+    // Only validate long-term readiness when long-term settings are being modified.
+    if (hasLongTermInput) {
+      // A key that is there and cannot be read is not known to be no key.
+      const keyMissing = !key && !this.#keyUnreadable;
+      if (
+        enabled &&
+        (provider === "mastra"
+          ? agentId === null || this.#deps.available(agentId) === "missing"
+          : keyMissing)
+      ) {
+        throw new Error(
+          "Choose a memory runtime or enter the service key first",
+        );
+      }
+      // Asked to be on with a key that cannot be read: said so, for on it would only fail in use.
+      if (enabled && provider === "everos" && !key && input.enabled === true)
+        throw new Error(KEY_NOT_READ);
     }
-    // Asked to be on with a key that cannot be read: said so, for on it would only fail in use.
-    if (enabled && provider === "everos" && !key && input.enabled === true)
-      throw new Error(KEY_NOT_READ);
     // Write the inactive slot first. The transaction selects the key and its
     // queue together, even when a crash leaves both files on disk.
     const previous = this.#config.keyFile;
@@ -236,12 +262,13 @@ export class LeaderMemory {
           : previous === "everos.key"
             ? "everos.key.next"
             : "everos.key";
-    const config = {
+    const config: Configuration = {
       ...this.#config,
       keyFile,
       enabled,
       provider,
       agentId,
+      logIndexEnabled,
       revision: this.#config.revision + 1,
     };
     if (keyFile && keyFile !== previous) {
@@ -253,25 +280,37 @@ export class LeaderMemory {
     try {
       this.#deps.settings.transaction(() => {
         this.#deps.settings.set(SETTINGS, config);
-        if (changed) this.#deps.settings.set(PENDING, []);
+        if (longTermBackendChanged) this.#deps.settings.set(PENDING, []);
       });
     } catch (error) {
       if (keyFile && keyFile !== previous) this.#discardKey(keyFile);
       throw error;
     }
     if (previous && previous !== keyFile) this.#discardKey(previous);
-    if (changed) {
+    if (longTermBackendChanged) {
       this.#queue = [];
     }
-    this.#reset();
+    const logIndexChanged = logIndexEnabled !== this.#config.logIndexEnabled;
+    if (hasLongTermInput) {
+      this.#reset();
+    }
     this.#config = config;
     this.#key = key;
     if (key) this.#keyUnreadable = false;
     this.#notReadSaid = this.#keyUnreadable;
-    this.#status = "idle";
-    this.#failures = 0;
-    this.#deps.sqlite?.onStateChange(this.view());
-    this.#schedule();
+    if (hasLongTermInput) {
+      this.#status = "idle";
+      this.#failures = 0;
+    }
+    if (logIndexChanged || input.logIndexEnabled !== undefined) {
+      this.#logIndexStatus = "idle";
+    }
+    if (logIndexChanged) {
+      this.#deps.sqlite?.onStateChange(this.view());
+    }
+    if (hasLongTermInput) {
+      this.#schedule();
+    }
     this.#deps.changed();
     return this.view();
   }
@@ -328,40 +367,45 @@ export class LeaderMemory {
   }
 
   enqueue(id: string): void {
-    if (!this.#config.enabled || this.#stopped) {
+    if (this.#stopped) {
       return;
     }
-    if (this.#config.provider === "sqlite") {
+    let notify = false;
+    if (this.#config.logIndexEnabled) {
       try {
         const result = this.#deps.sqlite?.sync();
         if (result === false) {
           throw new Error("SQLite memory sync failed");
         }
-        if (this.#status === "failed") {
-          this.#status = "idle";
-          this.#deps.changed();
+        if (this.#logIndexStatus === "failed") {
+          this.#logIndexStatus = "idle";
+          notify = true;
         }
       } catch (error) {
-        const wasFailed = this.#status === "failed";
-        this.#status = "failed";
+        const wasFailed = this.#logIndexStatus === "failed";
+        this.#logIndexStatus = "failed";
         this.#deps.warn(`[memory] sqlite sync failed: ${messageOf(error)}`);
         if (!wasFailed) {
-          this.#deps.changed();
+          notify = true;
         }
       }
-      return;
     }
-    try {
-      const entry = this.#deps.entry(id);
-      if (!entry || this.#queue.some((item) => item.id === id)) {
-        return;
+    if (this.#config.enabled) {
+      try {
+        const entry = this.#deps.entry(id);
+        if (entry && !this.#queue.some((item) => item.id === id)) {
+          this.#saveQueue([...this.#queue, { id, scope: entry.scope }]);
+          this.#schedule();
+          notify = true;
+        }
+      } catch (error) {
+        this.#status = "failed";
+        this.#deps.warn(`[memory] queueing ${id} failed: ${messageOf(error)}`);
+        notify = true;
       }
-      this.#saveQueue([...this.#queue, { id, scope: entry.scope }]);
-      this.#schedule();
+    }
+    if (notify) {
       this.#deps.changed();
-    } catch (error) {
-      this.#status = "failed";
-      this.#deps.warn(`[memory] queueing ${id} failed: ${messageOf(error)}`);
     }
   }
 
@@ -459,18 +503,28 @@ export class LeaderMemory {
   async inspect(
     scope: string,
     page: number,
+    source?: MemorySource,
   ): Promise<ConversationResults["readMemory"]> {
-    const { provider, enabled } = this.#config;
     if (this.#stopped) {
       throw new Error("Memory unavailable");
     }
-    if (provider === "sqlite") {
+    const effectiveSource: MemorySource =
+      source ??
+      (!this.#config.enabled && this.#config.logIndexEnabled
+        ? "log_index"
+        : "long_term");
+    if (effectiveSource === "log_index") {
       const result = this.#deps.sqlite?.inspect(scope, page) ?? {
         text: "",
         hasMore: false,
       };
-      return { provider, enabled, ...result };
+      return {
+        provider: "sqlite",
+        enabled: this.#config.logIndexEnabled,
+        ...result,
+      };
     }
+    const { provider, enabled } = this.#config;
     if (provider === "everos") this.#serviceKey();
     if (
       provider === "mastra" &&
@@ -491,22 +545,7 @@ export class LeaderMemory {
     return { provider, enabled, ...result };
   }
 
-  async note(
-    scopes: string[],
-    query: string,
-    options?: { excludeSessionId?: string | null },
-  ): Promise<string> {
-    if (!this.#config.enabled || this.#stopped || scopes.length === 0) {
-      return "";
-    }
-    if (this.#config.provider === "sqlite") {
-      try {
-        const text = this.#deps.sqlite?.note(scopes, query, options) ?? "";
-        return text ? `${text}\n\n` : "";
-      } catch {
-        return "";
-      }
-    }
+  async #longTermNote(scopes: string[], query: string): Promise<string> {
     if (!preferenceText(query)) {
       return "";
     }
@@ -560,6 +599,38 @@ export class LeaderMemory {
       }
       return "";
     }
+  }
+
+  async note(
+    scopes: string[],
+    query: string,
+    options?: { excludeSessionId?: string | null; fresh?: boolean },
+  ): Promise<string> {
+    if (this.#stopped || scopes.length === 0) {
+      return "";
+    }
+    const includeLongTerm =
+      this.#config.enabled &&
+      (options?.fresh !== false || this.#config.provider === "everos");
+    const includeLogIndex =
+      this.#config.logIndexEnabled && options?.fresh !== false;
+    if (!includeLongTerm && !includeLogIndex) {
+      return "";
+    }
+    const parts: string[] = [];
+    if (includeLongTerm) {
+      const longTerm = await this.#longTermNote(scopes, query);
+      if (longTerm) parts.push(longTerm);
+    }
+    if (includeLogIndex) {
+      try {
+        const text = this.#deps.sqlite?.note(scopes, query, options) ?? "";
+        if (text) parts.push(`${text}\n\n`);
+      } catch {
+        // SQLite log index errors must not block chat or long-term memory.
+      }
+    }
+    return parts.join("");
   }
 
   #schedule(delay = 2500): void {

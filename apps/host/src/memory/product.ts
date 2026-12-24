@@ -1,5 +1,9 @@
 import type { HostTool } from "@botiverse/oar/mcp";
-import type { GlobalLeaderView, MemorySettings } from "@yuki/client-contracts";
+import type {
+  GlobalLeaderView,
+  MemorySettings,
+  MemorySource,
+} from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import { describeConversation, directRecipient } from "../conversations/scope";
@@ -153,7 +157,7 @@ export function productMemory({
   plugins.register(memoryLog);
 
   const syncPluginActivation = (view: MemorySettings): void => {
-    const shouldEnable = view.enabled && view.provider === "sqlite";
+    const shouldEnable = view.logIndex?.enabled === true;
     if (shouldEnable) {
       void plugins.enable(MEMORY_LOG_PLUGIN_ID).catch((error) => {
         warn(
@@ -167,7 +171,10 @@ export function productMemory({
 
   // This scope is for a human opening the panel. Project chats never expose
   // personal observations, even if the same agent answers both chats.
-  const visibleMemoryScope = (id: string): string | undefined => {
+  const visibleMemoryScope = (
+    id: string,
+    source?: MemorySource,
+  ): string | undefined => {
     const chat = engine.conversations.get(id);
     if (!chat) return undefined;
     const project = projects.get(chat.projectId);
@@ -180,9 +187,10 @@ export function productMemory({
       case "project_legacy_main":
         return project ? projectScope(project.id) : undefined;
       case "project_chat":
-        // Legacy Mastra / EverOS only show project memory on historical main chats;
-        // SQLite log plugin also exposes project memory on ordinary project chats.
-        return project && memory.view().provider === "sqlite"
+        // Mastra / EverOS only show project memory on historical main chats;
+        // SQLite log index also exposes project memory on ordinary project chats.
+        if (source === "long_term") return undefined;
+        return project && memory.view().logIndex?.enabled === true
           ? projectScope(project.id)
           : undefined;
       case "task_worker":
@@ -192,7 +200,7 @@ export function productMemory({
   };
 
   const searchScopesFor = (id: string): string[] | undefined => {
-    const scope = visibleMemoryScope(id);
+    const scope = visibleMemoryScope(id, "log_index");
     if (scope === undefined) return undefined;
     if (scope === PERSONAL) {
       return [PERSONAL, ...allActiveProjectScopes()];
@@ -400,15 +408,11 @@ export function productMemory({
     options?: { fresh?: boolean },
   ): Promise<string> {
     const view = memory.view();
-    if (!view.enabled) return "";
-    // Local providers (Mastra / SQLite) inject once at the opening of a fresh session;
-    // cloud retrieval (EverOS) still queries per turn.
-    if (
-      options?.fresh === false &&
-      (view.provider === "mastra" || view.provider === "sqlite")
-    ) {
-      return "";
-    }
+    const needLongTerm =
+      view.enabled && (options?.fresh !== false || view.provider === "everos");
+    const needLogIndex =
+      view.logIndex?.enabled === true && options?.fresh !== false;
+    if (!needLongTerm && !needLogIndex) return "";
     const chat = engine.conversations.get(conversationId);
     if (!chat) return "";
     const project = projects.get(chat.projectId);
@@ -429,6 +433,7 @@ export function productMemory({
       return "";
     const noteOptions = {
       excludeSessionId: memoryLog.conversationSessionId(conversationId),
+      ...(options?.fresh === undefined ? {} : { fresh: options.fresh }),
     };
     // Workers never receive personal memory. Do not send a task brief or
     // private worker conversation to the cloud as a search string.
@@ -503,17 +508,37 @@ export function productMemory({
         if (page < 1 || !Number.isSafeInteger(page)) {
           throw new Refusal("invalid_page", "Choose a valid memory page.");
         }
-        const scope = visibleMemoryScope(id);
+        const rawSource = args.optionalString("source");
+        if (
+          rawSource !== undefined &&
+          rawSource !== "long_term" &&
+          rawSource !== "log_index"
+        ) {
+          throw new Refusal("invalid_source", "Choose a valid memory source.");
+        }
+        const chat = engine.conversations.get(id);
+        const project = chat ? projects.get(chat.projectId) : undefined;
+        const policy = chat
+          ? describeConversation(chat, project, {
+              globalLeaderId: globalLeader()?.conversationId,
+            })
+          : undefined;
+        const effectiveSource: MemorySource | undefined =
+          rawSource ??
+          (policy?.memoryMode === "project_chat" ? "log_index" : undefined);
+        const scope = visibleMemoryScope(id, effectiveSource);
         if (scope === undefined) {
           throw new Refusal("memory_scope", "Open a Leader chat.");
         }
-        const result = await memory.inspect(scope, page).catch(() => {
-          throw new Refusal(
-            "memory_unavailable",
-            "Could not read saved memories.",
-          );
-        });
-        if (visibleMemoryScope(id) !== scope) {
+        const result = await memory
+          .inspect(scope, page, effectiveSource)
+          .catch(() => {
+            throw new Refusal(
+              "memory_unavailable",
+              "Could not read saved memories.",
+            );
+          });
+        if (visibleMemoryScope(id, effectiveSource) !== scope) {
           throw new Refusal("memory_scope", "Open a Leader chat.");
         }
         return result;
@@ -613,7 +638,7 @@ export function productMemory({
         const id = args.string("conversationId");
         const includeInactive =
           args.optionalBoolean("includeInactive") ?? false;
-        const scope = visibleMemoryScope(id);
+        const scope = visibleMemoryScope(id, "log_index");
         if (scope === undefined) {
           throw new Refusal("memory_scope", "Open a Leader or project chat.");
         }
@@ -635,7 +660,7 @@ export function productMemory({
           )
         : [];
       const expiresAt = args.nullableInteger("expiresAt");
-      const scope = visibleMemoryScope(id);
+      const scope = visibleMemoryScope(id, "log_index");
       if (scope === undefined) {
         throw new Refusal("memory_scope", "Open a Leader or project chat.");
       }
@@ -650,7 +675,7 @@ export function productMemory({
     op(wire, "conversations", "invalidateMemoryCache", (args) => {
       const id = args.string("conversationId");
       const cacheId = args.string("id");
-      const scope = visibleMemoryScope(id);
+      const scope = visibleMemoryScope(id, "log_index");
       if (scope === undefined) {
         throw new Refusal("memory_scope", "Open a Leader or project chat.");
       }
@@ -664,18 +689,19 @@ export function productMemory({
       if (
         provider !== undefined &&
         provider !== "mastra" &&
-        provider !== "everos" &&
-        provider !== "sqlite"
+        provider !== "everos"
       )
         throw new Error("Unknown memory provider");
       const agentId = args.nullableString("agentId");
       const apiKey = args.optionalString("apiKey");
+      const logIndexEnabled = args.optionalBoolean("logIndexEnabled");
       return {
         memory: memory.configure({
           ...(enabled === undefined ? {} : { enabled }),
           ...(provider === undefined ? {} : { provider }),
           ...(agentId === undefined ? {} : { agentId }),
           ...(apiKey === undefined ? {} : { apiKey }),
+          ...(logIndexEnabled === undefined ? {} : { logIndexEnabled }),
         }),
       };
     }),

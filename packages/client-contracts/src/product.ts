@@ -694,16 +694,30 @@ export interface ConversationSections {
   timeline: TimelineSection;
 }
 
-export type MemoryProvider = "mastra" | "everos" | "sqlite";
+export type MemoryProvider = "mastra" | "everos";
+export type MemorySource = "long_term" | "log_index";
+export type MemoryReadProvider = MemoryProvider | "sqlite";
+export interface MemoryLogIndexSettings {
+  enabled: boolean;
+  status: "idle" | "failed";
+}
 export interface MemorySettings {
   /** Changes when another client saves the configuration, including a replacement key. */
   revision?: number;
+  /** Whether long-term semantic memory (Mastra or EverOS) is enabled. */
   enabled: boolean;
+  /** Active long-term semantic memory backend (Mastra or EverOS). */
   provider: MemoryProvider;
   agentId: string | null;
   hasKey: boolean;
   pending: number;
   status: "idle" | "working" | "offline" | "failed";
+  /**
+   * Independent SQLite raw log index (`yuki.memory-log` host plugin).
+   * Runs alongside Mastra or EverOS without mutual exclusion.
+   * Absent on older hosts that still expose SQLite inside `provider`.
+   */
+  logIndex?: MemoryLogIndexSettings;
 }
 export interface MemorySearchHit {
   eventId: number;
@@ -755,6 +769,8 @@ export interface MemoryChange {
   provider?: MemoryProvider;
   agentId?: string | null;
   apiKey?: string;
+  /** Independently enable or disable the SQLite raw log index (`yuki.memory-log`). */
+  logIndexEnabled?: boolean;
 }
 
 /** What the `conversations` target shows beside its list. */
@@ -2059,8 +2075,8 @@ export interface ConversationArgs {
    * again from its first message, and tidied again once when an agent was chosen for it.
    */
   regenerateName: { conversationId: string };
-  /** Inspect the saved observations for the current Leader chat, one page at a time. */
-  readMemory: { conversationId: string; page?: number };
+  /** Inspect the saved observations or raw log index for the current chat, one page at a time. */
+  readMemory: { conversationId: string; page?: number; source?: MemorySource };
   /** Read up to 5 scoped L2 memory event slices (including archived compressed full text) in one call. */
   readMemoryEvents: {
     conversationId: string;
@@ -2083,7 +2099,11 @@ export interface ConversationArgs {
   /** Mark an L0 hot cache entry as invalidated. */
   invalidateMemoryCache: { conversationId: string; id: string };
   setMemory: MemoryChange;
-  testMemory: { provider: MemoryProvider; agentId?: string; apiKey?: string };
+  testMemory: {
+    provider: MemoryReadProvider;
+    agentId?: string;
+    apiKey?: string;
+  };
   /**
    * What an agent would answer for a sample title, for `试一次` in the settings: the title it
    * gives and how long it took. Nothing is written, and nothing of a chat is read.
@@ -2185,7 +2205,7 @@ export interface ConversationResults {
   deleteArchived: { deleted: string[] };
   regenerateName: { conversation: ConversationSummary };
   readMemory: {
-    provider: MemoryProvider;
+    provider: MemoryReadProvider;
     enabled: boolean;
     text: string;
     hasMore: boolean;

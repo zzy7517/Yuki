@@ -4,12 +4,14 @@ import type {
   MemorySettings,
   MemoryChange,
 } from "@yuki/client-contracts";
-import { mount, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
+import { Button } from "../../src/components";
 import { MemoryPage } from "../../src/pages/settings/memory";
 import { createHost, Host } from "../../src/services/host";
 
 function Fixture() {
   const host = createHost();
+  const calls = signal<string[]>([]);
   let memory: MemorySettings = {
     enabled: false,
     provider: "mastra",
@@ -17,6 +19,10 @@ function Fixture() {
     hasKey: false,
     status: "idle",
     pending: 0,
+    logIndex: {
+      enabled: false,
+      status: "idle",
+    },
   };
   function draw() {
     host.state.update((state) => ({
@@ -38,7 +44,10 @@ function Fixture() {
           revisions: {},
           sections: {
             list: [],
-            memory,
+            memory: {
+              ...memory,
+              ...(memory.logIndex ? { logIndex: { ...memory.logIndex } } : {}),
+            },
             globalLeader: { conversationId: "home", agentId: "ada" },
           },
         },
@@ -77,6 +86,10 @@ function Fixture() {
   }
   draw();
   host.call = async <T,>(_target: string, action: string, args?: unknown) => {
+    calls.update((prev) => [
+      ...prev,
+      `${action} ${JSON.stringify(args ?? {})}`,
+    ]);
     if (action === "readMemory")
       return {
         enabled: false,
@@ -85,14 +98,21 @@ function Fixture() {
         hasMore: false,
       } as T;
     if (action === "testMemory") {
-      const testArgs = args as { provider?: string; agentId?: string };
-      if (testArgs.provider === "sqlite" && testArgs.agentId !== undefined) {
-        return { ok: false } as T;
-      }
       return { ok: true } as T;
     }
-    const { apiKey, ...rest } = args as MemoryChange;
-    memory = { ...memory, ...rest, hasKey: memory.hasKey || Boolean(apiKey) };
+    const { apiKey, logIndexEnabled, ...rest } = args as MemoryChange;
+    memory = {
+      ...memory,
+      ...rest,
+      hasKey: apiKey !== undefined ? Boolean(apiKey.trim()) : memory.hasKey,
+      logIndex: {
+        enabled: logIndexEnabled ?? memory.logIndex?.enabled ?? false,
+        status:
+          logIndexEnabled !== undefined
+            ? "idle"
+            : (memory.logIndex?.status ?? "idle"),
+      },
+    };
     draw();
     return { memory } as T;
   };
@@ -100,6 +120,20 @@ function Fixture() {
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <MemoryPage />
+        <Button
+          label="Simulate log index failure"
+          onPress={() => {
+            memory = {
+              ...memory,
+              logIndex: {
+                enabled: memory.logIndex?.enabled ?? true,
+                status: "failed",
+              },
+            };
+            draw();
+          }}
+        />
+        <Text>{calls().join("\n")}</Text>
       </View>
     </Host.Provider>
   );

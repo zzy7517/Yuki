@@ -29,6 +29,8 @@ export const leaderMessages = {
   memoryCacheEvidence: ["Evidence", "依据"],
   memoryCacheHideEvidence: ["Hide evidence", "收起依据"],
   memoryCacheEvidenceEmpty: ["Source log unavailable", "来源日志不可用"],
+  memorySourceLongTerm: ["Long-term", "长期记忆"],
+  memorySourceLogIndex: ["Raw logs", "历史日志"],
   projectHistory: ["Chat history", "历史对话"],
   projectHistoryHint: [
     "This conversation is read-only. Open the project or choose an agent to continue.",

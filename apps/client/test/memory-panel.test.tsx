@@ -172,11 +172,11 @@ test("on phones the Leader memory opens from Conversation info", async () => {
   await app.waitFor("text:Memory of free-ada");
 });
 
-test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache without duplicating page-1 L0 text, invalidates entries, distinguishes search errors, and searches L2 logs", async () => {
+test("SQLite raw log index shows project memory on direct chats, lists L0 cache without duplicating page-1 L0 text, invalidates entries, distinguishes search errors, and searches L2 logs", async () => {
   const app = await show("sqlite");
   await app.waitFor("label:Project memory");
   await app.press("label:Project memory");
-  await app.waitFor("text:SQLite · Raw log plugin");
+  await app.waitFor("text:SQLite · Raw log index");
   await app.waitFor(
     "text:L1 Session Directory (L2 Raw Log Index)\n• conv:alpha [seq 1..7, 7 events]: Alpha summary",
   );
@@ -223,4 +223,18 @@ test("SQLite panel hides L0 evidence button on older hosts without conversations
   await app.press("label:Project memory");
   await app.waitFor("text:merge_policy: Use squash merge");
   expect(app.shows("label:Evidence")).toBe(false);
+});
+
+test("dual-enabled Global Leader memory panel switches cleanly between long-term memory and SQLite raw logs", async () => {
+  const app = await show("dual");
+  await app.waitFor("label:Personal memory");
+  await app.press("label:Personal memory");
+  await app.waitFor("text:home observation 1");
+  await app.waitFor("label:Long-term");
+  await app.waitFor("label:Raw logs");
+  await app.press("label:Raw logs");
+  await app.waitFor("text:SQLite · Raw log index");
+  await app.waitFor("text:merge_policy: Use squash merge");
+  await app.press("label:Long-term");
+  await app.waitFor("text:home observation 1");
 });

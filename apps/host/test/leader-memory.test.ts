@@ -821,7 +821,7 @@ it.each(["archived", "restored", "archived during provider setup"])(
   },
 );
 
-it("allows switching to sqlite with a stale missing agentId, bypasses preferenceText in sqlite note(), and surfaces sqlite sync failures in enqueue()", async () => {
+it("allows enabling SQLite raw log index independently with a stale missing agentId, bypasses preferenceText in SQLite note(), and isolates SQLite sync status from long-term memory", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sqlite-leader-mem-"));
   const state = new Map<string, unknown>();
   const settings = {
@@ -857,16 +857,17 @@ it("allows switching to sqlite with a stale missing agentId, bypasses preference
     },
   });
   try {
-    // Store a stale missing agentId first (as when switching away from a removed Mastra agent)
+    // Store a stale missing agentId first (as when a Mastra agent was removed)
     memory.configure({
       provider: "mastra",
       agentId: "deleted-agent",
       enabled: false,
     });
-    // Switching to sqlite + enabling must succeed despite stale missing agentId
-    const enabled = memory.configure({ provider: "sqlite", enabled: true });
-    expect(enabled.provider).toBe("sqlite");
-    expect(enabled.enabled).toBe(true);
+    // Enabling SQLite raw log index independently must succeed despite stale missing agentId
+    const enabled = memory.configure({ logIndexEnabled: true });
+    expect(enabled.provider).toBe("mastra");
+    expect(enabled.enabled).toBe(false);
+    expect(enabled.logIndex).toEqual({ enabled: true, status: "idle" });
     // Testing sqlite must succeed even if a stale agentId is passed, without calling generate()
     expect(await memory.test("sqlite", "deleted-agent", undefined)).toBe(true);
     expect(generate).not.toHaveBeenCalled();
@@ -879,24 +880,263 @@ it("allows switching to sqlite with a stale missing agentId, bypasses preference
       "sqlite-note:token = abc\n\n",
     );
 
-    // enqueue() must detect sync failure, set status=failed, warn, and notify changed(), then recover
+    // enqueue() must detect sync failure, set logIndex.status=failed without polluting long-term status, then recover
     const changesBefore = changes;
     failSync = true;
     memory.enqueue("msg-1");
-    expect(memory.view().status).toBe("failed");
+    expect(memory.view().logIndex?.status).toBe("failed");
+    expect(memory.view().status).toBe("idle");
     expect(changes).toBeGreaterThan(changesBefore);
     expect(warnings.some((w) => w.includes("sqlite disk locked"))).toBe(true);
 
     const changesWhileFailed = changes;
     failSync = false;
     memory.enqueue("msg-2");
-    expect(memory.view().status).toBe("idle");
+    expect(memory.view().logIndex?.status).toBe("idle");
     expect(changes).toBeGreaterThan(changesWhileFailed);
   } finally {
     memory.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("migrates legacy stored SQLite config to long-term off + logIndex on, while preserving Mastra and EverOS configs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "memory-migrate-"));
+  try {
+    const makeMemory = (
+      stored: Record<string, unknown>,
+      onStateChange = vi.fn(),
+    ) => {
+      const state = new Map<string, unknown>([["leader.memory", stored]]);
+      const settings = {
+        get: (k: string) => state.get(k),
+        set: (k: string, v: unknown) => {
+          state.set(k, v);
+        },
+        transaction: <T>(work: () => T) => work(),
+      };
+      return {
+        state,
+        onStateChange,
+        memory: new LeaderMemory({
+          dir,
+          settings,
+          changed: () => {},
+          warn: () => {},
+          available: () => "ready",
+          generate: async () => "YUKI_OK",
+          entry: () => undefined,
+          sqlite: {
+            test: () => true,
+            sync: () => {},
+            inspect: () => ({ text: "", hasMore: false }),
+            note: () => "",
+            onStateChange,
+            stop: () => {},
+          },
+        }),
+      };
+    };
+
+    // 1. Legacy enabled SQLite -> long-term OFF (provider defaults to mastra, keeping agentId), logIndex ON
+    const legacySqliteOn = makeMemory({
+      keyFile: null,
+      revision: 4,
+      enabled: true,
+      provider: "sqlite",
+      agentId: "a1",
+      owner: "yuki-owner-1",
+    });
+    expect(legacySqliteOn.memory.view()).toMatchObject({
+      enabled: false,
+      provider: "mastra",
+      agentId: "a1",
+      logIndex: { enabled: true, status: "idle" },
+    });
+    expect(legacySqliteOn.onStateChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        enabled: false,
+        logIndex: { enabled: true, status: "idle" },
+      }),
+    );
+    // Turning on Mastra afterward preserves the migrated logIndex: enabled = true
+    const both = legacySqliteOn.memory.configure({ enabled: true });
+    expect(both).toMatchObject({
+      enabled: true,
+      provider: "mastra",
+      logIndex: { enabled: true, status: "idle" },
+    });
+    legacySqliteOn.memory.stop();
+
+    // 2. Legacy disabled SQLite -> both OFF
+    const legacySqliteOff = makeMemory({
+      keyFile: null,
+      revision: 2,
+      enabled: false,
+      provider: "sqlite",
+      agentId: null,
+      owner: "yuki-owner-2",
+    });
+    expect(legacySqliteOff.memory.view()).toMatchObject({
+      enabled: false,
+      provider: "mastra",
+      logIndex: { enabled: false, status: "idle" },
+    });
+    legacySqliteOff.memory.stop();
+
+    // 3. Legacy Mastra ON -> unchanged (long-term ON, logIndex OFF)
+    const legacyMastra = makeMemory({
+      keyFile: null,
+      revision: 3,
+      enabled: true,
+      provider: "mastra",
+      agentId: "a2",
+      owner: "yuki-owner-3",
+    });
+    expect(legacyMastra.memory.view()).toMatchObject({
+      enabled: true,
+      provider: "mastra",
+      agentId: "a2",
+      logIndex: { enabled: false, status: "idle" },
+    });
+    legacyMastra.memory.stop();
+
+    // 4. Legacy EverOS ON -> unchanged (long-term ON, logIndex OFF)
+    writeFileSync(join(dir, "everos.key"), "secret-key-value", { mode: 0o600 });
+    const legacyEveros = makeMemory({
+      keyFile: "everos.key",
+      revision: 5,
+      enabled: true,
+      provider: "everos",
+      agentId: null,
+      owner: "yuki-owner-4",
+    });
+    expect(legacyEveros.memory.view()).toMatchObject({
+      enabled: true,
+      provider: "everos",
+      hasKey: true,
+      logIndex: { enabled: false, status: "idle" },
+    });
+    legacyEveros.memory.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("runs long-term memory and SQLite raw log index in parallel without cross-interference on enqueue, note, inspect, or config switches", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "memory-parallel-"));
+  const state = new Map<string, unknown>();
+  const settings = {
+    get: (k: string) => state.get(k),
+    set: (k: string, v: unknown) => {
+      state.set(k, v);
+    },
+    transaction: <T>(work: () => T) => work(),
+  };
+  let sqliteSyncCalls = 0;
+  let sqliteFail = false;
+  const onStateChange = vi.fn();
+  const memory = new LeaderMemory({
+    dir,
+    settings,
+    changed: () => {},
+    warn: () => {},
+    available: () => "ready",
+    generate: async () =>
+      "<observations>\n* Prefers terse logs\n</observations>",
+    entry: (id) => ({
+      id,
+      scope: PERSONAL,
+      at: Date.now(),
+      text: `msg-${id}`,
+    }),
+    sqlite: {
+      test: () => true,
+      sync: () => {
+        sqliteSyncCalls += 1;
+        if (sqliteFail) throw new Error("disk busy");
+      },
+      inspect: (scope, page) => ({
+        text: `sqlite-inspect:${scope}:p${page}`,
+        hasMore: false,
+      }),
+      note: (scopes) => `[SQLite index for ${scopes.join(",")}]`,
+      onStateChange,
+      stop: () => {},
+    },
+  });
+  try {
+    // Enable both Mastra AND SQLite raw log index
+    memory.configure({ enabled: true, provider: "mastra", agentId: "a1" });
+    memory.configure({ logIndexEnabled: true });
+    expect(memory.view()).toMatchObject({
+      enabled: true,
+      provider: "mastra",
+      logIndex: { enabled: true, status: "idle" },
+    });
+
+    // Enqueue feeds BOTH SQLite sync and long-term queue even if SQLite sync fails
+    sqliteFail = true;
+    memory.enqueue("m1");
+    expect(sqliteSyncCalls).toBe(1);
+    expect(memory.view().logIndex?.status).toBe("failed");
+    expect(memory.view().pending).toBe(1);
+    expect(memory.view().status).toBe("idle");
+
+    sqliteFail = false;
+    await memory.flush();
+    expect(memory.view().pending).toBe(0);
+
+    // Fresh note combines both Mastra observations AND SQLite index; non-fresh skips both
+    const freshNote = await memory.note([PERSONAL], "what do I prefer?", {
+      fresh: true,
+    });
+    expect(freshNote).toContain("Prefers terse logs");
+    expect(freshNote).toContain("[SQLite index for personal]");
+    expect(await memory.note([PERSONAL], "follow up", { fresh: false })).toBe(
+      "",
+    );
+
+    // Slash/secret query skips Mastra (preferenceText) while still returning SQLite index
+    const cmdNote = await memory.note([PERSONAL], "/compact", { fresh: true });
+    expect(cmdNote).not.toContain("Prefers terse logs");
+    expect(cmdNote).toContain("[SQLite index for personal]");
+
+    // inspect() supports explicit source selection for both backends
+    const ltInspect = await memory.inspect(PERSONAL, 1, "long_term");
+    expect(ltInspect.provider).toBe("mastra");
+    expect(ltInspect.text).toContain("Prefers terse logs");
+    const logInspect = await memory.inspect(PERSONAL, 1, "log_index");
+    expect(logInspect.provider).toBe("sqlite");
+    expect(logInspect.text).toBe("sqlite-inspect:personal:p1");
+
+    // Switching long-term provider to EverOS does NOT turn off SQLite logIndex
+    const switched = memory.configure({
+      provider: "everos",
+      apiKey: "demo-key",
+      enabled: false,
+    });
+    expect(switched.provider).toBe("everos");
+    expect(switched.enabled).toBe(false);
+    expect(switched.logIndex?.enabled).toBe(true);
+
+    // Toggling SQLite off preserves EverOS key and pending queue when EverOS is enabled
+    memory.configure({ enabled: true });
+    memory.enqueue("m2");
+    expect(memory.view().pending).toBe(1);
+    memory.configure({ logIndexEnabled: false });
+    expect(memory.view()).toMatchObject({
+      enabled: true,
+      provider: "everos",
+      hasKey: true,
+      pending: 1,
+      logIndex: { enabled: false, status: "idle" },
+    });
+  } finally {
+    memory.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
 
 it("trims long memory observations on newline boundaries and forwards user query in project_chat", async () => {
   const dir = mkdtempSync(join(tmpdir(), "memory-lines-"));
