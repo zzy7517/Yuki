@@ -1536,6 +1536,8 @@ export interface UpgradeResults {
 export interface RelayStatusView {
   configured: boolean;
   url: string | null;
+  /** True when the host is running its own built-in LAN relay server on demand. */
+  managedLocal?: boolean;
   status: "disabled" | "connecting" | "connected" | "reconnecting" | "error";
   relayHostId: string;
   relayEpoch: number;
@@ -1562,6 +1564,7 @@ export interface RelayArgs {
   status: Record<string, never>;
   devices: Record<string, never>;
   configure: { url: string | null; joinSecret?: string };
+  startLocal: Record<string, never>;
   createPairingCode: {
     mode?: import("@yuki/relay-contract").RelayRouteMode;
   };
@@ -1572,6 +1575,7 @@ export interface RelayResults {
   status: RelayStatusView;
   devices: { devices: RelayDeviceView[] };
   configure: RelayStatusView;
+  startLocal: RelayStatusView;
   createPairingCode: RelayPairingCodeView;
   revokeDevice: { revoked: boolean };
 }

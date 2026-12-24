@@ -1,0 +1,197 @@
+import { expect, open, test } from "nsh/test";
+import {
+  deriveRelayHostId,
+  encodePairingOffer,
+  exportKeyPair,
+  generateEd25519KeyPair,
+  generateX25519KeyPair,
+  type PairingOfferV2,
+} from "@yuki/relay-contract";
+import { createRelayProfileFromOffer } from "../src/services/relay-transport";
+
+const fixture = "./fixtures/connection-convergence.tsx";
+
+async function makeOffer(): Promise<PairingOfferV2> {
+  const xSer = await exportKeyPair(await generateX25519KeyPair());
+  const edSer = await exportKeyPair(await generateEd25519KeyPair());
+  return {
+    v: 2,
+    relayHostId: await deriveRelayHostId(xSer.publicKeyB64),
+    hostName: "studio",
+    hostX25519PubB64: xSer.publicKeyB64,
+    hostEd25519PubB64: edSer.publicKeyB64,
+    directOrigins: [],
+    pairNonce: "pair-nonce-mobile-scan",
+    expiresAt: Date.now() + 600_000,
+    relay: {
+      url: "wss://relay.example.com/yuki",
+      relayEpoch: 1,
+      inviteToken: "invite-mobile-scan",
+      inviteExpiresAt: Date.now() + 600_000,
+    },
+    mode: "relay-only",
+  };
+}
+
+test("desktop local-only mode hides remote host selection and offers only local retry on startup failure", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "macos",
+    storage: {
+      localFailure: "local",
+      localError: "The packaged Yuki host is missing.",
+    },
+  });
+
+  await app.waitFor("text:Yuki couldn't start the host");
+  expect(app.shows("text:Fix the issue and retry.")).toBe(true);
+  expect(app.shows("text:The packaged Yuki host is missing.")).toBe(true);
+  expect(app.shows("label:Retry")).toBe(true);
+  expect(app.shows("label:Change connection")).toBe(false);
+  expect(app.shows("text:Where should the host run?")).toBe(false);
+  expect(app.shows("label:Connect to an existing host")).toBe(false);
+  expect(app.shows("label:Host address")).toBe(false);
+  expect(app.shows("label:Host token")).toBe(false);
+
+  await app.press("label:Retry");
+  await app.waitFor("text:retries:1");
+  expect(app.shows("text:retries:1")).toBe(true);
+});
+
+test("desktop reconnecting banner hides Change host when host switching is disabled", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "macos",
+    storage: { view: "banner" },
+  });
+
+  await app.waitFor("text:/reconnecting/i");
+  expect(app.shows("label:Change host")).toBe(false);
+});
+
+test("desktop local-only mode never shows remote host options while starting", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "macos",
+  });
+
+  await app.waitFor("text:Starting Yuki on this computer");
+  expect(app.shows("text:Where should the host run?")).toBe(false);
+  expect(app.shows("label:Connect to an existing host")).toBe(false);
+  expect(app.shows("label:Host address")).toBe(false);
+  expect(app.shows("label:Host token")).toBe(false);
+});
+
+test("mobile phone opens directly to QR scan pairing without manual address or token fields", async () => {
+  const offer = await makeOffer();
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "ios",
+  });
+
+  await app.waitFor("label:Scan the code on your computer");
+  expect(app.shows("label:Paste pairing link")).toBe(true);
+  expect(app.shows("label:Host address")).toBe(false);
+  expect(app.shows("label:Host token")).toBe(false);
+
+  // Opening the paste-link fallback accepts only valid yuki://pair?v=2 offers, not raw IPs.
+  await app.press("label:Paste pairing link");
+  await app.waitFor("label:Pairing link");
+  expect(app.shows("label:Host token")).toBe(false);
+
+  await app.type("label:Pairing link", "192.168.1.50:8788");
+  await app.press("label:Connect");
+  await app.waitFor("text:That isn't a Yuki connect code.");
+  expect(app.shows("text:connected:none")).toBe(true);
+
+  await app.clear("label:Pairing link");
+  await app.type("label:Pairing link", encodePairingOffer(offer));
+  await app.press("label:Connect");
+  await app.waitFor("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/");
+  expect(app.shows("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/")).toBe(
+    true,
+  );
+});
+
+test("mobile tablet pairs via QR scan or pairing link without manual address or token fields", async () => {
+  const offer = await makeOffer();
+  const app = await open(fixture, {
+    width: 1024,
+    height: 768,
+    locale: "en-US",
+    platform: "android",
+  });
+
+  await app.waitFor("label:Scan the code on your computer");
+  expect(app.shows("label:Paste pairing link")).toBe(true);
+  expect(app.shows("label:Host address")).toBe(false);
+  expect(app.shows("label:Host token")).toBe(false);
+
+  await app.press("label:Paste pairing link");
+  await app.waitFor("label:Pairing link");
+  await app.type("label:Pairing link", encodePairingOffer(offer));
+  await app.press("label:Connect");
+  await app.waitFor("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/");
+  expect(app.shows("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/")).toBe(
+    true,
+  );
+});
+
+test("mobile lost connection returns to direct QR scan screen on Scan another host", async () => {
+  const initial = await createRelayProfileFromOffer(
+    await makeOffer(),
+    "Mobile Test",
+  );
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "ios",
+    storage: {
+      initial: JSON.stringify(initial),
+      paused: "1",
+    },
+  });
+
+  await app.waitFor("label:Scan another host");
+  expect(app.shows("label:Retry")).toBe(true);
+  await app.press("label:Scan another host");
+  await app.waitFor("label:Scan the code on your computer");
+  expect(app.shows("label:Host address")).toBe(false);
+  expect(app.shows("label:Host token")).toBe(false);
+});
+
+test("wide iPad diagnoses pre-failed relay connection and offers Retry, Scan, and Paste without manual host fields", async () => {
+  const initial = await createRelayProfileFromOffer(
+    await makeOffer(),
+    "Wide iPad",
+  );
+  const app = await open(fixture, {
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    platform: "ios",
+    storage: {
+      initial: JSON.stringify(initial),
+      preFailed: "1",
+    },
+    network: {
+      "https://relay.example.com/up": () => ({ error: "network unreachable" }),
+    },
+  });
+
+  await app.waitFor("text:Can't reach this host");
+  expect(app.shows("label:Retry")).toBe(true);
+  expect(app.shows("label:Scan the code on your computer")).toBe(true);
+  expect(app.shows("label:Paste pairing link")).toBe(true);
+  expect(app.shows("label:Host address")).toBe(false);
+  expect(app.shows("label:Host token")).toBe(false);
+});

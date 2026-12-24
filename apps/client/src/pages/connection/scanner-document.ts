@@ -1,4 +1,28 @@
-export function scannerDocument(source: string): string {
+export interface ScannerCopy {
+  title: string;
+  hint: string;
+  close: string;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+export function scannerDocument(
+  source: string,
+  copy: ScannerCopy = {
+    title: "Scan the code on your computer",
+    hint: "Settings → Remote access",
+    close: "Close",
+  },
+): string {
+  const title = escapeHtml(copy.title);
+  const hint = escapeHtml(copy.hint);
+  const close = escapeHtml(copy.close);
   return `<!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -29,9 +53,9 @@ button { position: fixed; top: max(12px, env(safe-area-inset-top)); left: 6px;
   font: inherit; min-height: 44px; padding: 0 10px; cursor: pointer }
 </style>
 <video autoplay muted playsinline aria-hidden="true"></video><div class="dim"></div><div class="frame"></div>
-<div class="instructions"><strong>Scan the code on your computer</strong>
-<small>Settings → Machines → Connect phone</small></div>
-<button type="button">Close</button>
+<div class="instructions"><strong>${title}</strong>
+<small>${hint}</small></div>
+<button type="button">${close}</button>
 <script>${source.replace(/<\/script/gi, "<\\/script")}</script>
 <script>
 const video = document.querySelector('video');

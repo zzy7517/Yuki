@@ -4,7 +4,13 @@
  * authenticates each device (pairing nonce or Ed25519 device signature), and attaches the
  * decrypted stream directly into Yuki's existing `PipeServer` / `Wire`.
  */
-import { hostname as osHostname, networkInterfaces } from "node:os";
+import {
+  hostname as osHostname,
+  networkInterfaces,
+  type NetworkInterfaceInfo,
+} from "node:os";
+import { join } from "node:path";
+import { startRelayServer, type RelayServer } from "@yuki/relay/src/server";
 import { WebSocket } from "ws";
 import {
   buildDeviceAuthMessage,
@@ -46,13 +52,17 @@ import {
 import { PairedDevices, type PairedDeviceRecord } from "./devices";
 
 export interface RelayConfig {
+  /** Phone-reachable URL advertised in status and pairing offers. */
   readonly url: string;
+  /** Optional internal dial URL (ws://127.0.0.1:<port>) for the built-in local relay. */
+  readonly connectUrl?: string;
   readonly joinSecret?: string;
 }
 
 export interface RelayStatusSnapshot {
   readonly configured: boolean;
   readonly url: string | null;
+  readonly managedLocal?: boolean;
   readonly status:
     | "disabled"
     | "connecting"
@@ -76,7 +86,89 @@ export interface RelayDeviceView {
 
 const SETTING_RELAY_URL = "relay.url";
 const SETTING_RELAY_JOIN_SECRET = "relay.joinSecret";
+const SETTING_RELAY_MODE = "relay.mode";
+const DEFAULT_LOCAL_RELAY_PORT = 8799;
+const LOCAL_RELAY_CONNECT_TIMEOUT_MS = 5_000;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+
+const VIRTUAL_IFACE_PREFIXES = [
+  "lo",
+  "utun",
+  "tun",
+  "tap",
+  "awdl",
+  "llw",
+  "bridge",
+  "docker",
+  "br-",
+  "veth",
+  "virbr",
+  "vmnet",
+  "vboxnet",
+  "tailscale",
+  "wg",
+  "zt",
+  "anpi",
+];
+
+function isPrivate172(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4 || parts[0] !== "172") return false;
+  const second = Number(parts[1]);
+  return Number.isInteger(second) && second >= 16 && second <= 31;
+}
+
+function scoreLanInterface(ifaceName: string, address: string): number {
+  const lower = ifaceName.toLowerCase();
+  let score = 0;
+  if (!VIRTUAL_IFACE_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    score += 100;
+  }
+  if (address.startsWith("192.168.")) score += 30;
+  else if (address.startsWith("10.")) score += 20;
+  else if (isPrivate172(address)) score += 10;
+  else score += 5;
+  if (
+    lower === "en0" ||
+    lower === "wlan0" ||
+    lower === "eth0" ||
+    lower === "wi-fi" ||
+    lower === "wifi"
+  ) {
+    score += 5;
+  }
+  return score;
+}
+
+/**
+ * Pick the best phone-reachable LAN IPv4 address for the built-in local relay.
+ * Prefers physical Wi-Fi/Ethernet RFC1918 interfaces over VPN/bridge/container interfaces.
+ */
+export function pickLanIpv4(
+  interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
+): string | undefined {
+  let best: { address: string; score: number } | undefined;
+  for (const [name, entries] of Object.entries(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (entry.family !== "IPv4" || entry.internal) continue;
+      if (entry.address.startsWith("169.254.")) continue;
+      const score = scoreLanInterface(name, entry.address);
+      if (best === undefined || score > best.score) {
+        best = { address: entry.address, score };
+      }
+    }
+  }
+  return best?.address;
+}
+
+function isAddrInUse(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "EADDRINUSE",
+  );
+}
 
 function normalizeRelayWsUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -150,11 +242,16 @@ export interface RelayBridgeOptions {
   readonly settings: Settings;
   readonly initialRelayUrl?: string;
   readonly initialJoinSecret?: string;
+  /** Override LAN IPv4 selection (used in deterministic tests). */
+  readonly pickLanIp?: () => string | undefined;
+  /** Preferred port for the on-demand built-in LAN relay (default 8799, fallback 0 on EADDRINUSE). */
+  readonly localRelayPort?: number;
   readonly warn: (message: string) => void;
 }
 
 export class RelayBridge {
   readonly #identity: HostRelayIdentity;
+  readonly #dataDir: string;
   readonly #pipe: PipeServer;
   readonly #wire: Wire;
   readonly #devices: PairedDevices;
@@ -162,6 +259,8 @@ export class RelayBridge {
   readonly #hostPort: number;
   readonly #hostHostname: string;
   readonly #allowDirectOrigins: boolean;
+  readonly #pickLanIp: () => string | undefined;
+  readonly #localRelayPort: number;
   readonly #warn: (message: string) => void;
 
   #config: RelayConfig | null = null;
@@ -180,6 +279,12 @@ export class RelayBridge {
   #reconnectAttempts = 0;
   #stopped = false;
   #connectedSince = 0;
+  #autoStartLocal = false;
+  #localRelay: RelayServer | null = null;
+  #localRelayStarting: Promise<RelayStatusSnapshot> | null = null;
+  #localRelayStopping: Promise<void> = Promise.resolve();
+  #localOpGeneration = 0;
+  readonly #connectedWaiters = new Set<() => void>();
 
   readonly #pendingControl = new Map<string, PendingControlRequest>();
   readonly #pairNonces = new Map<string, PendingPairNonce>();
@@ -191,6 +296,7 @@ export class RelayBridge {
     options: RelayBridgeOptions,
   ) {
     this.#identity = identity;
+    this.#dataDir = options.dataDir;
     this.#pipe = options.pipe;
     this.#wire = options.wire;
     this.#devices = options.devices;
@@ -198,26 +304,35 @@ export class RelayBridge {
     this.#hostPort = options.hostPort;
     this.#hostHostname = options.hostHostname ?? "127.0.0.1";
     this.#allowDirectOrigins = options.allowDirectOrigins === true;
+    this.#pickLanIp = options.pickLanIp ?? (() => pickLanIpv4());
+    this.#localRelayPort = options.localRelayPort ?? DEFAULT_LOCAL_RELAY_PORT;
     this.#warn = options.warn;
 
+    const rawSavedMode = options.settings.get(SETTING_RELAY_MODE);
+    const savedMode =
+      typeof rawSavedMode === "string" ? rawSavedMode : undefined;
     const rawSavedUrl = options.settings.get(SETTING_RELAY_URL);
     const savedUrl = typeof rawSavedUrl === "string" ? rawSavedUrl : undefined;
     const rawSavedSecret = options.settings.get(SETTING_RELAY_JOIN_SECRET);
     const savedSecret =
       typeof rawSavedSecret === "string" ? rawSavedSecret : undefined;
-    const initialUrl = options.initialRelayUrl ?? savedUrl;
-    if (initialUrl !== undefined && initialUrl.trim() !== "") {
-      try {
-        const joinSecret = options.initialJoinSecret ?? savedSecret;
-        this.#config = {
-          url: normalizeRelayWsUrl(initialUrl),
-          ...(joinSecret === undefined || joinSecret === ""
-            ? {}
-            : { joinSecret }),
-        };
-      } catch (error) {
-        this.#error = error instanceof Error ? error.message : String(error);
-        this.#status = "error";
+    if (options.initialRelayUrl === undefined && savedMode === "local") {
+      this.#autoStartLocal = true;
+    } else {
+      const initialUrl = options.initialRelayUrl ?? savedUrl;
+      if (initialUrl !== undefined && initialUrl.trim() !== "") {
+        try {
+          const joinSecret = options.initialJoinSecret ?? savedSecret;
+          this.#config = {
+            url: normalizeRelayWsUrl(initialUrl),
+            ...(joinSecret === undefined || joinSecret === ""
+              ? {}
+              : { joinSecret }),
+          };
+        } catch (error) {
+          this.#error = error instanceof Error ? error.message : String(error);
+          this.#status = "error";
+        }
       }
     }
   }
@@ -226,7 +341,13 @@ export class RelayBridge {
     const identity = await loadOrCreateHostRelayIdentity(options.dataDir);
     const bridge = new RelayBridge(identity, options);
     bridge.#registerWire();
-    if (bridge.#config !== null) {
+    if (bridge.#autoStartLocal) {
+      void bridge.startLocal().catch((error: unknown) => {
+        options.warn(
+          `[relay] built-in local relay could not auto-start: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    } else if (bridge.#config !== null) {
       bridge.#connectControl();
     }
     return bridge;
@@ -240,6 +361,7 @@ export class RelayBridge {
     return {
       configured: this.#config !== null,
       url: this.#config?.url ?? null,
+      ...(this.#localRelay !== null ? { managedLocal: true } : {}),
       status: this.#status,
       relayHostId: this.#identity.relayHostId,
       relayEpoch: this.#relayEpoch,
@@ -269,12 +391,18 @@ export class RelayBridge {
   ): RelayStatusSnapshot {
     const previousUrl = this.#config?.url ?? null;
     const previousSecret = this.#config?.joinSecret;
+    const wasLocal = this.#localRelay !== null;
+    this.#localOpGeneration++;
     this.#disconnectControl();
+    if (wasLocal) {
+      void this.#stopLocalRelay();
+    }
     if (url === null || url.trim() === "") {
       for (const leg of [...this.#activeLegs.values()]) {
         leg.close(RelayCloseCode.PeerGone, "relay_reconfigured");
       }
       this.#activeLegs.clear();
+      this.#settings.set(SETTING_RELAY_MODE, null);
       this.#settings.set(SETTING_RELAY_URL, null);
       this.#settings.set(SETTING_RELAY_JOIN_SECRET, null);
       this.#config = null;
@@ -284,12 +412,13 @@ export class RelayBridge {
       return this.status();
     }
     const normalized = normalizeRelayWsUrl(url);
-    if (previousUrl !== null && previousUrl !== normalized) {
+    if (wasLocal || (previousUrl !== null && previousUrl !== normalized)) {
       for (const leg of [...this.#activeLegs.values()]) {
         leg.close(RelayCloseCode.PeerGone, "relay_reconfigured");
       }
       this.#activeLegs.clear();
     }
+    this.#settings.set(SETTING_RELAY_MODE, "external");
     this.#settings.set(SETTING_RELAY_URL, normalized);
     let nextSecret: string | undefined;
     if (joinSecret === undefined) {
@@ -298,7 +427,7 @@ export class RelayBridge {
         typeof rawSavedSecret === "string" && rawSavedSecret !== ""
           ? rawSavedSecret
           : undefined;
-      nextSecret = previousSecret ?? savedSecret;
+      nextSecret = wasLocal ? savedSecret : (previousSecret ?? savedSecret);
     } else if (joinSecret === null || joinSecret === "") {
       this.#settings.set(SETTING_RELAY_JOIN_SECRET, null);
       nextSecret = undefined;
@@ -315,6 +444,180 @@ export class RelayBridge {
     this.#error = null;
     this.#connectControl();
     return this.status();
+  }
+
+  /**
+   * Start an in-process zero-trust LAN Relay on demand (bound to 0.0.0.0), connect this host
+   * over loopback with an ephemeral join secret, and wait until the control session is ready.
+   */
+  async startLocal(): Promise<RelayStatusSnapshot> {
+    if (this.#stopped) {
+      throw new Refusal("relay_stopped", "Relay bridge is stopped.");
+    }
+    if (this.#localRelay !== null && this.#status === "connected") {
+      this.#refreshLocalAdvertiseUrl();
+      return this.status();
+    }
+    if (this.#localRelayStarting !== null) {
+      return await this.#localRelayStarting;
+    }
+    const work = this.#startLocalInner().finally(() => {
+      if (this.#localRelayStarting === work) {
+        this.#localRelayStarting = null;
+      }
+    });
+    this.#localRelayStarting = work;
+    return await work;
+  }
+
+  async #startLocalInner(): Promise<RelayStatusSnapshot> {
+    const opGen = ++this.#localOpGeneration;
+    await this.#localRelayStopping;
+    if (this.#stopped || opGen !== this.#localOpGeneration) {
+      return this.status();
+    }
+
+    const lanIp = this.#pickLanIp();
+    if (lanIp === undefined) {
+      throw new Refusal(
+        "no_lan_network",
+        "No LAN IP address found. Join a Wi-Fi or Ethernet LAN, or configure a custom Relay address.",
+      );
+    }
+
+    // Close any previous external relay session before launching the built-in LAN server.
+    this.#disconnectControl();
+    for (const leg of [...this.#activeLegs.values()]) {
+      leg.close(RelayCloseCode.PeerGone, "relay_reconfigured");
+    }
+    this.#activeLegs.clear();
+
+    // Lock the built-in relay with an ephemeral secret so only this host process can register.
+    const joinSecret = randomTokenB64Url(24);
+    const dbPath = join(this.#dataDir, "relay.sqlite");
+    const server = await this.#bindLocalRelay(dbPath, joinSecret);
+
+    if (this.#stopped || opGen !== this.#localOpGeneration) {
+      await server.stop().catch(() => undefined);
+      return this.status();
+    }
+
+    const advertiseUrl = `ws://${lanIp}:${server.port}`;
+    this.#localRelay = server;
+    this.#settings.set(SETTING_RELAY_MODE, "local");
+    this.#settings.set(SETTING_RELAY_URL, null);
+    this.#settings.set(SETTING_RELAY_JOIN_SECRET, null);
+    this.#config = {
+      url: advertiseUrl,
+      connectUrl: server.wsUrl,
+      joinSecret,
+    };
+    this.#controlResumeSecret = undefined;
+    this.#reconnectAttempts = 0;
+    this.#error = null;
+    this.#connectControl();
+
+    try {
+      await this.#waitForConnected(opGen, LOCAL_RELAY_CONNECT_TIMEOUT_MS);
+    } catch (error) {
+      if (opGen === this.#localOpGeneration && this.#localRelay === server) {
+        this.#disconnectControl();
+        this.#localRelay = null;
+        this.#config = null;
+        this.#status = "error";
+        this.#error =
+          error instanceof Error
+            ? error.message
+            : "Built-in local relay did not become ready";
+        this.#push();
+        await server.stop().catch(() => undefined);
+      }
+      throw new Refusal(
+        "local_relay_failed",
+        error instanceof Error
+          ? error.message
+          : "Built-in local relay did not become ready",
+      );
+    }
+
+    return this.status();
+  }
+
+  async #bindLocalRelay(
+    dbPath: string,
+    joinSecret: string,
+  ): Promise<RelayServer> {
+    const startOn = (port: number) =>
+      startRelayServer({
+        port,
+        hostname: "0.0.0.0",
+        dbPath,
+        joinSecret,
+        warn: this.#warn,
+      });
+    try {
+      return await startOn(this.#localRelayPort);
+    } catch (error) {
+      if (this.#localRelayPort !== 0 && isAddrInUse(error)) {
+        return await startOn(0);
+      }
+      throw error;
+    }
+  }
+
+  #waitForConnected(opGen: number, timeoutMs: number): Promise<void> {
+    if (this.#status === "connected") return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.#connectedWaiters.delete(onConnected);
+      };
+      const onConnected = () => {
+        done();
+        if (this.#stopped || opGen !== this.#localOpGeneration) {
+          reject(new Error("Built-in local relay start was cancelled."));
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        this.#connectedWaiters.delete(onConnected);
+        reject(new Error("Built-in local relay did not connect in time."));
+      }, timeoutMs);
+      timer.unref();
+      this.#connectedWaiters.add(onConnected);
+    });
+  }
+
+  #refreshLocalAdvertiseUrl(): string {
+    if (this.#localRelay === null || this.#config === null) {
+      return this.#config?.url ?? "";
+    }
+    const lanIp = this.#pickLanIp();
+    if (lanIp === undefined) return this.#config.url;
+    const nextUrl = `ws://${lanIp}:${this.#localRelay.port}`;
+    if (nextUrl !== this.#config.url) {
+      this.#config = { ...this.#config, url: nextUrl };
+      this.#push();
+    }
+    return nextUrl;
+  }
+
+  #stopLocalRelay(): Promise<void> {
+    const running = this.#localRelay;
+    this.#localRelay = null;
+    if (running === null) return this.#localRelayStopping;
+    const stopWork = this.#localRelayStopping
+      .then(() =>
+        running.stop().catch((error: unknown) => {
+          this.#warn(
+            `[relay] could not stop built-in local relay: ${String(error)}`,
+          );
+        }),
+      )
+      .catch(() => undefined);
+    this.#localRelayStopping = stopWork;
+    return stopWork;
   }
 
   async createPairingCode(options?: {
@@ -360,6 +663,7 @@ export class RelayBridge {
     this.#sweepExpiredNonces();
     this.#pairNonces.set(pairNonce, { nonce: pairNonce, expiresAt });
 
+    const advertisedUrl = this.#refreshLocalAdvertiseUrl() || this.#config.url;
     const mode: RelayRouteMode = options?.mode ?? "relay-only";
     const offer: PairingOfferV2 = {
       v: 2,
@@ -375,7 +679,7 @@ export class RelayBridge {
       pairNonce,
       expiresAt,
       relay: {
-        url: this.#config.url,
+        url: advertisedUrl,
         relayEpoch: this.#relayEpoch,
         inviteToken,
         inviteExpiresAt: expiresAt,
@@ -414,6 +718,7 @@ export class RelayBridge {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#localOpGeneration++;
     this.#unregisterWire?.();
     this.#unregisterWire = undefined;
     this.#disconnectControl();
@@ -421,6 +726,7 @@ export class RelayBridge {
       leg.close(RelayCloseCode.PeerGone, "host_stopping");
     }
     this.#activeLegs.clear();
+    await this.#stopLocalRelay();
   }
 
   // ----------------------------------------------------------------- Wire registration
@@ -453,6 +759,12 @@ export class RelayBridge {
           args.nullableString("url") ?? null,
           args.nullableString("joinSecret"),
         ),
+      ),
+      op(
+        this.#wire,
+        "relay",
+        "startLocal",
+        async () => await this.startLocal(),
       ),
       op(
         this.#wire,
@@ -498,7 +810,8 @@ export class RelayBridge {
     this.#push();
 
     const config = this.#config;
-    const ws = new WebSocket(`${config.url}/v1/host/control`);
+    const dialUrl = config.connectUrl ?? config.url;
+    const ws = new WebSocket(`${dialUrl}/v1/host/control`);
     this.#controlWs = ws;
 
     ws.once("open", () => {
@@ -593,6 +906,7 @@ export class RelayBridge {
         }, 60_000);
         this.#stableTimer.unref();
         this.#push();
+        for (const notify of [...this.#connectedWaiters]) notify();
         return;
       }
 
@@ -789,8 +1103,9 @@ export class RelayBridge {
       return;
     }
 
+    const dialUrl = config.connectUrl ?? config.url;
     const dataWs = new WebSocket(
-      `${config.url}/v1/host/data/${encodeURIComponent(open.connId)}`,
+      `${dialUrl}/v1/host/data/${encodeURIComponent(open.connId)}`,
       {
         headers: {
           "x-yuki-conn-ticket": open.connTicket,

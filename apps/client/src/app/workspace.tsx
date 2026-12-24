@@ -136,7 +136,7 @@ export function Workspace(props: {
   chatRail: boolean;
   onChatRail: (on: boolean) => void;
   onFonts: (fonts: { interface: string; mono: string }) => void;
-  onConnect: () => void;
+  onConnect?: () => void;
 }) {
   const host = useHost();
   const features = useFeatures();

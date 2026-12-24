@@ -11,6 +11,7 @@ export const connectionMessages = {
     "Fix it and retry, or connect to an existing host.",
     "修复后重试，或连接已有主机。",
   ],
+  connectLocalRetryHint: ["Fix the issue and retry.", "修复问题后重试。"],
   connectDownloadOffline: [
     "Can't reach the download server",
     "无法连接下载服务器",
@@ -32,6 +33,19 @@ export const connectionMessages = {
   connectScannerUnavailable: [
     "This device can't scan. Paste the connect link or fill in the form.",
     "此设备无法扫码。请粘贴连接链接，或填写表单。",
+  ],
+  connectScannerUnavailableLink: [
+    "This device can't scan. Paste the pairing link from your computer.",
+    "此设备无法扫码，请粘贴电脑上的配对链接。",
+  ],
+  connectScannerPathHint: ["Settings → Remote access", "设置 → 手机远程连接"],
+  connectPastePairingLink: ["Paste pairing link", "粘贴配对链接"],
+  connectPairingLink: ["Pairing link", "配对链接"],
+  connectPairingLinkPlaceholder: ["yuki://pair?v=2...", "yuki://pair?v=2..."],
+  connectScanAnotherHost: ["Scan another host", "重新扫码配对"],
+  connectStartingLocalHost: [
+    "Starting Yuki on this computer",
+    "正在本机启动 Yuki 服务",
   ],
   connectTokenWrongSentence: ["The token is wrong.", "令牌不正确。"],
   connectTokenWrong: ["The token is wrong", "令牌不正确"],

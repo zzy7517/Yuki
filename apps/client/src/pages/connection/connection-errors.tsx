@@ -50,8 +50,10 @@ function lastSeen(address?: HostAddress, lastOnline?: number | null) {
 
 interface RetryProps {
   address?: HostAddress;
+  allowChange?: boolean;
+  changeLabel?: string;
   onRetry: () => void;
-  onChange: () => void;
+  onChange?: () => void;
 }
 
 export function ConnectionError(
@@ -66,6 +68,8 @@ export function ConnectionError(
 ) {
   const c = colors();
   const lost = () => props.tablet && props.problem === "lost";
+  const showChange = () =>
+    props.allowChange !== false && Boolean(props.onChange);
   return (
     <View
       style={{
@@ -131,22 +135,26 @@ export function ConnectionError(
                 style={{ paddingHorizontal: space[12] }}
                 onPress={props.onRetry}
               />
-              <Button
-                label={uiText("changeConnection")}
-                size={control.sm}
-                style={{ paddingHorizontal: space[12] }}
-                onPress={props.onChange}
-              />
+              <If when={showChange()}>
+                <Button
+                  label={props.changeLabel ?? uiText("changeConnection")}
+                  size={control.sm}
+                  style={{ paddingHorizontal: space[12] }}
+                  onPress={props.onChange!}
+                />
+              </If>
             </>
           }
         >
-          <Button
-            label={uiText("useAnotherHost")}
-            size={control.touch}
-            labelVariant="body"
-            style={{ paddingHorizontal: space[24] }}
-            onPress={props.onChange}
-          />
+          <If when={showChange()}>
+            <Button
+              label={props.changeLabel ?? uiText("useAnotherHost")}
+              size={control.touch}
+              labelVariant="body"
+              style={{ paddingHorizontal: space[24] }}
+              onPress={props.onChange!}
+            />
+          </If>
           <Button
             label={uiText("retry")}
             tone="primary"
@@ -199,12 +207,14 @@ export function LostPhoneConnection(
           labelVariant="body"
           onPress={props.onRetry}
         />
-        <Button
-          label={uiText("useAnotherHost")}
-          size={control.touch}
-          labelVariant="body"
-          onPress={props.onChange}
-        />
+        <If when={props.onChange}>
+          <Button
+            label={props.changeLabel ?? uiText("useAnotherHost")}
+            size={control.touch}
+            labelVariant="body"
+            onPress={props.onChange!}
+          />
+        </If>
       </View>
     </View>
   );

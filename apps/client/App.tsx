@@ -1,4 +1,5 @@
 import type { Layout } from "./src/components";
+import type { ConnectionFailure } from "./src/pages/connection/diagnostics";
 import type { HostAddress } from "./src/services/host";
 import { parsePairingOffer } from "@yuki/relay-contract";
 import {
@@ -60,11 +61,13 @@ import {
 } from "./src/pages/chat/composer-draft";
 import { Connection, WorkspaceSkeleton } from "./src/pages/connection";
 import { SshPromptDialog } from "./src/pages/settings/ssh/ssh-prompt-dialog";
+import { startLocalHost } from "./src/pages/connection/local-host";
 import {
-  canStartHost,
-  isDesktopPlatform,
-  startLocalHost,
-} from "./src/pages/connection/local-host";
+  connectionMode,
+  localFailureKind,
+  shouldShowLoadingSkeleton,
+} from "./src/pages/connection/mode";
+import { isFlatpak } from "./src/services/flatpak";
 import {
   requestedTemplate,
   takeTemplateFromPage,
@@ -82,6 +85,7 @@ import { createHost, defaultAddress, Host } from "./src/services/host";
 import { shouldPersistHostAddress } from "./src/services/host-storage-key";
 import { createRelayProfileFromOffer } from "./src/services/relay-transport";
 import { createPictureMode, PictureModes } from "./src/services/picture-mode";
+import { problemText } from "./src/services/problem-text";
 import {
   createNotificationPreferences,
   NotificationPreferences,
@@ -129,71 +133,130 @@ function App() {
       : windowSize().width < 1200
         ? "tablet"
         : "desktop";
+  const mode = connectionMode({ os: platform.os, flatpak: isFlatpak });
+  const localOnlyDesktop = mode === "desktop-local";
+  const allowHostChange = mode === "remote";
   const openedOffer =
-    platform.os === "web"
+    platform.os === "web" || localOnlyDesktop
       ? undefined
       : parsePairingOffer(UrlScheme.url() ?? "");
-  const forcedConnect = signal(Boolean(openedOffer));
+  const forcedConnect = signal(false);
   requestedTemplate.set(takeTemplateFromPage());
   const userConnecting = signal(false);
   const openingWeb = signal(false);
-  const loadingWebWorkspace = () => {
-    const page = UrlScheme.url();
-    return (
-      platform.os === "web" &&
-      !!page &&
-      !forcedConnect() &&
-      !userConnecting() &&
-      !host.address()?.relay &&
-      host.address()?.origin === new URL(page).origin &&
-      host.failures() === 0 &&
-      !host.hasConnected()
-    );
-  };
-  // The workspace's skeleton, once it appeared, stays its least time before the workspace.
-  const workspaceSettled = settled(() => !loadingWebWorkspace());
   const startingLocal = signal(false);
-  const offeredAddress = signal<HostAddress | undefined>(undefined);
-  if (openedOffer) {
-    void createRelayProfileFromOffer(openedOffer)
-      .then((address) => offeredAddress.set(address))
-      .catch(() => {});
+  const resolvingOffer = signal(false);
+  const localStartFailure = signal<ConnectionFailure | undefined>(undefined);
+  const localStartError = signal("");
+  const offerError = signal("");
+  const loadingWorkspace = () =>
+    shouldShowLoadingSkeleton({
+      mode,
+      os: platform.os,
+      pageUrl: UrlScheme.url(),
+      forcedConnect: forcedConnect(),
+      userConnecting: userConnecting(),
+      startingLocal: startingLocal(),
+      resolvingOffer: resolvingOffer(),
+      hasLocalStartFailure: Boolean(localStartFailure()),
+      hasAddress: Boolean(host.address()),
+      isRelay: Boolean(host.address()?.relay),
+      addressOrigin: host.address()?.origin,
+      failures: host.failures(),
+      hasConnected: host.hasConnected(),
+    });
+  // The workspace's skeleton, once it appeared, stays its least time before the workspace.
+  const workspaceSettled = settled(() => !loadingWorkspace());
+  let localBootGeneration = 0;
+  let offerGeneration = 0;
+
+  function bootLocalHost() {
+    const revision = ++localBootGeneration;
+    host.start(null);
+    localStartFailure.set(undefined);
+    localStartError.set("");
+    startingLocal.set(true);
+    void (async () => {
+      let storedLocal: HostAddress | undefined;
+      try {
+        const raw = await readStored(connectKey).catch(() => null);
+        if (raw) {
+          const parsed = JSON.parse(raw) as HostAddress;
+          if (parsed.local) {
+            storedLocal = parsed;
+            host.watchUpgrade(parsed);
+          }
+        }
+      } catch {
+        // Corrupted local storage entry must never block launching the bundled host.
+      }
+      try {
+        const resumed = await startLocalHost();
+        if (revision !== localBootGeneration) return;
+        if (!host.address() && !forcedConnect()) {
+          host.start({ ...resumed, local: true });
+        }
+      } catch (cause) {
+        if (revision !== localBootGeneration) return;
+        if (storedLocal && host.upgrade()?.state === "running") {
+          host.start(storedLocal);
+        } else {
+          host.watchUpgrade(null);
+          localStartError.set(problemText(cause));
+          localStartFailure.set(localFailureKind(cause));
+        }
+      } finally {
+        if (revision === localBootGeneration) startingLocal.set(false);
+      }
+    })();
   }
+
+  function applyPairingOffer(
+    offer: NonNullable<ReturnType<typeof parsePairingOffer>>,
+  ) {
+    const revision = ++offerGeneration;
+    userConnecting.set(false);
+    resolvingOffer.set(true);
+    offerError.set("");
+    void createRelayProfileFromOffer(offer)
+      .then((address) => {
+        if (revision !== offerGeneration) return;
+        resolvingOffer.set(false);
+        connectInApp(address);
+      })
+      .catch(() => {
+        if (revision !== offerGeneration) return;
+        resolvingOffer.set(false);
+        if (!host.everConnected()) {
+          offerError.set(uiText("connectInvalidCode"));
+          forcedConnect.set(true);
+        }
+      });
+  }
+
   const applicationVersion = appInfo().version ?? undefined;
-  cleanup(() => host.start(null));
-  if (initial) host.start(initial);
-  if (!initial)
+  cleanup(() => {
+    localBootGeneration++;
+    offerGeneration++;
+    host.start(null);
+  });
+  if (initial) {
+    host.start(initial);
+  } else if (localOnlyDesktop) {
+    bootLocalHost();
+  } else if (openedOffer) {
+    applyPairingOffer(openedOffer);
+  } else {
     void readStored(connectKey)
-      .then(async (stored) => {
+      .then((stored) => {
         if (!stored || host.address() || forcedConnect()) return;
         const address = JSON.parse(stored) as HostAddress;
         if (!address.local) {
           host.start(address);
-          return;
-        }
-        if (!canStartHost) {
-          forcedConnect.set(true);
-          return;
-        }
-        startingLocal.set(true);
-        host.watchUpgrade(address);
-        try {
-          const resumed = await startLocalHost();
-          if (!host.address() && !forcedConnect())
-            host.start({ ...resumed, local: true });
-        } catch {
-          if (!host.address() && !forcedConnect()) {
-            if (host.upgrade()?.state === "running") host.start(address);
-            else {
-              host.watchUpgrade(null);
-              forcedConnect.set(true);
-            }
-          }
-        } finally {
-          startingLocal.set(false);
         }
       })
       .catch(() => {});
+  }
   function connect(address: HostAddress) {
     if (openingWeb()) return;
     userConnecting.set(true);
@@ -210,7 +273,9 @@ function App() {
   }
 
   function connectInApp(address: HostAddress) {
-    offeredAddress.set(undefined);
+    offerError.set("");
+    localStartFailure.set(undefined);
+    localStartError.set("");
     forcedConnect.set(false);
     host.start(address);
   }
@@ -247,12 +312,9 @@ function App() {
           requestedTemplate.set(template);
           return;
         }
-        const offer = parsePairingOffer(url);
+        const offer = localOnlyDesktop ? undefined : parsePairingOffer(url);
         if (!offer) return;
-        forcedConnect.set(true);
-        void createRelayProfileFromOffer(offer)
-          .then((address) => offeredAddress.set(address))
-          .catch(() => {});
+        applyPairingOffer(offer);
       }),
     );
   // One look for an update, a minute after the host said hello, each run of the app: when there
@@ -360,16 +422,23 @@ function App() {
                                 </If>
                                 <If
                                   when={
-                                    loadingWebWorkspace() || !workspaceSettled()
+                                    loadingWorkspace() || !workspaceSettled()
                                   }
                                   else={
                                     <Connection
-                                      initial={
-                                        offeredAddress() ?? host.address()
-                                      }
+                                      initial={host.address()}
                                       layout={layout()}
+                                      mode={mode}
                                       resuming={startingLocal()}
                                       openingWeb={openingWeb()}
+                                      localFailure={localStartFailure()}
+                                      localError={localStartError()}
+                                      offerError={offerError()}
+                                      onRetryLocal={
+                                        localOnlyDesktop
+                                          ? bootLocalHost
+                                          : undefined
+                                      }
                                       onConnect={connect}
                                     />
                                   }
@@ -392,10 +461,14 @@ function App() {
                               chatRail={chatRail()}
                               onChatRail={changeChatRail}
                               onFonts={changeFonts}
-                              onConnect={() => {
-                                forcedConnect.set(true);
-                                host.start(null);
-                              }}
+                              onConnect={
+                                allowHostChange
+                                  ? () => {
+                                      forcedConnect.set(true);
+                                      host.start(null);
+                                    }
+                                  : undefined
+                              }
                             />
                           </If>
                           {/* Over whatever is open: the word ssh is waiting for, while an SSH

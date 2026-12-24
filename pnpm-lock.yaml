@@ -292,6 +292,9 @@ importers:
       '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
+      '@yuki/relay':
+        specifier: '*'
+        version: link:../relay
       '@yuki/relay-contract':
         specifier: '*'
         version: link:../../packages/relay-contract
@@ -317,9 +320,6 @@ importers:
       '@types/ws':
         specifier: ^8.18.0
         version: 8.18.2
-      '@yuki/relay':
-        specifier: '*'
-        version: link:../relay
 
   apps/relay:
     dependencies:
