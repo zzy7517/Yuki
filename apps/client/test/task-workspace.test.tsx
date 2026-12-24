@@ -788,10 +788,10 @@ test("cached diff and read-only file update on screen when disk changes", async 
   await app.waitFor("text:diff version 1");
   await app.press("id:workspace-back");
   await app.waitFor("label:src/login.ts");
-  // Reopening shows the cached diff first, then replaces it in place with version 2.
-  const reopenDiff = app.press("label:src/login.ts");
+  // Reopening shows the cached diff first, then replaces it in place when version 2 lands.
+  await app.press("label:src/login.ts");
   await app.waitFor("text:diff version 1");
-  await reopenDiff;
+  await app.press("label:Release change");
   await app.waitFor("text:diff version 2");
   expect(app.texts()).not.toContain("diff version 1");
 
@@ -803,9 +803,9 @@ test("cached diff and read-only file update on screen when disk changes", async 
   await app.waitFor("text:readonly version 1");
   await app.press("id:workspace-back");
   await app.waitFor("label:src/util.ts");
-  const reopenFile = app.press("label:src/util.ts");
+  await app.press("label:src/util.ts");
   await app.waitFor("text:readonly version 1");
-  await reopenFile;
+  await app.press("label:Release change");
   await app.waitFor("text:readonly version 2");
   expect(app.texts()).not.toContain("readonly version 1");
 });
@@ -820,10 +820,11 @@ test("typing in a cached editable file is never overwritten by a later disk resp
   expect(app.value("label:File contents")).toBe("editable version 1");
   await app.press("id:workspace-back");
   await app.waitFor("label:src/editable.ts");
-  // Reopening paints cached version 1 immediately; type before version 2 arrives (150ms).
+  // Reopening paints cached version 1 immediately; type before version 2 arrives.
   await app.press("label:src/editable.ts");
   await app.waitFor("label:File contents");
   await app.type("label:File contents", "user edit");
+  await app.press("label:Release change");
   await app.waitFor("label:Compare with disk");
   // The user's typed text is kept, never clobbered by version 2 (it went in at the caret, the
   // top of the file).

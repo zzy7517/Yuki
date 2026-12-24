@@ -9,10 +9,12 @@
 import {
   createBrowserNodeRunner,
   toBrowserProtocolError,
+  type BrowserDoctorReport,
   type BrowserEngine,
   type BrowserEngineOptions,
   type EngineEvent,
   type ManagedLaunchOptions,
+  type ProbeEnvironmentOptions,
 } from "@yuki/browser-engine";
 import {
   BROWSER_MAX_FRAME_BYTES,
@@ -63,6 +65,15 @@ export interface BrowserHostCompanionOptions {
   readonly createLocalEngine?: (
     input: LocalHostEngineFactoryInput,
   ) => BrowserEngine;
+  /** Optional environment probe override for deterministic tests. */
+  readonly probeEnvironment?: (
+    options?: ProbeEnvironmentOptions,
+  ) => Promise<BrowserDoctorReport>;
+  /** Optional attach-port probe override for deterministic tests. */
+  readonly probeAttach?: (
+    port: number,
+    timeoutMs: number,
+  ) => Promise<{ readonly wsUrl: string; readonly browserVersion?: string }>;
 }
 
 export interface BrowserHostCompanion {
@@ -245,6 +256,12 @@ export function createBrowserHostCompanion(
               },
             }),
         }
+      : {}),
+    ...(options.probeEnvironment !== undefined
+      ? { probeEnvironment: options.probeEnvironment }
+      : {}),
+    ...(options.probeAttach !== undefined
+      ? { probeAttach: options.probeAttach }
       : {}),
   });
 

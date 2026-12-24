@@ -19,6 +19,7 @@ import { describe, expect, it } from "vitest";
 import { FolderHashes } from "../src/skills/files";
 import { identityOf } from "../src/skills/frontmatter";
 import { ensurePlaced, SKILL_ROOTS } from "../src/skills/place";
+import { until } from "./client";
 import {
   agent,
   file,
@@ -982,7 +983,10 @@ describe("what the library shows", () => {
       });
       client.frames();
       await add(w, "one");
-      await tick();
+      await until(
+        () => client.pushed()?.target === "skills",
+        "skills state push after add",
+      );
       expect(client.pushed()).toMatchObject({
         type: "state",
         target: "skills",
@@ -1019,7 +1023,12 @@ describe("what the library shows", () => {
         detail: "nothing is placed there",
       });
       // A moment later it is back, and the page is told.
-      await tick();
+      await until(
+        () =>
+          at(now(w, skill), "user:claude")?.state === "linked" &&
+          shown()?.state === "linked",
+        "healed skill placement to be linked and pushed",
+      );
       expect(at(now(w, skill), "user:claude")).toMatchObject({
         state: "linked",
       });
@@ -1116,7 +1125,12 @@ describe("the library after a restart", () => {
       // Its runtime changed: the skill is now placed where that runtime reads.
       ada.runtime = "codex";
       w.skills.agentChanged("ada");
-      await tick();
+      await until(
+        () =>
+          at(now(w, skill), "user:codex")?.state === "linked" &&
+          !existsSync(join(w.root("claude"), "docx")),
+        "skill to move from claude to codex",
+      );
       expect(at(now(w, skill), "user:codex")).toMatchObject({
         state: "linked",
       });
@@ -1124,20 +1138,34 @@ describe("the library after a restart", () => {
       // It went to another machine: nothing is placed for it there from here.
       ada.machineId = "some-ssh-host";
       w.skills.agentChanged("ada");
-      await tick();
+      await until(
+        () =>
+          now(w, skill).placements.length === 0 &&
+          !existsSync(join(w.root("codex"), "docx")),
+        "skill placement to be removed when agent moves to another machine",
+      );
       expect(now(w, skill).placements).toEqual([]);
       expect(existsSync(join(w.root("codex"), "docx"))).toBe(false);
       // Back, and placed again.
       ada.machineId = null;
       w.skills.agentChanged("ada");
-      await tick();
+      await until(
+        () => at(now(w, skill), "user:codex")?.state === "linked",
+        "skill to be placed again when agent returns",
+      );
       expect(at(now(w, skill), "user:codex")).toMatchObject({
         state: "linked",
       });
       // Deleted: it is not ticked any more, and what was placed for it goes.
       w.agents.splice(w.agents.indexOf(ada), 1);
       w.skills.agentChanged("ada");
-      await tick();
+      await until(
+        () =>
+          now(w, skill).agents.length === 0 &&
+          now(w, skill).placements.length === 0 &&
+          !existsSync(join(w.root("codex"), "docx")),
+        "skill to untick and clean up after agent deletion",
+      );
       expect(now(w, skill)).toMatchObject({ agents: [], placements: [] });
       expect(existsSync(join(w.root("codex"), "docx"))).toBe(false);
       expect(w.backups()).toEqual([]);

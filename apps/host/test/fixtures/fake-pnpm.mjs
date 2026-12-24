@@ -165,10 +165,25 @@ if (args[0] === "run" && args[1] === "serve") {
     for (const name of ["SIGINT", "SIGTERM", "SIGHUP"])
       process.on(name, () => host.kill(name));
   if (named("die-after-ready")) {
-    setTimeout(() => {
-      rmSync(join(lab, "die-after-ready"));
-      host.kill("SIGKILL");
-    }, 2_000).unref();
+    const statusFile = join(dataDir, "upgrade-status.json");
+    const waitVerifying = setInterval(() => {
+      if (host.exitCode !== null || host.signalCode !== null) {
+        clearInterval(waitVerifying);
+        return;
+      }
+      try {
+        const current = JSON.parse(readFileSync(statusFile, "utf8"));
+        if (current?.phase !== "verifying") return;
+      } catch {
+        return;
+      }
+      clearInterval(waitVerifying);
+      setTimeout(() => {
+        rmSync(join(lab, "die-after-ready"), { force: true });
+        host.kill("SIGKILL");
+      }, 250).unref();
+    }, 50);
+    waitVerifying.unref();
   }
   host.once("exit", (code, signal) =>
     process.exit(code ?? (signal === null ? 1 : 128)),

@@ -593,6 +593,36 @@ function ready(started, ms) {
   });
 }
 
+/**
+ * After `/up` stops answering, distinguish a host that exited (closing its socket before the
+ * launcher's `exit` event arrives) from one that is still running but stopped answering `/up`.
+ */
+async function hostEndedAfterProbeFailure(started, pid, graceMs = 250) {
+  const gone = () =>
+    child === undefined ||
+    started.exitCode !== null ||
+    started.signalCode !== null ||
+    (pid !== undefined && !alive(pid));
+  if (gone()) return true;
+  return await new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (ended) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      started.off("exit", onExit);
+      resolvePromise(ended);
+    };
+    const onExit = () => finish(true);
+    started.once("exit", onExit);
+    const poll = setInterval(() => {
+      if (gone()) finish(true);
+    }, 20);
+    const timer = setTimeout(() => finish(gone()), graceMs);
+  });
+}
+
 /** Whether the host under way goes on answering `/up` for the hold, as the commit asked for. */
 async function verifies(commit) {
   if (told === undefined) return "it never said it was ready";
@@ -600,8 +630,15 @@ async function verifies(commit) {
     return `it says it runs ${short(told.commit)} and not ${short(commit)}`;
   const until = Date.now() + TIME.holdMs;
   for (;;) {
-    if (child === undefined) return "it ended as it was checked";
-    if (!(await up(told.port))) return "it stopped answering /up";
+    const started = child;
+    const pid = hostPid;
+    if (started === undefined || (pid !== undefined && !alive(pid)))
+      return "it ended as it was checked";
+    if (!(await up(told.port))) {
+      return (await hostEndedAfterProbeFailure(started, pid))
+        ? "it ended as it was checked"
+        : "it stopped answering /up";
+    }
     if (Date.now() >= until) return undefined;
     await new Promise((resolvePromise) =>
       setTimeout(resolvePromise, TIME.pollMs),

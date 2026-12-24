@@ -1324,6 +1324,7 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
         socketId === clientSocketId &&
         frame.name === BROWSER_HOST_COMMAND_EVENT_NAME
       ) {
+        if (companionStdin.writableEnded || companionStdin.destroyed) return;
         const payload = frame.data as BrowserHostCommandEvent;
         companionStdin.write(
           `${JSON.stringify({
@@ -1339,7 +1340,8 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
       }
     });
 
-    // Boot real stdio companion loop backed by Fake CDP.
+    // Boot real stdio companion loop backed by Fake CDP and deterministic browser probe.
+    let probeCalls = 0;
     const companionDone = runBrowserCompanionStdio({
       dataDir: tempDir,
       label: "MacBook-NAT",
@@ -1348,6 +1350,18 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
       arch: "arm64",
       input: companionStdin,
       output: companionStdout,
+      probeEnvironment: async () => {
+        probeCalls += 1;
+        return {
+          ok: true,
+          platform: "darwin",
+          executablePath:
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          source: "system",
+          version: "Chrome 134.0.0.0",
+          issues: [],
+        };
+      },
       createLocalEngine: ({ mode, attachPort, onEvent }) =>
         new BrowserEngine({
           mode,
@@ -1418,16 +1432,19 @@ describe("Chain 3 — Desktop client /ws reverse registration (NAT traversal Sce
     });
 
     cleanups.push(async () => {
-      companionStdin.end();
-      await companionDone;
       offOps();
       await browsers.dispose();
       wire.dispose();
+      if (!companionStdin.writableEnded && !companionStdin.destroyed) {
+        companionStdin.end();
+      }
+      await companionDone;
       rmSync(tempDir, { recursive: true, force: true });
     });
 
     // Desktop client explicitly registers over `/ws` wire op `browserHost.register`.
     const registration = await readyPromise;
+    expect(probeCalls).toBe(1);
     const regOutcome = await wire.dispatch(
       {
         op: "call",
