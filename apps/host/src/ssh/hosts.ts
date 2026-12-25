@@ -256,6 +256,8 @@ export class SshHosts {
   readonly #kept = new Map<string, string[]>();
   /** Each machine's runtimes as thin clients of its remote program (`ssh/runtimes.ts`), by machine. */
   readonly #runtimes = new Map<string, RemoteRuntimes>();
+  /** Currently joined remote program per host id (in-memory guard for async teardown/push callbacks). */
+  readonly #activePrograms = new Map<string, RemoteProgram>();
   /** Latest low-frequency CPU / memory / disk snapshot pushed by each connected SSH daemon, by host id. */
   readonly #resources = new Map<string, MachineResourcesView>();
   /** Told whenever how a host stands moved: a run that waited for a machine looks again. */
@@ -330,18 +332,20 @@ export class SshHosts {
             this.#note(record, String(params.line)),
           );
         if (record !== undefined) {
+          this.#activePrograms.set(record.id, program);
           if (isValidMachineResources(program.hello.resources)) {
             this.#resources.set(record.id, program.hello.resources);
           }
           program.on("machine.resources", (params) => {
-            if (this.#joined(record) !== program) return;
+            if (this.#activePrograms.get(record.id) !== program) return;
             if (!isValidMachineResources(params)) return;
             this.#resources.set(record.id, params);
             this.#wire.push("sshHosts");
             this.#wire.push("machines");
           });
           void program.ended.then(() => {
-            if (this.#joined(record) === null) {
+            if (this.#activePrograms.get(record.id) === program) {
+              this.#activePrograms.delete(record.id);
               this.#resources.delete(record.id);
             }
           });
@@ -1489,6 +1493,7 @@ export class SshHosts {
     this.#facts.delete(id);
     this.#failed.delete(id);
     this.#machines.delete(id);
+    this.#activePrograms.delete(id);
     this.#resources.delete(id);
     this.#links.forget(id);
     this.#kept.delete(id);
@@ -2010,12 +2015,16 @@ export class SshHosts {
    * its master with it, and nothing more runs for one. Nothing is saved: the store may be closed.
    */
   halt(): void {
+    this.#activePrograms.clear();
+    this.#resources.clear();
     this.#links.halt();
     this.#endAsked();
   }
 
   /** Every connection is taken down, and what was asked of the user is ended: the host is stopping. */
   dispose(): void {
+    this.#activePrograms.clear();
+    this.#resources.clear();
     this.#links.dispose();
     this.#endAsked();
     LIVING.delete(this);

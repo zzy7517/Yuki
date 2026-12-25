@@ -456,7 +456,11 @@ export function sshFakeHost(variant: string): {
     variant.includes("resources")
       ? { ...studio, resources: studioResources }
       : studio;
-  const withResources = (one: SshHostView): SshHostView =>
+  const withResources = <
+    T extends { id: string; connection?: SshConnection | null },
+  >(
+    one: T,
+  ): T & { resources?: MachineResourcesView } =>
     variant.includes("resources") &&
     !variant.includes("legacy-remote") &&
     one.id === "s-lab" &&
