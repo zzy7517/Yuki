@@ -1747,7 +1747,23 @@ export function Workspace(props: {
                     };
                   });
               }}
-              tasks={() => host.tasks()}
+              tasks={() => {
+                const names = new Map([
+                  ...host.deletedProjects().map((p) => [p.id, p.name] as const),
+                  ...host
+                    .projects()
+                    .filter((p) => p.kind !== "agent_home")
+                    .map((p) => [p.id, p.name] as const),
+                ]);
+                return host.tasks().map((one) => ({
+                  id: one.id,
+                  number: one.number,
+                  title: one.title,
+                  projects: projectsOf(one)
+                    .map((id) => names.get(id))
+                    .filter((name): name is string => Boolean(name)),
+                }));
+              }}
               commands={paletteCommands}
               onGroup={openConversationTarget}
               onTask={(id) => {

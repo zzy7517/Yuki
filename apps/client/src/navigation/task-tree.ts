@@ -27,7 +27,6 @@ export function taskTree(
   tasks: readonly BoardTaskView[],
   options: {
     selected?: string | undefined;
-    project: string;
     history: boolean;
     backlog: boolean;
     sort: "recent" | "az";
@@ -84,7 +83,7 @@ export function taskTree(
   }
 
   // Walk bottom-up so a finished parent remains as context for any active
-  // descendant, even if it works in a different project than the filter.
+  // descendant.
   const roots: TaskBranch[] = [];
   for (const node of nodes.values()) {
     if (node.parent) node.parent.children.push(node);
@@ -97,21 +96,19 @@ export function taskTree(
   for (const node of order.reverse()) {
     const { task, parent } = node;
     const ended = task.status === "done" || task.status === "cancelled";
-    const matches = !options.project || task.projectId === options.project;
     node.children = node.children
       .filter((child) => child.visible)
       .sort((a, b) => a.task.number - b.task.number);
     if (node.children.length) branches.push(node);
     node.visible =
       node.children.length > 0 ||
-      (matches &&
-        (task.id === options.selected ||
-          (ended
-            ? options.history
-            : task.status !== "backlog" ||
-              !!task.parentId ||
-              !!task.originTaskId ||
-              options.backlog)));
+      task.id === options.selected ||
+      (ended
+        ? options.history
+        : task.status !== "backlog" ||
+          !!task.parentId ||
+          !!task.originTaskId ||
+          options.backlog);
     if (parent && node.visible) {
       parent.activity = Math.max(parent.activity, node.activity);
       parent.active += node.active + Number(running(task));

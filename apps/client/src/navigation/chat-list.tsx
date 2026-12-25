@@ -96,7 +96,6 @@ import {
   shownWhenFolded,
 } from "./group-sections";
 import { createWorkList } from "./work-list";
-import { ProjectSelect } from "./project-select";
 import { RailButton } from "./rail-controls";
 
 /** A phone's section heading over the list ("Groups"), and a section's own heading there. */
@@ -1096,21 +1095,6 @@ export function ChatList(
           </View>
         </If>
         <View style={grow}>
-          <If when={work.byTask() && !props.collapsed}>
-            <View
-              style={{
-                paddingHorizontal: space[16],
-                paddingVertical: space[4],
-                flexShrink: 0,
-              }}
-            >
-              <ProjectSelect
-                filter
-                value={work.filter()}
-                onChange={work.project.set}
-              />
-            </View>
-          </If>
           <SmoothScroll
             ref={(node) => {
               scroll = node;
