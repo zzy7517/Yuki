@@ -20,6 +20,7 @@ export const STANDINGS = [
   "waiting",
   "failed",
   "review",
+  "later",
   "idle",
   "todo",
   "backlog",
@@ -33,6 +34,7 @@ export const STANDING_SAID: Record<Standing, string> = {
   waiting: "Waiting: blocked, or for another task or a machine",
   failed: "Whose last run failed or was interrupted",
   review: "Waiting for acceptance",
+  later: "Parked for later",
   idle: "In progress with no run under way: a parent of subtasks, or a run that ended short",
   todo: "To do, not started",
   backlog: "Backlog",
@@ -45,6 +47,7 @@ export const STANDING_SHORT: Record<Standing, string> = {
   waiting: "waiting",
   failed: "last run failed",
   review: "awaiting acceptance",
+  later: "later",
   idle: "in progress with no run under way",
   todo: "to do",
   backlog: "backlog",
@@ -65,6 +68,7 @@ export interface StandingOf {
 export function standingOf(task: StandingOf): Standing | undefined {
   if (finished(task.status)) return undefined;
   if (isExecutingRunStatus(task.runStatus)) return "running";
+  if (task.status === "later") return "later";
   if (task.runStatus === "queued") return "queued";
   if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0)
     return "waiting";

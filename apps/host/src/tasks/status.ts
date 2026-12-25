@@ -17,6 +17,7 @@ const MEANING: Record<BoardTaskStatus, Meaning> = {
   todo: { reviewed: false, workable: true },
   in_progress: { reviewed: false, workable: true },
   in_review: { reviewed: true, workable: true },
+  later: { reviewed: false, workable: false },
   done: { reviewed: true, workable: false },
   blocked: { reviewed: false, workable: true },
   cancelled: { reviewed: false, workable: false },

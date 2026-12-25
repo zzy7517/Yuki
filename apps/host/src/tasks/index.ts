@@ -1480,6 +1480,7 @@ export class Tasks {
         [
           ["in_progress", "in progress"],
           ["in_review", "in review"],
+          ["later", "later"],
           ["blocked", "blocked"],
           ["todo", "to do"],
           ["backlog", "backlog"],
@@ -2024,7 +2025,7 @@ export class Tasks {
     const task = this.board.detail(taskId);
     if (
       !task ||
-      !workable(task.status) ||
+      (!workable(task.status) && task.status !== "later") ||
       task.archivedAt ||
       (task.children?.length && !task.runsWithChildren) ||
       !task.executionConversationId ||
@@ -2519,7 +2520,10 @@ export class Tasks {
         )
           return false;
         const task = board.find(taskId);
-        return task !== undefined && task.status === "in_progress";
+        return (
+          task !== undefined &&
+          (task.status === "in_progress" || task.status === "later")
+        );
       },
       ...(this.#deps.now === undefined ? {} : { now: this.#deps.now }),
     });
@@ -2623,7 +2627,7 @@ export class Tasks {
             current?.runId == null ? undefined : this.#runs.get(current.runId);
           if (
             current === undefined ||
-            current.status !== "in_progress" ||
+            (current.status !== "in_progress" && current.status !== "later") ||
             !isExecutingRunStatus(current.runStatus) ||
             currentRun?.reported === true ||
             currentRun?.asked === true

@@ -49,6 +49,7 @@ export const statusKeys = {
   todo: "taskToDo",
   in_progress: "taskInProgress",
   in_review: "taskInReview",
+  later: "taskLater",
   done: "taskCompleted",
   blocked: "taskBlocked",
   cancelled: "taskCancelled",
@@ -63,6 +64,7 @@ const statusHints = {
   todo: "statusHintTodo",
   in_progress: "statusHintInProgress",
   in_review: "statusHintInReview",
+  later: "statusHintLater",
   done: "statusHintDone",
   blocked: "statusHintBlocked",
   cancelled: "statusHintCancelled",
@@ -86,6 +88,7 @@ const statusAppearance = {
   todo: { tone: "ink", progress: "strong" },
   in_progress: { tone: "blue", progress: "blue" },
   in_review: { tone: "warning", progress: "warning" },
+  later: { tone: "muted", progress: "strong" },
   blocked: { tone: "red", progress: "red" },
   done: { tone: "green", progress: "green" },
   cancelled: { tone: "muted", progress: "strong" },
@@ -99,6 +102,7 @@ export const tones = {
   todo: statusAppearance.todo.tone,
   in_progress: statusAppearance.in_progress.tone,
   in_review: statusAppearance.in_review.tone,
+  later: statusAppearance.later.tone,
   blocked: statusAppearance.blocked.tone,
   done: statusAppearance.done.tone,
   cancelled: statusAppearance.cancelled.tone,
@@ -112,6 +116,8 @@ const statusShapes: Record<BoardTaskStatus, string> = {
     '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5a6.5 6.5 0 010 13z" fill="currentColor"/>',
   in_review:
     '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M3.6 8C5.2 5.2 10.8 5.2 12.4 8 10.8 10.8 5.2 10.8 3.6 8Z" fill="paper"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/>',
+  later:
+    '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.6v3.6l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
   blocked:
     '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.5 8h7" stroke="white" stroke-width="1.8"/>',
   done: '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.8 8.2 7 10.4l4.2-4.6" fill="none" stroke="white" stroke-width="1.6"/>',

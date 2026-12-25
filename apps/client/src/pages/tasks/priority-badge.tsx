@@ -19,6 +19,8 @@ function nextActionLabel(action: TaskNextAction): string {
       return uiText("taskNextActionInProgress");
     case "queued":
       return uiText("taskNextActionQueued");
+    case "later":
+      return uiText("taskNextActionLater");
     case "backlog":
       return uiText("taskNextActionBacklog");
     case "done":
@@ -41,6 +43,7 @@ function nextActionTone(
     case "done":
       return "green";
     case "queued":
+    case "later":
     case "backlog":
       return "neutral";
   }

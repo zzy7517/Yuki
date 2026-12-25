@@ -1,4 +1,7 @@
-import type { BoardTaskView } from "@yuki/client-contracts";
+import {
+  isExecutingRunStatus,
+  type BoardTaskView,
+} from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
 import { Disclosure } from "../../ui";
@@ -62,6 +65,7 @@ const phoneGroups = [
   { name: "Needs you", label: "taskNeedsYou", fold: false },
   { name: "Running", label: "running", fold: false },
   { name: "Waiting for others", label: "taskWaitingForOthers", fold: false },
+  { name: "Later", label: "taskLater", fold: false },
   { name: "Done", label: "taskDone", fold: true },
   { name: "Backlog", label: "backlog", fold: true },
   { name: "Cancelled", label: "taskCancelled", fold: true },
@@ -72,6 +76,8 @@ function phoneTaskGroup(task: BoardTaskView) {
     case "in_review":
     case "blocked":
       return "Needs you";
+    case "later":
+      return isExecutingRunStatus(task.runStatus) ? "Running" : "Later";
     case "done":
       return "Done";
     case "backlog":
@@ -144,8 +150,10 @@ export function PhoneTaskList(props: {
                     if (task.subtasks?.total) return undefined;
                     if (task.status === "in_review") return "warning";
                     if (
-                      task.status === "in_progress" &&
-                      !task.waitingOn?.length
+                      (task.status === "in_progress" &&
+                        !task.waitingOn?.length) ||
+                      (task.status === "later" &&
+                        isExecutingRunStatus(task.runStatus))
                     )
                       return runTone(task);
                     return undefined;
@@ -367,7 +375,11 @@ function taskRowStateText(
     return uiText("waitsForTask", {
       title: wait.title || `#${wait.number}`,
     });
-  if (task.status === "in_progress") return runLine(task, host);
+  if (
+    task.status === "in_progress" ||
+    (task.status === "later" && isExecutingRunStatus(task.runStatus))
+  )
+    return runLine(task, host);
   return statusName(task.status);
 }
 
@@ -394,7 +406,8 @@ export function TabletTaskList(props: {
       ? "muted"
       : task.status === "in_review"
         ? "warning"
-        : task.status === "in_progress"
+        : task.status === "in_progress" ||
+            (task.status === "later" && isExecutingRunStatus(task.runStatus))
           ? runTone(task)
           : task.status === "blocked"
             ? "mutedInk"
@@ -572,7 +585,9 @@ export function TaskTableRow(props: {
       >
         <If
           when={
-            props.item.status === "in_progress" &&
+            (props.item.status === "in_progress" ||
+              (props.item.status === "later" &&
+                isExecutingRunStatus(props.item.runStatus))) &&
             (!props.item.subtasks?.total || props.item.runsWithChildren)
           }
           else={

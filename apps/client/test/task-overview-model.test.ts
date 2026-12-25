@@ -113,3 +113,27 @@ test("a legacy host never turns an edit or archive time into a completion", () =
   expect(view.results("today", "", names)).toEqual([]);
   expect(view.results("done", "", names).length).toBe(1);
 });
+
+test("later tasks stay out of attention even with questions/failures, and running ones count as running", () => {
+  const tasks = [
+    task(1, { status: "later", runStatus: "completed" }),
+    task(2, { status: "later", runStatus: "running" }),
+    task(4, { status: "later", runStatus: "failed" }),
+  ];
+  const view = overviewOf(tasks, [], questions, day);
+  expect(view.counts).toEqual({
+    attention: 0,
+    running: 1,
+    queued: 2,
+    today: 0,
+  });
+  expect(view.results("later", "", names).map((r) => r.task.number)).toEqual([
+    2, 4, 1,
+  ]);
+  expect(view.results("running", "", names).map((r) => r.task.number)).toEqual([
+    2,
+  ]);
+  expect(view.results("queued", "", names).map((r) => r.task.number)).toEqual([
+    4, 1,
+  ]);
+});

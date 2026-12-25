@@ -24,6 +24,7 @@ export type LeaderTaskStateKind =
   | "paused"
   | "waiting"
   | "todo"
+  | "later"
   | "backlog"
   | "review_parent"
   | "done"
@@ -65,6 +66,8 @@ export function linearKindOf(kind: LeaderTaskStateKind): LinearStatusKind {
       return "stopped";
     case "todo":
       return "todo";
+    case "later":
+      return "later";
     case "done":
       return "done";
     case "cancelled":
@@ -185,6 +188,18 @@ export function classifyLeaderTask(
   if (task.status === "cancelled") {
     return { task, group: "history", kind: "cancelled", rank: 0, ...base };
   }
+  if (task.status === "later") {
+    if (isExecutingRunStatus(task.runStatus)) {
+      return {
+        task,
+        group: "running",
+        kind: task.runStatus === "starting" ? "starting" : "running",
+        rank: task.runStatus === "running" ? 0 : 1,
+        ...base,
+      };
+    }
+    return { task, group: "queued", kind: "later", rank: 6, ...base };
+  }
   if (questions && hasPendingQuestion(task, questions)) {
     return { task, group: "attention", kind: "question", rank: 0, ...base };
   }
@@ -192,7 +207,7 @@ export function classifyLeaderTask(
     if (taskNeedsAttention(task)) {
       return { task, group: "attention", kind: "review", rank: 1, ...base };
     }
-    return { task, group: "queued", kind: "review_parent", rank: 7, ...base };
+    return { task, group: "queued", kind: "review_parent", rank: 8, ...base };
   }
   if (task.status === "blocked" && hasCancelledDependency(task)) {
     return {
@@ -233,7 +248,7 @@ export function classifyLeaderTask(
   if (task.status === "todo") {
     return { task, group: "queued", kind: "todo", rank: 5, ...base };
   }
-  return { task, group: "queued", kind: "backlog", rank: 6, ...base };
+  return { task, group: "queued", kind: "backlog", rank: 7, ...base };
 }
 
 function compareActiveEntries(
@@ -455,6 +470,13 @@ export function describeLeaderTaskState(
         inlineTone: "faint",
         iconTone: "faint",
         meaning: uiText("taskToDo"),
+      };
+    case "later":
+      return {
+        inlineLabel: uiText("taskLater"),
+        inlineTone: "faint",
+        iconTone: "muted",
+        meaning: uiText("taskLater"),
       };
     case "backlog":
       return {

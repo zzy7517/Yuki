@@ -23,6 +23,7 @@ const statusOrder: BoardTaskStatus[] = [
   "todo",
   "in_progress",
   "in_review",
+  "later",
   "blocked",
   "done",
   "backlog",

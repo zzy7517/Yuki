@@ -165,8 +165,10 @@ function clearsEarlierEvents(
   if (activity.kind === "status") {
     const move = statusEntry(activity.data);
     if (
-      move?.from === "in_review" &&
-      (move.to === "in_progress" || move.to === "todo")
+      (move?.from === "in_review" &&
+        (move.to === "in_progress" || move.to === "todo")) ||
+      move?.from === "later" ||
+      move?.to === "later"
     )
       return true;
   }
@@ -175,12 +177,13 @@ function clearsEarlierEvents(
 
 /**
  * What the task's latest relevant activity means for its row. The person's own actions never open
- * a row. Done, cancelled and archived tasks leave. Once an executor run starts or resumes (or a
- * question is settled, an active run is steered by the user, or a review is moved back to work)
- * with no question still waiting, earlier handled items are archived instead of staying open.
+ * a row. Done, cancelled, later and archived tasks leave. Once an executor run starts or resumes
+ * (or a question is settled, an active run is steered by the user, or a review is moved back to
+ * work) with no question still waiting, earlier handled items are archived instead of staying open.
  */
 export function eventFromTask(task: InboxTaskFacts): InboxDecision {
-  if (task.archived || finished(task.status)) return { type: "archive" };
+  if (task.archived || finished(task.status) || task.status === "later")
+    return { type: "archive" };
   const activeRun = executorRunActiveAt(task.activities);
   for (let index = task.activities.length - 1; index >= 0; index--) {
     const activity = task.activities[index]!;

@@ -115,6 +115,7 @@ const progressOrder: BoardTaskStatus[] = [
   "blocked",
   "in_progress",
   "in_review",
+  "later",
   "todo",
   "backlog",
 ];
@@ -699,7 +700,12 @@ function TaskRow(props: {
         >
           <TaskStatus task={task()} />
         </If>
-        <If when={task().status === "todo" && !waitingFor()}>
+        <If
+          when={
+            (task().status === "todo" && !waitingFor()) ||
+            task().status === "later"
+          }
+        >
           <Label variant="small" tone="muted">
             {statusName(task().status)}
           </Label>

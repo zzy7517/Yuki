@@ -193,17 +193,18 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 
 ### 状态
 
-七个，不是五个（`apps/host/src/tasks/status.ts:20-26`，契约 `packages/client-contracts/src/tasks.ts:31-40`，DB CHECK `migrations/0002-tasks.sql:15-16`）：
+八个，不是五个（`apps/host/src/tasks/status.ts`，契约 `packages/client-contracts/src/tasks.ts`，DB CHECK `migrations/0070-task-later-status.sql`）：
 
-| 状态          | `workable` | `finished` | 说明                                          |
-| ------------- | ---------- | ---------- | --------------------------------------------- |
-| `backlog`     | ✗          | ✗          | 不收评论触发的运行                            |
-| `todo`        | ✓          | ✗          | 可被领取                                      |
-| `in_progress` | ✓          | ✗          | 有 run 在跑                                   |
-| `in_review`   | ✓          | ✗          | 等用户看                                      |
-| `done`        | ✓          | ✓          |                                               |
-| `blocked`     | ✓          | ✗          | 等人；**仍 workable**，所以评论能唤醒一次运行 |
-| `cancelled`   | ✗          | ✓          | 只有用户能置                                  |
+| 状态          | `workable` | `finished` | 说明                                                                             |
+| ------------- | ---------- | ---------- | -------------------------------------------------------------------------------- |
+| `backlog`     | ✗          | ✗          | 不收评论触发的运行                                                               |
+| `todo`        | ✓          | ✗          | 可被领取                                                                         |
+| `in_progress` | ✓          | ✗          | 有 run 在跑                                                                      |
+| `in_review`   | ✓          | ✗          | 等用户看                                                                         |
+| `later`       | ✗          | ✗          | 晚点再看：仅用户手动切入，不中断运行、跑完不改状态且静默，仅用户发消息切回进行中 |
+| `done`        | ✗          | ✓          |                                                                                  |
+| `blocked`     | ✓          | ✗          | 等人；**仍 workable**，所以评论能唤醒一次运行                                    |
+| `cancelled`   | ✗          | ✓          | 只有用户能置                                                                     |
 
 正交互斥项：`archivedAt`、`statusReason`(`dependency_cancelled|recomputed|subtasks|all_cancelled`)、是否是父任务（父任务状态由子任务推导）、依赖 gate(`resolved|waiting|broken`)、`ask_user` 的问题(`pending|answered|canceled`)。
 

@@ -639,7 +639,7 @@ export function conversationTools(
       status: {
         type: "string",
         description:
-          "Only tasks that read this: backlog, todo, in_progress, in_review, done, blocked or cancelled",
+          "Only tasks that read this: backlog, todo, in_progress, in_review, later, done, blocked or cancelled",
       },
       assignee: {
         type: "string",
