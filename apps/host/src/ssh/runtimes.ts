@@ -958,6 +958,12 @@ export class RemoteRuntimes {
     return this.#thin.get(id);
   }
 
+  /** Whether the currently joined remote daemon advertises the given RPC capability. */
+  hasCapability(capability: string): boolean {
+    const capabilities = this.#program?.hello?.capabilities;
+    return Array.isArray(capabilities) && capabilities.includes(capability);
+  }
+
   /** The client of the machine's daemon that is joined now; null when the machine is not connected. */
   get joined(): RemoteProgram | null {
     return this.#program;
@@ -1541,6 +1547,28 @@ type RecordPairOp =
  */
 const asOutcome = <T>(answer: unknown): T => answer as T;
 
+function isRemoteErrorEntry(
+  value: unknown,
+): value is { readonly error: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "error" in value &&
+    typeof value.error === "string"
+  );
+}
+
+/** Unwrap one field from `session.members`, throwing the daemon's error instead of leaking `{ error }`. */
+function unwrapMemberResult<T>(
+  value: T | { readonly error: string } | null | undefined,
+): T | null {
+  if (value === undefined || value === null) return null;
+  if (isRemoteErrorEntry(value)) {
+    throw new Error(value.error);
+  }
+  return value;
+}
+
 /** The face over a mirror; `sealSession` derives the rest (the folds, `events()`, `deliver`). */
 function sealMirror(
   mirror: Mirror,
@@ -1641,28 +1669,28 @@ function sealMirror(
     ...(has.resources
       ? {
           resources: async (): Promise<SessionResources | null> =>
-            ((await members()).resources as
-              | SessionResources
-              | null
-              | undefined) ?? null,
+            unwrapMemberResult((await members()).resources),
         }
       : {}),
     ...(has.contextBreakdown
       ? {
-          contextBreakdown: async (): Promise<ContextBreakdown | null> =>
-            ((await members()).contextBreakdown as
-              | ContextBreakdown
-              | null
-              | undefined) ?? null,
+          contextBreakdown: async (): Promise<ContextBreakdown | null> => {
+            if (runtimes.hasCapability("session.contextBreakdown")) {
+              const reply = await runtimes.rpc(
+                "session.contextBreakdown",
+                { sessionId: mirror.sessionId },
+                30_000,
+              );
+              return reply.breakdown;
+            }
+            return unwrapMemberResult((await members()).contextBreakdown);
+          },
         }
       : {}),
     ...(has.nativeSessionFile
       ? {
           nativeSessionFile: async (): Promise<string | null> =>
-            ((await members()).nativeSessionFile as
-              | string
-              | null
-              | undefined) ?? null,
+            unwrapMemberResult((await members()).nativeSessionFile),
         }
       : {}),
     dispose: async () => {
