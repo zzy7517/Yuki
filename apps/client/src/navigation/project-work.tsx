@@ -508,11 +508,21 @@ function ProjectTask(props: {
   const hovered = signal(false);
   const focused = signal(false);
   // Quiet `later` tasks visually recede in the sidebar without folding or reordering,
-  // while restoring full contrast on hover, keyboard focus, selection, or an active run.
+  // while restoring full contrast on hover, keyboard focus, active task context, or a live run.
   const quietLater = () =>
     props.task.status === "later" && !running(props.task);
   const receded = () =>
-    quietLater() && !selected() && !(canHover && hovered()) && !focused();
+    quietLater() &&
+    props.selectedTask !== props.task.id &&
+    !(canHover && hovered()) &&
+    !focused();
+  const recededOpacity = () => (receded() ? opacity.muted : undefined);
+  const setHovered = (next: boolean) => {
+    if (next ? canHover && quietLater() : hovered()) hovered.set(next);
+  };
+  const setFocused = (next: boolean) => {
+    if (next ? quietLater() : focused()) focused.set(next);
+  };
   let target: ViewRef | undefined;
   let wasSelected = false;
   effect(() => {
@@ -603,10 +613,10 @@ function ProjectTask(props: {
             tabs().select(MAIN_TAB_ID);
             props.onPress();
           }}
-          onMouseEnter={() => hovered.set(true)}
-          onMouseLeave={() => hovered.set(false)}
-          onFocusIn={() => focused.set(true)}
-          onFocusOut={() => focused.set(false)}
+          onMouseEnter={() => setHovered(true)}
+          onMouseLeave={() => setHovered(false)}
+          onFocusIn={() => setFocused(true)}
+          onFocusOut={() => setFocused(false)}
           focusVisibleStyle={focusRing(c(), "inset")}
           hoverStyle={{
             backgroundColor: selected() ? c().selected : c().selectedSoft,
@@ -630,7 +640,7 @@ function ProjectTask(props: {
               width: icon.sm,
               alignItems: "center",
               flexShrink: 0,
-              opacity: receded() ? opacity.muted : undefined,
+              opacity: recededOpacity(),
             }}
           >
             <If
@@ -682,7 +692,7 @@ function ProjectTask(props: {
             style={{
               flex: 1,
               minWidth: 0,
-              opacity: receded() ? opacity.muted : undefined,
+              opacity: recededOpacity(),
             }}
           >
             <Label
@@ -754,7 +764,7 @@ function ProjectTask(props: {
               testID={`task-later-${props.task.id}`}
               style={{
                 flexShrink: 0,
-                opacity: receded() ? opacity.muted : undefined,
+                opacity: recededOpacity(),
               }}
             >
               <Label variant="caption" tone={receded() ? "faint" : "muted"}>

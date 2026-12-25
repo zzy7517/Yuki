@@ -198,6 +198,16 @@ test("hover and selection restore full clarity on quiet later tasks and recede a
       opacity.muted,
     ),
   ).toBe(true);
+
+  // Focusing another task and moving pointer away keeps quiet later tasks receded,
+  // while opening a non-main center tab on the later task keeps its row clear.
+  await app.press("label:Open later file tab");
+  expect(
+    near(app.viewStyle("id:task-title-task-later-top")?.effectiveOpacity, 1),
+  ).toBe(true);
+  expect(
+    near(app.viewStyle("id:task-later-task-later-top")?.effectiveOpacity, 1),
+  ).toBe(true);
 });
 
 for (const scheme of ["light", "dark"] as const) {

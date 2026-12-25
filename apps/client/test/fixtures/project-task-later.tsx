@@ -9,6 +9,7 @@ import { colorScheme, mount, signal, View } from "nsh";
 import { Button, palette, Palette, row } from "../../src/components";
 import { sidebarMode } from "../../src/navigation/group-sort-preference";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
+import { taskTabs } from "../../src/pages/chat/center-tabs-state";
 import { createHost, Host } from "../../src/services/host";
 
 const now = Date.now();
@@ -212,6 +213,17 @@ function Fixture() {
             <Button
               label="Tasks mode"
               onPress={() => sidebarMode.set("tasks")}
+            />
+            <Button
+              label="Open later file tab"
+              onPress={() => {
+                taskTabs(host, "task-later-top").openFile({
+                  target: { taskId: "task-later-top" },
+                  path: "README.md",
+                });
+                taskId.set("task-later-top");
+                page.set("tasks");
+              }}
             />
           </View>
         </View>
