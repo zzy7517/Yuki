@@ -82,6 +82,48 @@ export async function layerRequirements(
 /** Shipped LayerFS upstream release tag used by managed bundles and install prompts. */
 export const LAYERFS_VERSION = "v2.0.0";
 
+/** Built-in LayerFS host machine identifier for the current OS, or undefined when unsupported. */
+export function hostMachineName(
+  platform: NodeJS.Platform = process.platform,
+): "linux-host" | "macos-host" | undefined {
+  if (platform === "linux") return "linux-host";
+  if (platform === "darwin") return "macos-host";
+  return undefined;
+}
+
+export interface LayerCliError {
+  readonly error?: string;
+  readonly message?: string;
+  readonly fix?: string;
+}
+
+/** Parse a LayerFS JSON refusal (exit 125) from execFile stderr/stdout. */
+export function parseLayerCliError(error: unknown): LayerCliError | undefined {
+  if (!(error instanceof Error) || !("code" in error) || error.code !== 125)
+    return undefined;
+  for (const output of [
+    "stderr" in error ? error.stderr : undefined,
+    "stdout" in error ? error.stdout : undefined,
+  ]) {
+    if (typeof output !== "string") continue;
+    const trimmed = output.trimStart();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const parsed = parse(trimmed);
+      return {
+        ...(typeof parsed.error === "string" ? { error: parsed.error } : {}),
+        ...(typeof parsed.message === "string"
+          ? { message: parsed.message }
+          : {}),
+        ...(typeof parsed.fix === "string" ? { fix: parsed.fix } : {}),
+      };
+    } catch {
+      // Fall through and inspect other streams.
+    }
+  }
+  return undefined;
+}
+
 /** Map Node `process.arch` names (`x64` / `arm64`) to LayerFS Linux bundle architecture names. */
 export function linuxBundleArch(arch: string): string {
   if (arch === "x64") return "x86_64";
@@ -204,19 +246,7 @@ export class LayerCli {
         throw new Error("LayerFS " + kind + " is not ready");
       return true;
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === 125) {
-        for (const output of [
-          "stderr" in error && error.stderr,
-          "stdout" in error && error.stdout,
-        ]) {
-          if (
-            typeof output === "string" &&
-            output.trimStart().startsWith("{") &&
-            parse(output).error === "NotFound"
-          )
-            return false;
-        }
-      }
+      if (parseLayerCliError(error)?.error === "NotFound") return false;
       throw error;
     }
   }

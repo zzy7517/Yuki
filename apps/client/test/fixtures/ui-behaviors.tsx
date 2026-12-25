@@ -1,6 +1,7 @@
 import type { KeyEvent } from "nsh";
 import { mount, signal, Text, View } from "nsh";
 import {
+  bindListKeys,
   createAdjustable,
   createDisclosure,
   createDismissable,
@@ -12,6 +13,7 @@ import {
   dismissStackSize,
   dismissTop,
 } from "../../src/ui/behaviors";
+import { SearchField } from "../../src/ui/search-field";
 
 const DemoPrimitive = definePrimitive({
   name: "DemoDisclosure",
@@ -111,6 +113,28 @@ function App() {
     largeStep: 100,
     onChange: width.set,
   });
+  // A list driven from its field, as a combobox is: no row is highlighted until the keys pick
+  // one. `listPaused` stands for what makes such a list drop its keys: closed, or an input
+  // method composing in the field.
+  const listPaused = signal(false);
+  const listPick = signal<string | undefined>(undefined);
+  const listQuery = signal("");
+  const listRoving = createRovingFocus({
+    orientation: "vertical",
+    loop: false,
+    moveFocus: false,
+    activeId: () => listPick(),
+    items: () =>
+      items.map((item) => ({
+        id: item.id,
+        disabled: "disabled" in item && item.disabled,
+      })),
+    onFocusChange: listPick.set,
+  });
+  bindListKeys(listRoving, {
+    active: () => !listPaused(),
+    highlighted: listPick,
+  });
 
   return (
     <View>
@@ -170,6 +194,19 @@ function App() {
         <Text>Adj min</Text>
       </View>
       <Text testID="adj-state">{`width:${width()}`}</Text>
+
+      <SearchField
+        label="List field"
+        value={listQuery()}
+        onChange={listQuery.set}
+      />
+      <Text testID="list-state">{`list:${listPick() ?? "none"}`}</Text>
+      <View onPress={() => listPaused.set(true)}>
+        <Text>Pause list</Text>
+      </View>
+      <View onPress={() => listPaused.set(false)}>
+        <Text>Resume list</Text>
+      </View>
 
       <DemoPrimitive.Root>
         <DemoPrimitive.Trigger label="Open details" />

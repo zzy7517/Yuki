@@ -1,11 +1,11 @@
 import type { IconName } from "./icons";
 import type { ViewRef } from "nsh";
-import { computed, effect, keymap, signal, View } from "nsh";
+import { computed, effect, signal, View } from "nsh";
 import { uiText } from "../i18n";
 import { formatUnread } from "../services/unread";
 import { Modal, dialogWidth } from "../ui/dialog";
 import { SearchField } from "../ui/search-field";
-import { createRovingFocus } from "../ui/behaviors/roving-focus";
+import { bindListKeys, createRovingFocus } from "../ui/behaviors/roving-focus";
 import { colors, focusRing, row } from "./theme";
 import { Caption, Icon, Label } from "./text";
 import { control, icon, radius, space } from "./tokens";
@@ -145,21 +145,8 @@ export function CommandPalette(props: {
   };
   const activeRow = () => rows.get(entries()[chosen()]?.key ?? "") ?? null;
   // The field keeps the focus, so typing goes on, and the row the keys land on is pointed at with
-  // aria-activedescendant. A native input swallows the arrows itself, so they are bound as app
-  // shortcuts while the palette is open, and dropped as it closes.
-  effect(() => {
-    if (!props.open || composing()) return;
-    const unbind = keymap.bind(
-      {
-        down: () => roving.move(1),
-        up: () => roving.move(-1),
-        home: () => roving.focusEdge("first"),
-        end: () => roving.focusEdge("last"),
-      },
-      { when: "always" },
-    );
-    return () => unbind();
-  });
+  // aria-activedescendant, so the arrows move the list as app shortcuts while the palette is open.
+  bindListKeys(roving, { active: () => props.open && !composing() });
   return (
     <If when={props.open}>
       <Modal

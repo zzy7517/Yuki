@@ -346,7 +346,8 @@ test("SKILL.md is edited, updates the inline preview on save, refuses duplicate 
   expect(app.texts()).toContain("SKILL.md saved");
   await app.waitUntil(() => !app.enabled("label:Save"));
 
-  // Keyboard shortcut mod+s saves too.
+  // Keyboard shortcut mod+s saves too; the Save button names that key, as Linux writes it.
+  expect(app.shows("text:Ctrl+S")).toBe(true);
   await app.type(editor, " More.");
   await app.keyboard.press("mod+s");
   await app.waitUntil(() =>

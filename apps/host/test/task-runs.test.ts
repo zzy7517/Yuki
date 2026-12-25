@@ -8232,14 +8232,53 @@ describe("a task's question to the user", () => {
       );
       const pending = pendingIn(world);
       expect(pending.conversationId).toBe(chat);
+      expect(pending.taskId).toBe(made.id);
+      expect(pending.ask?.requestId).toBe(pending.questionId);
+      expect(pending.ask?.questions[0]?.question).toBe("Ship it?");
       expect(host).toBe("host");
       expect(ada.told[0]!.disallowed).toBeUndefined();
       expect(ada.told[0]!.input).toContain("built-in question tool");
       expect(questionsOf(world, made.id)).toEqual([]);
-      await answer(world, pending.id, {
+      // A second client can see the same request while the runtime is accepting the first reply.
+      const sessions = world.host.product.sessions;
+      const deliver = sessions.answerQuestion.bind(sessions);
+      let release = (): void => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const sent = vi
+        .spyOn(sessions, "answerQuestion")
+        .mockImplementationOnce(async (...args) => {
+          await gate;
+          return deliver(...args);
+        });
+      const peer = connect(`${world.host.url.replace("http://", "ws://")}/ws`);
+      const first = answer(world, pending.id, {
         kind: "selection",
         selections: ["Yes"],
       });
+      try {
+        await until(
+          () => sent.mock.calls.length === 1,
+          "runtime receiving answer",
+        );
+        await peer.greeted;
+        const duplicate = await peer.wire.call<
+          ConversationResults["answerAsk"]
+        >("conversations", "answerAsk", {
+          conversationId: chat,
+          messageId: pending.replyId,
+          requestId: pending.questionId,
+          answer: { kind: "declined" },
+        });
+        expect(duplicate.answered).toBe(false);
+        expect(sent).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        peer.close();
+        sent.mockRestore();
+      }
+      expect((await first).answered).toBe(true);
       await runsAre(world, made.id, 1, "completed");
       expect(heard).toEqual({
         kind: "answered",
@@ -8324,6 +8363,7 @@ describe("a task's question to the user", () => {
       ).toBe(1);
       expect(pendingIn(world)).toMatchObject({
         sessionId: run.sessionId,
+        taskId: made.id,
         questionId: expect.any(String),
         agentId: agent.id,
         conversationId: conversation.id,

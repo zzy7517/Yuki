@@ -70,6 +70,7 @@ export interface ChannelView {
 
 export interface ChannelResults {
   pair: { channel: ChannelView };
+  rejectPair: { channel: ChannelView };
   confirmPair: { channel: ChannelView };
   add: { channel: ChannelView };
   update: { channel: ChannelView };

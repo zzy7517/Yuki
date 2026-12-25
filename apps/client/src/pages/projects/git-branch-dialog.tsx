@@ -5,15 +5,7 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
-import {
-  cleanup,
-  computed,
-  effect,
-  keymap,
-  signal,
-  untracked,
-  View,
-} from "nsh";
+import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import {
   Button,
   colors,
@@ -42,7 +34,7 @@ import {
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Badge, Callout, FormField } from "../../ui";
-import { createRovingFocus } from "../../ui/behaviors";
+import { bindListKeys, createRovingFocus } from "../../ui/behaviors";
 import { useHostChoices } from "../hosts/host-choices";
 import { projectFailure, type ProjectFailure } from "./project-failure";
 
@@ -270,24 +262,11 @@ export function GitBranchDialog(props: {
     return current ? (rows.get(current) ?? null) : null;
   };
 
-  effect(() => {
-    if (composing() || filteredBranches().length === 0) return;
-    const unbind = keymap.bind(
-      {
-        down: () => {
-          if (highlighted() === undefined) roving.focusEdge("first");
-          else roving.move(1);
-        },
-        up: () => {
-          if (highlighted() === undefined) roving.focusEdge("last");
-          else roving.move(-1);
-        },
-        home: () => roving.focusEdge("first"),
-        end: () => roving.focusEdge("last"),
-      },
-      { when: "always" },
-    );
-    return () => unbind();
+  // The field keeps the caret and types the branch's name, so no row is highlighted until the
+  // arrows pick one; with rows shown they move the list as app shortcuts.
+  bindListKeys(roving, {
+    active: () => !composing() && filteredBranches().length > 0,
+    highlighted,
   });
 
   function handleFieldSubmit() {

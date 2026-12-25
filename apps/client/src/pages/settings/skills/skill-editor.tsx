@@ -29,7 +29,7 @@ import {
   Label,
   Modal,
 } from "../../../ui";
-import { createDismissable } from "../../../ui/behaviors";
+import { createDismissable, shortcuts } from "../../../ui/behaviors";
 import { createLatestRequest, useLibraryEffects } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
@@ -104,7 +104,7 @@ export function SkillEditor(props: {
     }
   }
   // The key saves wherever the focus is in the dialog, the field included.
-  keymap.bind("mod+s", () => void save(), { when: "always" });
+  keymap.bind(shortcuts.save, () => void save(), { when: "always" });
   const mono: TextStyle = {
     fontFamily: monoFontFamily(fonts()),
     ...textStyle(type("small")),
@@ -132,7 +132,7 @@ export function SkillEditor(props: {
         tone="primary"
         size={props.phone ? control.touch : undefined}
         style={props.phone ? { justifyContent: "center" } : undefined}
-        shortcut={props.phone ? undefined : keymap.label("mod+s")}
+        shortcut={props.phone ? undefined : shortcuts.save}
         busy={saving()}
         disabled={!online() || !dirty()}
         onPress={() => void save()}

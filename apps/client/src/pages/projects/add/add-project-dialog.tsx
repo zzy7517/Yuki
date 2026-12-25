@@ -552,7 +552,7 @@ function WayCard(props: {
         </Label>
       </View>
       <If when={props.enter}>
-        <Label tone="muted">⏎</Label>
+        <Label tone="muted">{keymap.label("enter")}</Label>
       </If>
     </View>
   );

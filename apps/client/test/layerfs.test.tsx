@@ -347,3 +347,41 @@ test("asks only for an agent on the machine when installChat reports no eligible
   await app.waitFor("text:请选择这台机器上可用的智能体或运行方式");
   expect(app.texts().join(" ")).not.toContain("opened-chat:");
 });
+
+test("displays LayerFS mount slots, validates 1-256 limits, updates when idle, and explains inUse", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1024,
+    height: 900,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/slots",
+  });
+  await app.waitFor("id:layerfs-slots-dev");
+  await app.waitFor("text:0 / 16");
+  // Preset 32 enables saving and updates limit.
+  await app.press("label:32");
+  await app.press("label:保存上限");
+  await app.waitFor("text:0 / 32");
+  expect(app.texts().join(" ")).toContain("layerfs.setLimit dev 32");
+  // Out-of-range value is rejected inline without sending a request.
+  await app.type("label:挂载上限", "300");
+  await app.press("label:保存上限");
+  await app.waitFor("text:请输入 1 到 256 之间的整数");
+  expect(app.texts().join(" ")).not.toContain("layerfs.setLimit dev 300");
+  app.dispose();
+
+  const busy = await open(fixture, {
+    platform: "macos",
+    width: 1024,
+    height: 900,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/slots-inuse",
+  });
+  await busy.waitFor("text:4 / 16");
+  await busy.press("label:64");
+  await busy.press("label:保存上限");
+  await busy.waitFor(
+    "text:当前仍有 4 个工作区挂载中。请先在「设置 → 工作区」卸载挂载并等待守护进程空闲退出",
+  );
+  busy.dispose();
+});

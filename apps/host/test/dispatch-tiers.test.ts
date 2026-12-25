@@ -77,6 +77,7 @@ describe("dispatch tiers", () => {
       ownerAgentId: null,
       archived: false,
       shareReports: false,
+      adhdMode: false,
       rustAcceleration: "disabled",
       description: "",
       directories: [],

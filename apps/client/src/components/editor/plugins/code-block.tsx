@@ -6,7 +6,7 @@ import {
   lineCount,
   normalizeNewlines,
 } from "@yuki/client-contracts/composer-doc";
-import { Clipboard, Text, View } from "nsh";
+import { Clipboard, keymap, Text, View } from "nsh";
 import {
   defineExtension,
   insertContent,
@@ -18,7 +18,7 @@ import { canHover } from "../../menu";
 import { colors, row, textFaces } from "../../theme";
 import { showToast } from "../../toast";
 import { opacity, space } from "../../tokens";
-import { modKey } from "../keys";
+import { shortcuts } from "../../../ui/behaviors";
 import { blocksOf } from "../positions";
 import { oneStep } from "../step";
 
@@ -182,7 +182,9 @@ function CodeBlockChrome(props: { editor: EditorHandle }) {
                 </View>
                 <If when={editable() && canHover && editor.focused()}>
                   {caption(
-                    uiText("codeBlockLeave", { mod: modKey }),
+                    uiText("codeBlockLeave", {
+                      key: keymap.label(shortcuts.modEnter),
+                    }),
                     c().faint,
                   )}
                 </If>

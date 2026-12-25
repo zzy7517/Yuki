@@ -110,6 +110,11 @@ const value = (flag) => {
 };
 
 log(`start ${JSON.stringify({ argv, cwd: process.cwd() })}`);
+const promptFile = value("--append-system-prompt-file");
+if (traceFile && promptFile)
+  log(
+    `append-system-prompt ${JSON.stringify(readFileSync(promptFile, "utf8"))}`,
+  );
 if (argv[0] === "--version") {
   process.stdout.write("2.1.332 (Claude Code)\n");
   process.exit(0);

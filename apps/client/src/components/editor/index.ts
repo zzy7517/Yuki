@@ -1,6 +1,5 @@
 export { chipMaxWidth } from "./chip";
 export { openDocDraft } from "./doc-draft";
-export { sendShortcut } from "./keys";
 export type { TextPlugin } from "./plugin";
 export type { Uploads } from "./plugins/attachment";
 export { attachment, shownFiles } from "./plugins/attachment";

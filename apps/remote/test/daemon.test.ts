@@ -1357,6 +1357,70 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.end();
   });
 
+  it("serves LayerFS slot probes, limit updates, and safe unmount over remote worktree RPCs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-remote-layer-"));
+    const bin = join(dir, "layerfs");
+    copyFileSync(
+      join(
+        import.meta.dirname,
+        "../../../packages/reposcan/test/fixtures/layerfs.cjs",
+      ),
+      bin,
+    );
+    chmodSync(bin, 0o700);
+    try {
+      const one = await daemon({ env: { YUKI_LAYERFS_BIN: bin } });
+      const client = await Client.open(one.paths.socket);
+      try {
+        const updated = await client.ask("worktree.layerLimit", {
+          maxWorkspaces: 48,
+        });
+        expect(updated).toEqual({
+          ok: true,
+          maxWorkspaces: 48,
+          slots: { mountedCount: 0, maxWorkspaces: 48, daemonRunning: false },
+        });
+        const guide = await client.ask("worktree.layerGuide", { packages: {} });
+        expect(guide).toMatchObject({
+          checks: {
+            slots: { mountedCount: 0, maxWorkspaces: 48, daemonRunning: false },
+          },
+        });
+        const project = join(one.dir, "project");
+        repository(project);
+        const made = await client.ask("worktree.create", {
+          projectPath: project,
+          projectId: "p1",
+          number: 9,
+        });
+        const madePath = String(made.path);
+        const inv = await client.ask("worktree.leftovers", {
+          claimed: [madePath],
+        });
+        expect(inv).toMatchObject({
+          layerSlots: {
+            mountedCount: 1,
+            maxWorkspaces: 48,
+            daemonRunning: true,
+          },
+          layerMounted: { [madePath]: true },
+        });
+        expect(
+          await client.ask("worktree.layerLimit", { maxWorkspaces: 64 }),
+        ).toMatchObject({ ok: false, reason: "inUse" });
+        expect(
+          await client.ask("worktree.unmountLayer", { path: madePath }),
+        ).toEqual({ outcome: "unmounted" });
+        const after = await client.ask("worktree.leftovers", { claimed: [] });
+        expect(after).toMatchObject({ layerSlots: { mountedCount: 0 } });
+      } finally {
+        client.end();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reads what a task's worktree holds, takes it away as asked, and finds the ones no task claims", async () => {
     const one = await daemon();
     const client = await Client.open(one.paths.socket);

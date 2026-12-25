@@ -88,6 +88,7 @@ export interface LeaderTaskPartitions {
   attention: ClassifiedLeaderTask[];
   running: ClassifiedLeaderTask[];
   queued: ClassifiedLeaderTask[];
+  includesOtherStates: boolean;
   history: ClassifiedLeaderTask[];
   archived: ClassifiedLeaderTask[];
 }
@@ -174,7 +175,7 @@ function hasCancelledDependency(task: BoardTaskView): boolean {
  */
 export function classifyLeaderTask(
   task: BoardTaskView,
-  questions: LeaderTaskQuestionIndex,
+  questions: LeaderTaskQuestionIndex | undefined,
   archived = false,
 ): ClassifiedLeaderTask {
   const base = archived ? { archived: true } : {};
@@ -184,7 +185,7 @@ export function classifyLeaderTask(
   if (task.status === "cancelled") {
     return { task, group: "history", kind: "cancelled", rank: 0, ...base };
   }
-  if (hasPendingQuestion(task, questions)) {
+  if (questions && hasPendingQuestion(task, questions)) {
     return { task, group: "attention", kind: "question", rank: 0, ...base };
   }
   if (task.status === "in_review") {
@@ -268,11 +269,12 @@ export function partitionLeaderTasks(params: {
   conversationId: string;
   inboxItems: readonly InboxItemView[];
   pendingInteractions: readonly InteractionView[];
+  /** Needs You owns questions and actions. Keep the task’s actual run state here. */
+  progressOnly?: boolean;
 }): LeaderTaskPartitions {
-  const questions = buildQuestionIndex(
-    params.inboxItems,
-    params.pendingInteractions,
-  );
+  const questions = params.progressOnly
+    ? undefined
+    : buildQuestionIndex(params.inboxItems, params.pendingInteractions);
   const seen = new Set<string>();
   const attention: ClassifiedLeaderTask[] = [];
   const running: ClassifiedLeaderTask[] = [];
@@ -306,13 +308,15 @@ export function partitionLeaderTasks(params: {
   }
   archived.sort(compareHistoryEntries);
 
+  const includesOtherStates = Boolean(params.progressOnly && attention.length);
   const active = attention.length + running.length + queued.length;
   return {
     total: active + history.length,
     active,
-    attention,
+    attention: includesOtherStates ? [] : attention,
     running,
-    queued,
+    includesOtherStates,
+    queued: includesOtherStates ? [...attention, ...queued] : queued,
     history,
     archived,
   };

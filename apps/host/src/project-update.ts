@@ -29,6 +29,7 @@ export function registerProjectUpdate({
     const description = args.optionalString("description");
     const archived = args.optionalBoolean("archived");
     const shareReports = args.optionalBoolean("shareReports");
+    const adhdMode = args.optionalBoolean("adhdMode");
     const rustAcceleration = args.optionalString("rustAcceleration");
     let becameArchived = false;
     const project = settings.transaction(() => {
@@ -38,6 +39,7 @@ export function registerProjectUpdate({
         ...(description !== undefined ? { description } : {}),
         ...(archived !== undefined ? { archived } : {}),
         ...(shareReports !== undefined ? { shareReports } : {}),
+        ...(adhdMode !== undefined ? { adhdMode } : {}),
         ...(rustAcceleration !== undefined ? { rustAcceleration } : {}),
       });
       // Turned on: what was reported before is not news. Turned off, nothing more is told, and

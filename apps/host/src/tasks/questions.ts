@@ -197,6 +197,7 @@ const viewOf = (row: QuestionRow): InteractionView => ({
   sessionId: row.session_id ?? "",
   // A task's question is the run's, on no reply of a conversation: the row is its own id.
   questionId: row.id,
+  taskId: row.task_id,
   agentId: row.agent_id,
   conversationId: row.conversation_id,
   replyId: null,
@@ -505,7 +506,7 @@ export class TaskQuestions {
       .all<QuestionRow>(
         `SELECT * FROM task_question
           ORDER BY (status = 'pending') DESC, created_at DESC, rowid DESC
-          LIMIT ?`,
+          LIMIT MAX(?, (SELECT COUNT(*) FROM task_question WHERE status = 'pending'))`,
         INBOX_LIMIT,
       )
       .map(viewOf);

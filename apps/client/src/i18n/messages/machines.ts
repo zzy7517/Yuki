@@ -22,6 +22,39 @@ export const machinesMessages = {
     "Includes all projects on this machine and space reserved by the databases. Disabling LayerFS keeps this data",
     "含该机所有项目和数据库预留空间，停用 LayerFS 后仍会保留",
   ],
+  layerMountSlots: ["Mount slots", "挂载槽位"],
+  layerMountSlotsValue: ["{{used}} / {{max}}", "{{used}} / {{max}}"],
+  layerMountLimit: ["Mount limit", "挂载上限"],
+  layerLimitSave: ["Save limit", "保存上限"],
+  layerLimitSaving: ["Saving…", "正在保存…"],
+  layerLimitSaved: [
+    "LayerFS mount limit updated to {{max}}",
+    "LayerFS 挂载上限已更新为 {{max}}",
+  ],
+  layerLimitInvalid: [
+    "Enter a whole number from 1 to 256",
+    "请输入 1 到 256 之间的整数",
+  ],
+  layerLimitIdleHint: [
+    "Range 1 to 256. Takes effect the next time the daemon starts",
+    "允许范围 1 到 256，下次启动守护进程时生效",
+  ],
+  layerLimitDaemonHint: [
+    "Range 1 to 256. Unmount active workspaces and wait for the daemon to exit idle before changing",
+    "允许范围 1 到 256。守护进程运行中不可修改，需先卸载挂载并等待空闲退出",
+  ],
+  layerLimitInUseMounted: [
+    "{{count}} workspace(s) are still mounted. Unmount them in Settings → Workspaces and wait for the daemon to exit idle",
+    "当前仍有 {{count}} 个工作区挂载中。请先在「设置 → 工作区」卸载挂载并等待守护进程空闲退出",
+  ],
+  layerLimitInUseIdle: [
+    "The host daemon is winding down while idle. Try saving again shortly",
+    "后台守护进程正在空闲退出，请稍后再试",
+  ],
+  layerLimitSaveFailed: [
+    "Could not update the LayerFS mount limit",
+    "没能更新 LayerFS 挂载上限",
+  ],
   layerReady: ["Ready", "可用"],
   layerUnavailable: ["Unavailable", "不可用"],
   layerDetected: ["Detected", "已检测到"],

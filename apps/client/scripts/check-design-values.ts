@@ -75,8 +75,9 @@ function scan(): Match[] {
 const allowance = /(?:\/\/|\/\*|\{\/\*)\s*design-value:(.*)$/;
 
 /** Only design-token / visual-value rules may be exempted by `// design-value: <reason>`.
- * Copy, accessible-label, layering, and primitive-usage rules (`copy-jsx`, `button-label`,
- * `shared-no-pages`, `no-raw-selectable-view`, `tone-no-legacy-imports`) are never exemptible. */
+ * Copy, accessible-label, layering, and primitive-usage rules (`copy-jsx`, `key-label`,
+ * `button-label`, `shared-no-pages`, `no-raw-selectable-view`, `tone-no-legacy-imports`) are
+ * never exemptible. */
 const DESIGN_VALUE_RULES = new Set([
   "design-color",
   "design-grid",

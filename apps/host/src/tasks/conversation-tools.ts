@@ -1163,7 +1163,8 @@ export function conversationTools(
     };
   };
   const inboxId = (asked: string) => {
-    if (!asked.startsWith("draft:")) return taskOf(asked).id;
+    if (!asked.startsWith("draft:") && !asked.startsWith("report:"))
+      return taskOf(asked).id;
     if (!ledProjects()) return asked;
     if (
       !inboxOf()
@@ -1171,14 +1172,18 @@ export function conversationTools(
         .filter(visibleInbox())
         .some((row) => row.id === asked)
     )
-      throw new Error("No such draft in this scope");
+      throw new Error(
+        asked.startsWith("draft:")
+          ? "No such draft in this scope"
+          : "No such report in this scope",
+      );
     return asked;
   };
 
   const listInbox: HostTool = {
     name: "list_inbox",
     description:
-      "The person's inbox: one row per task, newest first. Read it only when they ask. " +
+      "The person's inbox: one folded row per task plus separate reports and drafts, newest first. Read it only when they ask. " +
       "Listing does not mark anything read. view is open (the default), unread, archived or " +
       "snoozed. kind, when given, is one of question, draft, review, blocked, failed, comment, created.",
     inputSchema: schema({
@@ -1225,7 +1230,7 @@ export function conversationTools(
                 ? `snooze ended, ${row.held} update(s) while away`
                 : "",
             ].filter((flag) => flag !== "");
-            return `- ${name} [${row.kind}, ${flags.join(", ")}] ${row.detail}`;
+            return `- ${name}${row.report ? ` (${row.id})` : ""} [${row.kind}, ${flags.join(", ")}] ${row.detail}`;
           })
           .join("\n");
       } catch (error) {
@@ -1262,7 +1267,8 @@ export function conversationTools(
       tasks: {
         type: "array",
         items: { type: "string" },
-        description: "Task ids or numbers. A draft is draft:<message id>.",
+        description:
+          "Task ids or numbers, draft:<message id>, or a report id from list_inbox.",
       },
       unread: {
         type: "boolean",
@@ -1294,7 +1300,8 @@ export function conversationTools(
       tasks: {
         type: "array",
         items: { type: "string" },
-        description: "Task ids or numbers. A draft is draft:<message id>.",
+        description:
+          "Task ids or numbers, draft:<message id>, or a report id from list_inbox.",
       },
       unarchive: {
         type: "boolean",

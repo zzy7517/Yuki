@@ -34,7 +34,7 @@ import {
 import { gitEnv } from "../git";
 import { nonInteractiveRemoteGitArgs } from "../remote-git";
 import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
-import { LayerCli, layerBinary } from "./cli";
+import { LayerCli, layerBinary, parseLayerCliError } from "./cli";
 import { serializeLayer } from "./serialize";
 
 /** Default timeout budget for streaming a single lockfile blob via `git cat-file blob`. */
@@ -1462,6 +1462,84 @@ export async function removeDeadLayer(path: string): Promise<boolean> {
       ).catch(() => undefined);
     }
     return true;
+  });
+}
+
+export type LayerUnmountResult =
+  | { readonly outcome: "unmounted" }
+  | {
+      readonly outcome: "skipped";
+      readonly reason: "not-layerfs" | "not-mounted" | "busy" | "broken";
+      readonly detail?: string;
+    }
+  | { readonly outcome: "failed"; readonly error: string };
+
+/**
+ * Safely checkpoint and unmount a mounted LayerFS task workspace without deleting its snapshot,
+ * branch, uncommitted changes, or task record.
+ *
+ * Unlike `takeLayer`, this never passes `--discard` or `--force`, never removes the LayerFS
+ * branch or `.layerfs/<task>.json`, and safely skips mounts reported as `Busy` or unresponsive.
+ */
+export async function unmountLayer(
+  path: string,
+  root: string,
+): Promise<LayerUnmountResult> {
+  const within = resolve(path);
+  const resolvedRoot = resolve(root);
+  const canonicalRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
+  const parent = dirname(within);
+  if (parent !== resolvedRoot && parent !== canonicalRoot) {
+    return { outcome: "skipped", reason: "not-layerfs" };
+  }
+  return serializeLayer(fileOf(within), async () => {
+    const layer = await read(within).catch(() => undefined);
+    if (!layer || !layer.ready) {
+      return { outcome: "skipped", reason: "not-layerfs" };
+    }
+    const mountState = await probeMount(within).catch(() => "broken" as const);
+    if (mountState === "unmounted") {
+      return { outcome: "skipped", reason: "not-mounted" };
+    }
+    if (mountState === "broken") {
+      return {
+        outcome: "skipped",
+        reason: "broken",
+        detail: "The workspace mount is unresponsive (I/O error)",
+      };
+    }
+    try {
+      const cli = await cliFor(within);
+      await save(cli, within, layer);
+      const reply = await cli.call("workspace", "unmount", "host:" + layer.id);
+      if (reply.ok !== true) {
+        return {
+          outcome: "failed",
+          error: "LayerFS did not confirm the unmount",
+        };
+      }
+      // Best-effort cleanup of the now-empty mountpoint after LayerFS confirmed unmount.
+      await rmdir(within).catch(() => undefined);
+      return { outcome: "unmounted" };
+    } catch (error) {
+      const parsed = parseLayerCliError(error);
+      if (parsed?.error === "Busy" || parsed?.error === "Dirty") {
+        return {
+          outcome: "skipped",
+          reason: "busy",
+          ...(parsed.message ? { detail: parsed.message } : {}),
+        };
+      }
+      if (parsed?.error === "NotFound") {
+        return { outcome: "skipped", reason: "not-mounted" };
+      }
+      return {
+        outcome: "failed",
+        error:
+          parsed?.message ??
+          (error instanceof Error ? error.message : String(error)),
+      };
+    }
   });
 }
 

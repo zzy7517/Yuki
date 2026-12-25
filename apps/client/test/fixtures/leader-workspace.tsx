@@ -204,6 +204,7 @@ const project = (
   archived: false,
   directories: [directory("dir-" + id, `/workspace/${id}`)],
   leaderAgentId: "ada",
+  ...(legacy ? {} : { adhdMode: false }),
   shareReports: false,
   mainConversationId: null,
   createdAt: 0,

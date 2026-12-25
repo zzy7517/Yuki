@@ -428,7 +428,7 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
   expect(app.shows("text:Hi.")).toBe(true);
 });
 
-test("the projects page opens a project's settings; its row's menu the same, and the reports switch works there", async () => {
+test("project settings let users change report sharing and ADHD mode independently", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Projects`);
@@ -464,6 +464,21 @@ test("the projects page opens a project's settings; its row's menu the same, and
       'call:projects.update {"projectId":"site","shareReports":true}',
     ),
   );
+  expect(app.accessibility("label:Share recent task reports")?.checked).toBe(
+    "true",
+  );
+  const mode = "label:ADHD mode";
+  expect(app.accessibility(mode)?.checked).toBe("false");
+  for (const enabled of [true, false]) {
+    await app.press(mode);
+    await app.waitUntil(() =>
+      called(
+        app,
+        `call:projects.update {"projectId":"site","adhdMode":${enabled}}`,
+      ),
+    );
+    expect(app.accessibility(mode)?.checked).toBe(String(enabled));
+  }
   expect(app.accessibility("label:Share recent task reports")?.checked).toBe(
     "true",
   );
@@ -1950,6 +1965,18 @@ test("the runtime picker on a historical main chat that can switch changes its a
   expect(called(app, "call:projects.setRuntime ")).toBe(false);
   expect(app.value(input)).toBe("Continue the review");
   expect(app.shows("text:Looking at it now.")).toBe(true);
+});
+
+test("project settings hide ADHD mode when the host omits it", async () => {
+  const app = await workspace({
+    address: "legacy-host",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.press(side + "label:Project actions >> nth=0");
+  await app.press("label:Project settings…");
+  await app.waitFor("id:project-share-reports");
+  expect(app.shows("id:project-adhd-mode")).toBe(false);
 });
 
 test("project settings do not show a project default runtime picker", async () => {

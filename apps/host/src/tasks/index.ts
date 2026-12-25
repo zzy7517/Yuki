@@ -31,6 +31,7 @@ import type {
   TaskResults,
   TaskWorkspaceMode,
   TaskWorkspaceResults,
+  LayerMountSlots,
   WorkspaceCleanupSettings,
   WorkspaceSessionInfo,
   WorkspaceSections,
@@ -38,6 +39,7 @@ import type {
   WorkspacesRunNowResult,
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
+  WorkspacesUnmountFinishedResult,
 } from "@yuki/client-contracts";
 import {
   configuredTiers,
@@ -53,6 +55,7 @@ import {
   worktreeInventory,
   removeDeadWorktree,
   takeAwayWorktree,
+  unmountLayer,
 } from "@yuki/reposcan";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
@@ -1128,6 +1131,7 @@ export class Tasks {
             );
           await removeDeadWorktree(root, path);
         },
+        unmountLayer: (path) => unmountLayer(path, root),
       },
     ];
     const ssh = this.#deps.ssh;
@@ -1178,6 +1182,16 @@ export class Tasks {
         removeDead: async (path) => {
           await ssh.worktree(id, "worktree.removeDead", { path });
         },
+        unmountLayer: async (path) => {
+          const program = ssh.program(id);
+          if (
+            program &&
+            !program.hello.capabilities.includes("worktree.unmountLayer")
+          ) {
+            return { outcome: "skipped", reason: "upgrade" };
+          }
+          return await ssh.worktree(id, "worktree.unmountLayer", { path });
+        },
       });
     }
     return out;
@@ -1220,7 +1234,7 @@ export class Tasks {
   #syncInbox(taskId: string): void {
     const task = this.board.detail(taskId);
     if (task === undefined) {
-      this.#inbox.archive([taskId]);
+      this.#inbox.forget(taskId);
       return;
     }
     const waiting = this.#questions.waiting(taskId);
@@ -1230,6 +1244,7 @@ export class Tasks {
       title: task.title,
       status: task.status,
       archived: task.archivedAt != null,
+      plan: task.status === "in_review" && this.board.isPlan(taskId),
       conversationId: task.conversationId,
       executorAgentId: executorOf(task),
       question: waiting,
@@ -1722,6 +1737,26 @@ export class Tasks {
                 throw new Error(
                   "The global Leader chat is unavailable; use ask_user or finish_task instead.",
                 );
+              if (input.report !== undefined) {
+                const source = this.board.find(taskId);
+                if (source) {
+                  const id = `report:${taskId}:${delivered.row.id}`;
+                  this.#inbox.note({
+                    id,
+                    sourceId: id,
+                    kind: "comment",
+                    taskId,
+                    title: source.title,
+                    number: source.number,
+                    detail: input.report,
+                    status: source.status,
+                    actorAgentId: agentId,
+                    conversationId: door.conversationId,
+                    messageId: delivered.row.id,
+                    at: delivered.row.createdAt,
+                  });
+                }
+              }
             },
             proposalConversation: (id, agent, projectId) =>
               this.#proposalConversation(id, agent, projectId),
@@ -1971,6 +2006,14 @@ export class Tasks {
   /** Read-only snapshot of workspace cleanup facts for host plugins such as `yuki.triage`. */
   workspacesSnapshot(): ReturnType<WorkspaceCleanup["list"]> {
     return this.#cleanup.list();
+  }
+
+  /** Push fresh LayerFS slot usage into the `workspaces` target (e.g. after `layerfs.setLimit`). */
+  updateLayerSlots(
+    machineId: string,
+    slots: LayerMountSlots | undefined,
+  ): void {
+    this.#cleanup.updateLayerSlots(machineId, slots);
   }
 
   /** Resolve and validate the real working directory and machine for a task temporary session. */
@@ -2319,6 +2362,11 @@ export class Tasks {
           `[workspaces] the startup look failed: ${messageOf(error)}`,
         );
       });
+      void this.#cleanup.refreshLayerSlots().catch((error: unknown) => {
+        this.#deps.warn(
+          `[workspaces] the startup LayerFS slot probe failed: ${messageOf(error)}`,
+        );
+      });
       hourly = setInterval(
         () => {
           this.#dedup.sweep();
@@ -2413,6 +2461,7 @@ export class Tasks {
             ...(this.#deps.chatQuestions?.() ?? []),
             ...this.#questions.list(),
           ],
+          reviews: (): InboxSections["reviews"] => this.#inbox.reviews(),
           approvals: (): InboxSections["approvals"] => ({ tools: [] }),
           items: (): InboxSections["items"] => {
             const items = this.#inbox.list("all");
@@ -2420,9 +2469,35 @@ export class Tasks {
               board.list({ usage: false }).map((t) => [t.id, t]),
             );
             return items.map((item) => {
+              if (
+                item.kind === "draft" &&
+                !item.archived &&
+                item.messageId &&
+                item.conversationId
+              ) {
+                const proposal = this.#deps.drafts.pending(
+                  item.conversationId,
+                  item.messageId,
+                );
+                const chat = this.#deps.conversations.get(item.conversationId);
+                if (
+                  proposal &&
+                  chat &&
+                  !chat.archived &&
+                  typeof proposal.data.description === "string"
+                )
+                  return {
+                    ...item,
+                    draft: proposal.data,
+                    actorAgentId: proposal.row.agentId,
+                    ...(chat.taskId ? { draftTaskId: chat.taskId } : {}),
+                  };
+              }
               if (!item.taskId) return item;
               const task = taskViews.get(item.taskId);
               if (!task) return item;
+              if (item.report)
+                return { ...item, title: task.title, status: task.status };
               const nextAction =
                 item.kind === "question"
                   ? "answer_question"
@@ -2451,7 +2526,7 @@ export class Tasks {
           this.#deps.conversationDrafts.discardForTask(taskId);
           shown.get(taskId)?.();
           shown.delete(taskId);
-          this.#inbox.archive([taskId]);
+          this.#inbox.forget(taskId);
         } else {
           const current = board.find(taskId);
           const currentRun =
@@ -3148,6 +3223,15 @@ export class Tasks {
           }),
       ),
 
+      // Safely checkpoint and unmount finished tasks' LayerFS mounts without deleting snapshots.
+      op(
+        wire,
+        "workspaces",
+        "unmountFinished",
+        (args): Promise<WorkspacesUnmountFinishedResult> =>
+          this.#cleanup.unmountFinished(args.optionalString("machineId")),
+      ),
+
       // A task's workspace as its chat's panel reads it (`task-workspace.ts`): the branch and
       // the changes, one file's diff, one file's words, the files walked, and a commit.
       // Read-only lookups are unordered so slow SSH reads never stall other calls on the socket.
@@ -3548,6 +3632,40 @@ export class Tasks {
           const chat = await this.#deps.answerChat?.(id, response);
           if (chat !== undefined) return chat;
           return await this.#questions.answer(id, response);
+        },
+      ),
+      op(
+        wire,
+        "inbox",
+        "review",
+        async (args): Promise<InboxResults["review"]> => {
+          const taskId = args.string("taskId");
+          const id = args.string("id");
+          const task = board.find(taskId);
+          if (
+            !task ||
+            task.id !== taskId ||
+            task.archivedAt != null ||
+            task.status !== "in_review" ||
+            (task.projectId !== null &&
+              !this.#deps.projects
+                .list()
+                .some((p) => p.id === task.projectId && !p.archived)) ||
+            this.#inbox.review(taskId)?.id !== id
+          )
+            throw new Refusal(
+              "expired",
+              "This delivery is no longer awaiting review.",
+            );
+          const decision = args.string("decision");
+          if (decision === "accept")
+            board.update(taskId, { status: "done" }, USER);
+          else if (decision === "return") {
+            const feedback = args.string("feedback").trim();
+            if (!feedback) throw new Error("Describe the changes needed.");
+            await board.returnForChanges(taskId, feedback, USER);
+          } else throw new Error("Expected accept or return.");
+          return { taskId };
         },
       ),
       op(wire, "inbox", "markRead", (args): InboxResults["markRead"] => ({

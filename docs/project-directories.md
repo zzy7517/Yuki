@@ -319,7 +319,7 @@ const { tasks } = await call("tasks", "create", {
 
 同一台 Yuki 主机下的本机（`primary`）与多台 SSH 执行机共用数据库，项目现分为两种形态：
 
-- **本地项目（`project_mode = 'local'`）**绑定单一 `machine_id` 与该机上的 `project_directory`。[迁移 0066](../apps/host/src/migrations/0066-directory-default-branch.sql) 在项目和目录的关联上保存可空的 `default_branch`。旧项目初始为空，共用目录的项目各自设置，解绑会移除该项目的设置。
+- **本地项目（`project_mode = 'local'`）**绑定单一 `machine_id` 与该机上的 `project_directory`。[迁移 0067](../apps/host/src/migrations/0067-directory-default-branch.sql) 在项目和目录的关联上保存可空的 `default_branch`。旧项目初始为空，共用目录的项目各自设置，解绑会移除该项目的设置。
 - **Git 项目（`project_mode = 'git'`）**：`project.machine_id = NULL`，在 `project_repo` 保存脱敏后的远端仓库定义（`remote_url`、`canonical_key`、`default_branch`，由 [`sanitizeGitRemote`](../packages/client-contracts/src/places/github.ts) 拒绝含密码/令牌、`file://` 与外部 helper）；在 `project_repo_checkout` 按 `(project_id, repo_id, machine_id)` 绑定每台机器的本地检出目录（复用 `directory` 表）；在 `project_machine_config` 保存按机默认执行者、Rust 加速和最近使用时间。
 
 主要规则与运行路径：

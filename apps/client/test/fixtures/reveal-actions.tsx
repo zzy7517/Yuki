@@ -4,7 +4,8 @@ import { Button, Label } from "../../src/components";
 import { Message } from "../../src/pages/chat/message";
 import { createHost, Host } from "../../src/services/host";
 
-const at = Date.UTC(2026, 10, 21, 9, 30);
+// The style test selects a local time on a date well before today and yesterday.
+const at = new Date(2020, 10, 21, 9, 30).getTime();
 
 const reply = (): MessageView => ({
   id: "ada-1",

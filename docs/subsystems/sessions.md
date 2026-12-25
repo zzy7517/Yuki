@@ -43,11 +43,21 @@
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
 4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
 
+[会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
+
+## 项目回复风格
+
+[项目设置](../../apps/client/src/pages/projects/project-detail.tsx)中的「ADHD 模式」默认关闭。[迁移 0066](../../apps/host/src/migrations/0066-project-adhd-mode.sql) 为新旧项目设置相同的默认值。主机通过 [projects.update](../../apps/host/src/project-update.ts) 保存 `adhdMode`。旧主机没有下发该字段或客户端无更新权限时隐藏开关。
+
+打开会话时，[主机](../../apps/host/src/host.ts) 按会话所属项目读取设置。开启后，项目聊天（含旧主聊天）、任务 Worker 和任务工作区自由聊天使用[内置规则](../../apps/host/src/project-style.ts)。首页 Leader、无项目聊天、取名和记忆整理不受影响。开关不打断活跃会话，恢复原生会话时沿用运行时已有的指令保留策略。
+
+[Sessions.open](../../apps/host/src/sessions/index.ts) 在本机和 SSH 上都将规则追加到智能体指令，通过 `appendSystemPrompt` 传入。不支持该选项时，[Sessions.run](../../apps/host/src/sessions/index.ts) 在新会话首条被接受的普通输入中附上规则，斜杠命令保持原样。不下载技能或修改用户的技能目录。验证见[会话范围](../../apps/host/test/leader-roles.test.ts)、[指令回退](../../apps/host/test/session-resume.test.ts)和 [SSH 启动](../../apps/host/test/ssh-agents.test.ts)。
+
 ## 聊天里的说明和答复
 
 [Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。
 
-所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
+所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。运行中，「查看全部」紧跟带有「停止」的过程段。即使[插话先于会话记录到达](../../apps/client/test/task-steer-timeline.test.tsx)，按钮也留在该段下方。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
 
 ## 运行中收到排队消息
 

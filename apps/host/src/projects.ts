@@ -117,6 +117,7 @@ export interface ProjectRecord {
   ownerAgentId: string | null;
   /** Whether the agents of the project are told, at the start of a turn of their own, of the task reports they have not seen. */
   shareReports: boolean;
+  adhdMode: boolean;
   /** Project-level Rust build acceleration override: inherit host setting, enable, or disable. */
   rustAcceleration: RustAccelerationMode;
   archived: boolean;
@@ -137,7 +138,7 @@ export interface ProjectRecord {
 }
 
 const COLUMNS =
-  "id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, rust_acceleration";
+  "id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, adhd_mode, rust_acceleration";
 
 const DIRECTORY_COLUMNS =
   "id, machine_id, path, git, git_remote_url, git_canonical_key, git_default_branch, created_at, updated_at";
@@ -229,6 +230,7 @@ function recordOf(
     kind: row.kind as ProjectRecord["kind"],
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
     shareReports: Number(row.share_reports) === 1,
+    adhdMode: Number(row.adhd_mode) === 1,
     rustAcceleration:
       row.rust_acceleration === "enabled" ||
       row.rust_acceleration === "disabled"
@@ -1327,12 +1329,14 @@ export class Projects {
       description?: string;
       archived?: boolean;
       shareReports?: boolean;
+      adhdMode?: boolean;
       rustAcceleration?: string;
     },
   ): ProjectRecord {
     const current = this.require(id);
     if (
       change.shareReports !== undefined ||
+      change.adhdMode !== undefined ||
       change.rustAcceleration !== undefined
     )
       this.#checkEditable(current);
@@ -1359,6 +1363,7 @@ export class Projects {
       name: name ?? current.name,
       description: change.description ?? current.description,
       archived: change.archived ?? current.archived,
+      adhdMode: change.adhdMode ?? current.adhdMode,
     };
     const shareReports = change.shareReports ?? current.shareReports;
     const rustAcceleration = requested ?? current.rustAcceleration;
@@ -1366,15 +1371,17 @@ export class Projects {
       next.name === current.name &&
       next.description === current.description &&
       next.archived === current.archived &&
+      next.adhdMode === current.adhdMode &&
       shareReports === current.shareReports &&
       rustAcceleration === current.rustAcceleration
     )
       return current;
     this.#store.run(
-      "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
+      "UPDATE project SET name = ?, description = ?, archived = ?, adhd_mode = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
       next.name,
       next.description,
       next.archived ? 1 : 0,
+      next.adhdMode ? 1 : 0,
       shareReports ? 1 : 0,
       rustAcceleration,
       this.#now(),
@@ -2451,6 +2458,7 @@ export class Projects {
       kind: input.kind,
       ownerAgentId: input.ownerAgentId,
       shareReports: false,
+      adhdMode: false,
       rustAcceleration: "inherit",
       archived: false,
       description: input.description,
@@ -2545,6 +2553,7 @@ export class Projects {
       kind: record.kind,
       ownerAgentId: record.ownerAgentId,
       shareReports: record.shareReports,
+      adhdMode: record.adhdMode,
       rustAcceleration: record.rustAcceleration,
       archived: record.archived,
       // Not yet asked reads as no: the answer comes with the next list.

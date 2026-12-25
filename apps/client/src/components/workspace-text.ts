@@ -78,6 +78,22 @@ export const atRiskOf = (view: WorkspaceView): boolean => {
   return at !== null && at !== undefined && (at.count > 0 || !at.complete);
 };
 
+/** Shared LayerFS mount-slot threshold classification: >= 80% warning, full error. */
+export function layerSlotSeverity(
+  used: number,
+  max: number,
+): "normal" | "warning" | "full" {
+  if (max <= 0 || used >= max) return "full";
+  if (used * 5 >= max * 4) return "warning";
+  return "normal";
+}
+
+/** Shared LayerFS mount-slot progress percentage (0–100). */
+export function layerSlotPercent(used: number, max: number): number {
+  if (max <= 0) return 100;
+  return Math.min(100, Math.max(0, Math.round((used / max) * 100)));
+}
+
 /** One line of what a machine last said of a worktree: its size, its changes, the ignored files a removal would lose, and how far ahead it is. Of one that is not there, or that git would not say of, nothing: the verdict's line says that. */
 export function factsText(view: WorkspaceView): string {
   const facts = view.facts;

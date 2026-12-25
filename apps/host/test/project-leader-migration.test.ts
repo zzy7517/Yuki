@@ -264,7 +264,8 @@ describe("the migration that gives a project one Leader and an agent one context
         "0063-artifacts",
         "0064-task-priority",
         "0065-task-dispatch",
-        "0066-directory-default-branch",
+        "0066-project-adhd-mode",
+        "0067-directory-default-branch",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
@@ -310,6 +311,12 @@ describe("the migration that gives a project one Leader and an agent one context
           (row) => row.leader_agent_id === null && row.follows_home === 0,
         ),
       ).toBe(true);
+      expect(
+        db.prepare("SELECT DISTINCT adhd_mode FROM project").all(),
+      ).toEqual([{ adhd_mode: 0 }]);
+      expect(() => db.exec("UPDATE project SET adhd_mode = 2")).toThrow(
+        /CHECK/,
+      );
       // Nothing is shared until someone turns it on, and no old chat is made the main one.
       expect(
         db

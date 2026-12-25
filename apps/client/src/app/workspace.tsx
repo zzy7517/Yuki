@@ -123,7 +123,7 @@ import { machineRefusalText } from "../services/machine-refusal";
 import { problemText } from "../services/problem-text";
 import { hostDisplayOrigin, hostIdentity } from "../services/host-storage-key";
 import { follow, useHost } from "../services/host";
-import { dismissTop, topDismissable } from "../ui/behaviors";
+import { dismissTop, shortcuts, topDismissable } from "../ui/behaviors";
 import { bindEscapeStack, trackPopup } from "../ui/behaviors/dismissable";
 import { backAction } from "./back";
 
@@ -679,7 +679,7 @@ export function Workspace(props: {
   bindEscapeStack();
   // Settings keeps the previous page mounted, including its tab shortcuts.
   trackPopup(() => Boolean(settings()));
-  keymap.bind("mod+k", () => palette.set(true), { when: "always" });
+  keymap.bind(shortcuts.palette, () => palette.set(true), { when: "always" });
   // Plain F6 for the app, with `mod` for a browser whose toolbar takes the plain one.
   keymap.bind({
     f6: () => areas.next(),
@@ -1156,6 +1156,8 @@ export function Workspace(props: {
             attachExpandList={attachListToggle}
             onPending={() => navigate("pending")}
             onTask={openTask}
+            onNeedConversation={openConversationTarget}
+            onNeedChannels={() => showSettings("Messaging")}
             onOpenTasksOverview={
               features.tasks() ? () => navigate("tasks") : undefined
             }

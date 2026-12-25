@@ -25,10 +25,10 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { sendShortcut } from "../../components/editor";
 import { showToast } from "../../components/toast";
 import { border, control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { shortcuts } from "../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -469,7 +469,7 @@ export function TaskDraftDetail(props: {
                 : uiText("confirmAndStart")
             }
             tone="primary"
-            shortcut={props.phone ? undefined : sendShortcut}
+            shortcut={props.phone ? undefined : shortcuts.modEnter}
             disabled={!canConfirm() && !busy()}
             busy={busy()}
             onPress={() => void confirm()}
