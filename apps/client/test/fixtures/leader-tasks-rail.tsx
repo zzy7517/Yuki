@@ -6,8 +6,17 @@ import type {
   MachineView,
   ProjectView,
 } from "@yuki/client-contracts";
-import { colorScheme, mount, signal, Text, UrlScheme, View } from "nsh";
-import { Button, Fonts, Palette, palette } from "../../src/components";
+import {
+  colorScheme,
+  mount,
+  Overlay,
+  signal,
+  Text,
+  UrlScheme,
+  View,
+} from "nsh";
+import { Button, Fonts, Palette, palette, Screen } from "../../src/components";
+import { layer } from "../../src/components/tokens";
 import {
   ConversationPanel,
   type PanelTab,
@@ -518,12 +527,26 @@ function Fixture() {
         ]
       : [],
   );
+  const markdown = query.get("markdown") === "1";
+  const layoutMode = query.get("layout") === "phone" ? "phone" : "desktop";
   const reviews = needs
     ? [
         {
           id: "rev",
           taskId: "other",
-          summary: "登录回调已修复，附 Android 和 iOS 的回归记录。",
+          summary: markdown
+            ? [
+                "## 移动端登录修复说明",
+                "",
+                "- 修复 **OAuth 回调** 在 `iOS_WKWebView` 下的重定向丢失问题",
+                "- 补充 [回归测试报告](https://example.com/report) 与真机验证记录",
+                "",
+                "| 平台 | 结果 |",
+                "| :--- | :--- |",
+                "| Android | 通过 |",
+                "| iOS | 通过 |",
+              ].join("\n")
+            : "登录回调已修复，附 Android 和 iOS 的回归记录。",
           at: now - minute,
         },
         {
@@ -631,6 +654,15 @@ function Fixture() {
       if (method === "confirmDraft" || method === "discardDraft")
         inboxItems.update((rows) => rows.filter((i) => i.kind !== "draft"));
       if (method === "review") reviews.shift();
+      if (domain === "tasks" && method === "update") {
+        const taskId = "taskId" in input ? String(input.taskId) : "";
+        const status = "status" in input ? String(input.status) : "";
+        if (taskId && status === "later") {
+          tasks.update((all) =>
+            all.map((t) => (t.id === taskId ? { ...t, status: "later" } : t)),
+          );
+        }
+      }
       if (method === "markRead")
         inboxItems.update((rows) =>
           rows.map((r) => (ids.includes(r.id) ? { ...r, unread: false } : r)),
@@ -654,6 +686,7 @@ function Fixture() {
               "inbox.markRead",
               "tasks.confirmDraft",
               "tasks.discardDraft",
+              "tasks.update",
               "conversations.answerAsk",
               "channels.confirmPair",
               "channels.rejectPair",
@@ -713,183 +746,197 @@ function Fixture() {
   const scheme = () => forcedScheme ?? colorScheme();
 
   return (
-    <Palette.Provider value={() => palette(scheme(), "default")}>
-      <Fonts.Provider value={() => ({ interface: "", mono: "" })}>
-        <Host.Provider value={host}>
-          <View style={{ flex: 1 }}>
-            <ConversationPanel
-              id={chatId}
-              layout="desktop"
-              drawer={false}
-              tab={tab}
-              global
-              model={model}
-              members={[]}
-              group={false}
-              memberSteps=""
-              onToggleSteps={noop}
-              onInvite={noop}
-              onRemove={noop}
-              onTask={(id) => openedTask.set(id)}
-              onOpenOverview={() => openedOverview.update((n) => n + 1)}
-              onRelatedTask={noop}
-              onCloseTask={noop}
-              onCloseDrawer={noop}
-            />
-            <If when={needs && showControls}>
-              <Text>{`attempts:${attempts()}`}</Text>
-              <If when={arrivals}>
-                <Button
-                  label="Receive question"
-                  onPress={() => {
-                    pendingInteractions.set(initialPending);
-                    sync();
-                  }}
-                />
-                <Button
-                  label="Withdraw question"
-                  onPress={() => {
-                    pendingInteractions.set([]);
-                    sync();
-                  }}
-                />
+    <Screen.Provider value={() => layoutMode}>
+      <Palette.Provider value={() => palette(scheme(), "default")}>
+        <Fonts.Provider value={() => ({ interface: "", mono: "" })}>
+          <Host.Provider value={host}>
+            <View style={{ flex: 1 }}>
+              <ConversationPanel
+                id={chatId}
+                layout={layoutMode}
+                drawer={false}
+                tab={tab}
+                global
+                model={model}
+                members={[]}
+                group={false}
+                memberSteps=""
+                onToggleSteps={noop}
+                onInvite={noop}
+                onRemove={noop}
+                onTask={(id) => openedTask.set(id)}
+                onOpenOverview={() => openedOverview.update((n) => n + 1)}
+                onRelatedTask={noop}
+                onCloseTask={noop}
+                onCloseDrawer={noop}
+              />
+              <If when={needs && showControls}>
+                <Text>{`attempts:${attempts()}`}</Text>
+                <If when={arrivals}>
+                  <Button
+                    label="Receive question"
+                    onPress={() => {
+                      pendingInteractions.set(initialPending);
+                      sync();
+                    }}
+                  />
+                  <Button
+                    label="Withdraw question"
+                    onPress={() => {
+                      pendingInteractions.set([]);
+                      sync();
+                    }}
+                  />
+                </If>
+                <If when={query.get("reconnect") === "1"}>
+                  <Button
+                    label="Disconnect"
+                    onPress={() =>
+                      host.state.set({
+                        ...host.state(),
+                        status: "reconnecting",
+                      })
+                    }
+                  />
+                  <Button
+                    label="Reconnect after remote changes"
+                    onPress={() => {
+                      pendingInteractions.set([]);
+                      channels = [];
+                      tasks.update((all) =>
+                        all.map((t) =>
+                          t.id === "live" ? { ...t, status: "cancelled" } : t,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                </If>
+                <If when={retry}>
+                  <Overlay
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      bottom: 0,
+                      zIndex: layer.toast,
+                    }}
+                  >
+                    <Text>{host.error()}</Text>
+                    <Button label="Fail reply" onPress={() => release?.()} />
+                  </Overlay>
+                </If>
+                <Text testID="needs-rpc">{lastRpc()}</Text>
+                <Text testID="needs-opened">{openedTask()}</Text>
               </If>
-              <If when={query.get("reconnect") === "1"}>
-                <Button
-                  label="Disconnect"
-                  onPress={() =>
-                    host.state.set({ ...host.state(), status: "reconnecting" })
-                  }
-                />
-                <Button
-                  label="Reconnect after remote changes"
-                  onPress={() => {
-                    pendingInteractions.set([]);
-                    channels = [];
-                    tasks.update((all) =>
-                      all.map((t) =>
-                        t.id === "live" ? { ...t, status: "cancelled" } : t,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
+              <If when={!needs && showControls}>
+                <View testID="fixture-controls" style={{ flexShrink: 0 }}>
+                  <Text testID="opened-task">{`opened:${openedTask()}`}</Text>
+                  <Text testID="opened-overview">{`overview:${openedOverview()}`}</Text>
+                  <Text testID="last-rpc">{`rpc:${lastRpc()}`}</Text>
+                  <Button
+                    label="Promote #198 to review"
+                    onPress={() => {
+                      tasks.update((all) =>
+                        all.map((t) =>
+                          t.id === "t-198"
+                            ? {
+                                ...t,
+                                status: "in_review",
+                                runStatus: "completed",
+                                lastActivityAt: now,
+                              }
+                            : t,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                  <Button
+                    label="Complete #197"
+                    onPress={() => {
+                      tasks.update((all) =>
+                        all.map((t) =>
+                          t.id === "t-197"
+                            ? {
+                                ...t,
+                                status: "done",
+                                runStatus: "completed",
+                                lastActivityAt: now,
+                              }
+                            : t,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                  <Button
+                    label="Fail #190"
+                    onPress={() => {
+                      tasks.update((all) =>
+                        all.map((t) =>
+                          t.id === "t-190"
+                            ? {
+                                ...t,
+                                status: "in_progress",
+                                runStatus: "failed",
+                                lastActivityAt: now,
+                              }
+                            : t,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                  <Button
+                    label="Answer #195"
+                    onPress={() => {
+                      inboxItems.update((all) =>
+                        all.map((i) =>
+                          i.id === "t-195" ? { ...i, archived: true } : i,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                  <Button
+                    label="Reopen #194"
+                    onPress={() => {
+                      tasks.update((all) =>
+                        all.map((t) =>
+                          t.id === "t-194"
+                            ? {
+                                ...t,
+                                status: "in_progress",
+                                runStatus: "running",
+                                runStartedAt: now - 2 * minute,
+                                lastActivityAt: now,
+                              }
+                            : t,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                  <Button
+                    label="Reassign #198"
+                    onPress={() => {
+                      tasks.update((all) =>
+                        all.map((t) =>
+                          t.id === "t-198"
+                            ? { ...t, assigneeAgentId: "a-cursor" }
+                            : t,
+                        ),
+                      );
+                      sync();
+                    }}
+                  />
+                </View>
               </If>
-              <If when={retry}>
-                <Text>{host.error()}</Text>
-                <Button label="Fail reply" onPress={() => release?.()} />
-              </If>
-              <Text testID="needs-rpc">{lastRpc()}</Text>
-              <Text testID="needs-opened">{openedTask()}</Text>
-            </If>
-            <If when={!needs && showControls}>
-              <View testID="fixture-controls" style={{ flexShrink: 0 }}>
-                <Text testID="opened-task">{`opened:${openedTask()}`}</Text>
-                <Text testID="opened-overview">{`overview:${openedOverview()}`}</Text>
-                <Text testID="last-rpc">{`rpc:${lastRpc()}`}</Text>
-                <Button
-                  label="Promote #198 to review"
-                  onPress={() => {
-                    tasks.update((all) =>
-                      all.map((t) =>
-                        t.id === "t-198"
-                          ? {
-                              ...t,
-                              status: "in_review",
-                              runStatus: "completed",
-                              lastActivityAt: now,
-                            }
-                          : t,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
-                <Button
-                  label="Complete #197"
-                  onPress={() => {
-                    tasks.update((all) =>
-                      all.map((t) =>
-                        t.id === "t-197"
-                          ? {
-                              ...t,
-                              status: "done",
-                              runStatus: "completed",
-                              lastActivityAt: now,
-                            }
-                          : t,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
-                <Button
-                  label="Fail #190"
-                  onPress={() => {
-                    tasks.update((all) =>
-                      all.map((t) =>
-                        t.id === "t-190"
-                          ? {
-                              ...t,
-                              status: "in_progress",
-                              runStatus: "failed",
-                              lastActivityAt: now,
-                            }
-                          : t,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
-                <Button
-                  label="Answer #195"
-                  onPress={() => {
-                    inboxItems.update((all) =>
-                      all.map((i) =>
-                        i.id === "t-195" ? { ...i, archived: true } : i,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
-                <Button
-                  label="Reopen #194"
-                  onPress={() => {
-                    tasks.update((all) =>
-                      all.map((t) =>
-                        t.id === "t-194"
-                          ? {
-                              ...t,
-                              status: "in_progress",
-                              runStatus: "running",
-                              runStartedAt: now - 2 * minute,
-                              lastActivityAt: now,
-                            }
-                          : t,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
-                <Button
-                  label="Reassign #198"
-                  onPress={() => {
-                    tasks.update((all) =>
-                      all.map((t) =>
-                        t.id === "t-198"
-                          ? { ...t, assigneeAgentId: "a-cursor" }
-                          : t,
-                      ),
-                    );
-                    sync();
-                  }}
-                />
-              </View>
-            </If>
-          </View>
-        </Host.Provider>
-      </Fonts.Provider>
-    </Palette.Provider>
+            </View>
+          </Host.Provider>
+        </Fonts.Provider>
+      </Palette.Provider>
+    </Screen.Provider>
   );
 }
 

@@ -353,6 +353,7 @@ export function ConversationPanel(props: {
               <SmoothScroll style={grow} scrollbar={false}>
                 <NeedsYou
                   items={items()}
+                  layout={props.layout}
                   onTask={props.onTask}
                   onConversation={props.onNeedConversation}
                   onChannels={props.onNeedChannels}

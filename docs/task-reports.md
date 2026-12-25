@@ -30,7 +30,7 @@ Worker 调用 `create_subtask` 或 `draft_task` 后可以继续自己的工作�
 
 ### 全局 Leader 右栏的「待我处理」
 
-[待我处理](../apps/client/src/pages/chat/needs-you.tsx)汇集[可见项目的具体事项](../apps/client/src/pages/chat/needs-you-model.ts)，包括从看板或其他聊天发起的工作。「待我处理」和「任务」是并列页签。前者的数字只计需操作事项，未读汇报在页签内单独列出。后者只展示本聊天的任务进度。首次打开时有事项就显示「待我处理」，全部处理完会隐藏该页签并回到「任务」。查看任务或文件时新事项不会切走当前页签。普通进度、运行失败和阻塞状态本身不会新增事项。没有 `inbox.review` 能力的旧主机沿用原右栏。
+[待我处理](../apps/client/src/pages/chat/needs-you.tsx)汇集[可见项目的具体事项](../apps/client/src/pages/chat/needs-you-model.ts)，包括从看板或其他聊天发起的工作。「待我处理」和「任务」是并列页签。前者的数字只计需操作事项，未读汇报在页签内底部默认折叠列出（无阻断事项时自动展开）。右栏采用顶部焦点单卡加多条单行队列展示，正文预览经[纯文本剥离](../apps/client/src/pages/chat/needs-you-preview.ts)截断，全文阅读、提问作答与打回修改统一在[640px 滑出抽屉](../apps/client/src/pages/chat/needs-you-drawer.tsx)（手机端为底部抽屉）内连续处理。后者只展示本聊天的任务进度。首次打开时有事项就显示「待我处理」，全部处理完会隐藏该页签并回到「任务」。查看任务或文件时新事项不会切走当前页签。普通进度、运行失败和阻塞状态本身不会新增事项。没有 `inbox.review` 能力的旧主机沿用原右栏。
 
 - 任务问题沿用 `inbox.answer`。运行时提问沿用原会话的 `conversations.answerAsk`，用回复和请求 ID 区分同一轮的先后提问。选择、文字、选项说明和保密字段沿用原问题约定。
 - [主机](../apps/host/src/tasks/inbox.ts)从进入待验收的活动和本次交付生成 `inbox.reviews`，重启时从任务记录重建。验收展示正式摘要，缺少摘要时显示任务标题。通过会完成任务，打回须填写修改意见，意见进入原执行会话并继续工作。再次交付后旧按钮失效。汇总计划不参与验收。

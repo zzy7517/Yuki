@@ -462,18 +462,25 @@ for (const locale of ["zh-CN", "en-US"] as const) {
   }
 }
 
-const openNeeds = (params = "") =>
+const openNeeds = (
+  params = "",
+  options: {
+    width?: number;
+    height?: number;
+    colorScheme?: "dark" | "light";
+  } = {},
+) =>
   open(fixture, {
     platform: "web",
-    width: 340,
-    height: 1500,
-    colorScheme: "light",
+    width: options.width ?? 1100,
+    height: options.height ?? 900,
+    colorScheme: options.colorScheme ?? "light",
     locale: "zh-CN",
     reducedMotion: true,
     urlScheme: `yuki://fixture/?scenario=needs&controls=1&${params}`,
   });
 
-test("handles cross-project delivery, decision and independent reports without leaving the rail", async () => {
+test("handles cross-project delivery, decision and independent reports via spotlight hero, 1-line queue, and 640px drawer", async () => {
   const app = await openNeeds();
   await app.waitFor("id:needs-you");
   expect(app.shows("label:待我处理 >> text:3")).toBe(true);
@@ -482,18 +489,51 @@ test("handles cross-project delivery, decision and independent reports without l
   expect(app.shows("id:panel-waiting")).toBe(false);
   expect(app.shows("text:Invisible delivery")).toBe(false);
   expect(app.shows("id:leader-status-running")).toBe(false);
-  expect(app.shows("text:推荐增量更新，避免中断搜索服务。")).toBe(true);
   expect(app.shows("id:leader-tasks")).toBe(false);
-  await app.press("label:orca · #381 修复移动端登录");
+
+  // Style 4: only 1 spotlight hero card + 1-line queue of 3 + collapsed reports fold.
+  expect(app.shows("id:needs-hero-card")).toBe(true);
+  expect(app.shows("id:needs-queue")).toBe(true);
+  expect(app.shows("id:needs-hero-meta >> text:1 / 3")).toBe(true);
+  expect(app.shows("id:needs-report-row-report:r0")).toBe(false);
+
+  // Clicking review in queue switches spotlight hero card without leaving the rail.
+  await app.press("id:needs-queue-row-rev");
+  expect(app.shows("id:needs-hero-meta >> text:3 / 3")).toBe(true);
+  expect(app.shows("id:needs-hero-title >> text:#381 修复移动端登录")).toBe(
+    true,
+  );
+  // No inline feedback field or permanent source button inside the hero card.
+  expect(app.shows("label:哪里需要修改？")).toBe(false);
+  expect(app.shows("id:needs-hero-card >> label:查看来源")).toBe(false);
+
+  // Clicking the already-selected queue row opens the 640px slide-out drawer.
+  await app.press("id:needs-queue-row-rev");
+  await app.waitFor("id:needs-drawer-body");
+  await app.press("id:needs-drawer-source");
   expect(app.shows("text:other")).toBe(true);
+  expect(app.shows("id:needs-drawer-body")).toBe(false);
+
+  // Re-open drawer from hero card, toggle on-demand return feedback, and submit.
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-body");
+  expect(app.shows("label:哪里需要修改？")).toBe(false);
+  await app.press("id:needs-drawer-return-toggle");
+  await app.waitFor("label:哪里需要修改？");
+  await expect(app.press("id:needs-drawer-return-submit")).rejects.toThrow(
+    "is disabled",
+  );
   await app.type("label:哪里需要修改？", "补充录屏");
-  await app.press("label:打回修改");
+  await app.press("id:needs-drawer-return-submit");
   expect(
     app.shows(
       'text:inbox.review:{"taskId":"other","id":"rev","decision":"return","feedback":"补充录屏"}',
     ),
   ).toBe(true);
   expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+
+  // Continuous review: drawer stays open and advances to the remaining decision item.
+  await app.waitFor("text:推荐增量更新，避免中断搜索服务。");
   const longOption = app.layout(
     "label:全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
   );
@@ -508,39 +548,45 @@ test("handles cross-project delivery, decision and independent reports without l
       'text:inbox.answer:{"id":"decision","response":{"kind":"selection","selections":["增量更新"],"comment":"先灰度"}}',
     ),
   ).toBe(true);
-  await app.press("label:拒绝私聊");
+
+  // Drawer advances to the last remaining action (permission); rejecting it closes drawer & auto-expands reports.
+  await app.waitFor("id:needs-drawer-deny");
+  await app.press("id:needs-drawer-deny");
   expect(
     app.shows(
       'text:channels.rejectPair:{"channelId":"ch1","code":"one-time","senderId":"2048"}',
     ),
   ).toBe(true);
+  expect(app.shows("id:needs-drawer-body")).toBe(false);
   expect(app.accessibility("label:待我处理")?.selected).toBe(true);
   expect(app.shows("label:待我处理 >> text:0")).toBe(false);
-  await app.press("label:标为已读 >> nth=0");
+  await app.waitFor("id:needs-report-row-report:r0");
+
+  // Click report row -> read full text in drawer -> mark read advances to 2nd report -> closes and returns to Tasks.
+  await app.press("id:needs-report-row-report:r0");
+  await app.waitFor("id:needs-drawer-mark-read");
+  await app.press("id:needs-drawer-mark-read");
   expect(app.shows("text:1 条汇报")).toBe(true);
-  expect(app.shows("text:回归测试通过，耗时 42 秒。")).toBe(true);
-  await app.press("label:标为已读");
+  await app.waitFor("id:needs-drawer-body >> text:回归测试通过，耗时 42 秒。");
+  await app.press("id:needs-drawer-mark-read");
   expect(app.shows("id:needs-you")).toBe(false);
   expect(app.shows("label:待我处理")).toBe(false);
   expect(app.accessibility("label:任务")?.selected).toBe(true);
   expect(app.shows("id:leader-task-row-live")).toBe(true);
 });
 
-test("accepts the current submission, answers in words, and only allows an unexpired pairing", async () => {
+test("accepts the current submission, answers in words, moves review to later, and only allows an unexpired pairing", async () => {
   const app = await openNeeds();
   await app.waitFor("id:needs-you");
-  await app.press("label:允许私聊");
+  await app.press("id:needs-hero-allow");
   expect(
     app.shows(
       'text:channels.confirmPair:{"channelId":"ch1","code":"one-time","senderId":"2048"}',
     ),
   ).toBe(true);
-  await app.press("label:验收通过");
-  expect(
-    app.shows(
-      'text:inbox.review:{"taskId":"other","id":"rev","decision":"accept"}',
-    ),
-  ).toBe(true);
+  // Hero card advances to decision -> open drawer via primary CTA and answer in words.
+  await app.press("id:needs-hero-answer");
+  await app.waitFor("label:你的回答");
   await app.type("label:你的回答", "先灰度");
   await app.press("label:发送回答");
   expect(
@@ -548,11 +594,34 @@ test("accepts the current submission, answers in words, and only allows an unexp
       'text:inbox.answer:{"id":"decision","response":{"kind":"freeform","text":"先灰度"}}',
     ),
   ).toBe(true);
+  // Drawer advances to final review -> accept directly.
+  await app.waitFor("id:needs-drawer-approve");
+  await app.press("id:needs-drawer-approve");
+  expect(
+    app.shows(
+      'text:inbox.review:{"taskId":"other","id":"rev","decision":"accept"}',
+    ),
+  ).toBe(true);
+  app.dispose();
+
+  // Verify moving review to "later" directly from spotlight hero card.
+  const laterApp = await openNeeds();
+  await laterApp.waitFor("id:needs-you");
+  await laterApp.press("id:needs-queue-row-rev");
+  await laterApp.press("id:needs-hero-later");
+  expect(
+    laterApp.shows('text:tasks.update:{"taskId":"other","status":"later"}'),
+  ).toBe(true);
+  expect(laterApp.shows("label:待我处理 >> text:2")).toBe(true);
+  laterApp.dispose();
 });
 
 test("drops repeated sends while pending and keeps the decision and text after failure", async () => {
   const app = await openNeeds("retry=1");
   await app.waitFor("id:needs-you");
+  await app.press("id:needs-queue-row-decision");
+  await app.press("id:needs-hero-answer");
+  await app.waitFor("label:你的回答");
   await app.type("label:你的回答", "先灰度");
   await app.press("label:发送回答");
   await expect(app.press("label:发送回答")).rejects.toThrow("is disabled");
@@ -573,14 +642,20 @@ test("keeps the native request id and option reason, and resolves a separate tas
   const app = await openNeeds("native=1&draft=1");
   await app.waitFor("id:needs-you");
   expect(app.shows("label:待我处理 >> text:4")).toBe(true);
-  expect(app.shows("text:stable · 推荐，已通过测试")).toBe(true);
+  await app.press("id:needs-queue-row-decision");
+  await app.press("id:needs-hero-answer");
+  await app.waitFor("text:stable · 推荐，已通过测试");
   await app.press("label:stable. 推荐，已通过测试");
   expect(
     app.shows(
       'text:conversations.answerAsk:{"conversationId":"global-leader-chat","messageId":"reply","requestId":"request","answer":{"kind":"answered","answers":{"branch":{"selected":["stable"]}}}}',
     ),
   ).toBe(true);
-  await app.press("label:创建并启动");
+  // Answering decision advances selection to the draft at the same slot; closing drawer leaves hero on it.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
+  expect(app.shows("id:needs-hero-title >> text:更新索引文档")).toBe(true);
+  await app.press("id:needs-hero-confirm");
   expect(
     app.shows(
       'text:tasks.confirmDraft:{"conversationId":"global-leader-chat","messageId":"proposal"}',
@@ -592,16 +667,24 @@ test("keeps the native request id and option reason, and resolves a separate tas
 test("reconnects without replaying a reply or keeping a resolved pairing and cancelled task", async () => {
   const app = await openNeeds("reconnect=1");
   await app.waitFor("id:needs-you");
+  await app.press("id:needs-queue-row-decision");
+  await app.press("id:needs-hero-answer");
+  await app.waitFor("label:你的回答");
   await app.type("label:你的回答", "先灰度");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
   await app.press("label:Disconnect");
-  await expect(app.press("label:发送回答")).rejects.toThrow("is disabled");
-  await expect(app.press("label:允许私聊")).rejects.toThrow("is disabled");
+  await app.press("id:needs-queue-row-rev");
+  await expect(app.press("id:needs-hero-approve")).rejects.toThrow(
+    "is disabled",
+  );
   await app.press("label:Reconnect after remote changes");
   expect(app.shows("label:待我处理 >> text:1")).toBe(true);
-  expect(app.shows("label:验收通过")).toBe(true);
-  expect(app.shows("label:允许私聊")).toBe(false);
-  expect(app.shows("label:发送回答")).toBe(false);
-  expect(app.shows("label:标为已读")).toBe(false);
+  // Queue hides automatically when only 1 action remains.
+  expect(app.shows("id:needs-queue")).toBe(false);
+  expect(app.shows("id:needs-hero-approve")).toBe(true);
+  expect(app.shows("id:needs-hero-allow")).toBe(false);
+  expect(app.shows("id:needs-hero-answer")).toBe(false);
   expect(app.shows("text:attempts:0")).toBe(true);
 });
 
@@ -611,19 +694,36 @@ test("Needs You and Tasks are peer tabs and unfinished feedback survives inspect
   expect(app.accessibility("label:待我处理")?.selected).toBe(true);
   expect(app.shows("label:任务 >> text:2")).toBe(true);
   expect(app.shows("label:打开任务总览")).toBe(false);
+  // Empty return toggle resets on close; non-empty feedback survives closing drawer and switching tabs.
+  await app.press("id:needs-queue-row-rev");
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-return-toggle");
+  await app.press("id:needs-drawer-return-toggle");
+  await app.waitFor("label:哪里需要修改？");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-return-toggle");
+  expect(app.shows("label:哪里需要修改？")).toBe(false);
+  await app.press("id:needs-drawer-return-toggle");
   await app.type("label:哪里需要修改？", "请补充录屏");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
+
   await app.press("label:任务");
   await app.waitFor("id:leader-task-row-live");
   expect(app.shows("id:leader-status-running >> text:1 运行中")).toBe(true);
   expect(app.shows("id:leader-tasks-group-attention")).toBe(false);
   expect(app.shows("label:打开任务总览")).toBe(true);
-  expect(app.shows("label:验收通过")).toBe(false);
+  expect(app.shows("id:needs-hero-approve")).toBe(false);
   await app.press("label:文件");
   expect(app.shows("id:leader-tasks")).toBe(false);
   expect(app.shows("id:leader-status-running")).toBe(false);
-  expect(app.shows("label:验收通过")).toBe(false);
+  expect(app.shows("id:needs-hero-approve")).toBe(false);
   await app.press("label:待我处理");
-  await app.press("label:打回修改");
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-return-submit");
+  await app.press("id:needs-drawer-return-submit");
   expect(
     app.shows(
       'text:inbox.review:{"taskId":"other","id":"rev","decision":"return","feedback":"请补充录屏"}',
@@ -649,4 +749,60 @@ test("incoming items never switch away from Tasks or Files and the empty tab dis
   await app.press("label:Withdraw question");
   await app.waitFor("id:leader-tasks");
   expect(app.shows("label:待我处理")).toBe(false);
+});
+
+for (const scheme of ["light", "dark"] as const) {
+  test(`strips Markdown in hero preview and opens 640px side drawer with stepping (${scheme})`, async () => {
+    const app = await openNeeds("markdown=1", {
+      width: 1100,
+      height: 900,
+      colorScheme: scheme,
+    });
+    await app.waitFor("id:needs-you");
+    await app.press("id:needs-queue-row-rev");
+
+    // Hero preview strips raw Markdown syntax while preserving readable text.
+    const previewTexts = app.texts();
+    expect(previewTexts.some((t) => t.includes("移动端登录修复说明"))).toBe(
+      true,
+    );
+    expect(previewTexts.some((t) => t.includes("## 移动端"))).toBe(false);
+    expect(previewTexts.some((t) => t.includes("**OAuth"))).toBe(false);
+
+    // Open 640px right-edge drawer and verify geometry + stepper navigation.
+    await app.press("id:needs-hero-open");
+    await app.waitFor("id:needs-drawer-body");
+    const dialog = app.layout("role:dialog")!;
+    expect(dialog.width).toBe(640);
+    expect(dialog.height).toBe(900);
+    expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+
+    await app.press("id:needs-drawer-prev");
+    expect(app.shows("id:needs-drawer-stepper >> text:2 / 3")).toBe(true);
+    await app.press("id:needs-drawer-next");
+    expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+
+    // Escape closes the drawer via Modal's dismissible stack.
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
+    app.dispose();
+  });
+}
+
+test("renders reading drawer as bottom sheet on phone layout", async () => {
+  const app = await openNeeds("markdown=1&layout=phone", {
+    width: 390,
+    height: 844,
+    colorScheme: "dark",
+  });
+  await app.waitFor("id:needs-you");
+  await app.press("id:needs-queue-row-rev");
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-body");
+
+  const dialog = app.layout("role:dialog")!;
+  expect(dialog.width).toBe(390);
+  expect(dialog.height).toBeLessThan(844);
+  expect(dialog.y).toBeGreaterThan(0);
+  app.dispose();
 });

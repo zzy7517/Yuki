@@ -92,6 +92,93 @@ export function QuestionForm(props: {
         : { kind: "freeform", text: reply().trim() },
     );
   }
+  const body = (
+    <View
+      style={
+        props.sheet
+          ? {
+              paddingTop: space[4],
+              paddingHorizontal: space[16],
+              gap: space[12],
+            }
+          : { gap: space[12] }
+      }
+    >
+      <If when={props.sheet}>
+        <Label variant="caption" tone="muted">
+          {[conversation()?.name, relativeTime(props.item.createdAt)]
+            .filter(Boolean)
+            .join(" · ")}
+        </Label>
+      </If>
+      <Selectable style={{ gap: props.sheet ? space[12] : space[8] }}>
+        <Label>{props.item.prompt}</Label>
+        <If when={props.item.context}>
+          {(text) => (
+            <Label variant="small" tone="muted">
+              {text()}
+            </Label>
+          )}
+        </If>
+      </Selectable>
+      <View
+        style={
+          props.sheet
+            ? { gap: space[8] }
+            : { ...row, flexWrap: "wrap", gap: space[4] }
+        }
+      >
+        <Each of={props.item.options}>
+          {(option) =>
+            props.sheet ? (
+              <Button
+                label={option()}
+                selected={selected().includes(option())}
+                tone={selected().includes(option()) ? "primary" : "plain"}
+                end={selected().includes(option()) ? "check" : undefined}
+                size={control.touch}
+                style={{
+                  width: "100%",
+                  justifyContent: "space-between",
+                  paddingHorizontal: space[12],
+                }}
+                onPress={() => toggle(option())}
+              />
+            ) : (
+              <Choice
+                showHint
+                label={option()}
+                selected={selected().includes(option())}
+                disabled={!!busy() || offline()}
+                onPress={() => toggle(option())}
+              />
+            )
+          }
+        </Each>
+      </View>
+      <Field
+        label={uiText("yourAnswer")}
+        value={reply()}
+        placeholder={
+          props.sheet
+            ? uiText("orWriteYourOwnAnswer")
+            : uiText("yourAnswerProgress")
+        }
+        onChange={reply.set}
+        onSubmit={() => {
+          if (!props.sheet) void submit();
+        }}
+        style={
+          props.sheet
+            ? {
+                height: control.touch,
+                paddingHorizontal: space[12],
+              }
+            : undefined
+        }
+      />
+    </View>
+  );
   return (
     <View
       style={{
@@ -99,93 +186,11 @@ export function QuestionForm(props: {
         backgroundColor: c().canvas,
       }}
     >
-      <SmoothScroll style={props.sheet ? grow : undefined} scrollbar={false}>
-        <View
-          style={
-            props.sheet
-              ? {
-                  paddingTop: space[4],
-                  paddingHorizontal: space[16],
-                  gap: space[12],
-                }
-              : { gap: space[8] }
-          }
-        >
-          <If when={props.sheet}>
-            <Label variant="caption" tone="muted">
-              {[conversation()?.name, relativeTime(props.item.createdAt)]
-                .filter(Boolean)
-                .join(" · ")}
-            </Label>
-          </If>
-          <Selectable style={{ gap: props.sheet ? space[12] : space[8] }}>
-            <Label>{props.item.prompt}</Label>
-            <If when={props.item.context}>
-              {(text) => (
-                <Label variant="small" tone="muted">
-                  {text()}
-                </Label>
-              )}
-            </If>
-          </Selectable>
-          <View
-            style={
-              props.sheet
-                ? { gap: space[8] }
-                : { ...row, flexWrap: "wrap", gap: space[4] }
-            }
-          >
-            <Each of={props.item.options}>
-              {(option) =>
-                props.sheet ? (
-                  <Button
-                    label={option()}
-                    selected={selected().includes(option())}
-                    tone={selected().includes(option()) ? "primary" : "plain"}
-                    end={selected().includes(option()) ? "check" : undefined}
-                    size={control.touch}
-                    style={{
-                      width: "100%",
-                      justifyContent: "space-between",
-                      paddingHorizontal: space[12],
-                    }}
-                    onPress={() => toggle(option())}
-                  />
-                ) : (
-                  <Choice
-                    showHint
-                    label={option()}
-                    selected={selected().includes(option())}
-                    disabled={!!busy() || offline()}
-                    onPress={() => toggle(option())}
-                  />
-                )
-              }
-            </Each>
-          </View>
-          <Field
-            label={uiText("yourAnswer")}
-            value={reply()}
-            placeholder={
-              props.sheet
-                ? uiText("orWriteYourOwnAnswer")
-                : uiText("yourAnswerProgress")
-            }
-            onChange={reply.set}
-            onSubmit={() => {
-              if (!props.sheet) void submit();
-            }}
-            style={
-              props.sheet
-                ? {
-                    height: control.touch,
-                    paddingHorizontal: space[12],
-                  }
-                : undefined
-            }
-          />
-        </View>
-      </SmoothScroll>
+      <If when={props.sheet} else={body}>
+        <SmoothScroll style={grow} scrollbar={false}>
+          {body}
+        </SmoothScroll>
+      </If>
       <View
         style={{
           ...row,
