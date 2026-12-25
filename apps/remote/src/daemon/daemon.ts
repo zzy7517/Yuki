@@ -490,11 +490,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           problem: login.problem,
         },
   );
+  const daemonBuild = options.build;
   const services = await makeServices({
     paths: at,
     login,
     withRuntimes: options.withRuntimes,
-    build: options.build,
+    build: daemonBuild,
     registry: options.registry,
     // What the dependencies of a worktree came to (`reposcan/deps.ts`): a line in the daemon's log
     // and nothing more, since a machine that cannot install them leaves the executor to it.
@@ -868,6 +869,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   const underWay = (entry: Entry): boolean => entry.work.busy(entry.session);
 
+  const rootTurnRunning = (entry: Entry): boolean => {
+    if (entry.dead) return false;
+    try {
+      const { value } = entry.session.status();
+      return value.kind === "running" || value.pendingPrompt !== undefined;
+    } catch {
+      return false;
+    }
+  };
+
   /**
    * The daemon's own letting go of a session, for a host that is not connected to do it: the
    * host's rule for an idle one, with nothing under way in it (the sweep sees to that).
@@ -1105,6 +1116,46 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       let closeLocalMcp: (() => Promise<void>) | undefined;
       let handedOffLocalMcp = false;
       try {
+        const isCredentialedStdio = (
+          server: import("@botiverse/oar").McpServer,
+        ): boolean =>
+          "command" in server &&
+          server.env !== undefined &&
+          Object.keys(server.env).length > 0;
+        const canBridgeLocalStdio =
+          refused.mcpServers === undefined &&
+          refused.mcpServerCredentials !== undefined &&
+          supportsStdio;
+        const toBridgeLocally: import("@botiverse/oar").McpServer[] = [];
+        let effectiveGiven: SessionOptions = given;
+        if (
+          daemonBuild === "host" &&
+          canBridgeLocalStdio &&
+          !isLeaderLaunch(given) &&
+          Array.isArray(given.mcpServers) &&
+          given.mcpServers.some(isCredentialedStdio)
+        ) {
+          const keptServers: import("@botiverse/oar").McpServer[] = [];
+          for (const server of given.mcpServers) {
+            if (isCredentialedStdio(server)) {
+              toBridgeLocally.push(
+                hasLoginOverlay && "command" in server
+                  ? {
+                      ...server,
+                      env: { ...login.overlay, ...(server.env ?? {}) },
+                    }
+                  : server,
+              );
+            } else {
+              keptServers.push(server);
+            }
+          }
+          const { mcpServers: _droppedMcp, ...restGiven } = given;
+          effectiveGiven = {
+            ...restGiven,
+            ...(keptServers.length === 0 ? {} : { mcpServers: keptServers }),
+          };
+        }
         if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
           const rawCatalog = await library.servers(runtimeId);
           const catalog = hasLoginOverlay
@@ -1117,36 +1168,34 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                   : server,
               )
             : rawCatalog;
-          if (
-            catalog.length > 0 &&
-            refused.mcpServers === undefined &&
-            refused.mcpServerCredentials !== undefined &&
-            supportsStdio
-          ) {
-            const localBridged = await bridgeLocalMcpServers(
-              catalog,
-              (message) => {
-                void log("mcp", message);
-              },
-              isBundledBuild()
-                ? {
-                    shimArgs: (endpoint) => [
-                      selfPath(),
-                      "mcp",
-                      "--local-socket",
-                      endpoint,
-                    ],
-                  }
-                : {},
-            );
-            closeLocalMcp = localBridged.close;
-            bridged.push(...localBridged.servers);
+          if (catalog.length > 0 && canBridgeLocalStdio) {
+            toBridgeLocally.push(...catalog);
           } else {
             bridged.push(...catalog);
           }
         }
+        if (toBridgeLocally.length > 0) {
+          const localBridged = await bridgeLocalMcpServers(
+            toBridgeLocally,
+            (message) => {
+              void log("mcp", message);
+            },
+            isBundledBuild()
+              ? {
+                  shimArgs: (endpoint) => [
+                    selfPath(),
+                    "mcp",
+                    "--local-socket",
+                    endpoint,
+                  ],
+                }
+              : {},
+          );
+          closeLocalMcp = localBridged.close;
+          bridged.push(...localBridged.servers);
+        }
         const uninjectedOptions: SessionOptions = machineOptions(
-          given,
+          effectiveGiven,
           bridged,
         );
         const layerEnv =
@@ -2294,6 +2343,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           replayed,
           dead: entry.dead,
           reason: entry.reason,
+          running: rootTurnRunning(entry),
           capabilities: entry.session.capabilities,
           placement: entry.session.placement,
           // Which of the optional members it has, as the start said: a host that takes the

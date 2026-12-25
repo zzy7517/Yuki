@@ -986,6 +986,8 @@ export interface Attached {
   readonly replayed: number;
   readonly dead: boolean;
   readonly reason: string | null;
+  /** Whether the root session currently has an active turn or pending prompt (excludes background subagents). */
+  readonly running?: boolean;
   /** The host's tools the session was opened with, by bridge: served again by a host that takes the session up. */
   readonly bridges: readonly {
     readonly bridgeId: string;

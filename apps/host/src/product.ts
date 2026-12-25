@@ -1001,6 +1001,9 @@ export function registerProduct(deps: ProductDeps): Product {
     dataDir: deps.dataDir,
     worktreesDir: deps.worktreesDir,
     ssh,
+    ...(deps.localDaemon === undefined
+      ? {}
+      : { localDaemon: deps.localDaemon }),
     // The turn an agent of a conversation is writing, which a proposal it makes hangs its row on.
     turnOf: (agentId, conversationId) =>
       engine.writingIn(conversationId, agentId),

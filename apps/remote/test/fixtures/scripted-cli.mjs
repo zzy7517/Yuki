@@ -49,6 +49,7 @@ const knob = (name, fallback) =>
 const tick = Number(knob("TICK_MS", 300));
 const count = Number(knob("COUNT", 8));
 const toolMode = knob("TOOL", "none");
+const toolServer = knob("SERVER", "");
 const bigBytes = Number(knob("BIG_BYTES", 0));
 const signalLog = env.YUKI_SCRIPT_SIGNAL_LOG;
 const traceFile = env.YUKI_SCRIPT_LOG;
@@ -171,10 +172,13 @@ async function runTurn(input, inputId) {
     }
     const readyServers = servers.filter((entry) => entry !== undefined);
     const server =
-      (finish
-        ? (readyServers.find((entry) => entry.name === "yuki") ??
+      (toolServer
+        ? (readyServers.find((entry) => entry.name === toolServer) ??
           readyServers[0])
-        : readyServers[0]) ?? null;
+        : finish
+          ? (readyServers.find((entry) => entry.name === "yuki") ??
+            readyServers[0])
+          : readyServers[0]) ?? null;
     if (server !== null) {
       const callId = `call-${Date.now()}`;
       try {

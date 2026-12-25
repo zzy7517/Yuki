@@ -42,31 +42,75 @@ const shimPath = join(hereDir, "local-mcp-shim.mjs");
 
 /**
  * Deterministic short build fingerprint for the current local SessionBroker code and runtime
- * offering. Remains identical across normal restarts of the same build and changes automatically
- * whenever broker, daemon, or runtime offering code/versions change during an upgrade.
+ * offering. Remains identical across normal restarts and app relocations of the same build,
+ * and changes automatically whenever broker, daemon, or runtime offering code/versions change
+ * in either a monorepo checkout or a `pnpm deploy` packaged desktop bundle.
  */
-export function defaultBrokerFingerprint(): string {
+export function defaultBrokerFingerprint(baseDir = hereDir): string {
   const override = process.env.YUKI_BROKER_FINGERPRINT?.trim();
   if (override) return override.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32);
   const hash = createHash("sha256");
-  const repoRoot = resolve(hereDir, "..", "..", "..", "..");
-  const inputs = [
-    join(hereDir, "broker-main.ts"),
-    shimPath,
-    join(repoRoot, "apps", "host", "package.json"),
-    join(repoRoot, "apps", "remote", "package.json"),
-    join(repoRoot, "apps", "remote", "src", "daemon", "daemon.ts"),
-    join(repoRoot, "packages", "runtimes", "package.json"),
-    join(repoRoot, "packages", "runtimes", "src", "offer.ts"),
+  const hostRoot = resolve(baseDir, "..", "..");
+  const repoRoot = resolve(hostRoot, "..", "..");
+  const inputs: readonly (readonly [string, readonly string[]])[] = [
+    ["broker-main.ts", [join(baseDir, "broker-main.ts")]],
+    ["local-mcp-shim.mjs", [join(baseDir, "local-mcp-shim.mjs")]],
+    [
+      "host/package.json",
+      [
+        join(hostRoot, "package.json"),
+        join(repoRoot, "apps", "host", "package.json"),
+      ],
+    ],
+    [
+      "remote/package.json",
+      [
+        join(hostRoot, "node_modules", "@yuki", "remote", "package.json"),
+        join(repoRoot, "apps", "remote", "package.json"),
+      ],
+    ],
+    [
+      "remote/daemon.ts",
+      [
+        join(
+          hostRoot,
+          "node_modules",
+          "@yuki",
+          "remote",
+          "src",
+          "daemon",
+          "daemon.ts",
+        ),
+        join(repoRoot, "apps", "remote", "src", "daemon", "daemon.ts"),
+      ],
+    ],
+    [
+      "runtimes/package.json",
+      [
+        join(hostRoot, "node_modules", "@yuki", "runtimes", "package.json"),
+        join(repoRoot, "packages", "runtimes", "package.json"),
+      ],
+    ],
+    [
+      "runtimes/offer.ts",
+      [
+        join(hostRoot, "node_modules", "@yuki", "runtimes", "src", "offer.ts"),
+        join(repoRoot, "packages", "runtimes", "src", "offer.ts"),
+      ],
+    ],
   ];
-  for (const file of inputs) {
-    try {
-      hash.update(file);
-      hash.update("\0");
-      hash.update(readFileSync(file));
-      hash.update("\0");
-    } catch {
-      // Packaged or partial tree: hash whatever exists.
+  for (const [key, candidates] of inputs) {
+    for (const file of candidates) {
+      try {
+        const bytes = readFileSync(file);
+        hash.update(key);
+        hash.update("\0");
+        hash.update(bytes);
+        hash.update("\0");
+        break;
+      } catch {
+        // Try next candidate path (packaged layout vs monorepo).
+      }
     }
   }
   hash.update(`pi:${process.env.YUKI_PI_IN_PROCESS ?? "subprocess"}`);

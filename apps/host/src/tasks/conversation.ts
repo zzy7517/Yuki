@@ -8,6 +8,10 @@ import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Execution } from "../conversations/execution";
 import type { Live, Sessions, StoredTurnContextSources } from "../sessions";
+import {
+  INTERRUPTED_TURN_CONTINUATION_TEXT,
+  isInterruptedTurnContinuationId,
+} from "../sessions/interrupted-turn-continuation";
 import type { TaskChats } from "./chats";
 import { Unavailable } from "../sessions";
 import { messageOf } from "../store";
@@ -97,6 +101,7 @@ export class TaskConversation {
   #execution?: Execution;
   inputStarted = false;
   remote = false;
+  resumedGone = false;
   asked: boolean;
   stopped?: "interrupt" | "closing" | "failed";
   stopError?: string | undefined;
@@ -178,13 +183,15 @@ export class TaskConversation {
         source,
         previous,
       );
-      if ("gone" in taken)
+      if ("gone" in taken) {
+        this.resumedGone = true;
         return {
           ended: {
             status: "interrupted",
             error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replace(/[{}[\]<>]/g, "").slice(0, 120)}), so it is interrupted.`,
           },
         };
+      }
       this.#execution = taken;
       execution = taken;
     } catch (error) {
@@ -218,6 +225,7 @@ export class TaskConversation {
           through: undefined,
         }));
       if (this.stopped) return { ended: { status: "interrupted" } };
+      const isContinuation = isInterruptedTurnContinuationId(run.id);
       const prepare = async (): Promise<{
         prompt: string;
         images: readonly InputImage[];
@@ -231,10 +239,38 @@ export class TaskConversation {
             inputIds: [],
             through: undefined,
           };
+        if (isContinuation) {
+          // Do not consume unrelated queued user inputs when sending a synthetic `"continue"`,
+          // and never leave a synthetic continuation row in `conversation_input`.
+          if (execution.session.id === previous) {
+            return {
+              prompt: INTERRUPTED_TURN_CONTINUATION_TEXT,
+              images: [],
+              inputIds: [run.id],
+              through: undefined,
+            };
+          }
+          const before = engine.timeline.get(run.id)?.seq;
+          const history = engine.handoffBefore(
+            conversationId,
+            before ?? Number.MAX_SAFE_INTEGER,
+          );
+          return {
+            prompt: history
+              ? `${history}${INTERRUPTED_TURN_CONTINUATION_TEXT}`
+              : INTERRUPTED_TURN_CONTINUATION_TEXT,
+            images: [],
+            inputIds: [run.id],
+            through: undefined,
+          };
+        }
         const inputs = engine.queue.inputs(conversationId, run.agentId);
         const inputIds = inputs.flatMap((input) =>
           input.message_id ? [input.message_id] : [],
         );
+        const nextThrough = inputs.at(-1)?.seq;
+        through = nextThrough;
+        if (nextThrough !== undefined) this.clearThroughSeq = nextThrough;
         const words: Said[] = [];
         // Reuse the project chat excerpt. Leave the current request to the input queue.
         if (
@@ -291,9 +327,6 @@ export class TaskConversation {
             images: execution.live.takesImages,
           },
         );
-        const nextThrough = inputs.at(-1)?.seq;
-        through = nextThrough;
-        if (nextThrough !== undefined) this.clearThroughSeq = nextThrough;
         return { prompt, images, inputIds, through: nextThrough };
       };
       return await this.#turn(
@@ -369,9 +402,12 @@ export class TaskConversation {
     if (this.stopped !== undefined && !execution.resumed)
       return { ended: { status: "interrupted" } };
     let outcome;
+    const isContinuation = isInterruptedTurnContinuationId(run.id);
     try {
       const remembered =
-        execution.resumed === undefined && run.role !== "bug_review"
+        execution.resumed === undefined &&
+        run.role !== "bug_review" &&
+        !isContinuation
           ? await engine.memoryNote(conversationId, agent.id)
           : "";
       if (this.stopped !== undefined && !execution.resumed)
@@ -431,6 +467,15 @@ export class TaskConversation {
             taskRunId: run.id,
             hostQuestions: run.agentId === null,
             contextSources,
+            ...(isContinuation
+              ? {
+                  verbatim: true,
+                  origin: {
+                    kind: "automation" as const,
+                    source: "interrupted-turn-continuation",
+                  },
+                }
+              : {}),
           },
           go: () =>
             this.stopped === undefined &&

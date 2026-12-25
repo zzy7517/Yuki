@@ -146,8 +146,9 @@ export class TaskRunStore {
     agentId: string | null = null,
     waitsForDeps = false,
     role: RunRecord["role"] = agentId === null ? "executor" : "reviewer",
+    explicitId?: string,
   ): RunRecord {
-    const id = newId();
+    const id = explicitId ?? newId();
     const now = Date.now();
     this.#store.run(
       `INSERT INTO task_run

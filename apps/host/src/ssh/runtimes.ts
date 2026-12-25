@@ -1485,7 +1485,9 @@ export class RemoteRuntimes {
       rustSignature: attached.rustSignature,
       dead: attached.dead,
       reason: attached.reason,
-      underWay: turnUnderWay(session, attached.runtimeId),
+      underWay:
+        turnUnderWay(session, attached.runtimeId) ||
+        (!attached.dead && attached.running === true),
       pendingRequests: attached.pendingRequests ?? [],
     };
   }
