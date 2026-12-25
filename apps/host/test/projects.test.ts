@@ -95,6 +95,59 @@ async function yard(
 const make = (world: World, args: Record<string, unknown>) =>
   world.call<TaskResults["create"]>("tasks", "create", args);
 
+it("scopes the default branch to a project link even when two projects use the same Git directory", async () => {
+  const { dir, world, add, listed, close } = await yard();
+  try {
+    const code = join(dir, "code");
+    const docs = join(dir, "docs");
+    repository(code);
+    mkdirSync(docs);
+    const one = (await add(code)).project;
+    const two = (await add(docs)).project;
+    const directoryId = one.primaryDirectoryId!;
+    const set = (projectId: string, id: string, defaultBranch: string | null) =>
+      world.call<ProjectResults["setDirectoryDefaultBranch"]>(
+        "projects",
+        "setDirectoryDefaultBranch",
+        { projectId, directoryId: id, defaultBranch },
+      );
+    await refused(set(two.id, directoryId, "main"), "directory_not_in_project");
+    await refused(
+      set(two.id, two.primaryDirectoryId!, "main"),
+      "not_git_repository",
+    );
+    await world.call("projects", "addDirectory", {
+      projectId: two.id,
+      path: code,
+    });
+    for (const invalid of ["--force", "bad..ref", "yuki/task-2", "HEAD"])
+      await refused(set(one.id, directoryId, invalid), "invalid_branch");
+    const saved = await set(one.id, directoryId, " release/v1 ");
+    expect(saved.project.directories?.[0]?.defaultBranch).toBe("release/v1");
+    await set(two.id, directoryId, "develop");
+    await listed(
+      one.id,
+      (p) => p.directories?.[0]?.defaultBranch === "release/v1",
+    );
+    await listed(
+      two.id,
+      (p) => p.directories?.[1]?.defaultBranch === "develop",
+    );
+    const cleared = await set(one.id, directoryId, null);
+    expect(cleared.project.directories?.[0]?.defaultBranch).toBeUndefined();
+    await listed(
+      one.id,
+      (p) => p.directories?.[0]?.defaultBranch === undefined,
+    );
+    expect((await listed(two.id)).directories?.[1]?.defaultBranch).toBe(
+      "develop",
+    );
+    expect(git(code, "branch", "--show-current")).toBe("main");
+  } finally {
+    await close();
+  }
+});
+
 describe("adding a project", () => {
   it("is the root of the work tree, whichever directory in it was chosen", async () => {
     const { dir, add, listed, page, close } = await yard();

@@ -11,11 +11,9 @@ import {
   type WorkspaceDiffHunk,
   type WorkspaceDiffLine,
   type WorkspaceDiffView,
-  type WorkspacePullRequestState,
-  type WorkspacePullRequestView,
+  type TaskWorkspacePullRequestResult,
   type WorkspaceStatusView,
 } from "@yuki/client-contracts";
-import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
@@ -23,6 +21,13 @@ import { isValidBranchRef } from "./remote-git";
 import { validWorkspacePath, workspaceFile } from "./workspace-file";
 
 export { isValidBranchRef };
+export {
+  defaultExec,
+  detectPullRequestProvider,
+  parseGhPullRequests,
+  parseGlabMergeRequests,
+  workspacePullRequest,
+} from "./hosted-review";
 
 export type WorkspaceOpError =
   | "no_workspace"
@@ -33,13 +38,17 @@ export type WorkspaceOpError =
   | "file_io"
   | "git_failed";
 
-export type WorkspaceStatusRequest = {
-  readonly root: string;
-  readonly scope: string;
+type ComparisonOptions = {
   readonly base?: string | null;
+  readonly remoteName?: string;
   readonly defaultBranch?: string | null;
   readonly explicitBase?: boolean;
   readonly savedComparison?: string | null;
+};
+
+export type WorkspaceStatusRequest = ComparisonOptions & {
+  readonly root: string;
+  readonly scope: string;
   readonly refreshRemote?: boolean;
 };
 
@@ -47,15 +56,11 @@ export type WorkspaceStatusReply =
   | { readonly status: WorkspaceStatusView }
   | { readonly error: WorkspaceOpError; readonly detail?: string };
 
-export type WorkspaceDiffRequest = {
+export type WorkspaceDiffRequest = ComparisonOptions & {
   readonly root: string;
   readonly scope: string;
   readonly path: string;
   readonly from?: string;
-  readonly base?: string | null;
-  readonly defaultBranch?: string | null;
-  readonly explicitBase?: boolean;
-  readonly savedComparison?: string | null;
   readonly committed?: string;
 };
 
@@ -68,14 +73,10 @@ export interface WorkspaceDiffBatchItem {
   readonly from?: string | null;
 }
 
-export type WorkspaceDiffBatchRequest = {
+export type WorkspaceDiffBatchRequest = ComparisonOptions & {
   readonly root: string;
   readonly scope: string;
   readonly items: readonly WorkspaceDiffBatchItem[];
-  readonly base?: string | null;
-  readonly defaultBranch?: string | null;
-  readonly explicitBase?: boolean;
-  readonly savedComparison?: string | null;
   readonly committed?: string;
 };
 
@@ -95,16 +96,23 @@ export type WorkspaceDiffBatchReply =
   | { readonly error: WorkspaceOpError; readonly detail?: string };
 
 export type WorkspacePullRequestRequest = {
+  readonly canonicalKey?: string;
+  readonly remoteName?: string;
   readonly root: string;
   readonly scope: string;
   readonly branch?: string | null;
 };
 
-export type WorkspacePullRequestReply = {
-  readonly pullRequest: WorkspacePullRequestView | null;
-};
+export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
+
+export interface WorkspaceExecOptions {
+  timeoutMs?: number;
+  maxBuffer?: number;
+  stdin?: string;
+}
 
 export interface WorkspaceExecResult {
+  readonly failure?: "auth" | "missing" | "failed";
   readonly ok: boolean;
   readonly stdout: string;
 }
@@ -126,7 +134,7 @@ export interface WorkspaceOpsDeps {
     command: string,
     args: readonly string[],
     cwd: string,
-    options?: { timeoutMs?: number; maxBuffer?: number },
+    options?: WorkspaceExecOptions,
   ) => Promise<WorkspaceExecResult>;
   readonly warn?: (message: string) => void;
 }
@@ -528,12 +536,19 @@ export function selectAutomaticComparisonTarget(
     readonly defaults: ReadonlyMap<string, string>;
   },
   options?: {
+    readonly remoteName?: string | undefined;
     readonly defaultBranch?: string | null | undefined;
     readonly base?: string | null | undefined;
     readonly explicitBase?: boolean | undefined;
   },
 ): string | null {
-  const { refs, defaults } = available;
+  const { defaults } = available;
+  const remote = options?.remoteName;
+  const refs = remote
+    ? new Map(
+        [...available.refs].filter(([name]) => name.startsWith(remote + "/")),
+      )
+    : available.refs;
   const clean = (raw: string | null | undefined): string | undefined => {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
@@ -559,10 +574,17 @@ export function selectAutomaticComparisonTarget(
       : undefined;
   const hint = clean(options?.base);
   const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
+  if (options?.explicitBase && safeHint) {
+    const explicit = available.refs.has(safeHint)
+      ? safeHint
+      : expand(safeHint).find((name) => refs.has(name));
+    if (explicit) return explicit;
+  }
+  if (configured) {
+    return expand(configured).find((name) => refs.has(name)) ?? null;
+  }
   const candidates = [
-    ...(options?.explicitBase && safeHint ? expand(safeHint) : []),
-    ...expand(configured),
-    defaults.get("origin/HEAD"),
+    defaults.get((remote ?? "origin") + "/HEAD"),
     ...defaults.values(),
     "origin/main",
     "origin/master",
@@ -684,6 +706,7 @@ const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
 async function fetchRemoteLocal(
   root: string,
   target: string | null,
+  remoteName: string | undefined,
   deps: WorkspaceOpsDeps,
 ): Promise<boolean> {
   const remotesReply = await deps.git(
@@ -697,9 +720,11 @@ async function fetchRemoteLocal(
   );
   const remote = target
     ? remotes.find((name) => target.startsWith(name + "/"))
-    : remotes.includes("origin")
-      ? "origin"
-      : remotes[0];
+    : remoteName
+      ? remotes.find((name) => name === remoteName)
+      : remotes.includes("origin")
+        ? "origin"
+        : remotes[0];
   if (!remote) return false;
   const targetBranch = target ? target.slice(remote.length + 1) : null;
   const safeBranch =
@@ -737,7 +762,13 @@ async function refreshRemoteLocal(
   saved: string | undefined,
   deps: WorkspaceOpsDeps,
 ): Promise<"fetched" | "failed"> {
-  const key = JSON.stringify([req.root, req.scope, saved ?? null]);
+  const key = JSON.stringify([
+    req.root,
+    req.scope,
+    req.remoteName,
+    req.defaultBranch,
+    saved ?? null,
+  ]);
   const existing = inFlightFetches.get(key);
   if (existing !== undefined) return existing;
   const running = (async (): Promise<"fetched" | "failed"> => {
@@ -758,12 +789,13 @@ async function refreshRemoteLocal(
       const target =
         typeof saved === "string"
           ? saved
-          : selectAutomaticComparisonTarget(available, {
-              defaultBranch: req.defaultBranch,
-              base: req.base,
-              explicitBase: req.explicitBase,
-            });
-      const fetched = await fetchRemoteLocal(req.root, target, deps);
+          : selectAutomaticComparisonTarget(available, req);
+      const fetched = await fetchRemoteLocal(
+        req.root,
+        target,
+        req.remoteName,
+        deps,
+      );
       return fetched ? "fetched" : "failed";
     } catch (error) {
       deps.warn?.(
@@ -928,11 +960,7 @@ export async function workspaceStatus(
       const pickTarget = () =>
         typeof saved === "string"
           ? saved
-          : selectAutomaticComparisonTarget(available, {
-              defaultBranch: req.defaultBranch,
-              base: req.base,
-              explicitBase: req.explicitBase,
-            });
+          : selectAutomaticComparisonTarget(available, req);
       view.target = pickTarget();
       view.branches = [...available.refs.keys()];
       const oid = view.target ? available.refs.get(view.target) : undefined;
@@ -1116,10 +1144,7 @@ export async function workspaceStatus(
 
 async function resolveComparisonRange(
   root: string,
-  baseHint: string | null | undefined,
-  defaultBranch: string | null | undefined,
-  explicitBase: boolean | undefined,
-  saved: string | null | undefined,
+  options: ComparisonOptions,
   deps: WorkspaceOpsDeps,
 ): Promise<
   | { readonly head: string; readonly base: string; readonly snapshot: string }
@@ -1152,13 +1177,9 @@ async function resolveComparisonRange(
   if (!refsReply.ok || !headReply.ok) return undefined;
   const available = parseRemoteRefs(refsReply.stdout);
   const target =
-    typeof saved === "string"
-      ? saved
-      : selectAutomaticComparisonTarget(available, {
-          defaultBranch,
-          base: baseHint,
-          explicitBase,
-        });
+    typeof options.savedComparison === "string"
+      ? options.savedComparison
+      : selectAutomaticComparisonTarget(available, options);
   const oid = target ? available.refs.get(target) : undefined;
   if (!oid || !target) return undefined;
   const head = headReply.stdout.trim();
@@ -1258,14 +1279,7 @@ export async function workspaceDiff(
   if (!checked.git) return { error: "not_a_repository" };
 
   if (req.committed !== undefined) {
-    const range = await resolveComparisonRange(
-      req.root,
-      req.base,
-      req.defaultBranch,
-      req.explicitBase,
-      req.savedComparison,
-      deps,
-    );
+    const range = await resolveComparisonRange(req.root, req, deps);
     if (!range || range.snapshot !== req.committed)
       return { error: "stale_comparison" };
     // Tree-level `--raw` (no `--numstat`) avoids diffing every unrelated file in the range.
@@ -1427,14 +1441,7 @@ export async function workspaceDiffBatch(
     return { results, ...(truncated ? { truncated: true } : {}) };
 
   if (req.committed !== undefined) {
-    const range = await resolveComparisonRange(
-      req.root,
-      req.base,
-      req.defaultBranch,
-      req.explicitBase,
-      req.savedComparison,
-      deps,
-    );
+    const range = await resolveComparisonRange(req.root, req, deps);
     if (!range || range.snapshot !== req.committed)
       return { error: "stale_comparison" };
     const rawReply = await deps.git(
@@ -1685,273 +1692,4 @@ export async function workspaceDiffBatch(
   }
 
   return { results, ...(truncated ? { truncated: true } : {}) };
-}
-
-const PR_CLI_TIMEOUT_MS = 5_000;
-const PR_CLI_MAX_BUFFER = 256 * 1024;
-
-function defaultExec(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-  options: { timeoutMs?: number; maxBuffer?: number } = {},
-): Promise<WorkspaceExecResult> {
-  return new Promise((resolve) => {
-    execFile(
-      command,
-      [...args],
-      {
-        cwd,
-        timeout: options.timeoutMs ?? PR_CLI_TIMEOUT_MS,
-        maxBuffer: options.maxBuffer ?? PR_CLI_MAX_BUFFER,
-        windowsHide: true,
-        env: {
-          ...process.env,
-          GH_PROMPT_DISABLED: "1",
-          GLAB_NO_PROMPT: "1",
-          GIT_TERMINAL_PROMPT: "0",
-        },
-      },
-      (error, stdout) => {
-        if (error) {
-          resolve({ ok: false, stdout: "" });
-          return;
-        }
-        resolve({
-          ok: true,
-          stdout: typeof stdout === "string" ? stdout : String(stdout),
-        });
-      },
-    );
-  });
-}
-
-function isSafeHttpUrl(url: unknown): url is string {
-  return (
-    typeof url === "string" &&
-    (url.startsWith("https://") || url.startsWith("http://"))
-  );
-}
-
-/** Detect whether a Git remote URL points to GitLab or GitHub (default). */
-export function detectPullRequestProvider(
-  remoteUrl: string,
-): "github" | "gitlab" {
-  const trimmed = remoteUrl.trim();
-  let host = "";
-  const sshMatch = /^[^@\s]+@([^:/\s]+):/.exec(trimmed);
-  if (sshMatch?.[1]) {
-    host = sshMatch[1].toLowerCase();
-  } else {
-    try {
-      host = new URL(trimmed).hostname.toLowerCase();
-    } catch {
-      host = trimmed.toLowerCase();
-    }
-  }
-  return host.includes("gitlab") ? "gitlab" : "github";
-}
-
-function selectPullRequest(
-  candidates: readonly WorkspacePullRequestView[],
-): WorkspacePullRequestView | null {
-  let bestOpen: WorkspacePullRequestView | null = null;
-  let bestMerged: WorkspacePullRequestView | null = null;
-  for (const item of candidates) {
-    if (item.state === "open" || item.state === "draft") {
-      if (!bestOpen || item.number > bestOpen.number) bestOpen = item;
-    } else if (item.state === "merged") {
-      if (!bestMerged || item.number > bestMerged.number) bestMerged = item;
-    }
-  }
-  return bestOpen ?? bestMerged;
-}
-
-/** Parse `gh pr list --json number,url,state,isDraft,title` output safely. */
-export function parseGhPullRequests(
-  raw: string,
-): WorkspacePullRequestView | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(parsed)) return null;
-  const items: WorkspacePullRequestView[] = [];
-  for (const entry of parsed) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const row = entry as Record<string, unknown>;
-    const num = row.number;
-    if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-    if (!isSafeHttpUrl(row.url)) continue;
-    const rawState =
-      typeof row.state === "string" ? row.state.toUpperCase() : "";
-    let state: WorkspacePullRequestState | undefined;
-    if (rawState === "OPEN") {
-      state = row.isDraft === true ? "draft" : "open";
-    } else if (rawState === "MERGED") {
-      state = "merged";
-    } else if (rawState === "CLOSED") {
-      state = "closed";
-    }
-    if (!state) continue;
-    const title =
-      typeof row.title === "string" && row.title.trim() !== ""
-        ? row.title.trim()
-        : undefined;
-    items.push({
-      number: num,
-      url: row.url,
-      state,
-      ...(title !== undefined ? { title } : {}),
-    });
-  }
-  return selectPullRequest(items);
-}
-
-/** Parse `glab mr list -F json` output safely. */
-export function parseGlabMergeRequests(
-  raw: string,
-): WorkspacePullRequestView | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(parsed)) return null;
-  const items: WorkspacePullRequestView[] = [];
-  for (const entry of parsed) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const row = entry as Record<string, unknown>;
-    const num = row.iid;
-    if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-    if (!isSafeHttpUrl(row.web_url)) continue;
-    const rawState =
-      typeof row.state === "string" ? row.state.toLowerCase() : "";
-    let state: WorkspacePullRequestState | undefined;
-    if (rawState === "opened" || rawState === "open") {
-      state =
-        row.draft === true || row.work_in_progress === true ? "draft" : "open";
-    } else if (rawState === "merged") {
-      state = "merged";
-    } else if (rawState === "closed") {
-      state = "closed";
-    }
-    if (!state) continue;
-    const title =
-      typeof row.title === "string" && row.title.trim() !== ""
-        ? row.title.trim()
-        : undefined;
-    items.push({
-      number: num,
-      url: row.web_url,
-      state,
-      ...(title !== undefined ? { title } : {}),
-    });
-  }
-  return selectPullRequest(items);
-}
-
-/**
- * Best-effort, non-throwing lookup of the PR/MR associated with the checkout's current branch.
- * Degrades silently to `{ pullRequest: null }` when no remote exists, CLI is unavailable/unauthenticated,
- * or the query times out.
- */
-export async function workspacePullRequest(
-  req: WorkspacePullRequestRequest,
-  deps: WorkspaceOpsDeps,
-): Promise<WorkspacePullRequestReply> {
-  let branch =
-    typeof req.branch === "string" && isValidBranchRef(req.branch.trim())
-      ? req.branch.trim()
-      : "";
-  if (!branch) {
-    const head = await deps.git(
-      ["symbolic-ref", "--short", "HEAD"],
-      req.root,
-      "reading current branch",
-      { limitMs: 3_000 },
-    );
-    if (!head.ok) return { pullRequest: null };
-    branch = head.stdout.trim();
-    if (!branch || !isValidBranchRef(branch)) return { pullRequest: null };
-  }
-
-  let remoteUrl = "";
-  const origin = await deps.git(
-    ["config", "--get", "remote.origin.url"],
-    req.root,
-    "reading origin remote url",
-    { limitMs: 3_000 },
-  );
-  if (origin.ok && origin.stdout.trim() !== "") {
-    remoteUrl = origin.stdout.trim();
-  } else {
-    const remotes = await deps.git(["remote"], req.root, "listing remotes", {
-      limitMs: 3_000,
-    });
-    const first = remotes.ok
-      ? (remotes.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .find(Boolean) ?? "")
-      : "";
-    if (!first) return { pullRequest: null };
-    const fallback = await deps.git(
-      ["config", "--get", `remote.${first}.url`],
-      req.root,
-      "reading remote url",
-      { limitMs: 3_000 },
-    );
-    if (!fallback.ok || fallback.stdout.trim() === "")
-      return { pullRequest: null };
-    remoteUrl = fallback.stdout.trim();
-  }
-
-  const runExec = deps.exec ?? defaultExec;
-  // Avoid spurious PR matches on default branches (e.g. fork PRs targeting main/master).
-  if (branch === "main" || branch === "master") {
-    return { pullRequest: null };
-  }
-  const provider = detectPullRequestProvider(remoteUrl);
-  if (provider === "gitlab") {
-    const res = await runExec(
-      "glab",
-      [
-        "mr",
-        "list",
-        `--source-branch=${branch}`,
-        "--all",
-        "--per-page",
-        "5",
-        "-F",
-        "json",
-      ],
-      req.root,
-      { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: PR_CLI_MAX_BUFFER },
-    );
-    if (!res.ok) return { pullRequest: null };
-    return { pullRequest: parseGlabMergeRequests(res.stdout) };
-  }
-
-  const res = await runExec(
-    "gh",
-    [
-      "pr",
-      "list",
-      `--head=${branch}`,
-      "--state",
-      "all",
-      "--limit",
-      "5",
-      "--json",
-      "number,url,state,isDraft,title",
-    ],
-    req.root,
-    { timeoutMs: PR_CLI_TIMEOUT_MS, maxBuffer: PR_CLI_MAX_BUFFER },
-  );
-  if (!res.ok) return { pullRequest: null };
-  return { pullRequest: parseGhPullRequests(res.stdout) };
 }

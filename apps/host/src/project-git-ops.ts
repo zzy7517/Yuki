@@ -100,7 +100,6 @@ export async function addGitProject(
     repos: [
       {
         remoteUrl: remote.sanitized.remoteUrl,
-        defaultBranch: inspected.defaultBranch,
         name: remote.sanitized.repoName,
       },
     ],
@@ -177,6 +176,18 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
         project: projects.view(addedRepo.record),
         repo: addedRepo.repo,
       };
+    }),
+    op(wire, "projects", "setDirectoryDefaultBranch", (args) => {
+      const branch = args.nullableString("defaultBranch");
+      if (branch === undefined)
+        throw new Refusal("bad_args", "Pass a branch name or null.");
+      const project = projects.setDirectoryDefaultBranch(
+        args.string("projectId"),
+        args.string("directoryId"),
+        branch,
+      );
+      projectMoved(project.id);
+      return { project: projects.view(project) };
     }),
     op(wire, "projects", "updateRepo", (args) => {
       const updatedRepo = projects.updateRepo({

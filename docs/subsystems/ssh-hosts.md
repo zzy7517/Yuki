@@ -22,6 +22,8 @@
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
+[任务分支创建 GitHub PR](../workspace/README.md) 时，常规 Git 操作沿用 `git.run`。Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 通过[守护进程](../../apps/remote/src/daemon/daemon.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。刷新徽章通过 `workspace.pullRequest` 传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询。未传绑定信息的本地项目沿用 Git 探测。有未提交改动时，`workspace.reviewTree` 在远端用临时索引和对象目录计算待提交内容，只传回 Git 树 ID。旧守护进程缺少该能力时需重连升级。[SshHosts.hostedReview](../../apps/host/src/ssh/hosts.ts) 只向声明 `workspace.hostedReview` 的守护进程发出查重和建单请求。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
+
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 
 `worktree.leftovers` 在扫描工作区时可附带按路径索引的写入层占用、当前 LayerFS 已挂载路径标记（`layerMounted`）与该机挂载槽位汇总（`layerSlots`）；`worktree.layerGuide` 可附带该执行机的数据库占用汇总与挂载槽位信息（`checks.slots`）。两者均在执行机本地只读采集，不传回登记表内容。远端程序同时声明 `worktree.layerLimit`（调用 `layerfs machine update --workspaces <K>` 调整上限 1–256，守护进程存活时如实返回 `inUse`）与 `worktree.unmountLayer`（先 `workspace commit` 再安全 `workspace unmount`，保留快照且不强杀 `Busy` 进程）。旧程序省略可选字段或未声明新能力时，主机分别沿用原有显示并返回 `upgrade` 提示。详见[任务工作空间](tasks.md#layerfs-工作空间)。

@@ -517,10 +517,21 @@ describe("daemon workspace RPC capabilities", () => {
         expect.arrayContaining([
           "workspace.status",
           "workspace.diff",
+          "workspace.reviewTree",
+          "workspace.hostedReview",
           "workspace.diffBatch",
         ]),
       );
 
+      expect(await call("workspace.reviewTree", { root: work })).toMatch(
+        /^[a-f0-9]{40,64}$/,
+      );
+      const review = await call("workspace.hostedReview", {
+        root: work,
+        repo: "github.com/team/project",
+        branch: "--invalid",
+      });
+      expect(review).toEqual({ error: "pr_lookup_failed" });
       writeFileSync(join(work, "a.ts"), "edited\nline2\n");
       const status = (await call("workspace.status", {
         root: work,
@@ -630,7 +641,7 @@ describe("daemon workspace RPC capabilities", () => {
         { base: "yuki/task-245", explicitBase: true },
       ),
     ).toBe("origin/main");
-    // Never falsely match a nested suffix like `origin/feature/main` for `defaultBranch: "main"`.
+    // An unavailable configured branch matches neither a nested suffix nor another remote default.
     expect(
       selectAutomaticComparisonTarget(
         {
@@ -642,6 +653,6 @@ describe("daemon workspace RPC capabilities", () => {
         },
         { defaultBranch: "main" },
       ),
-    ).toBe("origin/develop");
+    ).toBeNull();
   });
 });

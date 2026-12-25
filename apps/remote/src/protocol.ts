@@ -1,3 +1,7 @@
+import type {
+  HostedReviewRequest,
+  HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
 import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import type {
   WorkspaceDiffBatchReply,
@@ -410,7 +414,11 @@ export interface Methods extends BrowserMethods {
     WorkspaceDiffBatchRequest,
     WorkspaceDiffBatchReply
   >;
-  /** Non-blocking lookup of the PR/MR associated with the checkout's current branch. */
+  readonly "workspace.reviewTree": Method<{ root: string }, string>;
+  readonly "workspace.hostedReview": Method<
+    HostedReviewRequest,
+    HostedReviewReply
+  >;
   readonly "workspace.pullRequest": Method<
     WorkspacePullRequestRequest,
     WorkspacePullRequestReply
@@ -1064,6 +1072,8 @@ export type WorktreeMaking = {
   readonly base?: string;
   /** Project-configured default branch name, preferred when `base` is omitted. */
   readonly defaultBranch?: string;
+  /** The remote bound to this machine's checkout, if any. */
+  readonly remoteName?: string;
   /** The branch an earlier run of the task made its worktree on, where it was there and is gone. */
   readonly known?: string;
   /** False for a project after the task's first: its directory is `task-<N>-<mark>`. */

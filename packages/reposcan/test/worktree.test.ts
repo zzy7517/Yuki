@@ -611,6 +611,34 @@ describe("base branch upstream sync on first-time worktree creation", () => {
     return gitOut(cwd, "rev-parse", "HEAD");
   }
 
+  it.each(["host", "remote"] as const)(
+    "honors a configured branch without a remote on %s and leaves the original checkout alone",
+    async (build) => {
+      const dir = scratch();
+      const project = repository(join(dir, "project"));
+      gitOut(project, "checkout", "-q", "-b", "release/v1");
+      const tip = commitFile(project, "release.txt", "v1", "Release");
+      gitOut(project, "checkout", "-q", "main");
+      const input = {
+        projectPath: project,
+        projectId: "p",
+        root: join(dir, "worktrees"),
+        number: 9,
+        defaultBranch: "release/v1",
+      };
+      const made = await prepareWorktree(runnerOf(build), input);
+      expect(gitOut(made.path, "rev-parse", "HEAD")).toBe(tip);
+      expect(gitOut(project, "branch", "--show-current")).toBe("main");
+      await expect(
+        prepareWorktree(runnerOf(build), {
+          ...input,
+          number: 10,
+          defaultBranch: "absent",
+        }),
+      ).rejects.toThrow("default branch is missing");
+    },
+  );
+
   /** Create a bare remote, a local checkout tracking a custom remote/branch, and a peer clone to push remote updates. */
   function trackedPair(branch = "develop", remoteName = "upstream") {
     const dir = scratch();
@@ -626,6 +654,34 @@ describe("base branch upstream sync on first-time worktree creation", () => {
     execFileSync("git", ["clone", "--quiet", "--branch", branch, bare, peer]);
     return { dir, bare, project, peer, root, initial };
   }
+
+  it.each(["host", "remote"] as const)(
+    "uses only the bound checkout remote for a new task on %s",
+    async (build) => {
+      const { project, root, initial } = trackedPair("develop", "upstream");
+      const other = trackedPair("main", "origin");
+      commitFile(other.project, "other.txt", "unrelated", "Other project");
+      gitOut(other.project, "push", "--quiet", "origin", "main");
+      gitOut(project, "remote", "add", "origin", other.bare);
+      gitOut(project, "fetch", "--quiet", "origin");
+      gitOut(project, "remote", "set-head", "origin", "main");
+      gitOut(project, "remote", "set-head", "upstream", "develop");
+      const options = {
+        projectPath: project,
+        projectId: "p",
+        number: 1,
+        root,
+        remoteName: "upstream",
+      };
+      const made = await prepareWorktree(runnerOf(build), options);
+      expect(made.baseSync?.upstream).toBe("upstream/develop");
+      expect(made.baseSync?.startCommit).toBe(initial);
+      gitOut(project, "remote", "remove", "upstream");
+      await expect(
+        prepareWorktree(runnerOf(build), { ...options, number: 2 }),
+      ).rejects.toThrow("remote is missing");
+    },
+  );
 
   it("fast-forwards the worktree start on a non-main branch and custom remote without touching the project checkout, dirty files, or tracking config", async () => {
     const { project, peer, root, initial } = trackedPair("develop", "upstream");
@@ -1061,7 +1117,7 @@ exec "${realGit}" "$@"
     });
     expect(gitOut(fromConfigured.path, "rev-parse", "HEAD")).toBe(releaseTip);
 
-    // 4. Stale cached task branch or deleted defaultBranch falls through safely to origin/main.
+    // 4. Ignore a task branch in legacy metadata. Never change a selected release branch to main.
     const ignoreTaskDefault = await prepareWorktree(runnerOf("host"), {
       projectPath: project,
       projectId: "p1",
@@ -1073,17 +1129,19 @@ exec "${realGit}" "$@"
       baseRef: "origin/main",
       startCommit: remoteTip,
     });
-    const ignoreDeletedDefault = await prepareWorktree(runnerOf("host"), {
-      projectPath: project,
-      projectId: "p1",
-      number: 255,
-      root,
-      defaultBranch: "deleted-stale-branch",
-    });
-    expect(ignoreDeletedDefault.baseSync).toMatchObject({
-      baseRef: "origin/main",
-      startCommit: remoteTip,
-    });
+    gitOut(peer, "push", "--quiet", "origin", "--delete", "release/v3");
+    for (const defaultBranch of ["deleted-stale-branch", "release/v3"]) {
+      await expect(
+        prepareWorktree(runnerOf("host"), {
+          projectPath: project,
+          projectId: "p1",
+          number: 255,
+          root,
+          defaultBranch,
+        }),
+      ).rejects.toThrow("Could not sync origin/" + defaultBranch);
+      expect(gitOut(project, "branch", "--list", "yuki/task-255")).toBe("");
+    }
 
     // 5. Offline / unreachable remote: safely falls back to cached `origin/main` without failing.
     gitOut(

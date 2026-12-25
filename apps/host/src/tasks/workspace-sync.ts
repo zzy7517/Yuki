@@ -33,6 +33,7 @@ const IN_PROGRESS_REFS = [
 
 type SyncCheckout = Checkout & {
   base: string | null;
+  remoteName?: string;
   defaultBranch?: string | null;
   explicitBase?: boolean;
 };
@@ -71,7 +72,7 @@ async function hasRebaseInProgress(where: Checkout): Promise<boolean> {
   return patch.ok;
 }
 
-async function isAncestor(
+export async function isAncestor(
   where: Checkout,
   ancestor: string,
   descendant: string,
@@ -203,6 +204,23 @@ async function fetchSingleRemoteTarget(
   }
 }
 
+export async function requireIdleGit(where: Checkout) {
+  for (const ref of IN_PROGRESS_REFS) {
+    if ((await verifyRef(where, ref)) !== undefined) {
+      throw new Refusal(
+        "git_in_progress",
+        "Another Git operation is already in progress in this workspace",
+      );
+    }
+  }
+  if (await hasRebaseInProgress(where)) {
+    throw new Refusal(
+      "git_in_progress",
+      "Another Git operation is already in progress in this workspace",
+    );
+  }
+}
+
 export async function syncCheckoutBranch(
   where: SyncCheckout,
   options: {
@@ -231,21 +249,7 @@ export async function syncCheckoutBranch(
     throw new Refusal("no_head", "Current branch has no commits yet");
   }
 
-  // 2. Refuse if another Git operation is already in progress.
-  for (const ref of IN_PROGRESS_REFS) {
-    if ((await verifyRef(where, ref)) !== undefined) {
-      throw new Refusal(
-        "git_in_progress",
-        "Another Git operation is already in progress in this workspace",
-      );
-    }
-  }
-  if (await hasRebaseInProgress(where)) {
-    throw new Refusal(
-      "git_in_progress",
-      "Another Git operation is already in progress in this workspace",
-    );
-  }
+  await requireIdleGit(where);
 
   // 3. Enforce strictly clean working tree across the whole repository.
   await ensureCleanWorktree(where);
@@ -258,11 +262,7 @@ export async function syncCheckoutBranch(
       ? requested
       : typeof options.savedComparison === "string"
         ? options.savedComparison
-        : selectAutomaticComparisonTarget(available, {
-            defaultBranch: where.defaultBranch,
-            base: where.base,
-            explicitBase: where.explicitBase,
-          });
+        : selectAutomaticComparisonTarget(available, where);
   if (!target) {
     throw new Refusal(
       "no_target",

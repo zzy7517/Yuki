@@ -1,5 +1,6 @@
 import type {
   ProjectRepoView,
+  ProjectDirectoryView,
   ProjectResults,
   ProjectView,
 } from "@yuki/client-contracts";
@@ -78,7 +79,7 @@ export function filterRemoteBranches(
  */
 export function GitBranchDialog(props: {
   project: ProjectView;
-  repo: ProjectRepoView;
+  repo: ProjectRepoView | ProjectDirectoryView;
   phone: boolean;
   onSaved: () => void;
   onClose: () => void;
@@ -88,6 +89,7 @@ export function GitBranchDialog(props: {
   const type = textFaces();
   const choices = useHostChoices();
 
+  const directory = "display" in props.repo ? props.repo : undefined;
   const initialBranch = props.repo.defaultBranch ?? "";
   const draft = signal(initialBranch);
   // Start with the full list visible when opened with an existing branch, and filter as soon as the user edits.
@@ -95,7 +97,8 @@ export function GitBranchDialog(props: {
   const composing = signal(false);
   const highlighted = signal<string | undefined>(undefined);
 
-  const canListRemote = () => host.can("projects.listRemoteBranches");
+  const canListRemote = () =>
+    !directory && host.can("projects.listRemoteBranches");
   const loading = signal(false);
   const loaded = signal(false);
   const branches = signal<string[]>([]);
@@ -137,6 +140,7 @@ export function GitBranchDialog(props: {
   };
 
   const hintText = () => {
+    if (directory) return uiText("gitDirectoryBranchHint");
     const def = remoteDefault();
     return def
       ? uiText("gitBranchFollowKnownDefaultHint", { branch: def })
@@ -209,11 +213,20 @@ export function GitBranchDialog(props: {
     saving.set(true);
     saveError.set(undefined);
     try {
-      await host.call("projects", "updateRepo", {
-        projectId: props.project.id,
-        repoId: props.repo.id,
-        defaultBranch: draft().trim() || null,
-      });
+      const defaultBranch = draft().trim() || null;
+      if (directory) {
+        await host.call("projects", "setDirectoryDefaultBranch", {
+          projectId: props.project.id,
+          directoryId: directory.id,
+          defaultBranch,
+        });
+      } else {
+        await host.call("projects", "updateRepo", {
+          projectId: props.project.id,
+          repoId: props.repo.id,
+          defaultBranch,
+        });
+      }
       if (alive) props.onSaved();
     } catch (problem) {
       if (alive) saveError.set(projectFailure(problem).text);
@@ -278,7 +291,11 @@ export function GitBranchDialog(props: {
       <View style={{ position: "relative", minWidth: 0 }}>
         <Field
           label={uiText("apGitDefaultBranch")}
-          placeholder={uiText("gitBranchInputPlaceholder")}
+          placeholder={uiText(
+            directory
+              ? "apGitDefaultBranchPlaceholder"
+              : "gitBranchInputPlaceholder",
+          )}
           value={draft()}
           invalid={fieldError() !== undefined}
           accessibilityActiveDescendant={activeRow()}
@@ -579,7 +596,11 @@ export function GitBranchDialog(props: {
   return (
     <Modal
       title={uiText("gitEditBranch")}
-      subtitle={props.repo.canonicalKey}
+      subtitle={
+        "canonicalKey" in props.repo
+          ? props.repo.canonicalKey
+          : props.repo.display
+      }
       width={dialogWidth.md}
       phone={props.phone}
       sheet={props.phone}

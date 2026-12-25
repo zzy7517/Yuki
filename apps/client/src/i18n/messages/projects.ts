@@ -278,6 +278,10 @@ export const projectsMessages = {
     "Search remote branches or enter a branch name",
     "搜索远端分支或输入分支名",
   ],
+  gitDirectoryBranchHint: [
+    "New task branches and pull requests use this branch by default. Leave blank to let Git choose.",
+    "新任务分支默认从这里切出，PR 默认合入此分支。留空则由 Git 自动选择。",
+  ],
   gitBranchFollowDefaultHint: [
     "Leave empty to follow the remote default branch",
     "留空则跟随远端默认分支",
