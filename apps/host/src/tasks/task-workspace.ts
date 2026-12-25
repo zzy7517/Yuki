@@ -1,5 +1,6 @@
 /** One panel for task checkouts and the directories of ordinary conversations.
  * Resolve the binding on every call. The wire never supplies a machine or a root. */
+import { projectDefaultBranch } from "../git-remotes";
 import {
   validWorkspacePath,
   type WorkspaceReply,
@@ -81,6 +82,7 @@ interface ProjectOnMachine {
     id: string;
     machineId: string;
     path: string;
+    defaultBranch?: string | null;
     gitDefaultBranch?: string | null;
   }[];
   repos?: readonly {
@@ -94,6 +96,7 @@ interface ProjectOnMachine {
       id: string;
       machineId: string;
       path: string;
+      defaultBranch?: string | null;
       gitDefaultBranch?: string | null;
     };
   }[];
@@ -846,6 +849,7 @@ export class TaskWorkspace {
       id: string;
       machineId: string;
       path: string;
+      defaultBranch?: string | null;
       gitDefaultBranch?: string | null;
     };
     let path: string;
@@ -961,17 +965,12 @@ export class TaskWorkspace {
     const matchedRepo = matchedCheckout?.repoId
       ? project.repos?.find((one) => one.id === matchedCheckout.repoId)
       : undefined;
-    const rawDefault =
-      matchedRepo?.defaultBranch ?? directory.gitDefaultBranch ?? null;
     const checkoutRemote = matchedCheckout?.remoteName || "origin";
-    const defaultBranch =
-      rawDefault === null
-        ? null
-        : matchedCheckout !== undefined &&
-            checkoutRemote !== "origin" &&
-            !rawDefault.startsWith(`${checkoutRemote}/`)
-          ? `${checkoutRemote}/${rawDefault}`
-          : rawDefault;
+    const defaultBranch = projectDefaultBranch(
+      matchedRepo,
+      directory,
+      checkoutRemote,
+    );
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: BoundCheckout = {

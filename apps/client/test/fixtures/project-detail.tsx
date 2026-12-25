@@ -418,7 +418,13 @@ function Fixture(props: {
     status: "open",
     ops: [
       ...(guide ? layerOps : []),
-      ...(directories ? ["projects.addDirectory", "projects.createEmpty"] : []),
+      ...(directories
+        ? [
+            "projects.addDirectory",
+            "projects.createEmpty",
+            "projects.setDirectoryDefaultBranch",
+          ]
+        : []),
       ...(canDelete ? ["projects.delete"] : []),
       "projects.add",
       "projects.update",
@@ -526,6 +532,27 @@ function Fixture(props: {
       });
       list([...current, created]);
       return { project: created } as T;
+    }
+    if (target === "projects" && action === "setDirectoryDefaultBranch") {
+      list(
+        current.map((project) => {
+          if (project.id !== input.projectId) return project;
+          return {
+            ...project,
+            directories: (project.directories ?? []).map((dir) => {
+              if (dir.id !== input.directoryId) return dir;
+              const updated = { ...dir };
+              if (typeof input.defaultBranch === "string")
+                updated.defaultBranch = input.defaultBranch;
+              else delete updated.defaultBranch;
+              return updated;
+            }),
+          };
+        }),
+      );
+      return {
+        project: current.find((one) => one.id === input.projectId),
+      } as T;
     }
     if (target === "projects" && action === "removeDirectory") {
       throw new WireError("server", "directory_in_use", {

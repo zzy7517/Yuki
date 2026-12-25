@@ -1392,6 +1392,35 @@ describe("a task's run", () => {
     20000,
   );
 
+  it("starts a new task on the selected project branch while the main checkout stays on main", async () => {
+    const ada = model(holds);
+    const { world, repo, project, task } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      git(repo, "checkout", "-q", "-b", "release/v3");
+      git(repo, "commit", "--allow-empty", "-m", "Release");
+      git(repo, "checkout", "-q", "main");
+      await world.call("projects", "setDirectoryDefaultBranch", {
+        projectId: project.id,
+        directoryId: project.primaryDirectoryId!,
+        defaultBranch: "release/v3",
+      });
+      const made = await task({ title: "Patch release" });
+      await page(world, made.id);
+      const run = await runIs(world, made.id, "running");
+      expect(git(run.workspace!, "rev-parse", "HEAD")).toBe(
+        git(repo, "rev-parse", "release/v3"),
+      );
+      expect(git(repo, "branch", "--show-current")).toBe("main");
+      expect(git(run.workspace!, "branch", "--show-current")).toBe(
+        "yuki/task-1",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("starts in a worktree of the project, and the task is in progress", async () => {
     const looked = latch();
     const ada = model(async (turn, tools) => {

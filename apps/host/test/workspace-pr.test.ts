@@ -50,6 +50,8 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 function panel(machineId = "local", baseBranch?: string, withModel = true) {
   let remoteName = "origin";
+  let projectBranch: string | null = null;
+  let localProject = false;
   let pushUrl = "git@github.com:team/demo.git\n";
   const ask = gitHere("git").ask;
   const calls: string[][] = [];
@@ -111,10 +113,25 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
       {
         id: "p",
         machineId,
-        directories: [{ id: "dir", path: work, machineId }],
-        checkouts: [
-          { remoteName, directory: { id: "dir", path: work, machineId } },
+        directories: [
+          {
+            id: "dir",
+            path: work,
+            machineId,
+            defaultBranch: localProject ? projectBranch : null,
+            gitDefaultBranch: "stale",
+          },
         ],
+        repos: [{ id: "repo", defaultBranch: projectBranch }],
+        checkouts: localProject
+          ? []
+          : [
+              {
+                repoId: "repo",
+                remoteName,
+                directory: { id: "dir", path: work, machineId },
+              },
+            ],
       },
     ],
     reviewContext: () => ({
@@ -138,6 +155,10 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
     checkpoint,
     generate,
     badge,
+    setDefault: (branch: string | null, local = false) => {
+      projectBranch = branch;
+      localProject = local;
+    },
     setRemote: (name: string) => {
       remoteName = name;
     },
@@ -701,3 +722,27 @@ it("rejects a queued PR if the same repository and tree now resolve to a differe
   expect(calls.flat()).not.toContain("add");
   expect(calls.flat()).not.toContain("push");
 });
+
+it.each([true, false])(
+  "uses the configured PR target and follows remote HEAD after clearing it (local project %s)",
+  async (local) => {
+    git("push", "origin", "main:release/v1");
+    const { workspace, setDefault } = panel();
+    const preview = (base?: string) =>
+      workspace.previewPullRequest("task", "dir", { base }, true);
+    setDefault("release/v1", local);
+    expect((await preview()).base).toBe("release/v1");
+    expect((await preview("main")).base).toBe("main");
+    setDefault("topic", local);
+    await expect(preview()).rejects.toMatchObject({
+      problem: { code: "default_branch" },
+    });
+    setDefault(null, local);
+    expect((await preview()).base).toBe("main");
+    const custom = panel("local", "origin/main");
+    custom.setDefault("release/v1", local);
+    expect(
+      (await custom.workspace.previewPullRequest("task", "dir", {}, true)).base,
+    ).toBe("main");
+  },
+);

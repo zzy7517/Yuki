@@ -205,6 +205,7 @@ export const OPERATION_ACTIONS = {
     "removeDirectory",
     "reorderDirectories",
     "setPrimaryDirectory",
+    "setDirectoryDefaultBranch",
     "files",
     "scanNested",
     "createGit",

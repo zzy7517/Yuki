@@ -75,7 +75,7 @@ import type { TaskBoard, TaskRuns } from "./board";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { type Worktree, WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
-import { prepareGitRemoteBase } from "../git-remotes";
+import { prepareGitRemoteBase, projectDefaultBranch } from "../git-remotes";
 import type { ProjectRecord } from "../projects";
 
 /** What a run says when the agent that is to execute the task is not in the registry. */
@@ -1333,16 +1333,11 @@ export class TaskRunner implements TaskRuns {
           ? project.repos.find((item) => item.id === gitCheckout.repoId)
           : undefined;
         const gitRemoteName = gitCheckout?.remoteName || "origin";
-        const rawDefaultBranch =
-          gitRepo?.defaultBranch ?? directory.gitDefaultBranch ?? null;
-        const defaultBranch =
-          rawDefaultBranch === null
-            ? null
-            : gitCheckout !== undefined &&
-                gitRemoteName !== "origin" &&
-                !rawDefaultBranch.startsWith(`${gitRemoteName}/`)
-              ? `${gitRemoteName}/${rawDefaultBranch}`
-              : rawDefaultBranch;
+        const defaultBranch = projectDefaultBranch(
+          gitRepo,
+          directory,
+          gitRemoteName,
+        );
         // For cross-machine Git projects creating a fresh worktree:
         // - Cross-machine upstream task branches and explicit remote-prefixed bases are fetched
         //   here via `prepareGitRemoteBase` (refusing silent fallback on missing upstream branch).

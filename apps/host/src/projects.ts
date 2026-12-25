@@ -35,6 +35,7 @@ import {
   type ProjectView,
   type RustAccelerationMode,
 } from "@yuki/client-contracts";
+import { isValidBranchRef, taskNumberFromBranch } from "@yuki/reposcan";
 import { PathRules } from "@yuki/places";
 import { homedir } from "node:os";
 import { basename } from "node:path";
@@ -60,6 +61,8 @@ export interface DirectoryRecord {
   gitRemoteUrl?: string | null;
   gitCanonicalKey?: string | null;
   gitDefaultBranch?: string | null;
+  /** Local project override on project_directory. Never written to the shared directory. */
+  defaultBranch?: string | null;
   /**
    * Its place in the order of the project it was read for (0 is the primary one). A directory two
    * projects share has one per project, so this is the project's, not the directory's; reading one
@@ -167,6 +170,9 @@ function directoryOf(row: Row): DirectoryRecord {
     gitRemoteUrl: (row.git_remote_url as string | null | undefined) ?? null,
     gitCanonicalKey:
       (row.git_canonical_key as string | null | undefined) ?? null,
+    ...(row.project_default_branch !== undefined
+      ? { defaultBranch: row.project_default_branch as string | null }
+      : {}),
     gitDefaultBranch:
       (row.git_default_branch as string | null | undefined) ?? null,
     position: row.position === undefined ? 0 : Number(row.position),
@@ -758,7 +764,7 @@ export class Projects {
   #directoriesByProject(): Map<string, DirectoryRecord[]> {
     const out = new Map<string, DirectoryRecord[]>();
     for (const row of this.#store.all<Row>(
-      `SELECT link.project_id AS project_id, link.position AS position,
+      `SELECT link.project_id AS project_id, link.position AS position, link.default_branch AS project_default_branch,
               ${DIRECTORY_COLUMNS.split(", ")
                 .map((one) => `d.${one}`)
                 .join(", ")}
@@ -827,7 +833,7 @@ export class Projects {
   directoriesOf(projectId: string): DirectoryRecord[] {
     return this.#store
       .all<Row>(
-        `SELECT link.position AS position,
+        `SELECT link.position AS position, link.default_branch AS project_default_branch,
                 ${DIRECTORY_COLUMNS.split(", ")
                   .map((one) => `d.${one}`)
                   .join(", ")}
@@ -842,7 +848,7 @@ export class Projects {
   primaryOf(projectId: string): DirectoryRecord | undefined {
     return this.#store
       .all<Row>(
-        `SELECT link.position AS position,
+        `SELECT link.position AS position, link.default_branch AS project_default_branch,
                 ${DIRECTORY_COLUMNS.split(", ")
                   .map((one) => `d.${one}`)
                   .join(", ")}
@@ -1542,6 +1548,38 @@ export class Projects {
     });
   }
 
+  setDirectoryDefaultBranch(
+    projectId: string,
+    directoryId: string,
+    value: string | null,
+  ) {
+    const project = this.require(projectId);
+    this.#checkEditable(project);
+    const directory = project.directories.find((one) => one.id === directoryId);
+    if (project.mode !== "local" || !directory)
+      throw new Refusal(
+        "directory_not_in_project",
+        "Select a directory in this local project.",
+      );
+    if (directory.git !== true)
+      throw new Refusal("not_git_repository", "Select a Git directory.");
+    const branch = this.#validateBranch(value);
+    this.#store.transaction(() => {
+      this.#store.run(
+        "UPDATE project_directory SET default_branch = ? WHERE project_id = ? AND directory_id = ?",
+        branch,
+        projectId,
+        directoryId,
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        this.#now(),
+        projectId,
+      );
+    });
+    return this.require(projectId);
+  }
+
   /* ---------------------------------------------------------------- git projects */
 
   #requireGitProject(id: string): ProjectRecord {
@@ -1561,7 +1599,11 @@ export class Projects {
     if (branch === undefined || branch === null) return null;
     const trimmed = branch.trim();
     if (trimmed === "") return null;
-    if (trimmed.startsWith("-") || /[\s\r\n\0]/.test(trimmed)) {
+    if (
+      !isValidBranchRef(trimmed) ||
+      trimmed === "HEAD" ||
+      taskNumberFromBranch(trimmed) !== undefined
+    ) {
       throw new Refusal("invalid_branch", "Enter a valid Git branch name.");
     }
     return trimmed;
@@ -2546,6 +2588,7 @@ export class Projects {
       display: this.#displayOf(record),
       name: basename(record.path),
       git: record.git,
+      ...(record.defaultBranch ? { defaultBranch: record.defaultBranch } : {}),
       position: record.position,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
