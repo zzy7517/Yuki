@@ -142,7 +142,9 @@ test("editing marks the file unsaved; Save and Mod+S send the whole text, and th
   // Saving did not move the caret: the next words go where the last ones did.
   await app.type(contents, "more");
   await app.waitUntil(() => app.value(contents) === "draft more" + notes);
-  // The keyboard saves too, with the editor's own keys about (undo, select all).
+  // The keyboard saves too, with the editor's own keys about (undo, select all). The Save
+  // button names that key, as the web on a PC writes it.
+  expect(app.shows("text:Ctrl+S")).toBe(true);
   await app.keyboard.press("mod+s");
   await app.waitUntil(() =>
     sent(app).includes(

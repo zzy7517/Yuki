@@ -8,6 +8,7 @@ import { Image, keymap, signal, View } from "nsh";
 import { Button, grow, Label, row, Screen } from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { shortcuts } from "../../ui/behaviors";
 import { ConfirmDialog } from "../../ui";
 import { WorkspaceCode } from "./workspace-code";
 import type { FileViewState } from "./workspace-diff";
@@ -164,7 +165,7 @@ export function WorkspaceEditor(props: {
   const disk = () => state.disk()!;
   const cited = () => state.opened()?.line ?? 0;
   keymap.bind(
-    "mod+s",
+    shortcuts.save,
     () => {
       if (props.active && !props.active()) return;
       void state.save();
@@ -220,6 +221,7 @@ export function WorkspaceEditor(props: {
               label={uiText("save")}
               size={control.md}
               tone="primary"
+              shortcut={layout() === "phone" ? undefined : shortcuts.save}
               busy={state.saving()}
               disabled={!state.dirty()}
               onPress={() => void state.save()}

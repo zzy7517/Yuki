@@ -1,6 +1,6 @@
 import type { TextStyle, ViewRef, ViewStyle } from "nsh";
 import type { SelectProps } from "nsh/base";
-import { computed, effect, keymap, signal, View } from "nsh";
+import { computed, effect, signal, View } from "nsh";
 import { Select } from "nsh/base";
 import {
   inSheet,
@@ -31,7 +31,7 @@ import {
   weight,
 } from "../components/tokens";
 import { uiText, useText } from "../i18n";
-import { createRovingFocus, createTypeahead } from "./behaviors";
+import { bindListKeys, createRovingFocus, createTypeahead } from "./behaviors";
 import { Button } from "./button";
 import { SearchField } from "./search-field";
 import { Icon, Label } from "./text";
@@ -147,18 +147,10 @@ export function LayoutSelect(
     return id !== undefined ? (rows.get(id) ?? null) : null;
   };
 
-  effect(() => {
-    if (!props.searchable || !isOpen() || composing()) return;
-    const unbind = keymap.bind(
-      {
-        down: () => roving.move(1),
-        up: () => roving.move(-1),
-        home: () => roving.focusEdge("first"),
-        end: () => roving.focusEdge("last"),
-      },
-      { when: "always" },
-    );
-    return () => unbind();
+  // The searchable list is driven from its field, which keeps the caret: the arrows move the list
+  // as app shortcuts while it is open.
+  bindListKeys(roving, {
+    active: () => Boolean(props.searchable) && isOpen() && !composing(),
   });
 
   const typeahead = createTypeahead({

@@ -8,6 +8,7 @@ export {
 } from "./dismissable";
 export { createPressable } from "./pressable";
 export { definePrimitive } from "./primitive";
-export { createRovingFocus } from "./roving-focus";
+export { bindListKeys, createRovingFocus } from "./roving-focus";
 export { createSelection } from "./selection";
+export { shortcuts } from "./shortcuts";
 export { createTypeahead } from "./typeahead";

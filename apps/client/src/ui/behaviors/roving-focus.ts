@@ -1,5 +1,5 @@
 import type { KeyEvent, ViewRef } from "nsh";
-import { signal } from "nsh";
+import { effect, keymap, signal } from "nsh";
 
 type Orientation = "horizontal" | "vertical";
 
@@ -110,4 +110,43 @@ export function createRovingFocus<T extends string = string>(
       return activeId() === id;
     },
   };
+}
+
+type RovingFocus<T extends string = string> = ReturnType<
+  typeof createRovingFocus<T>
+>;
+
+/**
+ * The keys of a list whose field keeps the caret (a combobox: `createRovingFocus` with
+ * `moveFocus: false`). A native input keeps its own arrows, so they reach the list as app
+ * shortcuts, bound for as long as `active` says the list takes them: not while it is closed, nor
+ * while an input method composes in the field. A list that may show rows with none highlighted
+ * says so with `highlighted`: down then takes the first and up the last.
+ */
+export function bindListKeys<T extends string>(
+  roving: RovingFocus<T>,
+  options: {
+    active: () => boolean;
+    highlighted?: () => T | undefined;
+  },
+): void {
+  const highlighted = options.highlighted;
+  const step = (delta: 1 | -1) => {
+    if (highlighted !== undefined && highlighted() === undefined) {
+      return roving.focusEdge(delta > 0 ? "first" : "last");
+    }
+    return roving.move(delta);
+  };
+  effect(() => {
+    if (!options.active()) return;
+    return keymap.bind(
+      {
+        down: () => step(1),
+        up: () => step(-1),
+        home: () => roving.focusEdge("first"),
+        end: () => roving.focusEdge("last"),
+      },
+      { when: "always" },
+    );
+  });
 }

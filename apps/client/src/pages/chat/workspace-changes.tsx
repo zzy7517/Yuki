@@ -1121,9 +1121,6 @@ function ChangesSearchBar(props: {
         autoFocus
         value={props.value}
         onChange={props.onChange}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") props.onClose();
-        }}
       />
     </View>
   );

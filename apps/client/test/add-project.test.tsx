@@ -74,7 +74,7 @@ test("the menu names the host it adds on, whose capsule opens the hosts, and the
     "Browse folder…",
     "Clone from URL…",
     "Create new project…",
-    "⏎",
+    "↩",
   ])
     expect(shown).toContain(text);
   // The capsule opens the hosts: this computer first, then each SSH host with how it stands.
@@ -126,7 +126,7 @@ test("the start offers the host, the way taken first as one card, and the two ot
     "Other ways to add",
     "Clone a remote Git repository",
     "Start from an empty folder",
-    "⏎",
+    "↩",
   ])
     expect(shown).toContain(text);
   // The arrow keys walk the three cards, Enter takes the one walked to; Back returns.

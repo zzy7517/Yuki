@@ -403,7 +403,6 @@ export const tasksMessages = {
     "Read-only. Reply on the task to steer {{executor}}",
     "日志只读。请在任务中回复，给 {{executor}} 补充指令",
   ],
-  commentKeysHint: ["⏎ send · ⇧⏎ new line", "⏎ 发送 · ⇧⏎ 换行"],
   commentDeliveryLabel: ["Comment delivery", "发送方式"],
   commentDeliveryRunning: ["{{executor}} running", "{{executor}} 运行中"],
   commentDeliverySteer: ["Into the current turn", "插话到当前运行"],
