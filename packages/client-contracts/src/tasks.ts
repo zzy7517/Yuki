@@ -429,6 +429,8 @@ export interface TaskBoardSettings {
   draftTimeout?: TaskDraftTimeout | undefined;
   /** Absent on older hosts. A write replaces the whole routing table. */
   dispatchTiers?: TaskDispatchTiersConfig;
+  /** Applied only on opt-in. null uses automatic selection, absent on older hosts. */
+  defaultBugReviewer?: DefaultBugReviewer | null;
 }
 
 /** The newest version of an artifact published for a task. */
@@ -545,6 +547,11 @@ export interface BugReviewFinding {
   evidence: string;
   suggestion?: string;
 }
+
+/** A saved agent or immutable runtime binding on its machine, or a host-wide dispatch tier. */
+export type DefaultBugReviewer =
+  | { agentId: string }
+  | { tier: TaskDispatchTier };
 
 export interface TaskBugReviewSpec {
   enabled: true;

@@ -154,13 +154,9 @@ export class TaskProposals {
     const assignee = data.assignee ?? agentId;
     const spec = data.bugReview;
     const review = spec
-      ? await this.#deps.resolveReview?.(
-          data.dispatch && !spec.assignee && !spec.runtime && !spec.tier
-            ? { ...spec, tier: data.dispatch.tier }
-            : spec,
-          assignee,
-          data.modelOverride,
-        )
+      ? await this.#deps.resolveReview?.(spec, assignee, data.modelOverride, {
+          taskTier: data.dispatch?.tier,
+        })
       : undefined;
     if (review) {
       proposal.beforeCreate?.();

@@ -33,6 +33,10 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
       await lab.standing(host.id, "connected");
       const { project } = await addProject(host.machineId, "~/repo");
       const far = await farAgent(world, host.machineId);
+      const local = await world.agent("Local reviewer");
+      await world.call("tasks", "setSettings", {
+        defaultBugReviewer: { agentId: local.id },
+      });
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
@@ -42,7 +46,7 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
             {
               title: "remote",
               assignee: far.id,
-              bugReview: { enabled: true, assignee: far.id },
+              bugReview: { enabled: true },
             },
           ],
         },
@@ -55,6 +59,10 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         60000,
       );
       const task = detail();
+      expect(
+        world.agents().find((agent) => agent.id === task?.bugReview?.agentId)
+          ?.machineId,
+      ).toBe(host.machineId);
       expect(task?.bugReview).toMatchObject({
         phase: "passed",
         summary: "Remote review",

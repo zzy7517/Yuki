@@ -145,6 +145,7 @@ const DEFAULTS: TaskBoardSettings = {
   autoAnswerAsks: false,
   createTasksDirectly: false,
   dispatchTiers: {},
+  defaultBugReviewer: null,
   draftTimeout: { enabled: false, minutes: 10, action: "discard" },
 };
 
@@ -1621,6 +1622,7 @@ describe("the task board", () => {
         reactToResults: true,
         autoAnswerAsks: false,
         dispatchTiers: {},
+        defaultBugReviewer: null,
         createTasksDirectly: true,
         draftTimeout: { enabled: true, minutes: 30, action: "accept" },
       });

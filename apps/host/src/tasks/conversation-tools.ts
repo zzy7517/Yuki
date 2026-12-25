@@ -230,6 +230,11 @@ export const DISPATCH_INSTRUCTIONS = [
     "when tasks must run in order. Tell the user truthfully whether draft_task wrote a draft " +
     "awaiting confirmation in Yuki or created a task immediately—never say work has started when " +
     "only a draft was written. For external DMs, only report work requested there.",
+  "Decide when to request Bug Review. Follow explicit user preferences. For risky code changes " +
+    "(e.g. concurrency, permissions, cross-module contracts), use bug_review: {enabled: true} " +
+    "for the default reviewer. Skip routine edits and research. For a shared delivery, request " +
+    "one review on the task that integrates the changes. Ask its executor to integrate before " +
+    "finish_task. Dependencies alone do not combine worktrees.",
   "The inbox (list_inbox, inbox_unread, mark_inbox_read, archive_inbox) is the person's: read " +
     "or change it only when asked, and tell them what changed (listing marks nothing read; rows " +
     "cannot be deleted). Reading tasks wakes nobody and changes nothing.",

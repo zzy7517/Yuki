@@ -1,8 +1,4 @@
-import {
-  configuredTiers,
-  type TaskBoardSettings,
-} from "@yuki/client-contracts";
-import { tierName } from "./dispatch";
+import { ReviewerMenu } from "./reviewer-menu";
 import type {
   AgentView,
   TaskBugReviewSpec,
@@ -13,8 +9,6 @@ import type {
 } from "@yuki/client-contracts";
 import { View, signal } from "nsh";
 import {
-  ActionItem,
-  ActionMenu,
   Button,
   Label,
   Modal,
@@ -27,7 +21,6 @@ import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { ToggleSwitch } from "../../ui";
-import { RuntimeButton } from "../settings/agents/runtime";
 import { ConversationTimeline } from "../chat/conversation-timeline";
 
 export function reviewerSpec(agent: AgentView): TaskBugReviewSpec {
@@ -49,10 +42,6 @@ export function BugReviewPicker(props: {
   phone: boolean;
 }) {
   const host = useHost();
-  const tiers = () =>
-    configuredTiers(
-      host.section<TaskBoardSettings>("tasks", "settings")?.dispatchTiers ?? {},
-    );
   const selected = signal("");
   const current = () => props.value?.assignee ?? selected();
   return (
@@ -75,40 +64,11 @@ export function BugReviewPicker(props: {
         }}
       />
       <If when={props.value}>
-        <If when={tiers().length > 0 || props.value?.tier}>
-          <ActionMenu
-            label={uiText("dispatchTiers")}
-            value={
-              props.value?.tier
-                ? tierName(props.value.tier)
-                : uiText("dispatchTiers")
-            }
-            disabled={props.disabled || !props.machineId}
-          >
-            <ActionItem
-              label={uiText("bugReviewDefault")}
-              onSelect={() => {
-                selected.set("");
-                props.onChange({ enabled: true });
-              }}
-            />
-            <Each of={tiers()}>
-              {(tier) => (
-                <ActionItem
-                  label={tierName(tier())}
-                  checked={props.value?.tier === tier()}
-                  onSelect={() => {
-                    selected.set("");
-                    props.onChange({ enabled: true, tier: tier() });
-                  }}
-                />
-              )}
-            </Each>
-          </ActionMenu>
-        </If>
-        <If when={!current() && !props.value?.tier}>
-          <Label variant="small" tone="muted">
-            {props.value?.runtime
+        <ReviewerMenu
+          agentId={current()}
+          tier={props.value?.tier}
+          runtimeLabel={
+            props.value?.runtime
               ? [
                   props.value.runtime,
                   props.value.model,
@@ -116,20 +76,26 @@ export function BugReviewPicker(props: {
                 ]
                   .filter(Boolean)
                   .join(" · ")
-              : uiText("bugReviewDefault")}
-          </Label>
-        </If>
-        <RuntimeButton
-          purpose="worker"
-          current={current()}
+              : undefined
+          }
           disabled={props.disabled || !props.machineId}
           machineId={props.machineId}
           phone={props.phone}
-          onSelect={(id) => {
+          onChange={(choice) => {
+            const id = choice && "agentId" in choice ? choice.agentId : "";
             const agent = host.agent(id);
-            if (!agent) return;
+            if (id && !agent) return;
             selected.set(id);
-            props.onChange(reviewerSpec(agent));
+            props.onChange({
+              ...(agent
+                ? reviewerSpec(agent)
+                : choice && "tier" in choice
+                  ? { enabled: true, tier: choice.tier }
+                  : { enabled: true }),
+              ...(props.value?.maxRounds
+                ? { maxRounds: props.value.maxRounds }
+                : {}),
+            });
           }}
         />
       </If>

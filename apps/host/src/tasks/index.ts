@@ -17,6 +17,7 @@ import { BugReviews, reviewTool } from "./bug-review";
 import {
   dispatchToolsFor,
   reviewResolver,
+  usesDefaultReviewer,
   bugReviewSpec,
   workerRuntime,
 } from "./worker-runtime";
@@ -118,6 +119,7 @@ import {
 import {
   boardSettings,
   createTasksDirectly,
+  defaultBugReviewer,
   dispatchTiers,
   saveBoardSettings,
   TaskArchiver,
@@ -640,6 +642,7 @@ export class Tasks {
       deps.agents,
       deps.primary.id,
       { read: () => this.#dispatchTiers, hostRuntimes: deps.hostRuntimes },
+      () => defaultBugReviewer(deps.settings),
     );
     this.board = new TaskBoard({
       reviews: this.#reviews,
@@ -1805,10 +1808,7 @@ export class Tasks {
         ? this.#deps.artifacts !== undefined
           ? [ARTIFACT_TOOLS_INSTRUCTIONS]
           : []
-        : [
-            DISPATCH_INSTRUCTIONS,
-            "For complex code changes, optionally enable bug_review on the integrated task and choose a reviewer. Skip it for research, copy changes and routine subtasks.",
-          ]),
+        : [DISPATCH_INSTRUCTIONS]),
       ...(tiers.length > 0 && builtInNames.has("draft_task")
         ? [
             "When the current tool schema offers tier, choose by task difficulty for automatic Worker selection.",
@@ -2817,7 +2817,12 @@ export class Tasks {
                 edits.modelOverride === undefined && assignee === data.assignee
                   ? data.modelOverride
                   : (edits.modelOverride ?? undefined),
-                data.bugReviewDispatch,
+                {
+                  frozen: data.bugReviewDispatch,
+                  taskTier: data.dispatch?.tier,
+                  keepChoice:
+                    !!data.bugReview && usesDefaultReviewer(data.bugReview),
+                },
               )
             : undefined;
           const raceMade = this.#confirmedDraftResult(
@@ -3138,14 +3143,19 @@ export class Tasks {
       ),
 
       op(wire, "tasks", "setSettings", (args): TaskResults["setSettings"] => {
-        const settings = saveBoardSettings(this.#deps.settings, {
-          archiveAfterDays: args.raw("archiveAfterDays"),
-          reactToResults: args.raw("reactToResults"),
-          autoAnswerAsks: args.raw("autoAnswerAsks"),
-          createTasksDirectly: args.raw("createTasksDirectly"),
-          draftTimeout: args.raw("draftTimeout"),
-          dispatchTiers: args.raw("dispatchTiers"),
-        });
+        const settings = saveBoardSettings(
+          this.#deps.settings,
+          this.#deps.agents,
+          {
+            defaultBugReviewer: args.raw("defaultBugReviewer"),
+            archiveAfterDays: args.raw("archiveAfterDays"),
+            reactToResults: args.raw("reactToResults"),
+            autoAnswerAsks: args.raw("autoAnswerAsks"),
+            createTasksDirectly: args.raw("createTasksDirectly"),
+            draftTimeout: args.raw("draftTimeout"),
+            dispatchTiers: args.raw("dispatchTiers"),
+          },
+        );
         if (args.raw("dispatchTiers") !== undefined && settings.dispatchTiers) {
           const before = configuredTiers(this.#dispatchTiers);
           this.#dispatchTiers = settings.dispatchTiers;

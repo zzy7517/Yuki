@@ -3,6 +3,7 @@ import type { HostRuntimesReader } from "./discovery";
 import {
   configuredTiers,
   TASK_DISPATCH_TIERS,
+  type DefaultBugReviewer,
   type TaskDispatch,
   type TaskDispatchTier,
   type TaskDispatchTiersConfig,
@@ -346,7 +347,7 @@ export const bugReviewProperty = {
   additionalProperties: false,
   required: ["enabled"],
   description:
-    "Optional read-only bug review after completion. Prefer one integrated review for a group of subtasks. Never inherited.",
+    "Optional read-only review before human acceptance. Set enabled to true for the default reviewer, or specify an executor. For related subtasks review only the integrated checkout, once.",
   properties: {
     enabled: { type: "boolean", enum: [true] },
     assignee: { type: "string" },
@@ -441,7 +442,11 @@ export type ResolveReview = (
   spec: TaskBugReviewSpec,
   executor: string,
   modelOverride?: string,
-  frozen?: TaskDispatch,
+  options?: {
+    frozen?: TaskDispatch | undefined;
+    taskTier?: TaskDispatchTier | undefined;
+    keepChoice?: boolean;
+  },
 ) => Promise<ReviewAssignment>;
 
 /** Dispatch tiers supply already available, same-machine candidates. */
@@ -459,15 +464,48 @@ export function heterogeneousCandidates<
   return models.length ? models : usable;
 }
 
+export function usesDefaultReviewer(spec: TaskBugReviewSpec): boolean {
+  return !spec.assignee && !spec.runtime && !spec.tier;
+}
+
 export function reviewResolver(
   bindings: Pick<RuntimeBindings, "resolve" | "has">,
   agents: Agents,
   primary: string,
   routing: Routing,
+  readDefault: () => DefaultBugReviewer | null,
 ): ResolveReview {
-  return async (spec, executor, modelOverride, frozen) => {
+  return async (
+    spec,
+    executor,
+    modelOverride,
+    { frozen, taskTier, keepChoice } = {},
+  ) => {
     const main = agents.require(resolveAssignee(executor, agents) ?? executor);
     const target = main.machineId ?? primary;
+    // A preference cannot enable a review. Explicit assignments and existing drafts win.
+    if (!keepChoice && usesDefaultReviewer(spec)) {
+      const saved = readDefault();
+      const agent =
+        saved && "agentId" in saved ? agents.get(saved.agentId) : undefined;
+      if (
+        agent &&
+        !agent.systemRole &&
+        (agent.machineId ?? primary) === target
+      ) {
+        spec = bindings.has(agent.id)
+          ? bugReviewSpec({
+              ...spec,
+              runtime: agent.runtime,
+              model: agent.model ?? undefined,
+              thinkingLevel: agent.thinkingLevel ?? undefined,
+            })!
+          : { ...spec, assignee: agent.id };
+      } else {
+        const tier = saved && "tier" in saved ? saved.tier : taskTier;
+        if (tier) spec = { ...spec, tier };
+      }
+    }
     const named = resolveAssignee(spec.assignee, agents);
     if (named && bindings.has(named))
       throw new Error("Choose a named agent or an explicit review runtime");
@@ -482,17 +520,26 @@ export function reviewResolver(
             defaults,
           )
       : undefined;
-    const reviewer = named
+    // A named worker on SSH can use a runtime outside the client's vocabulary.
+    // Reuse that registered identity in a separate review session. This grants
+    // no authority to name an arbitrary runtime in a tool argument.
+    const registered = named
       ? agents.require(named)
-      : dispatch
+      : usesDefaultReviewer(spec) && !isAgentRuntime(main.runtime)
+        ? main
+        : undefined;
+    const reviewer =
+      registered ??
+      (dispatch
         ? await bindDispatch(bindings, dispatch, target)
         : await resolveExecutorSpec(
             bindings,
             { ...spec },
             defaults,
             target,
-            true,
-          );
+            // An explicit runtime uses its own defaults, even when it matches the Worker.
+            !spec.runtime,
+          ));
     if (reviewer.systemRole || (reviewer.machineId ?? primary) !== target)
       throw new Error("Choose an ordinary reviewer on the task's machine");
     return {
@@ -510,7 +557,7 @@ export async function resolveExecutorSpec(
   input: Input,
   defaults: Pick<AgentSnapshot, "runtime" | "model" | "thinkingLevel">,
   targetMachineId: string,
-  sameMachine: boolean,
+  inheritDefaults: boolean,
 ) {
   const read = (key: string) => {
     const value = input[key];
@@ -521,7 +568,7 @@ export async function resolveExecutorSpec(
   };
   const runtime = read("runtime") ?? defaults.runtime;
   if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
-  const useDefault = runtime === defaults.runtime && sameMachine;
+  const useDefault = runtime === defaults.runtime && inheritDefaults;
   const model =
     modelId(runtime, read("model")) ?? (useDefault ? defaults.model : null);
   const thinkingLevel =

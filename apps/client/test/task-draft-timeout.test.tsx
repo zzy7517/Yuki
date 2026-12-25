@@ -132,3 +132,37 @@ test("dispatch options round trip through task settings and can be edited and cl
     app.texts().filter((text) => text === "Hidden until you add an option"),
   ).toHaveLength(4);
 });
+
+test("the reviewer preference only chooses a reviewer and can be reset", async () => {
+  const app = await open(fixture, {
+    width: 1024,
+    height: 1550,
+    locale: "en-US",
+    platform: "web",
+  });
+  await app.waitFor("label:Default reviewer");
+  expect(app.texts()).toContain("Automatic");
+  await app.press("label:Add option to complex");
+  await app.press("label:Save option");
+  await app.waitFor("text:Claude Code · Runtime default · Model default");
+  await app.press("label:Default reviewer");
+  await app.press("label:Complex");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join(" ")
+      .includes('tasks.setSettings {"defaultBugReviewer":{"tier":"complex"}}'),
+  );
+  await app.press("label:Default reviewer");
+  await app.press("label:Automatic");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join(" ")
+      .includes('tasks.setSettings {"defaultBugReviewer":null}'),
+  );
+  await app.press("label:Default reviewer");
+  await app.press("label:Choose an agent or runtime");
+  await app.waitFor("label:Search agents and runtimes");
+  expect(app.texts()).toContain("Choose reviewer");
+});

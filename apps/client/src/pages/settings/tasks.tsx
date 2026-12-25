@@ -29,6 +29,7 @@ import {
   settingFieldStyle,
   settingTriggerStyle,
 } from "../../ui";
+import { ReviewerMenu } from "../tasks/reviewer-menu";
 import { DispatchTiers } from "./dispatch-tiers";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
@@ -42,6 +43,16 @@ export function TaskSettings(
   const host = useHost();
   const layout = Screen();
   const saving = signal(false);
+  const reviewer = () =>
+    host.section<TaskBoardSettings>("tasks", "settings")?.defaultBugReviewer;
+  const reviewerAgent = () => {
+    const choice = reviewer();
+    return choice && "agentId" in choice ? choice.agentId : undefined;
+  };
+  const reviewerTier = () => {
+    const choice = reviewer();
+    return choice && "tier" in choice ? choice.tier : undefined;
+  };
   const reacting = () =>
     host.section<TaskBoardSettings>("tasks", "settings")?.reactToResults ===
     true;
@@ -245,6 +256,33 @@ export function TaskSettings(
             </SettingRow>
           </SettingGroup>
           <DispatchTiers />
+          <If
+            when={reviewer() !== undefined && host.can("tasks.skipBugReview")}
+          >
+            <SettingGroup title={uiText("bugReview")}>
+              <SettingRow
+                wide
+                name={uiText("bugReviewDefault")}
+                hint={uiText("bugReviewHint")}
+              >
+                <ReviewerMenu
+                  settings
+                  agentId={reviewerAgent()}
+                  tier={reviewerTier()}
+                  disabled={saving()}
+                  phone={phone()}
+                  onChange={async (defaultBugReviewer) => {
+                    if (saving()) return;
+                    saving.set(true);
+                    await host.action(() =>
+                      host.call("tasks", "setSettings", { defaultBugReviewer }),
+                    );
+                    saving.set(false);
+                  }}
+                />
+              </SettingRow>
+            </SettingGroup>
+          </If>
         </If>
       </SettingsPageContainer>
     </SmoothScroll>

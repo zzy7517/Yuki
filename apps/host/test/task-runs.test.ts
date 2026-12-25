@@ -9486,30 +9486,136 @@ it("carries the draft Bug Review configuration into confirmation and escalates a
   }
 });
 
-it("freezes a heterogeneous Bug Review tier when the draft is written", async () => {
+it.each(["explicit", "default"])(
+  "freezes a heterogeneous Bug Review tier (%s) when the draft is written",
+  async (source) => {
+    const worker = model(async (turn, tools) => {
+      const result = await served(tools).call("draft_task", {
+        title: "Routed review",
+        goal: "Check",
+        acceptance: "Works",
+        assignee: "Ada",
+        status: "backlog",
+        bug_review: {
+          enabled: true,
+          ...(source === "explicit" ? { tier: "complex" } : {}),
+        },
+      });
+      turn.say(result.text);
+    });
+    const { world, conversation } = await yard({
+      runtimes: [
+        runtimeOf("claude", worker.turn),
+        runtimeOf("codex", worker.turn),
+      ],
+    });
+    try {
+      await world.call("tasks", "setSettings", {
+        ...(source === "default"
+          ? { defaultBugReviewer: { tier: "complex" } }
+          : {}),
+        dispatchTiers: {
+          complex: [
+            { runtime: "claude" },
+            { runtime: "codex", model: "strong" },
+          ],
+        },
+      });
+      const conversationId = conversation.id;
+      const { replies } = await world.send({
+        conversationId,
+        text: "Draft a task",
+      });
+      await world.settled(conversationId, replies[0]!.id, "done");
+      const draft = world
+        .timeline(conversationId)
+        .find((row) => row.kind === "task_draft");
+      expect(draft?.data.bugReviewDispatch).toMatchObject({
+        tier: "complex",
+        runtime: "codex",
+        model: "codex:strong",
+      });
+      const cleared = await world.call<TaskResults["setSettings"]>(
+        "tasks",
+        "setSettings",
+        { dispatchTiers: {} },
+      );
+      expect(cleared.settings.defaultBugReviewer).toBeNull();
+      const { task } = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId, messageId: draft?.id },
+      );
+      expect(task.bugReview?.spec.tier).toBe("complex");
+      expect(
+        world.agents().find((a) => a.id === task.bugReview?.agentId),
+      ).toMatchObject({
+        runtime: "codex",
+        model: "codex:strong",
+      });
+    } finally {
+      await world.stop();
+    }
+  },
+);
+
+it("uses the saved Bug Review choice only on opt-in and preserves explicit assignments", async () => {
+  const { world, task, agent } = await yard({
+    runtimes: [runtimeOf("claude", model(holds).turn)],
+  });
+  try {
+    const set = (defaultBugReviewer: unknown) =>
+      world.call<TaskResults["setSettings"]>("tasks", "setSettings", {
+        defaultBugReviewer,
+      });
+    const choice = { agentId: agent.id };
+    expect((await set(choice)).settings.defaultBugReviewer).toEqual(choice);
+    await expect(set({ tier: "complex" })).rejects.toThrow(/tier/);
+    await expect(set({ agentId: "missing" })).rejects.toThrow(/agent/);
+    await expect(set({ ...choice, tier: "simple" })).rejects.toThrow(
+      /reviewer/,
+    );
+    expect((await task({ title: "Routine" })).bugReview).toBeUndefined();
+    const selected = await task({
+      title: "Review",
+      bugReview: { enabled: true },
+    });
+    expect(selected.bugReview?.agentId).toBe(agent.id);
+    expect(selected.bugReview?.spec.assignee).toBe(agent.id);
+    const override = await task({
+      title: "Override",
+      bugReview: { enabled: true, runtime: "claude" },
+    });
+    expect(override.bugReview?.spec.runtime).toBe("claude");
+    expect(override.bugReview?.agentId).not.toBe(agent.id);
+    const runtimeId = override.bugReview!.agentId;
+    await set({ agentId: runtimeId });
+    expect(
+      (await task({ title: "Preset", bugReview: { enabled: true } })).bugReview
+        ?.agentId,
+    ).toBe(runtimeId);
+    expect((await set(null)).settings.defaultBugReviewer).toBeNull();
+  } finally {
+    await world.stop();
+  }
+});
+
+it("keeps an automatic Bug Review draft stable after a preference change", async () => {
   const worker = model(async (turn, tools) => {
     const result = await served(tools).call("draft_task", {
-      title: "Routed review",
-      goal: "Check",
+      title: "Automatic review",
+      goal: "Check the integration",
       acceptance: "Works",
       assignee: "Ada",
       status: "backlog",
-      bug_review: { enabled: true, tier: "complex" },
+      bug_review: { enabled: true },
     });
     turn.say(result.text);
   });
-  const { world, conversation } = await yard({
-    runtimes: [
-      runtimeOf("claude", worker.turn),
-      runtimeOf("codex", worker.turn),
-    ],
+  const { world, conversation, agent } = await yard({
+    runtimes: [runtimeOf("claude", worker.turn)],
   });
   try {
-    await world.call("tasks", "setSettings", {
-      dispatchTiers: {
-        complex: [{ runtime: "claude" }, { runtime: "codex", model: "strong" }],
-      },
-    });
     const conversationId = conversation.id;
     const { replies } = await world.send({
       conversationId,
@@ -9519,24 +9625,21 @@ it("freezes a heterogeneous Bug Review tier when the draft is written", async ()
     const draft = world
       .timeline(conversationId)
       .find((row) => row.kind === "task_draft");
-    expect(draft?.data.bugReviewDispatch).toMatchObject({
-      tier: "complex",
-      runtime: "codex",
-      model: "codex:strong",
+    expect(draft?.data.bugReview).toMatchObject({ enabled: true });
+    await world.call("tasks", "setSettings", {
+      defaultBugReviewer: { agentId: agent.id },
     });
-    await world.call("tasks", "setSettings", { dispatchTiers: {} });
     const { task } = await world.call<TaskResults["confirmDraft"]>(
       "tasks",
       "confirmDraft",
-      { conversationId, messageId: draft?.id },
+      {
+        conversationId,
+        messageId: draft?.id,
+        edits: { bugReview: draft?.data.bugReview },
+      },
     );
-    expect(task.bugReview?.spec.tier).toBe("complex");
-    expect(
-      world.agents().find((a) => a.id === task.bugReview?.agentId),
-    ).toMatchObject({
-      runtime: "codex",
-      model: "codex:strong",
-    });
+    expect(task.bugReview?.spec).toEqual(draft?.data.bugReview);
+    expect(task.bugReview?.agentId).not.toBe(agent.id);
   } finally {
     await world.stop();
   }

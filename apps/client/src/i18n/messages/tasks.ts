@@ -1,6 +1,13 @@
 export const tasksMessages = {
   bugReview: ["Bug Review", "Bug 评审"],
-  bugReviewDefault: ["Worker runtime", "沿用任务运行配置"],
+  bugReviewDefault: ["Default reviewer", "默认评审者"],
+  bugReviewChoose: ["Choose reviewer", "选择评审者"],
+  bugReviewCustom: ["Choose an agent or runtime", "指定智能体或运行配置"],
+  bugReviewAuto: ["Automatic", "自动选择"],
+  bugReviewHint: [
+    "The Leader or creator opts in per task. Agents and runtimes apply only on their machine.",
+    "Leader 或创建者按需开启评审。指定的智能体或运行配置仅用于所在机器。",
+  ],
   bugReviewIdle: ["Bug Review · Waiting", "Bug 评审 · 等待提交"],
   bugReviewRepair: ["Bug Review · Fixing bugs", "Bug 评审 · 正在修复…"],
   bugReviewCancelled: ["Bug Review · Stopped", "Bug 评审 · 已停止"],
