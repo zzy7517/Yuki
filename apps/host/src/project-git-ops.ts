@@ -695,7 +695,7 @@ export function registerProjectGitOps(deps: ProjectGitOpsDeps): () => void {
             remoteName: remote.name,
             remoteUrl: remote.sanitized.remoteUrl,
             canonicalKey: remote.sanitized.canonicalKey,
-            defaultBranch: dir.defaultBranch ?? null,
+            defaultBranch: inspected.defaultBranch,
           });
         }
         const converted = projects.convertToGit({

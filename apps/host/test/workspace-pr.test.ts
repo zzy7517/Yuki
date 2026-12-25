@@ -52,6 +52,8 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
   let remoteName = "origin";
   let projectBranch: string | null = null;
   let localProject = false;
+  let bound = true;
+  let canonicalKey = "github.com/team/demo";
   let pushUrl = "git@github.com:team/demo.git\n";
   const ask = gitHere("git").ask;
   const calls: string[][] = [];
@@ -112,6 +114,7 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
     projects: () => [
       {
         id: "p",
+        mode: localProject ? "local" : "git",
         machineId,
         directories: [
           {
@@ -122,16 +125,17 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
             gitDefaultBranch: "stale",
           },
         ],
-        repos: [{ id: "repo", defaultBranch: projectBranch }],
-        checkouts: localProject
-          ? []
-          : [
-              {
-                repoId: "repo",
-                remoteName,
-                directory: { id: "dir", path: work, machineId },
-              },
-            ],
+        repos: [{ id: "repo", canonicalKey, defaultBranch: projectBranch }],
+        checkouts:
+          localProject || !bound
+            ? []
+            : [
+                {
+                  repoId: "repo",
+                  remoteName,
+                  directory: { id: "dir", path: work, machineId },
+                },
+              ],
       },
     ],
     reviewContext: () => ({
@@ -158,6 +162,12 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
     setDefault: (branch: string | null, local = false) => {
       projectBranch = branch;
       localProject = local;
+    },
+    unbind: () => {
+      bound = false;
+    },
+    setRepo: (key: string) => {
+      canonicalKey = key;
     },
     setRemote: (name: string) => {
       remoteName = name;
@@ -570,6 +580,44 @@ it("does not open a PR for a remote head replaced while the description is gener
     problem: { code: "pr_head_changed" },
   });
   expect(run).toHaveBeenCalledOnce();
+});
+
+it("uses a local project's only remote and refuses an ambiguous choice", async () => {
+  const { workspace, setDefault, calls } = panel();
+  setDefault(null, true);
+  git("remote", "rename", "origin", "team");
+  const preview = () => workspace.previewPullRequest("task", "dir", {}, true);
+  expect((await preview()).base).toBe("main");
+  expect(
+    calls.some((args) => args.includes("ls-remote") && args.includes("team")),
+  ).toBe(true);
+  git("remote", "add", "fork", remote);
+  await expect(preview()).rejects.toMatchObject({
+    problem: { code: "pr_remote" },
+  });
+});
+
+it("ignores old directory links after a converted project unbinds its checkout", async () => {
+  const { create, unbind, calls } = panel();
+  unbind();
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "no_workspace" },
+  });
+  expect(calls).toHaveLength(0);
+});
+
+it("refuses a replacement repository even when both URLs agree", async () => {
+  const { create, workspace, setRepo, calls, run } = panel();
+  setRepo("github.com/team/other");
+  await expect(create()).rejects.toMatchObject({
+    problem: { code: "pr_remote" },
+  });
+  await expect(workspace.push("task", "dir")).rejects.toMatchObject({
+    problem: { code: "pr_remote" },
+  });
+  expect(calls.flat()).not.toContain("push");
+  expect(calls.flat()).not.toContain("add");
+  expect(run).not.toHaveBeenCalled();
 });
 
 it("does not reuse a created PR after changing the checkout remote", async () => {

@@ -451,6 +451,19 @@ describe("Git projects host operations", () => {
       expect(converted.id).toBe(local.id);
       expect(converted.repos?.[0]?.defaultBranch).toBe("develop");
       expect(converted.mode).toBe("git");
+      expect(
+        world.host.store.get<{ default_branch: string | null }>(
+          "SELECT default_branch FROM project_directory WHERE project_id = ? AND directory_id = ?",
+          local.id,
+          local.primaryDirectoryId!,
+        )?.default_branch,
+      ).toBeNull();
+      expect(
+        world.host.store.get<{ git_default_branch: string }>(
+          "SELECT git_default_branch FROM directory WHERE id = ?",
+          local.primaryDirectoryId!,
+        )?.git_default_branch,
+      ).toBe("main");
       expect(converted.machineId).toBeNull();
       expect(converted.repos?.[0]?.canonicalKey).toBe("github.com/org/app");
       expect(converted.checkouts?.[0]?.directory.path).toBe(repoDir);

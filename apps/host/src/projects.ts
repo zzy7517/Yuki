@@ -2098,6 +2098,17 @@ export class Projects {
         { projectId: project.id },
       );
     }
+    if (
+      input.repos.length !== project.directories.length ||
+      input.repos.some(
+        (repo, i) => repo.directoryId !== project.directories[i]?.id,
+      )
+    ) {
+      throw new Refusal(
+        "project_changed",
+        "Project directories changed. Retry the conversion.",
+      );
+    }
     const seen = new Set<string>();
     for (const repo of input.repos) {
       if (seen.has(repo.canonicalKey)) {
@@ -2130,7 +2141,7 @@ export class Projects {
           repo.name,
           repo.remoteUrl,
           repo.canonicalKey,
-          repo.defaultBranch,
+          project.directories[position]!.defaultBranch ?? null,
           now,
           now,
         );
@@ -2152,6 +2163,11 @@ export class Projects {
           now,
         );
       });
+      // Preserve directory links for existing tasks, but move their settings to project_repo.
+      this.#store.run(
+        "UPDATE project_directory SET default_branch = NULL WHERE project_id = ?",
+        project.id,
+      );
       this.#store.run(
         `INSERT INTO project_machine_config (
            project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at

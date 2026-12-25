@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { gitEnv } from "./git";
-import type { WorkspacePullRequestView } from "@yuki/client-contracts";
+import {
+  canonicalRepoKey,
+  type WorkspacePullRequestView,
+} from "@yuki/client-contracts";
 import { isValidBranchRef } from "./remote-git";
 import type {
   WorkspaceExecOptions,
@@ -315,7 +318,8 @@ export async function workspacePullRequest(
     if (isValidBranchRef(only)) url = await git("remote", "get-url", only);
   }
   const repo = reviewRepo(url);
-  if (!repo) return empty;
+  if (!repo || (req.canonicalKey && canonicalRepoKey(url) !== req.canonicalKey))
+    return empty;
   const result = await listReviews(
     { root, repo, branch },
     deps.exec ?? defaultExec,

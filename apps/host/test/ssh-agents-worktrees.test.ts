@@ -35,7 +35,8 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         join(bin, "git"),
         `#!/bin/sh
 case " $* " in
-  *" remote get-url upstream "*) echo git@github.com:team/another.git ;;
+  *" remote -v "*) printf 'review\\tgit@github.com:team/demo.git (fetch)\\n' ;;
+  *" remote get-url origin "*) echo git@github.com:team/another.git ;;
   *" remote get-url "*) echo git@github.com:team/demo.git ;;
   *) exec "${execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim()}" "$@" ;;
 esac
@@ -62,7 +63,9 @@ esac
       const repo = join(home, "repo");
       const bare = join(home, "remote.git");
       execFileSync("git", ["clone", "--quiet", "--bare", repo, bare]);
-      execFileSync("git", ["-C", repo, "remote", "add", "origin", bare]);
+      execFileSync("git", ["-C", repo, "remote", "add", "review", bare]);
+      execFileSync("git", ["-C", repo, "fetch", "--quiet", "review"]);
+      execFileSync("git", ["-C", repo, "remote", "set-head", "review", "main"]);
       execFileSync("git", ["-C", repo, "config", "user.name", "Test"]);
       execFileSync("git", [
         "-C",
@@ -75,12 +78,31 @@ esac
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       const { project } = await lab.addProject(host.machineId, "~/repo");
+      await world.call("projects", "convertToGit", { projectId: project.id });
+      // A later origin must never displace the bound review remote.
+      execFileSync("git", [
+        "-C",
+        repo,
+        "remote",
+        "add",
+        "origin",
+        join(home, "absent.git"),
+      ]);
+      execFileSync("git", [
+        "-C",
+        repo,
+        "update-ref",
+        "refs/remotes/origin/main",
+        "HEAD",
+      ]);
+      execFileSync("git", ["-C", repo, "remote", "set-head", "origin", "main"]);
       const agent = await farAgent(world, host.machineId);
       const result = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
         {
           projectId: project.id,
+          machineId: host.machineId,
           tasks: [
             {
               title: "Remote change",
@@ -93,6 +115,12 @@ esac
       const taskId = result.tasks[0]!.id;
       await runIs(world, taskId, "completed");
       const checkout = join(home, ".yuki-remote", "worktrees", "task-1");
+      expect(
+        world.host.product.tasks.board.detail(taskId)?.workspace,
+      ).toMatchObject({ baseRef: "review/main" });
+      expect(
+        await world.call("taskWorkspace", "status", { taskId }),
+      ).toMatchObject({ comparison: { target: "review/main" } });
       writeFileSync(join(checkout, "new.txt"), "remote change\n");
       const body = "Remote body\n$HOME";
       const created = await world.call<
@@ -119,13 +147,13 @@ esac
           branch: created.branch,
         }),
       ).toEqual({ pullRequest: created.pullRequest });
-      // A different remote must not display the origin badge, even with the same branch name.
+      // A different remote must not display the bound badge, even with the same branch name.
       expect(
         await world.host.ssh.workspacePullRequest(host.machineId, {
           root: checkout,
           scope: "test",
           branch: created.branch,
-          remoteName: "upstream",
+          remoteName: "origin",
         }),
       ).toEqual({ pullRequest: null });
       // Exercise the daemon's badge lookup after cache invalidation and a user retry.

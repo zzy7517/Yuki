@@ -33,6 +33,7 @@ const IN_PROGRESS_REFS = [
 
 type SyncCheckout = Checkout & {
   base: string | null;
+  remoteName?: string;
   defaultBranch?: string | null;
   explicitBase?: boolean;
 };
@@ -261,11 +262,7 @@ export async function syncCheckoutBranch(
       ? requested
       : typeof options.savedComparison === "string"
         ? options.savedComparison
-        : selectAutomaticComparisonTarget(available, {
-            defaultBranch: where.defaultBranch,
-            base: where.base,
-            explicitBase: where.explicitBase,
-          });
+        : selectAutomaticComparisonTarget(available, where);
   if (!target) {
     throw new Refusal(
       "no_target",

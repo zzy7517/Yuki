@@ -1060,6 +1060,8 @@ export type WorktreeMaking = {
   readonly base?: string;
   /** Project-configured default branch name, preferred when `base` is omitted. */
   readonly defaultBranch?: string;
+  /** The remote bound to this machine's checkout, if any. */
+  readonly remoteName?: string;
   /** The branch an earlier run of the task made its worktree on, where it was there and is gone. */
   readonly known?: string;
   /** False for a project after the task's first: its directory is `task-<N>-<mark>`. */

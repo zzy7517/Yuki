@@ -1333,11 +1333,7 @@ export class TaskRunner implements TaskRuns {
           ? project.repos.find((item) => item.id === gitCheckout.repoId)
           : undefined;
         const gitRemoteName = gitCheckout?.remoteName || "origin";
-        const defaultBranch = projectDefaultBranch(
-          gitRepo,
-          directory,
-          gitRemoteName,
-        );
+        const defaultBranch = projectDefaultBranch(gitRepo, directory);
         // For cross-machine Git projects creating a fresh worktree:
         // - Cross-machine upstream task branches and explicit remote-prefixed bases are fetched
         //   here via `prepareGitRemoteBase` (refusing silent fallback on missing upstream branch).
@@ -1422,6 +1418,7 @@ export class TaskRunner implements TaskRuns {
             number: task.number,
             base,
             defaultBranch,
+            ...(gitCheckout ? { remoteName: gitRemoteName } : {}),
             known: before?.branch ?? null,
             primary: at === 0,
             place: before?.path ?? null,

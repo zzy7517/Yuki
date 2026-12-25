@@ -655,6 +655,34 @@ describe("base branch upstream sync on first-time worktree creation", () => {
     return { dir, bare, project, peer, root, initial };
   }
 
+  it.each(["host", "remote"] as const)(
+    "uses only the bound checkout remote for a new task on %s",
+    async (build) => {
+      const { project, root, initial } = trackedPair("develop", "upstream");
+      const other = trackedPair("main", "origin");
+      commitFile(other.project, "other.txt", "unrelated", "Other project");
+      gitOut(other.project, "push", "--quiet", "origin", "main");
+      gitOut(project, "remote", "add", "origin", other.bare);
+      gitOut(project, "fetch", "--quiet", "origin");
+      gitOut(project, "remote", "set-head", "origin", "main");
+      gitOut(project, "remote", "set-head", "upstream", "develop");
+      const options = {
+        projectPath: project,
+        projectId: "p",
+        number: 1,
+        root,
+        remoteName: "upstream",
+      };
+      const made = await prepareWorktree(runnerOf(build), options);
+      expect(made.baseSync?.upstream).toBe("upstream/develop");
+      expect(made.baseSync?.startCommit).toBe(initial);
+      gitOut(project, "remote", "remove", "upstream");
+      await expect(
+        prepareWorktree(runnerOf(build), { ...options, number: 2 }),
+      ).rejects.toThrow("remote is missing");
+    },
+  );
+
   it("fast-forwards the worktree start on a non-main branch and custom remote without touching the project checkout, dirty files, or tracking config", async () => {
     const { project, peer, root, initial } = trackedPair("develop", "upstream");
     // Advance remote via peer clone.

@@ -26,12 +26,39 @@ import {
   isValidBranchRef,
   parseGhPullRequests,
   parseGlabMergeRequests,
+  selectAutomaticComparisonTarget,
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
   workspaceStatus,
   type WorkspaceOpsDeps,
 } from "../src/workspace-ops";
+
+it("keeps automatic comparisons on the bound remote, even with an origin HEAD", () => {
+  const available = {
+    refs: new Map([
+      ["origin/main", "1"],
+      ["review/develop", "2"],
+      ["review/release", "3"],
+    ]),
+    defaults: new Map([
+      ["origin/HEAD", "origin/main"],
+      ["review/HEAD", "review/develop"],
+    ]),
+  };
+  const pick = (remoteName: string, defaultBranch?: string) =>
+    selectAutomaticComparisonTarget(available, { remoteName, defaultBranch });
+  expect(pick("review")).toBe("review/develop");
+  expect(pick("review", "release")).toBe("review/release");
+  expect(pick("review", "main")).toBeNull();
+  expect(pick("missing")).toBeNull();
+  expect(
+    selectAutomaticComparisonTarget(available, {
+      defaultBranch: "unavailable",
+    }),
+  ).toBeNull();
+  expect(selectAutomaticComparisonTarget(available)).toBe("origin/main");
+});
 
 const dirs: string[] = [];
 afterEach(() => {

@@ -22,7 +22,7 @@
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
-[任务分支创建 PR 或 MR](../workspace/README.md) 时，常规 Git 操作沿用 `git.run`。刷新徽章通过 `workspace.pullRequest` 传递检出绑定的 `remoteName`，在远端解析仓库。有未提交改动时，`workspace.reviewTree` 在远端用临时索引和对象目录计算待提交内容，只传回 Git 树 ID。旧守护进程缺少该能力时需重连升级。[SshHosts.hostedReview](../../apps/host/src/ssh/hosts.ts) 只向声明 `workspace.hostedReview` 的守护进程发出查重和建单请求。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
+[任务分支创建 PR 或 MR](../workspace/README.md) 时，常规 Git 操作沿用 `git.run`。Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 通过[守护进程](../../apps/remote/src/daemon/daemon.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。刷新徽章通过 `workspace.pullRequest` 传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询。未传绑定信息的本地项目沿用 Git 探测。有未提交改动时，`workspace.reviewTree` 在远端用临时索引和对象目录计算待提交内容，只传回 Git 树 ID。旧守护进程缺少该能力时需重连升级。[SshHosts.hostedReview](../../apps/host/src/ssh/hosts.ts) 只向声明 `workspace.hostedReview` 的守护进程发出查重和建单请求。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 

@@ -38,13 +38,17 @@ export type WorkspaceOpError =
   | "file_io"
   | "git_failed";
 
-export type WorkspaceStatusRequest = {
-  readonly root: string;
-  readonly scope: string;
+type ComparisonOptions = {
   readonly base?: string | null;
+  readonly remoteName?: string;
   readonly defaultBranch?: string | null;
   readonly explicitBase?: boolean;
   readonly savedComparison?: string | null;
+};
+
+export type WorkspaceStatusRequest = ComparisonOptions & {
+  readonly root: string;
+  readonly scope: string;
   readonly refreshRemote?: boolean;
 };
 
@@ -52,15 +56,11 @@ export type WorkspaceStatusReply =
   | { readonly status: WorkspaceStatusView }
   | { readonly error: WorkspaceOpError; readonly detail?: string };
 
-export type WorkspaceDiffRequest = {
+export type WorkspaceDiffRequest = ComparisonOptions & {
   readonly root: string;
   readonly scope: string;
   readonly path: string;
   readonly from?: string;
-  readonly base?: string | null;
-  readonly defaultBranch?: string | null;
-  readonly explicitBase?: boolean;
-  readonly savedComparison?: string | null;
   readonly committed?: string;
 };
 
@@ -73,14 +73,10 @@ export interface WorkspaceDiffBatchItem {
   readonly from?: string | null;
 }
 
-export type WorkspaceDiffBatchRequest = {
+export type WorkspaceDiffBatchRequest = ComparisonOptions & {
   readonly root: string;
   readonly scope: string;
   readonly items: readonly WorkspaceDiffBatchItem[];
-  readonly base?: string | null;
-  readonly defaultBranch?: string | null;
-  readonly explicitBase?: boolean;
-  readonly savedComparison?: string | null;
   readonly committed?: string;
 };
 
@@ -100,6 +96,7 @@ export type WorkspaceDiffBatchReply =
   | { readonly error: WorkspaceOpError; readonly detail?: string };
 
 export type WorkspacePullRequestRequest = {
+  readonly canonicalKey?: string;
   readonly remoteName?: string;
   readonly root: string;
   readonly scope: string;
@@ -541,12 +538,19 @@ export function selectAutomaticComparisonTarget(
     readonly defaults: ReadonlyMap<string, string>;
   },
   options?: {
+    readonly remoteName?: string | undefined;
     readonly defaultBranch?: string | null | undefined;
     readonly base?: string | null | undefined;
     readonly explicitBase?: boolean | undefined;
   },
 ): string | null {
-  const { refs, defaults } = available;
+  const { defaults } = available;
+  const remote = options?.remoteName;
+  const refs = remote
+    ? new Map(
+        [...available.refs].filter(([name]) => name.startsWith(remote + "/")),
+      )
+    : available.refs;
   const clean = (raw: string | null | undefined): string | undefined => {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
@@ -572,10 +576,17 @@ export function selectAutomaticComparisonTarget(
       : undefined;
   const hint = clean(options?.base);
   const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
+  if (options?.explicitBase && safeHint) {
+    const explicit = available.refs.has(safeHint)
+      ? safeHint
+      : expand(safeHint).find((name) => refs.has(name));
+    if (explicit) return explicit;
+  }
+  if (configured) {
+    return expand(configured).find((name) => refs.has(name)) ?? null;
+  }
   const candidates = [
-    ...(options?.explicitBase && safeHint ? expand(safeHint) : []),
-    ...expand(configured),
-    defaults.get("origin/HEAD"),
+    defaults.get((remote ?? "origin") + "/HEAD"),
     ...defaults.values(),
     "origin/main",
     "origin/master",
@@ -697,6 +708,7 @@ const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
 async function fetchRemoteLocal(
   root: string,
   target: string | null,
+  remoteName: string | undefined,
   deps: WorkspaceOpsDeps,
 ): Promise<boolean> {
   const remotesReply = await deps.git(
@@ -710,9 +722,11 @@ async function fetchRemoteLocal(
   );
   const remote = target
     ? remotes.find((name) => target.startsWith(name + "/"))
-    : remotes.includes("origin")
-      ? "origin"
-      : remotes[0];
+    : remoteName
+      ? remotes.find((name) => name === remoteName)
+      : remotes.includes("origin")
+        ? "origin"
+        : remotes[0];
   if (!remote) return false;
   const targetBranch = target ? target.slice(remote.length + 1) : null;
   const safeBranch =
@@ -750,7 +764,13 @@ async function refreshRemoteLocal(
   saved: string | undefined,
   deps: WorkspaceOpsDeps,
 ): Promise<"fetched" | "failed"> {
-  const key = JSON.stringify([req.root, req.scope, saved ?? null]);
+  const key = JSON.stringify([
+    req.root,
+    req.scope,
+    req.remoteName,
+    req.defaultBranch,
+    saved ?? null,
+  ]);
   const existing = inFlightFetches.get(key);
   if (existing !== undefined) return existing;
   const running = (async (): Promise<"fetched" | "failed"> => {
@@ -771,12 +791,13 @@ async function refreshRemoteLocal(
       const target =
         typeof saved === "string"
           ? saved
-          : selectAutomaticComparisonTarget(available, {
-              defaultBranch: req.defaultBranch,
-              base: req.base,
-              explicitBase: req.explicitBase,
-            });
-      const fetched = await fetchRemoteLocal(req.root, target, deps);
+          : selectAutomaticComparisonTarget(available, req);
+      const fetched = await fetchRemoteLocal(
+        req.root,
+        target,
+        req.remoteName,
+        deps,
+      );
       return fetched ? "fetched" : "failed";
     } catch (error) {
       deps.warn?.(
@@ -941,11 +962,7 @@ export async function workspaceStatus(
       const pickTarget = () =>
         typeof saved === "string"
           ? saved
-          : selectAutomaticComparisonTarget(available, {
-              defaultBranch: req.defaultBranch,
-              base: req.base,
-              explicitBase: req.explicitBase,
-            });
+          : selectAutomaticComparisonTarget(available, req);
       view.target = pickTarget();
       view.branches = [...available.refs.keys()];
       const oid = view.target ? available.refs.get(view.target) : undefined;
@@ -1129,10 +1146,7 @@ export async function workspaceStatus(
 
 async function resolveComparisonRange(
   root: string,
-  baseHint: string | null | undefined,
-  defaultBranch: string | null | undefined,
-  explicitBase: boolean | undefined,
-  saved: string | null | undefined,
+  options: ComparisonOptions,
   deps: WorkspaceOpsDeps,
 ): Promise<
   | { readonly head: string; readonly base: string; readonly snapshot: string }
@@ -1165,13 +1179,9 @@ async function resolveComparisonRange(
   if (!refsReply.ok || !headReply.ok) return undefined;
   const available = parseRemoteRefs(refsReply.stdout);
   const target =
-    typeof saved === "string"
-      ? saved
-      : selectAutomaticComparisonTarget(available, {
-          defaultBranch,
-          base: baseHint,
-          explicitBase,
-        });
+    typeof options.savedComparison === "string"
+      ? options.savedComparison
+      : selectAutomaticComparisonTarget(available, options);
   const oid = target ? available.refs.get(target) : undefined;
   if (!oid || !target) return undefined;
   const head = headReply.stdout.trim();
@@ -1271,14 +1281,7 @@ export async function workspaceDiff(
   if (!checked.git) return { error: "not_a_repository" };
 
   if (req.committed !== undefined) {
-    const range = await resolveComparisonRange(
-      req.root,
-      req.base,
-      req.defaultBranch,
-      req.explicitBase,
-      req.savedComparison,
-      deps,
-    );
+    const range = await resolveComparisonRange(req.root, req, deps);
     if (!range || range.snapshot !== req.committed)
       return { error: "stale_comparison" };
     // Tree-level `--raw` (no `--numstat`) avoids diffing every unrelated file in the range.
@@ -1440,14 +1443,7 @@ export async function workspaceDiffBatch(
     return { results, ...(truncated ? { truncated: true } : {}) };
 
   if (req.committed !== undefined) {
-    const range = await resolveComparisonRange(
-      req.root,
-      req.base,
-      req.defaultBranch,
-      req.explicitBase,
-      req.savedComparison,
-      deps,
-    );
+    const range = await resolveComparisonRange(req.root, req, deps);
     if (!range || range.snapshot !== req.committed)
       return { error: "stale_comparison" };
     const rawReply = await deps.git(

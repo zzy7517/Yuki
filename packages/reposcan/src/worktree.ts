@@ -162,6 +162,8 @@ export interface WorktreeInput {
    * ahead of `origin/HEAD` / `origin/main` / `origin/master` when `base` is omitted.
    */
   readonly defaultBranch?: string | null | undefined;
+  /** The remote bound to this machine's checkout, if any. */
+  readonly remoteName?: string;
   /**
    * The branch an earlier run of this task made its worktree on, when its worktree is gone
    * (finished work, and the task brought back): it is made again on it. Absent, the task's
@@ -871,12 +873,19 @@ async function resolveBaseSync(
   cwd: string,
   from: string | undefined,
   defaultBranch?: string | null | undefined,
+  remoteName?: string,
 ): Promise<ResolvedBase | undefined> {
   if (from === undefined || from === "") {
     const { remotes, refs, defaults } = await readRemoteTrackingRefs(
       runner,
       cwd,
     );
+    if (remoteName && !remotes.includes(remoteName)) {
+      throw new WorktreeFailure(
+        "The project's Git remote is missing. Check the checkout settings.",
+        remoteName,
+      );
+    }
     // A project can select a branch before the repository has a remote.
     if (!remotes.length && defaultBranch) {
       const local = defaultBranch.replace(/^refs\/heads\//, "");
@@ -894,12 +903,18 @@ async function resolveBaseSync(
     }
     // A failed fetch must never change the branch selected for this task.
     const target = resolveDefaultRemoteCandidate(
-      remotes,
+      remoteName ? [remoteName] : remotes,
       refs,
       defaults,
       defaultBranch,
     );
     if (target) return syncDefaultRemoteTarget(runner, cwd, target);
+    if (remoteName && remotes.length > 1) {
+      throw new WorktreeFailure(
+        "Set a default branch for this repository in project settings.",
+        remoteName,
+      );
+    }
     const head = await runner.ask(
       ["symbolic-ref", "--quiet", "HEAD"],
       cwd,
@@ -1195,6 +1210,7 @@ export async function prepareWorktree(
             input.projectPath,
             from,
             input.defaultBranch,
+            input.remoteName,
           )
         : undefined;
     const startRef = resolved?.start ?? from;

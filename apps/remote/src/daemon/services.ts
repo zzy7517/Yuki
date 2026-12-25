@@ -523,6 +523,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             ...(params.base === undefined || params.base === null
               ? {}
               : { base: String(params.base) }),
+            ...(typeof params.remoteName === "string"
+              ? { remoteName: params.remoteName }
+              : {}),
             ...(params.defaultBranch === undefined ||
             params.defaultBranch === null
               ? {}

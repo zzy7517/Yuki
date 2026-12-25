@@ -23,21 +23,9 @@ import type { Machine } from "./machine-work";
  * An explicit null follows Git again, even if the shared directory cached a branch at bind time. */
 export function projectDefaultBranch(
   repo: { defaultBranch?: string | null } | undefined,
-  directory: {
-    defaultBranch?: string | null;
-    gitDefaultBranch?: string | null;
-  },
-  remote?: string,
+  directory: { defaultBranch?: string | null },
 ) {
-  const branch = repo
-    ? repo.defaultBranch
-    : directory.defaultBranch === undefined
-      ? directory.gitDefaultBranch
-      : directory.defaultBranch;
-  if (!branch) return null;
-  return remote && remote !== "origin" && !branch.startsWith(remote + "/")
-    ? remote + "/" + branch
-    : branch;
+  return (repo ?? directory).defaultBranch ?? null;
 }
 
 export interface InspectedRemote {

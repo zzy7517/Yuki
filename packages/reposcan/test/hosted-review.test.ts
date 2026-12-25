@@ -230,6 +230,32 @@ it("never badges an unrelated same-name branch or another project's link", async
   expect(result.pullRequest).toMatchObject({ number: 14, state: "merged" });
 });
 
+it("skips badge lookup if the bound remote now identifies another repository", async () => {
+  let called = false;
+  const result = await workspacePullRequest(
+    {
+      root: input.root,
+      scope: "s",
+      branch: input.branch,
+      remoteName: "team",
+      canonicalKey: "github.com/team/demo",
+    },
+    {
+      git: async () => ({
+        ok: true,
+        stdout: "git@github.com:team/other.git",
+        said: "",
+      }),
+      exec: async () => {
+        called = true;
+        return { ok: true, stdout: "[]" };
+      },
+    },
+  );
+  expect(result.pullRequest).toBeNull();
+  expect(called).toBe(false);
+});
+
 it("rejects an ambiguous open result rather than binding the first row", async () => {
   const rows = [12, 13].map((number) => ({
     headRefName: "topic",

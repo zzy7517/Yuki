@@ -916,6 +916,34 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     return value;
   };
 
+  const comparisonOptions = (params: Record<string, unknown>) => ({
+    root: text(params, "root"),
+    scope: text(params, "scope"),
+    ...(params.remoteName === undefined
+      ? {}
+      : { remoteName: text(params, "remoteName") }),
+    ...(params.base === undefined
+      ? {}
+      : { base: typeof params.base === "string" ? params.base : null }),
+    ...(params.defaultBranch === undefined
+      ? {}
+      : {
+          defaultBranch:
+            typeof params.defaultBranch === "string"
+              ? params.defaultBranch
+              : null,
+        }),
+    ...(params.explicitBase === true ? { explicitBase: true } : {}),
+    ...(params.savedComparison === undefined
+      ? {}
+      : {
+          savedComparison:
+            typeof params.savedComparison === "string"
+              ? params.savedComparison
+              : null,
+        }),
+  });
+
   const dictationInput = (
     raw: unknown,
   ): import("@yuki/client-contracts").DictationInput => {
@@ -2316,35 +2344,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         client,
         id,
         await services.workspaceStatus({
-          root: text(params, "root"),
-          scope: text(params, "scope"),
-          ...(params.base === undefined
-            ? {}
-            : {
-                base:
-                  typeof params.base === "string" || params.base === null
-                    ? params.base
-                    : null,
-              }),
-          ...(params.defaultBranch === undefined
-            ? {}
-            : {
-                defaultBranch:
-                  typeof params.defaultBranch === "string" ||
-                  params.defaultBranch === null
-                    ? params.defaultBranch
-                    : null,
-              }),
-          ...(params.explicitBase === true ? { explicitBase: true } : {}),
-          ...(params.savedComparison === undefined
-            ? {}
-            : {
-                savedComparison:
-                  typeof params.savedComparison === "string" ||
-                  params.savedComparison === null
-                    ? params.savedComparison
-                    : null,
-              }),
+          ...comparisonOptions(params),
           ...(params.refreshRemote === true ? { refreshRemote: true } : {}),
         }),
       ),
@@ -2353,37 +2353,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         client,
         id,
         await services.workspaceDiff({
-          root: text(params, "root"),
-          scope: text(params, "scope"),
+          ...comparisonOptions(params),
           path: text(params, "path"),
           ...(typeof params.from === "string" ? { from: params.from } : {}),
-          ...(params.base === undefined
-            ? {}
-            : {
-                base:
-                  typeof params.base === "string" || params.base === null
-                    ? params.base
-                    : null,
-              }),
-          ...(params.defaultBranch === undefined
-            ? {}
-            : {
-                defaultBranch:
-                  typeof params.defaultBranch === "string" ||
-                  params.defaultBranch === null
-                    ? params.defaultBranch
-                    : null,
-              }),
-          ...(params.explicitBase === true ? { explicitBase: true } : {}),
-          ...(params.savedComparison === undefined
-            ? {}
-            : {
-                savedComparison:
-                  typeof params.savedComparison === "string" ||
-                  params.savedComparison === null
-                    ? params.savedComparison
-                    : null,
-              }),
           ...(typeof params.committed === "string"
             ? { committed: params.committed }
             : {}),
@@ -2408,36 +2380,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         client,
         id,
         await services.workspaceDiffBatch({
-          root: text(params, "root"),
-          scope: text(params, "scope"),
+          ...comparisonOptions(params),
           items,
-          ...(params.base === undefined
-            ? {}
-            : {
-                base:
-                  typeof params.base === "string" || params.base === null
-                    ? params.base
-                    : null,
-              }),
-          ...(params.defaultBranch === undefined
-            ? {}
-            : {
-                defaultBranch:
-                  typeof params.defaultBranch === "string" ||
-                  params.defaultBranch === null
-                    ? params.defaultBranch
-                    : null,
-              }),
-          ...(params.explicitBase === true ? { explicitBase: true } : {}),
-          ...(params.savedComparison === undefined
-            ? {}
-            : {
-                savedComparison:
-                  typeof params.savedComparison === "string" ||
-                  params.savedComparison === null
-                    ? params.savedComparison
-                    : null,
-              }),
           ...(typeof params.committed === "string"
             ? { committed: params.committed }
             : {}),
@@ -2482,6 +2426,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.workspacePullRequest({
           root: text(params, "root"),
+          ...(params.canonicalKey === undefined
+            ? {}
+            : { canonicalKey: text(params, "canonicalKey") }),
           ...(params.remoteName === undefined
             ? {}
             : { remoteName: text(params, "remoteName") }),

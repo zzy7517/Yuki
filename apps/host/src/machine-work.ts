@@ -84,6 +84,8 @@ export interface WorktreeWanted {
   readonly base?: string | null | undefined;
   /** Project-configured default branch name, preferred when `base` is omitted. */
   readonly defaultBranch?: string | null | undefined;
+  /** The remote bound to this machine's checkout, if any. */
+  readonly remoteName?: string;
   /** The branch an earlier run made, when its worktree is gone: made again on it. */
   readonly known?: string | null | undefined;
   /** The task's first project. Another project of the same number takes a marked directory. */
@@ -393,6 +395,7 @@ function there(
         number: wanted.number,
         // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
         ...(wanted.base == null ? {} : { base: wanted.base }),
+        ...(wanted.remoteName ? { remoteName: wanted.remoteName } : {}),
         ...(wanted.defaultBranch == null
           ? {}
           : { defaultBranch: wanted.defaultBranch }),

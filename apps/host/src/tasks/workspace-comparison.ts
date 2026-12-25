@@ -23,6 +23,7 @@ export { isValidBranchRef };
 
 type Repository = Checkout & {
   base: string | null;
+  remoteName?: string;
   defaultBranch?: string | null;
   explicitBase?: boolean;
 };
@@ -78,28 +79,19 @@ export async function remoteRefs(where: Checkout) {
   return { refs, defaults };
 }
 
-function automatic(
-  available: Awaited<ReturnType<typeof remoteRefs>>,
-  where: Pick<Repository, "base" | "defaultBranch" | "explicitBase">,
-) {
-  return selectAutomaticComparisonTarget(available, {
-    defaultBranch: where.defaultBranch,
-    base: where.base,
-    explicitBase: where.explicitBase,
-  });
-}
-
 // Network access only on a deliberate refresh. Never honor configured fetch
 // destinations (which can point at local heads), prune or write FETCH_HEAD.
-async function fetchRemote(where: Checkout, target: string | null) {
+async function fetchRemote(where: Repository, target: string | null) {
   const remotes = rowsOf(await git(where, "remote")).filter((name) =>
     /^[\w.][\w.-]*$/.test(name),
   );
   const remote = target
     ? remotes.find((name) => target.startsWith(name + "/"))
-    : remotes.includes("origin")
-      ? "origin"
-      : remotes[0];
+    : where.remoteName
+      ? remotes.find((name) => name === where.remoteName)
+      : remotes.includes("origin")
+        ? "origin"
+        : remotes[0];
   if (!remote) return false;
   const targetBranch = target ? target.slice(remote.length + 1) : null;
   const safeBranch =
@@ -218,6 +210,8 @@ export async function refreshComparisonRemote(
   const key = JSON.stringify([
     where.path,
     where.scope ?? "",
+    where.remoteName,
+    where.defaultBranch,
     typeof saved === "string" ? saved : null,
   ]);
   const existing = inFlightFetches.get(key);
@@ -226,7 +220,9 @@ export async function refreshComparisonRemote(
     try {
       const available = await remoteRefs(where);
       const target =
-        typeof saved === "string" ? saved : automatic(available, where);
+        typeof saved === "string"
+          ? saved
+          : selectAutomaticComparisonTarget(available, where);
       const fetched = await fetchRemote(where, target);
       return fetched ? "fetched" : "failed";
     } catch (error) {
@@ -258,7 +254,9 @@ async function resolve(
   tipPromise.catch(() => undefined);
   let available = await remoteRefs(where);
   const target = () =>
-    typeof saved === "string" ? saved : automatic(available, where);
+    typeof saved === "string"
+      ? saved
+      : selectAutomaticComparisonTarget(available, where);
   view.target = target();
   if (refresh === true) {
     try {
