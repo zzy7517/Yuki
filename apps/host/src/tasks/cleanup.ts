@@ -343,7 +343,6 @@ interface Found extends Leftover {
 const asView = (
   facts: WorktreeFacts,
   layerfsOverlayBytes?: number | null,
-  layerfsMounted?: boolean,
 ): WorkspaceFactsView => ({
   state: facts.state,
   branch: facts.branch,
@@ -352,7 +351,6 @@ const asView = (
   atRisk: facts.atRisk,
   sizeBytes: facts.sizeBytes,
   ...(layerfsOverlayBytes !== undefined && { layerfsOverlayBytes }),
-  ...(layerfsMounted !== undefined && { layerfsMounted }),
 });
 
 /** The settings as saved, with the defaults for anything a host did not write. */
@@ -552,9 +550,7 @@ export class WorkspaceCleanup {
       const machine = this.#machine(directory.machineId);
       const key = taskKey(one.task.id, one.directoryId);
       const running = this.#deps.running(one.task.id);
-      const remembered = this.#remembered(key);
-      const layerfsMounted =
-        this.#layerMounted.get(key) ?? remembered.facts?.layerfsMounted;
+      const layerfsMounted = this.#layerMounted.get(key);
       out.push({
         key,
         kind: "task",
@@ -574,7 +570,7 @@ export class WorkspaceCleanup {
         path: one.path,
         branch: one.branch,
         updatedAt: one.task.updatedAt,
-        ...remembered,
+        ...this.#remembered(key),
         // Nothing is said of a worktree nothing has read: the page says it has not been read
         // yet, where a verdict here would be a guess (`workspacesNotScanned`).
         verdict:
@@ -604,9 +600,7 @@ export class WorkspaceCleanup {
       const machine = this.#machine(leftover.machineId);
       const key = leftoverKey(leftover.machineId, leftover.path);
       const directory = this.#directory(leftover.projectId);
-      const remembered = this.#remembered(key);
-      const layerfsMounted =
-        this.#layerMounted.get(key) ?? remembered.facts?.layerfsMounted;
+      const layerfsMounted = this.#layerMounted.get(key);
       out.push({
         key,
         kind: "leftover",
@@ -625,7 +619,7 @@ export class WorkspaceCleanup {
         path: leftover.path,
         branch: this.#facts.get(key)?.facts.branch ?? null,
         updatedAt: null,
-        ...remembered,
+        ...this.#remembered(key),
         verdict:
           this.#facts.get(key) === undefined
             ? null
@@ -732,30 +726,18 @@ export class WorkspaceCleanup {
     } else {
       this.#layerSlots.delete(machineId);
     }
-    for (const one of claimed) {
-      const key = taskKey(one.task.id, one.directoryId);
-      if (inventory.layerMounted?.[one.path] === true) {
+    const setMounted = (key: string, path: string) => {
+      if (inventory.layerMounted?.[path] === true) {
         this.#layerMounted.set(key, true);
       } else {
         this.#layerMounted.delete(key);
       }
-      const existing = this.#facts.get(key);
-      if (existing !== undefined) {
-        const mounted = inventory.layerMounted?.[one.path] === true;
-        const { layerfsMounted: _prev, ...rest } = existing.facts;
-        this.#facts.set(key, {
-          ...existing,
-          facts: mounted ? { ...rest, layerfsMounted: true } : rest,
-        });
-      }
+    };
+    for (const one of claimed) {
+      setMounted(taskKey(one.task.id, one.directoryId), one.path);
     }
     for (const leftover of inventory.leftovers) {
-      const key = leftoverKey(machineId, leftover.path);
-      if (inventory.layerMounted?.[leftover.path] === true) {
-        this.#layerMounted.set(key, true);
-      } else {
-        this.#layerMounted.delete(key);
-      }
+      setMounted(leftoverKey(machineId, leftover.path), leftover.path);
     }
   }
 
@@ -851,7 +833,7 @@ export class WorkspaceCleanup {
             );
             return { leftovers: [] };
           });
-        const { leftovers, layerOverlays, layerMounted } = inventory;
+        const { leftovers, layerOverlays } = inventory;
         this.#applyLayerInventory(machine.id, claimed, inventory);
         for (const one of claimed) {
           const directory = this.#directory(one.directoryId);
@@ -874,11 +856,7 @@ export class WorkspaceCleanup {
             });
           if (facts !== undefined) {
             this.#facts.set(key, {
-              facts: asView(
-                facts,
-                layerOverlays?.[one.path],
-                layerMounted?.[one.path] === true ? true : undefined,
-              ),
+              facts: asView(facts, layerOverlays?.[one.path]),
               checkedAt: this.#now(),
             });
             scanned += 1;
@@ -896,11 +874,7 @@ export class WorkspaceCleanup {
             .catch(() => undefined);
           if (facts !== undefined)
             this.#facts.set(key, {
-              facts: asView(
-                facts,
-                layerOverlays?.[leftover.path],
-                layerMounted?.[leftover.path] === true ? true : undefined,
-              ),
+              facts: asView(facts, layerOverlays?.[leftover.path]),
               checkedAt: this.#now(),
             });
           found.push({ ...leftover, machineId: machine.id });
@@ -1064,12 +1038,7 @@ export class WorkspaceCleanup {
         return undefined;
       });
     if (facts === undefined) return null;
-    const prev = this.#facts.get(key)?.facts;
-    const view = asView(
-      facts,
-      prev?.layerfsOverlayBytes,
-      this.#layerMounted.get(key) ?? prev?.layerfsMounted,
-    );
+    const view = asView(facts, this.#facts.get(key)?.facts.layerfsOverlayBytes);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     if (view.state === "missing")
       this.#deps.clearWorktree(one.task.id, one.directoryId);
@@ -1200,17 +1169,15 @@ export class WorkspaceCleanup {
   ): Promise<WorkspacesUnmountFinishedResult> {
     const rows: WorkspacesUnmountFinishedRow[] = [];
     const byMachine = this.#claimedByMachine();
-    const targetMachines = this.#deps
-      .machines()
-      .filter((one) => machineId === undefined || one.id === machineId);
+    const isFinished = (one: Claimed) =>
+      finished(one.task.status) || one.task.archivedAt != null;
 
-    for (const machine of targetMachines) {
+    for (const machine of this.#deps.machines()) {
+      if (machineId !== undefined && machine.id !== machineId) continue;
       const claimed = byMachine.get(machine.id) ?? [];
       if (!machine.online) {
         if (machineId !== undefined) {
-          for (const one of claimed) {
-            if (!finished(one.task.status) && one.task.archivedAt == null)
-              continue;
+          for (const one of claimed.filter(isFinished)) {
             rows.push({
               key: taskKey(one.task.id, one.directoryId),
               machineId: machine.id,
@@ -1233,52 +1200,33 @@ export class WorkspaceCleanup {
 
       let touched = false;
       for (const one of claimed) {
-        if (!finished(one.task.status) && one.task.archivedAt == null) continue;
-        if (mountedMap[one.path] !== true) continue;
+        if (!isFinished(one) || mountedMap[one.path] !== true) continue;
         const key = taskKey(one.task.id, one.directoryId);
+        const skip = (
+          reason: NonNullable<WorkspacesUnmountFinishedRow["reason"]>,
+        ) =>
+          rows.push({ key, machineId: machine.id, outcome: "skipped", reason });
         if (this.#deps.running(one.task.id)) {
-          rows.push({
-            key,
-            machineId: machine.id,
-            outcome: "skipped",
-            reason: "running",
-          });
+          skip("running");
           continue;
         }
         if (this.#taking.has(one.task.id)) {
-          rows.push({
-            key,
-            machineId: machine.id,
-            outcome: "skipped",
-            reason: "busy",
-          });
+          skip("busy");
           continue;
         }
         if (machine.unmountLayer === undefined) {
-          rows.push({
-            key,
-            machineId: machine.id,
-            outcome: "skipped",
-            reason: "upgrade",
-          });
+          skip("upgrade");
           continue;
         }
         const nowhere =
           one.task.workspaces[0]?.directoryId === one.directoryId ||
           one.task.workspaces.every(
-            (workspace) =>
-              workspace.directoryId === one.directoryId ||
-              workspace.path === null,
+            (w) => w.directoryId === one.directoryId || w.path === null,
           );
         this.#taking.add(one.task.id);
         try {
           if (this.#deps.running(one.task.id)) {
-            rows.push({
-              key,
-              machineId: machine.id,
-              outcome: "skipped",
-              reason: "running",
-            });
+            skip("running");
             continue;
           }
           const result = await machine.unmountLayer(one.path);
@@ -1291,12 +1239,7 @@ export class WorkspaceCleanup {
               this.#layerMounted.delete(key);
               touched = true;
             }
-            rows.push({
-              key,
-              machineId: machine.id,
-              outcome: "skipped",
-              reason: result.reason,
-            });
+            skip(result.reason);
           } else {
             this.#warn(
               `[workspaces] could not safely unmount ${one.path}: ${result.error}`,
@@ -1325,34 +1268,24 @@ export class WorkspaceCleanup {
         }
       }
 
-      if (touched) {
-        const remaining = this.#claimedByMachine().get(machine.id) ?? [];
-        const after = await machine
-          .leftovers(remaining.map((one) => one.path))
-          .catch(() => undefined);
-        if (after !== undefined) {
-          this.#applyLayerInventory(machine.id, remaining, after);
-        }
-      }
+      if (touched) await this.refreshLayerSlots(machine.id);
     }
 
     this.#deps.onChange?.();
     const counts = {
-      unmounted: rows.filter((one) => one.outcome === "unmounted").length,
-      skippedRunning: rows.filter(
-        (one) => one.outcome === "skipped" && one.reason === "running",
-      ).length,
-      skippedBusy: rows.filter(
-        (one) => one.outcome === "skipped" && one.reason === "busy",
-      ).length,
-      skippedOther: rows.filter(
-        (one) =>
-          one.outcome === "skipped" &&
-          one.reason !== "running" &&
-          one.reason !== "busy",
-      ).length,
-      failed: rows.filter((one) => one.outcome === "failed").length,
+      unmounted: 0,
+      skippedRunning: 0,
+      skippedBusy: 0,
+      skippedOther: 0,
+      failed: 0,
     };
+    for (const row of rows) {
+      if (row.outcome === "unmounted") counts.unmounted += 1;
+      else if (row.outcome === "failed") counts.failed += 1;
+      else if (row.reason === "running") counts.skippedRunning += 1;
+      else if (row.reason === "busy") counts.skippedBusy += 1;
+      else counts.skippedOther += 1;
+    }
     return { counts, rows };
   }
 

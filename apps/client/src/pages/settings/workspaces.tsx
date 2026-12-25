@@ -34,21 +34,16 @@ import {
 import { EmptyState } from "../../components/empty-state";
 import { showToast } from "../../components/toast";
 import { ToggleSwitch } from "../../ui/selection-controls";
-import { control, space, weight } from "../../components/tokens";
+import { control, space } from "../../components/tokens";
+import { LayerSlotsMeter } from "./layerfs-guide";
 import { WorkspaceHistory } from "./workspace-history";
 import { WorkspaceRemoveDialog } from "./workspace-remove-dialog";
-import {
-  factsText,
-  layerSlotPercent,
-  layerSlotSeverity,
-  verdictText,
-} from "../../components/workspace-text";
+import { factsText, verdictText } from "../../components/workspace-text";
 import { formatLocale, uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import {
   Badge,
-  Progress,
   Selectable,
   SettingCell,
   SettingGroup,
@@ -242,16 +237,6 @@ export function WorkspaceSettings(props: {
               >
                 <Each of={layerMachines()} key={(item) => item.machineId}>
                   {(machine) => {
-                    const severity = () =>
-                      layerSlotSeverity(
-                        machine().mountedCount,
-                        machine().maxWorkspaces,
-                      );
-                    const pct = () =>
-                      layerSlotPercent(
-                        machine().mountedCount,
-                        machine().maxWorkspaces,
-                      );
                     const ratioText = () =>
                       uiText("workspacesLayerSlotsRatio", {
                         used: machine().mountedCount,
@@ -268,42 +253,12 @@ export function WorkspaceSettings(props: {
                           gap: space[8],
                         }}
                       >
-                        <View
-                          style={{
-                            ...row,
-                            gap: space[8],
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <Label variant="small" weight={weight.medium}>
-                            {machine().machineName}
-                          </Label>
-                          <Label
-                            variant="small"
-                            mono
-                            tone={
-                              severity() === "full"
-                                ? "red"
-                                : severity() === "warning"
-                                  ? "warningInk"
-                                  : "mutedInk"
-                            }
-                          >
-                            {ratioText()}
-                          </Label>
-                        </View>
-                        <Progress
-                          value={pct()}
-                          label={ratioText()}
-                          tone={
-                            severity() === "full"
-                              ? "danger"
-                              : severity() === "warning"
-                                ? "warning"
-                                : "info"
-                          }
+                        <LayerSlotsMeter
+                          title={machine().machineName}
+                          ratio={ratioText()}
+                          used={machine().mountedCount}
+                          max={machine().maxWorkspaces}
+                          normalTone="mutedInk"
                         />
                         <If when={host.can("workspaces.unmountFinished")}>
                           <View
@@ -591,11 +546,11 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
     task()
       ? `#${props.view.number ?? "?"} ${props.view.title ?? ""}`.trim()
       : uiText("workspacesLeftover");
-  const isMounted = () =>
-    props.view.layerfsMounted === true ||
-    props.view.facts?.layerfsMounted === true;
+  const isMounted = () => props.view.layerfsMounted === true;
   const isRunning = () =>
-    props.view.running === true || props.view.verdict?.cause === "run-going";
+    props.view.running === true ||
+    (props.view.verdict?.action === "keep" &&
+      props.view.verdict.cause === "run-going");
   const isFinishedTask = () =>
     task() &&
     (props.view.status === "done" ||

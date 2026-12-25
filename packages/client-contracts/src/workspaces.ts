@@ -101,8 +101,6 @@ export interface WorkspaceFactsView {
   sizeBytes: number | null;
   /** Allocated writable database blocks in bytes. Null for an unmeasured LayerFS workspace. */
   layerfsOverlayBytes?: number | null;
-  /** True when this workspace currently holds a LayerFS host-sandbox mount slot. */
-  layerfsMounted?: boolean;
 }
 
 /** Per-machine LayerFS host-sandbox mount slot usage shown on Settings → Workspaces. */

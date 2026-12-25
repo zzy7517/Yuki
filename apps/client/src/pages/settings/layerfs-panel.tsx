@@ -16,16 +16,18 @@ import { StatusDot } from "../../components/status-dot";
 import { control, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { showToast } from "../../components/toast";
-import {
-  layerSlotPercent,
-  layerSlotSeverity,
-} from "../../components/workspace-text";
-import { createFieldValidation, Field, Progress } from "../../ui";
+import { createFieldValidation, Field } from "../../ui";
 import { RuntimeButton } from "./agents/runtime";
 import { useHost } from "../../services/host";
 import { refusalCode } from "../../services/leader-refusal";
 import { problemText } from "../../services/problem-text";
-import { command, LayerChecklist, LayerHelp, nextStep } from "./layerfs-guide";
+import {
+  command,
+  LayerChecklist,
+  LayerHelp,
+  LayerSlotsMeter,
+  nextStep,
+} from "./layerfs-guide";
 
 const LIMIT_PRESETS = [16, 32, 64] as const;
 /** Compact numeric input width for 1–256 workspace limits. */
@@ -495,16 +497,6 @@ export function LayerPanel(props: {
         </Label>
         <If when={panelSlots()}>
           {(slotInfo) => {
-            const severity = () =>
-              layerSlotSeverity(
-                slotInfo().mountedCount,
-                slotInfo().maxWorkspaces,
-              );
-            const pct = () =>
-              layerSlotPercent(
-                slotInfo().mountedCount,
-                slotInfo().maxWorkspaces,
-              );
             const ratio = () =>
               uiText("layerMountSlotsValue", {
                 used: slotInfo().mountedCount,
@@ -520,41 +512,12 @@ export function LayerPanel(props: {
                   borderColor: c().border,
                 }}
               >
-                <View
-                  style={{
-                    ...row,
-                    gap: space[8],
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                  }}
-                >
-                  <Label variant="small" weight={weight.medium}>
-                    {uiText("layerMountSlots")}
-                  </Label>
-                  <Label
-                    variant="small"
-                    mono
-                    tone={
-                      severity() === "full"
-                        ? "red"
-                        : severity() === "warning"
-                          ? "warningInk"
-                          : "ink"
-                    }
-                  >
-                    {ratio()}
-                  </Label>
-                </View>
-                <Progress
-                  value={pct()}
-                  label={`${uiText("layerMountSlots")} ${ratio()}`}
-                  tone={
-                    severity() === "full"
-                      ? "danger"
-                      : severity() === "warning"
-                        ? "warning"
-                        : "info"
-                  }
+                <LayerSlotsMeter
+                  title={uiText("layerMountSlots")}
+                  ratio={ratio()}
+                  used={slotInfo().mountedCount}
+                  max={slotInfo().maxWorkspaces}
+                  progressLabel={`${uiText("layerMountSlots")} ${ratio()}`}
                 />
                 <If when={host.can("layerfs.setLimit")}>
                   <View
