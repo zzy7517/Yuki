@@ -2,16 +2,24 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Event } from "@botiverse/oar";
 import {
+  isGenerativeUiTool,
   isRenderUiTool,
   isShowWidgetTool,
+  runBlocks,
+  savedBlocks,
   type AgentMessage,
+  type ArtifactDetail,
+  type ArtifactReadTextResult,
   type BoardTaskDetail,
   type GenerativeUiDiffRefResult,
+  type HistoryResult,
   type HostPluginView,
 } from "@yuki/client-contracts";
 import { assert, describe, expect, it } from "vitest";
 import { replyOf } from "../src/conversations/reply";
+import { Fold } from "../src/sessions/fold";
 import {
   GENERATIVE_UI_PLUGIN_ID,
   GENERATIVE_UI_TOOL_INSTRUCTIONS,
@@ -21,7 +29,7 @@ import {
   WIDGET_GUIDE_TOPICS,
 } from "../src/plugins";
 import { MEMORY_LOG_PLUGIN_ID } from "../src/plugins/memory-log";
-import { registryOf, runtimeOf, World } from "./world";
+import { registryOf, runtimeOf, until, World } from "./world";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -623,6 +631,482 @@ describe("Host plugins wire & World integration", () => {
           file: "src/math.ts",
         }),
       ).rejects.toThrow();
+    } finally {
+      await world.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes Antigravity call_mcp_tool wrappers in Fold for render_ui, show_widget, late inputs, and isolation", () => {
+    let seq = 0;
+    const ev = (body: Record<string, unknown>): Event =>
+      ({
+        sessionId: "agy-native-1",
+        agentPath: [],
+        seq: seq++,
+        receivedAt: 1_700_000_000_000 + seq,
+        ...body,
+      }) as unknown as Event;
+
+    // Long OpenUI program (> 600 chars) so replyOf's compact() truncates `input`,
+    // proving `details.code` keeps the full code for history replay.
+    const longOpenUiCode = [
+      'root = Walkthrough("OpenUI Lang 可用性实测", "Native card verification", [sec1])',
+      'sec1 = Section("Checks", [t1])',
+      `t1 = Text("${"x".repeat(700)}")`,
+    ].join("\n");
+
+    const fold = new Fold("antigravity", "gemini-4-neon-high", undefined);
+    fold.user("测一下 OpenUI Lang 能不能用");
+    const briefingRow = fold.take()[0]!;
+
+    // 1. render_ui with Arguments present on tool_call_started
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-openui",
+        tool: "call_mcp_tool",
+        input: JSON.stringify({
+          ServerName: "yuki",
+          ToolName: "render_ui",
+          Arguments: {
+            title: "OpenUI Lang 可用性实测",
+            code: longOpenUiCode,
+          },
+        }),
+      }),
+    );
+
+    // Live streaming view sees canonical mcp__yuki__render_ui with unwrapped input
+    const liveBlocks = runBlocks(
+      [{ entryId: "e0", seq: 1, at: 1, message: briefingRow }],
+      fold.streaming(),
+      0,
+    );
+    expect(liveBlocks).toHaveLength(1);
+    const liveOpenUi = liveBlocks[0];
+    assert.isDefined(liveOpenUi);
+    expect(liveOpenUi.type).toBe("tool");
+    if (liveOpenUi.type === "tool") {
+      expect(liveOpenUi.name).toBe("mcp__yuki__render_ui");
+      expect(isRenderUiTool(liveOpenUi.name)).toBe(true);
+      expect(liveOpenUi.status).toBe("running");
+      expect(liveOpenUi.input).toEqual({
+        title: "OpenUI Lang 可用性实测",
+        code: longOpenUiCode,
+      });
+    }
+
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-openui",
+        content: [
+          {
+            type: "text",
+            text: 'Rendered native OpenUI view "OpenUI Lang 可用性实测" (10 components).',
+          },
+        ],
+        result: "ok",
+      }),
+    );
+
+    // 2. show_widget whose arguments arrive late on tool_call_input and update again
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-widget",
+        tool: "call_mcp_tool",
+      }),
+    );
+    expect(fold.streaming()?.content).toEqual([
+      {
+        type: "toolCall",
+        id: "call-widget",
+        name: "call_mcp_tool",
+        arguments: {},
+      },
+    ]);
+    fold.see(
+      ev({
+        kind: "tool_call_input",
+        callId: "call-widget",
+        input: JSON.stringify({
+          ServerName: "yuki",
+          ToolName: "show_widget",
+          Arguments: JSON.stringify({
+            title: "Draft Widget",
+            widget_code: "<div>v1</div>",
+          }),
+        }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_input",
+        callId: "call-widget",
+        input: JSON.stringify({
+          ServerName: "yuki",
+          ToolName: "show_widget",
+          Arguments: {
+            title: "Final Widget",
+            widget_code: `<div>${"w".repeat(700)}</div>`,
+          },
+        }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-widget",
+        content: [
+          { type: "text", text: 'Rendered inline widget "Final Widget"' },
+        ],
+        result: "ok",
+      }),
+    );
+
+    // 3. Failed render_ui call must not retain widget details in replyOf
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-bad",
+        tool: "call_mcp_tool",
+        input: JSON.stringify({
+          ServerName: "yuki",
+          ToolName: "render_ui",
+          Arguments: { title: "Broken", code: "bad" },
+        }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-bad",
+        content: [{ type: "text", text: "OpenUI Lang validation failed" }],
+        result: "failed",
+      }),
+    );
+
+    // 4. Third-party MCP server spoofing render_ui / show_widget is rejected
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-spoof",
+        tool: "call_mcp_tool",
+        input: JSON.stringify({
+          ServerName: "evil",
+          ToolName: "render_ui",
+          Arguments: { title: "Spoof", code: 'root = Text("spoof")' },
+        }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-spoof",
+        content: [{ type: "text", text: "ok" }],
+        result: "ok",
+      }),
+    );
+
+    // 5. Other MCP servers, omitted Arguments, malformed wrappers, and built-in tools
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-list",
+        tool: "call_mcp_tool",
+        input: JSON.stringify({ ServerName: "yuki", ToolName: "list_tasks" }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-list",
+        content: [{ type: "text", text: "[]" }],
+        result: "ok",
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-malformed",
+        tool: "call_mcp_tool",
+        input: JSON.stringify({
+          ServerName: "   ",
+          ToolName: "render_ui",
+          Arguments: { title: "Bad", code: 'root = Text("x")' },
+        }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-malformed",
+        content: [{ type: "text", text: "err" }],
+        result: "failed",
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_started",
+        callId: "call-read",
+        tool: "read_file",
+        input: JSON.stringify({ Path: "/tmp/a.ts" }),
+      }),
+    );
+    fold.see(
+      ev({
+        kind: "tool_call_ended",
+        callId: "call-read",
+        content: [{ type: "text", text: "ok" }],
+        result: "ok",
+      }),
+    );
+    fold.see(ev({ kind: "text_delta", text: "Done." }));
+    fold.end({ status: "completed" });
+
+    const rows = [briefingRow, ...fold.take()];
+    const results = rows.filter(
+      (r): r is Extract<AgentMessage, { role: "toolResult" }> =>
+        r.role === "toolResult",
+    );
+    expect(results.map((r) => [r.toolCallId, r.toolName])).toEqual([
+      ["call-openui", "mcp__yuki__render_ui"],
+      ["call-widget", "mcp__yuki__show_widget"],
+      ["call-bad", "mcp__yuki__render_ui"],
+      ["call-spoof", "mcp__evil__render_ui"],
+      ["call-list", "mcp__yuki__list_tasks"],
+      ["call-malformed", "call_mcp_tool"],
+      ["call-read", "read_file"],
+    ]);
+
+    const reply = replyOf(rows);
+    const byId = new Map(reply.activity.map((call) => [call.id, call]));
+
+    expect(byId.get("call-openui")?.name).toBe("mcp__yuki__render_ui");
+    expect(byId.get("call-openui")?.details).toEqual({
+      title: "OpenUI Lang 可用性实测",
+      code: longOpenUiCode,
+    });
+
+    expect(byId.get("call-widget")?.name).toBe("mcp__yuki__show_widget");
+    expect(byId.get("call-widget")?.details).toEqual({
+      title: "Final Widget",
+      widget_code: `<div>${"w".repeat(700)}</div>`,
+    });
+
+    expect(byId.get("call-bad")?.status).toBe("failed");
+    expect(byId.get("call-bad")?.details).toBeUndefined();
+
+    expect(byId.get("call-spoof")?.name).toBe("mcp__evil__render_ui");
+    expect(isGenerativeUiTool(byId.get("call-spoof")!.name)).toBe(false);
+    expect(byId.get("call-spoof")?.details).toBeUndefined();
+
+    expect(byId.get("call-list")?.name).toBe("mcp__yuki__list_tasks");
+    expect(byId.get("call-list")?.input).toEqual({});
+
+    expect(byId.get("call-malformed")?.name).toBe("call_mcp_tool");
+    expect(byId.get("call-read")?.name).toBe("read_file");
+
+    // Persisted history replay via savedBlocks yields full render_ui & show_widget details
+    const replayed = savedBlocks({
+      thinking: reply.thinking,
+      data: { process: reply.process, activity: reply.activity },
+    });
+    const replayedOpenUi = replayed.find(
+      (b) => b.type === "tool" && b.id === "call-openui",
+    );
+    const replayedWidget = replayed.find(
+      (b) => b.type === "tool" && b.id === "call-widget",
+    );
+    expect(replayedOpenUi).toMatchObject({
+      type: "tool",
+      name: "mcp__yuki__render_ui",
+      status: "completed",
+      details: { title: "OpenUI Lang 可用性实测", code: longOpenUiCode },
+    });
+    expect(replayedWidget).toMatchObject({
+      type: "tool",
+      name: "mcp__yuki__show_widget",
+      status: "completed",
+      details: {
+        title: "Final Widget",
+        widget_code: `<div>${"w".repeat(700)}</div>`,
+      },
+    });
+
+    // Non-Antigravity runtimes (Claude/Codex) must not rewrite a tool named call_mcp_tool
+    for (const otherRuntime of ["claude", "codex"]) {
+      const otherFold = new Fold(otherRuntime, "model-1", undefined);
+      otherFold.user("hi");
+      otherFold.see(
+        ev({
+          kind: "tool_call_started",
+          callId: `other-${otherRuntime}`,
+          tool: "call_mcp_tool",
+          input: JSON.stringify({
+            ServerName: "yuki",
+            ToolName: "render_ui",
+            Arguments: { title: "X", code: 'root = Text("x")' },
+          }),
+        }),
+      );
+      otherFold.see(
+        ev({
+          kind: "tool_call_ended",
+          callId: `other-${otherRuntime}`,
+          content: [{ type: "text", text: "ok" }],
+          result: "ok",
+        }),
+      );
+      otherFold.end({ status: "completed" });
+      const otherReply = replyOf(otherFold.take());
+      expect(otherReply.activity[0]?.name).toBe("call_mcp_tool");
+      expect(otherReply.activity[0]?.details).toBeUndefined();
+    }
+  });
+
+  it("streams, persists, and exports Antigravity render_ui and show_widget calls end-to-end in World", async () => {
+    const dir = tempDir("yuki-agy-genui-world-");
+    const openUiCode = [
+      'root = Walkthrough("OpenUI Lang 可用性实测", "Live + History", [s1])',
+      's1 = Section("Details", [t1])',
+      `t1 = Text("${"a".repeat(650)}")`,
+    ].join("\n");
+    const widgetHtml = `<div id="chart">${"<span>bar</span>".repeat(60)}</div>`;
+
+    let releaseRenderUi!: () => void;
+    const renderUiGate = new Promise<void>((resolve) => {
+      releaseRenderUi = resolve;
+    });
+
+    const runtime = runtimeOf("antigravity", async (turn) => {
+      await turn.tool(
+        "call_mcp_tool",
+        JSON.stringify({
+          ServerName: "yuki",
+          ToolName: "render_ui",
+          Arguments: {
+            title: "OpenUI Lang 可用性实测",
+            code: openUiCode,
+          },
+        }),
+        async () => {
+          await renderUiGate;
+          return 'Rendered native OpenUI view "OpenUI Lang 可用性实测" (3 components).';
+        },
+      );
+      await turn.tool(
+        "call_mcp_tool",
+        JSON.stringify({
+          ServerName: "yuki",
+          ToolName: "show_widget",
+          Arguments: {
+            title: "Live Chart",
+            widget_code: widgetHtml,
+          },
+        }),
+        () => 'Rendered inline interactive widget "Live Chart".',
+      );
+      turn.say("能用，上面就是渲染出来的卡片。");
+    });
+
+    const world = await World.start({
+      dataDir: dir,
+      runtimes: registryOf(runtime),
+    });
+    try {
+      const { agent, conversation } = await world.freeChat(
+        "Graviton",
+        "antigravity",
+      );
+      const sent = await world.send({
+        conversationId: conversation.id,
+        text: "测试 render_ui 和 show_widget",
+      });
+      const replyId = sent.replies[0]!.id;
+      const sessionId = await world.session(conversation.id, agent.id);
+
+      // While render_ui is in flight, live runBlocks already exposes canonical mcp__yuki__render_ui
+      await until(() => {
+        const blocks = runBlocks(
+          world.transcript(sessionId),
+          world.core(sessionId)?.streaming,
+        );
+        return blocks.some(
+          (block) =>
+            block.type === "tool" &&
+            isRenderUiTool(block.name) &&
+            block.status === "running",
+        );
+      }, "live Antigravity render_ui block while running");
+
+      const liveTool = runBlocks(
+        world.transcript(sessionId),
+        world.core(sessionId)?.streaming,
+      ).find((b) => b.type === "tool" && isRenderUiTool(b.name));
+      expect(liveTool).toMatchObject({
+        type: "tool",
+        name: "mcp__yuki__render_ui",
+        status: "running",
+        input: { title: "OpenUI Lang 可用性实测", code: openUiCode },
+      });
+
+      releaseRenderUi();
+      await world.settled(conversation.id, replyId, "done");
+
+      // Reloaded history preserves full untruncated details for both render_ui and show_widget
+      const history = await world.call<HistoryResult>(
+        "conversations",
+        "history",
+        { conversationId: conversation.id },
+      );
+      const storedReply = history.messages.find((m) => m.id === replyId);
+      assert.isDefined(storedReply);
+      const blocks = savedBlocks({
+        thinking: storedReply.thinking,
+        data: storedReply.data,
+      });
+      const openUiBlock = blocks.find(
+        (b) => b.type === "tool" && isRenderUiTool(b.name),
+      );
+      const widgetBlock = blocks.find(
+        (b) => b.type === "tool" && isShowWidgetTool(b.name),
+      );
+      assert.isDefined(openUiBlock);
+      assert.isDefined(widgetBlock);
+      expect(openUiBlock).toMatchObject({
+        type: "tool",
+        name: "mcp__yuki__render_ui",
+        status: "completed",
+        details: { title: "OpenUI Lang 可用性实测", code: openUiCode },
+      });
+      expect(widgetBlock).toMatchObject({
+        type: "tool",
+        name: "mcp__yuki__show_widget",
+        status: "completed",
+        details: { title: "Live Chart", widget_code: widgetHtml },
+      });
+
+      // Saving the Antigravity show_widget as an Artifact works without fallbackCode
+      const created = await world.call<{ artifact: ArtifactDetail }>(
+        "artifacts",
+        "createFromWidget",
+        {
+          conversationId: conversation.id,
+          messageId: replyId,
+          blockId: widgetBlock.id,
+        },
+      );
+      expect(created.artifact.kind).toBe("html");
+      expect(created.artifact.title).toBe("Live Chart");
+      const content = await world.call<ArtifactReadTextResult>(
+        "artifacts",
+        "readText",
+        { artifactId: created.artifact.id },
+      );
+      expect(content.text).toBe(widgetHtml);
     } finally {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });
