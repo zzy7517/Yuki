@@ -476,14 +476,14 @@ const openNeeds = (params = "") =>
 test("handles cross-project delivery, decision and independent reports without leaving the rail", async () => {
   const app = await openNeeds();
   await app.waitFor("id:needs-you");
-  expect(app.shows("text:待我处理 3")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
   expect(app.shows("text:2 条汇报")).toBe(true);
   expect(app.shows("id:leader-tasks-group-attention")).toBe(false);
   expect(app.shows("id:panel-waiting")).toBe(false);
   expect(app.shows("text:Invisible delivery")).toBe(false);
-  expect(app.shows("id:leader-status-running >> text:1 运行中")).toBe(true);
+  expect(app.shows("id:leader-status-running")).toBe(false);
   expect(app.shows("text:推荐增量更新，避免中断搜索服务。")).toBe(true);
-  expect(app.shows("id:leader-task-row-live")).toBe(true);
+  expect(app.shows("id:leader-tasks")).toBe(false);
   await app.press("label:orca · #381 修复移动端登录");
   expect(app.shows("text:other")).toBe(true);
   await app.type("label:哪里需要修改？", "补充录屏");
@@ -493,7 +493,7 @@ test("handles cross-project delivery, decision and independent reports without l
       'text:inbox.review:{"taskId":"other","id":"rev","decision":"return","feedback":"补充录屏"}',
     ),
   ).toBe(true);
-  expect(app.shows("text:待我处理 2")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
   await app.press("label:增量更新");
   await app.press("label:发送回复");
   expect(
@@ -507,12 +507,15 @@ test("handles cross-project delivery, decision and independent reports without l
       'text:channels.rejectPair:{"channelId":"ch1","code":"one-time","senderId":"2048"}',
     ),
   ).toBe(true);
-  expect(app.shows("text:待我处理 0")).toBe(true);
+  expect(app.accessibility("label:待我处理")?.selected).toBe(true);
+  expect(app.shows("label:待我处理 >> text:0")).toBe(false);
   await app.press("label:标为已读 >> nth=0");
   expect(app.shows("text:1 条汇报")).toBe(true);
   expect(app.shows("text:回归测试通过，耗时 42 秒。")).toBe(true);
   await app.press("label:标为已读");
   expect(app.shows("id:needs-you")).toBe(false);
+  expect(app.shows("label:待我处理")).toBe(false);
+  expect(app.accessibility("label:任务")?.selected).toBe(true);
   expect(app.shows("id:leader-task-row-live")).toBe(true);
 });
 
@@ -549,7 +552,7 @@ test("drops repeated sends while pending and keeps the decision and text after f
   expect(app.shows("text:attempts:1")).toBe(true);
   await app.press("label:Fail reply");
   await app.waitFor("text:本次回复未送达。");
-  expect(app.shows("text:待我处理 3")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
   await app.press("label:发送回复");
   expect(app.shows("text:attempts:2")).toBe(true);
   expect(
@@ -562,7 +565,7 @@ test("drops repeated sends while pending and keeps the decision and text after f
 test("keeps the native request id and option reason, and resolves a separate task draft", async () => {
   const app = await openNeeds("native=1&draft=1");
   await app.waitFor("id:needs-you");
-  expect(app.shows("text:待我处理 4")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:4")).toBe(true);
   expect(app.shows("text:stable · 推荐，已通过测试")).toBe(true);
   await app.press("label:stable. 推荐，已通过测试");
   expect(
@@ -576,7 +579,7 @@ test("keeps the native request id and option reason, and resolves a separate tas
       'text:tasks.confirmDraft:{"conversationId":"global-leader-chat","messageId":"proposal"}',
     ),
   ).toBe(true);
-  expect(app.shows("text:待我处理 2")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
 });
 
 test("reconnects without replaying a reply or keeping a resolved pairing and cancelled task", async () => {
@@ -587,10 +590,56 @@ test("reconnects without replaying a reply or keeping a resolved pairing and can
   await expect(app.press("label:发送回复")).rejects.toThrow("is disabled");
   await expect(app.press("label:允许私聊")).rejects.toThrow("is disabled");
   await app.press("label:Reconnect after remote changes");
-  expect(app.shows("text:待我处理 1")).toBe(true);
+  expect(app.shows("label:待我处理 >> text:1")).toBe(true);
   expect(app.shows("label:验收通过")).toBe(true);
   expect(app.shows("label:允许私聊")).toBe(false);
   expect(app.shows("label:发送回复")).toBe(false);
   expect(app.shows("label:标为已读")).toBe(false);
   expect(app.shows("text:attempts:0")).toBe(true);
+});
+
+test("Needs You and Tasks are peer tabs and unfinished feedback survives inspecting tasks and files", async () => {
+  const app = await openNeeds();
+  await app.waitFor("id:needs-you");
+  expect(app.accessibility("label:待我处理")?.selected).toBe(true);
+  expect(app.shows("label:任务 >> text:2")).toBe(true);
+  expect(app.shows("label:打开任务总览")).toBe(false);
+  await app.type("label:哪里需要修改？", "请补充录屏");
+  await app.press("label:任务");
+  await app.waitFor("id:leader-task-row-live");
+  expect(app.shows("id:leader-status-running >> text:1 运行中")).toBe(true);
+  expect(app.shows("id:leader-tasks-group-attention")).toBe(false);
+  expect(app.shows("label:打开任务总览")).toBe(true);
+  expect(app.shows("label:验收通过")).toBe(false);
+  await app.press("label:文件");
+  expect(app.shows("id:leader-tasks")).toBe(false);
+  expect(app.shows("id:leader-status-running")).toBe(false);
+  expect(app.shows("label:验收通过")).toBe(false);
+  await app.press("label:待我处理");
+  await app.press("label:打回修改");
+  expect(
+    app.shows(
+      'text:inbox.review:{"taskId":"other","id":"rev","decision":"return","feedback":"请补充录屏"}',
+    ),
+  ).toBe(true);
+});
+
+test("incoming items never switch away from Tasks or Files and the empty tab disappears", async () => {
+  const app = await openNeeds("arrivals=1");
+  await app.waitFor("id:leader-tasks");
+  expect(app.shows("label:待我处理")).toBe(false);
+  await app.press("label:Receive question");
+  expect(app.shows("label:待我处理 >> text:1")).toBe(true);
+  expect(app.accessibility("label:任务")?.selected).toBe(true);
+  await app.press("label:文件");
+  await app.press("label:Withdraw question");
+  expect(app.shows("label:待我处理")).toBe(false);
+  expect(app.accessibility("label:文件")?.selected).toBe(true);
+  await app.press("label:Receive question");
+  expect(app.accessibility("label:文件")?.selected).toBe(true);
+  await app.press("label:待我处理");
+  await app.waitFor("text:本次更新采用哪种索引策略？");
+  await app.press("label:Withdraw question");
+  await app.waitFor("id:leader-tasks");
+  expect(app.shows("label:待我处理")).toBe(false);
 });

@@ -7,7 +7,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
-import { computed, signal, View } from "nsh";
+import { computed, effect, signal, View } from "nsh";
 import { useFocusArea } from "../../app/focus-areas";
 import {
   Button,
@@ -33,7 +33,7 @@ import { GroupStatus, LeaderStatusStrip } from "./panel-status";
 import { SectionHeading } from "./section-heading";
 
 import { Tabs } from "../../ui";
-import { NeedsYou } from "./needs-you";
+import { NeedsYou, useNeedsYou } from "./needs-you";
 import { LeaderTasks } from "./leader-tasks";
 import { partitionLeaderTasks } from "./leader-tasks-model";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
@@ -42,7 +42,7 @@ import {
   type OpenArtifactInput,
 } from "../../services/artifacts";
 
-export type PanelTab = "Tasks" | "Files" | "Artifacts" | "Context";
+export type PanelTab = "NeedsYou" | "Tasks" | "Files" | "Artifacts" | "Context";
 
 /** How much of the panel what waits for the user may take at most; the rest stays the middle's. */
 const waitingMaxHeight = "50%";
@@ -122,6 +122,20 @@ export function ConversationPanel(props: {
   const features = useFeatures();
   const byItem = (): boolean =>
     Boolean(props.global) && host.can("inbox.review");
+  const items = useNeedsYou(byItem);
+  const hasNeeds = (): boolean =>
+    items().actions.length + items().reports.length > 0;
+  // Once empty, stay on Tasks even if new work arrives while the user is reading it.
+  effect(() => {
+    if (
+      props.global &&
+      props.tab() === "NeedsYou" &&
+      host.state().status === "open" &&
+      !hasNeeds()
+    ) {
+      props.tab.set("Tasks");
+    }
+  });
   const leaderPartitions = computed(() =>
     props.global
       ? partitionLeaderTasks({
@@ -162,6 +176,14 @@ export function ConversationPanel(props: {
                 ]
               : []),
           ];
+    if (hasNeeds()) {
+      const count = items().actions.length;
+      base.unshift({
+        value: "NeedsYou",
+        label: uiText("leaderTasksGroupAttention"),
+        ...(count > 0 ? { count } : {}),
+      });
+    }
     if (hasArtifacts()) {
       const count = artifactCount();
       base.push({
@@ -176,10 +198,14 @@ export function ConversationPanel(props: {
   const currentTab = (): PanelTab => {
     const val = props.tab();
     if (val === "Artifacts" && hasArtifacts()) return "Artifacts";
-    if (props.global) return val === "Context" ? "Tasks" : val;
+    if (props.global) {
+      if (val === "NeedsYou" && hasNeeds()) return val;
+      return val === "Files" ? val : "Tasks";
+    }
     if (props.chatFiles && val === "Files") return "Files";
     return "Context";
   };
+  const showTaskTools = (): boolean => !byItem() || currentTab() === "Tasks";
   const panel = props.tab;
   const model = props.model;
   const savingModel = signal(false);
@@ -265,7 +291,10 @@ export function ConversationPanel(props: {
               <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
                 <If
                   when={
-                    props.global && features.tasks() && props.onOpenOverview
+                    props.global &&
+                    showTaskTools() &&
+                    features.tasks() &&
+                    props.onOpenOverview
                   }
                 >
                   <Button
@@ -292,7 +321,7 @@ export function ConversationPanel(props: {
               </View>
             </View>
           </If>
-          <If when={leaderPartitions()}>
+          <If when={showTaskTools() ? leaderPartitions() : undefined}>
             {(parts) => (
               <LeaderStatusStrip
                 runningTasks={parts().running.length}
@@ -301,6 +330,24 @@ export function ConversationPanel(props: {
                 members={props.members}
               />
             )}
+          </If>
+          {/* Keep unsent answers and review feedback while inspecting tasks or files. */}
+          <If when={hasNeeds()}>
+            <View
+              style={{
+                ...grow,
+                display: currentTab() === "NeedsYou" ? "flex" : "none",
+              }}
+            >
+              <SmoothScroll style={grow} scrollbar={false}>
+                <NeedsYou
+                  items={items()}
+                  onTask={props.onTask}
+                  onConversation={props.onNeedConversation}
+                  onChannels={props.onNeedChannels}
+                />
+              </SmoothScroll>
+            </View>
           </If>
           <If when={tabbed() && currentTab() === "Files"}>
             {() => props.files?.()}
@@ -320,13 +367,6 @@ export function ConversationPanel(props: {
           >
             <SmoothScroll style={grow} scrollbar={false}>
               <If when={props.global}>
-                <If when={byItem()}>
-                  <NeedsYou
-                    onTask={props.onTask}
-                    onConversation={props.onNeedConversation}
-                    onChannels={props.onNeedChannels}
-                  />
-                </If>
                 <If when={leaderPartitions()}>
                   {(parts) => (
                     <LeaderTasks

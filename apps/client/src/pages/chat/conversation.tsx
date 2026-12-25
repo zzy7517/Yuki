@@ -258,7 +258,7 @@ export function Conversation(props: {
   const text = useText();
   const c = colors();
   const desktopPanel = useDesktopPanel();
-  const panel = signal<PanelTab>("Tasks");
+  const panel = signal<PanelTab>("NeedsYou");
   const drawer = signal(false);
   const workspace = signal(false);
   const canBrowse = () =>

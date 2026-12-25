@@ -597,7 +597,15 @@ function Fixture() {
       },
     ]);
   }
-  const tab = signal<PanelTab>("Tasks");
+  const tab = signal<PanelTab>("NeedsYou");
+  const arrivals = query.get("arrivals") === "1";
+  const initialPending = pendingInteractions();
+  if (arrivals) {
+    pendingInteractions.set([]);
+    channels = [];
+    inboxItems.set([]);
+    reviews.length = 0;
+  }
   const model = signal("");
   const openedTask = signal("");
   const openedOverview = signal(0);
@@ -741,6 +749,22 @@ function Fixture() {
               onCloseDrawer={noop}
             />
             <If when={needs && showControls}>
+              <If when={arrivals}>
+                <Button
+                  label="Receive question"
+                  onPress={() => {
+                    pendingInteractions.set(initialPending);
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Withdraw question"
+                  onPress={() => {
+                    pendingInteractions.set([]);
+                    sync();
+                  }}
+                />
+              </If>
               <If when={query.get("reconnect") === "1"}>
                 <Text>{`attempts:${attempts()}`}</Text>
                 <Button

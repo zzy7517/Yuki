@@ -120,7 +120,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 全局任务总览
 
-全局 Leader 聊天右栏另有[待我处理](../task-reports.md#全局-leader-右栏的待我处理)，按来源请求或交付事件展示，允许同一任务同时有多条待处理事项。下文的任务分组只用于任务进度和总览。
+全局 Leader 聊天右栏的「任务」页签与[待我处理](../task-reports.md#全局-leader-右栏的待我处理)并列。后者按来源请求或交付事件展示，允许同一任务同时有多条待处理事项。下文的任务分组只用于任务进度和总览。
 
 [任务页](../../apps/client/src/pages/tasks/tasks.tsx)沿用 `tasks.list` 和 `tasks.archived`，按项目、执行者、父任务限定范围；全局任务页只保留「总览」与「列表」（以及已归档视图），单项目页直接展示「列表」，不再提供看板与计划视图。[overviewOf](../../apps/client/src/pages/tasks/overview-model.ts) 按任务 ID 去重，未归档记录优先。默认列出未归档任务，包括已取消项。输入搜索词时也检索范围内的归档记录。各视图共用 `taskMatcher`，空格分隔的词需全部命中，单独的 `#数字` 只匹配任务本身的编号。
 
