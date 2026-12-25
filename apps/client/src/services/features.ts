@@ -42,6 +42,8 @@ export interface Features {
   upgrade: () => boolean;
   /** Experimental per-host capabilities such as LayerFS (`layerfs.status`) and Rust build acceleration (`rustAcceleration.status`). */
   beta: () => boolean;
+  /** On-demand machine and active-session resource monitoring (`machines.resources`). */
+  machineResources: () => boolean;
 }
 
 export function useFeatures(): Features {
@@ -85,5 +87,6 @@ export function useFeatures(): Features {
     upgrade: () => !host.everConnected() || host.can("upgrade.check"),
     beta: () =>
       host.can("layerfs.status") || host.can("rustAcceleration.status"),
+    machineResources: () => host.can("machines.resources"),
   };
 }

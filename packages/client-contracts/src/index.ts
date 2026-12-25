@@ -24,6 +24,7 @@ export * from "./operations";
 export * from "./places";
 export * from "./product";
 export * from "./providers";
+export * from "./resources";
 export * from "./routines";
 export * from "./run";
 export * from "./runtime-inventory";

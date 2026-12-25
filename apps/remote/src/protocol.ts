@@ -81,6 +81,7 @@ import type {
   LayerStatus,
   MachinePlaceOp,
   MachinePlaceReply,
+  MachineResourcesView,
   NestedScan,
   RemoteScheduleRun,
   RemoteScheduleSpec,
@@ -95,6 +96,12 @@ import type {
   WorktreeRemoval,
 } from "@yuki/reposcan";
 import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
+import type {
+  RemoteMachineResourceSnapshot,
+  RemoteSessionResourceEntry,
+} from "./monitor/session-monitor";
+
+export type { RemoteMachineResourceSnapshot, RemoteSessionResourceEntry };
 
 /** The protocol's major version: a daemon of another one is not spoken to. */
 export const PROTOCOL = 1;
@@ -202,6 +209,11 @@ export interface Methods extends BrowserMethods {
   readonly ping: Method<Record<string, never>, Pong>;
   /** The daemon's own account of itself: its sessions as they stand, and the runtimes it has. */
   readonly "daemon.status": Method<Record<string, never>, DaemonStatus>;
+  /** On-demand machine and active-session process-tree resource snapshot. */
+  readonly "machine.resources": Method<
+    Record<string, never>,
+    RemoteMachineResourceSnapshot
+  >;
   /** Ask the daemon to go. Updates use ifIdle for an atomic check; only an explicit force can stop active sessions. */
   readonly "daemon.stop": Method<
     { readonly force?: boolean; readonly ifIdle?: boolean },
@@ -672,7 +684,11 @@ export interface Notifications {
     readonly ppid?: number;
   };
   /** The CLI's stdio MCP server, asking for the bridge its session was opened with. */
-  readonly "mcp.open": { readonly bridgeId: string };
+  readonly "mcp.open": {
+    readonly bridgeId: string;
+    readonly pid?: number;
+    readonly ppid?: number;
+  };
   /** A JSON-RPC line of that server's, on its way to the host's tools (and back). */
   readonly "mcp.write": { readonly bridgeId: string; readonly data: string };
   readonly "mcp.close": { readonly bridgeId: string; readonly reason?: string };
@@ -818,6 +834,8 @@ export interface Hello {
   readonly unattendedMs: number;
   readonly retainBytes: number;
   readonly home: string;
+  /** Latest low-frequency CPU / memory / disk snapshot for this machine (additive in PROTOCOL 1). */
+  readonly resources?: MachineResourcesView;
   /** The daemon's own process, as it started (`self.ts`, `ownProcess`). */
   readonly own: Record<string, unknown>;
 }

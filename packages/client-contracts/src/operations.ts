@@ -41,6 +41,7 @@ import type {
   UpgradeResults,
 } from "./product";
 import type { PlacesResults } from "./places";
+import type { MachinesArgs, MachinesResults } from "./resources";
 import type {
   RustAccelerationArgs,
   RustAccelerationResults,
@@ -169,6 +170,7 @@ export const OPERATION_ACTIONS = {
     "archiveCompleted",
     "archiveAll",
   ],
+  machines: ["resources"],
   mcp: [
     "add",
     "update",
@@ -419,6 +421,7 @@ export interface OperationResults extends UnknownResults {
   channels: ChannelResults;
   conversations: ConversationResults;
   inbox: InboxResults;
+  machines: MachinesResults;
   mcp: McpResults;
   places: PlacesResults;
   plugins: HostPluginsResults;
@@ -514,6 +517,7 @@ export interface OperationArgs extends UnknownArgs {
   channels: ChannelArgs;
   conversations: ConversationArgs;
   inbox: InboxArgs;
+  machines: MachinesArgs;
   mcp: McpArgs;
   places: PlaceArgs;
   plugins: HostPluginsArgs;

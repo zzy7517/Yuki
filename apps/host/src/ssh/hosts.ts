@@ -29,6 +29,7 @@
 import type {
   MachinePlaceOp,
   MachinePlaceReply,
+  MachineResourcesView,
   MachineView,
   NestedScan,
   PlaceListing,
@@ -84,6 +85,7 @@ import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Wire } from "../pipe/wire-service";
 import { SqliteMcpIdempotency } from "../mcp/idempotency";
+import { isValidMachineResources } from "../machine-resources";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { op, publish, Refusal } from "../wire";
@@ -254,6 +256,8 @@ export class SshHosts {
   readonly #kept = new Map<string, string[]>();
   /** Each machine's runtimes as thin clients of its remote program (`ssh/runtimes.ts`), by machine. */
   readonly #runtimes = new Map<string, RemoteRuntimes>();
+  /** Latest low-frequency CPU / memory / disk snapshot pushed by each connected SSH daemon, by host id. */
+  readonly #resources = new Map<string, MachineResourcesView>();
   /** Told whenever how a host stands moved: a run that waited for a machine looks again. */
   readonly #moved = new Set<(machineId: string) => void>();
   /** Told before a session is ended from the page (`stopSession`), by the machine's id of it: the run that works in it is stopped as the user stopped it. */
@@ -325,6 +329,23 @@ export class SshHosts {
           program.on("host.note", (params) =>
             this.#note(record, String(params.line)),
           );
+        if (record !== undefined) {
+          if (isValidMachineResources(program.hello.resources)) {
+            this.#resources.set(record.id, program.hello.resources);
+          }
+          program.on("machine.resources", (params) => {
+            if (this.#joined(record) !== program) return;
+            if (!isValidMachineResources(params)) return;
+            this.#resources.set(record.id, params);
+            this.#wire.push("sshHosts");
+            this.#wire.push("machines");
+          });
+          void program.ended.then(() => {
+            if (this.#joined(record) === null) {
+              this.#resources.delete(record.id);
+            }
+          });
+        }
         for (const method of [
           "session.record",
           "session.closed",
@@ -333,6 +354,7 @@ export class SshHosts {
           "mcp.close",
           "mcp.hostLost",
           "host.note",
+          "machine.resources",
           "schedules.runUpdated",
           "browser.frame",
           "browser.state",
@@ -613,7 +635,26 @@ export class SshHosts {
           : connection.program?.status === "update-pending"
             ? "outdated"
             : "current",
+      ...(program !== null && this.#resources.has(record.id)
+        ? { resources: this.#resources.get(record.id)! }
+        : {}),
     };
+  }
+
+  /** Latest cached machine resource snapshot for an online SSH machine, if any. */
+  cachedResources(machineId: string): MachineResourcesView | undefined {
+    const record = this.byMachine(machineId);
+    if (record === undefined || this.#joined(record) === null) return undefined;
+    return this.#resources.get(record.id);
+  }
+
+  /** Update cached presence resources after an on-demand `machine.resources` probe. */
+  updateResources(machineId: string, snapshot: MachineResourcesView): void {
+    const record = this.byMachine(machineId);
+    if (record === undefined || this.#joined(record) === null) return;
+    this.#resources.set(record.id, snapshot);
+    this.#wire.push("sshHosts");
+    this.#wire.push("machines");
   }
 
   /**
@@ -1076,6 +1117,9 @@ export class SshHosts {
       lastTest: record.lastTest,
       // How the host's connection stands: of a host never connected, disconnected since it was added.
       connection: this.#links.get(record).view(),
+      ...(this.#joined(record) !== null && this.#resources.has(record.id)
+        ? { resources: this.#resources.get(record.id)! }
+        : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -1445,6 +1489,7 @@ export class SshHosts {
     this.#facts.delete(id);
     this.#failed.delete(id);
     this.#machines.delete(id);
+    this.#resources.delete(id);
     this.#links.forget(id);
     this.#kept.delete(id);
     this.#watchers.delete(id);

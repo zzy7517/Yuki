@@ -273,4 +273,48 @@ export const machinesMessages = {
     "This host can't list runtimes yet. Updating the host adds it.",
     "这台主机还不能列出运行方式。更新主机后就能用。",
   ],
+  machineResourcesTitle: ["Resources", "资源占用"],
+  machineResourceCpu: ["CPU", "CPU"],
+  machineResourceMemory: ["Memory", "内存"],
+  machineResourceDisk: ["Disk", "磁盘"],
+  machineResourceCpuShort: ["CPU {{percent}}%", "CPU {{percent}}%"],
+  machineResourceCpuCores: ["{{cores}} cores", "{{cores}} 核"],
+  machineResourceCpuDetail: [
+    "{{percent}}% · {{used}} / {{cores}} cores",
+    "{{percent}}% · {{used}} / {{cores}} 核",
+  ],
+  machineResourceMemShort: [
+    "Mem {{used}} / {{total}}",
+    "内存 {{used}} / {{total}}",
+  ],
+  machineResourceMemDetail: [
+    "{{used}} / {{total}} ({{percent}}%)",
+    "{{used}} / {{total}}（{{percent}}%）",
+  ],
+  machineResourceDiskShort: ["Disk {{free}} free", "磁盘 {{free}} 可用"],
+  machineResourceDiskDetail: [
+    "{{free}} free / {{total}}",
+    "{{free}} 可用 / {{total}}",
+  ],
+  machineResourcePressureWarning: ["Memory pressure", "内存紧张"],
+  machineResourcePressureCritical: ["Memory critical", "内存告急"],
+  machineResourceHighCpu: ["High CPU", "CPU 偏高"],
+  machineResourceLowDisk: ["Low disk", "磁盘空间不足"],
+  machineResourceCriticalDisk: ["Disk nearly full", "磁盘即将耗尽"],
+  machineResourceSessionsTitle: ["Active session resources", "活跃会话资源"],
+  machineResourceNoSessions: [
+    "No active session processes",
+    "当前没有活跃会话进程",
+  ],
+  machineResourceSessionProc: ["{{count}} proc", "{{count}} 进程"],
+  machineResourceSessionShared: ["Shared", "共享进程"],
+  machineResourceSessionTask: [
+    "#{{number}} {{title}}",
+    "#{{number}} {{title}}",
+  ],
+  machineResourceSessionCpu: ["CPU {{percent}}%", "CPU {{percent}}%"],
+  machineResourceSessionsTruncated: [
+    "Showing top {{shown}} of {{total}} active sessions",
+    "仅显示前 {{shown}} / {{total}} 个活跃会话",
+  ],
 } as const;

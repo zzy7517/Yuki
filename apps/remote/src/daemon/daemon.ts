@@ -118,6 +118,11 @@ import {
   type RefusalShape,
 } from "./errors";
 import { machineOptions } from "./permissions";
+import {
+  MachinePresenceResourceSampler,
+  resourcesMeaningfullyChanged,
+  SessionResourceMonitor,
+} from "../monitor";
 import { leftOut, Ring, sweepJournals } from "./records";
 import { makeServices } from "./services";
 import { Writer } from "./writer";
@@ -166,6 +171,8 @@ export interface DaemonOptions {
   readonly browserIdleMs?: number;
   /** Unattended timeout (ms) before reaping browser processes when no host/session is active. */
   readonly browserUnattendedMs?: number;
+  /** Interval (ms) for low-frequency machine resource push notifications to connected hosts (default 15s; 0 disables). */
+  readonly resourcePushMs?: number;
 }
 
 /** How the daemon ended. */
@@ -251,6 +258,8 @@ interface Bridge {
 interface Client {
   readonly id: number;
   kind: "host" | "shim";
+  pid?: number;
+  ppid?: number;
   readonly socket: Socket;
   readonly writer: Writer;
   /** sessionId to the last record seq sent. */
@@ -371,6 +380,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       : Math.min(DEFAULT_MCP_HOLD_MS, unattendedMs);
   const mcpShim = options.mcpShim;
   const ackWindow = options.ackWindow ?? 0;
+  const resourcePushMs = options.resourcePushMs ?? 15_000;
   const logFile = options.logFile ?? `${at.logs}/daemon.log`;
   await mkdir(at.run, { recursive: true, mode: 0o700 });
   await mkdir(at.logs, { recursive: true, mode: 0o700 });
@@ -1806,6 +1816,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
    */
   const notified = {
     "client.hello": (client, params) => {
+      if (typeof params.pid === "number" && Number.isInteger(params.pid)) {
+        client.pid = params.pid;
+      }
+      if (typeof params.ppid === "number" && Number.isInteger(params.ppid)) {
+        client.ppid = params.ppid;
+      }
       void log("client", "hello", {
         client: client.id,
         kind: params.kind,
@@ -1815,6 +1831,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     },
     "mcp.open": (client, params) => {
       const bridgeId = String(params.bridgeId ?? "");
+      if (typeof params.pid === "number" && Number.isInteger(params.pid)) {
+        client.pid = params.pid;
+      }
+      if (typeof params.ppid === "number" && Number.isInteger(params.ppid)) {
+        client.ppid = params.ppid;
+      }
       const bridge = bridges.get(bridgeId);
       if (bridge === undefined) {
         toShimError(
@@ -1965,6 +1987,43 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       respond(client, id, await services.worktree(method, params));
     };
 
+  const machineSampler = new MachinePresenceResourceSampler({
+    diskPath: at.root,
+  });
+  // Seed initial CPU baseline and kick off background memory/disk probes without blocking startup.
+  let lastPushedResources = machineSampler.read();
+  let lastResourcePushAt = Date.now();
+  const resourceMonitor = new SessionResourceMonitor({
+    sampler: machineSampler,
+    listSessions: () =>
+      liveSessions().map((entry) => {
+        let shimPid: number | undefined;
+        let shimPpid: number | undefined;
+        for (const bridgeId of entry.bridges) {
+          const shim = bridges.get(bridgeId)?.shim;
+          if (shim !== null && shim !== undefined && !shim.closed) {
+            if (shim.pid !== undefined) shimPid = shim.pid;
+            if (shim.ppid !== undefined) shimPpid = shim.ppid;
+            if (shimPid !== undefined || shimPpid !== undefined) break;
+          }
+        }
+        return {
+          sessionId: entry.sessionId,
+          hostId: entry.hostId,
+          runtimeId: entry.runtimeId,
+          cwd: entry.cwd,
+          running: underWay(entry),
+          startedAt: entry.startedAt,
+          shared: entry.session.placement === "shared",
+          ...(shimPid === undefined ? {} : { shimPid }),
+          ...(shimPpid === undefined ? {} : { shimPpid }),
+          ...(entry.session.resources === undefined
+            ? {}
+            : { readOarResources: () => entry.session.resources!() }),
+        };
+      }),
+  });
+
   /**
    * What the daemon does for each method of the protocol (`Methods`), by name: this is its
    * dispatch whole, and what it says it can do (`hello.capabilities`) — a method the catalog
@@ -1993,6 +2052,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         unattendedMs,
         retainBytes,
         home: services.env.HOME ?? process.env.HOME ?? "",
+        resources: machineSampler.read(),
       }),
     ping: (client, id) =>
       respond(client, id, {
@@ -2001,6 +2061,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         uptimeMs: Date.now() - startedAt,
       }),
     "daemon.status": (client, id) => respond(client, id, status()),
+    "machine.resources": async (client, id) =>
+      respond(client, id, await resourceMonitor.sample()),
     "daemon.stop": (client, id, params) => {
       const live = liveSessions();
       // Check again at the point of stopping. Work can start after daemon.status.
@@ -2952,6 +3014,29 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       now,
       hostClients().length > 0 || liveSessions().length > 0,
     );
+    if (
+      stopping === null &&
+      resourcePushMs > 0 &&
+      now - lastResourcePushAt >= resourcePushMs
+    ) {
+      const hosts = hostClients();
+      if (hosts.length > 0) {
+        const snapshot = machineSampler.read();
+        if (resourcesMeaningfullyChanged(lastPushedResources, snapshot)) {
+          lastPushedResources = snapshot;
+          for (const hostClient of hosts) {
+            if (!hostClient.closed && hostClient.writer.writable) {
+              notify(
+                hostClient,
+                "machine.resources",
+                snapshot as unknown as Record<string, unknown>,
+              );
+            }
+          }
+        }
+      }
+      lastResourcePushAt = now;
+    }
     const busy =
       liveSessions().length > 0 ||
       hostClients().length > 0 ||

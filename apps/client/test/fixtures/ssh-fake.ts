@@ -1,5 +1,7 @@
 import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
+  MachineResourcesResult,
+  MachineResourcesView,
   MachineView,
   ProjectView,
   ProvidersView,
@@ -20,6 +22,35 @@ import { createHost } from "../../src/services/host";
 // connected), in the two groups they come by.
 export const FIXED_SSH_NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const now = Date.now();
+
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+const studioResources: MachineResourcesView = {
+  sampledAt: now,
+  cpu: { logicalCores: 8, usedCores: 2.0, percent: 25, loadAvg1m: 1.4 },
+  memory: {
+    usedBytes: 12 * GIB,
+    totalBytes: 32 * GIB,
+    availableBytes: 20 * GIB,
+    usedPercent: 38,
+    pressure: "normal",
+  },
+  disk: { freeBytes: 180 * GIB, totalBytes: 500 * GIB, usedPercent: 64 },
+};
+
+const labResourcesAlert: MachineResourcesView = {
+  sampledAt: now,
+  cpu: { logicalCores: 16, usedCores: 14.4, percent: 90, loadAvg1m: 14.2 },
+  memory: {
+    usedBytes: 61 * GIB,
+    totalBytes: 64 * GIB,
+    availableBytes: 3 * GIB,
+    usedPercent: 95,
+    pressure: "critical",
+  },
+  disk: { freeBytes: 5 * GIB, totalBytes: 200 * GIB, usedPercent: 98 },
+};
 
 const studio: MachineView = {
   id: "m-studio",
@@ -317,6 +348,7 @@ const opsOf = (variant: string) =>
           ...(variant.includes("sessions")
             ? ["sshHosts.sessions", "sshHosts.stopSession"]
             : []),
+          ...(variant.includes("resources") ? ["machines.resources"] : []),
         ];
 
 /**
@@ -420,6 +452,18 @@ export function sshFakeHost(variant: string): {
     ops: [],
     targets: {},
   };
+  const studioMachine = (): MachineView =>
+    variant.includes("resources")
+      ? { ...studio, resources: studioResources }
+      : studio;
+  const withResources = (one: SshHostView): SshHostView =>
+    variant.includes("resources") &&
+    !variant.includes("legacy-remote") &&
+    one.id === "s-lab" &&
+    one.connection?.status === "connected" &&
+    one.connection.program?.status !== "failed"
+      ? { ...one, resources: labResourcesAlert }
+      : one;
   const publish = () =>
     host.state.update((prev) => ({
       ...prev,
@@ -443,7 +487,7 @@ export function sshFakeHost(variant: string): {
         },
         // Like product.ts, publish the same SSH computer in both lists.
         machines: list<MachineView>([
-          studio,
+          studioMachine(),
           ...(variant.includes("combined")
             ? hosts.map(
                 (one): MachineView => ({
@@ -456,6 +500,9 @@ export function sshFakeHost(variant: string): {
                     one.connection.program?.status !== "failed"
                       ? "online"
                       : "offline",
+                  ...(withResources(one).resources
+                    ? { resources: withResources(one).resources }
+                    : {}),
                 }),
               )
             : []),
@@ -466,7 +513,10 @@ export function sshFakeHost(variant: string): {
               sshHosts: {
                 version: 1,
                 revisions: {},
-                sections: { list: hosts, ...(prompt ? { prompt } : {}) },
+                sections: {
+                  list: hosts.map(withResources),
+                  ...(prompt ? { prompt } : {}),
+                },
               },
             }
           : {}),
@@ -581,6 +631,73 @@ export function sshFakeHost(variant: string): {
       return variant.includes("layer-")
         ? ((await layer(action, String(input.machineId))) as T)
         : ("available" as T);
+    if (target === "machines" && action === "resources") {
+      const machineId = String(input.machineId ?? "");
+      if (variant.includes("legacy-remote") && machineId === "m-lab") {
+        const legacy: MachineResourcesResult = {
+          machineId,
+          sampledAt: now,
+          platform: "linux",
+          machine: null,
+          sessionsSupported: false,
+          sessions: [],
+          sessionsTruncated: false,
+          totalLiveSessions: 0,
+          warnings: ["remote_unsupported"],
+        };
+        return legacy as T;
+      }
+      const isLab = machineId === "m-lab";
+      const result: MachineResourcesResult = {
+        machineId,
+        sampledAt: now,
+        platform: "linux",
+        machine: isLab ? labResourcesAlert : studioResources,
+        sessionsSupported: true,
+        sessions: isLab
+          ? [
+              {
+                sessionId: "s-lab-1",
+                runtimeId: "codex",
+                agentId: "a-worker",
+                agentName: "Worker",
+                taskId: "t-42",
+                taskNumber: 42,
+                taskTitle: "Build release",
+                running: true,
+                startedAt: now - 60_000,
+                memoryBytes: 2400 * MIB,
+                cpuCores: 3.2,
+                cpuPercentOfMachine: 20,
+                processCount: 6,
+                memoryKind: "rss-sum",
+                quality: "estimated-tree",
+              },
+            ]
+          : [
+              {
+                sessionId: "s-studio-1",
+                runtimeId: "claude",
+                agentId: "a-local",
+                agentName: "Local",
+                conversationId: "c-1",
+                conversationTitle: "Refactor monitor",
+                running: true,
+                startedAt: now - 30_000,
+                memoryBytes: 512 * MIB,
+                cpuCores: 0.8,
+                cpuPercentOfMachine: 10,
+                processCount: 3,
+                memoryKind: "rss-sum",
+                quality: "estimated-tree",
+              },
+            ],
+        sessionsTruncated: false,
+        totalLiveSessions: 1,
+        warnings: [],
+      };
+      return result as T;
+    }
     if (target === "sshHosts" && action === "configHosts") {
       const source = variant.includes("in-sync")
         ? configHosts.map((one) => ({ ...one, alreadyAdded: true }))

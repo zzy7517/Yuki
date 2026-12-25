@@ -26,6 +26,7 @@ import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
 import { Icon, ListRow } from "../../../ui";
 import { RemoveMachine } from "./machine-dialogs";
+import { MachineResourcePanel } from "./machine-resources";
 
 /** A machine's detail dialog off phones. */
 const detailHeight = 488;
@@ -162,6 +163,14 @@ export function MachineDetail(props: {
                   </If>
                 )}
               </Each>
+              <MachineResourcePanel
+                machineId={props.item.id}
+                online={props.item.status === "online"}
+                initial={props.item.resources ?? null}
+                phone={props.phone}
+                border="bottom"
+                onTask={props.onTask}
+              />
               <If
                 when={props.phone}
                 else={

@@ -3826,6 +3826,43 @@ export class Sessions {
     }
   }
 
+  /** Direct in-process live sessions on the primary machine for on-demand resource inspection. */
+  liveLocalSessionInputs(
+    primaryMachineId: string,
+  ): readonly import("@yuki/remote/monitor").MonitoredSessionInput[] {
+    const out: import("@yuki/remote/monitor").MonitoredSessionInput[] = [];
+    for (const live of this.#live.values()) {
+      if (live.gone) continue;
+      const machineId =
+        this.#agentOf(live.record.agentId)?.machineId ?? primaryMachineId;
+      if (machineId !== primaryMachineId) continue;
+      // Skip sessions already hosted in the local SessionBroker so we never double-query them.
+      const nativeId = live.record.nativeId;
+      if (
+        nativeId !== null &&
+        this.#localDaemon
+          ?.allRuntimes()
+          .some((remote) => remote.mirrorOf(nativeId) !== undefined)
+      ) {
+        continue;
+      }
+      const read = live.session.resources;
+      out.push({
+        sessionId: live.record.nativeId ?? live.record.id,
+        hostId: live.record.id,
+        runtimeId: live.record.runtime,
+        cwd: live.record.cwd,
+        running: live.hasWork,
+        startedAt: live.record.createdAt,
+        shared: live.session.placement === "shared",
+        ...(read === undefined
+          ? {}
+          : { readOarResources: () => read.call(live.session) }),
+      });
+    }
+    return out;
+  }
+
   /** The runtime's session file, while the session is open. */
   async nativeFile(recordId: string): Promise<string | null> {
     const live = this.#live.get(recordId);

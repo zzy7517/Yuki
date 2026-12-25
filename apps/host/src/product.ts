@@ -81,6 +81,7 @@ import {
 } from "./conversations/title";
 import { Views } from "./conversations/views";
 import { createRepository } from "./git";
+import { MachineResourceService } from "./machine-resources";
 import {
   machineAt,
   type Machine,
@@ -1251,6 +1252,17 @@ export function registerProduct(deps: ProductDeps): Product {
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
     return after(await admin.runValidated(runtime, request));
   };
+  const machineResources = new MachineResourceService({
+    primaryId: primary.id,
+    store,
+    ssh,
+    sessions,
+    localDaemon: deps.localDaemon,
+    diskPath: deps.dataDir,
+    timer: deps.timer,
+    now: deps.now,
+    onPrimaryChanged: () => wire.push("machines"),
+  });
   offs.push(
     usage.register(wire, { timer: deps.timer }),
     subscription.register(wire),
@@ -1264,7 +1276,16 @@ export function registerProduct(deps: ProductDeps): Product {
     publish(
       wire,
       "machines",
-      { list: () => [deps.primaryView, ...ssh.machineViews()] },
+      {
+        list: () => {
+          const primaryResources = machineResources.latestPrimary();
+          const primaryView =
+            primaryResources === undefined
+              ? deps.primaryView
+              : { ...deps.primaryView, resources: primaryResources };
+          return [primaryView, ...ssh.machineViews()];
+        },
+      },
       { eager: true },
     ),
     publish(
@@ -1316,6 +1337,14 @@ export function registerProduct(deps: ProductDeps): Product {
       },
       { eager: true },
     ),
+  );
+  op(
+    wire,
+    "machines",
+    "resources",
+    async (args) =>
+      await machineResources.sampleMachine(args.string("machineId")),
+    { unordered: true },
   );
   op(wire, "collaboration", "list", (args) => ({
     requests: collaboration.requests
@@ -4118,6 +4147,7 @@ export function registerProduct(deps: ProductDeps): Product {
     plugins,
     memoryLog,
     dispose(): void {
+      machineResources.stop();
       disposeMemory();
       void plugins.stop();
       channels.dispose();
