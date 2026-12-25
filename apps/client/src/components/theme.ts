@@ -60,6 +60,14 @@ export const light = {
   chartOutput: "#d95d1e",
   chartCacheWrite: "#00917a",
   chartCacheRead: "#6a4ce2",
+  // Usage heatmap & matrix intensity ramp derived from chartInput over canvas, plus subtle rank fill.
+  heatEmpty: "#f0f0f1",
+  heatFuture: "#f8f8f9",
+  heat1: "#cfe2f8",
+  heat2: "#9dc4f1",
+  heat3: "#62a1e9",
+  heat4: "#257de0",
+  heatRank: "#d8e8f9",
 };
 
 /** Tone UI v1.3 Pure Architectural Neutral dark center over translucent smoked-glass chrome. */
@@ -100,6 +108,14 @@ const dark: typeof light = {
   chartOutput: "#e76624",
   chartCacheWrite: "#00a888",
   chartCacheRead: "#9887ef",
+  // Dark-surface heatmap & matrix intensity ramp derived from chartInput over dark canvas.
+  heatEmpty: "#1d1d1f",
+  heatFuture: "#121214",
+  heat1: "#142b44",
+  heat2: "#1e4978",
+  heat3: "#286ab2",
+  heat4: "#338ced",
+  heatRank: "#142941",
 };
 
 /** Optional built-in warm-neutral Tone Sand preset (retained from Tone UI v1.2). */
@@ -124,6 +140,13 @@ export const sandLight: typeof light = {
   overlay: "#1c1b1808",
   scrim: "#1c1b181e",
   sheetScrim: "#1c1b1829",
+  heatEmpty: "#efeee9",
+  heatFuture: "#f7f6f3",
+  heat1: "#cfe1f6",
+  heat2: "#9dc3ef",
+  heat3: "#62a0e8",
+  heat4: "#257de0",
+  heatRank: "#d7e7f7",
 };
 
 export const sandDark: typeof light = {
@@ -143,6 +166,13 @@ export const sandDark: typeof light = {
   buttonInk: "#141413",
   brand: "#f3f2ee",
   ring: "#8e8b82",
+  heatEmpty: "#262523",
+  heatFuture: "#1b1a18",
+  heat1: "#1c334a",
+  heat2: "#244f7b",
+  heat3: "#2b6db3",
+  heat4: "#338ced",
+  heatRank: "#1b3148",
 };
 
 export const Palette = context<() => typeof light>(() => light);

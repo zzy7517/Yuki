@@ -118,6 +118,7 @@ test("every palette reads, in both modes: its text, its four states and its bran
       reads("the text in an input", c.ink, c.input, 7);
       reads("the text on the page", c.ink, c.canvas, 7);
       reads("the text on the shell", c.ink, c.surface, 7);
+      reads("ranked bar label on heatRank", c.ink, c.heatRank, 7);
       for (const [name, ground] of [
         ["page", c.canvas],
         ["shell", c.surface],
