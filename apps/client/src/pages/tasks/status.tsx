@@ -1,6 +1,7 @@
 import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import { effect, Image, signal, View } from "nsh";
+import type { light } from "../../components/theme";
 import { Caption, colors, focusRing, Label, row } from "../../components";
 import { motion, passing } from "../../components/motion";
 import { icon, space, weight } from "../../components/tokens";
@@ -138,12 +139,13 @@ export function taskNeedsAttention(task: BoardTaskView): boolean {
 export function TaskGlyph(props: {
   status: BoardTaskStatus;
   size?: number;
+  tone?: keyof typeof light | undefined;
   testID?: string;
 }) {
   const c = colors();
-  const shape = (status: BoardTaskStatus) =>
+  const shape = (status: BoardTaskStatus, tone?: keyof typeof light) =>
     statusShapes[status]
-      .replaceAll("currentColor", c()[tones[status]])
+      .replaceAll("currentColor", c()[tone ?? tones[status]])
       .replaceAll("paper", c().canvas);
   // A status becoming another: the one leaving fades off the one arriving (`motion.check`), so
   // a circle turning into a check reads as one mark changing rather than two drawn over each
@@ -184,7 +186,7 @@ export function TaskGlyph(props: {
       }}
     >
       <ShapeImage
-        shape={shape(props.status)}
+        shape={shape(props.status, props.tone)}
         size={size()}
         testID={props.testID}
       />

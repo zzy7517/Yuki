@@ -16,6 +16,7 @@ import {
   effect,
   Image,
   reduceMotion,
+  signal,
   View,
 } from "nsh";
 import {
@@ -29,7 +30,7 @@ import {
   sizes,
 } from "../components";
 import { AgentFace } from "../components/agent-face";
-import { MenuFrame, touchScreen } from "../components/menu";
+import { canHover, MenuFrame, touchScreen } from "../components/menu";
 import { hoverFade, motion } from "../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
 import { LinearStatusIcon, StatusDot } from "../components/status-dot";
@@ -38,6 +39,7 @@ import {
   border,
   control,
   icon,
+  opacity,
   radius,
   space,
   weight,
@@ -503,6 +505,24 @@ function ProjectTask(props: {
   const tabs = () => taskTabs(host, props.task.id);
   const selected = () =>
     props.selectedTask === props.task.id && tabs().activeId() === MAIN_TAB_ID;
+  const hovered = signal(false);
+  const focused = signal(false);
+  // Quiet `later` tasks visually recede in the sidebar without folding or reordering,
+  // while restoring full contrast on hover, keyboard focus, active task context, or a live run.
+  const quietLater = () =>
+    props.task.status === "later" && !running(props.task);
+  const receded = () =>
+    quietLater() &&
+    props.selectedTask !== props.task.id &&
+    !(canHover && hovered()) &&
+    !focused();
+  const recededOpacity = () => (receded() ? opacity.muted : undefined);
+  const setHovered = (next: boolean) => {
+    if (next ? canHover && quietLater() : hovered()) hovered.set(next);
+  };
+  const setFocused = (next: boolean) => {
+    if (next ? quietLater() : focused()) focused.set(next);
+  };
   let target: ViewRef | undefined;
   let wasSelected = false;
   effect(() => {
@@ -593,6 +613,10 @@ function ProjectTask(props: {
             tabs().select(MAIN_TAB_ID);
             props.onPress();
           }}
+          onMouseEnter={() => setHovered(true)}
+          onMouseLeave={() => setHovered(false)}
+          onFocusIn={() => setFocused(true)}
+          onFocusOut={() => setFocused(false)}
           focusVisibleStyle={focusRing(c(), "inset")}
           hoverStyle={{
             backgroundColor: selected() ? c().selected : c().selectedSoft,
@@ -610,7 +634,15 @@ function ProjectTask(props: {
             backgroundColor: selected() ? c().selected : "transparent",
           }}
         >
-          <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
+          <View
+            testID={`task-status-${props.task.id}`}
+            style={{
+              width: icon.sm,
+              alignItems: "center",
+              flexShrink: 0,
+              opacity: recededOpacity(),
+            }}
+          >
             <If
               when={streaming()}
               else={
@@ -623,6 +655,7 @@ function ProjectTask(props: {
                     <TaskGlyph
                       status={props.task.status}
                       size={icon.sm}
+                      tone={receded() ? "faint" : undefined}
                       testID={`task-status-glyph-${props.task.id}`}
                     />
                   }
@@ -649,21 +682,33 @@ function ProjectTask(props: {
               <RuntimeMark
                 runtime={id()}
                 size={avatar.sm}
+                monochrome={receded()}
                 testID={`task-runtime-${props.task.id}-${id()}`}
               />
             )}
           </If>
-          <View style={{ flex: 1, minWidth: 0 }}>
+          <View
+            testID={`task-title-${props.task.id}`}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              opacity: recededOpacity(),
+            }}
+          >
             <Label
               variant="small"
-              tone={selected() ? "ink" : "mutedInk"}
+              tone={selected() ? "ink" : receded() ? "faint" : "mutedInk"}
               weight={selected() ? weight.medium : weight.regular}
               lines={1}
             >
               {props.layout ? title() : props.task.title}
             </Label>
             <If when={metadata()}>
-              <Label lines={1} variant="caption" tone="muted">
+              <Label
+                lines={1}
+                variant="caption"
+                tone={receded() ? "faint" : "muted"}
+              >
                 {metadata()}
               </Label>
             </If>
@@ -710,6 +755,19 @@ function ProjectTask(props: {
                 variant="caption"
                 tone={problem(props.task) ? "red" : "warning"}
               >
+                {state()}
+              </Label>
+            </View>
+          </If>
+          <If when={!props.layout && quietLater()}>
+            <View
+              testID={`task-later-${props.task.id}`}
+              style={{
+                flexShrink: 0,
+                opacity: recededOpacity(),
+              }}
+            >
+              <Label variant="caption" tone={receded() ? "faint" : "muted"}>
                 {state()}
               </Label>
             </View>
