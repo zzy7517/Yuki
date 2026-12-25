@@ -1,4 +1,3 @@
-import type { BoardTaskView, InboxItemView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { cleanup, computed, signal, View } from "nsh";
 import { colors, Label, row } from "../../components";
@@ -28,7 +27,6 @@ import {
   type LeaderTaskGroup,
   type LeaderTaskPartitions,
   linearKindOf,
-  partitionLeaderTasks,
 } from "./leader-tasks-model";
 
 const tooltipMaxWidth = 320;
@@ -85,9 +83,8 @@ function GroupSection(props: {
 }
 
 export function LeaderTasks(props: {
-  id: string;
   layout?: Layout;
-  partitions?: LeaderTaskPartitions;
+  partitions: LeaderTaskPartitions;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
@@ -98,18 +95,7 @@ export function LeaderTasks(props: {
 
   const busyTaskId = signal<string | undefined>(undefined);
 
-  const partitions = computed(
-    () =>
-      props.partitions ??
-      partitionLeaderTasks({
-        tasks: host.tasks(),
-        archived: host.list<BoardTaskView>("tasks", "archived"),
-        conversationId: props.id,
-        inboxItems: host.list<InboxItemView>("inbox", "items"),
-        pendingInteractions: host.pending(),
-      }),
-  );
-
+  const partitions = (): LeaderTaskPartitions => props.partitions;
   const projects = computed(
     () =>
       new Map([
@@ -169,6 +155,7 @@ export function LeaderTasks(props: {
             ),
         };
       case "review":
+        if (partitions().includesOtherStates) return undefined;
         return {
           label: uiText("leaderTaskActionReview"),
           danger: false,
@@ -246,7 +233,11 @@ export function LeaderTasks(props: {
       <If when={partitions().queued.length}>
         <GroupSection
           id="queued"
-          label={uiText("leaderTasksGroupQueued")}
+          label={uiText(
+            partitions().includesOtherStates
+              ? "needsProgress"
+              : "leaderTasksGroupQueued",
+          )}
           count={partitions().queued.length}
         >
           <Rows entries={partitions().queued} group="queued" />

@@ -253,3 +253,33 @@ test("a single host keeps per-worktree actions and hides shared cleanup controls
   await sent(app, "workspaces.runNow {}");
   app.dispose();
 });
+
+test("shows LayerFS mount slots, row mount badges, and safely unmounts finished mounts", async () => {
+  // Without LayerFS slots on any machine, no redundant slot group appears.
+  const plain = await openIt();
+  expect(plain.shows("id:workspaces-layerfs-slots")).toBe(false);
+  plain.dispose();
+
+  const app = await open(fixture, {
+    width: 1024,
+    height: 1600,
+    locale: "zh-CN",
+    platform: "web",
+    urlScheme: "yuki://fixture/slots",
+  });
+  await app.waitFor("id:workspaces-layerfs-slots");
+  expect(shows(app, "LayerFS 挂载：16 / 16")).toBe(true);
+  expect(shows(app, "LayerFS 已挂载 · 已结束")).toBe(true);
+  expect(shows(app, "LayerFS 已挂载 · 运行中")).toBe(true);
+  expect(shows(app, "LayerFS 已挂载 · 空闲")).toBe(true);
+  await app.press("label:卸载 This computer 上已完成的 LayerFS 挂载");
+  await sent(app, 'workspaces.unmountFinished {"machineId":"local"}');
+  await showsSoon(app, "LayerFS 挂载：2 / 16");
+  expect(
+    shows(
+      app,
+      "已卸载 1 个已完成挂载，快照与改动已保留 · 跳过 1 个占用中 · 跳过 1 个运行中",
+    ),
+  ).toBe(true);
+  app.dispose();
+});

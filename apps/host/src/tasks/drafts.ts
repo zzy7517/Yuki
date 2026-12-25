@@ -149,6 +149,19 @@ export class TaskDrafts {
     return typeof taskId === "string" ? { row, taskId } : undefined;
   }
 
+  /** Read the same live proposal as confirmation. An old Inbox row cannot revive a discarded draft. */
+  pending(
+    conversationId: string,
+    messageId: string,
+  ): { row: MessageView; data: TaskDraftData } | undefined {
+    try {
+      return this.require(conversationId, messageId);
+    } catch (error) {
+      if (error instanceof Refusal) return undefined;
+      throw error;
+    }
+  }
+
   /**
    * The draft a call names. A row that is a task's card was confirmed before (and says so), one
    * that was discarded says that, and a row that is neither is not a draft at all: each is refused

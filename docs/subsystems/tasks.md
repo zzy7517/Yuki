@@ -71,7 +71,7 @@ Leader 或创建者可在 `draft_task`、`create_subtask` 或新建任务时开�
 
 [执行者解析](../../apps/host/src/tasks/worker-runtime.ts)支持同机具名智能体和显式运行时、模型、思考等级。也可选择[已配置的难度档位](#按难度派单)。只给 `bug_review: { enabled: true }` 时，主任务按档位派单就沿用该档，否则沿用主任务的运行配置。同机同档可用候选中优先选择不同运行时，再选不同模型，最后允许原模型。草稿保留抽取结果，确认时沿用该选择。
 
-[附属记录](../../apps/host/src/migrations/0066-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
+[附属记录](../../apps/host/src/migrations/0067-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
 
 - [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均转入主任务待验收，保留结论或告警。
 - 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到主任务转入待验收或修复请求入队，两者与评审状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。
@@ -100,6 +100,7 @@ Leader 或创建者可在 `draft_task`、`create_subtask` 或新建任务时开�
 - [按机器安装和停用](../layerfs-install.md)由 [manageLayer](../../packages/reposcan/src/layerfs/install.ts) 处理。主机或远端程序在自己的任务盘上试挂载和保存，成功才写入 `worktrees/.layerfs/settings.json`。设置页的停用只改变后续新建，已有任务仍可用原引擎保存、重开和清理。macOS 可以在验证后启用。安装包不随 Git 仓库传播。已有完整程序或管理员禁用时不读取安装包。主机按执行机平台选择[管理员或随版本固定的包](../layerfs-release.md)，安装前复检，已启用时直接返回。
 - 设置页的[磁盘统计](../../packages/reposcan/src/layerfs/storage.ts)只读本机或远端执行机的任务根目录。工作区扫描保留原有目录大小（Linux 用 `du -sb`，包含共享文件），另按任务记录、规范路径、项目和分支匹配 LayerFS 2 的 Linux host 写入层。每次扫描在执行机上读一次登记表，无法确认归属时显示占用未知。自动清理不读取这些统计，清理判断也不使用它们。
 - Beta 页 LayerFS 详情按机器汇总所有项目的共享库和当前 daemon 的数字写入层数据库，按文件系统已分配的块统计，包含 SQLite 日志与共享内存文件。模板、工具和独立依赖缓存不计入。数据库可能有空闲页，文件系统也可能共享物理块，不能据此预测删除可释放的空间。缺少写入层统计时仅展示共享库，缺少共享库统计时隐藏汇总。验证见 [layerfs-storage.test.ts](../../packages/reposcan/test/layerfs-storage.test.ts)。
+- 挂载槽位探测、上限调整与安全卸载由 [slots.ts](../../packages/reposcan/src/layerfs/slots.ts) 和 [unmountLayer](../../packages/reposcan/src/layerfs/workspace.ts) 提供，本机与 SSH 远端共用同一实现。`worktreeInventory` 附带当前机器的 `layerSlots`（`mountedCount` / `maxWorkspaces` / `daemonRunning`）与按路径标记的 `layerMounted`（未启用且无活跃挂载时不附加冗余字段），由 [WorkspaceCleanup](../../apps/host/src/tasks/cleanup.ts) 经 `workspaces` 状态推送至「设置 → 工作区」；`layerGuide` 同步在 `checks.slots` 下发槽位信息供「设置 → Beta」展示。`workspaces.unmountFinished` 仅对无活跃运行的已结束（`done` / `cancelled` 或已归档）任务执行 `workspace commit` 后再 `workspace unmount`（绝不传 `--discard` 或 `--force`，也不删除 `.layerfs/<task>.json` 或分支快照），遇 `Busy` 或运行中任务安全跳过并回报计数。`layerfs.setLimit`（[setLayerLimit](../../apps/host/src/tasks/layerfs.ts)）校验整数 `1–256` 后调用 `layerfs machine update <linux-host|macos-host> --workspaces <K> --detail --json`；`layerfs 2.0.0` 在 `host` 守护进程存活时返回 `InUse`（即使已卸载完仍需等待守护进程空闲退出），不强杀守护进程，按 `reason: "inUse"` 如实回传并提示先卸载挂载待其空闲退出后保存，新上限在下次守护进程启动时生效。验证见 [layerfs-slots.test.ts](../../packages/reposcan/test/layerfs-slots.test.ts)、[cleanup-run.test.ts](../../apps/host/test/cleanup-run.test.ts) 与 [layerfs.test.ts](../../apps/host/test/layerfs.test.ts)。
 - [prepareLayer](../../packages/reposcan/src/layerfs/workspace.ts) 在执行机的 `worktrees/.layerfs/` 保管任务记录和私有 Store。常规任务按目录、Git 对象格式及当前锁文件依赖缓存指纹（含 `DEPS_CACHE_VERSION` 版本号）复用同一基础快照，升级依赖缓存布局版本后自动失效旧版基础快照，不再把 Git 提交或全量远端跟踪引用编入快照键；命中已有基础快照时仅在挂载目录内增量 `git fetch --quiet --prune` 并检出目标提交与远端引用（从上游任务或丢弃脏改动重建的独立快照仍按提交单独建立）。从本地 Git 对象检出跟踪文件，仅复用已完成的锁文件依赖缓存。冷安装仍在任务目录中进行。主目录的脏文件、忽略文件和 Git 配置不会整目录导入。任一远端 URL 含内嵌凭据都会被拒绝，非 `origin` 远端引用一并同步；清理与本机/远端 `DepsTidy` 会按上限自动回收未引用的基础快照项目与失效记录。
 - 在 LayerFS 工作空间内启动的本机与远端会话通过 [`layerfsSessionEnv`](../../packages/reposcan/src/layerfs/workspace.ts) 在用户未显式配置 `pnpm_config_verify_deps_before_run` 时默认注入 `pnpm_config_verify_deps_before_run=warn`（不覆盖用户自定义值；运行时拒绝 `env` 选项时干净回退），避免 `pnpm@12+` 隐式运行 `verifyDepsBeforeRun` 并在 FUSE 上并发删除 `node_modules/.pnpm` 触发上游 EIO 锁死。
 - 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。首次新建任务时与普通 Git worktree 共用基准分支上游快进解析（仍不修改项目本地 HEAD）。
@@ -133,6 +134,8 @@ Leader 或创建者可在 `draft_task`、`create_subtask` 或新建任务时开�
 主机核对原执行者后，在同一事务里更换任务指派和执行聊天成员。切换本身不启动任务。重试最后一条失败回复时，调度器把原请求交给新执行者，沿用任务工作目录。后续消息在新执行者自己的会话里处理，换人后的首次续聊通过 [聊天交接](../../apps/host/src/conversations/handoff.ts) 附上有限的历史。旧消息保留原作者，项目的运行配置和智能体设置不变。
 
 ## 全局任务总览
+
+全局 Leader 聊天右栏的「任务」页签与[待我处理](../task-reports.md#全局-leader-右栏的待我处理)并列。后者按来源请求或交付事件展示，允许同一任务同时有多条待处理事项。下文的任务分组只用于任务进度和总览。
 
 [任务页](../../apps/client/src/pages/tasks/tasks.tsx)沿用 `tasks.list` 和 `tasks.archived`，按项目、执行者、父任务限定范围；全局任务页只保留「总览」与「列表」（以及已归档视图），单项目页直接展示「列表」，不再提供看板与计划视图。[overviewOf](../../apps/client/src/pages/tasks/overview-model.ts) 按任务 ID 去重，未归档记录优先。默认列出未归档任务，包括已取消项。输入搜索词时也检索范围内的归档记录。各视图共用 `taskMatcher`，空格分隔的词需全部命中，单独的 `#数字` 只匹配任务本身的编号。
 

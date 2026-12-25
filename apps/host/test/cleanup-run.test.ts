@@ -378,4 +378,224 @@ describe("the rules at work against a machine", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reports per-machine LayerFS slots and safely unmounts only finished non-running mounts", async () => {
+    const finishedPath = "/worktrees/p1/task-1";
+    const runningPath = "/worktrees/p1/task-2";
+    const activePath = "/worktrees/p1/task-3";
+    const busyPath = "/worktrees/p1/task-4";
+    const plainPath = "/worktrees/p1/task-5";
+
+    const mounted = new Set<string>([
+      finishedPath,
+      runningPath,
+      activePath,
+      busyPath,
+    ]);
+    const unmountedCalls: string[] = [];
+
+    const tasks: TaskRecord[] = [
+      doneTask({
+        id: "t1",
+        number: 1,
+        title: "Finished clean",
+        status: "done",
+        workspaces: [
+          { directoryId: "p1", path: finishedPath, branch: "yuki/task-1" },
+        ],
+      }),
+      doneTask({
+        id: "t2",
+        number: 2,
+        title: "Running finished edge",
+        status: "done",
+        workspaces: [
+          { directoryId: "p1", path: runningPath, branch: "yuki/task-2" },
+        ],
+      }),
+      doneTask({
+        id: "t3",
+        number: 3,
+        title: "Active in progress",
+        status: "in_progress",
+        workspaces: [
+          { directoryId: "p1", path: activePath, branch: "yuki/task-3" },
+        ],
+      }),
+      doneTask({
+        id: "t4",
+        number: 4,
+        title: "Cancelled busy",
+        status: "cancelled",
+        workspaces: [
+          { directoryId: "p1", path: busyPath, branch: "yuki/task-4" },
+        ],
+      }),
+      doneTask({
+        id: "t5",
+        number: 5,
+        title: "Plain Git worktree",
+        status: "done",
+        workspaces: [
+          { directoryId: "p1", path: plainPath, branch: "yuki/task-5" },
+        ],
+      }),
+    ];
+
+    const hostMachine = machine("dev", async () => clean);
+    hostMachine.leftovers = async (claimed) => ({
+      leftovers: [],
+      layerSlots: {
+        mountedCount: mounted.size,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      },
+      layerMounted: Object.fromEntries(
+        claimed.filter((p) => mounted.has(p)).map((p) => [p, true]),
+      ),
+    });
+    hostMachine.unmountLayer = async (path) => {
+      unmountedCalls.push(path);
+      if (path === busyPath) {
+        return { outcome: "skipped", reason: "busy" };
+      }
+      mounted.delete(path);
+      return { outcome: "unmounted" };
+    };
+    // A second machine without LayerFS must not appear in report.layerfsMachines.
+    const plainMachine = machine("mac", async () => clean);
+
+    const asked: string[] = [];
+    const cleanup = new WorkspaceCleanup({
+      machines: () => [hostMachine, plainMachine],
+      tasks: () => tasks,
+      projects: () =>
+        [
+          {
+            id: "p1",
+            machineId: "dev",
+            name: "p1",
+            kind: "project",
+            archived: false,
+            description: "",
+            directories: [
+              {
+                id: "p1",
+                machineId: "dev",
+                path: "/repo/p1",
+                git: true,
+                position: 0,
+                createdAt: 0,
+                updatedAt: 0,
+              },
+            ],
+            primary: {
+              id: "p1",
+              machineId: "dev",
+              path: "/repo/p1",
+              git: true,
+              position: 0,
+              createdAt: 0,
+              updatedAt: 0,
+            },
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ] as never,
+      running: (taskId) => taskId === "t2",
+      settled: (taskId) => void asked.push(`settled ${taskId}`),
+      hasChildren: () => false,
+      letGo: (taskId) => void asked.push(`letGo ${taskId}`),
+      clearWorktree: (taskId, directoryId) =>
+        void asked.push(`clearWorktree ${taskId} ${directoryId}`),
+      settings: { get: () => null, set: () => {} },
+      store: {
+        all: () => [],
+        run: () => ({ changes: 0 }),
+      } as unknown as ConstructorParameters<
+        typeof WorkspaceCleanup
+      >[0]["store"],
+      localRoot: "/worktrees",
+      now: () => NOW,
+    });
+
+    await cleanup.scan();
+    expect(cleanup.report().layerfsMachines).toEqual([
+      {
+        machineId: "dev",
+        machineName: "dev",
+        mountedCount: 4,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      },
+    ]);
+    const listBefore = cleanup.list();
+    expect(listBefore.find((v) => v.taskId === "t1")?.layerfsMounted).toBe(
+      true,
+    );
+    expect(listBefore.find((v) => v.taskId === "t2")?.running).toBe(true);
+    expect(listBefore.find((v) => v.taskId === "t5")?.layerfsMounted).toBe(
+      undefined,
+    );
+
+    const res = await cleanup.unmountFinished("dev");
+    expect(res.counts).toEqual({
+      unmounted: 1,
+      skippedRunning: 1,
+      skippedBusy: 1,
+      skippedOther: 0,
+      failed: 0,
+    });
+    // Never unmounts running (t2), active in_progress (t3), or plain git worktree (t5).
+    expect(unmountedCalls).toEqual([finishedPath, busyPath]);
+    expect(asked).toEqual([
+      "clearWorktree t1 p1",
+      "letGo t1",
+      "settled t1",
+      "settled t4",
+    ]);
+    // Slot count refreshed from 4 -> 3 after unmounting t1.
+    expect(cleanup.report().layerfsMachines).toEqual([
+      {
+        machineId: "dev",
+        machineName: "dev",
+        mountedCount: 3,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      },
+    ]);
+    // Manually removing a mounted LayerFS worktree refreshes report().layerfsMachines immediately.
+    hostMachine.take = async (input) => {
+      mounted.delete(input.path);
+      return { result: "removed", branch: "none" };
+    };
+    const removed = await cleanup.remove(["task:t4:p1"]);
+    expect(removed.rows).toEqual([
+      { key: "task:t4:p1", outcome: "removed", branch: "none" },
+    ]);
+    expect(cleanup.report().layerfsMachines).toEqual([
+      {
+        machineId: "dev",
+        machineName: "dev",
+        mountedCount: 2,
+        maxWorkspaces: 16,
+        daemonRunning: true,
+      },
+    ]);
+    // updateLayerSlots updates report immediately.
+    cleanup.updateLayerSlots("dev", {
+      mountedCount: 0,
+      maxWorkspaces: 64,
+      daemonRunning: false,
+    });
+    expect(cleanup.report().layerfsMachines).toEqual([
+      {
+        machineId: "dev",
+        machineName: "dev",
+        mountedCount: 0,
+        maxWorkspaces: 64,
+        daemonRunning: false,
+      },
+    ]);
+  });
 });

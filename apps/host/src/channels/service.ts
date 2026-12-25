@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   MAX_ATTACHMENT_BYTES,
   type ChannelPlatform,
+  type PairRequest,
   type ChannelView,
 } from "@yuki/client-contracts";
 import { filesOfRow } from "../conversations/briefing";
@@ -187,7 +188,10 @@ export class ChannelService {
     return this.#view(channel);
   }
 
-  confirmPair(id: string, code: string, senderId: string): ChannelView {
+  resolvePair(
+    { channelId: id, code, senderId }: PairRequest,
+    decision: "allow" | "deny",
+  ): ChannelView {
     const channel = this.#require(id);
     const pair = this.#pairings.get(id);
     if (
@@ -204,10 +208,11 @@ export class ChannelService {
         "expired",
         "Start pairing again and send the new code.",
       );
+    if (decision === "allow")
+      this.#store.update(id, {
+        allowedSenders: sendersOf([...channel.allowedSenders, senderId]),
+      });
     this.#forget(id);
-    this.#store.update(id, {
-      allowedSenders: sendersOf([...channel.allowedSenders, senderId]),
-    });
     this.#changed();
     return this.#view(this.#require(id));
   }

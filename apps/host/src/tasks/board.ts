@@ -1064,6 +1064,22 @@ export class TaskBoard {
     });
   }
 
+  /** Record the feedback and leave review atomically, then use ordinary task input delivery. */
+  async returnForChanges(
+    id: string,
+    feedback: string,
+    actor: TaskActor,
+  ): Promise<void> {
+    const message = this.#write(() => {
+      const row = this.recordMessage(id, actor, () =>
+        this.#deps.chats.append(id, feedback, actor, "steer"),
+      );
+      this.update(id, { status: "in_progress" }, actor);
+      return row;
+    });
+    await this.#runs?.receive(id, message, true);
+  }
+
   /** Client sends, progress notes and answers all live on the conversation timeline.
    * The board retains an ordered reference for inbox, archive and get_task. */
   async postMessage(

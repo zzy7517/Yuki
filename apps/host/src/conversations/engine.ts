@@ -449,6 +449,7 @@ export class Engine {
   readonly #overview: EngineDeps["overview"];
   readonly #reports: EngineDeps["reports"];
   readonly #pluginSlashNames: EngineDeps["pluginSlashNames"];
+  readonly #answeringAsks = new Set<string>();
   /** A direct chat's runtime question, by the reply that was running when it was asked. */
   readonly #asks = new Map<
     string,
@@ -3078,6 +3079,7 @@ export class Engine {
         ask,
         createdAt,
         revision,
+        this.#conversations.get(conversationId)?.taskId,
       ),
     });
     this.#changed([conversationId]);
@@ -3105,10 +3107,20 @@ export class Engine {
         ? undefined
         : this.#running.get(laneKey(row.conversationId, row.agentId))
             ?.sessionId;
-    const outcome =
-      sessionId === undefined
-        ? null
-        : await this.#sessions.answerQuestion(sessionId, requestId, answer);
+    // A fresh snapshot of the same native request can replace held during the await.
+    if (this.#answeringAsks.has(held.view.id)) {
+      return false;
+    }
+    this.#answeringAsks.add(held.view.id);
+    let outcome = null;
+    try {
+      outcome =
+        sessionId === undefined
+          ? null
+          : await this.#sessions.answerQuestion(sessionId, requestId, answer);
+    } finally {
+      this.#answeringAsks.delete(held.view.id);
+    }
     if (outcome === null)
       throw new Refusal("unavailable", "the session cannot take an answer now");
     if (outcome.kind === "rejected") {
@@ -3992,10 +4004,13 @@ function askView(
   ask: ChatAsk,
   createdAt: number,
   revision: number,
+  taskId?: string,
 ): InteractionView {
   const only = ask.questions.length === 1 ? ask.questions[0] : undefined;
   return {
-    id: `ask:${messageId}`,
+    id: `ask:${messageId}:${ask.requestId}`,
+    ask,
+    ...(taskId ? { taskId } : {}),
     sessionId,
     questionId: ask.requestId,
     agentId,

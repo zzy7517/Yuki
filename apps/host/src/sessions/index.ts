@@ -723,6 +723,11 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
   request?: string;
 }
 
+interface ProjectSessionSettings {
+  rust: ProjectRustResolution;
+  style: string;
+}
+
 interface LiveStart {
   nativeWorkPrefix?: Taken["nativeWorkPrefix"];
   replayFromSeq?: number | undefined;
@@ -731,6 +736,7 @@ interface LiveStart {
   resumed: boolean;
   leader?: boolean;
   instructed: boolean;
+  fallbackStyle?: string;
   tools?: SessionTools | undefined;
   /** The machine's record the transcript stood at, for a session of an SSH machine taken up again. */
   skipBefore?: number | undefined;
@@ -823,6 +829,8 @@ export class Live {
   readonly #idleMs: number;
   /** The agent's instructions were given to the runtime as a system prompt when it opened. */
   readonly instructed: boolean;
+  /** Sent with the first accepted ordinary prompt if the runtime refused system instructions. */
+  fallbackStyle: string;
   readonly #warn: (message: string) => void;
   readonly #onCommit: (
     live: Live,
@@ -964,6 +972,7 @@ export class Live {
     this.resumed = options.resumed;
     this.leader = options.leader === true;
     this.instructed = options.instructed;
+    this.fallbackStyle = options.fallbackStyle ?? "";
     this.#skipBefore = options.skipBefore ?? null;
     this.#remoteSeq = options.skipBefore ?? null;
     this.#beforeOpen = options.skipBefore ?? null;
@@ -2221,8 +2230,8 @@ export class Sessions {
         },
       ) => Promise<TaskToolServer | undefined>)
     | undefined;
-  readonly #rustAcceleration:
-    | ((record: SessionRecord) => Promise<ProjectRustResolution>)
+  readonly #projectSettings:
+    | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
     | undefined;
   readonly #rustActivations = new Map<string, RustSessionActivation>();
 
@@ -2266,9 +2275,9 @@ export class Sessions {
             },
           ) => Promise<TaskToolServer | undefined>)
         | undefined;
-      /** Resolve optional per-session Rust build acceleration (huacnlee/cargo) for `record`. */
-      rustAcceleration?:
-        | ((record: SessionRecord) => Promise<ProjectRustResolution>)
+      /** Resolve project settings once for both local and SSH sessions. */
+      projectSettings?:
+        | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
         | undefined;
     },
   ) {
@@ -2285,7 +2294,7 @@ export class Sessions {
     this.#onUsage = options.onUsage;
     this.#conversationTools = options.conversationTools;
     this.#browserTools = options.browserTools;
-    this.#rustAcceleration = options.rustAcceleration;
+    this.#projectSettings = options.projectSettings;
   }
 
   /** Actual Rust acceleration status observed for `sessionId` when it last opened. */
@@ -2296,11 +2305,13 @@ export class Sessions {
     );
   }
 
-  async #resolveRust(record: SessionRecord): Promise<ProjectRustResolution> {
-    if (record.purpose === "naming" || this.#rustAcceleration === undefined) {
-      return { desired: false, signature: "off" };
+  async #resolveProjectSettings(
+    record: SessionRecord,
+  ): Promise<ProjectSessionSettings> {
+    if (record.purpose === "naming" || this.#projectSettings === undefined) {
+      return { rust: { desired: false, signature: "off" }, style: "" };
     }
-    return await this.#rustAcceleration(record);
+    return await this.#projectSettings(record);
   }
 
   // Bound by the product once the conversation store is ready. Shared
@@ -3051,7 +3062,8 @@ export class Sessions {
       throw new Unavailable("The agent runtime changed. Choose another model.");
     const changedModel = (record.modelOverride ?? null) !== override;
     const leader = this.isLeader(record) || turn?.restrictFork === true;
-    const rust = await this.#resolveRust(record);
+    const settings = await this.#resolveProjectSettings(record);
+    const { rust } = settings;
     const open = this.#live.get(record.id);
     if (open !== undefined) {
       // The same conversation to the runtime, in other directories or under a changed Rust
@@ -3105,7 +3117,7 @@ export class Sessions {
       turn?.hostQuestions === true,
       turn?.onAsk,
       turn?.additionalDirectories ?? [],
-      rust,
+      settings,
       turn,
     ).finally(() => this.#opening.delete(record.id));
     this.#opening.set(record.id, started);
@@ -3209,11 +3221,19 @@ export class Sessions {
         const words =
           hooks.verbatim === true || first.instructed || first.resumed
             ? prompt
-            : withInstructions(prompt, agent);
+            : withInstructions(
+                prompt,
+                sessionInstructions(agent, first.fallbackStyle),
+              );
         return {
           ...(await first.prompt(
             words,
-            hooks.onStart,
+            first.fallbackStyle && !hooks.verbatim
+              ? (start) => {
+                  first.fallbackStyle = "";
+                  hooks.onStart?.(start);
+                }
+              : hooks.onStart,
             prepared.images,
             hooks.origin,
             hooks.taskRunId ?? null,
@@ -4454,7 +4474,7 @@ export class Sessions {
     hostQuestions: boolean,
     onAsk: ((ask: ChatAsk | null) => void) | undefined,
     directories: readonly string[],
-    rust: ProjectRustResolution,
+    settings: ProjectSessionSettings,
     request?: TurnOpen,
   ): Promise<Live> {
     // A process being let go still holds the conversation: the next one waits for it to be gone.
@@ -4601,6 +4621,7 @@ export class Sessions {
       }
     }
     this.#keepLaunchModel(first, agent.model);
+    const { rust, style } = settings;
     const options = this.#options(
       runtime,
       installation,
@@ -4613,7 +4634,7 @@ export class Sessions {
       leader,
       hostQuestions,
       directories,
-      rust,
+      settings,
       request,
     );
     let record = first;
@@ -4651,7 +4672,7 @@ export class Sessions {
           leader,
           hostQuestions,
           directories,
-          rust,
+          settings,
         );
         started = await this.#startSession(
           runtime,
@@ -4683,6 +4704,8 @@ export class Sessions {
       resumed: record.nativeId !== null,
       leader,
       instructed: started.instructed,
+      fallbackStyle:
+        started.instructed || record.nativeId !== null ? "" : style,
       tools,
       images: sessionImages(session, options.images),
       directories,
@@ -4746,7 +4769,7 @@ export class Sessions {
     leader: boolean,
     hostQuestions: boolean,
     directories: readonly string[],
-    rust: ProjectRustResolution,
+    { rust, style }: ProjectSessionSettings,
     request?: TurnOpen,
   ): {
     build: (kept: Kept) => SessionOptions;
@@ -4767,7 +4790,7 @@ export class Sessions {
       );
     // A naming turn asks for a title verbatim: the agent's own chat instructions must not steer it.
     const instructions =
-      record.purpose === "naming" ? "" : agent.instructions.trim();
+      record.purpose === "naming" ? "" : sessionInstructions(agent, style);
     // A runtime that declares a continued session keeps the instructions it was opened with is
     // not told them again: some refuse the repeat, and what is saved stays in effect.
     const keeps =
@@ -5912,12 +5935,14 @@ function inputExtras(
   };
 }
 
+function sessionInstructions(agent: AgentSnapshot, style: string): string {
+  return [agent.instructions.trim(), style].filter(Boolean).join("\n\n");
+}
+
 /**
- * The agent's standing instructions, for a runtime that takes no system prompt: said once, at the
- * start of the conversation, where the runtime's own history keeps them.
+ * Give standing instructions inline when the runtime takes no system prompt.
  */
-function withInstructions(text: string, agent: AgentSnapshot): string {
-  const instructions = agent.instructions.trim();
+function withInstructions(text: string, instructions: string): string {
   return instructions === ""
     ? text
     : `[instructions: hold for this whole conversation]\n${instructions}\n[/instructions]\n\n${text}`;

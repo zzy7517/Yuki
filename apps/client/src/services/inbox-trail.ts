@@ -14,6 +14,34 @@ export const rowFocus = signal<{
   messageId: string;
 } | null>(null);
 
+/** A report belongs to a task but opens its own message. It is never a second task row. */
+export function inboxTaskId(item: InboxItemView): string | null {
+  return item.report ? null : item.taskId;
+}
+
+/** The sidebar, Inbox page and notifications follow the same source. */
+export function openInboxRow(
+  item: InboxItemView,
+  rows: readonly InboxItemView[],
+  onTask?: (id: string) => void,
+  onConversation?: (id: string) => void,
+): boolean {
+  const { kind, conversationId, messageId } = item;
+  if (
+    conversationId &&
+    (kind === "draft" || kind === "schedule" || item.report)
+  ) {
+    if (messageId) rowFocus.set({ conversationId, messageId });
+    onConversation?.(conversationId);
+    return true;
+  }
+  const taskId = inboxTaskId(item);
+  if (!taskId || !onTask) return false;
+  const ids = rows.map(inboxTaskId).filter((id): id is string => id !== null);
+  openFromInbox(ids, taskId, onTask);
+  return true;
+}
+
 const HOUR = 60 * 60 * 1000;
 
 /** Client quiet-hours rule: a day-long snooze landing between 22:00 and 06:00

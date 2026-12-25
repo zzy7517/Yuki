@@ -70,6 +70,8 @@ import type {
   WorkspacesRunNowResult,
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
+  WorkspacesUnmountFinishedInput,
+  WorkspacesUnmountFinishedResult,
 } from "./workspaces";
 
 /**
@@ -111,7 +113,15 @@ export const OPERATION_ACTIONS = {
     "kvList",
   ],
   attachments: ["readChunk"],
-  channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
+  channels: [
+    "pair",
+    "confirmPair",
+    "rejectPair",
+    "add",
+    "update",
+    "remove",
+    "setEnabled",
+  ],
   conversations: [
     "create",
     "openProjectChat",
@@ -159,6 +169,7 @@ export const OPERATION_ACTIONS = {
     "attachment",
   ],
   inbox: [
+    "review",
     "answer",
     "markRead",
     "archive",
@@ -224,6 +235,7 @@ export const OPERATION_ACTIONS = {
     "guide",
     "install",
     "disable",
+    "setLimit",
     "installTask",
     "installChat",
   ],
@@ -354,7 +366,7 @@ export const OPERATION_ACTIONS = {
   /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
   upgrade: ["status", "check", "start", "cancel"],
   usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
-  workspaces: ["scan", "setSettings", "runNow", "remove"],
+  workspaces: ["scan", "setSettings", "runNow", "remove", "unmountFinished"],
 } as const;
 
 export type OperationActions = typeof OPERATION_ACTIONS;
@@ -427,6 +439,7 @@ export interface OperationResults extends UnknownResults {
   projects: ProjectResults;
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
+    setLimit: LayerUpdateLimitResult;
     installTask: LayerTaskResult;
     installChat: LayerChatResult;
   };
@@ -479,6 +492,7 @@ export interface OperationResults extends UnknownResults {
     setSettings: WorkspacesSetSettingsResult;
     runNow: WorkspacesRunNowResult;
     remove: WorkspacesRemoveResult;
+    unmountFinished: WorkspacesUnmountFinishedResult;
   };
 }
 
@@ -521,6 +535,10 @@ export interface OperationArgs extends UnknownArgs {
   plugins: HostPluginsArgs;
   projects: ProjectArgs;
   layerfs: Record<LayerAction | "guide", { machineId: string }> & {
+    setLimit: {
+      machineId: string;
+      maxWorkspaces: number;
+    };
     installTask: {
       machineId: string;
       projectId?: string;
@@ -705,6 +723,10 @@ export interface TaskArgs {
 
 /** What the `inbox` calls read. `ids` are `InteractionView.id`s. */
 export interface InboxArgs {
+  review: { taskId: string; id: string } & (
+    | { decision: "accept"; feedback?: never }
+    | { decision: "return"; feedback: string }
+  );
   answer: { id: string; response: InboxResponse };
   /** `unread` also takes back a row its session already read. */
   markRead: { ids: string[]; unread?: boolean };
@@ -844,6 +866,7 @@ export interface WorkspaceArgs {
     discardIgnoredFiles?: boolean;
     deleteBranches?: boolean;
   };
+  unmountFinished: WorkspacesUnmountFinishedInput;
 }
 
 /* ------------------------------------------------------------------ places */
@@ -885,9 +908,16 @@ export interface PlaceArgs {
 /* ------------------------------------------------------------------ channels */
 
 /** What a channel call reads: one platform's way into a chat. */
+export interface PairRequest {
+  channelId: string;
+  code: string;
+  senderId: string;
+}
+
 export interface ChannelArgs {
   pair: { channelId: string };
-  confirmPair: { channelId: string; code: string; senderId: string };
+  rejectPair: PairRequest;
+  confirmPair: PairRequest;
   add: {
     platform: string;
     name: string;
@@ -1147,6 +1177,38 @@ export interface LayerChecks {
   device?: boolean;
   helper?: "ready" | "permissions" | "missing";
 }
+/** Supported per-daemon workspace mount capacity bounds for LayerFS v2. */
+export const LAYERFS_MIN_WORKSPACES = 1;
+export const LAYERFS_MAX_WORKSPACES = 256;
+export const LAYERFS_DEFAULT_WORKSPACES = 16;
+
+/** Live host-sandbox LayerFS mount slot usage and limit on one machine. */
+export interface LayerMountSlots {
+  mountedCount: number;
+  maxWorkspaces: number;
+  daemonRunning: boolean;
+}
+
+/** Result of updating a machine's LayerFS max workspaces limit. */
+export type LayerUpdateLimitResult =
+  | {
+      ok: true;
+      maxWorkspaces: number;
+      slots?: LayerMountSlots;
+    }
+  | {
+      ok: false;
+      reason:
+        | "invalid"
+        | "inUse"
+        | "unavailable"
+        | "offline"
+        | "upgrade"
+        | "failed";
+      detail?: string;
+      slots?: LayerMountSlots;
+    };
+
 /** Allocated SQLite file blocks on one machine, across all its projects. */
 export interface LayerStorage {
   sharedBytes: number;
@@ -1154,7 +1216,11 @@ export interface LayerStorage {
 }
 export interface LayerGuide {
   status: LayerStatus;
-  checks?: LayerChecks & { installed: boolean; storage?: LayerStorage };
+  checks?: LayerChecks & {
+    installed: boolean;
+    storage?: LayerStorage;
+    slots?: LayerMountSlots;
+  };
   installDir?: string;
   buildDir?: string;
 }

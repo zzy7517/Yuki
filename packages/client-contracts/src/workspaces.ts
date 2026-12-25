@@ -103,6 +103,15 @@ export interface WorkspaceFactsView {
   layerfsOverlayBytes?: number | null;
 }
 
+/** Per-machine LayerFS host-sandbox mount slot usage shown on Settings → Workspaces. */
+export interface WorkspaceMachineLayerSlots {
+  machineId: string;
+  machineName: string;
+  mountedCount: number;
+  maxWorkspaces: number;
+  daemonRunning: boolean;
+}
+
 /** One worktree, as the page reads it. */
 export interface WorkspaceView {
   /** `task:<task id>:<directory id>`, or `leftover:<machine id>:<path>`. */
@@ -113,6 +122,10 @@ export interface WorkspaceView {
   title: string | null;
   status: BoardTaskStatus | null;
   archived: boolean;
+  /** True while a run is actively working in this task. */
+  running?: boolean;
+  /** True when this workspace currently occupies a LayerFS host-sandbox mount slot. */
+  layerfsMounted?: boolean;
   projectId: string | null;
   directoryId?: string;
   projectName: string | null;
@@ -209,6 +222,8 @@ export interface WorkspaceSections {
     runs: WorkspaceCleanupRun[];
     /** How far the scan the page asked for has got. */
     scan: { going: boolean; done: number; total: number; at: number | null };
+    /** Live LayerFS host-sandbox mount slot counts per online machine using LayerFS. */
+    layerfsMachines?: WorkspaceMachineLayerSlots[];
   };
 }
 
@@ -249,3 +264,37 @@ export interface WorkspacesSetSettingsResult {
 
 /** `workspaces.runNow`: the run it just did. */
 export type WorkspacesRunNowResult = WorkspaceCleanupRun;
+
+/** `workspaces.unmountFinished`: safely checkpoint and unmount finished tasks' LayerFS mounts. */
+export interface WorkspacesUnmountFinishedInput {
+  /** Scope to one machine; omit to safely unmount across all online machines. */
+  machineId?: string;
+}
+
+export type WorkspacesUnmountSkipReason =
+  | "running"
+  | "busy"
+  | "not-mounted"
+  | "not-layerfs"
+  | "machine-offline"
+  | "upgrade"
+  | "broken";
+
+export interface WorkspacesUnmountFinishedRow {
+  key: string;
+  machineId: string;
+  outcome: "unmounted" | "skipped" | "failed";
+  reason?: WorkspacesUnmountSkipReason;
+  error?: string;
+}
+
+export interface WorkspacesUnmountFinishedResult {
+  counts: {
+    unmounted: number;
+    skippedRunning: number;
+    skippedBusy: number;
+    skippedOther: number;
+    failed: number;
+  };
+  rows: WorkspacesUnmountFinishedRow[];
+}

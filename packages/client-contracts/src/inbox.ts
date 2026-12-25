@@ -1,15 +1,10 @@
-import type { TaskNextAction } from "./tasks";
+import type { ChatAsk } from "./ask";
+import type { TaskDraftData, TaskNextAction } from "./tasks";
 
 /**
- * The `inbox` target: every question an agent's session asks, in one place.
- *
- * A session's question is the session's own (`sessions.<id>` publishes it as its `ask` section and
- * `sessions.answer` settles it). The inbox is the same questions across all sessions, kept as rows:
- * what is waiting for the user now, and what became of the ones that were asked before. Its `list`
- * section is eager, so a client draws the pending count from `hello`.
- *
- * Tools the user marked as needing approval ask through the same channel (`approvals`): to the
- * inbox an approval is a question with two options, `allow` and `deny`.
+ * The eager inbox combines task questions, native chat questions and current deliveries.
+ * Native answers go through conversations.answerAsk. Channel pairings belong to channels,
+ * independent of the reserved tool approvals section.
  */
 
 /**
@@ -33,6 +28,10 @@ export interface InteractionView {
   sessionId: string;
   /** The question's id inside its session (the model's tool call id). */
   questionId: string;
+  /** Owning execution task, independent of the chat which dispatched it. */
+  taskId?: string;
+  /** Native replies must preserve question IDs, option descriptions and secret fields. */
+  ask?: ChatAsk;
   /** The agent whose session asked, and the conversation it was held in; null for a bare session. */
   agentId: string | null;
   conversationId: string | null;
@@ -58,10 +57,6 @@ interface ApprovalList {
   tools: string[];
 }
 
-/**
- * `list` has every pending question first (newest first), then the most recent ones that were
- * settled (newest first), bounded.
- */
 /**
  * One row of the task inbox. A draft uses `draft:<message id>` and has no task. Read, archive
  * and snooze are the host's, so every device and a chat agent see the same row.
@@ -108,6 +103,12 @@ export interface InboxItemView {
    * Newest first. Absent on a host from before this field; the client then sorts by `at`.
    */
   surfacedAt?: number;
+  /** Worker report delivered to the Leader, with its own message-scoped read receipt. */
+  report?: boolean;
+  /** Present only while the source proposal can still be confirmed. */
+  draft?: TaskDraftData;
+  /** Execution chat holding this draft, independent of its proposed parent. */
+  draftTaskId?: string;
   /** Task priority flag: manually pinned by the user. Absent on older hosts or non-task rows. */
   pinned?: boolean;
   /** Number of active downstream tasks blocked by this task. Absent on older hosts or non-task rows. */
@@ -116,14 +117,25 @@ export interface InboxItemView {
   nextAction?: TaskNextAction;
 }
 
+/** A specific delivery. A later submission on the same task has another id. */
+export interface InboxReview {
+  id: string;
+  taskId: string;
+  summary: string;
+  at: number;
+}
+
 export interface InboxSections {
+  reviews: InboxReview[];
+  /** Pending questions and a bounded history of settled task questions. */
   list: InteractionView[];
   approvals: ApprovalList;
-  /** Every task and draft row, newest first, including archived and snoozed ones. */
+  /** Every inbox row, newest first, including archived and snoozed ones. */
   items: InboxItemView[];
 }
 
 export interface InboxResults {
+  review: { taskId: string };
   answer: { interaction: InteractionView; answered: boolean };
   /** The rows the call changed, so the client can offer to undo it. */
   markRead: { ids: string[] };

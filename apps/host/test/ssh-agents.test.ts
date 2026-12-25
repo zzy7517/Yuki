@@ -110,6 +110,38 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
     }
   });
 
+  it("passes the project reply style to the CLI on the SSH machine", async () => {
+    const lab = await yard({}, usual);
+    const { world } = lab;
+    try {
+      fakeClaude(lab);
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await lab.addProject(host.machineId, "~/repo");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "Remote", runtime: "claude", machineId: host.machineId },
+      );
+      const log = join(lab.dir, "project-style.log");
+      longTurns(join(lab.home, "repo"), 1, { LOG: log });
+      await world.call("projects", "update", {
+        projectId: project.id,
+        adhdMode: true,
+      });
+      const chat = await world.workerChat(project.id, agent.id);
+      const sent = await world.send({ conversationId: chat.id, text: "Hello" });
+      assert.isDefined(sent.replies[0]);
+      await world.settled(chat.id, sent.replies[0].id, "done");
+      expect(readFileSync(log, "utf8")).toMatch(
+        /append-system-prompt .*i-have-adhd/,
+      );
+    } finally {
+      await lab.close();
+    }
+  });
+
   it("sends Leader restrictions through SSH and refuses a Codex sandbox mismatch before prompting", async () => {
     const lab = await yard({}, usual);
     const { world, close } = lab;

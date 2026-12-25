@@ -523,6 +523,32 @@ describe("a new project", () => {
 });
 
 describe("what a project says of itself and of its tasks", () => {
+  it("keeps ADHD mode on the chosen project across unrelated edits", async () => {
+    const { dir, world, add, update, listed, close } = await yard();
+    try {
+      const { project } = await add(dir);
+      expect(project.adhdMode).toBe(false);
+      const enabled = await update(project.id, { adhdMode: true });
+      expect(enabled.project.adhdMode).toBe(true);
+      await listed(project.id, (row) => row.adhdMode === true);
+      const edited = await update(project.id, { shareReports: true });
+      expect(edited.project.adhdMode).toBe(true);
+      const disabled = await update(project.id, { adhdMode: false });
+      expect(disabled.project).toMatchObject({
+        adhdMode: false,
+        shareReports: true,
+      });
+      await listed(project.id, (row) => row.adhdMode === false);
+      const agent = await world.agent("Ada");
+      await refused(
+        update(agent.homeProjectId, { adhdMode: true }),
+        "not_your_home",
+      );
+    } finally {
+      await close();
+    }
+  });
+
   it("has a description, within a limit, and only a change moves it", async () => {
     const { dir, add, update, world, close } = await yard();
     try {

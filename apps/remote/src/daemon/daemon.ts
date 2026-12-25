@@ -2467,6 +2467,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "worktree.layerfs": worktrees("worktree.layerfs"),
     "worktree.captureSnapshot": worktrees("worktree.captureSnapshot"),
     "worktree.verifySnapshot": worktrees("worktree.verifySnapshot"),
+    "worktree.layerLimit": worktrees("worktree.layerLimit"),
+    "worktree.unmountLayer": worktrees("worktree.unmountLayer"),
     "worktree.checkpoint": worktrees("worktree.checkpoint"),
     "worktree.list": worktrees("worktree.list"),
     "worktree.inspect": worktrees("worktree.inspect"),

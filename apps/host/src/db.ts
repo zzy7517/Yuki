@@ -78,13 +78,15 @@ export function applyMigrations(
   const done: string[] = [];
   for (const migration of migrations) {
     const checksum = createHash("sha256").update(migration.sql).digest("hex");
-    // Early builds of PR #94 preceded 0035-channel-chats. Match the exact SQL checksum
-    // before skipping their already-applied rebuild under its final migration number.
+    // Earlier builds of PRs #94 and #343 ran the same SQL under a different number.
+    // Require the same checksum before skipping an already-applied migration.
     const known =
       applied.get(migration.id) ??
       (migration.id === "0036-project-directories"
         ? applied.get("0035-project-directories")
-        : undefined);
+        : migration.id === "0067-task-bug-review"
+          ? applied.get("0066-task-bug-review")
+          : undefined);
     if (known !== undefined) {
       if (known !== checksum)
         throw new Error(

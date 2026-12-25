@@ -30,6 +30,7 @@ import { bindCardKeys, CardKeys } from "./card-keys";
  */
 export function AskCard(props: {
   ask: ChatAsk;
+  inline?: boolean;
   conversationId: string;
   messageId: string;
   agentId: string | null;
@@ -38,9 +39,18 @@ export function AskCard(props: {
   const type = textFaces();
   const picked = signal<Record<string, string[]>>({});
   const texts = signal<Record<string, string>>({});
-  const cardId = () => `ask:${props.messageId}`;
-  const keyed = () => CardKeys()({ kind: "question", id: cardId() });
-  const { busy, submit } = questionSubmission(cardId);
+  const cardId = (): string =>
+    host
+      .pending()
+      .find(
+        (q) =>
+          q.replyId === props.messageId && q.questionId === props.ask.requestId,
+      )?.id ?? `ask:${props.messageId}`;
+  const keyed = (): boolean =>
+    !props.inline && CardKeys()({ kind: "question", id: cardId() });
+  const { busy: submitting, submit } = questionSubmission(cardId);
+  const busy = (): boolean =>
+    submitting() || (Boolean(props.inline) && host.state().status !== "open");
   const instant = () => {
     const question = props.ask.questions[0];
     return (
@@ -80,14 +90,17 @@ export function AskCard(props: {
     return { kind: "answered", answers };
   }
   async function send(given: ChatAnswer) {
-    await submit(given.kind, () =>
-      host.call("conversations", "answerAsk", {
+    if (busy()) return;
+    await submit(given.kind, async () => {
+      const result = await host.call("conversations", "answerAsk", {
         conversationId: props.conversationId,
         messageId: props.messageId,
         requestId: props.ask.requestId,
         answer: given,
-      }),
-    );
+      });
+      if (props.inline && !result.answered)
+        throw new Error(uiText("needsChanged"));
+    });
   }
   function choose(question: ChatAskQuestion, label: string) {
     if (busy()) return;
@@ -128,6 +141,7 @@ export function AskCard(props: {
   return (
     <QuestionFrame
       id={cardId()}
+      inline={props.inline}
       testID={`ask-${props.messageId}`}
       agentId={props.agentId}
     >
@@ -159,6 +173,7 @@ export function AskCard(props: {
                   <Choice
                     label={option().label}
                     hint={option().description}
+                    showHint={props.inline}
                     selected={selected(question().id).includes(option().label)}
                     disabled={busy()}
                     onPress={() => choose(question(), option().label)}

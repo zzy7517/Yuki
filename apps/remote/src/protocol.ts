@@ -79,6 +79,7 @@ import type {
   LayerAction,
   LayerGuide,
   LayerStatus,
+  LayerUpdateLimitResult,
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
@@ -88,6 +89,7 @@ import type {
   RustSessionActivation,
 } from "@yuki/client-contracts";
 import type {
+  LayerUnmountResult,
   WorktreeInventory,
   ProjectWorkspace,
   Worktree,
@@ -453,6 +455,16 @@ export interface Methods extends BrowserMethods {
     },
     { mutated: boolean },
     typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.layerLimit": Method<
+    { readonly maxWorkspaces: number },
+    LayerUpdateLimitResult,
+    typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.unmountLayer": Method<
+    { readonly path: string; readonly root?: string },
+    LayerUnmountResult,
+    typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
   >;
   readonly "worktree.checkpoint": Method<
     { readonly path: string },
