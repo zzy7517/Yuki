@@ -534,11 +534,13 @@ test("handles cross-project delivery, decision and independent reports via spotl
 
   // Continuous review: drawer stays open and advances to the remaining decision item.
   await app.waitFor("text:推荐增量更新，避免中断搜索服务。");
+  const dialog = app.layout("role:dialog")!;
   const longOption = app.layout(
     "label:全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
-  );
-  expect(longOption?.height).toBeGreaterThan(
-    app.layout("label:增量更新")?.height ?? 0,
+  )!;
+  expect(longOption.clipped).toBe(false);
+  expect(longOption.x + longOption.width).toBeLessThanOrEqual(
+    dialog.x + dialog.width,
   );
   await app.press("label:增量更新");
   await app.type("label:你的回答", "先灰度");
