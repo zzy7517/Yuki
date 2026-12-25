@@ -21,7 +21,6 @@ function row(number: number, more: Partial<BoardTaskView> = {}): BoardTaskView {
 }
 
 const defaults = {
-  project: "",
   history: false,
   backlog: false,
   sort: "recent",
@@ -46,12 +45,6 @@ test("a completed research task keeps five related tasks with their own project 
   expect(numbers(tree, ["331"])).toEqual([331, 340]);
   expect(tree.nodes.get("331")?.active).toBe(2);
   expect(tree.nodes.get("331")?.alerts).toBe(1);
-  expect(numbers(taskTree(tasks, { ...defaults, project: "Setsuna" }))).toEqual(
-    numbers(tree),
-  );
-  expect(numbers(taskTree(tasks, { ...defaults, project: "hahaha" }))).toEqual(
-    [],
-  );
   expect(numbers(taskTree(tasks, { ...defaults, backlog: true }))[0]).toBe(350);
 });
 

@@ -149,3 +149,20 @@ test("a linked project name finds its chat once", async () => {
   await app.submit(search);
   await app.waitFor("text:ran group g1");
 });
+
+test("a task is found by any project name, alone or combined with title and #number", async () => {
+  const app = await palette();
+  await app.type(search, "omi");
+  expect(app.shows("text:Rewrite the readme")).toBe(true);
+  expect(app.shows("text:Sort the garden")).toBe(false);
+  await app.clear(search);
+  await app.type(search, "orion readme #12");
+  expect(app.shows("text:Rewrite the readme")).toBe(true);
+  await app.clear(search);
+  await app.type(search, "omi #34");
+  expect(app.shows("text:Nothing matches")).toBe(true);
+  await app.clear(search);
+  await app.type(search, "orion");
+  await app.submit(search);
+  await app.waitFor("text:ran task t1");
+});

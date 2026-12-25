@@ -31,18 +31,12 @@ export function createWorkList(
   const byTask = () => available() && sidebarMode.get() === "tasks";
   const history = signal(false);
   const backlog = signal(false);
-  const project = signal("");
-  const filter = () =>
-    host.projects().some((p) => p.id === project() && !p.archived)
-      ? project()
-      : "";
   const labels = computed(() =>
     projectLabels(host.projects().filter((p) => p.kind !== "agent_home")),
   );
   const tree = computed(() =>
     taskTree(host.tasks(), {
       selected: selected(),
-      project: filter(),
       history: history(),
       backlog: backlog(),
       sort: taskSort.get(),
@@ -87,7 +81,7 @@ export function createWorkList(
   });
 
   // Only follow a navigation or view switch. Updates to an in-flight run
-  // must never undo a manual collapse or change a user's filter.
+  // must never undo a manual collapse.
   let last = "";
   effect(() => {
     const id = selected();
@@ -104,7 +98,6 @@ export function createWorkList(
     last = key;
     untracked(() => {
       if (byTask()) {
-        if (filter() && !tree().nodes.get(id)?.visible) project.set("");
         const ancestors: string[] = [];
         let parent = tree().nodes.get(id)?.parent;
         while (parent) {
@@ -127,8 +120,6 @@ export function createWorkList(
     layout,
     history,
     backlog,
-    project,
-    filter,
     hasBranches: () => tree().branches.length > 0,
     canFold,
     toggleAll: () =>

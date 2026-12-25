@@ -258,26 +258,23 @@ test("CommandPalette jumps to task free chats by #N and Settings Archive display
   expect(app.texts().join(" ")).toContain("#102 旧任务");
 });
 
-test("task mode keeps cross-project children under a completed parent, including backlog and native agents", async () => {
+test("task mode keeps cross-project children under a completed parent without a project filter, and Cmd+K finds tasks by project name", async () => {
   const app = await openAt();
   await app.waitFor("text:Leader ready.");
   await app.press("label:Add related");
   const side = "id:desktop-sidebar >> ";
   await app.press(side + "role:tab[任务]");
   await app.waitFor("id:project-task-t331 >> text:hahaha · 已完成");
+  expect(app.shows(side + "text:全部项目")).toBe(false);
+  expect(app.shows(side + "label:按项目筛选")).toBe(false);
   expect(app.shows("id:project-task-t101 >> text:Setsuna")).toBe(true);
   expect(app.shows("id:project-task-t346 >> text:#346 切会话")).toBe(true);
-  expect(app.shows("id:project-task-chat-task-chat-1")).toBe(false);
-  expect(app.shows(side + "text:架构讨论")).toBe(false);
-  await app.press(side + "text:全部项目");
-  await app.press("role:menuitemradio[Setsuna]");
-  await app.waitFor("id:project-task-t331 >> text:hahaha · 已完成");
-  expect(app.shows("id:project-task-t346")).toBe(true);
   expect(
     app.shows("id:project-task-t346 >> text:来自 #331 会话 · Setsuna · 积压"),
   ).toBe(true);
+  expect(app.shows("id:project-task-chat-task-chat-1")).toBe(false);
+  expect(app.shows(side + "text:架构讨论")).toBe(false);
   await app.press("id:project-task-t331");
-  expect(app.shows(side + "text:全部项目")).toBe(false);
   await app.press("id:project-task-subagent-t101-child-explore-1");
   await app.waitFor("id:center-subagent-timeline");
   await app.press("label:收起 #331");
@@ -289,6 +286,21 @@ test("task mode keeps cross-project children under a completed parent, including
   await app.press(side + "role:tab[经典]");
   expect(app.shows("id:center-subagent-timeline")).toBe(true);
   await app.waitFor(side + "text:架构讨论");
+  // Cmd+K locates tasks by project name (alone or combined with title) across projects.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.type("label:搜索或运行命令", "hahaha");
+  await app.waitFor("id:command-palette >> text:调研");
+  expect(app.shows("id:command-palette >> text:#331")).toBe(true);
+  expect(app.shows("id:command-palette >> text:实现搜索")).toBe(false);
+  await app.clear("label:搜索或运行命令");
+  await app.type("label:搜索或运行命令", "Setsuna 实现");
+  await app.waitFor("id:command-palette >> text:实现搜索");
+  expect(app.shows("id:command-palette >> text:#101")).toBe(true);
+  expect(app.shows("id:command-palette >> text:调研")).toBe(false);
+  await app.submit("label:搜索或运行命令");
+  await app.waitUntil(() => !app.shows("id:command-palette"));
+  await app.waitFor("text:Task execution reply.");
   app.dispose();
 });
 

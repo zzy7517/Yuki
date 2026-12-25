@@ -15,7 +15,12 @@ const groups = [
 ];
 
 const tasks = [
-  { id: "t1", number: 12, title: "Rewrite the readme" },
+  {
+    id: "t1",
+    number: 12,
+    title: "Rewrite the readme",
+    projects: ["Omi", "Orion"],
+  },
   { id: "t2", number: 34, title: "Sort the garden" },
 ];
 

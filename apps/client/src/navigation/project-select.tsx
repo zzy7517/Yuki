@@ -9,7 +9,6 @@ import { projectLabels } from "./task-tree";
 /** A project id always refers to the project itself, never a task worktree. */
 export function ProjectSelect(props: {
   value: string;
-  filter?: boolean;
   onChange: (value: string) => void;
 }) {
   const host = useHost();
@@ -25,7 +24,7 @@ export function ProjectSelect(props: {
     return [
       {
         value: "",
-        title: uiText(props.filter ? "allProjects" : "chatWithoutProject"),
+        title: uiText("chatWithoutProject"),
       },
       ...projects.map((p) => ({
         value: p.id,
@@ -35,24 +34,17 @@ export function ProjectSelect(props: {
   });
   return (
     <LayoutSelect
-      accessibilityLabel={uiText(
-        props.filter ? "sidebarFilterProject" : "chatWorkLocation",
-      )}
+      accessibilityLabel={uiText("chatWorkLocation")}
       trigger={
         <View
           style={{
             ...row,
             gap: space[4],
-            height: props.filter ? control.sm : control.md,
+            height: control.md,
             cursor: "pointer",
           }}
         >
-          <Label
-            lines={1}
-            variant="small"
-            tone={props.filter ? "muted" : "ink"}
-            style={{ flexShrink: 1 }}
-          >
+          <Label lines={1} variant="small" tone="ink" style={{ flexShrink: 1 }}>
             {items().find((one) => one.value === props.value)?.title ??
               uiText("chatUnknownFolder")}
           </Label>

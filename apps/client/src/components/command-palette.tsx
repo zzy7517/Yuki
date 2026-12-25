@@ -34,10 +34,10 @@ interface Entry {
 
 /**
  * The command palette (DESIGN §12): one field to type in, and under it what matches: with
- * nothing typed, the commands; with a query, the groups and tasks whose name or number contains
- * it, then the commands. Up and Down move the chosen row while the field keeps the focus, so the
- * typing goes on; Return runs the chosen row and closes the palette; Escape closes it. A sheet
- * on a phone, a centred dialog elsewhere.
+ * nothing typed, the commands; with a query, the groups and tasks whose name, project, or number
+ * contains it, then the commands. Up and Down move the chosen row while the field keeps the focus,
+ * so the typing goes on; Return runs the chosen row and closes the palette; Escape closes it. A
+ * sheet on a phone, a centred dialog elsewhere.
  */
 export function CommandPalette(props: {
   open: boolean;
@@ -50,7 +50,12 @@ export function CommandPalette(props: {
     detail?: string | undefined;
     unread?: number;
   }[];
-  tasks: () => { id: string; number: number; title: string }[];
+  tasks: () => {
+    id: string;
+    number: number;
+    title: string;
+    projects?: string[];
+  }[];
   commands: () => PaletteCommand[];
   onGroup: (id: string) => void;
   onTask: (id: string) => void;
@@ -92,10 +97,8 @@ export function CommandPalette(props: {
               .join(" · ") || undefined,
           run: () => props.onGroup(group.id),
         });
-      for (const task of props
-        .tasks()
-        .filter((one) => matches(one.title) || matches(`#${one.number}`))
-        .slice(0, perKind))
+      const taskMatches = createTaskMatcher(wanted());
+      for (const task of props.tasks().filter(taskMatches).slice(0, perKind))
         out.push({
           key: `t:${task.id}`,
           kind: "task",
@@ -252,6 +255,23 @@ export function CommandPalette(props: {
       </Modal>
     </If>
   );
+}
+
+/** A standalone #number matches only that task's own number, including when combined with project and title words. */
+function createTaskMatcher(query: string) {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const exact = words
+    .filter((word) => /^#\d+$/.test(word))
+    .map((word) => Number(word.slice(1)));
+  const terms = words.filter((word) => !/^#\d+$/.test(word));
+  return (task: { number: number; title: string; projects?: string[] }) => {
+    if (exact.some((number) => number !== task.number)) return false;
+    if (!terms.length) return true;
+    const text = [task.title, ...(task.projects ?? []), `#${task.number}`]
+      .join(" ")
+      .toLowerCase();
+    return terms.every((word) => text.includes(word));
+  };
 }
 
 function kindName(
