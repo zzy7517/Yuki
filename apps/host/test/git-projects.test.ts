@@ -430,6 +430,11 @@ describe("Git projects host operations", () => {
         { path: repoDir },
       );
       expect(local.mode).toBe("local");
+      await world.call("projects", "setDirectoryDefaultBranch", {
+        projectId: local.id,
+        directoryId: local.primaryDirectoryId!,
+        defaultBranch: "develop",
+      });
       const taskBefore = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
@@ -444,7 +449,21 @@ describe("Git projects host operations", () => {
         ProjectResults["convertToGit"]
       >("projects", "convertToGit", { projectId: local.id });
       expect(converted.id).toBe(local.id);
+      expect(converted.repos?.[0]?.defaultBranch).toBe("develop");
       expect(converted.mode).toBe("git");
+      expect(
+        world.host.store.get<{ default_branch: string | null }>(
+          "SELECT default_branch FROM project_directory WHERE project_id = ? AND directory_id = ?",
+          local.id,
+          local.primaryDirectoryId!,
+        )?.default_branch,
+      ).toBeNull();
+      expect(
+        world.host.store.get<{ git_default_branch: string }>(
+          "SELECT git_default_branch FROM directory WHERE id = ?",
+          local.primaryDirectoryId!,
+        )?.git_default_branch,
+      ).toBe("main");
       expect(converted.machineId).toBeNull();
       expect(converted.repos?.[0]?.canonicalKey).toBe("github.com/org/app");
       expect(converted.checkouts?.[0]?.directory.path).toBe(repoDir);
@@ -466,12 +485,14 @@ describe("Git projects host operations", () => {
       // Adding directly with asGit: true creates a Git project bound immediately
       const secondDir = join(root, "second");
       makeRepoWithRemote(secondDir, "git@github.com:org/second.git");
+      git(secondDir, "checkout", "-q", "-b", "topic");
       const { project: directGit } = await world.call<ProjectResults["add"]>(
         "projects",
         "add",
         { path: secondDir, asGit: true },
       );
       expect(directGit.mode).toBe("git");
+      expect(directGit.repos?.[0]?.defaultBranch).toBeNull();
       expect(directGit.repos?.[0]?.canonicalKey).toBe("github.com/org/second");
       expect(directGit.checkouts?.[0]?.directory.path).toBe(secondDir);
     } finally {

@@ -12,6 +12,7 @@
     "./workspace-file": "./src/workspace-file.ts",
     "./workspace-image": "./src/workspace-image.ts",
     "./project-files": "./src/project-files.ts",
+    "./hosted-review": "./src/hosted-review.ts",
     "./workspace-ops": "./src/workspace-ops.ts"
   },
   "main": "./src/index.ts",

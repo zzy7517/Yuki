@@ -84,7 +84,7 @@ export function applyMigrations(
       applied.get(migration.id) ??
       (migration.id === "0036-project-directories"
         ? applied.get("0035-project-directories")
-        : migration.id === "0067-task-bug-review"
+        : migration.id === "0068-task-bug-review"
           ? applied.get("0066-task-bug-review")
           : undefined);
     if (known !== undefined) {

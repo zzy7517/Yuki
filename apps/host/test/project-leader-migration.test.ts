@@ -265,7 +265,8 @@ describe("the migration that gives a project one Leader and an agent one context
         "0064-task-priority",
         "0065-task-dispatch",
         "0066-project-adhd-mode",
-        "0067-task-bug-review",
+        "0067-directory-default-branch",
+        "0068-task-bug-review",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
@@ -641,13 +642,16 @@ describe("project direct conversations", () => {
 it("upgrades a preview Bug Review database without reapplying its ALTER TABLEs", () => {
   const db = openDatabase(":memory:");
   try {
-    const review = shipped[at("0067-task-bug-review")]!;
+    const review = shipped[at("0068-task-bug-review")]!;
     applyMigrations(db, [
       ...shipped.slice(0, at("0066-project-adhd-mode")),
       { ...review, id: "0066-task-bug-review" },
     ]);
     const target = shipped.slice(0, at(review.id) + 1);
-    expect(applyMigrations(db, target)).toEqual(["0066-project-adhd-mode"]);
+    expect(applyMigrations(db, target)).toEqual([
+      "0066-project-adhd-mode",
+      "0067-directory-default-branch",
+    ]);
     expect(applyMigrations(db, target)).toEqual([]);
     expect(() =>
       applyMigrations(db, [{ ...review, sql: review.sql + " " }]),

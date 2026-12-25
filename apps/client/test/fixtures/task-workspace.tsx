@@ -377,6 +377,9 @@ function Fixture(props: {
     new Promise<void>((done) => {
       pendingChanges.push(done);
     });
+  let prResumed = false;
+  const prAgent = scenario.startsWith("pr-create-agent");
+  const prCreate = scenario.startsWith("pr-create");
   const prScenario = scenario.startsWith("pr-");
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
@@ -438,6 +441,14 @@ function Fixture(props: {
               ]
             : []),
       ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
+      ...(prCreate
+        ? [
+            ...(prAgent ? ["taskWorkspace.queuePullRequest"] : []),
+            "taskWorkspace.createPullRequest",
+            "taskWorkspace.previewPullRequest",
+            "taskWorkspace.pullRequestProgress",
+          ]
+        : []),
       ...(prScenario ? ["taskWorkspace.pullRequest"] : []),
       // The terminal action is drawn only where the host declared its ops.
       ...(scenario.endsWith("terminal")
@@ -988,7 +999,92 @@ function Fixture(props: {
         },
       } satisfies WorkspaceStatusView;
     }
+    if (prCreate) {
+      if (
+        action === "status" &&
+        (scenario === "pr-create-clean" || scenario === "pr-create-agent")
+      )
+        return { ...status, changes: [] };
+      if (action === "queuePullRequest") {
+        sent.set([...sent(), JSON.stringify(args)]);
+        prResumed = true;
+        return { messageId: "request" };
+      }
+      if (
+        action === "previewPullRequest" &&
+        prAgent &&
+        !(args as { scopeOnly?: boolean }).scopeOnly
+      )
+        throw new Error("Agent requests must not start a preview model");
+      if (action === "previewPullRequest")
+        return {
+          changeCount: status.changes.length,
+          paths: status.changes.map((change) => change.path),
+          version: "current",
+          repo: "github.com/team/demo",
+          ...(scenario === "pr-create-manual"
+            ? { title: "", body: "", generationError: "failed" }
+            : { title: "Login update", body: "Verify login" }),
+          base: "main",
+          branch: status.branch,
+        };
+      if (action === "pullRequestProgress") {
+        if (scenario === "pr-create-resume" && !prResumed) {
+          prResumed = true;
+          return { stage: "pushing" };
+        }
+        return { stage: null };
+      }
+      if (
+        action === "pullRequest" &&
+        prResumed &&
+        sent().filter((call) =>
+          call.startsWith("taskWorkspace.pullRequestProgress"),
+        ).length > 1
+      )
+        return {
+          pullRequest: {
+            number: 31,
+            url: "https://github.com/acme/portal/pull/31",
+            state: "open",
+          },
+        };
+
+      if (action === "createPullRequest") {
+        if (scenario === "pr-create-force")
+          throw new WireError("server", "Rejected", {
+            code: "needs_force_push",
+          });
+        const options = args as {
+          autoCommit: boolean;
+          draft?: boolean;
+          title?: string;
+          body?: string;
+        };
+        sent.set([
+          ...sent(),
+          [
+            scope.branch,
+            String(options.autoCommit),
+            String(options.draft),
+            options.title,
+            options.body,
+          ].join("/"),
+        ]);
+        return {
+          branch: status.branch,
+          existing: false,
+          pullRequest: {
+            number: 31,
+            url: "https://github.com/acme/portal/pull/31",
+            state: options.draft ? "draft" : "open",
+          },
+        };
+      }
+    }
     if (action === "pullRequest") {
+      if (scenario === "pr-create-agent-readonly")
+        return { pullRequest: null, canCreate: false };
       if (scenario === "pr-slow") {
         await new Promise<void>((done) => {
           releasePrLookup = done;

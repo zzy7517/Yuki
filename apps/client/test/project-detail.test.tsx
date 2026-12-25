@@ -34,6 +34,40 @@ test("a project can start without a folder and offers to link one", async () => 
   expect(hasCall(app, 'projects.createEmpty {"name":"Release"}')).toBe(true);
 });
 
+test("a local project sets the default branch for just the selected Git directory", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/multi-dir",
+  });
+  await opened(app);
+  await app.press("label:Manage sdk");
+  await app.press("label:Set default branch");
+  await app.waitFor("label:Default branch");
+  await app.type("label:Default branch", "release/v3");
+  await app.press("label:Save branch");
+  await app.waitUntil(() =>
+    hasCall(
+      app,
+      'projects.setDirectoryDefaultBranch {"projectId":"p-notes","directoryId":"dir-sdk","defaultBranch":"release/v3"}',
+    ),
+  );
+  await app.waitFor("text:Default branch: release/v3");
+  await app.press("label:Manage sdk");
+  await app.press("label:Set default branch");
+  await app.waitFor("label:Clear branch");
+  await app.press("label:Clear branch");
+  await app.press("label:Save branch");
+  await app.waitUntil(() =>
+    hasCall(
+      app,
+      'projects.setDirectoryDefaultBranch {"projectId":"p-notes","directoryId":"dir-sdk","defaultBranch":null}',
+    ),
+  );
+  expect(app.shows("text:Default branch: release/v3")).toBe(false);
+});
+
 test("a project sends the selected directory id and explains when a link must stay", async () => {
   const app = await open(fixture, {
     width: 1280,

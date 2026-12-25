@@ -11,6 +11,12 @@
  * dependencies a worktree is given. The SSH adapter delegates to `ssh/hosts.ts` (and through it
  * `ssh/remote.ts`); this machine answers with its own place ops and its own git, run here.
  */
+import {
+  hostedReview,
+  reviewTree,
+  type HostedReviewRequest,
+  type HostedReviewReply,
+} from "@yuki/reposcan/hosted-review";
 import type {
   ArtifactPullChunkReply,
   ArtifactPullChunkRequest,
@@ -81,6 +87,8 @@ export interface WorktreeWanted {
   readonly base?: string | null | undefined;
   /** Project-configured default branch name, preferred when `base` is omitted. */
   readonly defaultBranch?: string | null | undefined;
+  /** The remote bound to this machine's checkout, if any. */
+  readonly remoteName?: string;
   /** The branch an earlier run made, when its worktree is gone: made again on it. */
   readonly known?: string | null | undefined;
   /** The task's first project. Another project of the same number takes a marked directory. */
@@ -108,6 +116,8 @@ export interface Machine {
   workspaceDiffBatch?(
     req: WorkspaceDiffBatchRequest,
   ): Promise<WorkspaceDiffBatchReply | undefined>;
+  reviewTree?(root: string): Promise<string>;
+  hostedReview?(req: HostedReviewRequest): Promise<HostedReviewReply>;
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined>;
@@ -247,6 +257,8 @@ function here(deps: MachineDeps): Machine {
     workspaceStatus: (req) => workspaceStatus(req, localWorkspaceOps),
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
+    reviewTree: (root) => reviewTree(root, deps.git),
+    hostedReview: (req) => hostedReview(req),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
     artifactReadLocal: (root, relPath) => readLocalArtifact(root, relPath),
     artifactPullChunk: (req) => pullLocalArtifactChunk(req),
@@ -347,6 +359,8 @@ function there(
     workspaceStatus: (req) => ssh.workspaceStatus(machineId, req),
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
+    reviewTree: (root) => ssh.reviewTree(machineId, root),
+    hostedReview: (req) => ssh.hostedReview(machineId, req),
     workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
     artifactPullChunk: (req, timeoutMs) =>
       ssh.artifactPullChunk(machineId, req, timeoutMs),
@@ -401,6 +415,7 @@ function there(
         number: wanted.number,
         // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
         ...(wanted.base == null ? {} : { base: wanted.base }),
+        ...(wanted.remoteName ? { remoteName: wanted.remoteName } : {}),
         ...(wanted.defaultBranch == null
           ? {}
           : { defaultBranch: wanted.defaultBranch }),

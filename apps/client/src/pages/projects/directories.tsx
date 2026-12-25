@@ -16,6 +16,7 @@ import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import { ConfirmDialog, Selectable } from "../../ui";
+import { GitBranchDialog } from "./git-branch-dialog";
 import { FolderBrowser } from "./add/folder-browser";
 import { projectFailure } from "./project-failure";
 import type { createDirectoryChoice } from "./directory-choice";
@@ -97,6 +98,7 @@ export function ProjectDirectories(props: {
 }) {
   const host = useHost();
   const dirs = () => props.project.directories ?? [];
+  const editingBranch = signal<ProjectDirectoryView | undefined>(undefined);
   const removing = signal<ProjectDirectoryView | undefined>(undefined);
   const browsing = signal(false);
   const busy = signal(false);
@@ -175,8 +177,28 @@ export function ProjectDirectories(props: {
                   {d().display}
                 </Label>
               </Selectable>
+              <If when={d().defaultBranch}>
+                {(branch) => (
+                  <Label variant="caption" tone="muted" lines={1}>
+                    {uiText("gitRepoDefaultBranch", { branch: branch() })}
+                  </Label>
+                )}
+              </If>
             </View>
             <ActionMenu label={uiText("manageDirectory", { name: d().name })}>
+              <If
+                when={
+                  d().git === true &&
+                  !props.project.archived &&
+                  props.project.mode !== "git" &&
+                  host.can("projects.setDirectoryDefaultBranch")
+                }
+              >
+                <ActionItem
+                  label={uiText("gitEditBranch")}
+                  onSelect={() => editingBranch.set(d())}
+                />
+              </If>
               <If when={index() > 0}>
                 <ActionItem
                   label={uiText("makePrimaryDirectory")}
@@ -208,6 +230,17 @@ export function ProjectDirectories(props: {
           </View>
         )}
       </Each>
+      <If when={editingBranch()}>
+        {(target) => (
+          <GitBranchDialog
+            project={props.project}
+            phone={props.phone}
+            repo={target()}
+            onSaved={() => editingBranch.set(undefined)}
+            onClose={() => editingBranch.set(undefined)}
+          />
+        )}
+      </If>
       <If when={error() && !removing()}>
         <Selectable>
           <Label variant="small" tone="red">

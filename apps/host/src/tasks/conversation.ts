@@ -253,18 +253,29 @@ export class TaskConversation {
         for (const input of inputs) {
           if (input.message_id) {
             const message = engine.timeline.get(input.message_id);
-            if (message && message.conversationId === conversationId)
-              words.push(
-                await engine.messageFor(
-                  engine.conversations.require(conversationId),
-                  agent.id,
-                  message,
-                  {
-                    sessionId: execution.session.id,
-                    images: execution.live.takesImages,
-                  },
-                ),
-              );
+            if (!message || message.conversationId !== conversationId) continue;
+            // Keep tool instructions out of chat. Never interpolate untrusted branch names here.
+            if (message.author === "user" && message.data.reviewRequest) {
+              words.push({
+                text: [
+                  `Workspace PR request. Use create_pull_request with requestId "${message.id}" alone to read the approved change and repository template.`,
+                  "Use this task's context to write a public title and body in the user's language. Call that tool again with the same requestId, title and body. Report the link.",
+                  "Only the tool is authorized to commit, push and open the review. Never merge. If unavailable or refused, stop and report why.",
+                ].join(" "),
+              });
+              continue;
+            }
+            words.push(
+              await engine.messageFor(
+                engine.conversations.require(conversationId),
+                agent.id,
+                message,
+                {
+                  sessionId: execution.session.id,
+                  images: execution.live.takesImages,
+                },
+              ),
+            );
           } else if (input.note) words.push({ text: input.note });
         }
         const { prompt, images } = await this.briefing.initial(

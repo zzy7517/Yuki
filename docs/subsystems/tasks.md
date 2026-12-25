@@ -54,12 +54,14 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
 2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
-3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task(in_review)` 默认把任务送进待验收，启用[附属 Bug Review](#附属-bug-review) 时先等待评审。`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker，否则通过 `Engine.deliver` 投递并唤醒全局 Leader。
+3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`create_pull_request`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。[工作区创建 PR](../workspace/README.md) 通过执行会话排队，只有本轮输入中经主机确认的请求可交给执行者的 [建单工具](../../apps/host/src/tasks/tools.ts)。`finish_task(in_review)` 默认把任务送进待验收，启用[附属 Bug Review](#附属-bug-review) 时先等待评审。`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker，否则通过 `Engine.deliver` 投递并唤醒全局 Leader。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。
 
-[准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到默认起点。分支查询超时或失败会停止创建。首次新建任务 worktree（不涉及复用已有工作树、续跑、重开已有任务分支或 `local` 模式，同时覆盖普通 Git worktree 与 LayerFS）时，本机与 SSH 远端共用 [`prepareWorktree`](../../packages/reposcan/src/worktree.ts) 解析任务起点：未显式指定 `base` 且非同目录上游任务依赖时，优先以项目默认分支的最新远端基准切出（优先级：项目配置的 `defaultBranch` → `origin/HEAD` → 其他远端 `HEAD` → `origin/main` → `origin/master` → 其他远端 `main`/`master`），建工作区前非交互式单分支 `git fetch --quiet` 更新对应 `refs/remotes/...`（绝不改动项目主目录的本地 `HEAD`、工作区脏文件、本地分支指针或分支跟踪设置），离线或远端不可达且本地已有缓存远端跟踪引用时安全回退到该缓存引用（`status: "cached_remote"`），不再受项目主目录停在 detached HEAD 或旧任务分支（如 `yuki/task-245`）污染；无上述默认远端分支的自定义分支或纯本地仓库沿用非任务本地分支的 `pull --ff-only` 等效同步规则；显式指定的提交、标签或 `#任务` 依赖作为固定基线不拉取。遇到无法回退的拉取失败、分叉、超时或鉴权失败时中止创建并给出可读可恢复的提示（不生成合并提交、rebase、强制重置或冒充同步成功），Git 原始输出写入主机日志或 SSH 主机详情。创建后的起点引用、提交哈希与同步结果保存在[任务记录](../../apps/host/src/tasks/store.ts)的 `task_workspace` 与 `run_started` 事件中，供[工作区差异比较](../../apps/host/src/tasks/task-workspace.ts)与[清理](../../apps/host/src/tasks/cleanup.ts)按同一基准对齐。
+[新任务](../../apps/host/src/tasks/runner.ts)和[工作区](../../apps/host/src/tasks/task-workspace.ts)共用 [projectDefaultBranch](../../apps/host/src/git-remotes.ts) 读取[项目设置](../project-directories.md)。任务指定的基线和依赖推导的起点仍优先。修改默认值不会移动现有任务的工作树。Git 项目的分支名随仓库共享，远端名按执行机的检出绑定解析。解绑后旧目录关联不能再用来访问该任务工作区。没有远端时，首次创建工作树可从指定本地分支切出。配置的分支不存在时停止创建，远端明确报告分支已删除时也停止。网络不可用时仍可使用同名分支的本地远端跟踪引用。见[任务执行测试](../../apps/host/test/task-runs.test.ts)和[工作树测试](../../packages/reposcan/test/worktree.test.ts)。
+
+[准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到默认起点。分支查询超时或失败会停止创建。首次新建任务 worktree（不涉及复用已有工作树、续跑、重开已有任务分支或 `local` 模式，同时覆盖普通 Git worktree 与 LayerFS）时，本机与 SSH 远端共用 [`prepareWorktree`](../../packages/reposcan/src/worktree.ts) 解析任务起点：未显式指定 `base` 且非同目录上游任务依赖时，优先以项目默认分支的最新远端基准切出（Git 项目只在绑定远端查找配置分支、`HEAD`、`main` 或 `master`，绑定远端消失或多远端下无法确定起点就停止。本地项目依次检查项目配置、`origin/HEAD`、其他远端 `HEAD`、`origin/main`、`origin/master` 和其他远端 `main`/`master`），建工作区前非交互式单分支 `git fetch --quiet` 更新对应 `refs/remotes/...`（绝不改动项目主目录的本地 `HEAD`、工作区脏文件、本地分支指针或分支跟踪设置），离线或远端不可达且本地已有缓存远端跟踪引用时安全回退到该缓存引用（`status: "cached_remote"`），不再受项目主目录停在 detached HEAD 或旧任务分支（如 `yuki/task-245`）污染；无上述默认远端分支的自定义分支或纯本地仓库沿用非任务本地分支的 `pull --ff-only` 等效同步规则；显式指定的提交、标签或 `#任务` 依赖作为固定基线不拉取。遇到无法回退的拉取失败、分叉、超时或鉴权失败时中止创建并给出可读可恢复的提示（不生成合并提交、rebase、强制重置或冒充同步成功），Git 原始输出写入主机日志或 SSH 主机详情。创建后的起点引用、提交哈希与同步结果保存在[任务记录](../../apps/host/src/tasks/store.ts)的 `task_workspace` 与 `run_started` 事件中，供[工作区差异比较](../../apps/host/src/tasks/task-workspace.ts)与[清理](../../apps/host/src/tasks/cleanup.ts)按同一基准对齐。
 
 [清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
@@ -67,11 +69,13 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 附属 Bug Review
 
-Leader 或创建者可在 `draft_task`、`create_subtask` 或新建任务时开启一次内置编排。默认关闭，子任务不继承。同一父任务下最多给一个子任务指定评审。若父任务有自己的执行者和整合后的工作区，优先在父任务验收前统一评审。纯计划仍从子任务派生状态，不创建工作区，也不自动汇总子任务的差异。
+[派单指引](../../apps/host/src/tasks/conversation-tools.ts)让 Leader 在创建任务时根据风险决定是否开启评审，用户的明确要求优先。可在 `draft_task`、`create_subtask`、新建任务或确认草稿时开启。省略配置不会启动评审。同一父任务下最多给一个子任务指定评审。若多个子任务共同交付，Leader 应指定负责整合的执行者先汇集改动，再从该工作区送验一次。父子关系和任务依赖都不会自动合并工作树。纯计划仍从子任务派生状态。
 
-[执行者解析](../../apps/host/src/tasks/worker-runtime.ts)支持同机具名智能体和显式运行时、模型、思考等级。也可选择[已配置的难度档位](#按难度派单)。只给 `bug_review: { enabled: true }` 时，主任务按档位派单就沿用该档，否则沿用主任务的运行配置。同机同档可用候选中优先选择不同运行时，再选不同模型，最后允许原模型。草稿保留抽取结果，确认时沿用该选择。
+[设置中的默认评审者](../../apps/client/src/pages/settings/tasks.tsx)只影响已选择开启评审的任务。旧主机未提供 `defaultBugReviewer` 时隐藏设置项。[主机设置](../../apps/host/src/tasks/archiver.ts)支持自动选择（`null`）、已配置的难度档位或指定智能体和运行配置的 ID。删除档位最后一个候选时重置该档的评审偏好。已删除或位于其他机器的默认智能体和运行配置不适用，回到自动选择。
 
-[附属记录](../../apps/host/src/migrations/0067-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
+[执行者解析](../../apps/host/src/tasks/worker-runtime.ts)优先使用本次指定的同机智能体、显式运行配置或[难度档位](#按难度派单)。只传 `bug_review: { enabled: true }` 时使用默认评审者。自动选择沿用主任务的档位，无档位时沿用其运行配置。同机同档的可用候选中优先选择不同运行时，再选不同模型，最后允许原模型。修改偏好不改变已有任务和已生成草稿的评审选择。确认草稿时可以改选或关闭评审。
+
+[附属记录](../../apps/host/src/migrations/0068-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
 
 - [评审工具](../../apps/host/src/tasks/bug-review.ts)只接受一次 `submit_bug_review`，只把附有证据的 blocker 或 major 交回原执行者。首次打回后，执行者再次送验时续跑评审会话，按前后快照的树比较修复增量。默认且最多两轮。通过、到达上限、超时或异常均转入主任务待验收，保留结论或告警。
 - 同任务的运行与工作区清理互斥。用户插话会抢占评审并重置轮次。跳过、取消、完成或归档会停止评审。运行退出后先校验工作区，再允许后续运行。无法核对时保留快照锁，在主机重启或执行机重连时重试。送验总结会保留到主任务转入待验收或修复请求入队，两者与评审状态在同一事务中更新。即使点击跳过后主机重启，恢复流程也会处理尚未送验的总结。

@@ -19,6 +19,15 @@ import {
 import type { AskGit } from "./git";
 import type { Machine } from "./machine-work";
 
+/** Worktrees, comparisons and pull requests must read the same project setting.
+ * An explicit null follows Git again, even if the shared directory cached a branch at bind time. */
+export function projectDefaultBranch(
+  repo: { defaultBranch?: string | null } | undefined,
+  directory: { defaultBranch?: string | null },
+) {
+  return (repo ?? directory).defaultBranch ?? null;
+}
+
 export interface InspectedRemote {
   name: string;
   rawUrl: string;

@@ -200,6 +200,8 @@ export const MAX_PROJECT_DESCRIPTION = 10_000;
  * chats start in a linked workspace when there are multiple directories.
  */
 export interface ProjectDirectoryView {
+  /** Configured for this project's link only. Omit to follow Git automatically. */
+  defaultBranch?: string;
   id: string;
   /** The machine the directory is on; every directory of one project is on the project's machine. */
   machineId: string;
@@ -1717,6 +1719,12 @@ export interface ProjectArgs {
    * started in, and a task keeps the workspace it already has.
    */
   reorderDirectories: { projectId: string; directoryIds: string[] };
+  /** Set the branch for one Git directory of a local project. Null restores automatic selection. */
+  setDirectoryDefaultBranch: {
+    projectId: string;
+    directoryId: string;
+    defaultBranch: string | null;
+  };
   /**
    * Make one of the project's directories the primary one: it moves to the front of the order,
    * the rest keep theirs. Nothing that exists moves with it, as `reorderDirectories` says.
@@ -1823,6 +1831,7 @@ export interface ProjectResults {
   /** The project as it is after the directory left it. */
   removeDirectory: { project: ProjectView };
   reorderDirectories: { project: ProjectView };
+  setDirectoryDefaultBranch: { project: ProjectView };
   setPrimaryDirectory: { project: ProjectView };
   /** `truncated` when more files exist than were returned. */
   files: { files: string[]; truncated: boolean };

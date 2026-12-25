@@ -162,6 +162,8 @@ export interface WorktreeInput {
    * ahead of `origin/HEAD` / `origin/main` / `origin/master` when `base` is omitted.
    */
   readonly defaultBranch?: string | null | undefined;
+  /** The remote bound to this machine's checkout, if any. */
+  readonly remoteName?: string;
   /**
    * The branch an earlier run of this task made its worktree on, when its worktree is gone
    * (finished work, and the task brought back): it is made again on it. Absent, the task's
@@ -660,7 +662,6 @@ interface DefaultRemoteCandidate {
   readonly remoteBranch: string;
   readonly trackingRef: string;
   readonly shortName: string;
-  readonly configured?: true;
 }
 
 /** Read configured git remotes and `refs/remotes/*` tracking refs + symbolic HEADs. */
@@ -729,68 +730,42 @@ function splitRemoteShortName(
 }
 
 /**
- * Resolve ordered default remote branch candidates when `base` is omitted:
+ * Select one remote branch before fetching when `base` is omitted:
  * 1. Project-configured `defaultBranch` (ignoring task branches `yuki/task-*`)
  * 2. `origin/HEAD`, then any `<remote>/HEAD` symbolic ref
  * 3. `origin/main`, `origin/master`, then any `<remote>/(main|master)` tracking ref
  */
-function resolveDefaultRemoteCandidates(
+function resolveDefaultRemoteCandidate(
   remotes: readonly string[],
   refs: ReadonlyMap<string, string>,
   defaults: ReadonlyMap<string, string>,
   configuredDefaultBranch?: string | null | undefined,
-): DefaultRemoteCandidate[] {
-  if (remotes.length === 0) return [];
-  const seen = new Set<string>();
-  const list: DefaultRemoteCandidate[] = [];
-  const push = (candidate: DefaultRemoteCandidate | undefined) => {
-    if (candidate === undefined) return;
-    if (taskNumberFromBranch(candidate.remoteBranch) !== undefined) return;
-    if (seen.has(candidate.trackingRef)) return;
-    seen.add(candidate.trackingRef);
-    list.push(candidate);
-  };
-  const rawDefault = configuredDefaultBranch?.trim();
-  if (rawDefault && rawDefault !== "HEAD") {
-    const cleaned = rawDefault.replace(/^refs\/(heads|remotes)\//, "");
-    const direct = splitRemoteShortName(remotes, cleaned);
-    if (direct !== undefined) {
-      push({ ...direct, configured: true });
-    } else if (
-      cleaned !== "" &&
-      cleaned !== "HEAD" &&
-      !cleaned.startsWith("-") &&
-      taskNumberFromBranch(cleaned) === undefined
-    ) {
-      const preferredRemote = remotes.includes("origin")
-        ? "origin"
-        : remotes[0]!;
-      push({
-        remote: preferredRemote,
-        remoteBranch: cleaned,
-        trackingRef: `refs/remotes/${preferredRemote}/${cleaned}`,
-        shortName: `${preferredRemote}/${cleaned}`,
-        configured: true,
-      });
-    }
+): DefaultRemoteCandidate | undefined {
+  if (!remotes.length) return;
+  const preferred = remotes.includes("origin") ? "origin" : remotes[0]!;
+  const configured = configuredDefaultBranch
+    ?.trim()
+    .replace(/^refs\/(heads|remotes)\//, "");
+  if (configured && configured !== "HEAD") {
+    const target =
+      splitRemoteShortName(remotes, configured) ??
+      splitRemoteShortName(remotes, preferred + "/" + configured);
+    if (target && taskNumberFromBranch(target.remoteBranch) === undefined)
+      return target;
   }
-  const originHead = defaults.get("origin/HEAD");
-  if (originHead !== undefined) {
-    push(splitRemoteShortName(remotes, originHead));
-  }
-  for (const target of defaults.values()) {
-    push(splitRemoteShortName(remotes, target));
-  }
-  const wellKnown = [
-    "origin/main",
-    "origin/master",
+  for (const name of [
+    defaults.get("origin/HEAD"),
+    ...defaults.values(),
+    refs.has("origin/main") ? "origin/main" : undefined,
+    refs.has("origin/master") ? "origin/master" : undefined,
     ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/.test(name)),
-  ];
-  for (const name of wellKnown) {
-    if (!refs.has(name)) continue;
-    push(splitRemoteShortName(remotes, name));
+  ]) {
+    if (!name) continue;
+    const target = splitRemoteShortName(remotes, name);
+    if (target && taskNumberFromBranch(target.remoteBranch) === undefined)
+      return target;
   }
-  return list;
+  return undefined;
 }
 
 /**
@@ -817,14 +792,15 @@ async function syncDefaultRemoteTarget(
       shortName,
     );
   } catch (error) {
-    const isMissingGit =
-      error instanceof WorktreeFailure && error.message === GIT_MISSING;
-    const isAuthFailure =
-      error instanceof WorktreeFailure &&
-      classifyRemoteGitOutput(error.said) === "auth";
-    // Missing git or explicit authentication errors must surface rather than silently masking them.
-    // Otherwise (offline/network unreachable/timeout), safely fall back to the cached tracking ref.
-    if (beforeOid !== undefined && !isMissingGit && !isAuthFailure) {
+    // An authoritative rejection cannot be repaired by reusing a stale tracking ref.
+    if (
+      !(error instanceof WorktreeFailure) ||
+      error.message === GIT_MISSING ||
+      classifyRemoteGitOutput(error.said) === "auth" ||
+      /couldn't find remote ref/i.test(error.said)
+    )
+      throw error;
+    if (beforeOid !== undefined) {
       return {
         start: beforeOid,
         sync: {
@@ -897,43 +873,47 @@ async function resolveBaseSync(
   cwd: string,
   from: string | undefined,
   defaultBranch?: string | null | undefined,
+  remoteName?: string,
 ): Promise<ResolvedBase | undefined> {
   if (from === undefined || from === "") {
     const { remotes, refs, defaults } = await readRemoteTrackingRefs(
       runner,
       cwd,
     );
-    const defaultCandidates = resolveDefaultRemoteCandidates(
-      remotes,
+    if (remoteName && !remotes.includes(remoteName)) {
+      throw new WorktreeFailure(
+        "The project's Git remote is missing. Check the checkout settings.",
+        remoteName,
+      );
+    }
+    // A project can select a branch before the repository has a remote.
+    if (!remotes.length && defaultBranch) {
+      const local = defaultBranch.replace(/^refs\/heads\//, "");
+      if (
+        isValidBranchRef(local) &&
+        taskNumberFromBranch(local) === undefined
+      ) {
+        const selected = await syncLocalBranch(runner, cwd, local);
+        if (selected) return selected;
+        throw new WorktreeFailure(
+          "The project's default branch is missing. Check the project settings.",
+          local,
+        );
+      }
+    }
+    // A failed fetch must never change the branch selected for this task.
+    const target = resolveDefaultRemoteCandidate(
+      remoteName ? [remoteName] : remotes,
       refs,
       defaults,
       defaultBranch,
     );
-    if (defaultCandidates.length > 0) {
-      const primary = defaultCandidates[0]!;
-      try {
-        return await syncDefaultRemoteTarget(runner, cwd, primary);
-      } catch (error) {
-        // If a cached/stale configured default branch does not exist locally or remotely,
-        // fall through to `origin/HEAD` / `origin/main` / `origin/master` when available.
-        const isFatal =
-          error instanceof WorktreeFailure &&
-          (error.message === GIT_MISSING ||
-            classifyRemoteGitOutput(error.said) === "auth");
-        if (
-          primary.configured === true &&
-          !isFatal &&
-          !refs.has(primary.shortName) &&
-          defaultCandidates.length > 1
-        ) {
-          return await syncDefaultRemoteTarget(
-            runner,
-            cwd,
-            defaultCandidates[1]!,
-          );
-        }
-        throw error;
-      }
+    if (target) return syncDefaultRemoteTarget(runner, cwd, target);
+    if (remoteName && remotes.length > 1) {
+      throw new WorktreeFailure(
+        "Set a default branch for this repository in project settings.",
+        remoteName,
+      );
     }
     const head = await runner.ask(
       ["symbolic-ref", "--quiet", "HEAD"],
@@ -1230,6 +1210,7 @@ export async function prepareWorktree(
             input.projectPath,
             from,
             input.defaultBranch,
+            input.remoteName,
           )
         : undefined;
     const startRef = resolved?.start ?? from;

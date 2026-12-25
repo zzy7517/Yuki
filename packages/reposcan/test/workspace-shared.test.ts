@@ -26,12 +26,39 @@ import {
   isValidBranchRef,
   parseGhPullRequests,
   parseGlabMergeRequests,
+  selectAutomaticComparisonTarget,
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
   workspaceStatus,
   type WorkspaceOpsDeps,
 } from "../src/workspace-ops";
+
+it("keeps automatic comparisons on the bound remote, even with an origin HEAD", () => {
+  const available = {
+    refs: new Map([
+      ["origin/main", "1"],
+      ["review/develop", "2"],
+      ["review/release", "3"],
+    ]),
+    defaults: new Map([
+      ["origin/HEAD", "origin/main"],
+      ["review/HEAD", "review/develop"],
+    ]),
+  };
+  const pick = (remoteName: string, defaultBranch?: string) =>
+    selectAutomaticComparisonTarget(available, { remoteName, defaultBranch });
+  expect(pick("review")).toBe("review/develop");
+  expect(pick("review", "release")).toBe("review/release");
+  expect(pick("review", "main")).toBeNull();
+  expect(pick("missing")).toBeNull();
+  expect(
+    selectAutomaticComparisonTarget(available, {
+      defaultBranch: "unavailable",
+    }),
+  ).toBeNull();
+  expect(selectAutomaticComparisonTarget(available)).toBe("origin/main");
+});
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -354,6 +381,8 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
               state: "OPEN",
               isDraft: false,
               title: "Fix sidebar",
+              headRefName: "yuki/task-47",
+              isCrossRepository: false,
             },
           ]),
         };
@@ -368,6 +397,70 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
       },
     });
     expect(calls[0]).toContain("gh pr list --head=yuki/task-47");
+
+    expect(calls[0]).toContain("--repo github.com/org/app");
+
+    // A checkout may publish to GitLab even if origin points to a GitHub fork.
+    git(
+      root,
+      "remote",
+      "add",
+      "upstream",
+      "git@gitlab.example.com:team/app.git",
+    );
+    const pinned = {
+      root,
+      scope: "test",
+      remoteName: "upstream",
+      branch: "topic",
+    };
+    const gitlab = makeDeps(async (cmd, args) => {
+      expect(cmd).toBe("glab");
+      expect(args.join(" ")).toContain(
+        "--repo https://gitlab.example.com/team/app",
+      );
+      const mr = {
+        source_branch: "topic",
+        state: "opened",
+        source_project_id: 7,
+        target_project_id: 7,
+      };
+      return {
+        ok: true,
+        stdout: JSON.stringify([
+          {
+            ...mr,
+            iid: 19,
+            source_project_id: 8,
+            web_url: "https://gitlab.example.com/team/app/-/merge_requests/19",
+          },
+          {
+            ...mr,
+            iid: 10,
+            web_url: "https://gitlab.example.com/team/app/-/merge_requests/10",
+          },
+        ]),
+      };
+    });
+    expect(
+      await workspacePullRequest(
+        pinned,
+        makeDeps(async () => ({ ok: false, stdout: "", failure: "missing" })),
+      ),
+    ).toEqual({ canCreate: false, pullRequest: null });
+    expect(await workspacePullRequest(pinned, gitlab)).toMatchObject({
+      canCreate: false,
+      pullRequest: { number: 10 },
+    });
+    const missing = await workspacePullRequest(
+      { ...pinned, remoteName: "gone" },
+      makeDeps(async () => {
+        calls.push("unexpected");
+        return { ok: true, stdout: "[]" };
+      }),
+    );
+    expect(missing).toEqual({ pullRequest: null });
+    expect(calls).toHaveLength(1);
 
     // Default branches (main/master) never query gh/glab to avoid spurious fork PR matches.
     calls.length = 0;
