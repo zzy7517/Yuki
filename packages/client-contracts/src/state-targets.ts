@@ -195,6 +195,8 @@ export interface SessionLiveFactsView {
   serviceTier: string | null;
   goals: boolean;
   attribution: "none" | "opaque" | "attributed" | "nested";
+  /** Whether the currently open runtime session exposes `Session.contextBreakdown()`. */
+  contextBreakdown?: boolean;
 }
 
 /** Process status published on `taskWorkspace.terminals.<terminalId>.status`. */

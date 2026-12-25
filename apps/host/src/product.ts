@@ -3513,9 +3513,10 @@ export function registerProduct(deps: ProductDeps): Product {
       wire,
       "sessions",
       "breakdown",
-      async (args) => ({
-        breakdown: await sessions.breakdown(sessionOf(args).id),
-      }),
+      async (args) =>
+        await sessions.breakdownReport(sessionOf(args).id, {
+          includeRuntime: args.optionalBoolean("includeRuntime") ?? true,
+        }),
       { unordered: true },
     ),
     op(wire, "sessions", "resync", (args) => {

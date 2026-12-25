@@ -22,6 +22,7 @@ import type { ArtifactArgs, ArtifactResults } from "./artifacts";
 import type { BrowserHostArgs, BrowserHostResults } from "./browser";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
+import type { SessionBreakdownResult } from "./context-usage";
 import type { HostPluginsArgs, HostPluginsResults } from "./host-plugins";
 import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
@@ -472,8 +473,8 @@ export interface OperationResults extends UnknownResults {
     /** The runtime's session file, while the session is open. */
     nativeFile: { path: string | null };
     stopTask: { stopped: boolean };
-    /** What its context is made of: the runtime's own reading, which is oar's to shape. */
-    breakdown: { breakdown: unknown };
+    /** What its context is made of: host-injected sources plus optional runtime exact breakdown. */
+    breakdown: SessionBreakdownResult;
     /** The session was pushed afresh: what a client following one waits for. */
     resync: { session: string };
     history: SessionHistoryResult;
@@ -835,8 +836,8 @@ export interface SessionArgs {
   nativeFile: { session: string };
   /** Stop the turn a task's run is under, in this session. */
   stopTask: { session: string; taskId: string };
-  /** What the session's context is made of. */
-  breakdown: { session: string };
+  /** What the session's context is made of. Set `includeRuntime: false` to read host sources and cached snapshot without invoking the runtime. */
+  breakdown: { session: string; includeRuntime?: boolean };
   /** Push the session afresh: what a page following one waits for after a restart. */
   resync: { session: string };
   history: { session: string; beforeSeq?: number; limit?: number };

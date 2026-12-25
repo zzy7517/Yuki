@@ -87,6 +87,13 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 [Sessions.imageSupport](../../apps/host/src/sessions/index.ts) 在目标会话已打开时直接读取该会话的 `Live.takesImages`，否则读取静态声明（且只缓存明确的 `boolean` 值）。普通单聊与群聊轮次由 [Engine](../../apps/host/src/conversations/engine.ts) 在 [Sessions.run](../../apps/host/src/sessions/index.ts) 打开会话后再按权威结果 `live.takesImages` 生成提示词、文件说明与图片输入（并让冷启动窗口内到达的插话在 `Running.waitStarted()` 上等待首轮就绪后再注入，避免在打开阶段误降级为排队）；任务执行在 [TaskConversation](../../apps/host/src/tasks/conversation.ts) 打开会话后透传 `live.takesImages`。验证见 [attachment-files.test.ts](../../apps/host/test/attachment-files.test.ts) 与 [conversation-concurrency.test.ts](../../apps/host/test/conversation-concurrency.test.ts)。
 
+## 上下文来源与精确分项缓存
+
+[迁移 0069](../../apps/host/src/migrations/0069-session-context-sources.sql) 在 `session` 表增加 `context_sources_json`、`context_breakdown_json` 与 `context_breakdown_at`（不加入热路径 `COLUMNS`，仅按需读写）。[Sessions](../../apps/host/src/sessions/index.ts) 与 [context-sources.ts](../../apps/host/src/sessions/context-sources.ts) 将「上下文来源」分为两层：
+
+- **宿主已注入来源（跨全运行时、冷态/休眠可用）**：在 `#openRuntime` 记录实际被运行时接受的指令（`appendSystemPrompt` / 首轮 `firstTurn` / 恢复 `keptOnResume` 及字符规模）、Rust 构建加速提示、MCP 服务器、附加目录、禁用工具/受限模式；在 [Engine](../../apps/host/src/conversations/engine.ts) 与 [TaskConversation](../../apps/host/src/tasks/conversation.ts) 记录最近一轮注入的记忆、Leader 与位置说明、共享任务报告、简报/迁移历史及附件与产物；对升级前尚未记录过的冷态会话，按数据库配置派生 `basis: "configured"` 基线，明确标注按字符规模统计、非模型精确计费 token。
+- **运行时精确分项与快照缓存（按能力渐进增强）**：`sessions.<id>.liveFacts` 发布 `contextBreakdown` 布尔能力位（`live.session.contextBreakdown !== undefined`）。`sessions.breakdown` 支持可选参数 `includeRuntime`（默认 `true`；`false` 仅读宿主来源与已缓存快照，不触发 OAR 精确查询）。仅在会话存活且支持时按需调用一次 `Session.contextBreakdown()` 并按会话持久化最近快照（更换 `native_id` 时清零）；空闲回收或重启后返回带时间戳的缓存快照（`status: "cached"`），实时读取失败时保留宿主来源与已有快照并返回可读错误，解析失败视为未知。客户端 [ContextSourcesView](../../apps/client/src/pages/chat/context-sources-view.tsx) 由 [ContextTray](../../apps/client/src/pages/chat/context-tray.tsx) 与 [MemberContext](../../apps/client/src/pages/chat/run/member-context.tsx) 共用。验证见 [context-sources.test.ts](../../apps/host/test/context-sources.test.ts) 与 [composer-tone.test.tsx](../../apps/client/test/composer-tone.test.tsx)。
+
 ## 约束
 
 - 给人看的失败原因是一句英文，不含状态码和堆栈。运行时原话留在日志和该行的 `error` 里。

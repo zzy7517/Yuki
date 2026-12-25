@@ -136,3 +136,78 @@ export function displaySpend(
     ? value
     : `${value} (${locale.startsWith("zh") ? "部分" : "partial"})`;
 }
+
+/** Category of context injected by Setsuna (host-side, available across all runtimes). */
+export type HostContextSourceKind =
+  | "instructions"
+  | "rust_acceleration"
+  | "mcp_servers"
+  | "additional_directories"
+  | "disallowed_tools"
+  | "memory"
+  | "leader_overview"
+  | "shared_reports"
+  | "briefing"
+  | "attachments";
+
+/** Whether a host context source was observed during an actual open/turn or derived from config. */
+export type HostContextSourceStatus =
+  | "injected"
+  | "configured"
+  | "not_injected";
+
+/** One named detail row under a host-injected context source (e.g. MCP server, directory, file). */
+export interface HostContextSourceDetail {
+  readonly name: string;
+  readonly chars?: number;
+  readonly meta?: string;
+}
+
+/** One group of host-injected context sources. Character counts are NOT model billing tokens. */
+export interface HostContextSourceItem {
+  readonly kind: HostContextSourceKind;
+  readonly status: HostContextSourceStatus;
+  /** Text character length injected by Setsuna (not exact model billing tokens). */
+  readonly chars?: number;
+  /** Number of entries (servers, directories, tools, reports, files/images/artifacts). */
+  readonly count?: number;
+  /** Concise delivery mode or sub-kind (e.g. `appendSystemPrompt`, `firstTurn`, `keptOnResume`, `transfer`, `briefing`, `task_briefing`, `review_prompt`, `slash`, `leader`, `bug_review`). */
+  readonly mode?: string;
+  readonly items?: readonly HostContextSourceDetail[];
+}
+
+/** Host-side injected context inventory for a session, available even when dormant or non-Claude. */
+export interface SessionHostContextSources {
+  readonly basis: "observed" | "configured";
+  readonly runtime: string;
+  readonly observedAt: number;
+  /** Total character count across text-bearing host-injected sources (not model billing tokens). */
+  readonly totalChars: number;
+  readonly sources: readonly HostContextSourceItem[];
+}
+
+/** Lifecycle and capability status of exact runtime `Session.contextBreakdown()`. */
+export type RuntimeBreakdownStatus =
+  | "live"
+  | "cached"
+  | "available"
+  | "dormant"
+  | "unsupported"
+  | "failed";
+
+/** Metadata describing the exact runtime breakdown layer returned by `sessions.breakdown`. */
+export interface SessionRuntimeBreakdownMeta {
+  readonly status: RuntimeBreakdownStatus;
+  readonly live: boolean;
+  readonly supported: boolean;
+  readonly cached: boolean;
+  readonly observedAt: number | null;
+  readonly error?: string;
+}
+
+/** Full response of `sessions.breakdown` (backward-compatible with legacy `{ breakdown }` hosts). */
+export interface SessionBreakdownResult {
+  readonly breakdown: unknown;
+  readonly hostSources?: SessionHostContextSources;
+  readonly runtimeBreakdown?: SessionRuntimeBreakdownMeta;
+}

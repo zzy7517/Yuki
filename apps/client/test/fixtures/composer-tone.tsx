@@ -53,6 +53,8 @@ function Fixture() {
   const isHighContext = url.includes("high-context");
   const isTinyMetrics = url.includes("tiny-metrics");
   const withDetails = url.includes("details");
+  const isHostOnlyBreakdown = url.includes("host-only");
+  const isCachedBreakdown = url.includes("cached");
   const isDark = url.includes("dark");
   const initialPanelOpen = url.includes("panel-open");
   const showControls = !url.includes("clean");
@@ -440,6 +442,19 @@ function Fixture() {
                     tokens: 18_000,
                     maxTokens: 100_000,
                   },
+                  ...(isHostOnlyBreakdown
+                    ? {
+                        liveFacts: {
+                          effort: null,
+                          serviceTier: null,
+                          goals: false,
+                          attribution: "none" as const,
+                          contextBreakdown: false,
+                        },
+                      }
+                    : isCachedBreakdown
+                      ? { liveFacts: null }
+                      : {}),
                 }
               : {}),
           },
@@ -529,6 +544,70 @@ function Fixture() {
       };
     }
     if (target === "sessions" && action === "breakdown") {
+      const sampleHostSources = {
+        basis: "observed" as const,
+        runtime: isCachedBreakdown ? "claude" : "codex",
+        observedAt: now - 30_000,
+        totalChars: 2400,
+        sources: [
+          {
+            kind: "instructions" as const,
+            status: "injected" as const,
+            chars: 1200,
+            mode: "appendSystemPrompt",
+          },
+          {
+            kind: "mcp_servers" as const,
+            status: "injected" as const,
+            count: 2,
+            items: [{ name: "yuki" }, { name: "yuki-browser" }],
+          },
+          {
+            kind: "briefing" as const,
+            status: "injected" as const,
+            chars: 1200,
+            mode: "briefing",
+          },
+        ],
+      };
+      if (isHostOnlyBreakdown) {
+        return {
+          breakdown: null,
+          hostSources: sampleHostSources,
+          runtimeBreakdown: {
+            status: "unsupported",
+            live: true,
+            supported: false,
+            cached: false,
+            observedAt: null,
+          },
+        };
+      }
+      if (isCachedBreakdown) {
+        return {
+          breakdown: {
+            tokens: 128000,
+            contextWindow: 200000,
+            categories: [
+              { name: "System prompt", kind: "used", tokens: 120000 },
+              {
+                name: "Memory files",
+                kind: "used",
+                tokens: 8000,
+                items: [{ name: "AGENTS.md", tokens: 8000 }],
+              },
+            ],
+          },
+          hostSources: sampleHostSources,
+          runtimeBreakdown: {
+            status: "cached",
+            live: false,
+            supported: true,
+            cached: true,
+            observedAt: now - 120_000,
+          },
+        };
+      }
       return {
         breakdown: url.includes("empty")
           ? null

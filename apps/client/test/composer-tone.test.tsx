@@ -306,6 +306,49 @@ test("unavailable context sources retain the live reading and totals", async () 
   expect(app.shows("id:context-sources")).toBe(false);
 });
 
+test("non-Claude sessions display host-injected sources and hide runtime breakdown refresh", async () => {
+  const app = await open(fixture, {
+    width: 1100,
+    height: 820,
+    locale: "en-US",
+    platform: "macos",
+    urlScheme: "yuki://fixture/details-host-only",
+  });
+  await app.waitFor("id:composer-token-meter");
+  await app.hover("id:composer-metric-context");
+  await app.waitFor("id:composer-tray-usage");
+  await app.press("label:Context sources");
+  await app.waitFor("id:host-context-sources");
+  const all = app.texts().join("\n");
+  expect(all).toContain("Host-injected sources");
+  expect(all).toContain("Instructions");
+  expect(all).toContain("MCP servers");
+  expect(all).toContain("does not report per-item token breakdown");
+  expect(all).not.toContain("Refresh runtime breakdown");
+  expect(all).not.toContain("Query runtime breakdown");
+});
+
+test("dormant Claude sessions display cached breakdown snapshot alongside host-injected sources", async () => {
+  const app = await open(fixture, {
+    width: 1100,
+    height: 820,
+    locale: "en-US",
+    platform: "macos",
+    urlScheme: "yuki://fixture/details-cached",
+  });
+  await app.waitFor("id:composer-token-meter");
+  await app.hover("id:composer-metric-context");
+  await app.waitFor("id:composer-tray-usage");
+  await app.press("label:Context sources");
+  await app.waitFor("id:host-context-sources");
+  const all = app.texts().join("\n");
+  expect(all).toContain("Last queried snapshot");
+  expect(all).toContain("Session is idle. Showing the last queried snapshot");
+  expect(all).toContain("Memory files");
+  expect(all).toContain("Host-injected sources");
+  expect(all).not.toContain("Refresh runtime breakdown");
+});
+
 test("hovering usage or context opens one interactive tray without moving the editor", async () => {
   const app = await open(fixture, {
     width: 1280,

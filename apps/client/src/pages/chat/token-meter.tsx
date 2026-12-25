@@ -234,7 +234,12 @@ export function TokenBreakdown(props: { details: SessionDetails }) {
   );
   return (
     <If when={props.details.showContext()} else={content()}>
-      <ContextTray session={props.details.session()}>{content()}</ContextTray>
+      <ContextTray
+        session={props.details.session()}
+        agentId={props.details.agentId()}
+      >
+        {content()}
+      </ContextTray>
     </If>
   );
 }

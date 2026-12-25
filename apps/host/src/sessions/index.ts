@@ -71,6 +71,7 @@ import type {
   NativeChildStep,
   NativeChildView,
   RustSessionActivation,
+  SessionBreakdownResult,
   ThinkingLevel,
   TranscriptSection,
   Usage,
@@ -98,6 +99,19 @@ import { messageOf, newId, type Row, type Store } from "../store";
 import { publish } from "../wire";
 import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
+import { ADHD_STYLE } from "../project-style";
+import {
+  buildHostContextSources,
+  defaultRuntimeSupportsBreakdown,
+  isValidContextBreakdown,
+  parseStoredBreakdown,
+  parseStoredContextSources,
+  type BaselineLaunchSources,
+  type StoredLaunchContextSources,
+  type StoredSessionContextSources,
+  type StoredTurnContextSources,
+} from "./context-sources";
+export type { StoredTurnContextSources };
 import {
   detailFromPersisted,
   loadNativeChildRecord,
@@ -722,6 +736,8 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
    * it, and only a turn that answers one has `answer_request`.
    */
   request?: string;
+  /** Structured host-injected context metadata recorded when this turn starts. */
+  contextSources?: StoredTurnContextSources | undefined;
 }
 
 interface ProjectSessionSettings {
@@ -3195,6 +3211,7 @@ export class Sessions {
       | ((live: Live) => Promise<{
           prompt: string;
           images: readonly InputImage[];
+          contextSources?: StoredTurnContextSources | undefined;
         }>),
     name: string,
     hooks: TurnOptions &
@@ -3217,7 +3234,13 @@ export class Sessions {
     let first = await this.open(record, agent, name, hooks);
     first.chat = hooks.chat ?? null;
     first.record.spokeIn = hooks.chat ?? null;
-    let prepared: { prompt: string; images: readonly InputImage[] } | undefined;
+    let prepared:
+      | {
+          prompt: string;
+          images: readonly InputImage[];
+          contextSources?: StoredTurnContextSources | undefined;
+        }
+      | undefined;
     for (let attempt = 0; ; attempt++) {
       if (hooks.go !== undefined && !hooks.go())
         return { end: { status: "aborted" }, rows: [], record: first.record };
@@ -3271,15 +3294,23 @@ export class Sessions {
                 prompt,
                 sessionInstructions(agent, first.fallbackStyle),
               );
+        const turnSources = prepared.contextSources ?? hooks.contextSources;
+        const onStart =
+          (first.fallbackStyle && !hooks.verbatim) || turnSources !== undefined
+            ? (start: { runFrom: number; sessionId: string }) => {
+                if (first.fallbackStyle && !hooks.verbatim) {
+                  first.fallbackStyle = "";
+                }
+                if (turnSources !== undefined) {
+                  this.#saveTurnContextSources(start.sessionId, turnSources);
+                }
+                hooks.onStart?.(start);
+              }
+            : hooks.onStart;
         return {
           ...(await first.prompt(
             words,
-            first.fallbackStyle && !hooks.verbatim
-              ? (start) => {
-                  first.fallbackStyle = "";
-                  hooks.onStart?.(start);
-                }
-              : hooks.onStart,
+            onStart,
             prepared.images,
             hooks.origin,
             hooks.taskRunId ?? null,
@@ -3788,7 +3819,304 @@ export class Sessions {
   async breakdown(recordId: string): Promise<ContextBreakdown | null> {
     const live = this.#live.get(recordId);
     if (live === undefined) return null;
-    return await live.breakdown();
+    const result = await live.breakdown();
+    if (result !== null && isValidContextBreakdown(result)) {
+      this.#saveBreakdownSnapshot(recordId, result, this.#now());
+    }
+    return result;
+  }
+
+  /**
+   * Full context sources report for a session: always returns host-injected sources (even when
+   * dormant or on non-Claude runtimes), plus optional exact runtime `contextBreakdown()` and
+   * cached snapshot fallback.
+   */
+  async breakdownReport(
+    recordId: string,
+    options?: { readonly includeRuntime?: boolean | undefined },
+  ): Promise<SessionBreakdownResult> {
+    const record = this.get(recordId);
+    if (record === undefined) return { breakdown: null };
+    const includeRuntime = options?.includeRuntime !== false;
+    const persisted = this.#readPersistedContext(recordId);
+    const hostSources = buildHostContextSources({
+      runtime: record.runtime,
+      stored: persisted.sources,
+      baseline:
+        persisted.sources?.launch === undefined
+          ? this.#baselineContextSources(record)
+          : {
+              instructionsChars: 0,
+              hasProjectStyle: false,
+              mcpServers: [],
+              additionalDirectories: [],
+              disallowedTools: [],
+            },
+      now: this.#now(),
+    });
+    const cachedBreakdown = persisted.breakdown;
+    const cachedAt = cachedBreakdown !== null ? persisted.breakdownAt : null;
+    const live = this.#live.get(recordId);
+    const liveSupports =
+      live !== undefined
+        ? live.session.contextBreakdown !== undefined
+        : undefined;
+    const knownSupports =
+      liveSupports ??
+      persisted.sources?.launch?.supportsBreakdown ??
+      (cachedBreakdown !== null
+        ? true
+        : defaultRuntimeSupportsBreakdown(record.runtime));
+
+    if (live !== undefined && liveSupports === true) {
+      if (!includeRuntime) {
+        return {
+          breakdown: cachedBreakdown,
+          hostSources,
+          runtimeBreakdown: {
+            status: cachedBreakdown !== null ? "cached" : "available",
+            live: true,
+            supported: true,
+            cached: cachedBreakdown !== null,
+            observedAt: cachedAt,
+          },
+        };
+      }
+      try {
+        const fresh = await live.breakdown();
+        if (fresh !== null && isValidContextBreakdown(fresh)) {
+          const observedAt = this.#now();
+          this.#saveBreakdownSnapshot(recordId, fresh, observedAt);
+          return {
+            breakdown: fresh,
+            hostSources,
+            runtimeBreakdown: {
+              status: "live",
+              live: true,
+              supported: true,
+              cached: false,
+              observedAt,
+            },
+          };
+        }
+        return {
+          breakdown: cachedBreakdown,
+          hostSources,
+          runtimeBreakdown: {
+            status: cachedBreakdown !== null ? "cached" : "unsupported",
+            live: true,
+            supported: cachedBreakdown !== null,
+            cached: cachedBreakdown !== null,
+            observedAt: cachedAt,
+          },
+        };
+      } catch (error) {
+        const errText = messageOf(error);
+        return {
+          breakdown: cachedBreakdown,
+          hostSources,
+          runtimeBreakdown: {
+            status: cachedBreakdown !== null ? "cached" : "failed",
+            live: true,
+            supported: true,
+            cached: cachedBreakdown !== null,
+            observedAt: cachedAt,
+            error: errText,
+          },
+        };
+      }
+    }
+
+    if (live !== undefined) {
+      return {
+        breakdown: null,
+        hostSources,
+        runtimeBreakdown: {
+          status: "unsupported",
+          live: true,
+          supported: false,
+          cached: false,
+          observedAt: null,
+        },
+      };
+    }
+
+    if (cachedBreakdown !== null) {
+      return {
+        breakdown: cachedBreakdown,
+        hostSources,
+        runtimeBreakdown: {
+          status: "cached",
+          live: false,
+          supported: true,
+          cached: true,
+          observedAt: cachedAt,
+        },
+      };
+    }
+
+    return {
+      breakdown: null,
+      hostSources,
+      runtimeBreakdown: {
+        status: knownSupports ? "dormant" : "unsupported",
+        live: false,
+        supported: knownSupports,
+        cached: false,
+        observedAt: null,
+      },
+    };
+  }
+
+  #readPersistedContext(recordId: string): {
+    sources: StoredSessionContextSources | null;
+    breakdown: ContextBreakdown | null;
+    breakdownAt: number | null;
+  } {
+    const row = this.#store.get<{
+      context_sources_json: string | null;
+      context_breakdown_json: string | null;
+      context_breakdown_at: number | null;
+    }>(
+      "SELECT context_sources_json, context_breakdown_json, context_breakdown_at FROM session WHERE id = ?",
+      recordId,
+    );
+    if (row === undefined) {
+      return { sources: null, breakdown: null, breakdownAt: null };
+    }
+    return {
+      sources: parseStoredContextSources(row.context_sources_json),
+      breakdown: parseStoredBreakdown(row.context_breakdown_json),
+      breakdownAt:
+        typeof row.context_breakdown_at === "number"
+          ? row.context_breakdown_at
+          : null,
+    };
+  }
+
+  #saveLaunchContextSources(
+    recordId: string,
+    launch: StoredLaunchContextSources,
+  ): void {
+    const prev = this.#readPersistedContext(recordId).sources;
+    const next: StoredSessionContextSources = {
+      ...(prev?.lastTurn === undefined ? {} : { lastTurn: prev.lastTurn }),
+      launch,
+    };
+    this.#store.run(
+      "UPDATE session SET context_sources_json = ? WHERE id = ?",
+      JSON.stringify(next),
+      recordId,
+    );
+  }
+
+  #saveTurnContextSources(
+    recordId: string,
+    lastTurn: StoredTurnContextSources,
+  ): void {
+    const prev = this.#readPersistedContext(recordId).sources;
+    const next: StoredSessionContextSources = {
+      ...(prev?.launch === undefined ? {} : { launch: prev.launch }),
+      lastTurn,
+    };
+    this.#store.run(
+      "UPDATE session SET context_sources_json = ? WHERE id = ?",
+      JSON.stringify(next),
+      recordId,
+    );
+  }
+
+  #saveBreakdownSnapshot(
+    recordId: string,
+    breakdown: ContextBreakdown,
+    observedAt: number,
+  ): void {
+    this.#store.run(
+      "UPDATE session SET context_breakdown_json = ?, context_breakdown_at = ? WHERE id = ?",
+      JSON.stringify(breakdown),
+      observedAt,
+      recordId,
+    );
+  }
+
+  #baselineContextSources(record: SessionRecord): BaselineLaunchSources {
+    const agent = this.#agentOf(record.agentId);
+    const leader = this.isLeader(record);
+    const bugReview = this.#bugReview(record);
+    let projectId = record.projectId;
+    if (projectId === null && record.conversationId !== null) {
+      projectId =
+        this.#store.value<string | null>(
+          "SELECT project_id FROM conversation WHERE id = ?",
+          record.conversationId,
+        ) ?? null;
+    }
+    if (projectId === null && record.taskId !== null) {
+      projectId =
+        this.#store.value<string | null>(
+          "SELECT project_id FROM task WHERE id = ?",
+          record.taskId,
+        ) ?? null;
+    }
+    const adhdRow =
+      projectId !== null
+        ? this.#store.get<{ kind: string; adhd_mode: number | null }>(
+            "SELECT kind, adhd_mode FROM project WHERE id = ?",
+            projectId,
+          )
+        : undefined;
+    const hasProjectStyle =
+      adhdRow?.kind === "project" && Number(adhdRow.adhd_mode) === 1;
+    const style = hasProjectStyle ? ADHD_STYLE : "";
+    const instructions =
+      record.purpose === "naming" || agent === undefined
+        ? ""
+        : sessionInstructions(agent, style);
+
+    const mcpServers: string[] = [];
+    if (record.purpose === "chat") {
+      if (this.#conversationTools !== undefined) mcpServers.push("yuki");
+      if (!leader && !bugReview && this.#browserTools !== undefined)
+        mcpServers.push("yuki-browser");
+      if (!leader && !bugReview && agent !== undefined) {
+        for (const srv of this.#mcp?.serversFor(agent.id, record.runtime) ??
+          []) {
+          mcpServers.push(srv.name);
+        }
+      }
+    }
+
+    const additionalDirectories: string[] = [];
+    if (projectId !== null) {
+      const dirs = this.#store.all<{ path: string }>(
+        "SELECT d.path FROM project_directory link JOIN directory d ON d.id = link.directory_id WHERE link.project_id = ? ORDER BY link.position ASC",
+        projectId,
+      );
+      for (const dir of dirs) {
+        if (dir.path !== record.cwd) additionalDirectories.push(dir.path);
+      }
+    }
+
+    const restrictions = bugReview
+      ? bugReviewRuntimeOptions(record.runtime)
+      : undefined;
+    const disallowedTools =
+      restrictions?.disallowedTools ??
+      disallowedToolsFor(record.runtime, {}, false) ??
+      [];
+
+    return {
+      instructionsChars: instructions.length,
+      hasProjectStyle,
+      mcpServers,
+      additionalDirectories,
+      disallowedTools,
+      ...(bugReview
+        ? { restriction: "bug_review" as const }
+        : leader
+          ? { restriction: "leader" as const }
+          : {}),
+    };
   }
 
   /** Words into the turn of this session, when one is under way and the runtime takes them. */
@@ -4843,18 +5171,21 @@ export class Sessions {
       settings,
       request,
     );
+    let activeOptions = options;
     let record = first;
     let started: {
       session: Session;
       instructed: boolean;
       rustActivation: RustSessionActivation;
+      built: SessionOptions;
+      kept: Kept;
     };
     try {
       try {
         started = await this.#startSession(
           runtime,
           installation,
-          options,
+          activeOptions,
           askEffort,
           record,
           rust,
@@ -4866,7 +5197,7 @@ export class Sessions {
           `[sessions] ${record.runtime} no longer has session ${record.nativeId}; the conversation starts a new one`,
         );
         record = this.#replace(record);
-        const afresh = this.#options(
+        activeOptions = this.#options(
           runtime,
           installation,
           record,
@@ -4883,7 +5214,7 @@ export class Sessions {
         started = await this.#startSession(
           runtime,
           installation,
-          afresh,
+          activeOptions,
           askEffort,
           record,
           rust,
@@ -4903,17 +5234,17 @@ export class Sessions {
       await tools?.close().catch(() => undefined);
       throw new Unavailable("The runtime did not create a separate session");
     }
+    const wasResumed = record.nativeId !== null;
     record.usageSeq = null;
     if (record.runtime === "codex") record.chargedUsage = null;
     const live = this.#makeLive(record, remote, {
       session,
-      resumed: record.nativeId !== null,
+      resumed: wasResumed,
       leader,
       instructed: started.instructed,
-      fallbackStyle:
-        started.instructed || record.nativeId !== null ? "" : style,
+      fallbackStyle: started.instructed || wasResumed ? "" : style,
       tools,
-      images: sessionImages(session, options.images),
+      images: sessionImages(session, activeOptions.images),
       directories,
       rustSignature: rust.signature,
       rustActivation: started.rustActivation,
@@ -4929,13 +5260,66 @@ export class Sessions {
     }
     record.updatedAt = this.#now();
     this.#store.run(
-      "UPDATE session SET native_id = ?, native_session_file = CASE WHEN ? THEN NULL ELSE native_session_file END, native_file_verified_at = CASE WHEN ? THEN NULL ELSE native_file_verified_at END, updated_at = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
+      "UPDATE session SET native_id = ?, native_session_file = CASE WHEN ? THEN NULL ELSE native_session_file END, native_file_verified_at = CASE WHEN ? THEN NULL ELSE native_file_verified_at END, context_breakdown_json = CASE WHEN ? THEN NULL ELSE context_breakdown_json END, context_breakdown_at = CASE WHEN ? THEN NULL ELSE context_breakdown_at END, updated_at = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
       session.id,
+      nativeChanged ? 1 : 0,
+      nativeChanged ? 1 : 0,
       nativeChanged ? 1 : 0,
       nativeChanged ? 1 : 0,
       record.updatedAt,
       record.id,
     );
+    const rustNoteChars =
+      started.kept.appendSystemPrompt &&
+      started.kept.env &&
+      activeOptions.localRustNoteChars > 0
+        ? activeOptions.localRustNoteChars
+        : started.rustActivation.status === "active" &&
+            record.purpose !== "naming" &&
+            started.kept.appendSystemPrompt &&
+            typeof started.rustActivation.binaryPath === "string" &&
+            started.rustActivation.binaryPath !== "" &&
+            (started.rustActivation.pathShadowed || record.runtime === "codex")
+          ? rustAccelerationPromptNote(
+              started.rustActivation.binaryPath,
+              started.rustActivation.pathShadowed === true,
+            ).length
+          : 0;
+    const launchInstructionsMode = started.instructed
+      ? ("appendSystemPrompt" as const)
+      : wasResumed && activeOptions.keepsInstructionsOnResume
+        ? ("keptOnResume" as const)
+        : ("firstTurn" as const);
+    const mcpNames = started.built.mcpServers?.map((srv) => srv.name) ?? [];
+    const extraDirs = started.built.additionalDirectories ?? [];
+    const disallowed = started.built.disallowedTools ?? [];
+    this.#saveLaunchContextSources(record.id, {
+      observedAt: record.updatedAt,
+      runtime: record.runtime,
+      supportsBreakdown: session.contextBreakdown !== undefined,
+      ...(activeOptions.instructionsChars > 0
+        ? {
+            instructions: {
+              chars: activeOptions.instructionsChars,
+              mode: launchInstructionsMode,
+              ...(activeOptions.hasProjectStyle
+                ? { hasProjectStyle: true }
+                : {}),
+            },
+          }
+        : {}),
+      ...(rustNoteChars > 0
+        ? { rustAcceleration: { chars: rustNoteChars } }
+        : {}),
+      ...(mcpNames.length > 0 ? { mcpServers: mcpNames } : {}),
+      ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}),
+      ...(disallowed.length > 0 ? { disallowedTools: disallowed } : {}),
+      ...(activeOptions.bugReview
+        ? { restriction: "bug_review" as const }
+        : leader
+          ? { restriction: "leader" as const }
+          : {}),
+    });
     this.#rustActivations.set(record.id, started.rustActivation);
     this.#registerLive(live);
     void this.#captureNativeFile(live);
@@ -4980,6 +5364,11 @@ export class Sessions {
   ): {
     build: (kept: Kept) => SessionOptions;
     instructed: boolean;
+    instructionsChars: number;
+    keepsInstructionsOnResume: boolean;
+    hasProjectStyle: boolean;
+    localRustNoteChars: number;
+    bugReview: boolean;
     /** Whether a prompt on this runtime may carry images, if declared before open. */
     images: boolean | undefined;
     initialRustActivation: RustSessionActivation;
@@ -5069,6 +5458,11 @@ export class Sessions {
         : undefined;
     return {
       instructed,
+      instructionsChars: instructions.length,
+      keepsInstructionsOnResume: keeps,
+      hasProjectStyle: style !== "",
+      localRustNoteChars: localRustNote?.length ?? 0,
+      bugReview,
       images: declaredImages(runtime, installation),
       initialRustActivation,
       hasLocalRustEnv: localRustEnv !== undefined,
@@ -5175,6 +5569,8 @@ export class Sessions {
     session: Session;
     instructed: boolean;
     rustActivation: RustSessionActivation;
+    built: SessionOptions;
+    kept: Kept;
   }> {
     // On a daemon-hosted machine (SSH or local SessionBroker) the session is opened by hostId.
     const isSsh =
@@ -5214,7 +5610,8 @@ export class Sessions {
     let rustActivation = options.initialRustActivation;
     for (;;) {
       try {
-        const session = await open(options.build(kept));
+        const built = options.build(kept);
+        const session = await open(built);
         if (isSsh && runtime instanceof ThinRuntime) {
           rustActivation =
             runtime.runtimes.rustActivationOf(session.id) ??
@@ -5230,6 +5627,8 @@ export class Sessions {
           session,
           instructed: options.instructed && kept.appendSystemPrompt,
           rustActivation,
+          built,
+          kept: { ...kept },
         };
       } catch (error) {
         // The runtime does not accept session-level env overrides: fall back to the default
@@ -5793,6 +6192,7 @@ export class Sessions {
             serviceTier: live.session.serviceTier().value,
             goals: live.session.goal !== undefined,
             attribution: live.session.capabilities.attribution,
+            contextBreakdown: live.session.contextBreakdown !== undefined,
           };
         },
       }),
