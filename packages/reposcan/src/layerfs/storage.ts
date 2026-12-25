@@ -18,11 +18,13 @@ async function directory(root: string, ...parts: string[]): Promise<string> {
   return path;
 }
 
-function isRecord(data: unknown): data is Record<string, unknown> {
+export function isRecord(data: unknown): data is Record<string, unknown> {
   return typeof data === "object" && data !== null && !Array.isArray(data);
 }
 
-async function record(path: string): Promise<Record<string, unknown>> {
+export async function readLayerJsonRecord(
+  path: string,
+): Promise<Record<string, unknown>> {
   const info = await lstat(path);
   if (!info.isFile() || info.size > 65_536) {
     throw new Error("Unexpected LayerFS record");
@@ -33,6 +35,8 @@ async function record(path: string): Promise<Record<string, unknown>> {
   }
   return data;
 }
+
+const record = readLayerJsonRecord;
 
 // Blocks include free pages within the database. They say nothing about
 // reclaimable bytes, shared extents, or the eventual result of a checkpoint.

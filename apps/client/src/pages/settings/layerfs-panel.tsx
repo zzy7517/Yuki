@@ -16,7 +16,7 @@ import { StatusDot } from "../../components/status-dot";
 import { control, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { showToast } from "../../components/toast";
-import { createFieldValidation, Field } from "../../ui";
+import { createFieldValidation, Field, settingFieldStyle } from "../../ui";
 import { RuntimeButton } from "./agents/runtime";
 import { useHost } from "../../services/host";
 import { refusalCode } from "../../services/leader-refusal";
@@ -549,10 +549,12 @@ export function LayerPanel(props: {
                     <Field
                       label={uiText("layerMountLimit")}
                       value={limitDraft()}
-                      compact
                       maxLength={3}
                       invalid={!!limitValidation.error()}
-                      style={{ width: limitFieldWidth }}
+                      style={settingFieldStyle(
+                        limitFieldWidth,
+                        !!limitValidation.error(),
+                      )}
                       onChange={(value) => {
                         limitDraft.set(value);
                         limitMessage.set("");

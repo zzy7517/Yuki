@@ -1096,15 +1096,7 @@ export class WorkspaceCleanup {
   ): Promise<WorkspaceCleanupRunRow> {
     const key = taskKey(one.task.id, one.directoryId);
     const directory = this.#directory(one.directoryId);
-    // The task's sessions work from its first directory's worktree: when
-    // that one is gone they have nowhere to be, though a worktree of the task in another project
-    // is still there. When the last one goes, they have nowhere to be whatever.
-    const nowhere =
-      one.task.workspaces[0]?.directoryId === one.directoryId ||
-      one.task.workspaces.every(
-        (workspace) =>
-          workspace.directoryId === one.directoryId || workspace.path === null,
-      );
+    const nowhere = this.#leavesNowhere(one);
     if (this.#deps.running(one.task.id))
       return { key, outcome: "kept", cause: "run-going" };
     this.#taking.add(one.task.id);
@@ -1144,6 +1136,21 @@ export class WorkspaceCleanup {
       this.#taking.delete(one.task.id);
       this.#deps.settled?.(one.task.id);
     }
+  }
+
+  /**
+   * The task's sessions work from its first directory's worktree: when that one is gone they have
+   * nowhere to be, though a worktree in another project stays. When the last one goes, they have
+   * nowhere to be whatever.
+   */
+  #leavesNowhere(one: Claimed): boolean {
+    return (
+      one.task.workspaces[0]?.directoryId === one.directoryId ||
+      one.task.workspaces.every(
+        (workspace) =>
+          workspace.directoryId === one.directoryId || workspace.path === null,
+      )
+    );
   }
 
   /** What the bookkeeping of a worktree that is gone: its path, its facts, its sessions. */
@@ -1218,11 +1225,7 @@ export class WorkspaceCleanup {
           skip("upgrade");
           continue;
         }
-        const nowhere =
-          one.task.workspaces[0]?.directoryId === one.directoryId ||
-          one.task.workspaces.every(
-            (w) => w.directoryId === one.directoryId || w.path === null,
-          );
+        const nowhere = this.#leavesNowhere(one);
         this.#taking.add(one.task.id);
         try {
           if (this.#deps.running(one.task.id)) {
