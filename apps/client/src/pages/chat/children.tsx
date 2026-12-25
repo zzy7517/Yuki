@@ -35,6 +35,21 @@ const STATUS_KEYS = {
   stopped: "centerSubagentStatusStopped",
 } as const;
 
+export function effectiveNativeChildStatus(
+  child: Pick<NativeChildView, "status" | "noTerminalEvent">,
+  parentRunning?: boolean,
+  fallbackTerminal: "completed" | "stopped" = "completed",
+): NativeChildView["status"] {
+  if (
+    child.status === "running" &&
+    child.noTerminalEvent === true &&
+    parentRunning === false
+  ) {
+    return fallbackTerminal;
+  }
+  return child.status;
+}
+
 export function nativeChildStatusLabel(
   status: NativeChildView["status"],
 ): string {

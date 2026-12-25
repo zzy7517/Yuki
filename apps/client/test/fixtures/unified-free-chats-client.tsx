@@ -580,6 +580,41 @@ function Fixture() {
     updatedAt: now + 2,
   };
 
+  const antigravityReviewMode = signal(false);
+
+  const antigravityChildren: NativeChildView[] = [
+    {
+      id: "agy-stale-1",
+      name: "Lody Preview Diff GenUI Researcher",
+      status: "running",
+      background: true,
+      runtime: "antigravity",
+      capability: "summary_only",
+      noTerminalEvent: true,
+      depth: 0,
+      rounds: 1,
+      stepCount: 0,
+      summary: "[research] Audit preview diff",
+      startedAt: now,
+      updatedAt: now,
+    },
+    {
+      id: "agy-stopped-2",
+      name: "Lody UX Workflow Researcher",
+      status: "stopped",
+      background: true,
+      runtime: "antigravity",
+      capability: "summary_only",
+      noTerminalEvent: true,
+      depth: 0,
+      rounds: 1,
+      stepCount: 1,
+      summary: "[research] Audit UX workflow",
+      startedAt: now + 1,
+      updatedAt: now + 2,
+    },
+  ];
+
   const failedSubagent: NativeChildView = {
     id: "child-failed-3",
     name: "Verify lint",
@@ -744,7 +779,13 @@ function Fixture() {
       "tasks.t102": { sections: { task: task102Archived } },
       "sessions.sess-exec-101": {
         sections: {
-          nativeChildren: [subagent, completedSubagent, failedSubagent],
+          core: {
+            session: "sess-exec-101",
+            running: !antigravityReviewMode() && t101.status === "in_progress",
+          },
+          nativeChildren: antigravityReviewMode()
+            ? antigravityChildren
+            : [subagent, completedSubagent, failedSubagent],
         },
       },
       [subagentDetail.streamTarget]: {
@@ -1111,6 +1152,14 @@ function Fixture() {
                 onPress={() => {
                   projects.push({ ...projects[0]!, id: "p2", name: "hahaha" });
                   related.set(true);
+                  sync();
+                }}
+              />
+              <Button
+                label="In review Antigravity"
+                onPress={() => {
+                  task101Status.set("in_review");
+                  antigravityReviewMode.set(true);
                   sync();
                 }}
               />

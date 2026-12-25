@@ -5,6 +5,7 @@ import type {
   MemberView,
   NativeChildView,
   ProjectView,
+  ViewCore,
 } from "@yuki/client-contracts";
 import { executorOf } from "@yuki/client-contracts";
 import type { MotionSpec, Point, ViewRef } from "nsh";
@@ -50,6 +51,7 @@ import {
   taskTabs,
 } from "../pages/chat/center-tabs-state";
 import {
+  effectiveNativeChildStatus,
   nativeChildStatusKind,
   nativeChildStatusLabel,
   nativeChildStatusTone,
@@ -249,6 +251,21 @@ export function TaskL2Children(props: {
           )
           .sort((a, b) => activityOf(b) - activityOf(a)),
   );
+  const parentRunning = computed(() => {
+    if (running(props.task)) return true;
+    const id = taskSessionId();
+    const core = id
+      ? host.section<ViewCore>(`sessions.${id}`, "core")
+      : undefined;
+    if (core !== undefined) return core.running;
+    return false;
+  });
+  const settledFallback = (): "completed" | "stopped" =>
+    props.task.status === "cancelled" ||
+    props.task.runStatus === "interrupted" ||
+    props.task.runStatus === "failed"
+      ? "stopped"
+      : "completed";
   const subagents = computed<NativeChildView[]>(() => {
     const id = taskSessionId();
     if (!id) return [];
@@ -391,10 +408,16 @@ export function TaskL2Children(props: {
                 tabs().activeId() === subagentTabId(id!, child().id)
               );
             };
-            const statusKind = () => nativeChildStatusKind(child().status);
-            const statusTone = () => nativeChildStatusTone(child().status);
-            const statusLabel = () => nativeChildStatusLabel(child().status);
-            const showStatusTag = () => child().status !== "completed";
+            const status = () =>
+              effectiveNativeChildStatus(
+                child(),
+                parentRunning(),
+                settledFallback(),
+              );
+            const statusKind = () => nativeChildStatusKind(status());
+            const statusTone = () => nativeChildStatusTone(status());
+            const statusLabel = () => nativeChildStatusLabel(status());
+            const showStatusTag = () => status() !== "completed";
             const description = () =>
               `${child().name} · ${uiText("subagentTag")} · ${statusLabel()}`;
             return (

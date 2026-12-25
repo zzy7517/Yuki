@@ -4089,6 +4089,7 @@ export function registerProduct(deps: ProductDeps): Product {
     recover(): void {
       engine.recover();
       schedules.recover();
+      sessions.recoverNativeChildren();
     },
     interruptible(): UpgradeBusy[] {
       const onThisMachine = (machineId: string | null): boolean =>

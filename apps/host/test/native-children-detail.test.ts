@@ -559,7 +559,9 @@ describe("native subagent routing across runtimes", () => {
 
     const p = puppet("vibe");
     const { live } = openLive(p, "vibe");
+    let say: (body: Say) => void = () => undefined;
     p.play((emit) => {
+      say = emit;
       for (const body of [
         ...listEvents,
         ...failedSpawnEvents,
@@ -567,15 +569,27 @@ describe("native subagent routing across runtimes", () => {
       ]) {
         emit(body);
       }
-      end(emit);
     });
     try {
-      await live.prompt("delegate in vibe");
-      const views = live.nativeChildren.view();
-      expect(views).toHaveLength(1);
-      expect(views[0]).toMatchObject({
+      const turn = live.prompt("delegate in vibe");
+      await until(
+        () => live.nativeChildren.view().length === 1,
+        "vibe subagent running while turn is active",
+      );
+      expect(live.nativeChildren.view()[0]).toMatchObject({
         name: "Check routes",
         status: "running",
+        background: true,
+        capability: "summary_only",
+        noTerminalEvent: true,
+        runtime: "vibe",
+      });
+      end(say);
+      await turn;
+      expect(live.hasWork).toBe(false);
+      expect(live.nativeChildren.view()[0]).toMatchObject({
+        name: "Check routes",
+        status: "completed",
         background: true,
         capability: "summary_only",
         noTerminalEvent: true,
@@ -586,7 +600,7 @@ describe("native subagent routing across runtimes", () => {
     }
   });
 
-  it("projects concurrent Antigravity invoke_subagent launches as summary_only with noTerminalEvent, ignores refusals/lists, settles kill_all, and restores via nativeWorkPrefix", async () => {
+  it("projects concurrent Antigravity invoke_subagent launches as summary_only with noTerminalEvent, ignores refusals/lists, settles kill/kill_all mid-turn, and converges remaining children when parent turn ends", async () => {
     const listEvents = antigravityTaskViews({
       sessionUpdate: "tool_call_update",
       toolCallId: "agy-list-1",
@@ -684,14 +698,13 @@ describe("native subagent routing across runtimes", () => {
       for (const body of ok2) {
         emit(body);
       }
-      end(emit);
     });
     try {
-      await live.prompt("launch parallel antigravity subagents");
-      expect(live.running).toBe(false);
-      // Without native terminal events, SessionWork must not pin hasWork forever
-      // and leak idle processes or block draining SessionBroker generations.
-      expect(live.hasWork).toBe(false);
+      const turn = live.prompt("launch parallel antigravity subagents");
+      await until(
+        () => live.nativeChildren.view().length === 2,
+        "two antigravity subagents running during parent turn",
+      );
       const views = live.nativeChildren.view();
       expect(views).toHaveLength(2);
       expect(views[0]).toMatchObject({
@@ -744,7 +757,7 @@ describe("native subagent routing across runtimes", () => {
         },
       ]);
 
-      // Kill child 2 by childSessionId, then kill_all settles remaining child 1 and clears hasWork.
+      // Kill child 2 by childSessionId mid-turn, then kill_all settles remaining child 1.
       for (const body of antigravityTaskViews({
         sessionUpdate: "tool_call_update",
         toolCallId: "agy-kill-2",
@@ -760,7 +773,6 @@ describe("native subagent routing across runtimes", () => {
           ["Fixer B2 Memory Runtimes", "stopped"],
         ],
       );
-      expect(live.hasWork).toBe(false);
 
       say({
         kind: "tool_call_started",
@@ -775,9 +787,103 @@ describe("native subagent routing across runtimes", () => {
           ["Fixer B2 Memory Runtimes", "stopped"],
         ],
       );
+      // Native task step list stays synchronized with settled children too.
+      expect(live.tasks().every((task) => task.status === "cancelled")).toBe(
+        true,
+      );
+
+      // Launch a third child without explicit kill, then complete parent turn -> settles to completed.
+      say({
+        kind: "task_started",
+        taskId: "agy-child-3",
+        childSessionId: "agy-child-3",
+        toolCallId: "agy-call-3",
+        taskType: "agent",
+        description: "Final Auditor",
+        background: true,
+      });
+      expect(
+        live.nativeChildren.view().find((v) => v.name === "Final Auditor")
+          ?.status,
+      ).toBe("running");
+
+      end(say);
+      await turn;
+      expect(live.running).toBe(false);
+      // Without native terminal events, SessionWork must not pin hasWork forever
+      // and leak idle processes or block draining SessionBroker generations.
       expect(live.hasWork).toBe(false);
+      expect(live.nativeChildren.view().map((v) => [v.name, v.status])).toEqual(
+        [
+          ["Fixer B1 Pipe Relay", "stopped"],
+          ["Fixer B2 Memory Runtimes", "stopped"],
+          ["Final Auditor", "completed"],
+        ],
+      );
+      expect(
+        live.tasks().find((task) => task.id === "agy-child-3")?.status,
+      ).toBe("completed");
     } finally {
       await live.release();
+    }
+  });
+
+  it("converges Antigravity children to stopped on turn abort, process exit, and release, and settles Claude children on process close", async () => {
+    // 1. Aborted Antigravity parent turn -> stopped.
+    const pAbort = puppet("antigravity");
+    const { live: abortLive } = openLive(pAbort, "antigravity");
+    pAbort.play((emit) => {
+      emit({
+        kind: "task_started",
+        taskId: "agy-abort-1",
+        toolCallId: "agy-abort-1",
+        taskType: "agent",
+        description: "Aborted Researcher",
+        background: true,
+      });
+    });
+    try {
+      const turn = abortLive.prompt("start then abort");
+      await until(
+        () => abortLive.nativeChildren.view().length === 1,
+        "antigravity child started before abort",
+      );
+      await abortLive.abort();
+      await turn;
+      expect(abortLive.nativeChildren.view()).toMatchObject([
+        { name: "Aborted Researcher", status: "stopped" },
+      ]);
+    } finally {
+      await abortLive.release();
+    }
+
+    // 2. Process exit / closed settles remaining non-terminal children even for live_stream runtimes.
+    const pExit = puppet("claude");
+    const { live: exitLive } = openLive(pExit, "claude");
+    pExit.play((emit) => {
+      emit({
+        kind: "task_started",
+        taskId: "claude-bg-exit",
+        toolCallId: "call-exit",
+        taskType: "agent",
+        description: "Orphaned Background Worker",
+        background: true,
+      });
+      end(emit);
+    });
+    try {
+      await exitLive.prompt("spawn background worker");
+      // Claude background child stays running after normal parent turn end.
+      expect(exitLive.nativeChildren.view()).toMatchObject([
+        { name: "Orphaned Background Worker", status: "running" },
+      ]);
+      // Once the session process closes/exits, it converges to stopped.
+      exitLive.closed("process exited");
+      expect(exitLive.nativeChildren.view()).toMatchObject([
+        { name: "Orphaned Background Worker", status: "stopped" },
+      ]);
+    } finally {
+      await exitLive.release();
     }
   });
 
@@ -1279,6 +1385,177 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
       expect(
         loadNativeChildRecord(world.host.store, sessionId, childKey),
       ).toBeUndefined();
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("converges Antigravity subagents in memory, SQLite, and wire on task completion, cancellation, and host restart recovery", async () => {
+    const p = puppet("antigravity");
+    p.play((emit) => {
+      for (const spec of [
+        {
+          callId: "call-r1",
+          role: "Lody Preview Diff GenUI Researcher",
+          convId: "conv-r1",
+        },
+        {
+          callId: "call-r2",
+          role: "Lody UX Workflow Researcher",
+          convId: "conv-r2",
+        },
+        {
+          callId: "call-r3",
+          role: "Lody Architecture & Setsuna Gap Researcher",
+          convId: undefined,
+        },
+      ]) {
+        emit({
+          kind: "tool_call_started",
+          callId: spec.callId,
+          tool: "invoke_subagent",
+          input: JSON.stringify({
+            Role: spec.role,
+            TypeName: "research",
+            Prompt: `Investigate ${spec.role}`,
+          }),
+        });
+        emit({ kind: "tool_call_ended", callId: spec.callId, result: "ok" });
+        emit({
+          kind: "task_started",
+          taskId: spec.convId ?? spec.callId,
+          ...(spec.convId ? { childSessionId: spec.convId } : {}),
+          toolCallId: spec.callId,
+          taskType: "agent",
+          nativeType: "research",
+          description: spec.role,
+          background: true,
+        });
+      }
+      emit({
+        kind: "text_delta",
+        text: "Synthesized all three research reports.",
+        messageId: "agy-main-1",
+      });
+      end(emit);
+    });
+
+    let world = await World.start({
+      timer: false,
+      taskRuns: true,
+      runtimes: registryOf(p.runtime),
+    });
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("AgyWorker", "antigravity");
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Research Lody (#395 repro)",
+              description: "Launch three researchers and finish.",
+              assignee: worker.id,
+            },
+          ],
+        },
+      );
+      const task = created.tasks[0]!;
+      await until(
+        () =>
+          world.host.store.value<string>(
+            "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+            task.id,
+          ) === "completed",
+        "Antigravity task run completed",
+        8000,
+      );
+      const sessionId = world.host.store.value<string>(
+        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+        task.id,
+      );
+      assert.isDefined(sessionId);
+
+      // All 3 Antigravity subagents converged to completed in memory, SQLite, and client wire!
+      await world.follow(`sessions.${sessionId}`);
+      const afterRun = section<NativeChildView[]>(
+        world.client,
+        `sessions.${sessionId}`,
+        "nativeChildren",
+      );
+      expect(afterRun).toHaveLength(3);
+      expect(afterRun?.every((item) => item.status === "completed")).toBe(true);
+      expect(
+        loadNativeChildViews(world.host.store, sessionId).every(
+          (item) => item.status === "completed",
+        ),
+      ).toBe(true);
+
+      // Simulate legacy/crashed stale "running" rows in SQLite after session release,
+      // then move task to cancelled -> settleTaskNativeChildren converges persisted rows & pushes wire!
+      world.host.product.sessions.letGoTask(task.id);
+      await until(
+        () => world.host.product.sessions.live(sessionId) === undefined,
+        "Antigravity session released",
+      );
+      world.host.store.run(
+        "UPDATE session_native_child SET status = 'running' WHERE session_id = ?",
+        sessionId,
+      );
+      await world.call("tasks", "update", {
+        taskId: task.id,
+        status: "cancelled",
+      });
+      await until(
+        () =>
+          (
+            section<NativeChildView[]>(
+              world.client,
+              `sessions.${sessionId}`,
+              "nativeChildren",
+            ) ?? []
+          ).every((item) => item.status === "stopped"),
+        "cancelled task settles persisted running subagents to stopped",
+        5000,
+      );
+      expect(
+        loadNativeChildViews(world.host.store, sessionId).every(
+          (item) => item.status === "stopped",
+        ),
+      ).toBe(true);
+
+      // Simulate legacy stale "running" rows from an earlier host crash on an in_review task,
+      // restart the host -> product.recover() -> recoverNativeChildren() converges them to completed!
+      world.host.store.run(
+        "UPDATE task SET status = 'in_review' WHERE id = ?",
+        task.id,
+      );
+      world.host.store.run(
+        "UPDATE session_native_child SET status = 'running' WHERE session_id = ?",
+        sessionId,
+      );
+      const dataDir = world.dataDir;
+      await world.halt();
+      world = await World.start({
+        dataDir,
+        timer: false,
+        taskRuns: true,
+        runtimes: registryOf(p.runtime),
+      });
+      const recovered = loadNativeChildViews(world.host.store, sessionId);
+      expect(recovered).toHaveLength(3);
+      expect(recovered.every((item) => item.status === "completed")).toBe(true);
+      await world.call("sessions", "resync", { session: sessionId });
+      await world.follow(`sessions.${sessionId}`);
+      expect(
+        section<NativeChildView[]>(
+          world.client,
+          `sessions.${sessionId}`,
+          "nativeChildren",
+        )?.every((item) => item.status === "completed"),
+      ).toBe(true);
     } finally {
       await world.stop();
     }

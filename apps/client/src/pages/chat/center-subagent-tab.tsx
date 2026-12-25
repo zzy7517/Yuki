@@ -17,6 +17,7 @@ import type {
   NativeChildView,
   ProcessStep,
   ToolActivity,
+  ViewCore,
 } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import {
@@ -41,6 +42,7 @@ import type {
   CenterTabsController,
 } from "./center-tabs-state";
 import {
+  effectiveNativeChildStatus,
   nativeChildStatusKind,
   nativeChildStatusLabel,
   nativeChildStatusTone,
@@ -426,10 +428,23 @@ export function CenterSubagentTabView(props: {
     return snap;
   });
 
-  const child = computed<NativeChildView | undefined>(() => {
+  const sessionCore = computed(() =>
+    host.section<ViewCore>(`sessions.${props.tab.sessionId}`, "core"),
+  );
+
+  const rawChild = computed<NativeChildView | undefined>(() => {
     const metaChild = currentMeta()?.child;
     if (metaChild) return metaChild;
     return sessionChildren().find((item) => item.id === props.tab.childKey);
+  });
+
+  const child = computed<NativeChildView | undefined>(() => {
+    const item = rawChild();
+    if (!item) return undefined;
+    const parentRunning =
+      currentMeta()?.live === false ? false : sessionCore()?.running;
+    const status = effectiveNativeChildStatus(item, parentRunning);
+    return status === item.status ? item : { ...item, status };
   });
 
   const steps = computed<NativeChildStep[]>(() => {

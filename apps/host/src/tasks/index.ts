@@ -513,6 +513,7 @@ interface TasksDeps {
       | "refusedOf"
       | "forgetTask"
       | "letGoTask"
+      | "settleTaskNativeChildren"
       | "takesImages"
       | "probeNativeFile"
       | "onTaskOutput"
@@ -2509,6 +2510,7 @@ export class Tasks {
       ...(this.#deps.now === undefined ? {} : { now: this.#deps.now }),
     });
 
+    const lastTaskStatus = new Map<string, string>();
     const offs = [
       this.#deps.sessions.onTaskOutput((signal) => outputTracker.note(signal)),
       () => outputTracker.dispose(),
@@ -2594,6 +2596,7 @@ export class Tasks {
       board.onChange(({ taskId, kind }) => {
         if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
+          lastTaskStatus.delete(taskId);
           outputTracker.clearTask(taskId);
           this.#deps.conversationDrafts.discardForTask(taskId);
           shown.get(taskId)?.();
@@ -2612,6 +2615,34 @@ export class Tasks {
             currentRun?.asked === true
           )
             outputTracker.clearTask(taskId);
+          if (
+            current !== undefined &&
+            lastTaskStatus.get(taskId) !== current.status
+          ) {
+            lastTaskStatus.set(taskId, current.status);
+            if (current.status === "in_review") {
+              this.#deps.sessions.settleTaskNativeChildren(
+                taskId,
+                "completed",
+                "no_terminal_event",
+                "no_terminal_event",
+              );
+            } else if (current.status === "done") {
+              this.#deps.sessions.settleTaskNativeChildren(
+                taskId,
+                "completed",
+                "no_terminal_event",
+                "all",
+              );
+            } else if (current.status === "cancelled") {
+              this.#deps.sessions.settleTaskNativeChildren(
+                taskId,
+                "stopped",
+                "no_terminal_event",
+                "all",
+              );
+            }
+          }
           this.#syncInbox(taskId);
         }
         wire.pushNow("tasks");

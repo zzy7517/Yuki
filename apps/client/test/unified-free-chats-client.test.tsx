@@ -137,6 +137,39 @@ test("left sidebar two-level tree shows L1 project chats and tasks, L2 task free
   await app.waitFor("id:free-chat-task-chat-1");
 });
 
+test("left sidebar settles stale noTerminalEvent Antigravity subagents and renders stopped state cleanly when task is in_review", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("text:Leader ready.");
+  await app.press("label:展开「Setsuna」");
+  await app.waitFor("id:project-task-t101");
+
+  await app.press("label:In review Antigravity");
+  await app.waitFor("id:project-task-subagent-t101-agy-stale-1");
+
+  // Even if an older host leaves a noTerminalEvent Antigravity child as "running" after
+  // the parent task entered in_review, the sidebar renders a static done checkmark with no "运行中".
+  expect(
+    app.shows("id:project-task-subagent-status-t101-agy-stale-1-done"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-status-t101-agy-stale-1-running"),
+  ).toBe(false);
+  expect(
+    app.shows("id:project-task-subagent-t101-agy-stale-1 >> text:运行中"),
+  ).toBe(false);
+
+  // Converged stopped Antigravity child renders stopped icon and "已停止" label.
+  expect(
+    app.shows("id:project-task-subagent-status-t101-agy-stopped-2-stopped"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-t101-agy-stopped-2 >> text:已停止"),
+  ).toBe(true);
+  expect(
+    app.shows("id:project-task-subagent-t101-agy-stopped-2 >> text:运行中"),
+  ).toBe(false);
+});
+
 test("persist-on-first-send drafts discard on leave for top-bar +, project +, and fork; fork matrix hides on Leader/task execution/Subagent and shows on all free chats", async () => {
   const app = await openAt(1440, "zh-CN");
   await app.waitFor("text:Leader ready.");

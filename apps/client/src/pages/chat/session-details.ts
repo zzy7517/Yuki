@@ -2,11 +2,13 @@ import type {
   ConversationUsage,
   NativeChildView,
   StoredTask,
+  ViewCore,
 } from "@yuki/client-contracts";
 import { computed } from "nsh";
 import { useContextUsage } from "../../components/context-ring";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
+import { effectiveNativeChildStatus } from "./children";
 import type { Goal } from "./native-goal";
 
 export type SessionPillKind = "steps" | "subagents" | "goal";
@@ -54,11 +56,21 @@ export function useSessionDetails(
   const completed = computed(
     () => steps().filter((step) => step.status === "completed").length,
   );
-  const children = computed(() =>
+  const core = computed(() =>
+    target() ? host.section<ViewCore>(target(), "core") : undefined,
+  );
+  const rawChildren = computed(() =>
     target()
       ? (host.section<NativeChildView[]>(target(), "nativeChildren") ?? [])
       : [],
   );
+  const children = computed(() => {
+    const parentRunning = core()?.running;
+    return rawChildren().map((child) => {
+      const status = effectiveNativeChildStatus(child, parentRunning);
+      return status === child.status ? child : { ...child, status };
+    });
+  });
   const running = computed(
     () => children().filter((child) => child.status === "running").length,
   );
