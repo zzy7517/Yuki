@@ -353,6 +353,7 @@ function Fixture(props: {
       pendingChanges.push(done);
     });
   let prResumed = false;
+  const prAgent = scenario.startsWith("pr-create-agent");
   const prCreate = scenario.startsWith("pr-create");
   const prScenario = scenario.startsWith("pr-");
   const readCounts = new Map<string, number>();
@@ -416,6 +417,7 @@ function Fixture(props: {
       ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
       ...(prCreate
         ? [
+            ...(prAgent ? ["taskWorkspace.queuePullRequest"] : []),
             "taskWorkspace.createPullRequest",
             "taskWorkspace.previewPullRequest",
             "taskWorkspace.pullRequestProgress",
@@ -941,8 +943,22 @@ function Fixture(props: {
       } satisfies WorkspaceStatusView;
     }
     if (prCreate) {
-      if (action === "status" && scenario === "pr-create-clean")
+      if (
+        action === "status" &&
+        (scenario === "pr-create-clean" || scenario === "pr-create-agent")
+      )
         return { ...status, changes: [] };
+      if (action === "queuePullRequest") {
+        sent.set([...sent(), JSON.stringify(args)]);
+        prResumed = true;
+        return { messageId: "request" };
+      }
+      if (
+        action === "previewPullRequest" &&
+        prAgent &&
+        !(args as { scopeOnly?: boolean }).scopeOnly
+      )
+        throw new Error("Agent requests must not start a preview model");
       if (action === "previewPullRequest")
         return {
           changeCount: status.changes.length,

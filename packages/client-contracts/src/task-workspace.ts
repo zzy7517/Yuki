@@ -398,6 +398,7 @@ export interface TaskWorkspaceDiffBatchResult {
 }
 
 export type WorkspacePrStage =
+  | "queued"
   | "checking"
   | "committing"
   | "pushing"
@@ -442,7 +443,18 @@ export interface TaskWorkspaceArgs {
   status: WorkspaceTarget & { refreshRemote?: boolean };
   /** Completion includes an existing review when an authoritative lookup matched. */
   createPullRequest: WorkspacePrTarget & WorkspacePrOptions;
-  previewPullRequest: WorkspacePrTarget & { base?: string };
+  queuePullRequest: WorkspacePrTarget & {
+    branch: string;
+    expectedAgentId: string;
+    locale?: string;
+    /** Required to include changes beyond HEAD. */
+    previewVersion?: string;
+    draft?: boolean;
+  };
+  previewPullRequest: WorkspacePrTarget & {
+    base?: string;
+    scopeOnly?: boolean;
+  };
   pullRequestProgress: WorkspacePrTarget;
   push: WorkspacePrTarget;
   /** Non-blocking lookup of the PR/MR associated with the current branch (cached, degrades silently). */
@@ -572,6 +584,7 @@ export interface TaskWorkspaceResults {
     /** Matched before any local write. A recovered create has already pushed. */
     existing: boolean;
   };
+  queuePullRequest: { messageId: string };
   previewPullRequest: WorkspacePrPreview;
   pullRequestProgress: { stage: WorkspacePrStage | null };
   push: { branch: string };

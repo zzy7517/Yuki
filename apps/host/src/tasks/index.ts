@@ -67,6 +67,7 @@ import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
 import type { Engine } from "../conversations/engine";
 import { describeConversation } from "../conversations/scope";
 import type { ConversationDrafts } from "../conversations/drafts";
+import { ReviewQueue } from "./workspace-pr-queue";
 import { TaskChats } from "./chats";
 import { jsonObject } from "../json-columns";
 import {
@@ -582,6 +583,7 @@ export class Tasks {
   }
   readonly #cleanup: WorkspaceCleanup;
   readonly #workspacePanel: TaskWorkspace;
+  readonly #reviewQueue: ReviewQueue;
   /** The interactive terminals of the workspaces, when this machine can open a PTY. */
   readonly #terminals: TaskTerminals;
   /** Embedded browser orchestration & multi-node routing (`browser.ts`). */
@@ -772,6 +774,7 @@ export class Tasks {
       primaryId: deps.primary.id,
       warn: deps.warn,
     });
+    this.#reviewQueue = new ReviewQueue(deps.engine, this.#workspacePanel);
     // The workspaces' interactive terminals (`terminal.ts`): a person's shell in the bound
     // directory, on the machine the binding resolves to. Held whether or not a PTY can be
     // opened; the ops are declared only when one can (`register`).
@@ -1700,6 +1703,7 @@ export class Tasks {
           {
             ...shared,
             runner: this.#runner,
+            reviewQueue: this.#reviewQueue,
             questions: this.#questions,
             messageGuard: this.#messageGuard,
             replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
@@ -3164,11 +3168,40 @@ export class Tasks {
         wire,
         "taskWorkspace",
         "pullRequestProgress",
-        (args) =>
-          this.#workspacePanel.pullRequestProgress(
-            args.string("taskId"),
+        async (args) => {
+          const taskId = args.string("taskId");
+          const directory = panelDirectory(args);
+          const progress = await this.#workspacePanel.pullRequestProgress(
+            taskId,
+            directory,
+          );
+          return progress.stage
+            ? progress
+            : (this.#reviewQueue.pending(
+                taskId,
+                directory,
+                args.optionalString("branch"),
+              ) ?? progress);
+        },
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "taskWorkspace",
+        "queuePullRequest",
+        (args) => {
+          const taskId = args.string("taskId");
+          this.#requireExecutor(taskId);
+          return this.#reviewQueue.enqueue(
+            taskId,
             panelDirectory(args),
-          ),
+            args.string("branch"),
+            args.string("expectedAgentId"),
+            args.optionalBoolean("draft") ?? false,
+            args.optionalString("previewVersion"),
+            args.optionalString("locale"),
+          );
+        },
         { unordered: true },
       ),
       op(
@@ -3195,6 +3228,7 @@ export class Tasks {
               branch: args.optionalString("branch"),
               base: args.optionalString("base"),
             },
+            args.optionalBoolean("scopeOnly"),
           ),
         { unordered: true },
       ),

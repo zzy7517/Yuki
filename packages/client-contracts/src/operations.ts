@@ -330,6 +330,7 @@ export const OPERATION_ACTIONS = {
   taskWorkspace: [
     "status",
     "createPullRequest",
+    "queuePullRequest",
     "previewPullRequest",
     "pullRequestProgress",
     "push",

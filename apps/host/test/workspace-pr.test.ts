@@ -647,3 +647,57 @@ it("leaves a failed PR preview blank and permits retry without writing", async (
   expect(calls.flat()).not.toContain("add");
   expect(calls.flat()).not.toContain("push");
 });
+
+it.each(["local", "ssh-1"])(
+  "supplies the task agent with safe PR material without a second model on %s",
+  async (machine) => {
+    const { workspace, generate, calls } = panel(machine);
+    const preview = await workspace.previewPullRequest(
+      "task",
+      "dir",
+      { branch: "topic" },
+      true,
+    );
+    const approved = {
+      branch: "topic",
+      base: preview.base,
+      previewVersion: preview.version,
+    };
+    const data = JSON.parse(
+      await workspace.pullRequestMaterial("task", "dir", approved),
+    );
+    expect(data).toMatchObject({
+      template: "## Test plan",
+      report: "Verified",
+      review: "Review summary",
+    });
+    expect(data.diff).toContain("+second");
+    expect(generate).not.toHaveBeenCalled();
+    writeFileSync(join(work, "file"), "third");
+    await expect(
+      workspace.pullRequestMaterial("task", "dir", approved),
+    ).rejects.toMatchObject({ problem: { code: "branch_changed" } });
+    expect(calls.flat()).not.toContain("push");
+  },
+);
+
+it("rejects a queued PR if the same repository and tree now resolve to a different machine", async () => {
+  const preview = await panel("local").workspace.previewPullRequest(
+    "task",
+    "dir",
+    { branch: "topic" },
+    true,
+  );
+  const { workspace, calls } = panel("ssh-1");
+  await expect(
+    workspace.createPullRequest("task", "dir", {
+      branch: "topic",
+      previewVersion: preview.version,
+      autoCommit: true,
+      title: "Title",
+      body: "Details",
+    }),
+  ).rejects.toMatchObject({ problem: { code: "branch_changed" } });
+  expect(calls.flat()).not.toContain("add");
+  expect(calls.flat()).not.toContain("push");
+});

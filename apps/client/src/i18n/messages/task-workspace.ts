@@ -185,6 +185,24 @@ export const taskWorkspaceMessages = {
   workspaceRefresh: ["Refresh workspace", "刷新工作区"],
   workspacePrNumber: ["PR #{{number}}", "PR #{{number}}"],
   workspacePrCreate: ["Create PR", "创建 PR"],
+  workspacePrAgent: ["Ask agent to create PR", "让智能体创建 PR"],
+  workspacePrAgentHint: [
+    "The task agent will write the PR, push this branch and share the link in chat.",
+    "任务智能体会撰写 PR、推送当前分支，并在对话中回复链接。",
+  ],
+  workspacePrAgentCommit: [
+    "Ask agent to commit, push and create PR",
+    "让智能体提交、推送并创建 PR",
+  ],
+  workspacePrQueued: ["Queued for agent…", "等待智能体处理…"],
+  workspacePrPending: [
+    "This branch already has a request in the task chat.",
+    "任务对话中已有这个分支的创建请求。",
+  ],
+  workspacePrExecutor: [
+    "Check the task agent before trying again.",
+    "请确认任务的执行者后重试。",
+  ],
   workspacePrOptions: ["Edit PR or create draft", "编辑 PR 或创建草稿"],
   workspacePrConfirm: ["Commit, push and create PR", "提交、推送并创建 PR"],
   workspacePrPush: ["Push and create PR", "推送并创建 PR"],

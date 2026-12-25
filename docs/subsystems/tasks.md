@@ -54,7 +54,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
 2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
-3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收；`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker，否则通过 `Engine.deliver` 投递并唤醒全局 Leader。
+3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`create_pull_request`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。[工作区创建 PR](../workspace/README.md) 通过执行会话排队，只有本轮输入中经主机确认的请求可交给执行者的 [建单工具](../../apps/host/src/tasks/tools.ts)。`finish_task` 把任务送进待验收；`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker，否则通过 `Engine.deliver` 投递并唤醒全局 Leader。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。

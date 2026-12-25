@@ -320,10 +320,22 @@ export class TaskWorkspace {
     taskId: string,
     directoryId: string | undefined,
     options: WorkspacePrOptions,
+    scopeOnly = false,
   ) {
     const where = await this.#where(taskId, directoryId);
     return this.#exclusive(where, () =>
-      this.#review(taskId, where, options).preview(),
+      this.#review(taskId, where, options).preview(scopeOnly),
+    );
+  }
+
+  async pullRequestMaterial(
+    taskId: string,
+    directoryId: string | undefined,
+    options: WorkspacePrOptions,
+  ) {
+    const where = await this.#where(taskId, directoryId);
+    return this.#exclusive(where, () =>
+      this.#review(taskId, where, options).material(),
     );
   }
 

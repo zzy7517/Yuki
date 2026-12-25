@@ -91,6 +91,7 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   expect(OPERATION_ACTIONS.taskWorkspace).toEqual(
     expect.arrayContaining([
       "createPullRequest",
+      "queuePullRequest",
       "previewPullRequest",
       "pullRequestProgress",
       "push",

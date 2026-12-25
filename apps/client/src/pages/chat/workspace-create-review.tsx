@@ -6,7 +6,7 @@ import { cleanup, signal, View } from "nsh";
 import { Button, Label, row, Screen, SmoothScroll } from "../../components";
 import { control, icon, space } from "../../components/tokens";
 import { showToast } from "../../components/toast";
-import { uiText } from "../../i18n";
+import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CheckControl, Field, Modal } from "../../ui";
 import type { ChangesState } from "./workspace-changes";
@@ -29,6 +29,7 @@ export function canCreateReview(state: ChangesState, section: Section) {
 }
 
 const stages = {
+  queued: "workspacePrQueued",
   checking: "workspacePrChecking",
   committing: "workspacePrCommitting",
   pushing: "workspacePrPushing",
@@ -38,6 +39,11 @@ const stages = {
 
 function failure(error: unknown) {
   switch (codeOf(error)) {
+    case "pr_pending":
+      return uiText("workspacePrPending");
+    case "task_unavailable":
+    case "leader_changed":
+      return uiText("workspacePrExecutor");
     case "gh_auth":
     case "gh_missing":
       return uiText("workspacePrGh");
@@ -89,6 +95,18 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
   const title = signal("");
   const body = signal("");
   const draft = signal(false);
+  const queue = () =>
+    host.can("taskWorkspace.queuePullRequest") &&
+    host.can("taskWorkspace.pullRequestProgress");
+  const executor = () => {
+    const access = props.state.annotationAccess?.();
+    return access?.writable &&
+      access.taskId === props.section.repo.target.taskId
+      ? access.executorId
+      : undefined;
+  };
+  const previewAgent = signal<string | undefined>(undefined);
+
   const previewed = signal<WorkspacePrPreview | undefined>(undefined);
   const willCommit = () => Boolean(previewed()?.changeCount);
   const issue = signal("");
@@ -106,7 +124,7 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
   const branch = () => props.section.answer?.branch;
 
   // The original call owns its completion. After a reload we only observe it.
-  async function observe(token: number, head: string) {
+  async function observe(token: number, head: string, watch = false) {
     const target = props.section.repo.target;
     const current = () =>
       !disposed && token === generation && head === branch();
@@ -121,19 +139,23 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
       .catch(() => undefined);
     if (!current()) return;
     if (progress?.stage) stage.set(progress.stage);
-    else if (token === 0 && progress) {
+    else if (watch && progress) {
       if (busy()) {
         stage.set(null);
         props.state.refreshReview?.(target, head);
       }
       return;
     }
-    if (busy()) timer = setTimeout(() => void observe(token, head), 500);
+    if (busy())
+      timer = setTimeout(
+        () => void observe(token, head, watch),
+        stage() === "queued" ? 2000 : 500,
+      );
   }
   const initial = branch();
-  if (initial) void observe(0, initial);
+  if (initial) void observe(0, initial, true);
 
-  async function run(preview: boolean) {
+  async function run(preview: boolean, agent?: string) {
     const target = props.section.repo.target;
     const head = branch();
     if (!target.taskId || !head || busy()) return;
@@ -142,6 +164,11 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
       issue.set(uiText("workspacePrStale"));
       return;
     }
+    if (agent && executor() !== agent) {
+      issue.set(uiText("workspacePrExecutor"));
+      return;
+    }
+    let queued = false;
     const token = ++generation;
     const args = { ...target, branch: head };
     stage.set("checking");
@@ -154,14 +181,31 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
         const result = await host.call(
           "taskWorkspace",
           "previewPullRequest",
-          args,
+          agent ? { ...args, scopeOnly: true } : args,
           { timeoutMs: 150_000 },
         );
         if (!current()) return;
         title.set(result.title);
         body.set(result.body);
         draft.set(false);
+        previewAgent.set(agent);
         previewed.set(result);
+      } else if (agent) {
+        await host.call(
+          "taskWorkspace",
+          "queuePullRequest",
+          {
+            ...args,
+            expectedAgentId: agent,
+            locale: formatLocale(),
+            ...(confirmed
+              ? { previewVersion: confirmed.version, draft: draft() }
+              : {}),
+          },
+          { timeoutMs: 150_000 },
+        );
+        queued = true;
+        if (current()) previewed.set(undefined);
       } else {
         await props.state.createPullRequest?.(
           target,
@@ -187,12 +231,20 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
     } finally {
       ++generation;
       clearTimeout(timer);
-      if (!disposed) stage.set(null);
+      if (!disposed) {
+        stage.set(null);
+        if (queued && head === branch()) {
+          stage.set("queued");
+          void observe(generation, head, true);
+        }
+      }
     }
   }
   const action = () => {
     const current = stage();
-    return current ? uiText(stages[current]) : uiText("workspacePrCreate");
+    return current
+      ? uiText(stages[current])
+      : uiText(queue() ? "workspacePrAgent" : "workspacePrCreate");
   };
   const disabled = () =>
     busy() || host.state().status !== "open" || props.state.reading();
@@ -207,17 +259,22 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
         <Button
           label={action()}
           tooltip={
-            dirty()
-              ? uiText("workspacePrScope", { branch: branch() ?? "" })
-              : uiText("workspacePrPush")
+            queue()
+              ? uiText("workspacePrAgentHint")
+              : dirty()
+                ? uiText("workspacePrScope", { branch: branch() ?? "" })
+                : uiText("workspacePrPush")
           }
           icon="gitPullRequest"
           iconSize={icon.sm}
           tone="plain"
           size={control.sm}
           labelVariant="caption"
-          disabled={disabled()}
-          onPress={() => void run(dirty())}
+          disabled={disabled() || (queue() && !executor())}
+          onPress={() => {
+            const agent = queue() ? executor() : undefined;
+            if (!queue() || agent) void run(dirty(), agent);
+          }}
         />
         <Button
           label={uiText("workspacePrOptions")}
@@ -233,7 +290,9 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
       </View>
       <If when={Boolean(previewed())}>
         <Modal
-          title={uiText("workspacePrCreate")}
+          title={uiText(
+            previewAgent() ? "workspacePrAgent" : "workspacePrCreate",
+          )}
           phone={screen() === "phone"}
           dismissible={!busy()}
           onClose={() => previewed.set(undefined)}
@@ -259,27 +318,31 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
                   {previewed()?.paths.join(" · ")}
                 </Label>
               </If>
-              <If
-                when={Boolean(previewed()?.generationError) && !title().trim()}
-              >
-                <Label variant="small" tone="warningInk">
-                  {uiText("workspacePrManual")}
-                </Label>
+              <If when={!previewAgent()}>
+                <If
+                  when={
+                    Boolean(previewed()?.generationError) && !title().trim()
+                  }
+                >
+                  <Label variant="small" tone="warningInk">
+                    {uiText("workspacePrManual")}
+                  </Label>
+                </If>
+                <Field
+                  label={uiText("workspacePrTitle")}
+                  value={title()}
+                  readonly={busy()}
+                  onChange={title.set}
+                />
+                <Field
+                  label={uiText("workspacePrBody")}
+                  multiline
+                  value={body()}
+                  readonly={busy()}
+                  onChange={body.set}
+                  style={{ height: space[64] * 3 }}
+                />
               </If>
-              <Field
-                label={uiText("workspacePrTitle")}
-                value={title()}
-                readonly={busy()}
-                onChange={title.set}
-              />
-              <Field
-                label={uiText("workspacePrBody")}
-                multiline
-                value={body()}
-                readonly={busy()}
-                onChange={body.set}
-                style={{ height: space[64] * 3 }}
-              />
               <CheckControl
                 label={uiText("workspacePrMakeDraft")}
                 checked={draft()}
@@ -316,14 +379,16 @@ export function CreateReview(props: { state: ChangesState; section: Section }) {
                     busy()
                       ? action()
                       : uiText(
-                          willCommit()
-                            ? "workspacePrConfirm"
-                            : "workspacePrPush",
+                          previewAgent()
+                            ? "workspacePrAgentCommit"
+                            : willCommit()
+                              ? "workspacePrConfirm"
+                              : "workspacePrPush",
                         )
                   }
                   tone="primary"
-                  disabled={disabled() || !title().trim()}
-                  onPress={() => void run(false)}
+                  disabled={disabled() || (!previewAgent() && !title().trim())}
+                  onPress={() => void run(false, previewAgent())}
                 />
               </View>
             </View>

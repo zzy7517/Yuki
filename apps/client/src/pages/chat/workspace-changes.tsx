@@ -65,6 +65,7 @@ export type ChangesState = Pick<
   Partial<
     Pick<
       WorkspaceState,
+      | "annotationAccess"
       | "refreshReview"
       | "createPullRequest"
       | "prefetchDiff"

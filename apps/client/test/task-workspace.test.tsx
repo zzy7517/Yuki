@@ -1043,6 +1043,36 @@ test("reopening Changes observes a running PR and binds its result without issui
   expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
 });
 
+test("the PR action asks the current task agent and observes the badge without creating twice", async () => {
+  const app = await openAt("pr-create-agent");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Ask agent to create PR");
+  await app.press("label:Ask agent to create PR");
+  await app.waitFor("id:workspace-pr-open");
+  expect(sent(app)).toContain('"expectedAgentId":"ada"');
+  expect(sent(app)).toContain('"branch":"yuki/task-2"');
+  expect(sent(app)).not.toContain("previewPullRequest");
+  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
+});
+
+test("a queued dirty PR confirms only the previewed changes and draft choice", async () => {
+  const app = await openAt("pr-create-agent-dirty");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Ask agent to create PR");
+  await app.press("label:Ask agent to create PR");
+  await app.waitFor("label:Ask agent to commit, push and create PR");
+  expect(app.shows("label:PR title")).toBe(false);
+  expect(sent(app)).not.toContain("queuePullRequest");
+  await app.press("label:Create as draft");
+  await app.press("label:Ask agent to commit, push and create PR");
+  await app.waitFor("id:workspace-pr-open");
+  expect(sent(app)).toContain('"previewVersion":"current"');
+  expect(sent(app)).toContain('"draft":true');
+  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
+});
+
 test("creates from a clean branch in one call and replaces the action with its PR", async () => {
   const app = await openAt("pr-create-clean");
   await app.waitFor("label:src/util.ts");
