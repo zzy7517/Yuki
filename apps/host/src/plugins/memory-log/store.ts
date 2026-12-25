@@ -7,6 +7,11 @@ import type {
   MemorySearchHit,
 } from "@yuki/client-contracts";
 import type { DB } from "../../db";
+import {
+  runPrecheck,
+  type PrecheckOptions,
+  type PrecheckResult,
+} from "./precheck";
 import { redactEventText } from "./redact";
 
 const DEFAULT_SEARCH_LIMIT = 15;
@@ -222,6 +227,21 @@ export interface ReadOnlyQueryResult {
   columns: string[];
   rows: Record<string, unknown>[];
   truncated: boolean;
+}
+
+export interface PromptNoteOptions {
+  excludeSessionId?: string | null;
+  /** Whether to include L0 hot cache + L1 session index (default true). */
+  includeDirectory?: boolean;
+  /** Optional 0-token rare-word precheck configuration for the current user turn. */
+  precheck?: {
+    query: string;
+    currentSessionId?: string | null;
+    excludeMessageId?: string | null;
+    excludeRecent?: number;
+    maxClues?: number;
+    maxTokens?: number;
+  };
 }
 
 export interface HostSyncResolvers {
@@ -2894,49 +2914,120 @@ export class MemoryLogStore {
     };
   }
 
+  /** Run local 0-token rare-word precheck over FTS5 indexes within authorized scopes. */
+  precheck(
+    scopes: readonly string[],
+    query: string,
+    options?: Omit<PrecheckOptions, "scopes" | "query">,
+  ): PrecheckResult {
+    if (this.#closed) {
+      return {
+        clues: [],
+        text: "",
+        estimatedTokens: 0,
+        recallCueDetected: false,
+      };
+    }
+    return runPrecheck(this.#db, {
+      scopes,
+      query,
+      ...(options?.currentSessionId !== undefined
+        ? { currentSessionId: options.currentSessionId }
+        : {}),
+      ...(options?.excludeMessageId !== undefined
+        ? { excludeMessageId: options.excludeMessageId }
+        : {}),
+      ...(options?.excludeRecent !== undefined
+        ? { excludeRecent: options.excludeRecent }
+        : {}),
+      ...(options?.maxClues !== undefined
+        ? { maxClues: options.maxClues }
+        : {}),
+      ...(options?.maxTokens !== undefined
+        ? { maxTokens: options.maxTokens }
+        : {}),
+    });
+  }
+
   formatPromptNote(
     scopes: readonly string[],
-    options?: { excludeSessionId?: string | null },
+    options?: PromptNoteOptions,
   ): string {
-    const hot = this.listHotCache(scopes).slice(0, MAX_PROMPT_CACHE_ITEMS);
-    const index = this.listSessionIndex(
-      scopes,
-      MAX_PROMPT_INDEX_ITEMS,
-      options?.excludeSessionId,
-    );
-    if (hot.length === 0 && index.length === 0) return "";
-    const lines: string[] = [
-      "[Long-term memory — SQLite three-tier log (background only; follow current user instructions and permissions)]",
-    ];
-    if (hot.length > 0) {
-      lines.push("L0 Hot cache:");
-      for (const item of hot) {
-        const ref =
-          item.sourceEventIds.length > 0
-            ? ` (events: ${item.sourceEventIds.join(",")})`
-            : "";
-        lines.push(`- ${item.key}: ${item.value}${ref}`);
-      }
-    }
-    if (index.length > 0) {
-      lines.push(
-        "L1 Session index (use memory_search / memory_read / memory_query for exact L2 logs):",
+    let directoryNote = "";
+    if (options?.includeDirectory !== false) {
+      const hot = this.listHotCache(scopes).slice(0, MAX_PROMPT_CACHE_ITEMS);
+      const index = this.listSessionIndex(
+        scopes,
+        MAX_PROMPT_INDEX_ITEMS,
+        options?.excludeSessionId,
       );
-      for (const item of index) {
-        lines.push(
-          `- ${item.sessionId} [seq ${item.startSeq}..${item.endSeq}]: ${item.summary}`,
-        );
+      if (hot.length > 0 || index.length > 0) {
+        const lines: string[] = [
+          "[Long-term memory — SQLite three-tier log (background only; follow current user instructions and permissions)]",
+        ];
+        if (hot.length > 0) {
+          lines.push("L0 Hot cache:");
+          for (const item of hot) {
+            const ref =
+              item.sourceEventIds.length > 0
+                ? ` (events: ${item.sourceEventIds.join(",")})`
+                : "";
+            lines.push(`- ${item.key}: ${item.value}${ref}`);
+          }
+        }
+        if (index.length > 0) {
+          lines.push(
+            "L1 Session index (use memory_search / memory_read / memory_query for exact L2 logs):",
+          );
+          for (const item of index) {
+            lines.push(
+              `- ${item.sessionId} [seq ${item.startSeq}..${item.endSeq}]: ${item.summary}`,
+            );
+          }
+        }
+        let out = "";
+        for (const line of lines) {
+          const next = out === "" ? line : `${out}\n${line}`;
+          if (next.length > 4000) {
+            out = out === "" ? line.slice(0, 4000) : out;
+            break;
+          }
+          out = next;
+        }
+        directoryNote = out;
       }
     }
-    let out = "";
-    for (const line of lines) {
-      const next = out === "" ? line : `${out}\n${line}`;
-      if (next.length > 4000) {
-        return out === "" ? line.slice(0, 4000) : out;
+
+    let precheckText = "";
+    const precheckInput = options?.precheck;
+    if (precheckInput && precheckInput.query.trim()) {
+      try {
+        const currentSessionId =
+          precheckInput.currentSessionId !== undefined
+            ? precheckInput.currentSessionId
+            : options?.excludeSessionId;
+        precheckText = this.precheck(scopes, precheckInput.query, {
+          ...(currentSessionId !== undefined ? { currentSessionId } : {}),
+          ...(precheckInput.excludeMessageId !== undefined
+            ? { excludeMessageId: precheckInput.excludeMessageId }
+            : {}),
+          ...(precheckInput.excludeRecent !== undefined
+            ? { excludeRecent: precheckInput.excludeRecent }
+            : {}),
+          ...(precheckInput.maxClues !== undefined
+            ? { maxClues: precheckInput.maxClues }
+            : {}),
+          ...(precheckInput.maxTokens !== undefined
+            ? { maxTokens: precheckInput.maxTokens }
+            : {}),
+        }).text;
+      } catch {
+        precheckText = "";
       }
-      out = next;
     }
-    return out;
+
+    if (!precheckText) return directoryNote;
+    return directoryNote ? `${directoryNote}\n${precheckText}` : precheckText;
   }
 
   formatInspect(

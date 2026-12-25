@@ -38,6 +38,32 @@ interface Configuration {
   logIndexEnabled: boolean;
   owner: string;
 }
+export interface SqlitePromptNoteOptions {
+  excludeSessionId?: string | null;
+  includeDirectory?: boolean;
+  precheck?: {
+    query: string;
+    currentSessionId?: string | null;
+    excludeMessageId?: string | null;
+    excludeRecent?: number;
+  };
+}
+
+export interface MemoryNoteOptions {
+  excludeSessionId?: string | null;
+  fresh?: boolean;
+  /** Optional local-only scope override for SQLite (never sent to Mastra/EverOS). */
+  sqliteScopes?: readonly string[];
+  /** Optional local-only raw user query for 0-token precheck (never sent to Mastra/EverOS). */
+  sqliteQuery?: string;
+  /** Enable 0-token rare-word precheck for this turn (including non-fresh turns). */
+  precheck?: boolean;
+  /** Host message ID of the current trigger message to exclude from precheck hits. */
+  excludeMessageId?: string | null;
+  /** Number of recent events in the current session to exclude from precheck hits. */
+  excludeRecent?: number;
+}
+
 interface SqliteDelegate {
   test(): boolean;
   sync(): boolean | void;
@@ -45,7 +71,7 @@ interface SqliteDelegate {
   note(
     scopes: readonly string[],
     query: string,
-    options?: { excludeSessionId?: string | null },
+    options?: SqlitePromptNoteOptions,
   ): string;
   onStateChange(view: MemorySettings): void;
   stop(): void;
@@ -604,7 +630,7 @@ export class LeaderMemory {
   async note(
     scopes: string[],
     query: string,
-    options?: { excludeSessionId?: string | null; fresh?: boolean },
+    options?: MemoryNoteOptions,
   ): Promise<string> {
     if (this.#stopped || scopes.length === 0) {
       return "";
@@ -612,8 +638,11 @@ export class LeaderMemory {
     const includeLongTerm =
       this.#config.enabled &&
       (options?.fresh !== false || this.#config.provider === "everos");
+    const includeDirectory = options?.fresh !== false;
+    const includePrecheck =
+      options?.precheck === true && Boolean(options.sqliteQuery?.trim());
     const includeLogIndex =
-      this.#config.logIndexEnabled && options?.fresh !== false;
+      this.#config.logIndexEnabled && (includeDirectory || includePrecheck);
     if (!includeLongTerm && !includeLogIndex) {
       return "";
     }
@@ -624,7 +653,34 @@ export class LeaderMemory {
     }
     if (includeLogIndex) {
       try {
-        const text = this.#deps.sqlite?.note(scopes, query, options) ?? "";
+        const sqliteScopes =
+          options?.sqliteScopes && options.sqliteScopes.length > 0
+            ? options.sqliteScopes
+            : scopes;
+        const sqliteQuery = options?.sqliteQuery ?? query;
+        const text =
+          this.#deps.sqlite?.note(sqliteScopes, sqliteQuery, {
+            ...(options?.excludeSessionId === undefined
+              ? {}
+              : { excludeSessionId: options.excludeSessionId }),
+            includeDirectory,
+            ...(includePrecheck
+              ? {
+                  precheck: {
+                    query: sqliteQuery,
+                    ...(options?.excludeSessionId === undefined
+                      ? {}
+                      : { currentSessionId: options.excludeSessionId }),
+                    ...(options?.excludeMessageId === undefined
+                      ? {}
+                      : { excludeMessageId: options.excludeMessageId }),
+                    ...(options?.excludeRecent === undefined
+                      ? {}
+                      : { excludeRecent: options.excludeRecent }),
+                  },
+                }
+              : {}),
+          }) ?? "";
         if (text) parts.push(`${text}\n\n`);
       } catch {
         // SQLite log index errors must not block chat or long-term memory.
