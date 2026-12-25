@@ -33,7 +33,6 @@ import type {
   JsonValue,
   TextContent,
   ThinkingContent,
-  ToolCall,
   ToolResultMessage,
   Usage,
   UserMessage,
@@ -293,7 +292,73 @@ interface OpenMessage {
   nativeId: string | undefined;
 }
 
+function isJsonRecord(value: unknown): value is Record<string, JsonValue> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mcpIdentifier(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed === "" || /\s/u.test(trimmed)) {
+    return undefined;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.codePointAt(i);
+    if (code !== undefined && (code < 0x20 || code === 0x7f)) {
+      return undefined;
+    }
+  }
+  return trimmed;
+}
+
+function unwrapMcpArguments(
+  value: JsonValue | undefined,
+): Record<string, JsonValue> {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (isJsonRecord(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return argumentsOf(value);
+  }
+  return { input: value };
+}
+
+/**
+ * Antigravity (`agy acp`) invokes lazy-loaded MCP tools through its built-in
+ * `call_mcp_tool({ ServerName, ToolName, Arguments })` wrapper rather than
+ * emitting `mcp__<server>__<tool>` directly. Normalize that envelope once here
+ * so streaming, `replyOf`, history replay, Artifact export, and tool labels see
+ * the same canonical MCP tool shape across runtimes.
+ */
+function normalizeToolCall(
+  runtime: string,
+  tool: string,
+  args: Record<string, JsonValue>,
+): { name: string; arguments: Record<string, JsonValue> } {
+  if (runtime !== "antigravity" || tool !== "call_mcp_tool") {
+    return { name: tool, arguments: args };
+  }
+  const server = mcpIdentifier(args.ServerName ?? args.serverName);
+  const target = mcpIdentifier(args.ToolName ?? args.toolName);
+  if (server === undefined || target === undefined) {
+    return { name: tool, arguments: args };
+  }
+  const rawArgs =
+    args.Arguments !== undefined ? args.Arguments : args.arguments;
+  return {
+    name: `mcp__${server}__${target}`,
+    arguments: unwrapMcpArguments(rawArgs),
+  };
+}
+
 interface PendingCall {
+  /** Original tool name emitted by the runtime, retained so late `tool_call_input` can re-normalize. */
+  rawName: string;
   name: string;
   /** The steps the runtime's subagent took inside this call, deeper subagents flattened in. */
   children: ChildStep[];
@@ -746,13 +811,22 @@ export class Fold {
 
   #callStarted(callId: string, tool: string, input: string | undefined): void {
     const open = this.#ensure(undefined);
+    const normalized = normalizeToolCall(
+      this.#runtime,
+      tool,
+      argumentsOf(input),
+    );
     open.message.content.push({
       type: "toolCall",
       id: callId,
-      name: tool,
-      arguments: argumentsOf(input),
+      name: normalized.name,
+      arguments: normalized.arguments,
     });
-    this.#pending.set(callId, { name: tool, children: [] });
+    this.#pending.set(callId, {
+      rawName: tool,
+      name: normalized.name,
+      children: [],
+    });
   }
 
   #callIndex(callId: string): number {
@@ -767,8 +841,24 @@ export class Fold {
   #callInput(callId: string, input: string): void {
     const index = this.#callIndex(callId);
     const open = this.#open;
-    if (open === undefined || index < 0) return;
-    (open.message.content[index] as ToolCall).arguments = argumentsOf(input);
+    if (open === undefined || index < 0) {
+      return;
+    }
+    const block = open.message.content[index];
+    if (block?.type !== "toolCall") {
+      return;
+    }
+    const pending = this.#pending.get(callId);
+    const normalized = normalizeToolCall(
+      this.#runtime,
+      pending?.rawName ?? block.name,
+      argumentsOf(input),
+    );
+    block.name = normalized.name;
+    block.arguments = normalized.arguments;
+    if (pending !== undefined) {
+      pending.name = normalized.name;
+    }
   }
 
   #callEnded(
