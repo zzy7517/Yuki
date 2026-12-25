@@ -685,6 +685,10 @@ export const chatMessages = {
     "LayerFS mount check failed on {{machine}}: {{detail}}",
     "{{machine}} 的 LayerFS 挂载验证未通过：{{detail}}",
   ],
+  systemInterruptedTurnContinued: [
+    "Continued interrupted turn automatically",
+    "已自动续跑被中断的回合",
+  ],
   captainDispatchedTo: ["assigned to {{name}}", "指派给 {{name}}"],
   composerStopReply: ["Stop reply", "停止回复"],
   composerStopReplyShortcut: ["Stop reply (Esc)", "停止回复 (Esc)"],

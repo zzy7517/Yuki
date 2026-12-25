@@ -438,6 +438,26 @@ export async function startHost(options: HostOptions): Promise<Host> {
       };
     },
   });
+  // Start the MCP catalog router BEFORE `ssh.resume()` / `registerProduct()` / `rejoinMachine()`
+  // so rejoined local-broker and SSH sessions immediately receive their HTTP MCP catalog bridges
+  // instead of dropping them on restart. A failure here is the host not coming up.
+  let mcp: McpService;
+  try {
+    mcp = await startMcp({
+      store,
+      wire,
+      warn,
+      agents,
+      primary: primary.id,
+      home: homedir(),
+      env: process.env,
+    });
+  } catch (error) {
+    localDaemon?.detach();
+    db.close();
+    throw error;
+  }
+  sessions.useMcp(mcp);
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that
   // the session's going does not end it as failed (the board is told of the same for a run).
   ssh.onStopSession((nativeId) => sessions.stopOnMachine(nativeId));
@@ -504,7 +524,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
   for (const record of ssh.list()) {
     product.engine.rejoinMachine(record.machineId);
   }
+  let offLocalDaemon: (() => void) | undefined;
   if (localDaemon !== undefined) {
+    offLocalDaemon = localDaemon.onChange(() => {
+      product.engine.rejoinMachine(primary.id);
+    });
     product.engine.rejoinMachine(primary.id);
     if (hadLocalBroker) {
       void sessions
@@ -584,25 +608,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
       ),
     );
 
-  // The catalog's router, before the port: a session opened after this is given the servers
-  // ticked for its agent. A failure here is the host not coming up.
-  let mcp: McpService;
-  try {
-    mcp = await startMcp({
-      store,
-      wire,
-      warn,
-      agents,
-      primary: primary.id,
-      home: homedir(),
-      env: process.env,
-    });
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-  sessions.useMcp(mcp);
-
   // The library of skills, before the port. Nothing is placed here: that is one look at the
   // whole library once the port is up (`reconcileAll`), and what it finds it says on the view.
   // Nor can the library itself keep the host from coming up: without it the host serves, and
@@ -657,6 +662,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
       },
     );
   } catch (error) {
+    offLocalDaemon?.();
+    ssh.halt();
+    localDaemon?.detach();
     await mcp.stop().catch(() => undefined);
     skills?.stop();
     db.close();
@@ -727,19 +735,34 @@ export async function startHost(options: HostOptions): Promise<Host> {
       product.memory.stop();
       product.channels.stop();
       product.schedules.stop();
+      offLocalDaemon?.();
       ssh.halt();
       await relay
         ?.stop()
         .catch((error: unknown) => warn(`[relay] ${String(error)}`));
       await upgrade.halt();
+      // Withdraw any not-yet-started held chat inputs BEFORE `sessions.closing()` drops `Live.#holds`
+      // and while the local broker socket is still connected, so runtimes actually receive `withdraw`
+      // and do not auto-start queued turns during shutdown.
+      await product.engine
+        .withdrawQueuedHolds()
+        .catch((error: unknown) => warn(`[host] ${String(error)}`));
+      product.sessions.closing();
+      // Synchronously mark all daemon-hosted Live sessions as detached before closing the local
+      // broker socket (preventing in-flight RPCs from settling as `failed`), and close host HTTP
+      // MCP tool servers only AFTER the socket closes so in-flight MCP calls enter the broker's
+      // `mcpHoldMs` reconnect window instead of receiving ECONNREFUSED.
+      const closeDetachedTools = product.sessions.detachRemote({
+        deferToolClose: true,
+      });
+      localDaemon?.detach();
+      closeDetachedTools();
       await product.tasks
         .detach()
         .catch((error: unknown) => warn(`[host] ${String(error)}`));
       await product.engine
         .shutdown()
         .catch((error: unknown) => warn(`[host] ${String(error)}`));
-      // Close only the client socket to the local SessionBroker so local agents keep running.
-      localDaemon?.detach();
       product.places.cancelAll();
       await mcp
         .stop()

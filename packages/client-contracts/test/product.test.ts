@@ -176,4 +176,27 @@ describe("systemNoticeOf LayerFS events", () => {
       detail: null,
     });
   });
+
+  it("parses interrupted_turn_continuation notices", () => {
+    expect(
+      systemNoticeOf({
+        text: "continue",
+        data: {
+          event: "interrupted_turn_continuation",
+          interruptedTurnId: "msg-42",
+        },
+      }),
+    ).toEqual({
+      kind: "interruptedTurnContinuation",
+    });
+
+    expect(
+      systemNoticeOf({
+        text: "continue",
+        data: { event: "interrupted_turn_continuation" },
+      }),
+    ).toEqual({
+      kind: "interruptedTurnContinuation",
+    });
+  });
 });

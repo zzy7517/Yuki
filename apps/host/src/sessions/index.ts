@@ -42,6 +42,7 @@ import {
   type InputOptions,
   type InputOrigin,
   type McpServer,
+  type RawEvent,
   type RefusedSessionOptions,
   type Runtime,
   type Session,
@@ -580,6 +581,39 @@ export function disallowedToolsFor(
   return ["AskUserQuestion"];
 }
 
+/** Parse a `toApp` native request record into a `ChatAsk` payload, when it is a user question. */
+function questionOfRecord(record: RawEvent): ChatAsk | null {
+  if (
+    record.kind !== "request" ||
+    record.direction !== "toApp" ||
+    record.body.kind !== "native"
+  )
+    return null;
+  const prompt = userQuestionOf(record.body.type, record.body.native);
+  if (prompt === null) return null;
+  return {
+    requestId: record.id,
+    questions: prompt.questions.map((question) => ({
+      id: question.id,
+      question: question.question,
+      ...(question.header === undefined ? {} : { header: question.header }),
+      ...(question.options === undefined
+        ? {}
+        : {
+            options: question.options.map((option) => ({
+              label: option.label,
+              ...(option.description === undefined
+                ? {}
+                : { description: option.description }),
+            })),
+          }),
+      multiSelect: question.multiSelect,
+      allowOther: question.allowOther,
+      secret: question.secret,
+    })),
+  };
+}
+
 /** The question a runtime→app request is, in the shape a reply row keeps (`data.ask`). */
 function questionOf(session: Session, event: Event): ChatAsk | null {
   if (event.kind !== "app_request") return null;
@@ -761,6 +795,8 @@ interface LiveStart {
   underWay?: boolean | undefined;
   /** The task run owning the rejoined turn, when a task run is taken up again. */
   taskRunId?: string | null | undefined;
+  /** Unresolved `toApp` requests reported by the daemon on `session.attach` (may predate `skipBefore`). */
+  pendingRequests?: readonly RawEvent[] | undefined;
   /** The runtime takes images (`capabilities.images`). Anything else is not handed one. */
   images?: boolean | undefined;
   /** A question the runtime asks the person during a turn (`TurnOpen.onAsk`). */
@@ -1116,6 +1152,23 @@ export class Live {
     }
     if (
       this.#turn !== undefined &&
+      this.#pendingAsk === null &&
+      options.pendingRequests !== undefined
+    ) {
+      for (let i = options.pendingRequests.length - 1; i >= 0; i--) {
+        const req = options.pendingRequests[i];
+        if (req === undefined) continue;
+        const ask = questionOfRecord(req);
+        if (ask !== null) {
+          this.#asking = ask.requestId;
+          this.#pendingAsk = ask;
+          this.#onAsk?.(ask);
+          break;
+        }
+      }
+    }
+    if (
+      this.#turn !== undefined &&
       this.#asking === undefined &&
       this.#stopping !== this.#turn
     )
@@ -1446,6 +1499,13 @@ export class Live {
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
     const turn: Turn = { id: newId(), fold, rows: [], done, settle, taskRunId };
+    // Persist any prior turn's remote cursor that advanced in memory (e.g. a trailing
+    // `turn_ended` on a tool-only turn) before dispatching the new prompt, without ever
+    // advancing past events belonging to the new turn.
+    const prePromptSeq = this.#remoteSeq;
+    if (prePromptSeq !== null && prePromptSeq !== this.record.remoteSeq) {
+      this.#onCommit(this, [], fold, prePromptSeq, [], null);
+    }
     this.#turn = turn;
     this.#emitTaskOutput(turn, "active");
     // The briefing waits in the fold: it is written only once the runtime has taken it.
@@ -1651,7 +1711,7 @@ export class Live {
    * is ended here as aborted, so that whoever waits for it is not held; the run that worked in
    * it knows better than to take that for its end (`#detached`).
    */
-  detach(): void {
+  detach(options?: { deferToolClose?: boolean }): (() => void) | undefined {
     this.children.detach();
     const turn = this.#turn;
     this.#detached = true;
@@ -1666,7 +1726,14 @@ export class Live {
       turn.settle({ status: "aborted" });
     }
     this.#turn = undefined;
-    void this.#tools?.close().catch(() => undefined);
+    const tools = this.#tools;
+    if (tools === undefined) return undefined;
+    const closeTools = (): void => {
+      void tools.close().catch(() => undefined);
+    };
+    if (options?.deferToolClose === true) return closeTools;
+    closeTools();
+    return undefined;
   }
 
   /**
@@ -1930,7 +1997,7 @@ export class Live {
   }
 
   /** Hand what the fold committed since last time to the store, in order, with where the machine's stream stands. */
-  #commit(turn: Turn): void {
+  #commit(turn: Turn, flushRemoteSeq = false): void {
     const rows = turn.fold.take();
     const requests = turn.fold.takeRequests();
     // A message that committed is over: how fast it was written is a fact now, not an estimate.
@@ -1944,20 +2011,20 @@ export class Live {
       this.#measuring = open;
       if (open !== undefined) this.#restart();
     }
-    if (rows.length === 0 && requests.length === 0) return;
+    const cursorSeq =
+      turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen;
+    const remoteSeqAdvanced =
+      flushRemoteSeq &&
+      cursorSeq !== null &&
+      cursorSeq !== this.record.remoteSeq;
+    if (rows.length === 0 && requests.length === 0 && !remoteSeqAdvanced)
+      return;
     turn.rows.push(...rows);
     // Where the transcript stands for the store: through the record just folded when no message
     // is being written, and before the one being written otherwise. What went into that one is in
     // no row yet, so a host taking the session up again is to hear it from there: neither a piece
     // of it lost (the record skipped as folded), nor one folded twice.
-    this.#onCommit(
-      this,
-      rows,
-      turn.fold,
-      turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen,
-      requests,
-      turn.taskRunId,
-    );
+    this.#onCommit(this, rows, turn.fold, cursorSeq, requests, turn.taskRunId);
   }
 
   #dropHold(holdId: string, outcome: RunOutcome): void {
@@ -2066,7 +2133,7 @@ export class Live {
     if (end.status === "failed" && this.#stopping === turn)
       end = { status: "aborted" };
     turn.fold.end(end);
-    this.#commit(turn);
+    this.#commit(turn, true);
     if (this.#stopping === turn) this.#stopping = undefined;
     if (this.#turn !== turn) return;
     this.#turn = undefined;
@@ -3694,6 +3761,16 @@ export class Sessions {
     const over = taken.reason ?? "the session is over on the machine";
     if (this.#closing || this.get(record.id)?.nativeId !== record.nativeId)
       return { gone: true, why: "the owner of the session changed" };
+    const ringLastSeq = taken.session.records().at(-1)?.seq ?? -1;
+    // Guard against stale `remote_seq` left over from a previous daemon process whose ring had
+    // higher sequence numbers than the newly opened daemon session, and persist the healed reset.
+    if (record.remoteSeq !== null && record.remoteSeq > ringLastSeq) {
+      record.remoteSeq = null;
+      this.#store.run(
+        "UPDATE session SET remote_seq = NULL WHERE id = ?",
+        record.id,
+      );
+    }
     const ended =
       !observing &&
       turnEndedIn(taken.session, record.remoteSeq, record.runtime);
@@ -3717,6 +3794,7 @@ export class Sessions {
       // from where the transcript stood is folded into it and not passed over.
       underWay: !observing && (taken.underWay || ended),
       taskRunId: taskRunId ?? null,
+      pendingRequests: taken.pendingRequests,
       tools,
       images: sessionImages(taken.session, declaredImages(runtime)),
     });
@@ -3733,9 +3811,17 @@ export class Sessions {
    * nothing is asked of the machine, the turns go on there, and whoever waited for one is let on
    * his own. A task's run that worked in one knows better than to take that for its end.
    */
-  detachRemote(): void {
-    for (const live of [...this.#live.values()])
-      if (live.remote && !live.detached && !live.gone) this.#detach(live);
+  detachRemote(options?: { deferToolClose?: boolean }): () => void {
+    const closers: Array<() => void> = [];
+    for (const live of [...this.#live.values()]) {
+      if (live.remote && !live.detached && !live.gone) {
+        const closeTools = this.#detach(live, options);
+        if (closeTools !== undefined) closers.push(closeTools);
+      }
+    }
+    return () => {
+      for (const close of closers) close();
+    };
   }
 
   /**
@@ -4641,12 +4727,16 @@ export class Sessions {
   }
 
   /** Let go of a session of an SSH machine as the host stops: nothing is asked of the machine. */
-  #detach(live: Live): void {
+  #detach(
+    live: Live,
+    options?: { deferToolClose?: boolean },
+  ): (() => void) | undefined {
     this.#flushNativeChildren(live);
-    if (!this.#live.delete(live.record.id)) return;
-    live.detach();
+    if (!this.#live.delete(live.record.id)) return undefined;
+    const closeTools = live.detach(options);
     this.#changed(live.record.id);
     this.#pushChildStreams(live.record.id);
+    return closeTools;
   }
 
   /**
@@ -5095,11 +5185,12 @@ export class Sessions {
           ];
     if (
       machineId === null &&
+      remote === null &&
       refused.mcpServers === undefined &&
       refused.mcpServerCredentials !== undefined &&
       supportsStdioMcp(runtime, installation)
     ) {
-      if (remote === null && rawTools !== undefined) {
+      if (rawTools !== undefined) {
         try {
           const bridgedYuki = await bridgeLocalTools(rawTools, this.#warn);
           const prevBrowserTools = rawBrowserTools;
@@ -5119,25 +5210,13 @@ export class Sessions {
           throw unavailable(first, error);
         }
       }
-      const isCredentialedStdio = (srv: McpServer): boolean =>
-        "command" in srv &&
-        srv.env !== undefined &&
-        Object.keys(srv.env).length > 0;
-      const toBridge =
-        remote === null
-          ? catalogServers
-          : catalogServers.filter(isCredentialedStdio);
-      if (toBridge.length > 0) {
-        const keepForBroker =
-          remote === null
-            ? []
-            : catalogServers.filter((srv) => !isCredentialedStdio(srv));
+      if (catalogServers.length > 0) {
         try {
           const bridgedCatalog = await bridgeLocalMcpServers(
-            toBridge,
+            catalogServers,
             this.#warn,
           );
-          catalogServers = [...keepForBroker, ...bridgedCatalog.servers];
+          catalogServers = [...bridgedCatalog.servers];
           const prevTools = tools;
           tools = {
             server: prevTools?.server,
@@ -5251,22 +5330,28 @@ export class Sessions {
       ...(onAsk === undefined ? {} : { onAsk }),
     });
     // What the runtime calls it is how the conversation is continued next time.
+    // Also align `remote_seq` with the newly opened daemon stream so a stale cursor from an
+    // earlier disposed daemon process can never hide events of the new stream on restart.
+    const openRemoteSeq =
+      remote === null ? null : (session.records().at(-1)?.seq ?? null);
     const nativeChanged =
       record.nativeId !== null && record.nativeId !== session.id;
     record.nativeId = session.id;
+    record.remoteSeq = openRemoteSeq;
     if (nativeChanged) {
       record.nativeSessionFile = null;
       record.nativeFileVerifiedAt = null;
     }
     record.updatedAt = this.#now();
     this.#store.run(
-      "UPDATE session SET native_id = ?, native_session_file = CASE WHEN ? THEN NULL ELSE native_session_file END, native_file_verified_at = CASE WHEN ? THEN NULL ELSE native_file_verified_at END, context_breakdown_json = CASE WHEN ? THEN NULL ELSE context_breakdown_json END, context_breakdown_at = CASE WHEN ? THEN NULL ELSE context_breakdown_at END, updated_at = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
+      "UPDATE session SET native_id = ?, native_session_file = CASE WHEN ? THEN NULL ELSE native_session_file END, native_file_verified_at = CASE WHEN ? THEN NULL ELSE native_file_verified_at END, context_breakdown_json = CASE WHEN ? THEN NULL ELSE context_breakdown_json END, context_breakdown_at = CASE WHEN ? THEN NULL ELSE context_breakdown_at END, updated_at = ?, remote_seq = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
       session.id,
       nativeChanged ? 1 : 0,
       nativeChanged ? 1 : 0,
       nativeChanged ? 1 : 0,
       nativeChanged ? 1 : 0,
       record.updatedAt,
+      openRemoteSeq,
       record.id,
     );
     const rustNoteChars =

@@ -55,6 +55,8 @@ export interface LocalDaemonOptions {
   readonly retainBytes?: number | undefined;
   readonly journalBytes?: number | undefined;
   readonly mcpHoldMs?: number | undefined;
+  /** Whether the local broker captures the user's login shell PATH/env (defaults to true on packaged non-Windows apps). */
+  readonly loginShell?: boolean | undefined;
   /** Optional CJS runtime module forwarded to `--with-runtimes` (for integration tests). */
   readonly withRuntimes?: string | undefined;
   /** Socket/hello timeouts (shortened in tests). */
@@ -447,6 +449,9 @@ export class LocalDaemon {
     if (this.#connecting !== null) return await this.#connecting;
     this.#connecting = this.#connectOrSpawn().finally(() => {
       this.#connecting = null;
+      if (this.#program === null && this.#legacy.size === 0) {
+        this.#notify();
+      }
     });
     return await this.#connecting;
   }
@@ -576,6 +581,11 @@ export class LocalDaemon {
 
   #spawnBroker(): void {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    const useLoginShell =
+      this.#options.loginShell === true ||
+      (this.#options.loginShell !== false &&
+        process.platform !== "win32" &&
+        process.env.YUKI_PACKAGED === "1");
     const args: string[] = [
       ...(brokerEntry.endsWith(".ts") ? ["--import", tsxLoader] : []),
       brokerEntry,
@@ -583,6 +593,7 @@ export class LocalDaemon {
       this.root,
       "--fingerprint",
       this.fingerprint,
+      ...(useLoginShell ? ["--login-shell"] : []),
       ...(this.#options.idleMs === undefined
         ? []
         : ["--idle-ms", String(this.#options.idleMs)]),

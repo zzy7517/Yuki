@@ -67,6 +67,12 @@ import type { MachineRecord } from "../machines";
 import type { Store } from "../store";
 import { settlesWithin, type Engine } from "../conversations/engine";
 import { Unavailable, type Sessions } from "../sessions";
+import {
+  INTERRUPTED_TURN_CONTINUATION_EVENT,
+  interruptedTurnContinuationId,
+  isInterruptedTurnContinuationId,
+  planTaskInterruptedContinuation,
+} from "../sessions/interrupted-turn-continuation";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import { onThisHost } from "../agent-files";
@@ -207,6 +213,13 @@ interface TaskRunnerDeps extends ReportDelivery {
         note?(machineId: string, line: string): void;
       }
     | undefined;
+  /** Optional local SessionBroker client for primary-machine standing/change notifications. */
+  localDaemon?:
+    | {
+        standing(): "online" | "trying" | "down";
+        onChange(handler: () => void): () => void;
+      }
+    | undefined;
   runtimeLabel(id: string, machineId?: string | null): string;
   /** Whether a task currently has a pending `ask_user` question waiting for the user. */
   waitingForQuestion?: ((taskId: string) => boolean) | undefined;
@@ -252,7 +265,10 @@ export class TaskRunner implements TaskRuns {
    * id: each is taken up as its machine is linked, or ended where the machine is down.
    */
   readonly #away = new Set<string>();
+  /** Crashed task runs captured during `recover()` waiting for `attach()` to evaluate one-shot continuation. */
+  readonly #pendingContinuationRunIds: string[] = [];
   #offSsh: (() => void) | undefined;
+  #offLocalDaemon: (() => void) | undefined;
   readonly #inputs;
   readonly #work = new Set<Promise<void>>();
   readonly #briefing: TaskBriefing;
@@ -279,7 +295,14 @@ export class TaskRunner implements TaskRuns {
       // A machine linked now can be asked for the worktrees kept while it was away.
       this.#lookAtWorktrees();
     });
+    this.#offLocalDaemon?.();
+    this.#offLocalDaemon = this.#deps.localDaemon?.onChange(() => {
+      this.#lookAgain();
+    });
     this.#lookAgain();
+    for (const runId of this.#pendingContinuationRunIds.splice(0)) {
+      this.#maybeContinueInterruptedTask(runId);
+    }
     this.pump();
   }
 
@@ -304,12 +327,19 @@ export class TaskRunner implements TaskRuns {
       }
       const standing = this.#elsewhere(machineId)
         ? (this.#deps.ssh?.standing(machineId) ?? "down")
-        : this.#deps.sessions.isLocalBrokerOnline()
-          ? "online"
-          : "down";
+        : (this.#deps.localDaemon?.standing() ??
+          (this.#deps.sessions.isLocalBrokerOnline() ? "online" : "down"));
       if (standing === "trying") continue;
       this.#away.delete(runId);
       if (standing === "down") {
+        const continuable =
+          !this.#elsewhere(machineId) &&
+          run.status === "running" &&
+          run.role === "executor" &&
+          run.agentId === null &&
+          run.sessionId !== null &&
+          !run.reported &&
+          !run.asked;
         if (
           this.#deps.runs.finish(run.id, "interrupted", MACHINE_AWAY_TEXT) !==
           undefined
@@ -320,6 +350,9 @@ export class TaskRunner implements TaskRuns {
             actor: actorOf(run),
             body: MACHINE_AWAY_TEXT,
           });
+        }
+        if (continuable) {
+          this.#maybeContinueInterruptedTask(run.id);
         }
         continue;
       }
@@ -352,6 +385,8 @@ export class TaskRunner implements TaskRuns {
     this.#attached = false;
     this.#offSsh?.();
     this.#offSsh = undefined;
+    this.#offLocalDaemon?.();
+    this.#offLocalDaemon = undefined;
     for (const live of this.#live.values()) {
       if (live.remote) continue;
       live.stop("closing");
@@ -370,10 +405,11 @@ export class TaskRunner implements TaskRuns {
   recover(): void {
     const goesOn = (run: RunRecord): boolean => {
       if (!this.#survivesRestart(run.machineId)) return false;
-      // On primary machine with local broker, only keep runs if the existing broker is actually alive.
+      // On primary machine with local broker, only keep runs if the existing broker is alive or connecting.
       if (
         !this.#elsewhere(run.machineId) &&
-        !this.#deps.sessions.isLocalBrokerOnline()
+        !this.#deps.sessions.isLocalBrokerOnline() &&
+        this.#deps.localDaemon?.standing() !== "trying"
       ) {
         return false;
       }
@@ -385,6 +421,24 @@ export class TaskRunner implements TaskRuns {
       }
       return false;
     };
+    // Capture crashed daemon-hosted running executor runs (e.g. local SessionBroker
+    // killed or machine rebooted) before `runs.recover()` settles them as failed.
+    // Non-daemon in-process runs settle as failed without spawning an automatic rerun.
+    const crashedRunIds: string[] = [];
+    for (const run of this.#deps.runs.open()) {
+      if (
+        !goesOn(run) &&
+        this.#survivesRestart(run.machineId) &&
+        run.status === "running" &&
+        run.role === "executor" &&
+        run.agentId === null &&
+        run.sessionId !== null &&
+        !run.reported &&
+        !run.asked
+      ) {
+        crashedRunIds.push(run.id);
+      }
+    }
     for (const run of this.#deps.runs.recover(RUN_RESTART_TEXT, goesOn)) {
       if (run.sessionId)
         void this.#deps.sessions.recoverUsage(
@@ -401,6 +455,159 @@ export class TaskRunner implements TaskRuns {
     }
     for (const run of this.#deps.runs.open())
       if (goesOn(run)) this.#away.add(run.id);
+    for (const runId of crashedRunIds) {
+      if (!this.#pendingContinuationRunIds.includes(runId)) {
+        this.#pendingContinuationRunIds.push(runId);
+      }
+    }
+  }
+
+  #maybeContinueInterruptedTask(runId: string): void {
+    if (this.#closing || !this.#attached) return;
+    const interrupted = this.#deps.runs.get(runId);
+    if (interrupted === undefined) return;
+    const task = this.#deps.tasks.get(interrupted.taskId);
+    const project =
+      task?.projectId == null
+        ? undefined
+        : this.#deps.projects.get(task.projectId);
+    const executor = task === undefined ? null : executorOf(task);
+    const agent =
+      executor === null ? undefined : this.#deps.agents.get(executor);
+    const session =
+      interrupted.sessionId === null
+        ? undefined
+        : this.#deps.sessions.get(interrupted.sessionId);
+    const hasNativeSession =
+      session !== undefined && !session.retired && session.nativeId !== null;
+    const agentAvailable =
+      agent !== undefined &&
+      executor !== null &&
+      (session === undefined || session.agentId === executor);
+    const conversationId =
+      task === undefined
+        ? undefined
+        : this.#deps.engine.conversations.taskChatId(task.id);
+    const continuationId = interruptedTurnContinuationId(interrupted.id);
+    const continuationExists =
+      this.#deps.runs.get(continuationId) !== undefined ||
+      this.#deps.engine.timeline.get(continuationId) !== undefined;
+    const hasOpenRun =
+      task !== undefined &&
+      (this.#openIn({ taskId: task.id, agentId: null }).length > 0 ||
+        this.#deps.runs.openOf(task.id).some((r) => r.role === "bug_review"));
+    const queuedInputCount =
+      conversationId === undefined
+        ? 0
+        : this.#inputs.inputs(conversationId, null).length;
+    const interruptedReply =
+      conversationId === undefined
+        ? undefined
+        : this.#deps.engine.timeline
+            .after(conversationId, 0)
+            .find(
+              (row) =>
+                row.author === "agent" && row.data.taskRunId === interrupted.id,
+            );
+    const hasNewerUserMessage =
+      conversationId !== undefined
+        ? this.#deps.engine.timeline
+            .after(conversationId, interruptedReply?.seq ?? 0)
+            .some((row) => {
+              if (row.author !== "user" || row.kind !== "message") return false;
+              if (row.seq <= 1) return false;
+              if (
+                interruptedReply === undefined &&
+                row.createdAt <= interrupted.createdAt
+              )
+                return false;
+              const joinedReplies = row.data.joinedReplies;
+              if (
+                interruptedReply !== undefined &&
+                executor !== null &&
+                typeof joinedReplies === "object" &&
+                joinedReplies !== null &&
+                !Array.isArray(joinedReplies) &&
+                Reflect.get(joinedReplies, executor) === interruptedReply.id
+              )
+                return false;
+              return true;
+            })
+        : false;
+    const plan = planTaskInterruptedContinuation({
+      interruptedRunId: interrupted.id,
+      interruptedByProcessEnd: true,
+      isContinuationRun: isInterruptedTurnContinuationId(interrupted.id),
+      reported: interrupted.reported,
+      asked: interrupted.asked,
+      isReviewer:
+        interrupted.agentId !== null || interrupted.role !== "executor",
+      hasNativeSession,
+      task:
+        task === undefined
+          ? undefined
+          : {
+              id: task.id,
+              workable: workable(task.status),
+              archivedAt: task.archivedAt ?? null,
+              isPlan: this.#deps.board.isPlan(task.id),
+            },
+      projectArchived: project === undefined || project.archived,
+      agentAvailable,
+      waitingForQuestion:
+        task !== undefined && this.#deps.waitingForQuestion?.(task.id) === true,
+      continuationExists,
+      hasOpenRun,
+      queuedInputCount,
+      hasNewerUserMessage,
+    });
+    if (
+      plan.kind !== "continue" ||
+      task === undefined ||
+      conversationId === undefined
+    )
+      return;
+    const machineId =
+      interrupted.machineId ??
+      agent?.machineId ??
+      task.machineId ??
+      project?.machineId ??
+      this.#deps.machine().id;
+    const created = this.#deps.store.transaction(() => {
+      if (
+        this.#deps.runs.get(plan.continuationId) !== undefined ||
+        this.#deps.engine.timeline.get(plan.continuationId) !== undefined
+      )
+        return undefined;
+      this.#deps.engine.timeline.append({
+        id: plan.continuationId,
+        conversationId,
+        kind: "system",
+        author: "system",
+        text: plan.text,
+        rootMessageId: plan.continuationId,
+        data: {
+          event: INTERRUPTED_TURN_CONTINUATION_EVENT,
+          interruptedTurnId: plan.interruptedRunId,
+          taskId: task.id,
+        },
+      });
+      return this.#deps.runs.create(
+        task.id,
+        machineId,
+        plan.interruptedRunId,
+        null,
+        false,
+        "executor",
+        plan.continuationId,
+      );
+    });
+    if (created === undefined) return;
+    this.#deps.board.runEvent(task.id, {
+      kind: "run_queued",
+      runId: created.id,
+    });
+    this.pump();
   }
 
   /* ---------------------------------------------------------------- asking for runs */
@@ -1361,6 +1568,15 @@ export class TaskRunner implements TaskRuns {
             : { body: ended.error }),
       });
     }
+    const continueResumedGone =
+      live.resumedGone &&
+      live.stopped === undefined &&
+      !this.#closing &&
+      !live.reported &&
+      !live.asked &&
+      run.role === "executor" &&
+      run.agentId === null &&
+      run.status === "running";
     // Closing preserves undelivered messages. An explicit stop freezes
     // `clearThroughSeq` at the moment stop was requested so newly queued
     // messages arriving during stop unwind (or a `delivery: "restart"` follow-up)
@@ -1371,6 +1587,9 @@ export class TaskRunner implements TaskRuns {
       (live.stopped || !live.inputStarted)
     )
       this.#inputs.clear(lane, live.stopped === "interrupt", clearThroughSeq);
+    if (continueResumedGone) {
+      this.#maybeContinueInterruptedTask(run.id);
+    }
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();
   }
@@ -1477,6 +1696,7 @@ export class TaskRunner implements TaskRuns {
       });
     }
     if (resume) {
+      if (run.status === "starting") runs.running(run.id);
       const paths =
         task.workspaceMode === "worktree"
           ? task.workspaces.flatMap((one) => (one.path ? [one.path] : []))

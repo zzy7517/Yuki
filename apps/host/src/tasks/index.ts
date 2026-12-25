@@ -99,6 +99,7 @@ import {
   type Projects,
 } from "../projects";
 import type { Sessions, TaskToolServer } from "../sessions";
+import type { LocalDaemon } from "../local-daemon";
 import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
 import type { Row, Store } from "../store";
@@ -551,6 +552,8 @@ interface TasksDeps {
         | "watch"
       >
     | undefined;
+  /** Optional local SessionBroker client for primary-machine recovery notifications. */
+  localDaemon?: Pick<LocalDaemon, "standing" | "onChange"> | undefined;
   /** The host's data directory. */
   dataDir: string;
   /** Where the worktrees and their dependency clones go: `<data dir>/worktrees` unless told otherwise. */
@@ -903,6 +906,17 @@ export class Tasks {
               note: (machineId, line) => ssh.noteMachine(machineId, line),
             },
           }),
+      ...(deps.localDaemon === undefined
+        ? {}
+        : (() => {
+            const daemon = deps.localDaemon;
+            return {
+              localDaemon: {
+                standing: () => daemon.standing(),
+                onChange: (handler: () => void) => daemon.onChange(handler),
+              },
+            };
+          })()),
     });
     this.#inbox = new TaskInbox(deps.store, deps.now, () =>
       deps.wire.pushNow("inbox"),

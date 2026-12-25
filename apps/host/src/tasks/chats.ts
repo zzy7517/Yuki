@@ -16,6 +16,11 @@ import {
   type Projects,
 } from "../projects";
 import { newId, type Store } from "../store";
+import {
+  INTERRUPTED_TURN_CONTINUATION_ID_PREFIX,
+  isInterruptedTurnContinuationId,
+  isInterruptedTurnContinuationMessage,
+} from "../sessions/interrupted-turn-continuation";
 import { legacyHistory, taskRequest } from "./history";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
@@ -289,7 +294,8 @@ export class TaskChats {
       const candidate = timeline.get(id);
       if (
         candidate?.conversationId === conversationId &&
-        candidate.author === "user"
+        (candidate.author === "user" ||
+          isInterruptedTurnContinuationMessage(candidate))
       )
         return candidate;
     }
@@ -331,9 +337,13 @@ export class TaskChats {
       previous && IN_FLIGHT.includes(previous.status)
         ? previous
         : this.engine.timeline.reply(conversationId, agentId, trigger);
+    const continuationOf = isInterruptedTurnContinuationId(runId)
+      ? runId.slice(INTERRUPTED_TURN_CONTINUATION_ID_PREFIX.length)
+      : undefined;
     this.engine.timeline.setData(reply.id, {
       ...reply.data,
       ...taskRunReplyData(runId, options.inputIds),
+      ...(continuationOf === undefined ? {} : { continuationOf }),
     });
     return {
       reply: this.engine.timeline.get(reply.id) ?? reply,

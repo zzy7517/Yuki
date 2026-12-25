@@ -20,6 +20,7 @@ export type SystemNotice =
   | { kind: "routineReport"; name: string; title: string | null }
   | { kind: "layerEnabled"; machine: string }
   | { kind: "layerVerifyFailed"; machine: string; detail: string | null }
+  | { kind: "interruptedTurnContinuation" }
   | { kind: "text"; text: string };
 
 export function systemNoticeOf(
@@ -73,5 +74,7 @@ export function systemNoticeOf(
       machine,
       detail: typeof detail === "string" && detail !== "" ? detail : null,
     };
+  if (event === "interrupted_turn_continuation")
+    return { kind: "interruptedTurnContinuation" };
   return { kind: "text", text: message.text };
 }

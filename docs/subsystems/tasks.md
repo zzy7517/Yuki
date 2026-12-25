@@ -89,6 +89,10 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 客户端[任务详情](../../apps/client/src/pages/tasks/task-detail-state.ts)从 `task.runs` 派生处于 `queued`/`starting` 的 `pendingRun`，由[会话页](../../apps/client/src/pages/chat/conversation.tsx)在对应回复行尚未出现时透传给[对话时间线](../../apps/client/src/pages/chat/conversation-timeline.tsx)在列表尾部渲染状态卡，并在主机声明 `tasks.interrupt` 时支持直接停止，真实回复行到达后无缝替换。对于升级前旧库中已预留 `seq` 的历史任务，[聊天索引](../../apps/client/src/pages/chat/insert-message.tsx)依据 `run_started` 时间戳在展示层将早于开工的各类顶层消息统一归位到预留回复上方（对新模型零重排），且避免将早于开工的旧留言误判为运行中插话或阶段汇报。分页、已读游标、未读计数、插话归属和跳转均以持久化 `seq` 为准。验证见[任务运行测试](../../apps/host/test/task-runs.test.ts)、[任务聊天布局](../../apps/client/test/task-chat-ordering.test.tsx)和[插话归属](../../apps/client/test/insert-message.test.ts)。
 
+### 重启接回与不可逆中断的单次安全续跑
+
+[TaskRunner](../../apps/host/src/tasks/runner.ts) 在主机重启后优先对存活的本机 `SessionBroker` 与 SSH 远端任务会话执行无损接回（订阅 `ssh.onChange` 与 `localDaemon.onChange` 防连接瞬态挂死，`resume === true` 时同步将仍停在 `starting` 的运行推进到 `running`，停机期间的 `finish_task` 经守护进程 `mcpHoldMs` 挂起并在 `mcp.claim` 后幂等重放完成）。仅当守护进程托管的执行者运行（`#survivesRestart(run.machineId)`）确认原活进程已不可逆丢失（整机重启、本机 Broker 崩溃或在线守护进程返回 `{ gone }`），且运行原处于 `running`、`agentId === null`、未汇报、未提问且会话拥有有效 `nativeId` 时，先将旧运行结算为失败，再按 [interrupted-turn-continuation.ts](../../apps/host/src/sessions/interrupted-turn-continuation.ts) 规则在原会话与原工作树上以确定性运行 ID `yuki-continue-<runId>` 追加至多一次字面量 `continue` 续跑（零数据库迁移、绝不重放原始任务说明，且在非守护进程内模式、SSH 机器离线、任务已归档/不可执行、已汇报、等待 `ask_user` 答复、已有更新用户消息或待发输入队列非空时跳过；续跑运行本身若再次中断绝不再触发递归续跑）。验证见 [broker-reattach-fixes.test.ts](../../apps/host/test/broker-reattach-fixes.test.ts) 与 [interrupted-turn-continuation.test.ts](../../apps/host/test/interrupted-turn-continuation.test.ts)。
+
 ## LayerFS 安装会话与兼容安装任务
 
 主机优先通过 `layerfs.installChat`（[layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts)）为在线本机或 SSH 机器打开一条独立的临时安装会话，不依赖业务项目也不创建任务。会话固定提示智能体使用 `worktrees/.layerfs/build` 和 `worktrees/.layerfs/tools/local`（[cli.ts](../../packages/reposcan/src/layerfs/cli.ts) 自动探测该托管目录，无需修改 `PATH`），并在智能体每轮回复结束后自动检测、试挂载并启用 LayerFS，成功或失败均以系统提示写入该会话。验证运行 `pnpm exec vitest run apps/host/test/layerfs-chat.test.ts`。

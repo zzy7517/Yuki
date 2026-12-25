@@ -91,6 +91,8 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
               machine: current.machine,
               detail: current.detail,
             });
+      case "interruptedTurnContinuation":
+        return uiText("systemInterruptedTurnContinued");
       case "text":
         return current.text;
     }
