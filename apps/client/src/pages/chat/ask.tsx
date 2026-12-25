@@ -34,6 +34,7 @@ export function AskCard(props: {
   conversationId: string;
   messageId: string;
   agentId: string | null;
+  onDone?: () => void;
 }) {
   const host = useHost();
   const type = textFaces();
@@ -91,7 +92,7 @@ export function AskCard(props: {
   }
   async function send(given: ChatAnswer) {
     if (busy()) return;
-    await submit(given.kind, async () => {
+    const ok = await submit(given.kind, async () => {
       const result = await host.call("conversations", "answerAsk", {
         conversationId: props.conversationId,
         messageId: props.messageId,
@@ -100,7 +101,9 @@ export function AskCard(props: {
       });
       if (props.inline && !result.answered)
         throw new Error(uiText("needsChanged"));
+      return true;
     });
+    if (ok) props.onDone?.();
   }
   function choose(question: ChatAskQuestion, label: string) {
     if (busy()) return;
@@ -147,7 +150,12 @@ export function AskCard(props: {
     >
       <Each of={props.ask.questions}>
         {(question) => (
-          <View style={{ paddingHorizontal: space[12], paddingTop: space[8] }}>
+          <View
+            style={{
+              paddingHorizontal: props.inline ? 0 : space[12],
+              paddingTop: props.inline ? 0 : space[8],
+            }}
+          >
             <Selectable>
               <If when={question().header}>
                 {(header) => (
@@ -216,8 +224,8 @@ export function AskCard(props: {
           ...row,
           flexWrap: "wrap",
           gap: space[4],
-          paddingHorizontal: space[12],
-          paddingBottom: space[12],
+          paddingHorizontal: props.inline ? 0 : space[12],
+          paddingBottom: props.inline ? 0 : space[12],
         }}
       >
         <If when={!instant()}>
