@@ -31,6 +31,7 @@ import type {
   TaskResults,
   TaskWorkspaceMode,
   TaskWorkspaceResults,
+  LayerMountSlots,
   WorkspaceCleanupSettings,
   WorkspaceSessionInfo,
   WorkspaceSections,
@@ -38,6 +39,7 @@ import type {
   WorkspacesRunNowResult,
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
+  WorkspacesUnmountFinishedResult,
 } from "@yuki/client-contracts";
 import {
   configuredTiers,
@@ -53,6 +55,7 @@ import {
   worktreeInventory,
   removeDeadWorktree,
   takeAwayWorktree,
+  unmountLayer,
 } from "@yuki/reposcan";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
@@ -1056,6 +1059,7 @@ export class Tasks {
             );
           await removeDeadWorktree(root, path);
         },
+        unmountLayer: (path) => unmountLayer(path, root),
       },
     ];
     const ssh = this.#deps.ssh;
@@ -1105,6 +1109,16 @@ export class Tasks {
         },
         removeDead: async (path) => {
           await ssh.worktree(id, "worktree.removeDead", { path });
+        },
+        unmountLayer: async (path) => {
+          const program = ssh.program(id);
+          if (
+            program &&
+            !program.hello.capabilities.includes("worktree.unmountLayer")
+          ) {
+            return { outcome: "skipped", reason: "upgrade" };
+          }
+          return await ssh.worktree(id, "worktree.unmountLayer", { path });
         },
       });
     }
@@ -1930,6 +1944,14 @@ export class Tasks {
     return this.#cleanup.list();
   }
 
+  /** Push fresh LayerFS slot usage into the `workspaces` target (e.g. after `layerfs.setLimit`). */
+  updateLayerSlots(
+    machineId: string,
+    slots: LayerMountSlots | undefined,
+  ): void {
+    this.#cleanup.updateLayerSlots(machineId, slots);
+  }
+
   /** Resolve and validate the real working directory and machine for a task temporary session. */
   async workspaceLocation(
     taskId: string,
@@ -2274,6 +2296,11 @@ export class Tasks {
       void this.#cleanup.run("startup").catch((error: unknown) => {
         this.#deps.warn(
           `[workspaces] the startup look failed: ${messageOf(error)}`,
+        );
+      });
+      void this.#cleanup.refreshLayerSlots().catch((error: unknown) => {
+        this.#deps.warn(
+          `[workspaces] the startup LayerFS slot probe failed: ${messageOf(error)}`,
         );
       });
       hourly = setInterval(
@@ -3130,6 +3157,15 @@ export class Tasks {
               ? { deleteBranches: true }
               : {}),
           }),
+      ),
+
+      // Safely checkpoint and unmount finished tasks' LayerFS mounts without deleting snapshots.
+      op(
+        wire,
+        "workspaces",
+        "unmountFinished",
+        (args): Promise<WorkspacesUnmountFinishedResult> =>
+          this.#cleanup.unmountFinished(args.optionalString("machineId")),
       ),
 
       // A task's workspace as its chat's panel reads it (`task-workspace.ts`): the branch and

@@ -22,16 +22,20 @@
  */
 import type {
   BoardTaskStatus,
+  LayerMountSlots,
   WorkspaceChanges,
   WorkspaceCleanupRun,
   WorkspaceCleanupRunRow,
   WorkspaceCleanupSettings,
   WorkspaceCleanupTrigger,
   WorkspaceFactsView,
+  WorkspaceMachineLayerSlots,
   WorkspaceRule,
   WorkspaceSections,
   WorkspaceView,
   WorkspaceVerdict,
+  WorkspacesUnmountFinishedResult,
+  WorkspacesUnmountFinishedRow,
 } from "@yuki/client-contracts";
 import {
   DEFAULT_WORKSPACE_CLEANUP_SETTINGS,
@@ -43,6 +47,7 @@ import { finished } from "./status";
 import {
   branchNames,
   keptForIgnoredFiles,
+  type LayerUnmountResult,
   type Leftover,
   type WorktreeInventory,
   type WorktreeFacts,
@@ -233,6 +238,16 @@ export interface WorkspaceMachine {
    * says so.
    */
   removeDead(path: string): Promise<void>;
+  /**
+   * Safely checkpoint and unmount a mounted LayerFS workspace without deleting its snapshot or
+   * uncommitted work. Optional for legacy remote daemons and unit-test fakes.
+   */
+  unmountLayer?(
+    path: string,
+  ): Promise<
+    | LayerUnmountResult
+    | { readonly outcome: "skipped"; readonly reason: "upgrade" }
+  >;
 }
 
 /** What the rules need of the host around them. */
@@ -384,6 +399,10 @@ export class WorkspaceCleanup {
     string,
     { facts: WorkspaceFactsView; checkedAt: number }
   >();
+  /** Latest LayerFS mount slot usage per machine id (only machines actively using LayerFS). */
+  readonly #layerSlots = new Map<string, LayerMountSlots>();
+  /** Workspace keys currently holding a LayerFS host-sandbox mount slot. */
+  readonly #layerMounted = new Map<string, boolean>();
   /** The directories no task claims, as the last scan found them. */
   #leftovers: Found[] = [];
   #scanState: { done: number; total: number; at: number | null } = {
@@ -432,6 +451,11 @@ export class WorkspaceCleanup {
       this.run(trigger).catch((error: unknown) => {
         this.#warn(
           `[workspaces] the look a machine's link asked for failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+      void this.refreshLayerSlots().catch((error: unknown) => {
+        this.#warn(
+          `[workspaces] could not refresh LayerFS slots after link: ${error instanceof Error ? error.message : String(error)}`,
         );
       });
     }, delayMs);
@@ -525,6 +549,8 @@ export class WorkspaceCleanup {
       if (directory === undefined) continue;
       const machine = this.#machine(directory.machineId);
       const key = taskKey(one.task.id, one.directoryId);
+      const running = this.#deps.running(one.task.id);
+      const layerfsMounted = this.#layerMounted.get(key);
       out.push({
         key,
         kind: "task",
@@ -534,6 +560,8 @@ export class WorkspaceCleanup {
         status: one.task.status,
         archived:
           one.task.archivedAt !== null && one.task.archivedAt !== undefined,
+        running,
+        ...(layerfsMounted !== undefined ? { layerfsMounted } : {}),
         projectId: one.task.projectId,
         directoryId: directory.id,
         projectName: basename(directory.path),
@@ -560,7 +588,7 @@ export class WorkspaceCleanup {
                       one.task.archivedAt !== undefined,
                     updatedAt: one.task.updatedAt,
                     hasChildren: this.#deps.hasChildren(one.task.id),
-                    running: this.#deps.running(one.task.id),
+                    running,
                   },
                   settings,
                 },
@@ -572,6 +600,7 @@ export class WorkspaceCleanup {
       const machine = this.#machine(leftover.machineId);
       const key = leftoverKey(leftover.machineId, leftover.path);
       const directory = this.#directory(leftover.projectId);
+      const layerfsMounted = this.#layerMounted.get(key);
       out.push({
         key,
         kind: "leftover",
@@ -580,6 +609,8 @@ export class WorkspaceCleanup {
         title: null,
         status: null,
         archived: false,
+        running: false,
+        ...(layerfsMounted !== undefined ? { layerfsMounted } : {}),
         projectId: null,
         directoryId: leftover.projectId,
         projectName: directory === undefined ? null : basename(directory.path),
@@ -616,12 +647,98 @@ export class WorkspaceCleanup {
   }
 
   report(): WorkspaceSections["report"] {
+    const layerfsMachines: WorkspaceMachineLayerSlots[] = [];
+    for (const machine of this.#deps.machines()) {
+      if (!machine.online) continue;
+      const slots = this.#layerSlots.get(machine.id);
+      if (slots === undefined) continue;
+      layerfsMachines.push({
+        machineId: machine.id,
+        machineName: machine.name,
+        mountedCount: slots.mountedCount,
+        maxWorkspaces: slots.maxWorkspaces,
+        daemonRunning: slots.daemonRunning,
+      });
+    }
     return {
       running: this.#runGoing,
       nextRunAt: anyRuleOn(this.settings()) ? this.#nextRunAt() : null,
       runs: this.#runs(),
       scan: { going: this.#scanGoing, ...this.#scanState },
+      ...(layerfsMachines.length > 0 ? { layerfsMachines } : {}),
     };
+  }
+
+  /** Record updated LayerFS slot info for one machine (e.g. after `layerfs.setLimit`) and push. */
+  updateLayerSlots(
+    machineId: string,
+    slots: LayerMountSlots | undefined,
+  ): void {
+    if (slots === undefined) return;
+    this.#layerSlots.set(machineId, slots);
+    this.#deps.onChange?.();
+  }
+
+  /**
+   * Lightweight probe of LayerFS mount slots and mounted workspace flags across online machines
+   * without running per-worktree git or `du` inspection.
+   */
+  async refreshLayerSlots(machineId?: string): Promise<void> {
+    const machines = this.#deps
+      .machines()
+      .filter(
+        (one) =>
+          one.online && (machineId === undefined || one.id === machineId),
+      );
+    const byMachine = this.#claimedByMachine();
+    let changed = false;
+    for (const machine of machines) {
+      const claimed = byMachine.get(machine.id) ?? [];
+      const inventory = await machine
+        .leftovers(claimed.map((one) => one.path))
+        .catch(() => undefined);
+      if (inventory === undefined) continue;
+      this.#applyLayerInventory(machine.id, claimed, inventory);
+      changed = true;
+    }
+    if (changed) this.#deps.onChange?.();
+  }
+
+  #claimedByMachine(): Map<string, Claimed[]> {
+    const byMachine = new Map<string, Claimed[]>();
+    for (const one of this.#claimed()) {
+      const directory = this.#directory(one.directoryId);
+      if (directory === undefined) continue;
+      const list = byMachine.get(directory.machineId) ?? [];
+      list.push(one);
+      byMachine.set(directory.machineId, list);
+    }
+    return byMachine;
+  }
+
+  #applyLayerInventory(
+    machineId: string,
+    claimed: readonly Claimed[],
+    inventory: WorktreeInventory,
+  ): void {
+    if (inventory.layerSlots !== undefined) {
+      this.#layerSlots.set(machineId, inventory.layerSlots);
+    } else {
+      this.#layerSlots.delete(machineId);
+    }
+    const setMounted = (key: string, path: string) => {
+      if (inventory.layerMounted?.[path] === true) {
+        this.#layerMounted.set(key, true);
+      } else {
+        this.#layerMounted.delete(key);
+      }
+    };
+    for (const one of claimed) {
+      setMounted(taskKey(one.task.id, one.directoryId), one.path);
+    }
+    for (const leftover of inventory.leftovers) {
+      setMounted(leftoverKey(machineId, leftover.path), leftover.path);
+    }
   }
 
   sections(): WorkspaceSections {
@@ -698,15 +815,7 @@ export class WorkspaceCleanup {
       const machines = this.#deps.machines();
       const online = machines.filter((one) => one.online);
       this.#scanState = { done: 0, total: 0, at: started };
-      // Every worktree any machine holds, by machine, so each is asked once.
-      const byMachine = new Map<string, Claimed[]>();
-      for (const one of this.#claimed()) {
-        const directory = this.#directory(one.directoryId);
-        if (directory === undefined) continue;
-        const list = byMachine.get(directory.machineId) ?? [];
-        list.push(one);
-        byMachine.set(directory.machineId, list);
-      }
+      const byMachine = this.#claimedByMachine();
       this.#scanState.total = online.reduce(
         (all, machine) => all + (byMachine.get(machine.id)?.length ?? 0),
         0,
@@ -714,7 +823,7 @@ export class WorkspaceCleanup {
       for (const machine of online) {
         const claimed = byMachine.get(machine.id) ?? [];
         const paths = claimed.map((one) => one.path);
-        const { leftovers, layerOverlays } = await machine
+        const inventory = await machine
           .leftovers(paths)
           .catch((error: unknown): WorktreeInventory => {
             this.#warn(
@@ -724,6 +833,8 @@ export class WorkspaceCleanup {
             );
             return { leftovers: [] };
           });
+        const { leftovers, layerOverlays } = inventory;
+        this.#applyLayerInventory(machine.id, claimed, inventory);
         for (const one of claimed) {
           const directory = this.#directory(one.directoryId);
           const key = taskKey(one.task.id, one.directoryId);
@@ -813,6 +924,7 @@ export class WorkspaceCleanup {
       counts: { removed: 0, kept: 0, failed: 0 },
       rows,
     };
+    const removedMachines = new Set<string>();
     try {
       const settings = this.settings();
       const wanted = only === undefined ? undefined : new Set(only);
@@ -844,17 +956,23 @@ export class WorkspaceCleanup {
             rows.push(keptRow(key, looked.verdict));
             break;
           }
-          if (read === 1)
-            rows.push(
-              await this.#takeOne(
-                one,
-                machine,
-                looked.verdict.rule,
-                settings.deleteMergedBranch && ownsBranch(one, looked.facts),
-                false,
-              ),
+          if (read === 1) {
+            const row = await this.#takeOne(
+              one,
+              machine,
+              looked.verdict.rule,
+              settings.deleteMergedBranch && ownsBranch(one, looked.facts),
+              false,
             );
+            rows.push(row);
+            if (row.outcome === "removed" && this.#layerSlots.has(machine.id)) {
+              removedMachines.add(machine.id);
+            }
+          }
         }
+      }
+      for (const machineId of removedMachines) {
+        await this.refreshLayerSlots(machineId);
       }
     } finally {
       run.finishedAt = this.#now();
@@ -920,7 +1038,7 @@ export class WorkspaceCleanup {
         return undefined;
       });
     if (facts === undefined) return null;
-    const view = asView(facts);
+    const view = asView(facts, this.#facts.get(key)?.facts.layerfsOverlayBytes);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     if (view.state === "missing")
       this.#deps.clearWorktree(one.task.id, one.directoryId);
@@ -1030,11 +1148,145 @@ export class WorkspaceCleanup {
 
   /** What the bookkeeping of a worktree that is gone: its path, its facts, its sessions. */
   #forget(one: Claimed, nowhere: boolean): void {
+    const key = taskKey(one.task.id, one.directoryId);
     this.#deps.clearWorktree(one.task.id, one.directoryId);
-    this.#facts.delete(taskKey(one.task.id, one.directoryId));
+    this.#facts.delete(key);
+    this.#layerMounted.delete(key);
     // A session whose working directory was in there has nowhere to be: it is let go, once the
     // worktree the task's sessions work from is gone.
     if (nowhere) this.#deps.letGo(one.task.id);
+  }
+
+  /**
+   * Safely checkpoint and unmount LayerFS workspaces belonging to finished (`done`, `cancelled`,
+   * or archived) tasks with no active run.
+   *
+   * Never deletes snapshots, branches, or uncommitted changes; skips running tasks and `Busy`
+   * mounts without killing user processes.
+   */
+  async unmountFinished(
+    machineId?: string,
+  ): Promise<WorkspacesUnmountFinishedResult> {
+    const rows: WorkspacesUnmountFinishedRow[] = [];
+    const byMachine = this.#claimedByMachine();
+    const isFinished = (one: Claimed) =>
+      finished(one.task.status) || one.task.archivedAt != null;
+
+    for (const machine of this.#deps.machines()) {
+      if (machineId !== undefined && machine.id !== machineId) continue;
+      const claimed = byMachine.get(machine.id) ?? [];
+      if (!machine.online) {
+        if (machineId !== undefined) {
+          for (const one of claimed.filter(isFinished)) {
+            rows.push({
+              key: taskKey(one.task.id, one.directoryId),
+              machineId: machine.id,
+              outcome: "skipped",
+              reason: "machine-offline",
+            });
+          }
+        }
+        continue;
+      }
+
+      const before = await machine
+        .leftovers(claimed.map((one) => one.path))
+        .catch(() => undefined);
+      if (before !== undefined) {
+        this.#applyLayerInventory(machine.id, claimed, before);
+      }
+      const mountedMap = before?.layerMounted;
+      if (!mountedMap) continue;
+
+      let touched = false;
+      for (const one of claimed) {
+        if (!isFinished(one) || mountedMap[one.path] !== true) continue;
+        const key = taskKey(one.task.id, one.directoryId);
+        const skip = (
+          reason: NonNullable<WorkspacesUnmountFinishedRow["reason"]>,
+        ) =>
+          rows.push({ key, machineId: machine.id, outcome: "skipped", reason });
+        if (this.#deps.running(one.task.id)) {
+          skip("running");
+          continue;
+        }
+        if (this.#taking.has(one.task.id)) {
+          skip("busy");
+          continue;
+        }
+        if (machine.unmountLayer === undefined) {
+          skip("upgrade");
+          continue;
+        }
+        const nowhere =
+          one.task.workspaces[0]?.directoryId === one.directoryId ||
+          one.task.workspaces.every(
+            (w) => w.directoryId === one.directoryId || w.path === null,
+          );
+        this.#taking.add(one.task.id);
+        try {
+          if (this.#deps.running(one.task.id)) {
+            skip("running");
+            continue;
+          }
+          const result = await machine.unmountLayer(one.path);
+          if (result.outcome === "unmounted") {
+            this.#forget(one, nowhere);
+            touched = true;
+            rows.push({ key, machineId: machine.id, outcome: "unmounted" });
+          } else if (result.outcome === "skipped") {
+            if (result.reason === "not-mounted") {
+              this.#layerMounted.delete(key);
+              touched = true;
+            }
+            skip(result.reason);
+          } else {
+            this.#warn(
+              `[workspaces] could not safely unmount ${one.path}: ${result.error}`,
+            );
+            rows.push({
+              key,
+              machineId: machine.id,
+              outcome: "failed",
+              error: result.error,
+            });
+          }
+        } catch (error) {
+          const said = error instanceof Error ? error.message : String(error);
+          this.#warn(
+            `[workspaces] could not safely unmount ${one.path}: ${said}`,
+          );
+          rows.push({
+            key,
+            machineId: machine.id,
+            outcome: "failed",
+            error: said,
+          });
+        } finally {
+          this.#taking.delete(one.task.id);
+          this.#deps.settled?.(one.task.id);
+        }
+      }
+
+      if (touched) await this.refreshLayerSlots(machine.id);
+    }
+
+    this.#deps.onChange?.();
+    const counts = {
+      unmounted: 0,
+      skippedRunning: 0,
+      skippedBusy: 0,
+      skippedOther: 0,
+      failed: 0,
+    };
+    for (const row of rows) {
+      if (row.outcome === "unmounted") counts.unmounted += 1;
+      else if (row.outcome === "failed") counts.failed += 1;
+      else if (row.reason === "running") counts.skippedRunning += 1;
+      else if (row.reason === "busy") counts.skippedBusy += 1;
+      else counts.skippedOther += 1;
+    }
+    return { counts, rows };
   }
 
   /**
@@ -1054,6 +1306,7 @@ export class WorkspaceCleanup {
   ): Promise<{ rows: WorkspaceCleanupRunRow[] }> {
     const settings = this.settings();
     const rows: WorkspaceCleanupRunRow[] = [];
+    const removedMachines = new Set<string>();
     for (const key of keys) {
       if (key.startsWith("task:")) {
         const one = this.#claimed().find(
@@ -1064,7 +1317,14 @@ export class WorkspaceCleanup {
           rows.push({ key, outcome: "kept", cause: "missing" });
           continue;
         }
-        rows.push(await this.#removeOne(key, one, settings, options));
+        const row = await this.#removeOne(key, one, settings, options);
+        rows.push(row);
+        if (row.outcome === "removed") {
+          const machineId = this.#directory(one.directoryId)?.machineId;
+          if (machineId !== undefined && this.#layerSlots.has(machineId)) {
+            removedMachines.add(machineId);
+          }
+        }
       } else {
         const leftover = this.#leftovers.find(
           (it) => leftoverKey(it.machineId, it.path) === key,
@@ -1073,8 +1333,23 @@ export class WorkspaceCleanup {
           rows.push({ key, outcome: "kept", cause: "missing" });
           continue;
         }
-        rows.push(await this.#removeLeftover(key, leftover, settings, options));
+        const row = await this.#removeLeftover(
+          key,
+          leftover,
+          settings,
+          options,
+        );
+        rows.push(row);
+        if (
+          row.outcome === "removed" &&
+          this.#layerSlots.has(leftover.machineId)
+        ) {
+          removedMachines.add(leftover.machineId);
+        }
       }
+    }
+    for (const machineId of removedMachines) {
+      await this.refreshLayerSlots(machineId);
     }
     this.#deps.onChange?.();
     return { rows };
@@ -1198,6 +1473,7 @@ export class WorkspaceCleanup {
 
   #forgetLeftover(key: string, leftover: Found): void {
     this.#facts.delete(key);
+    this.#layerMounted.delete(key);
     this.#leftovers = this.#leftovers.filter((one) => one !== leftover);
   }
 }

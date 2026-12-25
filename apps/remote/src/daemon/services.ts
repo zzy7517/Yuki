@@ -61,6 +61,8 @@ import {
   layerGuide,
   manageLayer,
   parseLayerPackages,
+  setLayerMaxWorkspaces,
+  unmountLayer,
   inspectWorktree,
   worktreeInventory,
   listWorktrees,
@@ -557,6 +559,18 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             undefined,
             layerGuard,
           );
+        }
+        if (method === "worktree.layerLimit") {
+          const maxWorkspaces = params.maxWorkspaces;
+          if (
+            typeof maxWorkspaces !== "number" ||
+            !Number.isInteger(maxWorkspaces)
+          )
+            throw badRequest("maxWorkspaces must be an integer");
+          return await setLayerMaxWorkspaces(paths.worktrees, maxWorkspaces);
+        }
+        if (method === "worktree.unmountLayer") {
+          return await unmountLayer(directory(params.path, "path"), root);
         }
         if (method === "worktree.checkpoint") {
           const saved = await checkpointWorkspace(

@@ -8,17 +8,28 @@ export {
   layerPaths,
   prepareLayer,
   pruneLayerProjects,
+  type LayerUnmountResult,
   type PruneLayerOptions,
   removeDeadLayer,
   takeLayer,
+  unmountLayer,
 } from "./workspace";
 export {
+  hostMachineName,
   LAYERFS_VERSION,
   linuxBundleArch,
   managedLayerBin,
   managedLayerBuildDir,
   managedLayerDir,
+  parseLayerCliError,
+  type LayerCliError,
 } from "./cli";
+export {
+  layerMountedPaths,
+  layerMountSnapshot,
+  setLayerMaxWorkspaces,
+  type LayerMountSnapshot,
+} from "./slots";
 export {
   createLayerGuard,
   layerGuide,

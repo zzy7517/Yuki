@@ -42,7 +42,7 @@ import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { addGitProject, registerProjectGitOps } from "./project-git-ops";
 import { createLayerInstallChat } from "./layerfs-chat";
 import { HostSchedules } from "./schedules";
-import { installTask } from "./tasks/layerfs";
+import { installTask, setLayerLimit } from "./tasks/layerfs";
 import { sendLayerPackage } from "./ssh/deploy";
 import {
   createLayerGuard,
@@ -3819,6 +3819,22 @@ export function registerProduct(deps: ProductDeps): Product {
       "layerfs",
       "disable",
       async (args) => (await layer(args.string("machineId"), "disable")).status,
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "layerfs",
+      "setLimit",
+      async (args) => {
+        const { machineId, result } = await setLayerLimit(
+          { primary, worktreesDir: deps.worktreesDir, ssh },
+          args,
+        );
+        if (result.slots !== undefined) {
+          tasks.updateLayerSlots(machineId, result.slots);
+        }
+        return result;
+      },
       { unordered: true },
     ),
   );

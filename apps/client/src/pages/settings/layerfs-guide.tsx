@@ -6,9 +6,66 @@ import type {
 import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { openUrl, View } from "nsh";
 import { Button, Label, row } from "../../components";
-import { control, space } from "../../components/tokens";
+import {
+  layerSlotPercent,
+  layerSlotSeverity,
+} from "../../components/workspace-text";
+import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { CopyButton } from "../../ui";
+import { CopyButton, Progress } from "../../ui";
+
+/** Shared compact LayerFS mount-slot header and progress bar for Settings → Workspaces and Beta. */
+export function LayerSlotsMeter(props: {
+  title: string;
+  ratio: string;
+  used: number;
+  max: number;
+  progressLabel?: string;
+  normalTone?: "ink" | "mutedInk";
+}) {
+  const severity = () => layerSlotSeverity(props.used, props.max);
+  return (
+    <>
+      <View
+        style={{
+          ...row,
+          gap: space[8],
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+        }}
+      >
+        <Label variant="small" weight={weight.medium}>
+          {props.title}
+        </Label>
+        <Label
+          variant="small"
+          mono
+          tone={
+            severity() === "full"
+              ? "red"
+              : severity() === "warning"
+                ? "warningInk"
+                : (props.normalTone ?? "ink")
+          }
+        >
+          {props.ratio}
+        </Label>
+      </View>
+      <Progress
+        value={layerSlotPercent(props.used, props.max)}
+        label={props.progressLabel ?? props.ratio}
+        tone={
+          severity() === "full"
+            ? "danger"
+            : severity() === "warning"
+              ? "warning"
+              : "info"
+        }
+      />
+    </>
+  );
+}
 
 type Checks = NonNullable<LayerGuide["checks"]>;
 
@@ -60,6 +117,16 @@ const validSize = (bytes: number): boolean =>
 
 export function LayerChecklist(props: { checks: Checks }) {
   const data = () => props.checks;
+  const slots = () => {
+    const value = data().slots;
+    return value &&
+      Number.isSafeInteger(value.mountedCount) &&
+      value.mountedCount >= 0 &&
+      Number.isSafeInteger(value.maxWorkspaces) &&
+      value.maxWorkspaces >= 1
+      ? value
+      : undefined;
+  };
   const storage = (): LayerStorage | undefined => {
     const usage = data().storage;
     return usage && validSize(usage.sharedBytes) ? usage : undefined;
@@ -101,6 +168,21 @@ export function LayerChecklist(props: { checks: Checks }) {
         name={uiText("layerProgram")}
         value={uiText(data().installed ? "layerDetected" : "layerMissing")}
       />
+      <If when={slots()}>
+        {(value) => (
+          <Check
+            name={uiText("layerMountSlots")}
+            value={uiText("layerMountSlotsValue", {
+              used: value().mountedCount,
+              max: value().maxWorkspaces,
+            })}
+            issue={
+              layerSlotSeverity(value().mountedCount, value().maxWorkspaces) !==
+              "normal"
+            }
+          />
+        )}
+      </If>
       <If when={storage()}>
         {(usage) => (
           <>

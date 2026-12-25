@@ -6,6 +6,8 @@ function Fixture() {
   const host = createHost();
   const url = UrlScheme.url() ?? "";
   const guided = url.includes("guide");
+  const slotsScenario = url.includes("slots");
+  const inUseScenario = url.includes("inuse");
   const askScenario = url.includes("ask");
   const chatScenario = url.includes("chat");
   const local = signal("local");
@@ -13,6 +15,7 @@ function Fixture() {
   let fail = url.includes("fail");
   let release: (() => void) | undefined;
   let reads = 0;
+  let maxWorkspaces = 16;
   const failures = url.includes("retry")
     ? ["downloadFailed", "checksumFailed", "verifyFailed"]
     : [];
@@ -28,7 +31,8 @@ function Fixture() {
     ...state,
     status: "open",
     ops: [
-      ...(guided ? ["layerfs.guide"] : []),
+      ...(guided || slotsScenario ? ["layerfs.guide"] : []),
+      ...(slotsScenario ? ["layerfs.setLimit"] : []),
       "layerfs.status",
       "layerfs.install",
       "layerfs.disable",
@@ -56,6 +60,7 @@ function Fixture() {
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     const given = (args ?? {}) as {
       machineId?: string;
+      maxWorkspaces?: number;
       conversationId?: string;
       title?: string;
       description?: string;
@@ -66,8 +71,35 @@ function Fixture() {
     const id = given.machineId ?? given.conversationId ?? "";
     calls.update((all) => [
       ...all,
-      target + "." + action + (id ? " " + id : ""),
+      target +
+        "." +
+        action +
+        (id ? " " + id : "") +
+        (given.maxWorkspaces !== undefined ? " " + given.maxWorkspaces : ""),
     ]);
+    if (action === "setLimit") {
+      if (inUseScenario) {
+        return {
+          ok: false,
+          reason: "inUse",
+          slots: {
+            mountedCount: 4,
+            maxWorkspaces,
+            daemonRunning: true,
+          },
+        } as T;
+      }
+      maxWorkspaces = given.maxWorkspaces ?? maxWorkspaces;
+      return {
+        ok: true,
+        maxWorkspaces,
+        slots: {
+          mountedCount: 0,
+          maxWorkspaces,
+          daemonRunning: false,
+        },
+      } as T;
+    }
     if (action === "installChat") {
       if (fail) {
         fail = false;
@@ -113,6 +145,26 @@ function Fixture() {
         action === "guide" ? { status: states.get(id) } : states.get(id)
       ) as T;
     if (action === "guide") {
+      if (slotsScenario) {
+        return {
+          status: "enabled",
+          checks: {
+            system: "Ubuntu 24.04",
+            device: true,
+            helper: "ready",
+            installed: true,
+            storage: {
+              sharedBytes: 1_048_576,
+              overlays: { bytes: 524_288, count: 3 },
+            },
+            slots: {
+              mountedCount: inUseScenario ? 4 : 0,
+              maxWorkspaces,
+              daemonRunning: inUseScenario,
+            },
+          },
+        } as T;
+      }
       reads++;
       const checks = {
         system: "Ubuntu 24.04",
@@ -147,7 +199,7 @@ function Fixture() {
       ) as T;
     return (action === "disable" ? "disabled" : "enabled") as T;
   };
-  if (guided)
+  if (guided || slotsScenario)
     return (
       <Host.Provider value={host}>
         <View style={{ flex: 1 }}>

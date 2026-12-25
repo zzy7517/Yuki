@@ -1,8 +1,11 @@
 import type {
   WorkspaceCleanupSettings,
+  WorkspaceMachineLayerSlots,
   WorkspaceView,
   WorkspacesRemoveInput,
   WorkspacesRemoveResult,
+  WorkspacesUnmountFinishedInput,
+  WorkspacesUnmountFinishedResult,
 } from "@yuki/client-contracts";
 import type { Wire } from "@yuki/client-contracts/wire";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
@@ -121,29 +124,73 @@ const defaults: WorkspaceCleanupSettings = {
 
 function Fixture() {
   const host = createHost();
-  const filter = signal(
-    UrlScheme.url()?.endsWith("/remote") ? "remote" : undefined,
-  );
+  const url = UrlScheme.url() ?? "";
+  const slotsScenario = url.endsWith("/slots");
+  const filter = signal(url.endsWith("/remote") ? "remote" : undefined);
   const sent = signal<string[]>([]);
   const watching = signal<string[]>([]);
   const settings = signal<WorkspaceCleanupSettings>({ ...defaults });
-  const list = signal<WorkspaceView[]>([
-    cleanRow,
-    dirtyRow,
-    secretRow,
-    deadRow,
-    ...(UrlScheme.url()?.endsWith("/remote")
+  const layerMachines = signal<WorkspaceMachineLayerSlots[]>(
+    slotsScenario
+      ? [
+          {
+            machineId: "local",
+            machineName: "This computer",
+            mountedCount: 16,
+            maxWorkspaces: 16,
+            daemonRunning: true,
+          },
+        ]
+      : [],
+  );
+  const list = signal<WorkspaceView[]>(
+    slotsScenario
       ? [
           task({
-            taskId: "t4",
-            number: 15,
-            title: "Remote fix",
-            machineId: "remote",
-            machineName: "devbox",
+            taskId: "t1",
+            number: 12,
+            title: "Fix the leak",
+            status: "done",
+            running: false,
+            layerfsMounted: true,
+          }),
+          task({
+            taskId: "t2",
+            number: 13,
+            title: "Active work",
+            status: "in_progress",
+            running: true,
+            layerfsMounted: true,
+            verdict: { action: "keep", cause: "run-going" },
+          }),
+          task({
+            taskId: "t3",
+            number: 14,
+            title: "Idle branch",
+            status: "in_review",
+            running: false,
+            layerfsMounted: true,
+            verdict: { action: "keep", cause: "no-rule-matched" },
           }),
         ]
-      : []),
-  ]);
+      : [
+          cleanRow,
+          dirtyRow,
+          secretRow,
+          deadRow,
+          ...(url.endsWith("/remote")
+            ? [
+                task({
+                  taskId: "t4",
+                  number: 15,
+                  title: "Remote fix",
+                  machineId: "remote",
+                  machineName: "devbox",
+                }),
+              ]
+            : []),
+        ],
+  );
   // A stand-in for the live wire: follow() asks it to watch `workspaces`, or the page keeps the
   // hello snapshot and never sees a scan or a new worktree.
   host.subscriptionWire.set({
@@ -161,6 +208,7 @@ function Fixture() {
         "workspaces.scan",
         "workspaces.remove",
         "workspaces.runNow",
+        ...(slotsScenario ? ["workspaces.unmountFinished"] : []),
       ],
       targets: {
         ...state.targets,
@@ -200,6 +248,9 @@ function Fixture() {
                   ]
                 : [],
               scan: { going: false, done: 0, total: 0, at: null },
+              ...(layerMachines().length > 0
+                ? { layerfsMachines: [...layerMachines()] }
+                : {}),
             },
           },
         },
@@ -212,6 +263,46 @@ function Fixture() {
       settings.set({ ...settings(), ...(args as object) });
       publish();
       return { settings: settings() };
+    }
+    if (action === "unmountFinished") {
+      const asked = args as WorkspacesUnmountFinishedInput;
+      layerMachines.update((all) =>
+        all.map((one) =>
+          !asked.machineId || one.machineId === asked.machineId
+            ? { ...one, mountedCount: 2 }
+            : one,
+        ),
+      );
+      list.update((all) =>
+        all.map((one) =>
+          one.taskId === "t1" ? { ...one, layerfsMounted: false } : one,
+        ),
+      );
+      publish();
+      return {
+        counts: {
+          unmounted: 1,
+          skippedRunning: 1,
+          skippedBusy: 1,
+          skippedOther: 0,
+          failed: 0,
+        },
+        rows: [
+          { key: "task:t1:p1", machineId: "local", outcome: "unmounted" },
+          {
+            key: "task:t2:p1",
+            machineId: "local",
+            outcome: "skipped",
+            reason: "running",
+          },
+          {
+            key: "task:t4:p1",
+            machineId: "local",
+            outcome: "skipped",
+            reason: "busy",
+          },
+        ],
+      } satisfies WorkspacesUnmountFinishedResult;
     }
     if (action === "remove") {
       const asked = args as WorkspacesRemoveInput;
