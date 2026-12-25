@@ -494,12 +494,12 @@ test("handles cross-project delivery, decision and independent reports via spotl
   // Style 4: only 1 spotlight hero card + 1-line queue of 3 + collapsed reports fold.
   expect(app.shows("id:needs-hero-card")).toBe(true);
   expect(app.shows("id:needs-queue")).toBe(true);
-  expect(app.shows("id:needs-hero-meta >> text:1 / 3")).toBe(true);
+  expect(app.texts().some((line) => line.startsWith("1 / 3 · "))).toBe(true);
   expect(app.shows("id:needs-report-row-report:r0")).toBe(false);
 
   // Clicking review in queue switches spotlight hero card without leaving the rail.
   await app.press("id:needs-queue-row-rev");
-  expect(app.shows("id:needs-hero-meta >> text:3 / 3")).toBe(true);
+  expect(app.texts().some((line) => line.startsWith("3 / 3 · "))).toBe(true);
   expect(app.shows("id:needs-hero-title >> text:#381 修复移动端登录")).toBe(
     true,
   );

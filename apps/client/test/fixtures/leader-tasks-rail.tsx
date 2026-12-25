@@ -576,6 +576,7 @@ function Fixture() {
   let version = 0;
   const retry = query.get("retry") === "1";
   const attempts = signal(0);
+  const waitingFailure = signal(false);
   let release: (() => void) | undefined;
   if (query.get("native") === "1") {
     pendingInteractions.update((items) =>
@@ -644,9 +645,11 @@ function Fixture() {
       const ids = "ids" in input && Array.isArray(input.ids) ? input.ids : [];
       attempts.update((n) => n + 1);
       if (retry && attempts() === 1) {
+        waitingFailure.set(true);
         await new Promise<void>((resolve) => {
           release = resolve;
         });
+        waitingFailure.set(false);
         throw new Error("本次回复未送达。");
       }
       if (method === "answer" || method === "answerAsk")
@@ -813,17 +816,19 @@ function Fixture() {
                   />
                 </If>
                 <If when={retry}>
-                  <Overlay
-                    style={{
-                      position: "absolute",
-                      left: 0,
-                      bottom: 0,
-                      zIndex: layer.toast,
-                    }}
-                  >
-                    <Text>{host.error()}</Text>
-                    <Button label="Fail reply" onPress={() => release?.()} />
-                  </Overlay>
+                  <Text>{host.error()}</Text>
+                  <If when={waitingFailure()}>
+                    <Overlay
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        bottom: 0,
+                        zIndex: layer.toast,
+                      }}
+                    >
+                      <Button label="Fail reply" onPress={() => release?.()} />
+                    </Overlay>
+                  </If>
                 </If>
                 <Text testID="needs-rpc">{lastRpc()}</Text>
                 <Text testID="needs-opened">{openedTask()}</Text>
