@@ -26,10 +26,12 @@ it("accepts every built-in reviewer runtime and restricts native writes where su
     else expect(options).toEqual({});
   }
 });
-it("rejects ambiguous routing, unconfigured tiers and excess rounds", () => {
+it("rejects ambiguous routing, unknown tiers and excess rounds", () => {
   for (const options of [
     { assignee: "Ada", runtime: "codex" },
-    { tier: "simple" },
+    { tier: "none" },
+    { tier: "simple", runtime: "codex" },
+    { tier: "simple", assignee: "Ada" },
     { max_rounds: 3 },
     { maxRounds: null },
     { max_rounds: 1, maxRounds: 2 },
@@ -44,6 +46,9 @@ it("rejects ambiguous routing, unconfigured tiers and excess rounds", () => {
   expect(heterogeneousCandidates([main, model, runtime], main)).toEqual([
     runtime,
   ]);
+  expect(
+    heterogeneousCandidates([{ ...main, model: "claude:a" }, model], main),
+  ).toEqual([model]);
   expect(heterogeneousCandidates([main, model], main)).toEqual([model]);
   expect(heterogeneousCandidates([main], main)).toEqual([main]);
 });

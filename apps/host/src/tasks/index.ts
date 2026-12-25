@@ -14,7 +14,12 @@
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
 import { BugReviews, reviewTool } from "./bug-review";
-import { dispatchToolsFor, reviewResolver, bugReviewSpec, workerRuntime } from "./worker-runtime";
+import {
+  dispatchToolsFor,
+  reviewResolver,
+  bugReviewSpec,
+  workerRuntime,
+} from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
@@ -631,6 +636,7 @@ export class Tasks {
       deps.bindings,
       deps.agents,
       deps.primary.id,
+      { read: () => this.#dispatchTiers, hostRuntimes: deps.hostRuntimes },
     );
     this.board = new TaskBoard({
       reviews: this.#reviews,
@@ -2736,6 +2742,7 @@ export class Tasks {
                 edits.modelOverride === undefined && assignee === data.assignee
                   ? data.modelOverride
                   : (edits.modelOverride ?? undefined),
+                data.bugReviewDispatch,
               )
             : undefined;
           const raceMade = this.#confirmedDraftResult(

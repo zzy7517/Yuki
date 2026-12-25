@@ -258,6 +258,12 @@ export function TaskDraftDetail(props: {
     if (dispatch) {
       items.push({ label: uiText("executor"), value: dispatchLabel(dispatch) });
     }
+    const reviewer = data().bugReviewDispatch;
+    if (reviewer && review()?.tier === reviewer.tier)
+      items.push({
+        label: uiText("bugReview"),
+        value: dispatchLabel(reviewer),
+      });
     const base = data().base;
     if (base) items.push({ label: uiText("draftBase"), value: base });
     return items;

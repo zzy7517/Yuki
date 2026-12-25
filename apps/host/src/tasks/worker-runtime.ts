@@ -2,6 +2,7 @@ import type { HostTool } from "@botiverse/oar/mcp";
 import type { HostRuntimesReader } from "./discovery";
 import {
   configuredTiers,
+  TASK_DISPATCH_TIERS,
   type TaskDispatch,
   type TaskDispatchTier,
   type TaskDispatchTiersConfig,
@@ -88,7 +89,17 @@ export function dispatchToolsFor(
     return {
       ...tool,
       description: `${tool.description ?? ""} For automatic Worker selection, pass tier based on the difficulty of this task.`,
-      inputSchema: { ...tool.inputSchema, properties: { ...properties, tier } },
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...properties,
+          tier,
+          bug_review: {
+            ...bugReviewProperty,
+            properties: { ...bugReviewProperty.properties, tier },
+          },
+        },
+      },
     };
   });
 }
@@ -149,16 +160,68 @@ function modelId(
   return model.includes(":") ? model : `${runtime}:${model}`;
 }
 
+interface Routing {
+  read: () => TaskDispatchTiersConfig;
+  hostRuntimes: HostRuntimesReader;
+  random?: () => number;
+}
+
+async function drawTier(
+  routing: Routing,
+  targetMachineId: string,
+  tier: TaskDispatchTier,
+  main?: Pick<AgentSnapshot, "runtime" | "model">,
+): Promise<TaskDispatch> {
+  const rows = await routing.hostRuntimes(targetMachineId);
+  // Discovery may wait on SSH. Draw from the choices at the time of selection.
+  const current = routing.read();
+  const candidates = current[tier];
+  if (!candidates || candidates.length === 0) {
+    throw invalidTier(current);
+  }
+  const available = new Set(
+    rows.filter((row) => row.status === "available").map((row) => row.id),
+  );
+  const availableChoices = candidates.filter((candidate) =>
+    available.has(candidate.runtime),
+  );
+  const usable = main
+    ? heterogeneousCandidates(availableChoices, main)
+    : availableChoices;
+  if (usable.length === 0) {
+    throw new Error(
+      `No usable Worker for tier ${tier} on machine ${targetMachineId}. Configured runtimes: ${[...new Set(candidates.map((candidate) => candidate.runtime))].join(", ")}. Available: ${[...available].join(", ") || "none"}.`,
+    );
+  }
+  const picked =
+    usable[Math.floor((routing.random ?? Math.random)() * usable.length)];
+  if (!picked) {
+    throw new Error("Could not select a Worker.");
+  }
+  const { runtime, model, thinkingLevel } = picked;
+  return {
+    tier,
+    runtime,
+    model: modelId(runtime, model),
+    thinkingLevel: thinkingLevel ?? null,
+  };
+}
+
+function bindDispatch(
+  bindings: Pick<RuntimeBindings, "resolve">,
+  dispatch: TaskDispatch,
+  machineId: string,
+) {
+  const { runtime, model, thinkingLevel } = dispatch;
+  return bindings.resolve({ runtime, model, thinkingLevel, machineId });
+}
+
 export function workerRuntime(
   bindings: Pick<RuntimeBindings, "has" | "resolve">,
   agents: Pick<Agents, "get" | "list" | "require">,
   projects: Pick<Projects, "get">,
   primaryMachineId?: string | undefined,
-  routing?: {
-    read: () => TaskDispatchTiersConfig;
-    hostRuntimes: HostRuntimesReader;
-    random?: () => number;
-  },
+  routing?: Routing,
 ): WorkerRuntime {
   const machineOf = (agent: { machineId: string | null }): string | null =>
     agent.machineId ?? primaryMachineId ?? null;
@@ -246,52 +309,13 @@ export function workerRuntime(
       throw new Error(
         `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
       );
-    const bind = async (
-      runtime: TaskDispatch["runtime"],
-      model: string | null,
-      thinkingLevel: TaskDispatch["thinkingLevel"],
-    ): Promise<WorkerSelection> => {
-      const agent = await bindings.resolve({
-        runtime,
-        machineId: targetMachineId,
-        model,
-        thinkingLevel,
-      });
-      const latest = projects.get(project.id);
-      if (!latest || latest.archived) {
-        throw new Error("Project changed. Retry the task.");
-      }
-      return {
-        id: agent.id,
-        ...(tier ? { dispatch: { tier, runtime, model, thinkingLevel } } : {}),
-      };
-    };
     if (tier && routing) {
-      const rows = await routing.hostRuntimes(targetMachineId);
-      // Discovery may wait on SSH. Draw from the choices at the time of selection.
-      const current = routing.read();
-      const candidates = current[tier];
-      if (!candidates || candidates.length === 0) {
-        throw invalidTier(current);
-      }
-      const available = new Set(
-        rows.filter((row) => row.status === "available").map((row) => row.id),
-      );
-      const usable = candidates.filter((candidate) =>
-        available.has(candidate.runtime),
-      );
-      if (usable.length === 0) {
-        throw new Error(
-          `No usable Worker for tier ${tier} on machine ${targetMachineId}. Configured runtimes: ${[...new Set(candidates.map((candidate) => candidate.runtime))].join(", ")}. Available: ${[...available].join(", ") || "none"}.`,
-        );
-      }
-      const picked =
-        usable[Math.floor((routing.random ?? Math.random)() * usable.length)];
-      if (!picked) {
-        throw new Error("Could not select a Worker.");
-      }
-      const { runtime, model, thinkingLevel } = picked;
-      return bind(runtime, modelId(runtime, model), thinkingLevel ?? null);
+      const dispatch = await drawTier(routing, targetMachineId, tier);
+      const agent = await bindDispatch(bindings, dispatch, targetMachineId);
+      const latest = projects.get(project.id);
+      if (!latest || latest.archived)
+        throw new Error("Project changed. Retry the task.");
+      return { id: agent.id, dispatch };
     }
     const defaults = agents.require(base);
     const defaultMachine = machineOf(defaults);
@@ -368,8 +392,19 @@ export function bugReviewSpec(raw: unknown): TaskBugReviewSpec | undefined {
       throw new Error("Choose only one Bug Review executor");
     spec.assignee = assignee.trim();
   }
-  if (tier !== undefined)
-    throw new Error("No dispatch tiers are configured on this host");
+  if (tier !== undefined) {
+    const selected = TASK_DISPATCH_TIERS.find((key) => key === tier);
+    if (
+      !selected ||
+      runtime !== undefined ||
+      model !== undefined ||
+      thinkingLevel !== undefined
+    )
+      throw new Error(
+        "Choose a review tier without runtime, model or thinkingLevel",
+      );
+    spec.tier = selected;
+  }
   if (
     runtime !== undefined ||
     model !== undefined ||
@@ -400,11 +435,13 @@ export interface ReviewAssignment {
   spec: TaskBugReviewSpec;
   agentId: string;
   label: string;
+  dispatch?: TaskDispatch | undefined;
 }
 export type ResolveReview = (
   spec: TaskBugReviewSpec,
   executor: string,
   modelOverride?: string,
+  frozen?: TaskDispatch,
 ) => Promise<ReviewAssignment>;
 
 /** Dispatch tiers supply already available, same-machine candidates. */
@@ -416,7 +453,9 @@ export function heterogeneousCandidates<
 ): readonly T[] {
   const runtimes = usable.filter((c) => c.runtime !== main.runtime);
   if (runtimes.length) return runtimes;
-  const models = usable.filter((c) => c.model !== main.model);
+  const models = usable.filter(
+    (c) => modelId(c.runtime, c.model) !== modelId(main.runtime, main.model),
+  );
   return models.length ? models : usable;
 }
 
@@ -424,28 +463,43 @@ export function reviewResolver(
   bindings: Pick<RuntimeBindings, "resolve" | "has">,
   agents: Agents,
   primary: string,
+  routing: Routing,
 ): ResolveReview {
-  return async (spec, executor, modelOverride) => {
+  return async (spec, executor, modelOverride, frozen) => {
     const main = agents.require(resolveAssignee(executor, agents) ?? executor);
     const target = main.machineId ?? primary;
     const named = resolveAssignee(spec.assignee, agents);
     if (named && bindings.has(named))
       throw new Error("Choose a named agent or an explicit review runtime");
+    const defaults = { ...main, model: modelOverride ?? main.model };
+    const dispatch = spec.tier
+      ? frozen?.tier === spec.tier
+        ? frozen
+        : await drawTier(
+            routing,
+            target,
+            requestedTier({ ...spec }, routing.read()),
+            defaults,
+          )
+      : undefined;
     const reviewer = named
       ? agents.require(named)
-      : await resolveExecutorSpec(
-          bindings,
-          { ...spec },
-          { ...main, model: modelOverride ?? main.model },
-          target,
-          true,
-        );
+      : dispatch
+        ? await bindDispatch(bindings, dispatch, target)
+        : await resolveExecutorSpec(
+            bindings,
+            { ...spec },
+            defaults,
+            target,
+            true,
+          );
     if (reviewer.systemRole || (reviewer.machineId ?? primary) !== target)
       throw new Error("Choose an ordinary reviewer on the task's machine");
     return {
       spec: named ? { ...spec, assignee: named } : spec,
       agentId: reviewer.id,
-      label: reviewer.name,
+      label: dispatch ? dispatchText(dispatch) : reviewer.name,
+      dispatch,
     };
   };
 }
@@ -468,14 +522,8 @@ export async function resolveExecutorSpec(
   const runtime = read("runtime") ?? defaults.runtime;
   if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
   const useDefault = runtime === defaults.runtime && sameMachine;
-  const raw = read("model");
-  const model = raw
-    ? raw.includes(":")
-      ? raw
-      : runtime + ":" + raw
-    : useDefault
-      ? defaults.model
-      : null;
+  const model =
+    modelId(runtime, read("model")) ?? (useDefault ? defaults.model : null);
   const thinkingLevel =
     read("thinkingLevel") ??
     (useDefault && model === defaults.model ? defaults.thinkingLevel : null);

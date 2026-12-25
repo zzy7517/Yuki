@@ -69,7 +69,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 Leader 或创建者可在 `draft_task`、`create_subtask` 或新建任务时开启一次内置编排。默认关闭，子任务不继承。同一父任务下最多给一个子任务指定评审。若父任务有自己的执行者和整合后的工作区，优先在父任务验收前统一评审。纯计划仍从子任务派生状态，不创建工作区，也不自动汇总子任务的差异。
 
-[执行者解析](../../apps/host/src/tasks/worker-runtime.ts)支持同机具名智能体和显式运行时、模型、思考等级。只给 `bug_review: { enabled: true }` 时沿用主任务的运行配置。当前基线没有配置分档派单，工具不宣告 `tier`。接入分档时在同机同档可用候选里优先选择不同运行时，再选不同模型，最后允许原模型。
+[执行者解析](../../apps/host/src/tasks/worker-runtime.ts)支持同机具名智能体和显式运行时、模型、思考等级。也可选择[已配置的难度档位](#按难度派单)。只给 `bug_review: { enabled: true }` 时，主任务按档位派单就沿用该档，否则沿用主任务的运行配置。同机同档可用候选中优先选择不同运行时，再选不同模型，最后允许原模型。草稿保留抽取结果，确认时沿用该选择。
 
 [附属记录](../../apps/host/src/migrations/0066-task-bug-review.sql)与主任务一对一，独立会话与 `task_run.role = 'bug_review'` 记录评审过程。[执行器](../../apps/host/src/tasks/runner.ts)收到送验总结后维持主任务进行中，等执行者退出、工作区保存后才运行评审。主任务顶部的[评审入口](../../apps/client/src/pages/tasks/bug-review.tsx)可查看会话、结论、证据或跳过评审。评审没有独立的任务号或收件箱事项。
 

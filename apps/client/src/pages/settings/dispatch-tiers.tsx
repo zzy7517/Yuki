@@ -29,14 +29,7 @@ import {
   settingFieldStyle,
   settingTriggerStyle,
 } from "../../ui";
-import { candidateLabel } from "../tasks/dispatch";
-
-const names = {
-  simple: "dispatchSimple",
-  normal: "dispatchNormal",
-  complex: "dispatchComplex",
-  ultra: "dispatchUltra",
-} as const;
+import { candidateLabel, tierName } from "../tasks/dispatch";
 
 interface Edit {
   tier: TaskDispatchTier;
@@ -93,7 +86,7 @@ export function DispatchTiers(): JSX.Element {
           {(tier) => (
             <>
               <SettingRow
-                name={uiText(names[tier()])}
+                name={tierName(tier())}
                 hint={
                   choices(tier()).length > 0
                     ? undefined

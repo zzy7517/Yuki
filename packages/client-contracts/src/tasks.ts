@@ -21,7 +21,11 @@
  * Times are epoch milliseconds. Names carry a `Board`/`Task` prefix because `Task` and
  * `TaskStatus` already mean the session's todo items.
  */
-import type { TaskDispatch, TaskDispatchTiersConfig } from "./dispatch-tiers";
+import type {
+  TaskDispatch,
+  TaskDispatchTier,
+  TaskDispatchTiersConfig,
+} from "./dispatch-tiers";
 import type { ThinkingLevel, TaskStatus } from "./data";
 import type {
   AgentRuntime,
@@ -545,7 +549,7 @@ export interface BugReviewFinding {
 export interface TaskBugReviewSpec {
   enabled: true;
   assignee?: string;
-  tier?: "simple" | "normal" | "complex" | "ultra";
+  tier?: TaskDispatchTier;
   runtime?: AgentRuntime;
   model?: string;
   thinkingLevel?: ThinkingLevel;
@@ -1226,6 +1230,7 @@ export function draftStatus(
 /** `MessageView.data` of a `task_draft` row: what the user is asked to confirm. */
 export interface TaskDraftData {
   bugReview?: TaskBugReviewSpec;
+  bugReviewDispatch?: TaskDispatch;
   title: string;
   /** Markdown: goal, what was decided, acceptance, and where it came from. */
   description: string;

@@ -1,4 +1,8 @@
-import type { TaskDispatch, TaskTierCandidate } from "@yuki/client-contracts";
+import type {
+  TaskDispatch,
+  TaskDispatchTier,
+  TaskTierCandidate,
+} from "@yuki/client-contracts";
 import { shownRuntimeModel } from "../../components/runtime-mark";
 import { uiText } from "../../i18n";
 import { runtimeName } from "../../services/machine-refusal";
@@ -16,4 +20,15 @@ export function dispatchLabel(dispatch: TaskDispatch): string {
     tier: dispatch.tier,
     choice: candidateLabel(dispatch),
   });
+}
+
+const names = {
+  simple: "dispatchSimple",
+  normal: "dispatchNormal",
+  complex: "dispatchComplex",
+  ultra: "dispatchUltra",
+} as const;
+
+export function tierName(tier: TaskDispatchTier): string {
+  return uiText(names[tier]);
 }

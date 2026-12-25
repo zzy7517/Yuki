@@ -152,16 +152,21 @@ export class TaskProposals {
     };
     const places = placement();
     const assignee = data.assignee ?? agentId;
-    const review = data.bugReview
+    const spec = data.bugReview;
+    const review = spec
       ? await this.#deps.resolveReview?.(
-          data.bugReview,
+          data.dispatch && !spec.assignee && !spec.runtime && !spec.tier
+            ? { ...spec, tier: data.dispatch.tier }
+            : spec,
           assignee,
           data.modelOverride,
         )
       : undefined;
     if (review) {
       proposal.beforeCreate?.();
+      placement();
       data.bugReview = review.spec;
+      if (review.dispatch) data.bugReviewDispatch = review.dispatch;
     }
     if (!this.direct)
       return {

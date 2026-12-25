@@ -242,6 +242,9 @@ describe("dispatch tiers", () => {
         await reader.cancel();
         const refreshed = await draft(tools);
         const schema = refreshed.inputSchema.properties.tier;
+        expect(refreshed.inputSchema.properties.bug_review).toMatchObject({
+          properties: { tier: { enum: ["simple", "ultra"] } },
+        });
         expect(schema).toMatchObject({ enum: ["simple", "ultra"] });
         expect(JSON.stringify(schema)).toMatch(
           /"description":".*simple.*ultra/u,
