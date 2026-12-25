@@ -11,6 +11,7 @@ const kept: TaskBoardSettings = {
   reactToResults: false,
   createTasksDirectly: false,
   dispatchTiers: {},
+  defaultBugReviewer: null,
   draftTimeout: { enabled: false, minutes: 10, action: "discard" },
 };
 
@@ -20,7 +21,7 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["tasks.setSettings"],
+    ops: ["tasks.setSettings", "tasks.skipBugReview"],
     targets: {
       ...state.targets,
       tasks: { version: 1, revisions: {}, sections: { settings: kept } },

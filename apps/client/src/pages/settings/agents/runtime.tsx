@@ -40,7 +40,7 @@ import { AgentEditor } from "./editor";
 const choiceHeight = 224;
 interface PickerProps {
   /** Omit the purpose for an existing runtime configuration. */
-  purpose?: "leader" | "worker" | "chat" | "switch" | undefined;
+  purpose?: "leader" | "worker" | "reviewer" | "chat" | "switch" | undefined;
   modelOverride?: string | undefined;
   current?: string | null | undefined;
   machineId?: string | undefined;
@@ -63,6 +63,8 @@ function pickerTitle(purpose: PickerProps["purpose"]) {
   switch (purpose) {
     case "leader":
       return uiText("switchLeaderAgent");
+    case "reviewer":
+      return uiText("bugReviewChoose");
     case "worker":
       return localizedText("Choose Worker", "指定 Worker");
     case "chat":

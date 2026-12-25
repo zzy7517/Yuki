@@ -152,3 +152,26 @@ test("a free chat keeps the bound agent and source when choosing a code project"
   expect(args.projectId).toBe("repo");
   expect(args.tasks[0].assignee).toBe("lin");
 });
+
+test("Bug Review is opt-in and the creator can override the reviewer for one task", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 960,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/review",
+  });
+  await app.waitFor("label:Bug Review");
+  expect(app.accessibility("label:Bug Review")?.checked).toBe("false");
+  await app.press("label:Project");
+  await app.press("label:Code");
+  await app.press("label:Bug Review");
+  await app.press("label:Choose reviewer");
+  await app.press("label:Choose an agent or runtime");
+  await app.press("label:Lin");
+  await app.type("label:Title", "Review one change");
+  await app.press("label:Create");
+  await app.waitUntil(() => created(app) !== "");
+  const args = JSON.parse(created(app).slice("Calls: tasks.create ".length));
+  expect(args.tasks[0].bugReview).toEqual({ enabled: true, assignee: "lin" });
+});

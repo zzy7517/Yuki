@@ -241,6 +241,12 @@ const MODELS = [
     baseline: "violates payloadWithinBudget, 44 states",
   },
   {
+    name: "bug-review-gate",
+    checks:
+      "Bug Review workspace exclusion, bounded repair, tool scope, restoration, steer and stop",
+    baseline: "pass, 153 states",
+  },
+  {
     name: "native-children-rules",
     checks:
       "NativeChildren: the rules beside the budget (dropped text is declared)",

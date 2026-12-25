@@ -15,6 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  captureSnapshot,
+  verifyAndRestoreIfMutated,
   checkpointWorkspace,
   depsRoot,
   gitEnv,
@@ -873,6 +875,13 @@ it.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
     vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
     const [a, b] = await Promise.all([make(1), make(2)]);
     expect(a.layerfs && b.layerfs).toBe(true);
+    const snapshot = await captureSnapshot(a.path, root());
+    expect(snapshot.layer).toBe(true);
+    writeFileSync(join(a.path, "f"), "unexpected");
+    expect(await verifyAndRestoreIfMutated(a.path, snapshot, root())).toBe(
+      true,
+    );
+    expect(readFileSync(join(a.path, "f"), "utf8")).toBe("base");
     for (const task of [a, b]) {
       writeFileSync(join(task.path, "f"), task.branch);
       git(task.path, "add", "f");

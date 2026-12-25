@@ -183,3 +183,9 @@ export {
   type LayerUnmountResult,
   type PruneLayerOptions,
 } from "./layerfs";
+export {
+  captureSnapshot,
+  verifyAndRestoreIfMutated,
+  isWorkspaceSnapshot,
+  type WorkspaceSnapshot,
+} from "./workspace-guard";

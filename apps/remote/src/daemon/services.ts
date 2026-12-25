@@ -64,6 +64,9 @@ import {
   depsRoot,
   type GitRunner,
   gitEnv,
+  captureSnapshot,
+  verifyAndRestoreIfMutated,
+  isWorkspaceSnapshot,
   checkpointWorkspace,
   layerGuide,
   manageLayer,
@@ -575,6 +578,22 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             undefined,
             layerGuard,
           );
+        }
+        if (method === "worktree.captureSnapshot")
+          return await captureSnapshot(
+            directory(params.path, "path"),
+            paths.worktrees,
+          );
+        if (method === "worktree.verifySnapshot") {
+          if (!isWorkspaceSnapshot(params.snapshot))
+            throw badRequest("Invalid workspace snapshot");
+          return {
+            mutated: await verifyAndRestoreIfMutated(
+              directory(params.path, "path"),
+              params.snapshot,
+              paths.worktrees,
+            ),
+          };
         }
         if (method === "worktree.layerLimit") {
           const maxWorkspaces = params.maxWorkspaces;

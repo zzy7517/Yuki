@@ -49,6 +49,7 @@ import {
 } from "../chat/workspace-links";
 import { dispatchLabel } from "./dispatch";
 import { workspaceOf } from "../chat/workspace-policy";
+import { BugReviewBadge } from "./bug-review";
 import { StatusSelect } from "./status-select";
 
 export interface TaskCenterSlot {
@@ -400,6 +401,15 @@ export function TaskChatLayout(props: {
           </If>
         </View>
       </Header>
+      <If when={state.task()?.bugReview}>
+        {(review) => (
+          <BugReviewBadge
+            taskId={props.id}
+            review={review()}
+            phone={state.phone()}
+          />
+        )}
+      </If>
       <If
         when={
           state.task()?.status === "in_review" &&

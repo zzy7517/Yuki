@@ -745,6 +745,7 @@ export class TaskStore {
     kind: TaskActivityKind,
     actor: TaskActor,
     detail: {
+      keepArchived?: boolean;
       body?: string;
       data?: Record<string, unknown>;
       messageId?: string;
@@ -1125,6 +1126,7 @@ export class TaskStore {
     kind: TaskActivityKind,
     actor: TaskActor,
     detail: {
+      keepArchived?: boolean;
       body?: string | undefined;
       data?: Record<string, unknown>;
       messageId?: string;
@@ -1132,7 +1134,7 @@ export class TaskStore {
     },
   ): TaskActivityView {
     const id = newId();
-    this.#revive(taskId, kind, detail.runId);
+    if (!detail.keepArchived) this.#revive(taskId, kind, detail.runId);
     this.#store.run(
       `INSERT INTO task_activity (id, task_id, run_id, kind, actor, actor_agent, body, data, created_at, message_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

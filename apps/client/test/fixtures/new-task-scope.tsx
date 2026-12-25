@@ -54,20 +54,31 @@ const designParent = {
 } as unknown as BoardTaskView;
 
 function Fixture() {
+  const review = UrlScheme.url()?.includes("review");
   const multi = UrlScheme.url()?.includes("multi-dir");
   const host = createHost();
   host.state.update((state) => ({
     ...state,
     status: "open",
+    ops: review ? ["tasks.skipBugReview"] : state.ops,
     targets: {
       ...state.targets,
+      ...(review
+        ? {
+            machines: {
+              version: 1,
+              revisions: {},
+              sections: { list: [{ id: "here", kind: "primary" }] },
+            },
+          }
+        : {}),
       agents: {
         version: 1,
         revisions: {},
         sections: {
           list: [
-            { id: "ada", name: "Ada" },
-            { id: "lin", name: "Lin" },
+            { id: "ada", name: "Ada", runtime: "claude" },
+            { id: "lin", name: "Lin", runtime: "codex" },
           ],
         },
       },
@@ -91,7 +102,12 @@ function Fixture() {
                 ]
               : []),
             { id: "home", kind: "agent_home" },
-            { id: "repo", name: "Code", kind: "project" },
+            {
+              id: "repo",
+              name: "Code",
+              kind: "project",
+              machineId: review ? "here" : undefined,
+            },
           ],
         },
       },

@@ -61,6 +61,7 @@ export type RunSessions = Pick<
 >;
 
 interface Dependencies {
+  reviews: import("./bug-review").BugReviews;
   chats: Pick<TaskChats, "reserveReply">;
   sessions: RunSessions;
   engine: Engine;
@@ -70,7 +71,10 @@ interface Dependencies {
   warn(message: string): void;
 }
 
-type Start = { where: Where[]; started: () => void } | { resume: true };
+type Start =
+  | { where: Where[]; started: () => void }
+  | { reviewPrompt: string; cwd: string; started: () => void }
+  | { resume: true };
 
 /** Pi can end normally after a reasoning block without writing an answer. */
 function thinkingOnly(rows: readonly AgentMessage[]): boolean {
@@ -149,7 +153,10 @@ export class TaskConversation {
     const { run } = this;
     const { engine, runs } = this.deps;
     const reviewing = run.agentId !== null;
-    const conversationId = engine.conversations.taskChatId(task.id);
+    const conversationId =
+      run.role === "bug_review"
+        ? (this.deps.reviews.row(task.id)?.conversation_id ?? undefined)
+        : engine.conversations.taskChatId(task.id);
     if (conversationId === undefined)
       return {
         ended: {
@@ -217,6 +224,13 @@ export class TaskConversation {
         inputIds: string[];
         through: number | undefined;
       }> => {
+        if ("reviewPrompt" in source)
+          return {
+            prompt: source.reviewPrompt,
+            images: [],
+            inputIds: [],
+            through: undefined,
+          };
         const inputs = engine.queue.inputs(conversationId, run.agentId);
         const inputIds = inputs.flatMap((input) =>
           input.message_id ? [input.message_id] : [],
@@ -324,7 +338,7 @@ export class TaskConversation {
     const record = sessions.ensure(
       agent,
       conversationId,
-      source.where[0]!.cwd,
+      "cwd" in source ? source.cwd : source.where[0]!.cwd,
       previous,
     );
     const live = await sessions.open(record, agent, name, {
@@ -357,7 +371,7 @@ export class TaskConversation {
     let outcome;
     try {
       const remembered =
-        execution.resumed === undefined
+        execution.resumed === undefined && run.role !== "bug_review"
           ? await engine.memoryNote(conversationId, agent.id)
           : "";
       if (this.stopped !== undefined && !execution.resumed)
@@ -391,7 +405,7 @@ export class TaskConversation {
             this.stopped === undefined &&
             (!this.closing() || execution.resumed !== undefined),
         };
-        if (run.agentId !== null) {
+        if (run.role === "reviewer") {
           onRunStarted?.();
           return engine.turn(execution, input, { privateId: run.id });
         }
@@ -457,6 +471,12 @@ export class TaskConversation {
         },
       };
     }
+    if (run.role === "bug_review")
+      return {
+        ended: this.reported
+          ? { status: "completed" }
+          : { status: "failed", error: "Bug Review ended without a verdict." },
+      };
     if (run.agentId !== null) {
       const lastAnswer = lastSaid(outcome.rows);
       // An answer that never went to the thread goes there now: what it said last is it.

@@ -1078,6 +1078,13 @@ describe("the daemon", { timeout: 90_000 }, () => {
         expect(
           existsSync(join(one.paths.root, "worktrees", "task-8", ".git")),
         ).toBe(true);
+        const snapshot = await client.ask("worktree.captureSnapshot", { path });
+        expect(snapshot).toMatchObject({ layer: true });
+        writeFileSync(join(path, "review-junk"), "junk");
+        expect(
+          await client.ask("worktree.verifySnapshot", { path, snapshot }),
+        ).toEqual({ mutated: true });
+        expect(existsSync(join(path, "review-junk"))).toBe(false);
         expect(await client.ask("worktree.checkpoint", { path })).toEqual({
           saved: true,
         });

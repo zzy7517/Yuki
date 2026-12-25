@@ -1,4 +1,30 @@
 export const tasksMessages = {
+  bugReview: ["Bug Review", "Bug 评审"],
+  bugReviewDefault: ["Default reviewer", "默认评审者"],
+  bugReviewChoose: ["Choose reviewer", "选择评审者"],
+  bugReviewCustom: ["Choose an agent or runtime", "指定智能体或运行配置"],
+  bugReviewAuto: ["Automatic", "自动选择"],
+  bugReviewHint: [
+    "The Leader or creator opts in per task. Agents and runtimes apply only on their machine.",
+    "Leader 或创建者按需开启评审。指定的智能体或运行配置仅用于所在机器。",
+  ],
+  bugReviewIdle: ["Bug Review · Waiting", "Bug 评审 · 等待提交"],
+  bugReviewRepair: ["Bug Review · Fixing bugs", "Bug 评审 · 正在修复…"],
+  bugReviewCancelled: ["Bug Review · Stopped", "Bug 评审 · 已停止"],
+  bugReviewRound: [
+    "Bug Review · Checking {{round}}/{{max}}…",
+    "Bug 评审 · 正在检查第 {{round}}/{{max}} 轮…",
+  ],
+  bugReviewPassed: [
+    "Bug Review · Passed · {{count}} fixed",
+    "Bug 评审 · 已通过 · 已修复 {{count}} 个",
+  ],
+  bugReviewEscalated: [
+    "Bug Review · {{count}} unresolved",
+    "Bug 评审 · {{count}} 个未解决",
+  ],
+  bugReviewCheck: ["Bug Review · Needs attention", "Bug 评审 · 需要确认"],
+  bugReviewSkip: ["Skip Bug Review", "跳过 Bug 评审"],
   taskJustNow: ["Just now", "刚刚"],
   taskMinuteAgo: ["1 minute ago", "1 分钟前"],
   taskMinutesAgo: ["{{count}} minutes ago", "{{count}} 分钟前"],

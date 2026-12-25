@@ -52,6 +52,9 @@ import type { MachinePlaceOp } from "@yuki/client-contracts";
 import type { PathRules } from "@yuki/places";
 import type { NestedScan } from "@yuki/client-contracts";
 import {
+  captureSnapshot,
+  verifyAndRestoreIfMutated,
+  type WorkspaceSnapshot,
   checkpointWorkspace,
   depsRoot,
   prepareDeps,
@@ -166,6 +169,11 @@ export interface Machine {
   /** A new agent's own directory on the machine: made, and named as the machine writes it. */
   agentHome(id: string): Promise<{ id: string; home: string }>;
   /** Save an independent task workspace when the machine supports it. */
+  captureSnapshot?(path: string): Promise<WorkspaceSnapshot>;
+  verifyAndRestoreIfMutated?(
+    path: string,
+    snapshot: WorkspaceSnapshot,
+  ): Promise<boolean>;
   checkpoint?(path: string): Promise<void>;
   /** A task's worktree on the machine, made or found. */
   worktree(wanted: WorktreeWanted): Promise<Worktree>;
@@ -268,6 +276,9 @@ function here(deps: MachineDeps): Machine {
       await mkdir(home, { recursive: true });
       return { id, home };
     },
+    captureSnapshot: (path) => captureSnapshot(path, deps.worktreesDir),
+    verifyAndRestoreIfMutated: (path, snapshot) =>
+      verifyAndRestoreIfMutated(path, snapshot, deps.worktreesDir),
     checkpoint: async (path) => {
       await checkpointWorkspace(path, deps.worktreesDir);
     },
@@ -378,6 +389,15 @@ function there(
       id,
       home: (await ssh.agentHome(machineId, id)).path,
     }),
+    captureSnapshot: (path) =>
+      ssh.worktree(machineId, "worktree.captureSnapshot", { path }),
+    verifyAndRestoreIfMutated: async (path, snapshot) =>
+      (
+        await ssh.worktree(machineId, "worktree.verifySnapshot", {
+          path,
+          snapshot,
+        })
+      ).mutated,
     checkpoint: async (path) => {
       // A reattached run may still be served by a pre-LayerFS daemon.
       if (

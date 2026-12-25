@@ -26,6 +26,7 @@ import { newId } from "../store";
 
 export interface RunRecord extends TaskRunView {
   taskId: string;
+  role: NonNullable<TaskRunView["role"]>;
   /** The structured classification of a failed run, when one exists. */
   errorCode: string | null;
   retryable: boolean | null;
@@ -50,6 +51,7 @@ export interface RunRecord extends TaskRunView {
 interface RunRow extends Row {
   id: string;
   task_id: string;
+  role: RunRecord["role"];
   machine_id: string | null;
   agent_id: string | null;
   status: string;
@@ -73,6 +75,7 @@ interface RunRow extends Row {
 const recordOf = (row: RunRow): RunRecord => ({
   id: row.id,
   taskId: row.task_id,
+  role: row.role,
   agentId: row.agent_id,
   status: row.status as TaskRunStatus,
   queueReason: row.queue_reason as TaskQueueReason | null,
@@ -142,13 +145,14 @@ export class TaskRunStore {
     continuesRunId: string | null = null,
     agentId: string | null = null,
     waitsForDeps = false,
+    role: RunRecord["role"] = agentId === null ? "executor" : "reviewer",
   ): RunRecord {
     const id = newId();
     const now = Date.now();
     this.#store.run(
       `INSERT INTO task_run
-         (id, task_id, machine_id, continues_run_id, agent_id, created_at, last_event_at, waits_for_deps)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, task_id, machine_id, continues_run_id, agent_id, created_at, last_event_at, waits_for_deps, role)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       taskId,
       machineId,
@@ -157,6 +161,7 @@ export class TaskRunStore {
       now,
       now,
       waitsForDeps ? 1 : 0,
+      role,
     );
     return this.get(id)!;
   }
@@ -197,13 +202,15 @@ export class TaskRunStore {
   lastSessionOf(
     taskId: string,
     agentId?: string | null,
+    role: RunRecord["role"] = agentId == null ? "executor" : "reviewer",
   ): RunRecord | undefined {
     const row = this.#store.get<RunRow>(
       `SELECT * FROM task_run
-        WHERE task_id = ? AND agent_id IS ? AND session_id IS NOT NULL
+        WHERE task_id = ? AND agent_id IS ? AND role = ? AND session_id IS NOT NULL
         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       taskId,
       agentId ?? null,
+      role,
     );
     return row === undefined ? undefined : recordOf(row);
   }
@@ -240,15 +247,14 @@ export class TaskRunStore {
       .map(recordOf);
   }
 
-  /** Whether this lane of the task has a run starting or going, other than this one. */
+  /** All lanes share the task workspace, including its attached review. */
   busy(run: Pick<RunRecord, "id" | "taskId" | "agentId">): boolean {
     return (
       Number(
         this.#store.value(
           `SELECT COUNT(*) FROM task_run
-            WHERE task_id = ? AND agent_id IS ? AND id <> ? AND status IN (${EXECUTING_RUN_SQL})`,
+            WHERE task_id = ? AND id <> ? AND status IN (${EXECUTING_RUN_SQL})`,
           run.taskId,
-          run.agentId,
           run.id,
         ),
       ) > 0

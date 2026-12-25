@@ -13,7 +13,14 @@
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
-import { dispatchToolsFor, workerRuntime } from "./worker-runtime";
+import { BugReviews, reviewTool } from "./bug-review";
+import {
+  dispatchToolsFor,
+  reviewResolver,
+  usesDefaultReviewer,
+  bugReviewSpec,
+  workerRuntime,
+} from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
@@ -113,6 +120,7 @@ import {
 import {
   boardSettings,
   createTasksDirectly,
+  defaultBugReviewer,
   dispatchTiers,
   saveBoardSettings,
   TaskArchiver,
@@ -314,6 +322,7 @@ function requireHostWorkspace(
 function draftEditsOf(args: Args): FieldsInput & {
   assignee?: string | undefined;
   modelOverride?: string | null | undefined;
+  bugReview?: TaskDraftEdits["bugReview"];
   requestedWorkspace?: TaskWorkspaceMode | undefined;
   projectId?: string | undefined;
 } {
@@ -334,6 +343,7 @@ function draftEditsOf(args: Args): FieldsInput & {
   const projectId = edits.optionalString("projectId");
   return {
     ...fieldsOf(edits),
+    bugReview: raw.bugReview === null ? null : bugReviewSpec(raw.bugReview),
     assignee: edits.optionalString("assignee"),
     modelOverride: edits.nullableString("modelOverride"),
     ...(requestedWorkspace === undefined ? {} : { requestedWorkspace }),
@@ -366,6 +376,7 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
     if (!Array.isArray(dependsOn))
       throw new TypeError(`tasks.create: tasks[${i}].dependsOn must be a list`);
     return {
+      bugReview: bugReviewSpec(entry.bugReview),
       title: one.string("title"),
       description: one.optionalString("description"),
       assignee: one.string("assignee"),
@@ -575,6 +586,8 @@ export class Tasks {
   readonly #refreshTools = new Set<() => void>();
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
+  readonly #reviews: BugReviews;
+  readonly #resolveReview;
   readonly #runner: TaskRunner;
   readonly #runs: TaskRunStore;
   /** What a proposal becomes: a draft, or, with the setting on, the task itself (`proposals.ts`). */
@@ -640,7 +653,16 @@ export class Tasks {
     const ssh = deps.ssh;
     // A session ended from the SSH host's page stops the run that works in it, as the user stopped it.
     ssh?.onStopSession((sessionId) => this.#runner.sessionEnded(sessionId));
+    this.#reviews = new BugReviews(deps.store);
+    this.#resolveReview = reviewResolver(
+      deps.bindings,
+      deps.agents,
+      deps.primary.id,
+      { read: () => this.#dispatchTiers, hostRuntimes: deps.hostRuntimes },
+      () => defaultBugReviewer(deps.settings),
+    );
     this.board = new TaskBoard({
+      reviews: this.#reviews,
       chats: this.#chats,
       store: deps.store,
       usageBrief: (taskId, includeSubtasks) =>
@@ -667,6 +689,7 @@ export class Tasks {
     // The setting is read at each proposal, not when a session opens: turning it on or off is in
     // effect for the next one, and no chat or run has to be opened again (`archiver.ts`).
     this.#proposals = new TaskProposals({
+      resolveReview: this.#resolveReview,
       board: this.board,
       drafts: deps.drafts,
       directly: () => createTasksDirectly(deps.settings),
@@ -819,6 +842,7 @@ export class Tasks {
         ? undefined
         : attachSshBrowserNodes(deps.ssh, this.#browsers);
     this.#runner = new TaskRunner({
+      reviews: this.#reviews,
       store: deps.store,
       dataDir: deps.dataDir,
       chats: this.#chats,
@@ -1238,6 +1262,9 @@ export class Tasks {
       return;
     }
     const waiting = this.#questions.waiting(taskId);
+    const reviewRuns = new Set(
+      task.runs.filter((run) => run.role === "bug_review").map((r) => r.id),
+    );
     this.#inbox.sync({
       id: task.id,
       number: task.number,
@@ -1248,17 +1275,20 @@ export class Tasks {
       conversationId: task.conversationId,
       executorAgentId: executorOf(task),
       question: waiting,
-      activities: this.board.inboxActivities(taskId).map((entry) => ({
-        id: entry.id,
-        kind: entry.kind,
-        runId: entry.runId,
-        actor: entry.actor.kind,
-        agentId: entry.actor.agentId,
-        body: entry.body,
-        data: entry.data,
-        commentKind: entry.commentKind,
-        at: entry.createdAt,
-      })),
+      activities: this.board
+        .inboxActivities(taskId)
+        .filter((entry) => !entry.runId || !reviewRuns.has(entry.runId))
+        .map((entry) => ({
+          id: entry.id,
+          kind: entry.kind,
+          runId: entry.runId,
+          actor: entry.actor.kind,
+          agentId: entry.actor.agentId,
+          body: entry.body,
+          data: entry.data,
+          commentKind: entry.commentKind,
+          at: entry.createdAt,
+        })),
     });
   }
 
@@ -1634,6 +1664,24 @@ export class Tasks {
     // turn under way each time it is asked; a chat's own session is that chat's always.
     const conversationIdOf = (): string | null =>
       scope === undefined ? conversationId : scope.chat();
+    const reviewId = conversationId
+      ? this.#reviews.owner(conversationId)
+      : undefined;
+    if (reviewId && conversationId) {
+      return serveMcpTools({
+        name: TOOLS_SERVER,
+        tools: [
+          reviewTool((result) =>
+            this.#runner.submitBugReview(
+              reviewId,
+              conversationId,
+              agentId,
+              result,
+            ),
+          ),
+        ],
+      });
+    }
     const conversation = this.#deps.conversations.get(conversationIdOf() ?? "");
     const policy =
       conversation === undefined
@@ -2232,7 +2280,12 @@ export class Tasks {
   scheduleFor(
     conversation: ConversationRecord,
   ): ConversationSchedule | undefined {
-    const { taskId, stewardId, id: conversationId } = conversation;
+    const { stewardId, id: conversationId } = conversation;
+    const reviewId =
+      conversation.scope === "task" && !conversation.taskId
+        ? this.#reviews.owner(conversation.id)
+        : undefined;
+    const taskId = conversation.taskId ?? reviewId;
     if (!taskId) return;
     return {
       owner: { kind: "task", id: taskId },
@@ -2245,8 +2298,16 @@ export class Tasks {
         return [];
       },
       record: (write) => {
+        if (reviewId)
+          throw new Refusal(
+            "task_executor_only",
+            "Send messages to the main task.",
+          );
         this.#requireExecutor(taskId);
-        return this.board.recordMessage(taskId, USER, write);
+        const message = this.board.recordMessage(taskId, USER, write);
+        if (message.data.delivery !== "queue")
+          this.#runner.preemptReview(taskId);
+        return message;
       },
       pump: () => this.#runner.pump(),
       stop: (reply) => {
@@ -2291,6 +2352,8 @@ export class Tasks {
         return at >= 0 && at < runs.length - 1;
       },
       retry: (failed, source) => {
+        if (reviewId)
+          throw new Refusal("task_executor_only", "Retry the main task.");
         this.#requireExecutor(taskId);
         const meta = taskMessageMeta(failed.data);
         if (meta.taskRunId === null)
@@ -2395,9 +2458,16 @@ export class Tasks {
 
     /** A task's page, from its creation (or the startup) until it is deleted. */
     const shown = new Map<string, () => void>();
+    const reviews = new Map<string, () => void>();
+    const showReview = (id: string) => {
+      if (reviews.has(id)) return;
+      const chat = this.#reviews.row(id)?.conversation_id;
+      if (chat) reviews.set(id, this.#deps.showChat(chat));
+    };
     const show = (id: string, mode: "new" | "restore"): void => {
       if (shown.has(id)) return;
       const chatId = this.#chats.ensure(id, mode);
+      showReview(id);
       const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
       const closeTask = publish(wire, `tasks.${id}`, {
         task: () => board.detail(id)!,
@@ -2409,6 +2479,8 @@ export class Tasks {
       shown.set(id, () => {
         closeTask();
         closeChat?.();
+        reviews.get(id)?.();
+        reviews.delete(id);
       });
     };
     // Every task has its page, archived or not.
@@ -2528,6 +2600,7 @@ export class Tasks {
           shown.delete(taskId);
           this.#inbox.forget(taskId);
         } else {
+          showReview(taskId);
           const current = board.find(taskId);
           const currentRun =
             current?.runId == null ? undefined : this.#runs.get(current.runId);
@@ -2677,6 +2750,13 @@ export class Tasks {
                 machineId: inferredMachineId,
                 ...(askedRepoIds.length > 0 ? { repoIds: askedRepoIds } : {}),
               });
+              for (const task of tasks)
+                if (task.bugReview)
+                  task.review = await this.#resolveReview(
+                    task.bugReview,
+                    task.assignee,
+                    task.modelOverride,
+                  );
               this.#executorsOn(tasks, places.projectId, places.machineId);
               this.#onThisMachine(
                 this.#deps.projects.get(places.projectId),
@@ -2792,6 +2872,23 @@ export class Tasks {
           );
           // Re-check after awaiting directory probing so concurrent clicks never duplicate the task
           // and a project archived in the meantime cannot accept a new task.
+          const spec =
+            edits.bugReview === undefined ? data.bugReview : edits.bugReview;
+          const review = spec
+            ? await this.#resolveReview(
+                spec,
+                assignee,
+                edits.modelOverride === undefined && assignee === data.assignee
+                  ? data.modelOverride
+                  : (edits.modelOverride ?? undefined),
+                {
+                  frozen: data.bugReviewDispatch,
+                  taskTier: data.dispatch?.tier,
+                  keepChoice:
+                    !!data.bugReview && usesDefaultReviewer(data.bugReview),
+                },
+              )
+            : undefined;
           const raceMade = this.#confirmedDraftResult(
             conversationId,
             messageId,
@@ -2803,6 +2900,7 @@ export class Tasks {
             {
               tasks: [
                 {
+                  review,
                   title: edits.title ?? latest.data.title,
                   description: edits.description ?? latest.data.description,
                   dispatch: latest.data.dispatch,
@@ -3036,6 +3134,14 @@ export class Tasks {
       })),
 
       // Stop a run: one that waits never starts, and one that works is told to stop.
+      op(
+        wire,
+        "tasks",
+        "skipBugReview",
+        async (args): Promise<TaskResults["skipBugReview"]> => ({
+          task: await this.#runner.skipBugReview(args.string("taskId")),
+        }),
+      ),
       op(wire, "tasks", "interrupt", (args): TaskResults["interrupt"] => ({
         task: this.#runner.interrupt(
           args.string("taskId"),
@@ -3101,14 +3207,19 @@ export class Tasks {
       ),
 
       op(wire, "tasks", "setSettings", (args): TaskResults["setSettings"] => {
-        const settings = saveBoardSettings(this.#deps.settings, {
-          archiveAfterDays: args.raw("archiveAfterDays"),
-          reactToResults: args.raw("reactToResults"),
-          autoAnswerAsks: args.raw("autoAnswerAsks"),
-          createTasksDirectly: args.raw("createTasksDirectly"),
-          draftTimeout: args.raw("draftTimeout"),
-          dispatchTiers: args.raw("dispatchTiers"),
-        });
+        const settings = saveBoardSettings(
+          this.#deps.settings,
+          this.#deps.agents,
+          {
+            defaultBugReviewer: args.raw("defaultBugReviewer"),
+            archiveAfterDays: args.raw("archiveAfterDays"),
+            reactToResults: args.raw("reactToResults"),
+            autoAnswerAsks: args.raw("autoAnswerAsks"),
+            createTasksDirectly: args.raw("createTasksDirectly"),
+            draftTimeout: args.raw("draftTimeout"),
+            dispatchTiers: args.raw("dispatchTiers"),
+          },
+        );
         if (args.raw("dispatchTiers") !== undefined && settings.dispatchTiers) {
           const before = configuredTiers(this.#dispatchTiers);
           this.#dispatchTiers = settings.dispatchTiers;

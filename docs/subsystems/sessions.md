@@ -43,6 +43,8 @@
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
 4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
 
+[附属 Bug Review](tasks.md#附属-bug-review) 通过 `conversation.bug_review_task_id` 关联主任务。新开和接回评审会话时仅向运行时提供 `submit_bug_review`，跳过浏览器与 MCP 目录。[运行时限制](../../packages/runtimes/src/bug-review.ts)为 Codex 指定只读沙箱，为 Claude 禁用写入、派工和提问工具。其余运行时共用宿主工作区守门。
+
 [会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
 
 ## 项目回复风格

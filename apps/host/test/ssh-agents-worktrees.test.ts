@@ -24,6 +24,64 @@ import { repository, usual, yard } from "./sshyard";
 import { until } from "./world";
 
 describe("SSH agent worktrees", { timeout: 180_000 }, () => {
+  it("runs Bug Review on the same remote workspace and restores it", async () => {
+    const lab = await yard({ runs: true }, usual);
+    const { world, addProject, close } = lab;
+    try {
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await addProject(host.machineId, "~/repo");
+      const far = await farAgent(world, host.machineId);
+      const local = await world.agent("Local reviewer");
+      await world.call("tasks", "setSettings", {
+        defaultBugReviewer: { agentId: local.id },
+      });
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "remote",
+              assignee: far.id,
+              bugReview: { enabled: true },
+            },
+          ],
+        },
+      );
+      const id = tasks[0]!.id;
+      const detail = () => world.host.product.tasks.board.detail(id);
+      await until(
+        () => detail()?.status === "in_review",
+        "remote review to finish",
+        60000,
+      );
+      const task = detail();
+      expect(
+        world.agents().find((agent) => agent.id === task?.bugReview?.agentId)
+          ?.machineId,
+      ).toBe(host.machineId);
+      expect(task?.bugReview).toMatchObject({
+        phase: "passed",
+        summary: "Remote review",
+        warning: expect.stringContaining("restored"),
+      });
+      expect(task?.runs.map((run) => run.workspace)).toEqual([
+        task?.workspace.path,
+        task?.workspace.path,
+      ]);
+      expect(
+        existsSync(
+          join(lab.home, ".yuki-remote", "worktrees", "task-1", "review-junk"),
+        ),
+      ).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
   it("creates a PR over the SSH workspace wire with the remote CLI and its stdin", async () => {
     const lab = await yard({ runs: true }, usual);
     const { world, home } = lab;

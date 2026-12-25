@@ -85,6 +85,7 @@ const USER: TaskActor = { kind: "user", agentId: null };
 
 /** What a proposal needs of the board and of the conversation. */
 interface ProposalDeps {
+  resolveReview?: import("./worker-runtime").ResolveReview;
   board: Pick<TaskBoard, "make" | "list" | "whereTheyWork">;
   drafts: Pick<TaskDrafts, "propose" | "made">;
   /** Whether a proposal is made at once, read at each proposal (`boardSettings().createTasksDirectly`). */
@@ -115,6 +116,7 @@ export interface Proposal {
 
 /** What a proposal left behind: the row, and the task when one was made at once. */
 interface ProposalWritten {
+  reviewer?: string | undefined;
   message: MessageView;
   /** The task, when the settings let the proposal be one; absent for a draft. */
   task?: BoardTaskDetail | undefined;
@@ -154,8 +156,22 @@ export class TaskProposals {
       return place;
     };
     const places = placement();
+    const assignee = data.assignee ?? agentId;
+    const spec = data.bugReview;
+    const review = spec
+      ? await this.#deps.resolveReview?.(spec, assignee, data.modelOverride, {
+          taskTier: data.dispatch?.tier,
+        })
+      : undefined;
+    if (review) {
+      proposal.beforeCreate?.();
+      placement();
+      data.bugReview = review.spec;
+      if (review.dispatch) data.bugReviewDispatch = review.dispatch;
+    }
     if (!this.direct)
       return {
+        reviewer: review?.label,
         message: this.#deps.drafts.propose({
           conversationId,
           agentId,
@@ -176,7 +192,7 @@ export class TaskProposals {
     // for the user, since the setting is what says a proposal may become a task unasked.
     const [task] = this.#deps.board.make(
       {
-        tasks: [this.#inputOf(data, agentId)],
+        tasks: [{ ...this.#inputOf(data, agentId), review }],
         conversationId,
         ...(data.parentId === undefined
           ? {}
@@ -191,6 +207,7 @@ export class TaskProposals {
     if (task === undefined) throw new Error("the proposal made no task");
     return {
       task,
+      reviewer: review?.label,
       message: this.#deps.drafts.made({
         conversationId,
         agentId,
@@ -251,9 +268,12 @@ export function proposalSaid(input: {
     ? dispatchText(input.dispatch)
     : input.executor;
   const under =
-    input.subtaskOf === undefined
+    (input.written.reviewer
+      ? " Bug Review: " + input.written.reviewer + "."
+      : "") +
+    (input.subtaskOf === undefined
       ? ""
-      : ` It is a subtask of #${input.subtaskOf.number}.`;
+      : ` It is a subtask of #${input.subtaskOf.number}.`);
   if (task === undefined) {
     return `Drafted "${input.title}" for the user to confirm, for ${executor}.${under}${
       input.sayDraftWaits === true

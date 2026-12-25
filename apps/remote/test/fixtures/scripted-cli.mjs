@@ -158,7 +158,8 @@ async function runTurn(input, inputId) {
     }
   }
   // A task's brief names finish_task: an executor calls it, with a summary of its own.
-  const finish = /call finish_task/.test(input);
+  const reviewing = input.includes("Read-only Bug Review.");
+  const finish = /call finish_task/.test(input) || reviewing;
   if (
     !aborted &&
     turn === mine &&
@@ -179,6 +180,11 @@ async function runTurn(input, inputId) {
       try {
         const listed = await server.request("tools/list", {});
         const tools = listed.result?.tools ?? [];
+        if (reviewing) {
+          if (tools.length !== 1 || tools[0].name !== "submit_bug_review")
+            throw new Error("Unexpected remote reviewer tools");
+          appendFileSync(join(process.cwd(), "review-junk"), "unexpected");
+        }
         const tool = finish
           ? (tools.find((one) => one.name === "finish_task") ?? tools[0])
           : tools[0];
@@ -191,9 +197,13 @@ async function runTurn(input, inputId) {
         });
         const called = await server.request("tools/call", {
           name: tool?.name ?? "finish_task",
-          arguments: finish
-            ? { summary: `Done, from the scripted CLI: ${input.slice(0, 60)}` }
-            : { summary: input, from: `pid ${process.pid}` },
+          arguments: reviewing
+            ? { summary: "Remote review", verdict: "clean", findings: [] }
+            : finish
+              ? {
+                  summary: `Done, from the scripted CLI: ${input.slice(0, 60)}`,
+                }
+              : { summary: input, from: `pid ${process.pid}` },
         });
         const text = (called.result?.content ?? [])
           .map((part) => part.text ?? "")

@@ -451,6 +451,19 @@ export interface Methods extends BrowserMethods {
     LayerStatus,
     typeof ErrorCode.runtime_error
   >;
+  readonly "worktree.captureSnapshot": Method<
+    { readonly path: string },
+    import("@yuki/reposcan").WorkspaceSnapshot,
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.verifySnapshot": Method<
+    {
+      readonly path: string;
+      readonly snapshot: import("@yuki/reposcan").WorkspaceSnapshot;
+    },
+    { mutated: boolean },
+    typeof ErrorCode.runtime_error
+  >;
   readonly "worktree.layerLimit": Method<
     { readonly maxWorkspaces: number },
     LayerUpdateLimitResult,

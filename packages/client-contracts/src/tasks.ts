@@ -21,9 +21,18 @@
  * Times are epoch milliseconds. Names carry a `Board`/`Task` prefix because `Task` and
  * `TaskStatus` already mean the session's todo items.
  */
-import type { TaskDispatch, TaskDispatchTiersConfig } from "./dispatch-tiers";
-import type { TaskStatus } from "./data";
-import type { AttachmentView, MessageView, TimelineSection } from "./product";
+import type {
+  TaskDispatch,
+  TaskDispatchTier,
+  TaskDispatchTiersConfig,
+} from "./dispatch-tiers";
+import type { ThinkingLevel, TaskStatus } from "./data";
+import type {
+  AgentRuntime,
+  AttachmentView,
+  MessageView,
+  TimelineSection,
+} from "./product";
 import type { CacheReportMetrics, TokenBreakdownWithRetention } from "./usage";
 
 /* ------------------------------------------------------------------ views */
@@ -420,6 +429,8 @@ export interface TaskBoardSettings {
   draftTimeout?: TaskDraftTimeout | undefined;
   /** Absent on older hosts. A write replaces the whole routing table. */
   dispatchTiers?: TaskDispatchTiersConfig;
+  /** Applied only on opt-in. null uses automatic selection, absent on older hosts. */
+  defaultBugReviewer?: DefaultBugReviewer | null;
 }
 
 /** The newest version of an artifact published for a task. */
@@ -490,6 +501,7 @@ export type ProjectWorkspace = {
 
 /** One attempt of the executor at the task, in the task's session; its transcript is its log. */
 export interface TaskRunView {
+  role?: "executor" | "reviewer" | "bug_review";
   id: string;
   /** Null for the executor. A separate review or historical mention keeps its agent id. */
   agentId: string | null;
@@ -518,8 +530,56 @@ export interface TaskRunView {
   finishedAt: number | null;
 }
 
+export type BugReviewPhase =
+  | "idle"
+  | "reviewing"
+  | "waiting_fix"
+  | "passed"
+  | "escalated"
+  | "cancelled";
+export type BugReviewVerdict = "needs_fix" | "clean";
+export interface BugReviewFinding {
+  id: string;
+  severity: "blocker" | "major" | "nit";
+  file: string;
+  line?: number;
+  title: string;
+  evidence: string;
+  suggestion?: string;
+}
+
+/** A saved agent or immutable runtime binding on its machine, or a host-wide dispatch tier. */
+export type DefaultBugReviewer =
+  | { agentId: string }
+  | { tier: TaskDispatchTier };
+
+export interface TaskBugReviewSpec {
+  enabled: true;
+  assignee?: string;
+  tier?: TaskDispatchTier;
+  runtime?: AgentRuntime;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  maxRounds?: number;
+}
+
+export interface TaskBugReviewView {
+  spec: TaskBugReviewSpec;
+  agentId: string;
+  conversationId: string | null;
+  phase: BugReviewPhase;
+  round: number;
+  maxRounds: number;
+  verdict: BugReviewVerdict | null;
+  summary: string | null;
+  findings: BugReviewFinding[];
+  fixedCount: number;
+  warning: string | null;
+}
+
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
+  bugReview?: TaskBugReviewView | undefined;
   /** Private execution chat, separate from the conversation that requested the work. */
   executionConversationId?: string;
   description: string;
@@ -1176,6 +1236,8 @@ export function draftStatus(
 
 /** `MessageView.data` of a `task_draft` row: what the user is asked to confirm. */
 export interface TaskDraftData {
+  bugReview?: TaskBugReviewSpec;
+  bugReviewDispatch?: TaskDispatch;
   title: string;
   /** Markdown: goal, what was decided, acceptance, and where it came from. */
   description: string;
@@ -1420,6 +1482,7 @@ export interface TaskFields {
  * confirmation names (a task keeps its executor).
  */
 export interface TaskDraftEdits extends TaskFields {
+  bugReview?: TaskBugReviewSpec | null;
   /** The agent that does it: an id, or the name as the user typed it. Absent is the draft's own. */
   assignee?: string;
   modelOverride?: string | null;
@@ -1434,6 +1497,7 @@ export interface TaskResults {
   link: { task: BoardTaskDetail };
   confirmDraft: { task: BoardTaskDetail; message: MessageView };
   discardDraft: { message: MessageView };
+  skipBugReview: { task: BoardTaskDetail };
   interrupt: { task: BoardTaskDetail };
   rerun: { task: BoardTaskDetail; run: TaskRunView };
   addDependency: { task: BoardTaskDetail };

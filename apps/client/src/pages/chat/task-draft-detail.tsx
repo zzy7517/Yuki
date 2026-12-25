@@ -1,3 +1,4 @@
+import { BugReviewPicker } from "../tasks/bug-review";
 import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   BoardTaskView,
@@ -90,6 +91,9 @@ export function TaskDraftDetail(props: {
   const assignee = signal<string>(
     data().assignee ?? props.message.agentId ?? "",
   );
+  const review = signal<
+    import("@yuki/client-contracts").TaskBugReviewSpec | undefined
+  >(data().bugReview);
   const override = signal<string | null>(data().modelOverride ?? null);
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
   const projectMachineIds = () => {
@@ -193,6 +197,10 @@ export function TaskDraftDetail(props: {
             title: title().trim(),
             description: text,
             status: status(),
+            ...(host.can("tasks.skipBugReview") &&
+            (review() || data().bugReview)
+              ? { bugReview: review() ?? null }
+              : {}),
             // Who does it, as the form now shows it: the draft's own is kept when untouched.
             ...(assignee() === "" ? {} : { assignee: assignee() }),
             ...(override() || data().modelOverride
@@ -250,6 +258,12 @@ export function TaskDraftDetail(props: {
     if (dispatch) {
       items.push({ label: uiText("executor"), value: dispatchLabel(dispatch) });
     }
+    const reviewer = data().bugReviewDispatch;
+    if (reviewer && review()?.tier === reviewer.tier)
+      items.push({
+        label: uiText("bugReview"),
+        value: dispatchLabel(reviewer),
+      });
     const base = data().base;
     if (base) items.push({ label: uiText("draftBase"), value: base });
     return items;
@@ -395,6 +409,21 @@ export function TaskDraftDetail(props: {
                 </If>
               </View>
             </FormField>
+            <If when={host.can("tasks.skipBugReview")}>
+              <FormField label={uiText("bugReview")}>
+                <BugReviewPicker
+                  phone={props.phone}
+                  machineId={
+                    projectMachineIds()[0] ??
+                    host.agent(assignee())?.machineId ??
+                    host.primaryId()
+                  }
+                  value={review()}
+                  disabled={busy()}
+                  onChange={review.set}
+                />
+              </FormField>
+            </If>
             <If when={execution().length}>
               <View style={{ gap: space[4] }}>
                 <Caption text={uiText("draftExecution")} />

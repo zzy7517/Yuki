@@ -1,3 +1,4 @@
+import { BugReviewPicker } from "./bug-review";
 import { RuntimeButton } from "../settings/agents/runtime";
 import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
@@ -57,6 +58,9 @@ export function NewTask(props: {
   const type = textFaces();
   const title = signal("");
   const agent = signal("");
+  const review = signal<
+    import("@yuki/client-contracts").TaskBugReviewSpec | undefined
+  >(undefined);
   const conversation = signal(
     props.projectId ? "" : (props.conversation ?? ""),
   );
@@ -267,6 +271,9 @@ export function NewTask(props: {
             title: title().trim(),
             description: text,
             assignee: executor(),
+            ...(review() && host.can("tasks.skipBugReview")
+              ? { bugReview: review() }
+              : {}),
             dependsOn: waitsFor().map((task) => ({ task })),
           },
         ],
@@ -410,6 +417,17 @@ export function NewTask(props: {
             <Label variant="small" tone="warning">
               {uiText("channelsProject")}
             </Label>
+          </If>
+          <If when={host.can("tasks.skipBugReview")}>
+            <NewTaskRow label={uiText("bugReview")}>
+              <BugReviewPicker
+                phone={props.phone}
+                machineId={projectMachineId()}
+                value={review()}
+                disabled={busy()}
+                onChange={review.set}
+              />
+            </NewTaskRow>
           </If>
           <NewTaskRow label={uiText("newTaskProject")}>
             <ActionMenu

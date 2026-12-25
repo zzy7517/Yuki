@@ -15,10 +15,12 @@
  * (`runner.ts`, `questions.ts`, `proposals.ts`).
  */
 import type {
+  DefaultBugReviewer,
   TaskBoardSettings,
   TaskDraftTimeout,
   TaskDispatchTiersConfig,
 } from "@yuki/client-contracts";
+import type { Agents } from "../agents";
 import type { Settings } from "../settings";
 import type { DepsTidy } from "@yuki/reposcan";
 import type { TaskBoard } from "./board";
@@ -26,6 +28,7 @@ import type { TaskQuestions } from "./questions";
 import {
   DEFAULT_TASK_ARCHIVE_DAYS,
   isTaskDispatchTiers,
+  TASK_DISPATCH_TIERS,
   TASK_ARCHIVE_DAYS,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
@@ -53,6 +56,25 @@ export function dispatchTiers(
 ): TaskDispatchTiersConfig {
   const stored = settings.get(DISPATCH_TIERS_SETTING);
   return isTaskDispatchTiers(stored) ? stored : {};
+}
+
+const DEFAULT_REVIEWER_SETTING = "tasks.defaultBugReviewer";
+
+function isReviewer(value: unknown): value is DefaultBugReviewer {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 1)
+    return false;
+  if ("agentId" in value)
+    return typeof value.agentId === "string" && !!value.agentId.trim();
+  return (
+    "tier" in value && TASK_DISPATCH_TIERS.some((tier) => tier === value.tier)
+  );
+}
+
+export function defaultBugReviewer(
+  settings: Pick<Settings, "get">,
+): DefaultBugReviewer | null {
+  const value = settings.get(DEFAULT_REVIEWER_SETTING);
+  return isReviewer(value) ? value : null;
 }
 
 const HOUR = 60 * 60 * 1000;
@@ -138,6 +160,7 @@ export function boardSettings(
     autoAnswerAsks,
     createTasksDirectly,
     dispatchTiers: dispatchTiers(settings),
+    defaultBugReviewer: defaultBugReviewer(settings),
     draftTimeout,
   };
 }
@@ -157,6 +180,7 @@ export function createTasksDirectly(settings: Pick<Settings, "get">): boolean {
  */
 export function saveBoardSettings(
   settings: Pick<Settings, "get" | "set" | "transaction">,
+  agents: Pick<Agents, "require">,
   input: {
     archiveAfterDays?: unknown;
     reactToResults?: unknown;
@@ -164,6 +188,7 @@ export function saveBoardSettings(
     createTasksDirectly?: unknown;
     draftTimeout?: unknown;
     dispatchTiers?: unknown;
+    defaultBugReviewer?: unknown;
   },
 ): TaskBoardSettings {
   // Everything is checked before anything is kept, so a refused call changes nothing.
@@ -201,6 +226,18 @@ export function saveBoardSettings(
       "dispatchTiers must map task tiers to lists of valid runtime, model and thinkingLevel choices",
     );
   }
+  const reviewer = input.defaultBugReviewer;
+  if (reviewer != null) {
+    if (!isReviewer(reviewer))
+      throw new Error("Choose one default bug reviewer");
+    if ("agentId" in reviewer && agents.require(reviewer.agentId).systemRole)
+      throw new Error("Choose an ordinary reviewer");
+    if (
+      "tier" in reviewer &&
+      !(tiers ?? dispatchTiers(settings))[reviewer.tier]?.length
+    )
+      throw new Error("Choose a configured review tier");
+  }
   const days = input.archiveAfterDays;
   if (
     days !== undefined &&
@@ -213,7 +250,12 @@ export function saveBoardSettings(
   return settings.transaction(() => {
     if (tiers !== undefined) {
       settings.set(DISPATCH_TIERS_SETTING, tiers);
+      const previous = defaultBugReviewer(settings);
+      if (previous && "tier" in previous && !tiers[previous.tier]?.length)
+        settings.set(DEFAULT_REVIEWER_SETTING, null);
     }
+    if (reviewer !== undefined)
+      settings.set(DEFAULT_REVIEWER_SETTING, reviewer);
     if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);
     if (input.reactToResults !== undefined)
       settings.set(REACT_TO_RESULTS_SETTING, input.reactToResults);
