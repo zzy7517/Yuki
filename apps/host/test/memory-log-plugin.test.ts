@@ -11,6 +11,9 @@ import { assert, describe, expect, it, vi } from "vitest";
 import { PERSONAL, projectScope } from "../src/memory";
 import { HostPluginManager } from "../src/plugins";
 import {
+  estimateTokens,
+  extractPrecheckTerms,
+  hasRecallCue,
   MEMORY_LOG_PLUGIN_ID,
   MemoryLogPlugin,
   MemoryLogStore,
@@ -1621,6 +1624,420 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("runs 0-token rare-word precheck with DF filtering, recall cue relaxation, recent-window exclusion, budget/truncation hints, and silent degradation", () => {
+    const dir = tempDir("yuki-mem-precheck-");
+    const dbPath = join(dir, "memory-log.db");
+    const store = new MemoryLogStore(dbPath);
+    try {
+      const baseTs = Date.UTC(2026, 11, 20, 14, 30, 0);
+      store.upsertSession({
+        id: "conv:hist-a",
+        scope: "project-a",
+        title: "Alpha history",
+        startedAt: baseTs,
+      });
+      store.upsertSession({
+        id: "conv:hist-b",
+        scope: "project-b",
+        title: "Beta history",
+        startedAt: baseTs,
+      });
+      store.upsertSession({
+        id: "conv:archived-a",
+        scope: "project-a",
+        title: "Archived Alpha",
+        startedAt: baseTs,
+        archived: true,
+      });
+      store.upsertSession({
+        id: "conv:current",
+        scope: "project-a",
+        title: "Active Alpha Chat",
+        startedAt: baseTs + 10_000,
+      });
+
+      // 1. Ultra-rare entity (df <= 2): CamelCase, snake_case, issue #id, quoted Chinese, mixed CJK proper noun
+      store.appendEvent({
+        sessionId: "conv:hist-a",
+        ts: baseTs + 1_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content:
+          "Confirmed ZephyrEngine uses leak_repro flag on PR #399 for Tailscale mesh and 奇点引擎 fallback.",
+      });
+      // Cross-project & archived records that must stay isolated
+      store.appendEvent({
+        sessionId: "conv:hist-b",
+        ts: baseTs + 2_000,
+        role: "user",
+        kind: "user_msg",
+        content: "BetaOnlyMarker_777 belongs strictly to project-b.",
+      });
+      store.appendEvent({
+        sessionId: "conv:archived-a",
+        ts: baseTs + 2_500,
+        role: "user",
+        kind: "user_msg",
+        content: "ArchivedMarker_888 must never surface in precheck.",
+      });
+
+      // 2. Moderately rare term (df = 3, within 3..5): should NOT fire alone without recall cue,
+      //    SHOULD fire with recall cue OR when paired with a 2nd independent rare term.
+      for (let i = 0; i < 3; i += 1) {
+        store.appendEvent({
+          sessionId: "conv:hist-a",
+          ts: baseTs + 3_000 + i * 1_000,
+          role: "user",
+          kind: "user_msg",
+          content:
+            i === 0
+              ? "苍穹网关在压测时触发了玄武队列限流保护"
+              : `苍穹网关例行巡检记录编号 ${i}`,
+        });
+      }
+
+      // 3. Moderately rare entity (df = 3): NebulaCache appears 3 times (> 2, <= 5),
+      //    so alone without recall cue it does NOT pass the ultra-rare (<= 2) gate.
+      for (let i = 0; i < 3; i += 1) {
+        store.appendEvent({
+          sessionId: "conv:hist-a",
+          ts: baseTs + 7_000 + i * 1_000,
+          role: "assistant",
+          kind: "assistant_msg",
+          content:
+            i === 1
+              ? "NebulaCache paired with VortexPool cleared stale shards."
+              : `NebulaCache heartbeat check ${i}`,
+        });
+      }
+
+      // 4. High-frequency word (df = 6 > 5): must be filtered out completely even with recall cue
+      for (let i = 0; i < 6; i += 1) {
+        store.appendEvent({
+          sessionId: "conv:hist-a",
+          ts: baseTs + 12_000 + i * 1_000,
+          role: "user",
+          kind: "user_msg",
+          content: `HighFreqToken_XYZ observation number ${i}`,
+        });
+      }
+
+      // 5. Ordinary English sentence-initial word ("Deploy") occurring once: NOT an entity
+      store.appendEvent({
+        sessionId: "conv:hist-a",
+        ts: baseTs + 20_000,
+        role: "user",
+        kind: "user_msg",
+        content: "Deploy finished cleanly after restart.",
+      });
+
+      // 6. Long message & >16KB archived blob for truncation hint & token budget tests
+      const longBody = `${"前置说明文字".repeat(40)} 关键标记 ObsidianShard_42 ${"后续详细排查日志".repeat(60)}`;
+      store.appendEvent({
+        sessionId: "conv:hist-a",
+        ts: baseTs + 25_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: longBody,
+      });
+      const hugeBody = `${"A".repeat(120)} HugeBlobEntity_91 ${"B".repeat(18_500)}`;
+      store.appendEvent({
+        sessionId: "conv:hist-a",
+        ts: baseTs + 26_000,
+        role: "tool",
+        kind: "tool_result",
+        toolName: "run_command",
+        content: hugeBody,
+      });
+
+      // 7. Three distinct ultra-rare events matching QuorumSig_55 to verify maxClues <= 3 cap
+      store.upsertSession({
+        id: "conv:hist-c",
+        scope: "project-a",
+        title: "Extra history",
+        startedAt: baseTs + 30_000,
+      });
+      for (let i = 0; i < 4; i += 1) {
+        store.appendEvent({
+          sessionId: "conv:hist-c",
+          ts: baseTs + 31_000 + i * 1_000,
+          role: "user",
+          kind: "user_msg",
+          content: `QuorumSig_55 and BeaconNode_66 record ${i} with extra context ${"detail ".repeat(35)}`,
+        });
+      }
+
+      // 8. Current session with 1 old historical message + 10 recent chat messages (with interleaved tool calls) + trigger message
+      store.appendEvent({
+        sessionId: "conv:current",
+        ts: baseTs + 40_000,
+        role: "user",
+        kind: "user_msg",
+        content: "AncientSessionEntity_01 was discussed long ago in this chat.",
+        sourceTable: "message",
+        sourceId: "m-old",
+      });
+      for (let i = 1; i <= 10; i += 1) {
+        store.appendEvent({
+          sessionId: "conv:current",
+          ts: baseTs + 41_000 + i * 1_000,
+          role: i % 2 === 1 ? "user" : "assistant",
+          kind: i % 2 === 1 ? "user_msg" : "assistant_msg",
+          content:
+            i === 1
+              ? "RecentWindowEntity_02 appeared 10 messages ago."
+              : `filler turn ${i}`,
+          sourceTable: "message",
+          sourceId: `m-recent-${i}`,
+        });
+        // Interleave tool events inside recent turns; must NOT push RecentWindowEntity_02 out of the 10-message window.
+        if (i === 5) {
+          for (let t = 0; t < 6; t += 1) {
+            store.appendEvent({
+              sessionId: "conv:current",
+              ts: baseTs + 41_500 + i * 1_000 + t,
+              role: "tool",
+              kind: "tool_result",
+              toolName: "bash",
+              content: `RecentToolEntity_03 output line ${t}`,
+            });
+          }
+        }
+      }
+      store.appendEvent({
+        sessionId: "conv:current",
+        ts: baseTs + 60_000,
+        role: "user",
+        kind: "user_msg",
+        content: "CurrentTriggerEntity_04 just asked right now.",
+        sourceTable: "message",
+        sourceId: "m-trigger",
+      });
+
+      // Verify entity extraction & recall cue helpers
+      expect(hasRecallCue("上次聊的苍穹网关")).toBe(true);
+      expect(hasRecallCue("Do you remember NebulaCache?")).toBe(true);
+      expect(hasRecallCue("Deploy the staging cluster")).toBe(false);
+      expect(
+        extractPrecheckTerms("Deploy the staging cluster").some(
+          (t) => t.term === "Deploy" && t.isEntity,
+        ),
+      ).toBe(false);
+
+      // A. Ultra-rare entities (df <= 2) hit without recall cue
+      for (const query of [
+        "帮我看下 ZephyrEngine 的状态",
+        "检查 leak_repro 的用法",
+        "看看 #399 的结论",
+        "「奇点引擎」怎么工作的",
+        "Tailscale 怎么配置的",
+      ]) {
+        const res = store.precheck(["project-a"], query);
+        expect(res.clues).toHaveLength(1);
+        expect(res.clues[0]?.sessionId).toBe("conv:hist-a");
+        expect(res.clues[0]?.seq).toBe(1);
+        expect(res.text).toContain("conv:hist-a (2026-12-20 14:30Z, seq 1)");
+        expect(res.text).toContain("memory_read");
+        // Short untruncated event must NOT emit 原文 N 字
+        expect(res.clues[0]?.truncated).toBe(false);
+        expect(res.text).not.toContain("原文 ");
+      }
+
+      // B. Single non-ultra-rare term (df = 3..5) without recall cue does NOT fire
+      expect(
+        store.precheck(["project-a"], "苍穹网关怎么回事").clues,
+      ).toHaveLength(0);
+      expect(
+        store.precheck(["project-a"], "NebulaCache status check").clues,
+      ).toHaveLength(0);
+      // Ordinary English sentence-initial word does NOT fire alone
+      expect(
+        store.precheck(["project-a"], "Deploy the latest release").clues,
+      ).toHaveLength(0);
+
+      // C. Recall cue relaxes threshold to 1 rare term (df <= 5)
+      const recallZh = store.precheck(["project-a"], "上次聊的苍穹网关");
+      expect(recallZh.recallCueDetected).toBe(true);
+      expect(recallZh.clues.length).toBeGreaterThanOrEqual(1);
+      expect(recallZh.clues.length).toBeLessThanOrEqual(3);
+
+      const recallEn = store.precheck(
+        ["project-a"],
+        "Do you remember NebulaCache?",
+      );
+      expect(recallEn.recallCueDetected).toBe(true);
+      expect(recallEn.clues.length).toBeGreaterThanOrEqual(1);
+
+      // D. >= 2 independent rare terms fire without recall cue
+      const multiZh = store.precheck(
+        ["project-a"],
+        "苍穹网关和玄武队列怎么联动",
+      );
+      expect(multiZh.clues).toHaveLength(1);
+      expect(multiZh.clues[0]?.snippet).toContain("玄武队列");
+
+      const multiEn = store.precheck(
+        ["project-a"],
+        "NebulaCache and VortexPool",
+      );
+      expect(multiEn.clues).toHaveLength(1);
+      expect(multiEn.clues[0]?.snippet).toContain("VortexPool");
+
+      // E. High-frequency word (df > 5) is filtered out even WITH recall cue
+      const highFreq = store.precheck(
+        ["project-a"],
+        "上次提到的 HighFreqToken_XYZ",
+      );
+      expect(highFreq.clues).toHaveLength(0);
+      expect(highFreq.text).toBe("");
+
+      // Slash commands and stopwords return empty
+      expect(store.precheck(["project-a"], "/compact ZephyrEngine").text).toBe(
+        "",
+      );
+      expect(
+        store.precheck(["project-a"], "Second turn in same session").text,
+      ).toBe("");
+
+      // F. Scope & archive isolation
+      expect(
+        store.precheck(["project-a"], "BetaOnlyMarker_777").clues,
+      ).toHaveLength(0);
+      expect(
+        store.precheck(["project-a"], "ArchivedMarker_888").clues,
+      ).toHaveLength(0);
+      expect(
+        store.precheck(["project-b"], "BetaOnlyMarker_777").clues,
+      ).toHaveLength(1);
+
+      // G. Exclude current trigger message & recent 10 messages (including interleaved tool events),
+      //    while allowing older messages (> 10 messages ago) in the same session.
+      expect(
+        store.precheck(["project-a"], "CurrentTriggerEntity_04", {
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        }).clues,
+      ).toHaveLength(0);
+      expect(
+        store.precheck(["project-a"], "RecentWindowEntity_02", {
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        }).clues,
+      ).toHaveLength(0);
+      expect(
+        store.precheck(["project-a"], "RecentToolEntity_03", {
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        }).clues,
+      ).toHaveLength(0);
+      const ancientHit = store.precheck(
+        ["project-a"],
+        "AncientSessionEntity_01",
+        {
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        },
+      );
+      expect(ancientHit.clues).toHaveLength(1);
+      expect(ancientHit.clues[0]?.sessionId).toBe("conv:current");
+      expect(ancientHit.clues[0]?.seq).toBe(1);
+
+      // H. Truncation hint (`原文 N 字`) for long content & archived >16KB blob
+      const longHit = store.precheck(["project-a"], "ObsidianShard_42");
+      expect(longHit.clues).toHaveLength(1);
+      expect(longHit.clues[0]?.truncated).toBe(true);
+      expect(longHit.text).toContain(`（原文 ${longBody.length} 字）`);
+
+      const blobHit = store.precheck(["project-a"], "HugeBlobEntity_91");
+      expect(blobHit.clues).toHaveLength(1);
+      expect(blobHit.clues[0]?.truncated).toBe(true);
+      expect(blobHit.clues[0]?.originalLength).toBe(hugeBody.length);
+      expect(blobHit.text).toContain(`（原文 ${hugeBody.length} 字）`);
+
+      // I. Max 3 clues cap and <= 400 tokens budget (plus strict tighter budget enforcement)
+      const capped = store.precheck(
+        ["project-a"],
+        "QuorumSig_55 and BeaconNode_66",
+      );
+      expect(capped.clues.length).toBeLessThanOrEqual(3);
+      expect(capped.clues.length).toBe(3);
+      expect(capped.estimatedTokens).toBeLessThanOrEqual(400);
+      expect(estimateTokens(capped.text)).toBeLessThanOrEqual(400);
+
+      const tightBudget = store.precheck(
+        ["project-a"],
+        "QuorumSig_55 and BeaconNode_66",
+        { maxTokens: 130 },
+      );
+      expect(tightBudget.clues.length).toBeGreaterThanOrEqual(1);
+      expect(estimateTokens(tightBudget.text)).toBeLessThanOrEqual(130);
+
+      // J. formatPromptNote appends clues at end on hit, appends nothing on miss, and omits L0/L1 when includeDirectory=false
+      store.setHotCache("project-a", {
+        key: "build_tool",
+        value: "pnpm",
+      });
+      const baseNote = store.formatPromptNote(["project-a"], {
+        excludeSessionId: "conv:current",
+      });
+      const missNote = store.formatPromptNote(["project-a"], {
+        excludeSessionId: "conv:current",
+        precheck: {
+          query: "普通日常问候",
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        },
+      });
+      expect(missNote).toBe(baseNote);
+
+      const hitNote = store.formatPromptNote(["project-a"], {
+        excludeSessionId: "conv:current",
+        precheck: {
+          query: "帮我查下 ZephyrEngine",
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        },
+      });
+      expect(hitNote.startsWith(baseNote)).toBe(true);
+      expect(hitNote.slice(baseNote.length)).toContain("Historical clues");
+      expect(hitNote.slice(baseNote.length)).toContain("ZephyrEngine");
+
+      const followUpOnly = store.formatPromptNote(["project-a"], {
+        excludeSessionId: "conv:current",
+        includeDirectory: false,
+        precheck: {
+          query: "帮我查下 ZephyrEngine",
+          currentSessionId: "conv:current",
+          excludeMessageId: "m-trigger",
+        },
+      });
+      expect(followUpOnly).toContain("Historical clues");
+      expect(followUpOnly).toContain("ZephyrEngine");
+      expect(followUpOnly).not.toContain("SQLite three-tier log");
+
+      // K. Failure degradation: corrupt FTS table & closed store silently return empty without breaking formatPromptNote
+      const rawDb = new DatabaseSync(dbPath);
+      try {
+        rawDb.exec("DROP TABLE events_fts_u61");
+        rawDb.exec("DROP TABLE events_fts_tri");
+      } finally {
+        rawDb.close();
+      }
+      expect(store.precheck(["project-a"], "ZephyrEngine").text).toBe("");
+      const degradedNote = store.formatPromptNote(["project-a"], {
+        excludeSessionId: "conv:current",
+        precheck: { query: "ZephyrEngine" },
+      });
+      expect(degradedNote).toBe(baseNote);
+
+      store.close();
+      expect(store.precheck(["project-a"], "ZephyrEngine").text).toBe("");
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Yuki Host SQLite Memory Log Plugin integration", () => {
@@ -2747,6 +3164,207 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       await world.stop();
       rmSync(dirA, { recursive: true, force: true });
       rmSync(dirB, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("injects per-turn 0-token rare-word clues for Global Leader and project chats only, enforces scope & recent exclusion, and preserves EverOS privacy boundaries", async () => {
+    const prompts: string[] = [];
+    const runtime = runtimeOf("claude", (turn) => {
+      prompts.push(turn.input);
+      turn.say("ack");
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    const dirA = tempDir("yuki-precheck-a-");
+    const dirB = tempDir("yuki-precheck-b-");
+    const dirC = tempDir("yuki-precheck-c-");
+    const origFetch = globalThis.fetch;
+    const everosSearches: { projectId: unknown; query: unknown }[] = [];
+    globalThis.fetch = (async (url, init) => {
+      const targetUrl = String(url);
+      if (targetUrl.startsWith("https://api.evermind.ai/")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          project_id?: unknown;
+          query?: unknown;
+        };
+        if (targetUrl.endsWith("/search")) {
+          everosSearches.push({
+            projectId: body.project_id,
+            query: body.query,
+          });
+        }
+        return Response.json({ data: { episodes: [] } });
+      }
+      return origFetch(url, init);
+    }) as typeof fetch;
+    try {
+      const { agent, conversation: home } = await world.freeChat(
+        "Leader",
+        "claude",
+      );
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: home.id,
+      });
+      await world.call("conversations", "setMemory", {
+        provider: "everos",
+        apiKey: "cloud-key",
+        enabled: true,
+        logIndexEnabled: true,
+      });
+
+      const sendAndWait = async (conversationId: string, text: string) => {
+        const sent = await world.send({ conversationId, text });
+        const [reply] = sent.replies;
+        assert.isDefined(reply);
+        await world.settled(conversationId, reply.id, "done");
+      };
+
+      const { project: projA } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirA },
+      );
+      const { project: projB } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirB },
+      );
+      const { project: projC } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirC },
+      );
+      const chatA = (await world.workerChat(projA.id, agent.id)).id;
+      const chatB = (await world.workerChat(projB.id, agent.id)).id;
+      const chatC = (await world.workerChat(projC.id, agent.id)).id;
+
+      // Seed distinct rare entities in Personal, Project A chat, Project A task, Project B chat, and archived Project C
+      await sendAndWait(
+        home.id,
+        "PersonalOnlyRare_101 is my private shortcut.",
+      );
+      await sendAndWait(chatA, "Project A uses SolarisProxy_202 on port 8443.");
+      await sendAndWait(chatB, "Project B uses LunarGateway_303 in staging.");
+      await sendAndWait(
+        chatC,
+        "ArchivedProjectRare_404 should vanish after archive.",
+      );
+      await world.call("projects", "update", {
+        projectId: projC.id,
+        archived: true,
+      });
+
+      const createdTask = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Alpha task clue",
+              description: "TaskAlphaRare_505 records the migration checksum.",
+              assignee: agent.id,
+              status: "backlog",
+            },
+          ],
+        },
+      );
+      const taskA = createdTask.tasks[0];
+      assert.isDefined(taskA);
+
+      // 1. Global Leader non-fresh turn (fresh=false) retrieves clues across unarchived Project A chat & task,
+      //    without re-injecting L0/L1 directory and without expanding EverOS scopes beyond PERSONAL.
+      prompts.length = 0;
+      everosSearches.length = 0;
+      await sendAndWait(home.id, "帮我看看 SolarisProxy_202 的端口");
+      const leaderFollowUpA = prompts.at(-1) ?? "";
+      expect(leaderFollowUpA).toContain("Historical clues");
+      expect(leaderFollowUpA).toContain(`conv:${chatA}`);
+      expect(leaderFollowUpA).toContain("port 8443");
+      expect(leaderFollowUpA).not.toContain("SQLite three-tier log");
+      // EverOS must ONLY receive PERSONAL scope for Global Leader
+      expect(everosSearches.every((s) => s.projectId === PERSONAL)).toBe(true);
+
+      // Global Leader also sees unarchived Project A task clues
+      prompts.length = 0;
+      await sendAndWait(home.id, "查一下 TaskAlphaRare_505 的记录");
+      const leaderTaskClue = prompts.at(-1) ?? "";
+      expect(leaderTaskClue).toContain("Historical clues");
+      expect(leaderTaskClue).toContain(`task:${taskA.id}`);
+
+      // Global Leader must NOT see archived Project C clues
+      prompts.length = 0;
+      await sendAndWait(home.id, "查一下 ArchivedProjectRare_404");
+      expect(prompts.at(-1) ?? "").not.toContain("Historical clues");
+
+      // Global Leader must NOT echo its own recent messages (PersonalOnlyRare_101 was just sent in home.id)
+      prompts.length = 0;
+      await sendAndWait(home.id, "关于 PersonalOnlyRare_101");
+      expect(prompts.at(-1) ?? "").not.toContain("Historical clues");
+
+      // 2. Project A direct chat non-fresh turn sees Project A task clues,
+      //    but NEVER sees Global Leader personal or Project B clues.
+      prompts.length = 0;
+      await sendAndWait(chatA, "检查 TaskAlphaRare_505");
+      const projAClue = prompts.at(-1) ?? "";
+      expect(projAClue).toContain("Historical clues");
+      expect(projAClue).toContain(`task:${taskA.id}`);
+      expect(projAClue).not.toContain("SQLite three-tier log");
+
+      prompts.length = 0;
+      await sendAndWait(chatA, "检查 PersonalOnlyRare_101");
+      expect(prompts.at(-1) ?? "").not.toContain("Historical clues");
+
+      prompts.length = 0;
+      await sendAndWait(chatA, "检查 LunarGateway_303");
+      expect(prompts.at(-1) ?? "").not.toContain("Historical clues");
+
+      // 3. Task Worker does NOT receive precheck clues, and EverOS still gets the hardcoded privacy-safe query.
+      prompts.length = 0;
+      everosSearches.length = 0;
+      const workerTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Worker inspects SolarisProxy_202",
+              description: "Check SolarisProxy_202 and TaskAlphaRare_505.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0];
+      assert.isDefined(workerTask);
+      await until(
+        () =>
+          world.host.product.tasks.board.detail(workerTask.id)?.runs[0]
+            ?.status === "completed",
+        "worker task completed",
+      );
+      const workerPrompt = prompts.find((p) =>
+        p.includes("Worker inspects SolarisProxy_202"),
+      );
+      assert.isDefined(workerPrompt);
+      expect(workerPrompt).not.toContain("Historical clues");
+      expect(
+        everosSearches.some(
+          (s) =>
+            s.projectId === projectScope(projA.id) &&
+            s.query === "Project decisions and working conventions",
+        ),
+      ).toBe(true);
+      expect(
+        everosSearches.some(
+          (s) =>
+            typeof s.query === "string" &&
+            s.query.includes("Worker inspects SolarisProxy_202"),
+        ),
+      ).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+      await world.stop();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+      rmSync(dirC, { recursive: true, force: true });
     }
   }, 30_000);
 });

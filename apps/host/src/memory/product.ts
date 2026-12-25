@@ -410,8 +410,7 @@ export function productMemory({
     const view = memory.view();
     const needLongTerm =
       view.enabled && (options?.fresh !== false || view.provider === "everos");
-    const needLogIndex =
-      view.logIndex?.enabled === true && options?.fresh !== false;
+    const needLogIndex = view.logIndex?.enabled === true;
     if (!needLongTerm && !needLogIndex) return "";
     const chat = engine.conversations.get(conversationId);
     if (!chat) return "";
@@ -422,6 +421,14 @@ export function productMemory({
       globalLeaderId: door?.conversationId,
     });
     if (policy.memoryMode === "none") return "";
+    if (
+      !needLongTerm &&
+      options?.fresh === false &&
+      policy.memoryMode !== "global_leader" &&
+      policy.memoryMode !== "project_chat"
+    ) {
+      return "";
+    }
     const row = messageId ? engine.timeline.get(messageId) : undefined;
     if (
       messageId &&
@@ -431,29 +438,41 @@ export function productMemory({
         row.conversationId !== chat.id)
     )
       return "";
-    const noteOptions = {
+    const baseOptions = {
       excludeSessionId: memoryLog.conversationSessionId(conversationId),
       ...(options?.fresh === undefined ? {} : { fresh: options.fresh }),
     };
+    const precheckOptions =
+      row?.text !== undefined
+        ? {
+            sqliteQuery: row.text,
+            precheck: true,
+            excludeMessageId: row.id,
+          }
+        : {};
     // Workers never receive personal memory. Do not send a task brief or
     // private worker conversation to the cloud as a search string.
     switch (policy.memoryMode) {
       case "global_leader":
         return door?.agentId === agentId
-          ? memory.note([PERSONAL], row?.text ?? "preferences", noteOptions)
+          ? memory.note([PERSONAL], row?.text ?? "preferences", {
+              ...baseOptions,
+              sqliteScopes: [PERSONAL, ...allActiveProjectScopes()],
+              ...precheckOptions,
+            })
           : "";
       case "task_worker":
         return memory.note(
           [projectScope(project.id)],
           "Project decisions and working conventions",
-          noteOptions,
+          baseOptions,
         );
       case "project_legacy_main":
         return directRecipient(chat) === agentId
           ? memory.note(
               [PERSONAL, projectScope(project.id)],
               row?.text ?? "project preferences",
-              noteOptions,
+              baseOptions,
             )
           : "";
       case "project_chat":
@@ -461,7 +480,11 @@ export function productMemory({
           ? memory.note(
               [projectScope(project.id)],
               row?.text ?? "Project decisions and working conventions",
-              noteOptions,
+              {
+                ...baseOptions,
+                sqliteScopes: [projectScope(project.id)],
+                ...precheckOptions,
+              },
             )
           : "";
     }

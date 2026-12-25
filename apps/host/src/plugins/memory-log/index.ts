@@ -13,6 +13,7 @@ import {
   type FailureHit,
   type FileHistoryHit,
   type HostSyncResolvers,
+  type PromptNoteOptions,
   type ReadOnlyQueryResult,
   type ReadWindowResult,
   type SessionSummaryRow,
@@ -21,12 +22,26 @@ import { buildMemoryLogTools, MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 
 export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
+export {
+  estimateTokens,
+  extractPrecheckTerms,
+  formatPrecheckClues,
+  hasRecallCue,
+  runPrecheck,
+} from "./precheck";
+export type {
+  ExtractedTerm,
+  PrecheckClue,
+  PrecheckOptions,
+  PrecheckResult,
+} from "./precheck";
 export { MemoryLogStore } from "./store";
 export type {
   EventFullSliceResult,
   FailureHit,
   FileHistoryHit,
   HostSyncResolvers,
+  PromptNoteOptions,
   ReadOnlyQueryResult,
   ReadWindowResult,
   SessionSummaryRow,
@@ -122,10 +137,15 @@ export class MemoryLogPlugin implements HostPlugin {
       { instructions: MEMORY_LOG_TOOL_INSTRUCTIONS },
     );
 
-    ctx.registerPromptNote((scope) => {
+    ctx.registerPromptNote((scope, query) => {
       if (!this.#active) return "";
       this.sync();
-      return this.#ensureStore().formatPromptNote(scope.scopes);
+      return this.#ensureStore().formatPromptNote(
+        scope.scopes,
+        query.trim() && scope.role !== "task_worker"
+          ? { precheck: { query } }
+          : undefined,
+      );
     });
   }
 
@@ -359,10 +379,7 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   /** Format prompt note directly for a given host-resolved scope. */
-  promptNote(
-    scope: SessionMemoryScope,
-    options?: { excludeSessionId?: string | null },
-  ): string {
+  promptNote(scope: SessionMemoryScope, options?: PromptNoteOptions): string {
     if (!this.#active) return "";
     this.sync();
     return this.#ensureStore().formatPromptNote(scope.scopes, options);
