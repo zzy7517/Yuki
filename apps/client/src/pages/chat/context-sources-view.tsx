@@ -94,16 +94,14 @@ function isItem(entry: unknown): entry is ContextItem {
 }
 
 function isCategory(entry: unknown): entry is ContextCategory {
+  if (!isObject(entry)) return false;
+  const { name, tokens, kind, items } = entry;
   return (
-    isItem(entry) &&
-    typeof (entry as Record<string, unknown>).kind === "string" &&
-    Object.hasOwn(
-      categories,
-      (entry as Record<string, unknown>).kind as string,
-    ) &&
-    (!("items" in entry) ||
-      (Array.isArray((entry as Record<string, unknown>).items) &&
-        ((entry as Record<string, unknown>).items as unknown[]).every(isItem)))
+    typeof name === "string" &&
+    count(tokens) &&
+    typeof kind === "string" &&
+    Object.hasOwn(categories, kind) &&
+    (items === undefined || (Array.isArray(items) && items.every(isItem)))
   );
 }
 
@@ -502,7 +500,7 @@ function RuntimeStatusSection(props: {
             size={control.md}
             icon={props.meta.status === "failed" ? "refresh" : "lines"}
             busy={props.queryingRuntime}
-            onPress={props.onQueryRuntime}
+            onPress={() => props.onQueryRuntime?.()}
           />
         </View>
       </If>
@@ -608,7 +606,7 @@ function RuntimeBreakdownSection(props: {
                 size={control.sm}
                 icon="refresh"
                 busy={props.queryingRuntime}
-                onPress={props.onQueryRuntime}
+                onPress={() => props.onQueryRuntime?.()}
               />
             </If>
           </View>
