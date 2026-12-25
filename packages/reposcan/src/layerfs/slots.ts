@@ -5,7 +5,7 @@ import {
   type LayerMountSlots,
   type LayerUpdateLimitResult,
 } from "@yuki/client-contracts";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseWorktreeDir } from "../branches";
 import {
@@ -17,6 +17,7 @@ import {
   parseLayerCliError,
 } from "./cli";
 import { serializeLayer } from "./serialize";
+import { isRecord, readLayerJsonRecord } from "./storage";
 import { parseLayerRecordData } from "./workspace";
 
 export interface LayerMountSnapshot {
@@ -25,33 +26,17 @@ export interface LayerMountSnapshot {
   readonly mountedPaths: ReadonlySet<string>;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const validLimit = (value: unknown): value is number =>
   typeof value === "number" &&
   Number.isInteger(value) &&
   value >= LAYERFS_MIN_WORKSPACES &&
   value <= LAYERFS_MAX_WORKSPACES;
 
-async function readJsonFile(
-  path: string,
-): Promise<Record<string, unknown> | undefined> {
-  const info = await lstat(path).catch(() => undefined);
-  if (!info?.isFile() || info.size > 65_536) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-    return isRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function readConfiguredMax(
   root: string,
   machine: "linux-host" | "macos-host",
 ): Promise<number | undefined> {
-  const rec = await readJsonFile(
+  const rec = await readLayerJsonRecord(
     join(
       root,
       ".layerfs",
@@ -61,7 +46,7 @@ async function readConfiguredMax(
       machine,
       "record.json",
     ),
-  );
+  ).catch(() => undefined);
   return validLimit(rec?.workspaces) ? rec.workspaces : undefined;
 }
 
@@ -191,7 +176,9 @@ export async function layerMountedPaths(
     }
     if (inRoot && parseWorktreeDir(name) !== undefined) {
       const record = parseLayerRecordData(
-        await readJsonFile(join(layerDir, `${name}.json`)),
+        await readLayerJsonRecord(join(layerDir, `${name}.json`)).catch(
+          () => undefined,
+        ),
       );
       if (record && snapshot.mountedHandles.has(`host:${record.id}`)) {
         result[rawPath] = true;
