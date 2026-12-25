@@ -31,19 +31,50 @@ function Fixture(props: { mode: string }) {
       status: "idle",
     },
   };
-  let cache = [
+  let cacheTick = 10;
+  let cache: import("@yuki/client-contracts").MemoryCacheEntry[] = [
     {
       id: "hc_1",
       scope: "project-alpha",
+      projectName: "alpha",
       key: "merge_policy",
       value: "Use squash merge",
       sourceEventIds: [1, 2, 3, 4, 5, 6],
+      sourceDate: "2026-12-20",
       hitCount: 2,
-      status: "active" as const,
+      status: "active",
       supersededBy: null,
+      createdAt: 2,
+      updatedAt: 2,
+      expiresAt: null,
+    },
+    {
+      id: "hc_0",
+      scope: "project-alpha",
+      projectName: "alpha",
+      key: "merge_policy",
+      value: "Use merge commit",
+      sourceEventIds: [],
+      hitCount: 5,
+      status: "superseded",
+      supersededBy: "hc_1",
       createdAt: 1,
       updatedAt: 1,
       expiresAt: null,
+    },
+    {
+      id: "hc_expired",
+      scope: "project-alpha",
+      projectName: "alpha",
+      key: "stale_ttl_note",
+      value: "Expired TTL cache entry",
+      sourceEventIds: [],
+      hitCount: 9,
+      status: "active",
+      supersededBy: null,
+      createdAt: 1,
+      updatedAt: 1,
+      expiresAt: 1,
     },
   ];
   let evidenceCallCount = 0;
@@ -64,6 +95,7 @@ function Fixture(props: { mode: string }) {
                 "conversations.searchMemory",
                 "conversations.listMemoryCache",
                 "conversations.invalidateMemoryCache",
+                "conversations.restoreMemoryCache",
               ]
             : mode === "sqliteLegacy"
               ? [
@@ -152,16 +184,82 @@ function Fixture(props: { mode: string }) {
         } satisfies ConversationResults["readMemoryEvents"];
       }
       if (action === "listMemoryCache") {
+        const includeInactive = args.includeInactive === true;
         return {
-          entries: [...cache],
+          entries: includeInactive
+            ? [...cache]
+            : cache.filter(
+                (item) =>
+                  item.status === "active" &&
+                  (item.expiresAt === null || item.expiresAt > Date.now()),
+              ),
         } satisfies ConversationResults["listMemoryCache"];
       }
       if (action === "invalidateMemoryCache") {
         const cacheId = String(args.id ?? "");
-        cache = cache.filter((item) => item.id !== cacheId);
+        let invalidated = false;
+        const nextTick = (cacheTick += 1);
+        cache = cache.map((item) => {
+          if (item.id === cacheId && item.status === "active") {
+            invalidated = true;
+            return {
+              ...item,
+              status: "invalidated" as const,
+              updatedAt: nextTick,
+            };
+          }
+          return item;
+        });
         return {
-          invalidated: true,
+          invalidated,
         } satisfies ConversationResults["invalidateMemoryCache"];
+      }
+      if (action === "restoreMemoryCache") {
+        const cacheId = String(args.id ?? "");
+        const targetItem = cache.find((item) => item.id === cacheId);
+        if (
+          !targetItem ||
+          (targetItem.status !== "invalidated" &&
+            targetItem.status !== "superseded")
+        ) {
+          return {
+            restored: false,
+            entry: null,
+          } satisfies ConversationResults["restoreMemoryCache"];
+        }
+        const nextTick = (cacheTick += 1);
+        let restoredEntry:
+          | import("@yuki/client-contracts").MemoryCacheEntry
+          | null = null;
+        cache = cache.map((item) => {
+          if (item.id === cacheId) {
+            restoredEntry = {
+              ...item,
+              status: "active",
+              supersededBy: null,
+              expiresAt: null,
+              updatedAt: nextTick,
+            };
+            return restoredEntry;
+          }
+          if (
+            item.scope === targetItem.scope &&
+            item.key === targetItem.key &&
+            item.status === "active"
+          ) {
+            return {
+              ...item,
+              status: "superseded",
+              supersededBy: cacheId,
+              updatedAt: nextTick,
+            };
+          }
+          return item;
+        });
+        return {
+          restored: restoredEntry !== null,
+          entry: restoredEntry,
+        } satisfies ConversationResults["restoreMemoryCache"];
       }
       if (action === "searchMemory") {
         const query = String(args.query ?? "");

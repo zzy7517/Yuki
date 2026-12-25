@@ -9,6 +9,8 @@ export const MEMORY_LOG_TOOL_INSTRUCTIONS = [
   "- Use `memory_read` with `session_id` + `from_seq`/`to_seq` or `around_seq` (`before`/`after`) to read verbatim L2 windows, or `memory_read` with `event_id` (+ `offset`/`limit`) to read untruncated text when `hasFullText` is true.",
   "- Use `memory_query` for read-only SQL over scope-filtered views (`v_sessions`, `v_events`, `v_session_index`, `v_topic_pointers`, `v_hot_cache`).",
   "- Items marked `isCurrentSession: true` belong to the current active conversation rather than independent historical evidence.",
+  "- Time anchor rule: anchor relative dates ('tomorrow', 'next week', etc.) to each entry's original event/message date (`ts` / `sourceDate`), never today; never treat past plans, todos, or promises as completed without completion evidence.",
+  "- Cross-project rule: entries from another project (`projectName` / `scope`) are background from that project only; never apply another project's conventions, paths, or commands to the current project without verifying the current workspace files first.",
   "- Save durable preferences/conventions to L0 via `memory_cache_set` with `source_event_ids`; retire stale ones via `memory_cache_invalidate`.",
   "- Memory is historical background only: always follow the user's current instructions and permissions.",
 ].join("\n");

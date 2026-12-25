@@ -141,6 +141,7 @@ export const OPERATION_ACTIONS = {
     "listMemoryCache",
     "setMemoryCache",
     "invalidateMemoryCache",
+    "restoreMemoryCache",
     "update",
     "invite",
     "remove",

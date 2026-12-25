@@ -730,6 +730,7 @@ export interface MemorySearchHit {
   eventId: number;
   sessionId: string;
   scope: string;
+  projectName?: string;
   seq: number;
   ts: number;
   role: string;
@@ -760,9 +761,11 @@ export interface MemoryEventEvidence {
 export interface MemoryCacheEntry {
   id: string;
   scope: string;
+  projectName?: string;
   key: string;
   value: string;
   sourceEventIds: number[];
+  sourceDate?: string;
   hitCount: number;
   status: "active" | "superseded" | "invalidated";
   supersededBy: string | null;
@@ -2119,6 +2122,8 @@ export interface ConversationArgs {
   };
   /** Mark an L0 hot cache entry as invalidated. */
   invalidateMemoryCache: { conversationId: string; id: string };
+  /** Restore an invalidated or superseded L0 hot cache entry to active within the conversation's scope. */
+  restoreMemoryCache: { conversationId: string; id: string };
   setMemory: MemoryChange;
   testMemory: {
     provider: MemoryReadProvider;
@@ -2245,6 +2250,10 @@ export interface ConversationResults {
   };
   invalidateMemoryCache: {
     invalidated: boolean;
+  };
+  restoreMemoryCache: {
+    restored: boolean;
+    entry: MemoryCacheEntry | null;
   };
   setMemory: { memory: MemorySettings };
   testMemory: { ok: boolean };

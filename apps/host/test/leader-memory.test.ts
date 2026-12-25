@@ -16,7 +16,12 @@ import type {
   TaskWorkspaceResults,
 } from "@yuki/client-contracts";
 import { assert, it, expect, vi } from "vitest";
-import { LeaderMemory, PERSONAL, preferenceText } from "../src/memory";
+import {
+  LeaderMemory,
+  PERSONAL,
+  preferenceText,
+  READ_CIRCUIT_COOLDOWN_MS,
+} from "../src/memory";
 import { Settings } from "../src/settings";
 import { cloudMemory } from "../src/memory/provider";
 import { World, runtimeOf, registryOf, section, until, refused } from "./world";
@@ -1225,3 +1230,126 @@ it("trims long memory observations on newline boundaries and forwards user query
     await world.stop();
   }
 }, 30_000);
+
+it("opens a cooldown circuit breaker after 3 consecutive 2.5s read timeouts, skips stalls while preserving SQLite notes, and resets on probe recovery", async () => {
+  vi.useFakeTimers();
+  const dir = mkdtempSync(join(tmpdir(), "memory-breaker-"));
+  const state = new Map<string, unknown>();
+  const settings = {
+    get: (k: string) => state.get(k),
+    set: (k: string, v: unknown) => {
+      state.set(k, v);
+    },
+    transaction: <T>(work: () => T) => work(),
+  };
+  let clock = 1_000_000;
+  let mode: "hang" | "ok" = "hang";
+  let fetchCalls = 0;
+  const warnings: string[] = [];
+  const request = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (_url, init) => {
+      fetchCalls += 1;
+      if (mode === "hang") {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new Error("aborted on timeout"));
+            },
+            { once: true },
+          );
+        });
+      }
+      return Response.json({
+        data: { episodes: [{ episode: "Recovered cloud preference" }] },
+      });
+    });
+
+  const memory = new LeaderMemory({
+    dir,
+    settings,
+    changed: () => {},
+    warn: (line) => warnings.push(line),
+    available: () => "ready",
+    generate: async () => "YUKI_OK",
+    entry: () => undefined,
+    now: () => clock,
+    sqlite: {
+      test: () => true,
+      sync: () => {},
+      inspect: () => ({ text: "", hasMore: false }),
+      note: () => "[local-sqlite-ready]",
+      onStateChange: () => {},
+      stop: () => {},
+    },
+  });
+
+  try {
+    memory.configure({
+      enabled: true,
+      provider: "everos",
+      apiKey: "breaker-key",
+      logIndexEnabled: true,
+    });
+
+    const runTimedNote = async (query: string): Promise<string> => {
+      const pending = memory.note([PERSONAL], query, { fresh: true });
+      await vi.advanceTimersByTimeAsync(2600);
+      clock += 2600;
+      return pending;
+    };
+
+    // 3 consecutive 2.5s timeouts trip the circuit breaker and log once
+    expect(await runTimedNote("turn 1")).toBe("[local-sqlite-ready]\n\n");
+    expect(await runTimedNote("turn 2")).toBe("[local-sqlite-ready]\n\n");
+    expect(await runTimedNote("turn 3")).toBe("[local-sqlite-ready]\n\n");
+    expect(fetchCalls).toBe(3);
+    expect(warnings.filter((w) => w.includes("pausing recall")).length).toBe(1);
+
+    // Inside cooldown window: returns immediately without calling EverOS, while SQLite note still works
+    clock += 5 * 60_000;
+    const shortCircuited = await memory.note([PERSONAL], "turn 4");
+    expect(shortCircuited).toBe("[local-sqlite-ready]\n\n");
+    expect(fetchCalls).toBe(3);
+
+    // Expire cooldown -> single-flight half-open probe: concurrent second caller skips stall; failed probe re-enters cooldown
+    clock += READ_CIRCUIT_COOLDOWN_MS;
+    const probeA = memory.note([PERSONAL], "probe timeout A", { fresh: true });
+    const probeB = memory.note([PERSONAL], "probe timeout B", { fresh: true });
+    expect(await probeB).toBe("[local-sqlite-ready]\n\n");
+    await vi.advanceTimersByTimeAsync(2600);
+    clock += 2600;
+    expect(await probeA).toBe("[local-sqlite-ready]\n\n");
+    expect(fetchCalls).toBe(4);
+    clock += 60_000;
+    expect(await memory.note([PERSONAL], "paused again")).toBe(
+      "[local-sqlite-ready]\n\n",
+    );
+    expect(fetchCalls).toBe(4);
+
+    // Expire cooldown again -> backend recovers; probe succeeds and resets timeout counter
+    clock += READ_CIRCUIT_COOLDOWN_MS;
+    mode = "ok";
+    const recovered = await memory.note([PERSONAL], "probe success");
+    expect(fetchCalls).toBe(5);
+    expect(recovered).toContain("Recovered cloud preference");
+    expect(recovered).toContain("Anchor relative dates");
+    expect(recovered).toContain("never apply another project's notes");
+    expect(recovered).toContain("[local-sqlite-ready]");
+
+    // Because counter reset to 0 on success, 1 new timeout does NOT immediately re-open the circuit
+    mode = "hang";
+    expect(await runTimedNote("single blip")).toBe("[local-sqlite-ready]\n\n");
+    expect(fetchCalls).toBe(6);
+    mode = "ok";
+    const afterSingleBlip = await memory.note([PERSONAL], "next turn");
+    expect(fetchCalls).toBe(7);
+    expect(afterSingleBlip).toContain("Recovered cloud preference");
+  } finally {
+    memory.stop();
+    request.mockRestore();
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

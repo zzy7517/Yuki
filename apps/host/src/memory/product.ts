@@ -706,6 +706,22 @@ export function productMemory({
         invalidated: memoryLog.invalidateCache([scope], cacheId),
       };
     }),
+    op(wire, "conversations", "restoreMemoryCache", (args) => {
+      const id = args.string("conversationId");
+      const cacheId = args.string("id").trim();
+      if (!cacheId) {
+        throw new Refusal("invalid_cache_entry", "Choose a valid cache entry.");
+      }
+      const scope = visibleMemoryScope(id, "log_index");
+      if (scope === undefined) {
+        throw new Refusal("memory_scope", "Open a Leader or project chat.");
+      }
+      const entry = memoryLog.restoreCache([scope], cacheId);
+      return {
+        restored: entry !== null,
+        entry,
+      };
+    }),
     op(wire, "conversations", "setMemory", (args) => {
       const enabled = args.optionalBoolean("enabled");
       const provider = args.optionalString("provider");

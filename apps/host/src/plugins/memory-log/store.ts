@@ -27,6 +27,8 @@ const MAX_QUERY_MAX_ROWS = 200;
 const MAX_QUERY_BYTES = 32_000;
 const MAX_PROMPT_CACHE_ITEMS = 12;
 const MAX_PROMPT_INDEX_ITEMS = 8;
+const MAX_PROMPT_NOTE_CHARS = 4000;
+const MAX_OR_QUERY_TERMS = 12;
 const MAX_FILE_PATH_CHARS = 1024;
 
 const ALLOWED_VIEWS = new Set([
@@ -83,6 +85,7 @@ const META_MSG_ROWID = "sync_cursor:message_rowid";
 const META_MSG_PENDING_ROWIDS = "sync_cursor:message_pending_rowids";
 const META_ENTRY_ROWID = "sync_cursor:session_entry_rowid";
 const META_ACTIVITY_ROWID = "sync_cursor:task_activity_rowid";
+const META_L1_NATURAL_MIGRATION = "migration:l1_natural_msg_v1";
 const MAX_PENDING_MSG_ROWIDS = 500;
 const INFLIGHT_MESSAGE_STATUSES = new Set([
   "queued",
@@ -95,6 +98,7 @@ export interface SessionMetaInput {
   id: string;
   scope: string;
   projectId?: string | null;
+  projectName?: string | null;
   conversationId?: string | null;
   taskId?: string | null;
   title?: string;
@@ -129,6 +133,7 @@ export interface SessionSummaryRow {
   id: string;
   scope: string;
   projectId: string | null;
+  projectName?: string;
   conversationId: string | null;
   taskId: string | null;
   title: string;
@@ -161,6 +166,8 @@ export interface StoredEventRow {
 export interface SessionIndexRow {
   sessionId: string;
   scope: string;
+  projectName?: string;
+  taskId?: string | null;
   summary: string;
   keywords: string[];
   toolsUsed: string[];
@@ -174,6 +181,7 @@ export interface SessionIndexRow {
 export interface TopicPointerRow {
   id: string;
   scope: string;
+  projectName?: string;
   topic: string;
   hint: string;
   sessionId: string;
@@ -270,6 +278,7 @@ interface RawEventSelect {
   id: number;
   session_id: string;
   scope: string;
+  project_name: string | null;
   seq: number;
   ts: number;
   role: string;
@@ -277,6 +286,10 @@ interface RawEventSelect {
   tool_name: string | null;
   content: string;
   session_title: string;
+}
+
+interface RawRankedEventSelect extends RawEventSelect {
+  rank_bm25: number;
 }
 
 interface RawCacheSelect {
@@ -382,6 +395,68 @@ function buildFtsMatchTokens(query: string): string {
   return parts.map((part) => `"${part}"`).join(" ");
 }
 
+const SEARCH_OR_EN_STOPWORDS = new Set(
+  "a an and are as at be been being but by can could did do does for from had has have help how if in into is it its may might not of on or our please should that the their them then there these they this those to was we were what when where which who whom why will with would you your".split(
+    " ",
+  ),
+);
+
+const SEARCH_OR_ZH_STOPWORDS = new Set(
+  "的 了 吗 呢 啊 吧 呀 在 是 有 和 与 跟 或 把 被 给 让 从 到 对 向 于 我 你 他 她 它 我们 你们 他们 这个 那个 这些 那些 什么 怎么 怎么样 如何 为什么 哪里 哪儿 哪个 哪些 帮我 帮忙 请问 一下 看一下 查一下 找一下 看下 查下 找下 可以 能否 是不是 有没有".split(
+    " ",
+  ),
+);
+
+const SEARCH_OR_CJK_PARTICLE_SPLIT =
+  /(?:帮我查一下|帮我看一下|帮我找一下|查一下|看一下|找一下|帮我|请问|为什么|怎么样|怎么|如何|什么|哪个|哪些|哪里|的|了|吗|呢|啊|吧|和|与|或|在|是|把|被)/gu;
+const TRIM_TERM_PUNCT =
+  /^[()[\]{}<>'`“”‘’?!？！.。:：]+|[()[\]{}<>'`“”‘’?!？！.。:：]+$/gu;
+
+function formatIsoDate(ts: number): string {
+  return new Date(Number.isFinite(ts) && ts >= 0 ? ts : 0)
+    .toISOString()
+    .slice(0, 10);
+}
+
+function extractSearchOrTerms(query: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of query
+    .replace(/"/gu, "")
+    .trim()
+    .split(/[\s,，、;；|]+/u)) {
+    const chunks = hasCjk(raw)
+      ? (raw.match(
+          /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+|[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/gu,
+        ) ?? [raw])
+      : [raw];
+    for (const chunk of chunks) {
+      const cleaned = chunk.replace(TRIM_TERM_PUNCT, "").trim();
+      const parts = hasCjk(cleaned)
+        ? cleaned.split(SEARCH_OR_CJK_PARTICLE_SPLIT)
+        : [cleaned];
+      for (const part of parts) {
+        const term = part.trim();
+        if (!term || !/[\p{L}\p{N}]/u.test(term)) continue;
+        const lower = term.toLowerCase();
+        if (
+          hasCjk(term)
+            ? [...term].length < 2 || SEARCH_OR_ZH_STOPWORDS.has(term)
+            : term.length < 2 || SEARCH_OR_EN_STOPWORDS.has(lower)
+        ) {
+          continue;
+        }
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          out.push(term);
+          if (out.length >= MAX_OR_QUERY_TERMS) return out;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function hasCjk(text: string): boolean {
   return /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(text);
 }
@@ -392,7 +467,7 @@ function makeSnippet(content: string, query: string, maxLen = 240): string {
   const terms = query
     .trim()
     .toLowerCase()
-    .split(/\s+/u)
+    .split(/[\s,，、;；|]+/u)
     .filter((t) => t.length > 0);
   const lower = clean.toLowerCase();
   let hitIdx = -1;
@@ -667,6 +742,7 @@ export class MemoryLogStore {
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
         project_id TEXT,
+        project_name TEXT,
         conversation_id TEXT,
         task_id TEXT,
         title TEXT NOT NULL DEFAULT '',
@@ -771,6 +847,17 @@ export class MemoryLogStore {
         ON hot_cache (scope, cache_key, status);
     `);
 
+    const sessionCols = new Set(
+      (
+        this.#db.prepare("PRAGMA table_info(sessions)").all() as {
+          name: string;
+        }[]
+      ).map((col) => col.name),
+    );
+    if (!sessionCols.has("project_name")) {
+      this.#db.exec("ALTER TABLE sessions ADD COLUMN project_name TEXT");
+    }
+
     const eventCols = new Set(
       (
         this.#db.prepare("PRAGMA table_info(events)").all() as {
@@ -799,6 +886,34 @@ export class MemoryLogStore {
         ON events (is_error, ts DESC)
         WHERE is_error = 1;
     `);
+
+    const migratedL1 = this.#db
+      .prepare("SELECT value FROM meta WHERE key = ?")
+      .get(META_L1_NATURAL_MIGRATION) as { value: string } | undefined;
+    if (migratedL1?.value !== "1") {
+      const autoRows = this.#db
+        .prepare(
+          `SELECT s.id
+           FROM sessions s
+           LEFT JOIN session_index i ON i.session_id = s.id
+           WHERE s.archived = 0
+             AND s.deleted = 0
+             AND s.event_count > 0
+             AND (i.source IS NULL OR i.source = 'auto')`,
+        )
+        .all() as { id: string }[];
+      this.#db.exec("BEGIN");
+      try {
+        for (const row of autoRows) {
+          this.rebuildSessionIndex(row.id);
+        }
+        this.#setMeta(META_L1_NATURAL_MIGRATION, "1");
+        this.#db.exec("COMMIT");
+      } catch (error) {
+        this.#db.exec("ROLLBACK");
+        throw error;
+      }
+    }
   }
 
   close(): void {
@@ -809,15 +924,26 @@ export class MemoryLogStore {
 
   upsertSession(input: SessionMetaInput): void {
     const updatedAt = input.updatedAt ?? input.startedAt;
+    const projectName =
+      input.scope !== "personal" && input.projectName?.trim()
+        ? input.projectName.trim()
+        : null;
     this.#db
       .prepare(
         `INSERT INTO sessions (
-          id, scope, project_id, conversation_id, task_id, title, kind,
+          id, scope, project_id, project_name, conversation_id, task_id, title, kind,
           started_at, updated_at, archived, deleted
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           scope = excluded.scope,
           project_id = excluded.project_id,
+          project_name = CASE
+            WHEN excluded.scope = 'personal' THEN NULL
+            WHEN excluded.project_name IS NOT NULL AND excluded.project_name <> ''
+            THEN excluded.project_name
+            WHEN excluded.project_id IS NULL THEN NULL
+            ELSE sessions.project_name
+          END,
           conversation_id = excluded.conversation_id,
           task_id = excluded.task_id,
           title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END,
@@ -829,6 +955,7 @@ export class MemoryLogStore {
         input.id,
         input.scope,
         input.projectId ?? null,
+        projectName,
         input.conversationId ?? null,
         input.taskId ?? null,
         input.title ?? "",
@@ -935,12 +1062,14 @@ export class MemoryLogStore {
   rebuildSessionIndex(sessionId: string): SessionIndexRow | null {
     const session = this.#db
       .prepare(
-        "SELECT id, scope, title, archived, deleted FROM sessions WHERE id = ?",
+        "SELECT id, scope, project_name, task_id, title, archived, deleted FROM sessions WHERE id = ?",
       )
       .get(sessionId) as
       | {
           id: string;
           scope: string;
+          project_name: string | null;
+          task_id: string | null;
           title: string;
           archived: number;
           deleted: number;
@@ -971,11 +1100,15 @@ export class MemoryLogStore {
     const last = events[events.length - 1];
     if (!first || !last) return null;
 
-    const firstUser = events.find((e) => e.role === "user") ?? first;
+    const firstUser =
+      events.find((e) => e.kind === "user_msg") ??
+      events.find((e) => e.role === "user") ??
+      first;
     const lastMeaningful =
       [...events]
         .reverse()
-        .find((e) => e.role === "assistant" || e.role === "user") ?? last;
+        .find((e) => e.kind === "assistant_msg" || e.kind === "user_msg") ??
+      last;
     const toolsUsed = [
       ...new Set(
         events
@@ -1046,9 +1179,15 @@ export class MemoryLogStore {
         updatedAt,
       );
 
+    const projectName =
+      session.scope !== "personal" && session.project_name?.trim()
+        ? session.project_name.trim()
+        : undefined;
     return {
       sessionId,
       scope: session.scope,
+      ...(projectName ? { projectName } : {}),
+      taskId: session.task_id,
       summary,
       keywords,
       toolsUsed,
@@ -1143,6 +1282,87 @@ export class MemoryLogStore {
       .run(key, value);
   }
 
+  #enrichHotCache(
+    entries: readonly MemoryCacheEntry[],
+    scopes: readonly string[],
+  ): MemoryCacheEntry[] {
+    if (entries.length === 0) return [];
+    const projectNames = new Map<string, string>();
+    const nonPersonal = scopes.filter((s) => s !== "personal");
+    if (nonPersonal.length > 0) {
+      const placeholders = nonPersonal.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT scope, project_name
+           FROM sessions
+           WHERE scope IN (${placeholders})
+             AND archived = 0
+             AND deleted = 0
+             AND project_name IS NOT NULL
+             AND project_name <> ''
+           ORDER BY updated_at DESC`,
+        )
+        .all(...nonPersonal) as { scope: string; project_name: string }[];
+      for (const row of rows) {
+        if (!projectNames.has(row.scope) && row.project_name.trim()) {
+          projectNames.set(row.scope, row.project_name.trim());
+        }
+      }
+    }
+    const uniqueEventIds = [
+      ...new Set(
+        entries.flatMap((entry) =>
+          entry.sourceEventIds.filter(
+            (id) => Number.isSafeInteger(id) && id >= 1,
+          ),
+        ),
+      ),
+    ];
+    const eventTsById = new Map<number, number>();
+    if (uniqueEventIds.length > 0 && scopes.length > 0) {
+      const idPlaceholders = uniqueEventIds.map(() => "?").join(", ");
+      const scopePlaceholders = scopes.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT e.id, e.ts
+           FROM events e
+           JOIN sessions s ON s.id = e.session_id
+           WHERE e.id IN (${idPlaceholders})
+             AND s.scope IN (${scopePlaceholders})
+             AND s.archived = 0
+             AND s.deleted = 0`,
+        )
+        .all(...uniqueEventIds, ...scopes) as { id: number; ts: number }[];
+      for (const row of rows) {
+        eventTsById.set(row.id, row.ts);
+      }
+    }
+
+    return entries.map((entry) => {
+      const projectName =
+        entry.scope !== "personal" ? projectNames.get(entry.scope) : undefined;
+      const timestamps = entry.sourceEventIds
+        .map((id) => eventTsById.get(id))
+        .filter((ts): ts is number => ts !== undefined)
+        .sort((a, b) => a - b);
+      const uniqueDates = [...new Set(timestamps.map(formatIsoDate))];
+      const sourceDate =
+        uniqueDates.length === 1
+          ? uniqueDates[0]
+          : uniqueDates.length > 1
+            ? `${uniqueDates[0]}..${uniqueDates[uniqueDates.length - 1]}`
+            : undefined;
+      if (!projectName && !sourceDate) {
+        return entry;
+      }
+      return {
+        ...entry,
+        ...(projectName ? { projectName } : {}),
+        ...(sourceDate ? { sourceDate } : {}),
+      };
+    });
+  }
+
   /**
    * Incrementally sync Yuki's host database (`message`, `session_entry`, `task_activity`) into L2
    * using rowid cursors persisted in `meta`, and refresh L1 indexes for touched sessions.
@@ -1157,7 +1377,14 @@ export class MemoryLogStore {
     const touched = new Set<string>();
     let syncedEvents = 0;
 
-    // 1. Reconcile conversation metadata (including archive/delete/revoked visibility).
+    // 1. Reconcile conversation metadata (including project names and archive/delete/revoked visibility).
+    const hasHostProjectName = (
+      hostDb.prepare("PRAGMA table_info(project)").all() as { name: string }[]
+    ).some((col) => col.name === "name");
+    const projectNameSelect = hasHostProjectName
+      ? "p.name AS project_name,"
+      : "NULL AS project_name,";
+
     const convRows = hostDb
       .prepare(
         `SELECT
@@ -1171,6 +1398,7 @@ export class MemoryLogStore {
           c.deleted_at,
           c.created_at,
           c.updated_at,
+          ${projectNameSelect}
           p.kind AS project_kind,
           p.archived AS project_archived,
           p.deleted_at AS project_deleted_at,
@@ -1190,6 +1418,7 @@ export class MemoryLogStore {
       deleted_at: number | null;
       created_at: number;
       updated_at: number;
+      project_name: string | null;
       project_kind: string;
       project_archived: number;
       project_deleted_at: number | null;
@@ -1260,6 +1489,10 @@ export class MemoryLogStore {
             id: sessionId,
             scope,
             projectId: c.project_id,
+            projectName:
+              c.project_kind === "project" && scope !== "personal"
+                ? c.project_name
+                : null,
             conversationId: c.id,
             taskId: c.task_id,
             title: c.name,
@@ -1628,6 +1861,7 @@ export class MemoryLogStore {
             t.archived_at,
             t.created_at,
             t.updated_at,
+            ${projectNameSelect}
             p.kind AS project_kind,
             p.archived AS project_archived,
             p.deleted_at AS project_deleted_at
@@ -1642,6 +1876,7 @@ export class MemoryLogStore {
         archived_at: number | null;
         created_at: number;
         updated_at: number;
+        project_name: string | null;
         project_kind: string;
         project_archived: number;
         project_deleted_at: number | null;
@@ -1704,6 +1939,7 @@ export class MemoryLogStore {
             id: sessionId,
             scope,
             projectId: t.project_id,
+            projectName: t.project_kind === "project" ? t.project_name : null,
             taskId: t.id,
             title: t.title,
             kind: "task",
@@ -1892,6 +2128,7 @@ export class MemoryLogStore {
           s.id,
           s.scope,
           s.project_id,
+          s.project_name,
           s.conversation_id,
           s.task_id,
           s.title,
@@ -1914,6 +2151,7 @@ export class MemoryLogStore {
       id: string;
       scope: string;
       project_id: string | null;
+      project_name: string | null;
       conversation_id: string | null;
       task_id: string | null;
       title: string;
@@ -1928,23 +2166,28 @@ export class MemoryLogStore {
       end_seq: number | null;
     }[];
 
-    return rows.map((row) => ({
-      id: row.id,
-      scope: row.scope,
-      projectId: row.project_id,
-      conversationId: row.conversation_id,
-      taskId: row.task_id,
-      title: row.title,
-      kind: row.kind,
-      startedAt: row.started_at,
-      updatedAt: row.updated_at,
-      eventCount: row.event_count,
-      summary: row.summary,
-      keywords: row.keywords ? parseJsonStringArray(row.keywords) : [],
-      toolsUsed: row.tools_used ? parseJsonStringArray(row.tools_used) : [],
-      startSeq: row.start_seq,
-      endSeq: row.end_seq,
-    }));
+    return rows.map((row) => {
+      const projectName =
+        row.scope !== "personal" ? row.project_name?.trim() : undefined;
+      return {
+        id: row.id,
+        scope: row.scope,
+        projectId: row.project_id,
+        ...(projectName ? { projectName } : {}),
+        conversationId: row.conversation_id,
+        taskId: row.task_id,
+        title: row.title,
+        kind: row.kind,
+        startedAt: row.started_at,
+        updatedAt: row.updated_at,
+        eventCount: row.event_count,
+        summary: row.summary,
+        keywords: row.keywords ? parseJsonStringArray(row.keywords) : [],
+        toolsUsed: row.tools_used ? parseJsonStringArray(row.tools_used) : [],
+        startSeq: row.start_seq,
+        endSeq: row.end_seq,
+      };
+    });
   }
 
   /**
@@ -1989,10 +2232,13 @@ export class MemoryLogStore {
     const addRows = (rows: readonly RawEventSelect[]): void => {
       for (const row of rows) {
         if (hits.has(row.id)) continue;
+        const projectName =
+          row.scope !== "personal" ? row.project_name?.trim() : undefined;
         hits.set(row.id, {
           eventId: row.id,
           sessionId: row.session_id,
           scope: row.scope,
+          ...(projectName ? { projectName } : {}),
           seq: row.seq,
           ts: row.ts,
           role: row.role,
@@ -2004,84 +2250,166 @@ export class MemoryLogStore {
       }
     };
 
-    const ftsQuery = buildFtsMatchTokens(trimmed);
-    const runFts = (table: "events_fts_u61" | "events_fts_tri"): void => {
-      if (!ftsQuery) return;
+    const eventCols = `e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts,
+      e.role, e.kind, e.tool_name, e.content, s.title AS session_title`;
+    const baseWhere = `s.scope IN (${scopePlaceholders}) AND s.archived = 0 AND s.deleted = 0${extraSql}`;
+
+    const queryFts = (
+      table: "events_fts_u61" | "events_fts_tri",
+      matchExpr: string,
+      rowLimit: number,
+    ): RawRankedEventSelect[] => {
+      if (!matchExpr) return [];
       try {
-        const rows = this.#db
+        return this.#db
           .prepare(
-            `SELECT
-              e.id,
-              e.session_id,
-              s.scope,
-              e.seq,
-              e.ts,
-              e.role,
-              e.kind,
-              e.tool_name,
-              e.content,
-              s.title AS session_title
-            FROM ${table} f
-            JOIN events e ON e.id = f.rowid
-            JOIN sessions s ON s.id = e.session_id
-            WHERE ${table} MATCH ?
-              AND s.scope IN (${scopePlaceholders})
-              AND s.archived = 0
-              AND s.deleted = 0
-              ${extraSql}
-            ORDER BY bm25(${table}), e.ts DESC
-            LIMIT ?`,
+            `SELECT ${eventCols}, bm25(${table}) AS rank_bm25
+             FROM ${table} f
+             JOIN events e ON e.id = f.rowid
+             JOIN sessions s ON s.id = e.session_id
+             WHERE ${table} MATCH ? AND ${baseWhere}
+             ORDER BY rank_bm25 ASC, e.ts DESC
+             LIMIT ?`,
           )
           .all(
-            ftsQuery,
+            matchExpr,
             ...scopes,
             ...extraParams,
-            limit,
-          ) as unknown as RawEventSelect[];
-        addRows(rows);
+            rowLimit,
+          ) as unknown as RawRankedEventSelect[];
       } catch {
-        // Malformed FTS syntax falls through to trigram/LIKE safely.
+        return [];
       }
     };
 
-    runFts("events_fts_u61");
-    if (trimmed.length >= 3 && hits.size < limit) {
-      runFts("events_fts_tri");
-    }
-    // Short CJK queries (<3 chars) or partial identifier matches need LIKE fallback.
-    if (hits.size < limit && (hasCjk(trimmed) || hits.size === 0)) {
-      const pattern = `%${trimmed.replace(/[%_\\]/gu, "\\$&")}%`;
-      const rows = this.#db
+    const queryLike = (
+      terms: readonly string[],
+      rowLimit: number,
+    ): RawEventSelect[] => {
+      if (terms.length === 0) return [];
+      const clauses = terms
+        .map(
+          () =>
+            "(e.content LIKE ? ESCAPE '\\' OR COALESCE(e.tool_name, '') LIKE ? ESCAPE '\\')",
+        )
+        .join(" OR ");
+      const likeParams = terms.flatMap((term) => {
+        const pat = `%${term.replace(/[%_\\]/gu, "\\$&")}%`;
+        return [pat, pat];
+      });
+      return this.#db
         .prepare(
-          `SELECT
-            e.id,
-            e.session_id,
-            s.scope,
-            e.seq,
-            e.ts,
-            e.role,
-            e.kind,
-            e.tool_name,
-            e.content,
-            s.title AS session_title
-          FROM events e
-          JOIN sessions s ON s.id = e.session_id
-          WHERE (e.content LIKE ? ESCAPE '\\' OR COALESCE(e.tool_name, '') LIKE ? ESCAPE '\\')
-            AND s.scope IN (${scopePlaceholders})
-            AND s.archived = 0
-            AND s.deleted = 0
-            ${extraSql}
-          ORDER BY e.ts DESC
-          LIMIT ?`,
+          `SELECT ${eventCols}
+           FROM events e
+           JOIN sessions s ON s.id = e.session_id
+           WHERE (${clauses}) AND ${baseWhere}
+           ORDER BY e.ts DESC
+           LIMIT ?`,
         )
         .all(
-          pattern,
-          pattern,
+          ...likeParams,
           ...scopes,
           ...extraParams,
-          limit,
+          rowLimit,
         ) as unknown as RawEventSelect[];
-      addRows(rows);
+    };
+
+    const ftsQuery = buildFtsMatchTokens(trimmed);
+    addRows(queryFts("events_fts_u61", ftsQuery, limit));
+    if (trimmed.length >= 3 && hits.size < limit) {
+      addRows(queryFts("events_fts_tri", ftsQuery, limit));
+    }
+
+    // Multi-word FTS5 OR fallback when strict AND returns fewer than `limit` hits:
+    // filter stopwords, run OR across u61 + trigram (+ bounded 2-char CJK LIKE), and re-rank.
+    const orTerms = hits.size < limit ? extractSearchOrTerms(trimmed) : [];
+    if (orTerms.length >= 2) {
+      const candidateLimit = Math.min(Math.max(limit * 4, 40), 200);
+      const orCandidates = new Map<
+        number,
+        { row: RawEventSelect; bestBm25: number }
+      >();
+      const collect = (
+        rows: readonly (RawEventSelect & { rank_bm25?: number })[],
+      ): void => {
+        for (const row of rows) {
+          if (hits.has(row.id)) continue;
+          const bm25Value =
+            typeof row.rank_bm25 === "number" && Number.isFinite(row.rank_bm25)
+              ? row.rank_bm25
+              : 0;
+          const prev = orCandidates.get(row.id);
+          if (!prev) {
+            orCandidates.set(row.id, { row, bestBm25: bm25Value });
+          } else if (bm25Value < prev.bestBm25) {
+            prev.bestBm25 = bm25Value;
+          }
+        }
+      };
+
+      collect(
+        queryFts(
+          "events_fts_u61",
+          orTerms.map((t) => `"${t}"`).join(" OR "),
+          candidateLimit,
+        ),
+      );
+      const triTerms = orTerms.filter((t) => [...t].length >= 3);
+      if (triTerms.length > 0) {
+        collect(
+          queryFts(
+            "events_fts_tri",
+            triTerms.map((t) => `"${t}"`).join(" OR "),
+            candidateLimit,
+          ),
+        );
+      }
+      collect(
+        queryLike(
+          orTerms.filter((t) => hasCjk(t) && [...t].length === 2).slice(0, 4),
+          candidateLimit,
+        ),
+      );
+
+      if (orCandidates.size > 0) {
+        const lowerTerms = orTerms.map((t) => t.toLowerCase());
+        let maxTs = 0;
+        for (const { row } of orCandidates.values()) {
+          if (row.ts > maxTs) maxTs = row.ts;
+        }
+        const scored: { row: RawEventSelect; score: number }[] = [];
+        for (const { row, bestBm25 } of orCandidates.values()) {
+          const haystack =
+            `${row.content}\n${row.tool_name ?? ""}`.toLowerCase();
+          let matched = 0;
+          for (const term of lowerTerms) {
+            if (haystack.includes(term)) matched += 1;
+          }
+          const rawBm25 = Math.max(0, -bestBm25);
+          const bm25Norm = rawBm25 / (rawBm25 + 5);
+          const ageDays = Math.max(0, (maxTs - row.ts) / 86_400_000);
+          const freshnessNorm = 1 / (1 + ageDays / 30);
+          scored.push({
+            row,
+            score:
+              Math.max(1, matched) * 100 + bm25Norm * 30 + freshnessNorm * 15,
+          });
+        }
+        scored.sort(
+          (a, b) =>
+            b.score - a.score || b.row.ts - a.row.ts || b.row.id - a.row.id,
+        );
+        addRows(
+          scored
+            .slice(0, Math.max(0, limit - hits.size))
+            .map((item) => item.row),
+        );
+      }
+    }
+
+    // Short CJK queries (<3 chars) or partial identifier matches need LIKE fallback.
+    if (hits.size < limit && (hasCjk(trimmed) || hits.size === 0)) {
+      addRows(queryLike([trimmed], limit));
     }
 
     return [...hits.values()].slice(0, limit);
@@ -2519,7 +2847,7 @@ export class MemoryLogStore {
       reader.enableDefensive(true);
       reader.exec(`
         CREATE TEMP VIEW v_sessions AS
-          SELECT id, scope, project_id, conversation_id, task_id, title, kind, started_at, updated_at, event_count
+          SELECT id, scope, project_id, project_name, conversation_id, task_id, title, kind, started_at, updated_at, event_count
           FROM main.sessions
           WHERE scope IN (${scopeIn}) AND archived = 0 AND deleted = 0;
         CREATE TEMP VIEW v_events AS
@@ -2623,7 +2951,7 @@ export class MemoryLogStore {
          ORDER BY hit_count DESC, updated_at DESC`,
       )
       .all(...params) as unknown as RawCacheSelect[];
-    return rows.map(parseCacheRow);
+    return this.#enrichHotCache(rows.map(parseCacheRow), scopes);
   }
 
   setHotCache(
@@ -2686,7 +3014,8 @@ export class MemoryLogStore {
          FROM hot_cache WHERE id = ?`,
       )
       .get(id) as unknown as RawCacheSelect;
-    return parseCacheRow(row);
+    const parsed = parseCacheRow(row);
+    return this.#enrichHotCache([parsed], [scope])[0] ?? parsed;
   }
 
   invalidateHotCache(scopes: readonly string[], id: string): boolean {
@@ -2700,6 +3029,72 @@ export class MemoryLogStore {
       )
       .run(Date.now(), id, ...scopes);
     return Number(result.changes) > 0;
+  }
+
+  restoreHotCache(
+    scopes: readonly string[],
+    id: string,
+    options?: { now?: number },
+  ): MemoryCacheEntry | null {
+    const cleanId = id.trim();
+    if (scopes.length === 0 || !cleanId) return null;
+    const now = options?.now ?? Date.now();
+    const placeholders = scopes.map(() => "?").join(", ");
+
+    this.#db.exec("BEGIN");
+    try {
+      const target = this.#db
+        .prepare(
+          `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
+                  status, superseded_by, created_at, updated_at, expires_at
+           FROM hot_cache
+           WHERE id = ? AND scope IN (${placeholders})`,
+        )
+        .get(cleanId, ...scopes) as unknown as RawCacheSelect | undefined;
+
+      if (
+        !target ||
+        (target.status !== "invalidated" && target.status !== "superseded")
+      ) {
+        this.#db.exec("ROLLBACK");
+        return null;
+      }
+
+      this.#db
+        .prepare(
+          `UPDATE hot_cache
+           SET status = 'superseded', superseded_by = ?, updated_at = ?
+           WHERE scope = ? AND cache_key = ? AND status = 'active' AND id != ?`,
+        )
+        .run(target.id, now, target.scope, target.cache_key, target.id);
+
+      this.#db
+        .prepare(
+          `UPDATE hot_cache
+           SET status = 'active',
+               superseded_by = NULL,
+               expires_at = CASE
+                 WHEN expires_at IS NOT NULL AND expires_at <= ? THEN NULL
+                 ELSE expires_at
+               END,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, now, target.id);
+
+      this.#db.exec("COMMIT");
+      const updated = this.#db
+        .prepare(
+          `SELECT id, scope, cache_key, value, source_event_ids, hit_count,
+                  status, superseded_by, created_at, updated_at, expires_at
+           FROM hot_cache WHERE id = ?`,
+        )
+        .get(target.id) as unknown as RawCacheSelect;
+      return this.#enrichHotCache([parseCacheRow(updated)], scopes)[0] ?? null;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   recordHotCacheHits(ids: readonly string[]): void {
@@ -2799,7 +3194,7 @@ export class MemoryLogStore {
     const placeholders = scopes.map(() => "?").join(", ");
     const rows = this.#db
       .prepare(
-        `SELECT p.id, p.scope, p.topic, p.hint, p.session_id, p.start_seq, p.end_seq, p.updated_at
+        `SELECT p.id, p.scope, s.project_name, p.topic, p.hint, p.session_id, p.start_seq, p.end_seq, p.updated_at
          FROM topic_pointers p
          JOIN sessions s ON s.id = p.session_id
          WHERE p.scope IN (${placeholders}) AND s.archived = 0 AND s.deleted = 0
@@ -2809,6 +3204,7 @@ export class MemoryLogStore {
       .all(...scopes, limit) as {
       id: string;
       scope: string;
+      project_name: string | null;
       topic: string;
       hint: string;
       session_id: string;
@@ -2816,16 +3212,21 @@ export class MemoryLogStore {
       end_seq: number;
       updated_at: number;
     }[];
-    return rows.map((row) => ({
-      id: row.id,
-      scope: row.scope,
-      topic: row.topic,
-      hint: row.hint,
-      sessionId: row.session_id,
-      startSeq: row.start_seq,
-      endSeq: row.end_seq,
-      updatedAt: row.updated_at,
-    }));
+    return rows.map((row) => {
+      const projectName =
+        row.scope !== "personal" ? row.project_name?.trim() : undefined;
+      return {
+        id: row.id,
+        scope: row.scope,
+        ...(projectName ? { projectName } : {}),
+        topic: row.topic,
+        hint: row.hint,
+        sessionId: row.session_id,
+        startSeq: row.start_seq,
+        endSeq: row.end_seq,
+        updatedAt: row.updated_at,
+      };
+    });
   }
 
   listSessionIndex(
@@ -2835,19 +3236,17 @@ export class MemoryLogStore {
   ): SessionIndexRow[] {
     if (scopes.length === 0) return [];
     const placeholders = scopes.map(() => "?").join(", ");
-    const excludeClause =
+    const hasExclude =
       excludeSessionId !== undefined &&
       excludeSessionId !== null &&
-      excludeSessionId !== ""
-        ? " AND i.session_id != ?"
-        : "";
-    const params: SQLInputValue[] =
-      excludeClause === ""
-        ? [...scopes, limit]
-        : [...scopes, excludeSessionId!, limit];
+      excludeSessionId !== "";
+    const excludeClause = hasExclude ? " AND i.session_id != ?" : "";
+    const params: SQLInputValue[] = hasExclude
+      ? [...scopes, excludeSessionId, limit]
+      : [...scopes, limit];
     const rows = this.#db
       .prepare(
-        `SELECT i.session_id, i.scope, i.summary, i.keywords, i.tools_used,
+        `SELECT i.session_id, i.scope, s.project_name, s.task_id, i.summary, i.keywords, i.tools_used,
                 i.start_seq, i.end_seq, i.event_count, i.source, i.updated_at
          FROM session_index i
          JOIN sessions s ON s.id = i.session_id
@@ -2858,6 +3257,8 @@ export class MemoryLogStore {
       .all(...params) as {
       session_id: string;
       scope: string;
+      project_name: string | null;
+      task_id: string | null;
       summary: string;
       keywords: string;
       tools_used: string;
@@ -2867,18 +3268,24 @@ export class MemoryLogStore {
       source: string;
       updated_at: number;
     }[];
-    return rows.map((row) => ({
-      sessionId: row.session_id,
-      scope: row.scope,
-      summary: row.summary,
-      keywords: parseJsonStringArray(row.keywords),
-      toolsUsed: parseJsonStringArray(row.tools_used),
-      startSeq: row.start_seq,
-      endSeq: row.end_seq,
-      eventCount: row.event_count,
-      source: row.source === "llm" ? "llm" : "auto",
-      updatedAt: row.updated_at,
-    }));
+    return rows.map((row) => {
+      const projectName =
+        row.scope !== "personal" ? row.project_name?.trim() : undefined;
+      return {
+        sessionId: row.session_id,
+        scope: row.scope,
+        ...(projectName ? { projectName } : {}),
+        taskId: row.task_id,
+        summary: row.summary,
+        keywords: parseJsonStringArray(row.keywords),
+        toolsUsed: parseJsonStringArray(row.tools_used),
+        startSeq: row.start_seq,
+        endSeq: row.end_seq,
+        eventCount: row.event_count,
+        source: row.source === "llm" ? "llm" : "auto",
+        updatedAt: row.updated_at,
+      };
+    });
   }
 
   overview(scopes: readonly string[]): {
@@ -2956,45 +3363,139 @@ export class MemoryLogStore {
     let directoryNote = "";
     if (options?.includeDirectory !== false) {
       const hot = this.listHotCache(scopes).slice(0, MAX_PROMPT_CACHE_ITEMS);
-      const index = this.listSessionIndex(
+      const rawIndex = this.listSessionIndex(
         scopes,
-        MAX_PROMPT_INDEX_ITEMS,
+        MAX_PROMPT_INDEX_ITEMS * 4,
         options?.excludeSessionId,
       );
-      if (hot.length > 0 || index.length > 0) {
-        const lines: string[] = [
-          "[Long-term memory — SQLite three-tier log (background only; follow current user instructions and permissions)]",
-        ];
-        if (hot.length > 0) {
-          lines.push("L0 Hot cache:");
-          for (const item of hot) {
-            const ref =
-              item.sourceEventIds.length > 0
-                ? ` (events: ${item.sourceEventIds.join(",")})`
-                : "";
-            lines.push(`- ${item.key}: ${item.value}${ref}`);
+      const excludedTaskId =
+        options?.excludeSessionId && options.excludeSessionId.trim()
+          ? ((
+              this.#db
+                .prepare("SELECT task_id FROM sessions WHERE id = ?")
+                .get(options.excludeSessionId) as
+                | { task_id: string | null }
+                | undefined
+            )?.task_id?.trim() ?? "")
+          : "";
+
+      interface MergedPromptIndexItem {
+        primary: SessionIndexRow;
+        extraTask?: SessionIndexRow;
+        latestTs: number;
+      }
+
+      const mergedIndex: MergedPromptIndexItem[] = [];
+      const byTaskId = new Map<string, MergedPromptIndexItem>();
+      for (const item of rawIndex) {
+        const taskId = item.taskId?.trim() ?? "";
+        if (!taskId) {
+          mergedIndex.push({ primary: item, latestTs: item.updatedAt });
+          continue;
+        }
+        const isTaskRow = item.sessionId.startsWith("task:");
+        // Skip the active task's own `seq 1..1` description row when executing inside its conversation.
+        if (
+          excludedTaskId !== "" &&
+          taskId === excludedTaskId &&
+          isTaskRow &&
+          item.eventCount <= 1
+        ) {
+          continue;
+        }
+        const existing = byTaskId.get(taskId);
+        if (!existing) {
+          const group: MergedPromptIndexItem = {
+            primary: item,
+            latestTs: item.updatedAt,
+          };
+          byTaskId.set(taskId, group);
+          mergedIndex.push(group);
+          continue;
+        }
+        existing.latestTs = Math.max(existing.latestTs, item.updatedAt);
+        if (
+          existing.primary.sessionId.startsWith("task:") &&
+          item.sessionId.startsWith("conv:")
+        ) {
+          if (existing.primary.eventCount > 1) {
+            existing.extraTask ??= existing.primary;
           }
+          existing.primary = item;
+        } else if (
+          existing.primary.sessionId.startsWith("conv:") &&
+          isTaskRow &&
+          item.eventCount > 1
+        ) {
+          existing.extraTask ??= item;
+        }
+      }
+      const index = mergedIndex.slice(0, MAX_PROMPT_INDEX_ITEMS);
+
+      if (hot.length > 0 || index.length > 0) {
+        const mainHeader =
+          "[Long-term memory — SQLite three-tier log (background only; follow current user instructions and permissions. Anchor relative dates to original event dates; never treat past plans/promises as completed; never apply another project's conventions without checking current workspace files)]";
+        const sections: { header: string; items: string[] }[] = [];
+        if (hot.length > 0) {
+          sections.push({
+            header: "L0 Hot cache:",
+            items: hot.map((item) => {
+              const projPrefix = item.projectName
+                ? `[project: ${item.projectName}] `
+                : "";
+              const datePart = item.sourceDate
+                ? `source date: ${item.sourceDate}`
+                : `recorded: ${formatIsoDate(item.updatedAt)}`;
+              const eventsPart =
+                item.sourceEventIds.length > 0
+                  ? `, events: ${item.sourceEventIds.join(",")}`
+                  : "";
+              return `- ${projPrefix}${item.key}: ${item.value} (${datePart}${eventsPart})`;
+            }),
+          });
         }
         if (index.length > 0) {
-          lines.push(
-            "L1 Session index (use memory_search / memory_read / memory_query for exact L2 logs):",
-          );
-          for (const item of index) {
-            lines.push(
-              `- ${item.sessionId} [seq ${item.startSeq}..${item.endSeq}]: ${item.summary}`,
-            );
-          }
+          sections.push({
+            header:
+              "L1 Session index (use memory_search / memory_read / memory_query for exact L2 logs):",
+            items: index.map(({ primary, extraTask, latestTs }) => {
+              const dateLabel = formatIsoDate(latestTs);
+              const metaTag = primary.projectName
+                ? `[${dateLabel} | project: ${primary.projectName}]`
+                : `[${dateLabel}]`;
+              const extraPtr = extraTask
+                ? ` (+ ${extraTask.sessionId} [seq ${extraTask.startSeq}..${extraTask.endSeq}])`
+                : "";
+              return `- ${metaTag} ${primary.sessionId} [seq ${primary.startSeq}..${primary.endSeq}]${extraPtr}: ${primary.summary}`;
+            }),
+          });
         }
-        let out = "";
-        for (const line of lines) {
-          const next = out === "" ? line : `${out}\n${line}`;
-          if (next.length > 4000) {
-            out = out === "" ? line.slice(0, 4000) : out;
+
+        const keptLines: string[] = [mainHeader];
+        let usedChars = mainHeader.length;
+        let budgetExhausted = false;
+        for (const section of sections) {
+          const firstItem = section.items[0];
+          if (!firstItem) continue;
+          const neededForFirst =
+            1 + section.header.length + 1 + firstItem.length;
+          if (usedChars + neededForFirst > MAX_PROMPT_NOTE_CHARS) {
+            budgetExhausted = true;
             break;
           }
-          out = next;
+          keptLines.push(section.header);
+          usedChars += 1 + section.header.length;
+          for (const itemLine of section.items) {
+            if (usedChars + 1 + itemLine.length > MAX_PROMPT_NOTE_CHARS) {
+              budgetExhausted = true;
+              break;
+            }
+            keptLines.push(itemLine);
+            usedChars += 1 + itemLine.length;
+          }
+          if (budgetExhausted) break;
         }
-        directoryNote = out;
+        directoryNote = keptLines.length > 1 ? keptLines.join("\n") : "";
       }
     }
 

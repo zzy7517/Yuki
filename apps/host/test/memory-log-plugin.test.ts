@@ -15,6 +15,7 @@ import {
   extractPrecheckTerms,
   hasRecallCue,
   MEMORY_LOG_PLUGIN_ID,
+  MEMORY_LOG_TOOL_INSTRUCTIONS,
   MemoryLogPlugin,
   MemoryLogStore,
 } from "../src/plugins/memory-log";
@@ -3365,6 +3366,502 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       rmSync(dirA, { recursive: true, force: true });
       rmSync(dirB, { recursive: true, force: true });
       rmSync(dirC, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("purifies L1 summaries, migrates project_name, deduplicates task_id & truncates whole lines, links L0 source event dates, and falls back to FTS5 OR re-ranking", () => {
+    const dir = tempDir("yuki-mem-419-store-");
+    const dbPath = join(dir, "memory-log.db");
+
+    // 1. Seed a legacy pre-#419 SQLite schema without `sessions.project_name` and with polluted `auto` L1 summary
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT, conversation_id TEXT, task_id TEXT,
+        title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'chat', started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, event_count INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL, ts INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, tool_name TEXT,
+        content TEXT NOT NULL, source_table TEXT, source_id TEXT, redacted INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (session_id, seq)
+      );
+      CREATE TABLE session_index (
+        session_id TEXT PRIMARY KEY REFERENCES sessions (id) ON DELETE CASCADE, scope TEXT NOT NULL,
+        summary TEXT NOT NULL, keywords TEXT NOT NULL DEFAULT '[]', tools_used TEXT NOT NULL DEFAULT '[]',
+        start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL, event_count INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'auto', updated_at INTEGER NOT NULL
+      );
+      INSERT INTO sessions (id, scope, project_id, conversation_id, title, kind, started_at, updated_at, event_count) VALUES
+        ('conv:legacy', 'project-setsuna', 'setsuna', 'legacy', 'Legacy session', 'chat', 1764547200000, 1764547202000, 2),
+        ('conv:legacy-llm', 'project-setsuna', 'setsuna', 'legacy-llm', 'Refined session', 'chat', 1764547200000, 1764547201000, 1);
+      INSERT INTO events (session_id, seq, ts, role, kind, tool_name, content) VALUES
+        ('conv:legacy', 1, 1764547201000, 'assistant', 'assistant_msg', NULL, '历史会话的自然语言结论'),
+        ('conv:legacy', 2, 1764547202000, 'assistant', 'tool_call', 'finish_task', 'finish_task({"status":"in_review"})'),
+        ('conv:legacy-llm', 1, 1764547201000, 'user', 'user_msg', NULL, 'raw llm msg');
+      INSERT INTO session_index (session_id, scope, summary, start_seq, end_seq, event_count, source, updated_at) VALUES
+        ('conv:legacy', 'project-setsuna', 'Legacy session | Latest: finish_task({"status":"in_review"})', 1, 2, 2, 'auto', 1764547202000),
+        ('conv:legacy-llm', 'project-setsuna', 'Curated LLM summary stays intact', 1, 1, 1, 'llm', 1764547201000);
+    `);
+    legacyDb.close();
+
+    const store = new MemoryLogStore(dbPath);
+    const baseTs = Date.UTC(2026, 11, 20, 9, 0, 0);
+    const addSession = (
+      id: string,
+      extra: Partial<Parameters<typeof store.upsertSession>[0]> = {},
+    ) =>
+      store.upsertSession({
+        id,
+        scope: "project-setsuna",
+        projectId: "setsuna",
+        projectName: "Setsuna",
+        startedAt: baseTs,
+        ...extra,
+      });
+    const addEvent = (
+      input: Parameters<typeof store.appendEvent>[0],
+    ): number => {
+      const id = store.appendEvent(input);
+      assert.isNotNull(id);
+      return id;
+    };
+    const say = (
+      sessionId: string,
+      ts: number,
+      content: string,
+      role: "user" | "assistant" = "assistant",
+    ): number =>
+      addEvent({
+        sessionId,
+        ts,
+        role,
+        kind: role === "user" ? "user_msg" : "assistant_msg",
+        content,
+      });
+
+    try {
+      const migratedIndex = store.listSessionIndex(["project-setsuna"], 10);
+      const migratedAuto = migratedIndex.find(
+        (r) => r.sessionId === "conv:legacy",
+      );
+      const migratedLlm = migratedIndex.find(
+        (r) => r.sessionId === "conv:legacy-llm",
+      );
+      expect(migratedAuto?.summary).toContain("历史会话的自然语言结论");
+      expect(migratedAuto?.summary).not.toContain("finish_task({");
+      expect(migratedLlm?.summary).toBe("Curated LLM summary stays intact");
+      expect(migratedLlm?.source).toBe("llm");
+
+      addSession("conv:legacy", {
+        conversationId: "legacy",
+        title: "Legacy session",
+        startedAt: Date.UTC(2026, 10, 5, 10, 0, 0),
+      });
+      const legacyEv = say(
+        "conv:legacy",
+        Date.UTC(2026, 10, 5, 10, 5, 0),
+        "统一用 pnpm lint:client 校验设计值",
+        "user",
+      );
+      expect(
+        store.queryReadOnly(
+          ["project-setsuna"],
+          "SELECT id, project_name FROM v_sessions WHERE id = 'conv:legacy'",
+        ).rows,
+      ).toEqual([{ id: "conv:legacy", project_name: "Setsuna" }]);
+
+      // 2. L1 natural-language purification + non-natural fallback
+      addSession("conv:tool-tail", {
+        conversationId: "tool-tail",
+        title: "#416 修复渲染 Bug",
+      });
+      say(
+        "conv:tool-tail",
+        baseTs + 1000,
+        "请排查并修复 render_ui 不渲染的问题",
+        "user",
+      );
+      say("conv:tool-tail", baseTs + 2000, "已定位根因并完成修复提交。");
+      addEvent({
+        sessionId: "conv:tool-tail",
+        ts: baseTs + 3000,
+        role: "assistant",
+        kind: "tool_call",
+        toolName: "call_mcp_tool",
+        content:
+          'call_mcp_tool({"Arguments":{"status":"in_review","summary":"json payload"}})',
+      });
+      addEvent({
+        sessionId: "conv:tool-tail",
+        ts: baseTs + 4000,
+        role: "tool",
+        kind: "tool_result",
+        toolName: "call_mcp_tool",
+        content: '{"ok":true}',
+      });
+      const purified = store.rebuildSessionIndex("conv:tool-tail");
+      assert.isNotNull(purified);
+      expect(purified.projectName).toBe("Setsuna");
+      expect(purified.summary).toContain("Latest: 已定位根因并完成修复提交。");
+      expect(purified.summary).not.toContain("call_mcp_tool({");
+
+      addSession("task:only-activity", {
+        taskId: "only-activity",
+        title: "Nightly check",
+        kind: "task",
+      });
+      addEvent({
+        sessionId: "task:only-activity",
+        ts: baseTs + 100,
+        role: "user",
+        kind: "task_activity",
+        content: "[Task Nightly check]\nRun health probe",
+      });
+      addEvent({
+        sessionId: "task:only-activity",
+        ts: baseTs + 200,
+        role: "system",
+        kind: "task_activity",
+        content: "[run_completed] Probe passed cleanly",
+      });
+      expect(
+        store.rebuildSessionIndex("task:only-activity")?.summary,
+      ).toContain("Latest: [run_completed] Probe passed cleanly");
+
+      // 3. L0 source_event_ids -> events.ts date join + cross-scope timestamp isolation
+      addSession("conv:secret-proj", {
+        scope: "project-secret",
+        projectId: "secret",
+        projectName: "SecretRepo",
+        startedAt: Date.UTC(2025, 0, 2, 0, 0, 0),
+      });
+      const secretEv = say(
+        "conv:secret-proj",
+        Date.UTC(2025, 0, 2, 0, 0, 0),
+        "secret event on 2025-01-02",
+        "user",
+      );
+      store.setHotCache("project-setsuna", {
+        key: "design_lint",
+        value: "Always run pnpm lint:client",
+        sourceEventIds: [legacyEv, secretEv],
+        now: Date.UTC(2026, 11, 25, 12, 0, 0),
+      });
+      const overview = store.overview(["project-setsuna"]);
+      expect(overview.hotCache[0]?.projectName).toBe("Setsuna");
+      expect(overview.hotCache[0]?.sourceDate).toBe("2026-11-05");
+
+      // 4. formatPromptNote task_id deduplication, readable date + projectName, and whole-line budget
+      const dec25 = Date.UTC(2026, 11, 25, 8, 0, 0);
+      for (let i = 1; i <= 8; i += 1) {
+        const taskId = `dedup-t${i}`;
+        const ts = dec25 + i * 10_000;
+        addSession(`conv:exec-${i}`, {
+          conversationId: `exec-${i}`,
+          taskId,
+          title: `Task #${100 + i} execution`,
+          kind: "task",
+          startedAt: ts,
+        });
+        say(`conv:exec-${i}`, ts + 1000, `Execute task ${i}`, "user");
+        say(`conv:exec-${i}`, ts + 2000, `Completed task ${i} cleanly`);
+        store.rebuildSessionIndex(`conv:exec-${i}`);
+
+        addSession(`task:${taskId}`, {
+          taskId,
+          title: `Task #${100 + i} execution`,
+          kind: "task",
+          startedAt: ts,
+        });
+        addEvent({
+          sessionId: `task:${taskId}`,
+          ts: ts + 2500,
+          role: "user",
+          kind: "task_activity",
+          content: `[Task #${100 + i}]\nTask brief ${i}`,
+        });
+        if (i === 8) {
+          addEvent({
+            sessionId: `task:${taskId}`,
+            ts: ts + 3000,
+            role: "user",
+            kind: "task_activity",
+            content: "[comment] Extra review note on task 8",
+          });
+        }
+        store.rebuildSessionIndex(`task:${taskId}`);
+      }
+
+      const promptNote = store.formatPromptNote([
+        "personal",
+        "project-setsuna",
+      ]);
+      expect(promptNote).toContain("Anchor relative dates");
+      expect(promptNote).toContain(
+        "never apply another project's conventions without checking current workspace files",
+      );
+      expect(promptNote).toContain(
+        "- [project: Setsuna] design_lint: Always run pnpm lint:client (source date: 2026-11-05",
+      );
+      for (let i = 1; i <= 8; i += 1) {
+        expect(promptNote).toContain(
+          `[2026-12-25 | project: Setsuna] conv:exec-${i} [seq 1..2]`,
+        );
+      }
+      expect(promptNote).not.toContain("task:dedup-t1 [seq 1..1]");
+      expect(promptNote).toContain("(+ task:dedup-t8 [seq 1..2])");
+
+      const insideTask1Note = store.formatPromptNote(["project-setsuna"], {
+        excludeSessionId: "conv:exec-1",
+      });
+      expect(insideTask1Note).not.toContain("conv:exec-1");
+      expect(insideTask1Note).not.toContain("task:dedup-t1");
+      const insideTask8Note = store.formatPromptNote(["project-setsuna"], {
+        excludeSessionId: "conv:exec-8",
+      });
+      expect(insideTask8Note).not.toContain("conv:exec-8");
+      expect(insideTask8Note).toContain("task:dedup-t8 [seq 1..2]");
+
+      for (let i = 1; i <= 10; i += 1) {
+        store.setHotCache("project-setsuna", {
+          key: `bulky_key_${i}`,
+          value: `${"segment_".repeat(45)}LINE_TAIL_OK_${i}`,
+          now: dec25 + i,
+        });
+      }
+      const budgetedNote = store.formatPromptNote(["project-setsuna"]);
+      expect(budgetedNote.length).toBeLessThanOrEqual(4000);
+      const noteLines = budgetedNote.split("\n");
+      for (const line of noteLines) {
+        if (line.startsWith("- [project: Setsuna] bulky_key_")) {
+          expect(line).toMatch(/LINE_TAIL_OK_\d+ \(recorded: 2026-12-25\)$/u);
+        }
+      }
+      expect(noteLines.at(-1)).not.toBe(
+        "L1 Session index (use memory_search / memory_read / memory_query for exact L2 logs):",
+      );
+
+      // 5. Pure FTS5 multi-word OR fallback (stopword filtering + coverage + BM25 + recency + CJK)
+      addSession("conv:fts-or", {
+        conversationId: "fts-or",
+        title: "FTS OR ranking",
+        startedAt: dec25,
+      });
+      const evOneTerm = say(
+        "conv:fts-or",
+        dec25 - 60 * 86_400_000,
+        "zephyr module initialized cleanly",
+      );
+      const evTwoTermsOld = say(
+        "conv:fts-or",
+        dec25 - 45 * 86_400_000,
+        "zephyr queue hit throttle limit under load",
+      );
+      const evTwoTermsNew = say(
+        "conv:fts-or",
+        dec25 - 86_400_000,
+        "zephyr retry loop tuned throttle window",
+      );
+      const searchIds = (q: string) =>
+        store
+          .search(["project-setsuna"], q, {
+            sessionId: "conv:fts-or",
+            limit: 5,
+          })
+          .map((h) => h.eventId);
+
+      const orHits = store.search(
+        ["project-setsuna"],
+        "how to inspect zephyr throttle nonexistent_token_xyz",
+        { sessionId: "conv:fts-or", limit: 5 },
+      );
+      expect(orHits.map((h) => h.eventId)).toEqual([
+        evTwoTermsNew,
+        evTwoTermsOld,
+        evOneTerm,
+      ]);
+      expect(orHits[0]?.projectName).toBe("Setsuna");
+
+      const evExact = say(
+        "conv:fts-or",
+        dec25 - 90 * 86_400_000,
+        "inspect zephyr throttle nonexistent_token_xyz full match",
+      );
+      expect(
+        searchIds("inspect zephyr throttle nonexistent_token_xyz"),
+      ).toEqual([evExact, evTwoTermsNew, evTwoTermsOld, evOneTerm]);
+
+      const evCjkOne = say(
+        "conv:fts-or",
+        dec25 - 10_000,
+        "记录一次连接池泄漏的现象",
+        "user",
+      );
+      const evCjkTwo = say(
+        "conv:fts-or",
+        dec25 - 5000,
+        "连接池泄漏的压测脚本已经整理好",
+      );
+      expect(searchIds("帮我查一下 连接池泄漏 压测脚本 火焰图快照")).toEqual([
+        evCjkTwo,
+        evCjkOne,
+      ]);
+
+      const evShortCjkOne = say(
+        "conv:fts-or",
+        dec25 - 4000,
+        "仅讨论面板布局",
+        "user",
+      );
+      const evShortCjkTwo = say(
+        "conv:fts-or",
+        dec25 - 2000,
+        "已完成检索熔断与热缓存恢复逻辑",
+      );
+      expect(searchIds("面板 熔断 恢复")).toEqual([
+        evShortCjkTwo,
+        evShortCjkOne,
+      ]);
+      expect(
+        searchIds("排查zephyr 的 throttle 与 nonexistent_token_xyz").slice(
+          0,
+          2,
+        ),
+      ).toEqual([evExact, evTwoTermsNew]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("restores invalidated and superseded L0 hot cache entries within authorized scope while preserving unique active key", async () => {
+    const runtime = runtimeOf("claude", (turn) => turn.say("ok"));
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    const dirA = tempDir("yuki-restore-a-");
+    const dirB = tempDir("yuki-restore-b-");
+    const call = <K extends keyof ConversationResults>(
+      action: K,
+      args: Record<string, unknown>,
+    ) => world.call<ConversationResults[K]>("conversations", action, args);
+    try {
+      expect(MEMORY_LOG_TOOL_INSTRUCTIONS).toContain("Time anchor rule:");
+      expect(MEMORY_LOG_TOOL_INSTRUCTIONS).toContain("Cross-project rule:");
+      expect(world.ops()).toContain("conversations.restoreMemoryCache");
+
+      const { agent, conversation: home } = await world.freeChat(
+        "Ada",
+        "claude",
+      );
+      await call("setGlobalLeader", { conversationId: home.id });
+      await call("setMemory", { logIndexEnabled: true });
+
+      const { project: projA } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirA },
+      );
+      const { project: projB } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirB },
+      );
+      const chatA = (await world.workerChat(projA.id, agent.id)).id;
+      const chatB = (await world.workerChat(projB.id, agent.id)).id;
+
+      const sent = await world.send({
+        conversationId: chatA,
+        text: "Project A unique marker orion_pipeline_77",
+      });
+      await world.settled(chatA, sent.replies[0]!.id, "done");
+
+      const leaderHits = await call("searchMemory", {
+        conversationId: home.id,
+        query: "orion_pipeline_77",
+      });
+      expect(leaderHits.hits[0]?.projectName).toBe(projA.name);
+      await world.call("projects", "update", {
+        projectId: projA.id,
+        name: "AlphaRenamed",
+      });
+      const renamedHits = await call("searchMemory", {
+        conversationId: home.id,
+        query: "orion_pipeline_77",
+      });
+      expect(renamedHits.hits[0]?.projectName).toBe("AlphaRenamed");
+
+      const { entry: v1 } = await call("setMemoryCache", {
+        conversationId: chatA,
+        key: "merge_policy",
+        value: "Use squash merge",
+        sourceEventIds: [leaderHits.hits[0]!.eventId],
+      });
+      const { entry: v2 } = await call("setMemoryCache", {
+        conversationId: chatA,
+        key: "merge_policy",
+        value: "Use rebase merge",
+      });
+      const { entry: v3 } = await call("setMemoryCache", {
+        conversationId: chatA,
+        key: "test_cmd",
+        value: "pnpm test:client --release",
+      });
+      await call("invalidateMemoryCache", { conversationId: chatA, id: v3.id });
+
+      expect(
+        await call("restoreMemoryCache", { conversationId: chatB, id: v1.id }),
+      ).toEqual({ restored: false, entry: null });
+      expect(
+        await call("restoreMemoryCache", { conversationId: chatA, id: v2.id }),
+      ).toEqual({ restored: false, entry: null });
+
+      const restoredV1 = await call("restoreMemoryCache", {
+        conversationId: chatA,
+        id: v1.id,
+      });
+      expect(restoredV1.restored).toBe(true);
+      expect(restoredV1.entry).toMatchObject({
+        id: v1.id,
+        status: "active",
+        supersededBy: null,
+        projectName: "AlphaRenamed",
+      });
+
+      const restoredV3 = await call("restoreMemoryCache", {
+        conversationId: chatA,
+        id: v3.id,
+      });
+      expect(restoredV3.restored).toBe(true);
+      expect(restoredV3.entry?.status).toBe("active");
+
+      const { entries } = await call("listMemoryCache", {
+        conversationId: chatA,
+        includeInactive: true,
+      });
+      expect(
+        entries
+          .filter((e) => e.key === "merge_policy" && e.status === "active")
+          .map((e) => e.id),
+      ).toEqual([v1.id]);
+      expect(entries.find((e) => e.id === v2.id)).toMatchObject({
+        status: "superseded",
+        supersededBy: v1.id,
+      });
+      expect(entries.find((e) => e.id === v3.id)?.status).toBe("active");
+
+      const outsider = await world.freeChat("Bob", "claude");
+      await expect(
+        call("restoreMemoryCache", {
+          conversationId: outsider.conversation.id,
+          id: v1.id,
+        }),
+      ).rejects.toThrow(/Leader or project chat/iu);
+    } finally {
+      await world.stop();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
     }
   }, 30_000);
 });

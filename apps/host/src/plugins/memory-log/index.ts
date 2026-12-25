@@ -275,6 +275,12 @@ export class MemoryLogPlugin implements HostPlugin {
     );
   }
 
+  restoreCache(scopes: readonly string[], id: string): MemoryCacheEntry | null {
+    return this.#withReadableStore((store) =>
+      store.restoreHotCache(scopes, id),
+    );
+  }
+
   listSessions(scopes: readonly string[], limit = 30): SessionSummaryRow[] {
     if (this.#active) {
       this.sync();
