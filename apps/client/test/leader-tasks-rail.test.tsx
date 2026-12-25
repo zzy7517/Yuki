@@ -494,11 +494,18 @@ test("handles cross-project delivery, decision and independent reports without l
     ),
   ).toBe(true);
   expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+  const longOption = app.layout(
+    "label:全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
+  );
+  expect(longOption?.height).toBeGreaterThan(
+    app.layout("label:增量更新")?.height ?? 0,
+  );
   await app.press("label:增量更新");
-  await app.press("label:发送回复");
+  await app.type("label:你的回答", "先灰度");
+  await app.press("label:发送回答");
   expect(
     app.shows(
-      'text:inbox.answer:{"id":"decision","response":{"kind":"selection","selections":["增量更新"]}}',
+      'text:inbox.answer:{"id":"decision","response":{"kind":"selection","selections":["增量更新"],"comment":"先灰度"}}',
     ),
   ).toBe(true);
   await app.press("label:拒绝私聊");
@@ -534,8 +541,8 @@ test("accepts the current submission, answers in words, and only allows an unexp
       'text:inbox.review:{"taskId":"other","id":"rev","decision":"accept"}',
     ),
   ).toBe(true);
-  await app.type("label:填写回复", "先灰度");
-  await app.press("label:发送回复");
+  await app.type("label:你的回答", "先灰度");
+  await app.press("label:发送回答");
   expect(
     app.shows(
       'text:inbox.answer:{"id":"decision","response":{"kind":"freeform","text":"先灰度"}}',
@@ -546,14 +553,14 @@ test("accepts the current submission, answers in words, and only allows an unexp
 test("drops repeated sends while pending and keeps the decision and text after failure", async () => {
   const app = await openNeeds("retry=1");
   await app.waitFor("id:needs-you");
-  await app.type("label:填写回复", "先灰度");
-  await app.press("label:发送回复");
-  await expect(app.press("label:发送回复")).rejects.toThrow("is disabled");
+  await app.type("label:你的回答", "先灰度");
+  await app.press("label:发送回答");
+  await expect(app.press("label:发送回答")).rejects.toThrow("is disabled");
   expect(app.shows("text:attempts:1")).toBe(true);
   await app.press("label:Fail reply");
   await app.waitFor("text:本次回复未送达。");
   expect(app.shows("label:待我处理 >> text:3")).toBe(true);
-  await app.press("label:发送回复");
+  await app.press("label:发送回答");
   expect(app.shows("text:attempts:2")).toBe(true);
   expect(
     app.shows(
@@ -585,15 +592,15 @@ test("keeps the native request id and option reason, and resolves a separate tas
 test("reconnects without replaying a reply or keeping a resolved pairing and cancelled task", async () => {
   const app = await openNeeds("reconnect=1");
   await app.waitFor("id:needs-you");
-  await app.type("label:填写回复", "先灰度");
+  await app.type("label:你的回答", "先灰度");
   await app.press("label:Disconnect");
-  await expect(app.press("label:发送回复")).rejects.toThrow("is disabled");
+  await expect(app.press("label:发送回答")).rejects.toThrow("is disabled");
   await expect(app.press("label:允许私聊")).rejects.toThrow("is disabled");
   await app.press("label:Reconnect after remote changes");
   expect(app.shows("label:待我处理 >> text:1")).toBe(true);
   expect(app.shows("label:验收通过")).toBe(true);
   expect(app.shows("label:允许私聊")).toBe(false);
-  expect(app.shows("label:发送回复")).toBe(false);
+  expect(app.shows("label:发送回答")).toBe(false);
   expect(app.shows("label:标为已读")).toBe(false);
   expect(app.shows("text:attempts:0")).toBe(true);
 });

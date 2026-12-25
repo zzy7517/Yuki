@@ -47,10 +47,9 @@ import { follow, relativeTime, useHost } from "../../services/host";
 import { inboxSecondLine } from "../../services/inbox/detail";
 import { selectOpenRows } from "../../services/inbox/order";
 import {
-  openInboxMessage,
-  inboxTaskIds,
+  openInboxRow,
+  inboxTaskId,
   inboxOpenUnread,
-  openFromInbox,
   parseSnoozeTime,
   snoozeUntil,
 } from "../../services/inbox-trail";
@@ -218,18 +217,8 @@ export function Pending(props: {
   }
   function openRow(item: InboxItemView) {
     if (item.unread) void mark([item.id], false);
-    if (openInboxMessage(item, props.onConversation)) {
-      return;
-    }
-    // A task row, including a question, opens the existing task page. The
-    // question card lives at the top of that page. A question with no task
-    // still answers in place.
-    if (item.taskId) {
-      openFromInbox(inboxTaskIds(rows()), item.taskId, (id) =>
-        props.onTask?.(id),
-      );
-      return;
-    }
+    if (openInboxRow(item, rows(), props.onTask, props.onConversation)) return;
+    // A question without a task still answers in place.
     if (item.kind === "question" && item.messageId)
       chosenId.set(item.messageId);
   }
@@ -360,9 +349,8 @@ export function Pending(props: {
           <Each of={rows()} key={(item) => item.id}>
             {(item, index) => {
               const current = () =>
-                !item().report &&
                 (props.taskId ?? "") !== "" &&
-                item().taskId === props.taskId;
+                inboxTaskId(item()) === props.taskId;
               return (
                 <View
                   role="button"
@@ -389,8 +377,7 @@ export function Pending(props: {
                     borderColor: c().border,
                     backgroundColor: current()
                       ? c().selected
-                      : !item().report &&
-                          item().taskId &&
+                      : inboxTaskId(item()) &&
                           justCompleted(item().taskId ?? "")
                         ? c().greenFill // design-value: momentary completion flash before inbox row leaves
                         : undefined,
@@ -549,7 +536,7 @@ export function Pending(props: {
             onSnooze={(choice) => void snooze([item().id], snoozeUntil(choice))}
             onCustom={() => customFor.set(item().id)}
             onTogglePin={
-              !item().report && item().taskId && host.can("tasks.update")
+              inboxTaskId(item()) && host.can("tasks.update")
                 ? () =>
                     void host.action(() =>
                       host.call("tasks", "update", {

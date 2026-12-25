@@ -144,7 +144,7 @@ export function ConversationPanel(props: {
           conversationId: props.id,
           inboxItems: host.list<InboxItemView>("inbox", "items"),
           pendingInteractions: host.pending(),
-          separateQuestions: byItem(),
+          progressOnly: byItem(),
         })
       : undefined,
   );
@@ -224,7 +224,7 @@ export function ConversationPanel(props: {
   const asks = () =>
     props.captain ? [] : features.pending() ? questions() : [];
   /** What waits for the user here, as the status line counts it and the bottom lists it. */
-  const waiting = () => asks().length + proposals().length;
+  const waiting = () => (byItem() ? 0 : asks().length + proposals().length);
   return <PanelTabs />;
 
   function PanelTabs() {
@@ -325,8 +325,8 @@ export function ConversationPanel(props: {
             {(parts) => (
               <LeaderStatusStrip
                 runningTasks={parts().running.length}
-                attentionTasks={byItem() ? 0 : parts().attention.length}
-                waitingChat={byItem() ? 0 : waiting()}
+                attentionTasks={parts().attention.length}
+                waitingChat={waiting()}
                 members={props.members}
               />
             )}
@@ -372,7 +372,6 @@ export function ConversationPanel(props: {
                     <LeaderTasks
                       layout={props.layout}
                       partitions={parts()}
-                      byItem={byItem()}
                       onTask={props.onTask}
                     />
                   )}
@@ -463,7 +462,7 @@ export function ConversationPanel(props: {
             </SmoothScroll>
           </If>
           {/* At most half the panel, so the middle keeps its room however much waits. */}
-          <If when={!byItem() && waiting() > 0}>
+          <If when={waiting() > 0}>
             <View
               testID="panel-waiting"
               style={{

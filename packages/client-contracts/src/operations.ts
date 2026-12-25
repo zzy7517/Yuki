@@ -894,10 +894,16 @@ export interface PlaceArgs {
 /* ------------------------------------------------------------------ channels */
 
 /** What a channel call reads: one platform's way into a chat. */
+export interface PairRequest {
+  channelId: string;
+  code: string;
+  senderId: string;
+}
+
 export interface ChannelArgs {
   pair: { channelId: string };
-  rejectPair: { channelId: string; code: string; senderId: string };
-  confirmPair: { channelId: string; code: string; senderId: string };
+  rejectPair: PairRequest;
+  confirmPair: PairRequest;
   add: {
     platform: string;
     name: string;

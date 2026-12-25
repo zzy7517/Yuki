@@ -2,14 +2,23 @@
  * The `channels` target: the list of chat-platform accounts, and what a client can do with one.
  * Reading them is the service (`service.ts`), not an action.
  */
+import type { PairRequest } from "@yuki/client-contracts";
 import type { Engine } from "../conversations/engine";
 import type { ConversationRecord, MessageRecord } from "../conversations/store";
 import type { Store } from "../store";
 import type { Wire } from "../pipe/wire-service";
-import { op, publish } from "../wire";
+import { type Args, op, publish } from "../wire";
 import type { OutboundFile } from "./outbound";
 import { ChannelService } from "./service";
 import { ChannelsStore } from "./store";
+
+function pairRequest(args: Args<PairRequest>): PairRequest {
+  return {
+    channelId: args.string("channelId"),
+    code: args.string("code"),
+    senderId: args.string("senderId"),
+  };
+}
 
 export function registerChannels(deps: {
   store: Store;
@@ -61,18 +70,10 @@ export function registerChannels(deps: {
       channel: channels.pair(args.string("channelId")),
     })),
     op(deps.wire, "channels", "confirmPair", (args) => ({
-      channel: channels.confirmPair(
-        args.string("channelId"),
-        args.string("code"),
-        args.string("senderId"),
-      ),
+      channel: channels.resolvePair(pairRequest(args), "allow"),
     })),
     op(deps.wire, "channels", "rejectPair", (args) => ({
-      channel: channels.rejectPair(
-        args.string("channelId"),
-        args.string("code"),
-        args.string("senderId"),
-      ),
+      channel: channels.resolvePair(pairRequest(args), "deny"),
     })),
     op(deps.wire, "channels", "add", (args) => ({
       channel: channels.add({

@@ -103,7 +103,10 @@ export function Choice(props: {
       <Label
         variant="caption"
         tone={tone()}
-        style={{ opacity: waiting() ? 0 : 1 }}
+        style={{
+          opacity: waiting() ? 0 : 1,
+          flexShrink: props.showHint ? 1 : 0,
+        }}
       >
         {props.showHint && props.hint
           ? `${props.label} · ${props.hint}`

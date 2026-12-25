@@ -98,7 +98,8 @@ export function AskCard(props: {
         requestId: props.ask.requestId,
         answer: given,
       });
-      if (!result.answered) throw new Error(uiText("needsChanged"));
+      if (props.inline && !result.answered)
+        throw new Error(uiText("needsChanged"));
     });
   }
   function choose(question: ChatAskQuestion, label: string) {

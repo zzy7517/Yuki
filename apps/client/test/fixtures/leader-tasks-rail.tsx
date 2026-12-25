@@ -504,7 +504,10 @@ function Fixture() {
             replyId: null,
             prompt: "本次更新采用哪种索引策略？",
             context: "推荐增量更新，避免中断搜索服务。",
-            options: ["增量更新", "全量重建"],
+            options: [
+              "增量更新",
+              "全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
+            ],
             multi: false,
             status: "pending",
             answer: null,
@@ -627,22 +630,7 @@ function Fixture() {
         pendingInteractions.set([]);
       if (method === "confirmDraft" || method === "discardDraft")
         inboxItems.update((rows) => rows.filter((i) => i.kind !== "draft"));
-      if (method === "review") {
-        reviews.shift();
-        tasks.update((all) =>
-          all.map((t) =>
-            t.id === "other"
-              ? {
-                  ...t,
-                  status:
-                    "decision" in input && input.decision === "accept"
-                      ? "done"
-                      : "in_progress",
-                }
-              : t,
-          ),
-        );
-      }
+      if (method === "review") reviews.shift();
       if (method === "markRead")
         inboxItems.update((rows) =>
           rows.map((r) => (ids.includes(r.id) ? { ...r, unread: false } : r)),
@@ -749,6 +737,7 @@ function Fixture() {
               onCloseDrawer={noop}
             />
             <If when={needs && showControls}>
+              <Text>{`attempts:${attempts()}`}</Text>
               <If when={arrivals}>
                 <Button
                   label="Receive question"
@@ -766,7 +755,6 @@ function Fixture() {
                 />
               </If>
               <If when={query.get("reconnect") === "1"}>
-                <Text>{`attempts:${attempts()}`}</Text>
                 <Button
                   label="Disconnect"
                   onPress={() =>
@@ -788,7 +776,6 @@ function Fixture() {
                 />
               </If>
               <If when={retry}>
-                <Text>{`attempts:${attempts()}`}</Text>
                 <Text>{host.error()}</Text>
                 <Button label="Fail reply" onPress={() => release?.()} />
               </If>

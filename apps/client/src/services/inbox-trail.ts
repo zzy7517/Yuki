@@ -14,30 +14,32 @@ export const rowFocus = signal<{
   messageId: string;
 } | null>(null);
 
-/** Rows backed by a specific message open that message from every Inbox entry point. */
-export function openInboxMessage(
+/** A report belongs to a task but opens its own message. It is never a second task row. */
+export function inboxTaskId(item: InboxItemView): string | null {
+  return item.report ? null : item.taskId;
+}
+
+/** The sidebar, Inbox page and notifications follow the same source. */
+export function openInboxRow(
   item: InboxItemView,
-  open?: (id: string) => void,
+  rows: readonly InboxItemView[],
+  onTask?: (id: string) => void,
+  onConversation?: (id: string) => void,
 ): boolean {
   const { kind, conversationId, messageId } = item;
   if (
-    !conversationId ||
-    (kind !== "draft" && kind !== "schedule" && !item.report)
+    conversationId &&
+    (kind === "draft" || kind === "schedule" || item.report)
   ) {
-    return false;
+    if (messageId) rowFocus.set({ conversationId, messageId });
+    onConversation?.(conversationId);
+    return true;
   }
-  if (messageId) {
-    rowFocus.set({ conversationId, messageId });
-  }
-  open?.(conversationId);
+  const taskId = inboxTaskId(item);
+  if (!taskId || !onTask) return false;
+  const ids = rows.map(inboxTaskId).filter((id): id is string => id !== null);
+  openFromInbox(ids, taskId, onTask);
   return true;
-}
-
-/** Only rows that open the task belong to previous/next task navigation. */
-export function inboxTaskIds(rows: readonly InboxItemView[]): string[] {
-  return rows.flatMap((item) =>
-    item.taskId && !item.report ? [item.taskId] : [],
-  );
 }
 
 const HOUR = 60 * 60 * 1000;

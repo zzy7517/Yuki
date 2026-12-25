@@ -1,9 +1,10 @@
-import type {
-  BoardTaskView,
-  ChannelView,
-  InboxReview,
-  InteractionView,
-  TaskDraftData,
+import {
+  draftStatus,
+  type BoardTaskView,
+  type ChannelView,
+  type InboxReview,
+  type InteractionView,
+  type PairRequest,
 } from "@yuki/client-contracts";
 import type { useHost } from "../../services/host";
 import { isOpenInboxRow } from "../../services/inbox/order";
@@ -20,29 +21,36 @@ interface Source {
 export type Need = Source &
   (
     | { kind: "decision"; question: InteractionView }
-    | { kind: "review"; review: InboxReview }
+    | ({ kind: "review" } & InboxReview)
     | { kind: "report"; body: string }
     | {
         kind: "draft";
-        draft: TaskDraftData;
+        title: string;
+        body: string;
+        backlog: boolean;
         executor: string;
         conversationId: string;
         messageId: string;
       }
     | {
         kind: "permission";
-        channelId: string;
-        code: string;
-        senderId: string;
+        request: PairRequest;
         agent: string;
       }
   );
 
+export interface Needs {
+  actions: Need[];
+  reports: Need[];
+  expiresAt: number;
+}
+
+function latest(a: Need, b: Need): number {
+  return b.at - a.at || a.id.localeCompare(b.id);
+}
+
 /** Project the current wire snapshot. Only source events have identities here. */
-export function needsYou(
-  host: ReturnType<typeof useHost>,
-  now: number,
-): Need[] {
+export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
   const projects = new Map(
     host
       .projects()
@@ -72,7 +80,9 @@ export function needsYou(
       .filter(Boolean)
       .join(" · "),
   });
-  const entries: Need[] = [];
+  const actions: Need[] = [];
+  const reports: Need[] = [];
+  let expiresAt = Infinity;
   for (const q of host.pending()) {
     const task = q.taskId ? tasks.get(q.taskId) : undefined;
     const chat = q.conversationId ? chats.get(q.conversationId) : undefined;
@@ -95,9 +105,9 @@ export function needsYou(
       question: q,
     } as const;
     if (task) {
-      entries.push({ ...decision, ...source(task) });
+      actions.push({ ...decision, ...source(task) });
     } else if (chat) {
-      entries.push({
+      actions.push({
         ...decision,
         origin: [projects.get(chat.projectId)?.name, chat.name].join(" · "),
         conversationId: chat.id,
@@ -109,12 +119,10 @@ export function needsYou(
     for (const review of host.list<InboxReview>("inbox", "reviews")) {
       const task = tasks.get(review.taskId);
       if (task?.status === "in_review") {
-        entries.push({
+        actions.push({
           kind: "review",
-          id: review.id,
-          at: review.at,
-          review,
           ...source(task),
+          ...review,
         });
       }
     }
@@ -132,7 +140,7 @@ export function needsYou(
     ) {
       const task = tasks.get(item.taskId);
       if (task) {
-        entries.push({
+        reports.push({
           kind: "report",
           id,
           at,
@@ -174,11 +182,13 @@ export function needsYou(
     ) {
       continue;
     }
-    entries.push({
+    actions.push({
       kind: "draft",
       id,
       at,
-      draft,
+      title: draft.title,
+      body: draft.description,
+      backlog: draftStatus(draft) === "backlog",
       executor: executor.name,
       origin: target.name,
       conversationId,
@@ -200,23 +210,22 @@ export function needsYou(
       ) {
         continue;
       }
-      entries.push({
+      expiresAt = Math.min(expiresAt, pair.expiresAt);
+      actions.push({
         kind: "permission",
         id: JSON.stringify([channel.id, pair.code, pair.senderId]),
         at: pair.expiresAt,
         origin: `${channel.platform} · ${channel.name}`,
-        channelId: channel.id,
-        code: pair.code,
-        senderId: pair.senderId,
+        request: {
+          channelId: channel.id,
+          code: pair.code,
+          senderId: pair.senderId,
+        },
         agent: agent.name,
       });
     }
   }
-  entries.sort(
-    (a, b) =>
-      Number(a.kind === "report") - Number(b.kind === "report") ||
-      b.at - a.at ||
-      a.id.localeCompare(b.id),
-  );
-  return entries;
+  actions.sort(latest);
+  reports.sort(latest);
+  return { actions, reports, expiresAt };
 }

@@ -11,12 +11,7 @@ import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { rowFocus } from "../../services/inbox-trail";
 import { NeedActions } from "./needs-you-item";
-import { needsYou, type Need } from "./needs-you-model";
-
-interface Needs {
-  actions: Need[];
-  reports: Need[];
-}
+import { needsYou, type Need, type Needs } from "./needs-you-model";
 
 interface Navigation {
   items: Needs;
@@ -34,26 +29,23 @@ export function useNeedsYou(enabled: () => boolean): () => Needs {
   const tick = signal(0);
   const entries = computed(() => {
     tick();
-    return enabled() ? needsYou(host, Date.now()) : [];
+    return enabled()
+      ? needsYou(host, Date.now())
+      : { actions: [], reports: [], expiresAt: Infinity };
   });
   // A sleeping device may miss the host's expiry frame. Never replay a response on reconnect.
   effect(() => {
-    const deadlines = entries()
-      .filter((e) => e.kind === "permission")
-      .map((e) => e.at);
-    if (deadlines.length === 0) {
+    const { expiresAt } = entries();
+    if (!Number.isFinite(expiresAt)) {
       return;
     }
     const timer = setTimeout(
       () => tick.update((n) => n + 1),
-      Math.max(1, Math.min(...deadlines) - Date.now()),
+      Math.max(1, expiresAt - Date.now()),
     );
     return (): void => clearTimeout(timer);
   });
-  return computed(() => ({
-    actions: entries().filter((e) => e.kind !== "report"),
-    reports: entries().filter((e) => e.kind === "report"),
-  }));
+  return entries;
 }
 
 export function NeedsYou(props: Navigation): JSX.Element {

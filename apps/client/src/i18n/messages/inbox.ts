@@ -10,8 +10,6 @@ export const inboxMessages = {
   needsApprove: ["Accept delivery", "验收通过"],
   needsFeedback: ["What needs changing?", "哪里需要修改？"],
   needsReturn: ["Send back", "打回修改"],
-  needsAnswer: ["Write a reply", "填写回复"],
-  needsReply: ["Send reply", "发送回复"],
   needsAllow: ["Allow access", "允许私聊"],
   needsDeny: ["Deny access", "拒绝私聊"],
   needsScope: [

@@ -88,6 +88,7 @@ export interface LeaderTaskPartitions {
   attention: ClassifiedLeaderTask[];
   running: ClassifiedLeaderTask[];
   queued: ClassifiedLeaderTask[];
+  includesOtherStates: boolean;
   history: ClassifiedLeaderTask[];
   archived: ClassifiedLeaderTask[];
 }
@@ -174,9 +175,8 @@ function hasCancelledDependency(task: BoardTaskView): boolean {
  */
 export function classifyLeaderTask(
   task: BoardTaskView,
-  questions: LeaderTaskQuestionIndex,
+  questions: LeaderTaskQuestionIndex | undefined,
   archived = false,
-  separateQuestions = false,
 ): ClassifiedLeaderTask {
   const base = archived ? { archived: true } : {};
   if (task.status === "done") {
@@ -185,12 +185,7 @@ export function classifyLeaderTask(
   if (task.status === "cancelled") {
     return { task, group: "history", kind: "cancelled", rank: 0, ...base };
   }
-  const executing =
-    task.status === "in_progress" && isExecutingRunStatus(task.runStatus);
-  if (
-    hasPendingQuestion(task, questions) &&
-    !(separateQuestions && executing)
-  ) {
+  if (questions && hasPendingQuestion(task, questions)) {
     return { task, group: "attention", kind: "question", rank: 0, ...base };
   }
   if (task.status === "in_review") {
@@ -211,7 +206,7 @@ export function classifyLeaderTask(
   if (task.status === "in_progress" && task.runStatus === "failed") {
     return { task, group: "attention", kind: "failed", rank: 3, ...base };
   }
-  if (executing) {
+  if (task.status === "in_progress" && isExecutingRunStatus(task.runStatus)) {
     return {
       task,
       group: "running",
@@ -274,13 +269,12 @@ export function partitionLeaderTasks(params: {
   conversationId: string;
   inboxItems: readonly InboxItemView[];
   pendingInteractions: readonly InteractionView[];
-  /** A running task can have a live question in the independent Needs You panel. */
-  separateQuestions?: boolean;
+  /** Needs You owns questions and actions. Keep the task’s actual run state here. */
+  progressOnly?: boolean;
 }): LeaderTaskPartitions {
-  const questions = buildQuestionIndex(
-    params.inboxItems,
-    params.pendingInteractions,
-  );
+  const questions = params.progressOnly
+    ? undefined
+    : buildQuestionIndex(params.inboxItems, params.pendingInteractions);
   const seen = new Set<string>();
   const attention: ClassifiedLeaderTask[] = [];
   const running: ClassifiedLeaderTask[] = [];
@@ -292,12 +286,7 @@ export function partitionLeaderTasks(params: {
       continue;
     }
     seen.add(task.id);
-    const entry = classifyLeaderTask(
-      task,
-      questions,
-      false,
-      params.separateQuestions,
-    );
+    const entry = classifyLeaderTask(task, questions);
     if (entry.group === "attention") attention.push(entry);
     else if (entry.group === "running") running.push(entry);
     else if (entry.group === "queued") queued.push(entry);
@@ -319,13 +308,15 @@ export function partitionLeaderTasks(params: {
   }
   archived.sort(compareHistoryEntries);
 
+  const includesOtherStates = Boolean(params.progressOnly && attention.length);
   const active = attention.length + running.length + queued.length;
   return {
     total: active + history.length,
     active,
-    attention,
+    attention: includesOtherStates ? [] : attention,
     running,
-    queued,
+    includesOtherStates,
+    queued: includesOtherStates ? [...attention, ...queued] : queued,
     history,
     archived,
   };

@@ -9,7 +9,7 @@ import { uiText } from "../i18n";
 import { playChime } from "./chime";
 import { useHost } from "./host";
 import { hostIdentity } from "./host-storage-key";
-import { openInboxMessage, inboxOpenUnread, inboxTrail } from "./inbox-trail";
+import { openInboxRow, inboxOpenUnread } from "./inbox-trail";
 import { NotificationPreferences } from "./notification-preferences";
 import { chatUnreadTotal, formatUnread } from "./unread";
 
@@ -91,13 +91,7 @@ export function Attention(props: {
           .list<InboxItemView>("inbox", "items")
           .find((row) => row.id === id.slice("inbox:".length));
         if (!item) return;
-        if (openInboxMessage(item, props.onOpenConversation)) {
-          return;
-        }
-        if (item.taskId) {
-          inboxTrail.set([item.taskId]);
-          props.onOpenTask(item.taskId);
-        }
+        openInboxRow(item, [item], props.onOpenTask, props.onOpenConversation);
       }),
     );
   } catch {

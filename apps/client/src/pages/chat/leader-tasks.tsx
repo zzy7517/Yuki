@@ -85,7 +85,6 @@ function GroupSection(props: {
 export function LeaderTasks(props: {
   layout?: Layout;
   partitions: LeaderTaskPartitions;
-  byItem: boolean;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
@@ -105,11 +104,6 @@ export function LeaderTasks(props: {
       ]),
   );
 
-  const queued = computed(() =>
-    props.byItem
-      ? [...partitions().attention, ...partitions().queued]
-      : partitions().queued,
-  );
   const hasLive = () => partitions().active > 0;
   const footerEntries = computed(() => [
     ...partitions().history,
@@ -161,7 +155,7 @@ export function LeaderTasks(props: {
             ),
         };
       case "review":
-        if (props.byItem) return undefined;
+        if (partitions().includesOtherStates) return undefined;
         return {
           label: uiText("leaderTaskActionReview"),
           danger: false,
@@ -169,7 +163,6 @@ export function LeaderTasks(props: {
           run: () => props.onTask(task.id),
         };
       case "question":
-        if (props.byItem) return undefined;
         return {
           label: uiText("leaderTaskActionReply"),
           danger: false,
@@ -218,7 +211,7 @@ export function LeaderTasks(props: {
           {uiText("noTasksInThisGroupYet")}
         </Label>
       </If>
-      <If when={!props.byItem && partitions().attention.length}>
+      <If when={partitions().attention.length}>
         <GroupSection
           id="attention"
           label={uiText("leaderTasksGroupAttention")}
@@ -237,17 +230,17 @@ export function LeaderTasks(props: {
           <Rows entries={partitions().running} group="running" />
         </GroupSection>
       </If>
-      <If when={queued().length}>
+      <If when={partitions().queued.length}>
         <GroupSection
           id="queued"
           label={uiText(
-            props.byItem && partitions().attention.length
+            partitions().includesOtherStates
               ? "needsProgress"
               : "leaderTasksGroupQueued",
           )}
-          count={queued().length}
+          count={partitions().queued.length}
         >
-          <Rows entries={queued()} group="queued" />
+          <Rows entries={partitions().queued} group="queued" />
         </GroupSection>
       </If>
       <If when={!hasLive() && hasFooter()}>

@@ -16,11 +16,7 @@ import { icon, radius, space, weight } from "../components/tokens";
 import { DisclosureMark } from "../ui/disclosure";
 import { uiText, useText } from "../i18n";
 import { TaskGlyph } from "../pages/tasks/status";
-import {
-  openInboxMessage,
-  inboxTaskIds,
-  openFromInbox,
-} from "../services/inbox-trail";
+import { openInboxRow, inboxTaskId } from "../services/inbox-trail";
 import { selectOpenRows } from "../services/inbox/order";
 import { inboxSectionFolded } from "../services/inbox/view";
 import { relativeTime, useHost } from "../services/host";
@@ -74,9 +70,7 @@ export function InboxSection(props: {
     if (expanded() || all.length <= previewCount) return all;
     const head = all.slice(0, previewCount);
     // The task being looked at stays in view when new rows push it past the count.
-    const current = all.find(
-      (item) => !item.report && item.taskId === props.taskId,
-    );
+    const current = all.find((item) => inboxTaskId(item) === props.taskId);
     if (current && !head.some((item) => item.id === current.id))
       return [...head.slice(0, previewCount - 1), current];
     return head;
@@ -90,12 +84,7 @@ export function InboxSection(props: {
       void host
         .call("inbox", "markRead", { ids: [item.id], unread: false })
         .catch(() => {});
-    if (openInboxMessage(item, props.onConversation)) {
-      return;
-    }
-    if (item.taskId) {
-      openFromInbox(inboxTaskIds(rows()), item.taskId, props.onOpenTask);
-    }
+    openInboxRow(item, rows(), props.onOpenTask, props.onConversation);
   }
 
   return (
@@ -200,9 +189,8 @@ export function InboxSection(props: {
                 <Each of={visible()} key={(item) => item.id}>
                   {(item) => {
                     const current = () =>
-                      !item().report &&
                       props.taskId !== "" &&
-                      item().taskId === props.taskId;
+                      inboxTaskId(item()) === props.taskId;
                     return (
                       <View
                         role="button"
