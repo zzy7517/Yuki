@@ -110,7 +110,15 @@ export const OPERATION_ACTIONS = {
     "kvList",
   ],
   attachments: ["readChunk"],
-  channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
+  channels: [
+    "pair",
+    "confirmPair",
+    "rejectPair",
+    "add",
+    "update",
+    "remove",
+    "setEnabled",
+  ],
   conversations: [
     "create",
     "openProjectChat",
@@ -158,6 +166,7 @@ export const OPERATION_ACTIONS = {
     "attachment",
   ],
   inbox: [
+    "review",
     "answer",
     "markRead",
     "archive",
@@ -701,6 +710,10 @@ export interface TaskArgs {
 
 /** What the `inbox` calls read. `ids` are `InteractionView.id`s. */
 export interface InboxArgs {
+  review: { taskId: string; id: string } & (
+    | { decision: "accept"; feedback?: never }
+    | { decision: "return"; feedback: string }
+  );
   answer: { id: string; response: InboxResponse };
   /** `unread` also takes back a row its session already read. */
   markRead: { ids: string[]; unread?: boolean };
@@ -881,9 +894,16 @@ export interface PlaceArgs {
 /* ------------------------------------------------------------------ channels */
 
 /** What a channel call reads: one platform's way into a chat. */
+export interface PairRequest {
+  channelId: string;
+  code: string;
+  senderId: string;
+}
+
 export interface ChannelArgs {
   pair: { channelId: string };
-  confirmPair: { channelId: string; code: string; senderId: string };
+  rejectPair: PairRequest;
+  confirmPair: PairRequest;
   add: {
     platform: string;
     name: string;

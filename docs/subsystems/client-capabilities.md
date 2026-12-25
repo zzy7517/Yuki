@@ -38,6 +38,8 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 请求期间禁用重复点击。切机、切项目、离开面板或重新检查后，旧回执不再跳转。任务列表推送即使先于创建回执到达也不作废请求。验证见[面板和工作区测试](../../apps/client/test/layerfs.test.tsx)。
 
+全局 Leader [待我处理](../task-reports.md#全局-leader-右栏的待我处理)以 `inbox.review` 识别按事项展示的主机，各类操作再按 [hello.ops 和来源状态](../../apps/client/src/pages/chat/needs-you-model.ts)过滤。私聊配对同时需要 `channels.confirmPair` 与 `channels.rejectPair`。
+
 主机声明 `taskWorkspace.sessionHistory` 时，顶栏双气泡才显示[跨任务的临时会话列表](../workspace/README.md#找回任务临时会话)。它与各任务自己的 `sessionList`、`sessionCreate` 分开判断。
 
 [定时任务页](../../apps/client/src/pages/schedules/schedules.tsx)和侧栏/手机「更多」里的入口由 `schedules` 目标与 `schedules.*` 操作名单控制，详见[定时任务](schedules.md)。主机未声明 `schedules.*` 时隐藏入口且不渲染该页；收件箱里 `kind: "schedule"` 的条目点击后直接打开其独立会话，验证见[定时任务客户端测试](../../apps/client/test/schedules.test.tsx)。

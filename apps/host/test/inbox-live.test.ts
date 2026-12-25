@@ -527,6 +527,10 @@ describe("inbox rows follow the task they open", () => {
       const draftRow = openItems(world).find((row) => row.kind === "draft")!;
       expect(questionRow.unread).toBe(true);
       expect(draftRow.unread).toBe(true);
+      expect(draftRow.draft?.title).toBe(draftRow.title);
+      expect(draftRow.draft?.description).toContain(
+        "Draft stays in inbox until confirmed.",
+      );
       expect(openUnread(world)).toBe(2);
 
       // Invalid answer (unoffered option) fails and MUST NOT clear the pending question.

@@ -1,5 +1,5 @@
 /*
- * The inbox: one row per task (a draft is a row of its own), kept on the host.
+ * The inbox: one folded row per task, plus independent drafts, reports and schedules, kept on the host.
  *
  * A person's own actions never open a row. Newly created tasks that start right away (`todo`) do
  * not open a row, and starting or resuming an executor run (or continuing after review, answering
@@ -14,6 +14,7 @@
  */
 import type {
   InboxItemKind,
+  InboxReview,
   InboxItemView,
   TaskCommentKind,
 } from "@yuki/client-contracts";
@@ -54,6 +55,7 @@ export interface InboxTaskFacts {
   title: string;
   status: string;
   archived: boolean;
+  plan?: boolean;
   conversationId: string | null;
   /** The task's current executor agent id, when it has one. */
   executorAgentId?: string | null | undefined;
@@ -283,6 +285,38 @@ function noteOf(
   return null;
 }
 
+/** A submission and the status change that made it reviewable are both part of its identity.
+ * Re-entering review or submitting again invalidates buttons on older devices. */
+function reviewOf(task: InboxTaskFacts): InboxReview | undefined {
+  if (task.archived || task.plan || task.status !== "in_review") return;
+  const moveIndex = task.activities.findLastIndex(
+    (a) => a.kind === "status" || a.kind === "created",
+  );
+  const move = task.activities[moveIndex];
+  if (!move) return;
+  let report: InboxActivity | undefined;
+  for (let i = task.activities.length - 1; i >= 0; i--) {
+    const entry = task.activities[i];
+    if (!entry) continue;
+    if (entry.commentKind === "report") {
+      report = entry;
+      break;
+    }
+    if (isExecutorRunStart(entry)) {
+      // A reply has queued more work but the run has yet to move the task to in_progress.
+      if (i > moveIndex) return;
+      break;
+    }
+    if (entry.kind === "status" && entry !== move) break;
+  }
+  return {
+    id: `review:${move.id}:${report?.id ?? ""}`,
+    taskId: task.id,
+    summary: report?.body?.trim() || task.title,
+    at: Math.max(move.at, report?.at ?? 0),
+  };
+}
+
 interface InboxRecord extends Row {
   id: string;
   task_id: string | null;
@@ -306,6 +340,7 @@ interface InboxRecord extends Row {
 
 const viewOf = (row: InboxRecord): InboxItemView => ({
   id: row.id,
+  ...(row.id.startsWith("report:") ? { report: true } : {}),
   taskId: row.task_id,
   kind: row.kind as InboxKind,
   unread: row.unread === 1,
@@ -463,8 +498,39 @@ export class TaskInbox {
     });
   }
 
+  /** A projection rebuilt by sync on startup and every board change, never a second status. */
+  readonly #reviews = new Map<string, InboxReview>();
+
+  review(taskId: string): InboxReview | undefined {
+    return this.#reviews.get(taskId);
+  }
+
+  reviews(): InboxReview[] {
+    return [...this.#reviews.values()];
+  }
+
+  forget(taskId: string): void {
+    this.#reviews.delete(taskId);
+    this.archive([taskId]);
+    this.#archiveReports(taskId);
+  }
+
+  #archiveReports(taskId: string): void {
+    const rows = this.#store.all<{ id: string }>(
+      "SELECT id FROM inbox_item WHERE id GLOB ? AND task_id = ? AND archived = 0",
+      `report:${taskId}:*`,
+      taskId,
+    );
+    this.archive(rows.map((row) => row.id));
+  }
+
   /** What a task's timeline means now. */
   sync(task: InboxTaskFacts, now = this.#now()): void {
+    const review = reviewOf(task);
+    if (review) this.#reviews.set(task.id, review);
+    else this.#reviews.delete(task.id);
+    if (task.archived || task.status === "cancelled")
+      this.#archiveReports(task.id);
     const decision = eventFromTask(task);
     if (decision.type === "archive") {
       this.archive([task.id], now);

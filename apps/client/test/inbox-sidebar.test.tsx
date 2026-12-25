@@ -276,3 +276,22 @@ test("archiving a handled row keeps sidebar unread count and page count consiste
   await app.press("label:#481 Row 2");
   await app.waitFor("text:Tasks page");
 });
+
+test("a report opens its message chat and leaves the task row independently selectable", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/inbox-sidebar/reports",
+  });
+  const report = "label:#480 Deployment ready";
+  await app.waitFor(report);
+  await app.press(report);
+  await app.waitFor("text:group-1");
+  expect(app.shows("text:Tasks page")).toBe(false);
+  await app.press(firstRow);
+  await app.waitFor("text:Tasks page");
+  expect(app.accessibility(firstRow)?.selected).toBe(true);
+  expect(app.accessibility(report)?.selected).toBe(false);
+});

@@ -43,6 +43,8 @@
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
 4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
 
+[会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
+
 ## 项目回复风格
 
 [项目设置](../../apps/client/src/pages/projects/project-detail.tsx)中的「ADHD 模式」默认关闭。[迁移 0066](../../apps/host/src/migrations/0066-project-adhd-mode.sql) 为新旧项目设置相同的默认值。主机通过 [projects.update](../../apps/host/src/project-update.ts) 保存 `adhdMode`。旧主机没有下发该字段或客户端无更新权限时隐藏开关。

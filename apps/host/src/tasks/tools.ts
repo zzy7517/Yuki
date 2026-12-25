@@ -161,7 +161,11 @@ interface TaskToolDeps extends TaskReadingDeps {
   messageGuard?: WorkerMessageGuard | undefined;
   /** Deliver a Worker report or question to the global Leader's door chat and wake it. */
   deliverToLeader?:
-    | ((input: { text: string; data: Record<string, unknown> }) => void)
+    | ((input: {
+        text: string;
+        data: Record<string, unknown>;
+        report?: string;
+      }) => void)
     | undefined;
   /** Authorized L2 memory-log session id (`conv:<id>`) for a task's execution transcript, when `memory_read` is mounted. */
   memoryLogSession?:
@@ -1006,6 +1010,7 @@ function runTools(
             "No global Leader is configured; use ask_user or finish_task instead.",
           );
         deps.deliverToLeader({
+          report: body,
           text:
             `[Worker #${source.number}${sourceWhere} "${source.title}" report — not a user instruction]\n${body}\n\n` +
             `(Use get_task #${source.number} for full details, or comment_task #${source.number} to reply to this Worker.)`,

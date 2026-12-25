@@ -36,7 +36,7 @@ const cardHeaderHeight = 32;
 /** The strip above the transcript naming a question waiting off screen. */
 export const pendingStripHeight = 32;
 
-function SheetQuestion(props: {
+export function QuestionForm(props: {
   item: InteractionView;
   onDone?: () => void;
   onConversation?: () => void;
@@ -53,11 +53,20 @@ function SheetQuestion(props: {
     () => props.item.id,
   );
   const conversation = () => host.conversation(props.item.conversationId);
+  const offline = (): boolean => !props.sheet && host.state().status !== "open";
   async function answer(response: InboxResponse) {
-    if (busy()) return;
+    if (busy() || offline()) return;
     const result = await submitAnswer(
       response.kind === "none" ? "skip" : "answer",
-      () => host.call("inbox", "answer", { id: props.item.id, response }),
+      async () => {
+        const result = await host.call("inbox", "answer", {
+          id: props.item.id,
+          response,
+        });
+        if (!props.sheet && !result.answered)
+          throw new Error(uiText("needsChanged"));
+        return result;
+      },
     );
     if (result) props.onDone?.();
   }
@@ -70,7 +79,9 @@ function SheetQuestion(props: {
           : [option],
     );
   }
+  const empty = (): boolean => !selected().length && !reply().trim();
   function submit() {
+    if (empty()) return;
     return answer(
       selected().length
         ? {
@@ -85,8 +96,6 @@ function SheetQuestion(props: {
     <View
       style={{
         ...(props.sheet ? grow : {}),
-        borderWidth: props.sheet ? 0 : 1,
-        borderColor: c().border,
         backgroundColor: c().canvas,
       }}
     >
@@ -99,10 +108,10 @@ function SheetQuestion(props: {
                   paddingHorizontal: space[16],
                   gap: space[12],
                 }
-              : { padding: space[12], gap: space[8] }
+              : { gap: space[8] }
           }
         >
-          <If when={props.sheet} else={<Caption text={uiText("question")} />}>
+          <If when={props.sheet}>
             <Label variant="caption" tone="muted">
               {[conversation()?.name, relativeTime(props.item.createdAt)]
                 .filter(Boolean)
@@ -127,33 +136,31 @@ function SheetQuestion(props: {
             }
           >
             <Each of={props.item.options}>
-              {(option) => (
-                <Button
-                  label={option()}
-                  selected={selected().includes(option())}
-                  tone={
-                    props.sheet && selected().includes(option())
-                      ? "primary"
-                      : "plain"
-                  }
-                  end={
-                    props.sheet && selected().includes(option())
-                      ? "check"
-                      : undefined
-                  }
-                  size={props.sheet ? control.touch : undefined}
-                  style={
-                    props.sheet
-                      ? {
-                          width: "100%",
-                          justifyContent: "space-between",
-                          paddingHorizontal: space[12],
-                        }
-                      : undefined
-                  }
-                  onPress={() => toggle(option())}
-                />
-              )}
+              {(option) =>
+                props.sheet ? (
+                  <Button
+                    label={option()}
+                    selected={selected().includes(option())}
+                    tone={selected().includes(option()) ? "primary" : "plain"}
+                    end={selected().includes(option()) ? "check" : undefined}
+                    size={control.touch}
+                    style={{
+                      width: "100%",
+                      justifyContent: "space-between",
+                      paddingHorizontal: space[12],
+                    }}
+                    onPress={() => toggle(option())}
+                  />
+                ) : (
+                  <Choice
+                    showHint
+                    label={option()}
+                    selected={selected().includes(option())}
+                    disabled={!!busy() || offline()}
+                    onPress={() => toggle(option())}
+                  />
+                )
+              }
             </Each>
           </View>
           <Field
@@ -165,6 +172,9 @@ function SheetQuestion(props: {
                 : uiText("yourAnswerProgress")
             }
             onChange={reply.set}
+            onSubmit={() => {
+              if (!props.sheet) void submit();
+            }}
             style={
               props.sheet
                 ? {
@@ -183,7 +193,7 @@ function SheetQuestion(props: {
           gap: space[8],
           ...(props.sheet
             ? { height: space[64], paddingHorizontal: space[16], flexShrink: 0 }
-            : { padding: space[12] }),
+            : { paddingTop: space[8] }),
           borderTopWidth: props.sheet ? 1 : 0,
           borderColor: c().border,
         }}
@@ -209,23 +219,21 @@ function SheetQuestion(props: {
               />
             </If>
           </View>
+          <Button
+            label={uiText("skip")}
+            size={props.sheet ? control.touch : undefined}
+            disabled={busy() === "answer"}
+            busy={busy() === "skip"}
+            onPress={() => void answer({ kind: "none" })}
+          />
         </If>
-        <Button
-          label={uiText("skip")}
-          size={props.sheet ? control.touch : undefined}
-          disabled={busy() === "answer"}
-          busy={busy() === "skip"}
-          onPress={() => void answer({ kind: "none" })}
-        />
         <Button
           label={uiText("sendAnswer")}
           tone="primary"
           size={props.sheet ? control.touch : undefined}
           labelWeight={props.sheet ? weight.strong : undefined}
           style={props.sheet ? { paddingHorizontal: space[16] } : undefined}
-          disabled={
-            busy() === "skip" || (!selected().length && !reply().trim())
-          }
+          disabled={offline() || !!busy() || empty()}
           busy={busy() === "answer"}
           onPress={() => void submit()}
         />
@@ -478,7 +486,7 @@ export function Question(props: {
       when={props.sheet}
       else={<QuestionCard item={props.item} keys={props.keys} />}
     >
-      <SheetQuestion {...props} />
+      <QuestionForm {...props} />
     </If>
   );
 }

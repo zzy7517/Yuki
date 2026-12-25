@@ -95,7 +95,7 @@ export const STATE_TARGET_SECTIONS = {
     "globalLeader",
     "occupied",
   ],
-  inbox: ["list", "approvals", "items"],
+  inbox: ["list", "approvals", "items", "reviews"],
   machines: ["list"],
   mcp: ["list", "unread"],
   places: ["recent", "clones"],

@@ -27,6 +27,7 @@ const query = (() => {
 })();
 
 const scenario = query.get("scenario") ?? "mixed";
+const needs = scenario === "needs";
 const showControls = query.get("controls") === "1";
 const forcedScheme = query.get("scheme") as "light" | "dark" | null;
 
@@ -131,6 +132,27 @@ function otherChatTasks(count: number): BoardTaskView[] {
 }
 
 function initialTasks(): BoardTaskView[] {
+  if (needs)
+    return [
+      makeTask("live", 390, "同步搜索索引", {
+        nextAction: "answer_question",
+        runStatus: "running",
+        runStartedAt: now - 6 * minute,
+      }),
+      makeTask("other", 381, "修复移动端登录", {
+        status: "in_review",
+        runStatus: "completed",
+        projectId: "p-orca",
+        originConversationId: null,
+        createdBy: { kind: "user", agentId: null },
+      }),
+      makeTask("private", 382, "隐藏任务", {
+        status: "in_review",
+        projectId: "hidden",
+        originConversationId: null,
+      }),
+      makeTask("queue", 388, "更新预览环境", { runStatus: "queued" }),
+    ];
   if (scenario === "empty") return otherChatTasks(20);
   if (scenario === "alignment") {
     return [
@@ -404,7 +426,7 @@ function initialTasks(): BoardTaskView[] {
 }
 
 function initialArchived(): BoardTaskView[] {
-  if (scenario === "empty") return [];
+  if (needs || scenario === "empty") return [];
   return [
     makeTask("t-170", 170, "初始版 Leader 任务列表原型", {
       status: "done",
@@ -418,6 +440,28 @@ function initialArchived(): BoardTaskView[] {
 }
 
 function initialInboxItems(): InboxItemView[] {
+  if (needs)
+    return ["增量索引已就绪，旧数据已保留。", "回归测试通过，耗时 42 秒。"].map(
+      (detail, i) => ({
+        id: `report:r${i}`,
+        taskId: "live",
+        kind: "comment",
+        report: true,
+        unread: true,
+        archived: false,
+        snoozeUntil: null,
+        held: 0,
+        woke: null,
+        title: "同步搜索索引",
+        number: 390,
+        detail,
+        status: "in_progress",
+        actorAgentId: "a-codex",
+        conversationId: chatId,
+        messageId: `r${i}`,
+        at: now - i * minute,
+      }),
+    );
   if (scenario !== "mixed") return [];
   return [
     {
@@ -447,8 +491,124 @@ function Fixture() {
   const tasks = signal<BoardTaskView[]>(initialTasks());
   const archived = signal<BoardTaskView[]>(initialArchived());
   const inboxItems = signal<InboxItemView[]>(initialInboxItems());
-  const pendingInteractions = signal<InteractionView[]>([]);
-  const tab = signal<PanelTab>("Tasks");
+  const pendingInteractions = signal<InteractionView[]>(
+    needs
+      ? [
+          {
+            id: "decision",
+            taskId: "live",
+            sessionId: "s1",
+            questionId: "decision",
+            agentId: "a-codex",
+            conversationId: chatId,
+            replyId: null,
+            prompt: "本次更新采用哪种索引策略？",
+            context: "推荐增量更新，避免中断搜索服务。",
+            options: [
+              "增量更新",
+              "全量重建，保留旧索引直到新索引通过完整性校验，期间暂停增量写入。校验失败时继续使用旧索引，恢复写入后重新执行。",
+            ],
+            multi: false,
+            status: "pending",
+            answer: null,
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ]
+      : [],
+  );
+  const reviews = needs
+    ? [
+        {
+          id: "rev",
+          taskId: "other",
+          summary: "登录回调已修复，附 Android 和 iOS 的回归记录。",
+          at: now - minute,
+        },
+        {
+          id: "hidden-review",
+          taskId: "private",
+          summary: "Invisible delivery",
+          at: now,
+        },
+      ]
+    : [];
+  let channels = needs
+    ? [1, -1].map((sign) => ({
+        id: `ch${sign}`,
+        name: "客服机器人",
+        platform: "telegram",
+        agentId: "a-claude",
+        enabled: true,
+        status: "connected",
+        allowedSenders: [],
+        pairing: {
+          code: "one-time",
+          senderId: sign === 1 ? "2048" : "expired-sender",
+          expiresAt: now + sign * minute,
+        },
+      }))
+    : [];
+  let version = 0;
+  const retry = query.get("retry") === "1";
+  const attempts = signal(0);
+  let release: (() => void) | undefined;
+  if (query.get("native") === "1") {
+    pendingInteractions.update((items) =>
+      items.map((q) => ({
+        ...q,
+        replyId: "reply",
+        questionId: "request",
+        ask: {
+          requestId: "request",
+          questions: [
+            {
+              id: "branch",
+              question: "选择部署分支",
+              multiSelect: false,
+              allowOther: false,
+              secret: false,
+              options: [
+                { label: "stable", description: "推荐，已通过测试" },
+                { label: "next" },
+              ],
+            },
+          ],
+        },
+      })),
+    );
+  }
+  if (query.get("draft") === "1") {
+    const template = inboxItems()[0];
+    if (!template) throw new Error("Expected a report row");
+    inboxItems.update((rows) => [
+      ...rows,
+      {
+        ...template,
+        id: "draft:proposal",
+        kind: "draft",
+        report: false,
+        taskId: null,
+        draftTaskId: "live",
+        messageId: "proposal",
+        draft: {
+          title: "更新索引文档",
+          description: "补充升级步骤。",
+          projectId: "p-orca",
+        },
+      },
+    ]);
+  }
+  const tab = signal<PanelTab>("NeedsYou");
+  const arrivals = query.get("arrivals") === "1";
+  const initialPending = pendingInteractions();
+  if (arrivals) {
+    pendingInteractions.set([]);
+    channels = [];
+    inboxItems.set([]);
+    reviews.length = 0;
+  }
   const model = signal("");
   const openedTask = signal("");
   const openedOverview = signal(0);
@@ -456,20 +616,60 @@ function Fixture() {
 
   host.call = (async (domain: string, method: string, args?: unknown) => {
     lastRpc.set(`${domain}.${method}:${JSON.stringify(args ?? {})}`);
-    return {};
+    if (needs) {
+      const input = args && typeof args === "object" ? args : {};
+      const ids = "ids" in input && Array.isArray(input.ids) ? input.ids : [];
+      attempts.update((n) => n + 1);
+      if (retry && attempts() === 1) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        throw new Error("本次回复未送达。");
+      }
+      if (method === "answer" || method === "answerAsk")
+        pendingInteractions.set([]);
+      if (method === "confirmDraft" || method === "discardDraft")
+        inboxItems.update((rows) => rows.filter((i) => i.kind !== "draft"));
+      if (method === "review") reviews.shift();
+      if (method === "markRead")
+        inboxItems.update((rows) =>
+          rows.map((r) => (ids.includes(r.id) ? { ...r, unread: false } : r)),
+        );
+      if (domain === "channels") channels = [];
+      sync();
+    }
+    return { answered: true };
   }) as typeof host.call;
 
   function sync() {
+    version++;
     host.state.set({
       ...host.state(),
       status: "open",
       ops: [
+        ...(needs
+          ? [
+              "inbox.review",
+              "inbox.answer",
+              "inbox.markRead",
+              "tasks.confirmDraft",
+              "tasks.discardDraft",
+              "conversations.answerAsk",
+              "channels.confirmPair",
+              "channels.rejectPair",
+            ]
+          : []),
         "tasks.list",
         "tasks.interrupt",
         "tasks.rerun",
         "sessions.nativeActions",
       ],
       targets: {
+        channels: {
+          version,
+          revisions: { list: String(version) },
+          sections: { list: channels },
+        },
         agents: {
           version: 1,
           revisions: { list: "1" },
@@ -492,8 +692,16 @@ function Fixture() {
         },
         inbox: {
           version: 1,
-          revisions: { list: "1", items: "1" },
-          sections: { list: pendingInteractions(), items: inboxItems() },
+          revisions: {
+            list: String(version),
+            items: String(version),
+            reviews: String(version),
+          },
+          sections: {
+            list: pendingInteractions(),
+            items: inboxItems(),
+            reviews: [...reviews],
+          },
         },
       },
     });
@@ -528,7 +736,53 @@ function Fixture() {
               onCloseTask={noop}
               onCloseDrawer={noop}
             />
-            <If when={showControls}>
+            <If when={needs && showControls}>
+              <Text>{`attempts:${attempts()}`}</Text>
+              <If when={arrivals}>
+                <Button
+                  label="Receive question"
+                  onPress={() => {
+                    pendingInteractions.set(initialPending);
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Withdraw question"
+                  onPress={() => {
+                    pendingInteractions.set([]);
+                    sync();
+                  }}
+                />
+              </If>
+              <If when={query.get("reconnect") === "1"}>
+                <Button
+                  label="Disconnect"
+                  onPress={() =>
+                    host.state.set({ ...host.state(), status: "reconnecting" })
+                  }
+                />
+                <Button
+                  label="Reconnect after remote changes"
+                  onPress={() => {
+                    pendingInteractions.set([]);
+                    channels = [];
+                    tasks.update((all) =>
+                      all.map((t) =>
+                        t.id === "live" ? { ...t, status: "cancelled" } : t,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+              </If>
+              <If when={retry}>
+                <Text>{host.error()}</Text>
+                <Button label="Fail reply" onPress={() => release?.()} />
+              </If>
+              <Text testID="needs-rpc">{lastRpc()}</Text>
+              <Text testID="needs-opened">{openedTask()}</Text>
+            </If>
+            <If when={!needs && showControls}>
               <View testID="fixture-controls" style={{ flexShrink: 0 }}>
                 <Text testID="opened-task">{`opened:${openedTask()}`}</Text>
                 <Text testID="opened-overview">{`overview:${openedOverview()}`}</Text>
