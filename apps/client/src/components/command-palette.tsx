@@ -97,10 +97,8 @@ export function CommandPalette(props: {
               .join(" · ") || undefined,
           run: () => props.onGroup(group.id),
         });
-      for (const task of props
-        .tasks()
-        .filter((one) => matchesTask(one, wanted()))
-        .slice(0, perKind))
+      const taskMatches = createTaskMatcher(wanted());
+      for (const task of props.tasks().filter(taskMatches).slice(0, perKind))
         out.push({
           key: `t:${task.id}`,
           kind: "task",
@@ -260,22 +258,20 @@ export function CommandPalette(props: {
 }
 
 /** A standalone #number matches only that task's own number, including when combined with project and title words. */
-function matchesTask(
-  task: { number: number; title: string; projects?: string[] },
-  query: string,
-): boolean {
-  const words = query.split(/\s+/).filter(Boolean);
-  if (!words.length) return true;
+function createTaskMatcher(query: string) {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const exact = words
     .filter((word) => /^#\d+$/.test(word))
     .map((word) => Number(word.slice(1)));
-  if (exact.some((number) => number !== task.number)) return false;
   const terms = words.filter((word) => !/^#\d+$/.test(word));
-  if (!terms.length) return true;
-  const text = [task.title, ...(task.projects ?? []), `#${task.number}`]
-    .join(" ")
-    .toLowerCase();
-  return terms.every((word) => text.includes(word));
+  return (task: { number: number; title: string; projects?: string[] }) => {
+    if (exact.some((number) => number !== task.number)) return false;
+    if (!terms.length) return true;
+    const text = [task.title, ...(task.projects ?? []), `#${task.number}`]
+      .join(" ")
+      .toLowerCase();
+    return terms.every((word) => text.includes(word));
+  };
 }
 
 function kindName(
