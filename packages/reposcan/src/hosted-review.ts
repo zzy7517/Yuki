@@ -27,13 +27,7 @@ export type HostedReviewRequest = {
 export type HostedReviewReply =
   | { pullRequest: WorkspacePullRequestView | null }
   | {
-      error:
-        | "gh_auth"
-        | "glab_auth"
-        | "gh_missing"
-        | "glab_missing"
-        | "pr_lookup_failed"
-        | "pr_create_failed";
+      error: "gh_auth" | "gh_missing" | "pr_lookup_failed" | "pr_create_failed";
     };
 
 /** Pin list/create to the same host and project as the push. Never pass URL credentials to a CLI. */
@@ -100,7 +94,7 @@ export function defaultExec(
         });
       },
     );
-    // A CLI may exit before consuming stdin (e.g. old glab, missing authentication).
+    // A CLI may exit before consuming stdin (e.g. missing authentication).
     child.stdin?.on("error", () => {});
     child.stdin?.end(options.stdin);
   });
@@ -231,14 +225,11 @@ export function parseGlabMergeRequests(raw: string) {
 }
 
 function failure(
-  lab: boolean,
   result: WorkspaceExecResult,
   creating: boolean,
 ): HostedReviewReply {
-  if (result.failure === "auth")
-    return { error: lab ? "glab_auth" : "gh_auth" };
-  if (result.failure === "missing")
-    return { error: lab ? "glab_missing" : "gh_missing" };
+  if (result.failure === "auth") return { error: "gh_auth" };
+  if (result.failure === "missing") return { error: "gh_missing" };
   return { error: creating ? "pr_create_failed" : "pr_lookup_failed" };
 }
 
@@ -248,40 +239,25 @@ async function listReviews(
   mode: "badge" | "open",
 ): Promise<HostedReviewReply> {
   const { root, repo, branch } = target;
-  const lab = detectPullRequestProvider("https://" + repo) === "gitlab";
   const strict = mode === "open";
-  const limit = strict ? String(OPEN_LIMIT) : "5";
-  const args = lab
-    ? [
-        "mr",
-        "list",
-        "--source-branch=" + branch,
-        ...(strict ? [] : ["--all"]),
-        "--per-page",
-        limit,
-        "-F",
-        "json",
-        "--repo",
-        "https://" + repo,
-      ]
-    : [
-        "pr",
-        "list",
-        "--head=" + branch,
-        "--state",
-        strict ? "open" : "all",
-        "--limit",
-        limit,
-        "--json",
-        "number,url,state,isDraft,title,isCrossRepository,headRefName",
-        "--repo",
-        repo,
-      ];
-  const result = await exec(lab ? "glab" : "gh", args, root, {
+  const args = [
+    "pr",
+    "list",
+    "--head=" + branch,
+    "--state",
+    strict ? "open" : "all",
+    "--limit",
+    strict ? String(OPEN_LIMIT) : "5",
+    "--json",
+    "number,url,state,isDraft,title,isCrossRepository,headRefName",
+    "--repo",
+    repo,
+  ];
+  const result = await exec("gh", args, root, {
     timeoutMs: strict ? 15_000 : PR_CLI_TIMEOUT_MS,
   });
-  if (!result.ok) return failure(lab, result, false);
-  const pullRequest = parseReviews(result.stdout, lab, target, strict);
+  if (!result.ok) return failure(result, false);
+  const pullRequest = parseReviews(result.stdout, false, target, strict);
   return pullRequest === undefined
     ? { error: "pr_lookup_failed" }
     : { pullRequest };
@@ -320,11 +296,35 @@ export async function workspacePullRequest(
   const repo = reviewRepo(url);
   if (!repo || (req.canonicalKey && canonicalRepoKey(url) !== req.canonicalKey))
     return empty;
-  const result = await listReviews(
-    { root, repo, branch },
-    deps.exec ?? defaultExec,
-    "badge",
-  );
+  const target = { root, repo, branch };
+  const exec = deps.exec ?? defaultExec;
+  // Keep the existing read-only MR badge separate from the GitHub write path.
+  if (detectPullRequestProvider(url) === "gitlab") {
+    const reply = await exec(
+      "glab",
+      [
+        "mr",
+        "list",
+        "--source-branch=" + branch,
+        "--all",
+        "--per-page",
+        "5",
+        "-F",
+        "json",
+        "--repo",
+        "https://" + repo,
+      ],
+      root,
+      { timeoutMs: PR_CLI_TIMEOUT_MS },
+    );
+    return {
+      canCreate: false,
+      pullRequest: reply.ok
+        ? (parseReviews(reply.stdout, true, target) ?? null)
+        : null,
+    };
+  }
+  const result = await listReviews(target, exec, "badge");
   return "error" in result ? empty : result;
 }
 
@@ -333,7 +333,11 @@ export async function hostedReview(
   exec: Exec = defaultExec,
 ): Promise<HostedReviewReply> {
   const { repo, branch, root, create } = req;
-  if (reviewRepo("https://" + repo) !== repo || !isValidBranchRef(branch))
+  if (
+    reviewRepo("https://" + repo) !== repo ||
+    !isValidBranchRef(branch) ||
+    detectPullRequestProvider("https://" + repo) !== "github"
+  )
     return { error: "pr_lookup_failed" };
   if (!create) return listReviews(req, exec, "open");
   if (
@@ -342,40 +346,29 @@ export async function hostedReview(
     !create.title.trim()
   )
     return { error: "pr_create_failed" };
-  const lab = detectPullRequestProvider("https://" + repo) === "gitlab";
-  const args = lab
-    ? [
-        "mr",
-        "create",
-        "--source-branch",
-        branch,
-        "--target-branch",
-        create.base,
-        "--description-file",
-        "-",
-        "--yes",
-        "--push=false",
-      ]
-    : [
-        "pr",
-        "create",
-        "--base",
-        create.base,
-        "--head",
-        branch,
-        "--body-file",
-        "-",
-      ];
-  args.push("--title", create.title, "--repo", lab ? "https://" + repo : repo);
+  const args = [
+    "pr",
+    "create",
+    "--base",
+    create.base,
+    "--head",
+    branch,
+    "--body-file",
+    "-",
+    "--title",
+    create.title,
+    "--repo",
+    repo,
+  ];
   if (create.draft) args.push("--draft");
-  const result = await exec(lab ? "glab" : "gh", args, root, {
+  const result = await exec("gh", args, root, {
     timeoutMs: 45_000,
     stdin: create.body,
   });
-  if (!result.ok) return failure(lab, result, true);
+  if (!result.ok) return failure(result, true);
   for (const url of result.stdout.split(/\s+/)) {
     if (!isSafeHttpUrl(url)) continue;
-    const number = reviewNumber(url, repo, lab);
+    const number = reviewNumber(url, repo, false);
     if (number)
       return {
         pullRequest: {
@@ -394,18 +387,12 @@ export async function hostedReview(
 export async function reviewTemplate(
   git: (args: string[]) => Promise<string>,
   tree: string,
-  gitlab: boolean,
 ): Promise<string> {
-  const paths = gitlab
-    ? [
-        ".gitlab/merge_request_templates/Default.md",
-        ".gitlab/merge_request_templates/default.md",
-      ]
-    : [".github/", "", "docs/"].flatMap((prefix) =>
-        ["pull_request_template.md", "PULL_REQUEST_TEMPLATE.md"].map(
-          (name) => prefix + name,
-        ),
-      );
+  const paths = [".github/", "", "docs/"].flatMap((prefix) =>
+    ["pull_request_template.md", "PULL_REQUEST_TEMPLATE.md"].map(
+      (name) => prefix + name,
+    ),
+  );
   const entries = (
     await git(["ls-tree", "--full-tree", "-l", "-z", tree, "--", ...paths])
   ).split("\0");

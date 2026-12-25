@@ -1,6 +1,6 @@
-import {
-  type HostedReviewRequest,
-  type HostedReviewReply,
+import type {
+  HostedReviewRequest,
+  HostedReviewReply,
 } from "@yuki/reposcan/hosted-review";
 import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import type {

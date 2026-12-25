@@ -10,6 +10,7 @@ import type {
   WorkspaceChangeView,
   WorkspaceFileView,
   WorkspacePrOptions,
+  TaskWorkspacePullRequestResult,
   WorkspacePullRequestView,
   WorkspaceStatusView,
   WorkspaceSyncStrategy,
@@ -321,7 +322,7 @@ const SNAPSHOT_CACHE_MAX = 32;
 /** Last non-blocking PR lookup per (host, origin, target, branch). */
 const prCache = new WeakMap<
   object,
-  Map<string, WorkspacePullRequestView | null>
+  Map<string, TaskWorkspacePullRequestResult>
 >();
 const PR_CACHE_MAX = 32;
 const PR_CLIENT_COOLDOWN_MS = 30_000;
@@ -341,11 +342,8 @@ function getCachedPullRequest(
   address: string | undefined,
   target: WorkspaceTarget,
   branch: string,
-): { hit: true; value: WorkspacePullRequestView | null } | { hit: false } {
-  const map = prCache.get(host);
-  const key = prCacheKey(address, target, branch);
-  if (!map || !map.has(key)) return { hit: false };
-  return { hit: true, value: map.get(key) ?? null };
+) {
+  return prCache.get(host)?.get(prCacheKey(address, target, branch));
 }
 
 function setCachedPullRequest(
@@ -353,7 +351,7 @@ function setCachedPullRequest(
   address: string | undefined,
   target: WorkspaceTarget,
   branch: string,
-  value: WorkspacePullRequestView | null,
+  value: TaskWorkspacePullRequestResult,
 ): void {
   let map = prCache.get(host);
   if (!map) {
@@ -819,13 +817,17 @@ export function createWorkspaceState(
   }
   let seenQuery = "";
   const changesQuery = signal("");
-  const pullRequests = signal<Map<string, WorkspacePullRequestView | null>>(
+  const pullRequests = signal<Map<string, TaskWorkspacePullRequestResult>>(
     new Map(),
   );
   const pullRequest = (
     target: WorkspaceTarget = defaultTarget,
   ): WorkspacePullRequestView | null =>
-    pullRequests().get(workspaceTargetKey(target)) ?? null;
+    pullRequests().get(workspaceTargetKey(target))?.pullRequest ?? null;
+  const canCreatePullRequest = (target: WorkspaceTarget) => {
+    const result = pullRequests().get(workspaceTargetKey(target));
+    return result !== undefined && result.canCreate !== false;
+  };
   const prAsked = new Map<string, { branch: string; at: number }>();
   const prSeq = new Map<string, number>();
   effect(() => {
@@ -1153,7 +1155,7 @@ export function createWorkspaceState(
 
   function setPullRequestEntry(
     targetKey: string,
-    value: WorkspacePullRequestView | null,
+    value: TaskWorkspacePullRequestResult,
   ) {
     pullRequests.update((map) => {
       if (map.get(targetKey) === value && map.has(targetKey)) return map;
@@ -1172,12 +1174,12 @@ export function createWorkspaceState(
     const targetKey = workspaceTargetKey(target);
     const cleanBranch = branch?.trim() ?? "";
     if (!alive || !cleanBranch || !host.can("taskWorkspace.pullRequest")) {
-      setPullRequestEntry(targetKey, null);
+      setPullRequestEntry(targetKey, { pullRequest: null, canCreate: false });
       return;
     }
     if (!prOptions?.refresh) {
       const cached = getCachedPullRequest(host, address, target, cleanBranch);
-      if (cached.hit) setPullRequestEntry(targetKey, cached.value);
+      if (cached) setPullRequestEntry(targetKey, cached);
       const last = prAsked.get(targetKey);
       if (
         last &&
@@ -1200,7 +1202,7 @@ export function createWorkspaceState(
         sameTarget(one.repo.target, target),
       )?.answer?.branch;
       if (currentBranch && currentBranch !== cleanBranch) return;
-      const value = answer?.pullRequest ?? null;
+      const value = answer ?? { pullRequest: null };
       setCachedPullRequest(host, address, target, cleanBranch, value);
       setPullRequestEntry(targetKey, value);
     } catch {
@@ -1212,7 +1214,10 @@ export function createWorkspaceState(
     if (!alive || !host.can("taskWorkspace.pullRequest")) return;
     for (const row of checkouts()) {
       if (row.answer?.isGit === false || !row.answer?.branch) {
-        setPullRequestEntry(workspaceTargetKey(row.repo.target), null);
+        setPullRequestEntry(workspaceTargetKey(row.repo.target), {
+          pullRequest: null,
+          canCreate: false,
+        });
         continue;
       }
       void readPullRequest(row.repo.target, row.answer.branch, {
@@ -1661,19 +1666,15 @@ export function createWorkspaceState(
         { timeoutMs: 240_000 },
       );
       prSeq.set(key, (prSeq.get(key) ?? 0) + 1);
-      setCachedPullRequest(
-        host,
-        address,
-        target,
-        result.branch,
-        result.pullRequest,
-      );
+      setCachedPullRequest(host, address, target, result.branch, {
+        pullRequest: result.pullRequest,
+      });
       if (
         alive &&
         checkouts().find((one) => sameTarget(one.repo.target, target))?.answer
           ?.branch === result.branch
       ) {
-        setPullRequestEntry(key, result.pullRequest);
+        setPullRequestEntry(key, { pullRequest: result.pullRequest });
         if (result.existing)
           showToast({ title: uiText("workspacePrExisting") });
       }
@@ -2300,6 +2301,7 @@ export function createWorkspaceState(
       void readPullRequest(target, branch);
       void read({ target });
     },
+    canCreatePullRequest,
     createPullRequest,
     pullRequest,
     words,

@@ -18,6 +18,7 @@ export function canCreateReview(state: ChangesState, section: Section) {
   const branch = section.answer?.branch;
   return Boolean(
     state.createPullRequest &&
+      state.canCreatePullRequest?.(section.repo.target) &&
       section.repo.target.taskId &&
       branch &&
       branch !== "main" &&
@@ -47,9 +48,6 @@ function failure(error: unknown) {
     case "gh_auth":
     case "gh_missing":
       return uiText("workspacePrGh");
-    case "glab_auth":
-    case "glab_missing":
-      return uiText("workspacePrGlab");
     case "needs_force_push":
       return uiText("workspacePrForce");
     case "pr_lookup_failed":

@@ -54,7 +54,8 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
   let localProject = false;
   let bound = true;
   let canonicalKey = "github.com/team/demo";
-  let pushUrl = "git@github.com:team/demo.git\n";
+  let fetchUrl = "git@github.com:team/demo.git\n";
+  let pushUrl = fetchUrl;
   const ask = gitHere("git").ask;
   const calls: string[][] = [];
   const run = vi.fn(
@@ -68,7 +69,10 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
   );
   const checkpoint = vi.fn(async () => undefined);
   const badge = vi.fn(
-    async (): Promise<{ pullRequest: typeof pr | null }> => ({
+    async (): Promise<{
+      pullRequest: typeof pr | null;
+      canCreate?: boolean;
+    }> => ({
       pullRequest: null,
     }),
   );
@@ -84,9 +88,7 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
       if (args.includes("get-url"))
         return Promise.resolve({
           ok: true,
-          stdout: args.includes("--push")
-            ? pushUrl
-            : "git@github.com:team/demo.git\n",
+          stdout: args.includes("--push") ? pushUrl : fetchUrl,
         });
       return ask(args, cwd, what, timeout);
     },
@@ -171,6 +173,10 @@ function panel(machineId = "local", baseBranch?: string, withModel = true) {
     },
     setRemote: (name: string) => {
       remoteName = name;
+    },
+    useGitLab: () => {
+      canonicalKey = "gitlab.com/team/demo";
+      fetchUrl = pushUrl = "git@gitlab.com:team/demo.git";
     },
     setPushUrl: (url: string) => {
       pushUrl = url;
@@ -595,6 +601,35 @@ it("uses a local project's only remote and refuses an ambiguous choice", async (
   await expect(preview()).rejects.toMatchObject({
     problem: { code: "pr_remote" },
   });
+});
+
+it.each(["local", "ssh-1"])(
+  "rejects GitLab before preview, generation, commit or push on %s",
+  async (id) => {
+    const { workspace, create, run, calls, useGitLab, generate } = panel(id);
+    useGitLab();
+    const refusal = { problem: { code: "pr_remote" } };
+    await expect(
+      workspace.previewPullRequest("task", "dir", {}),
+    ).rejects.toMatchObject(refusal);
+    await expect(create()).rejects.toMatchObject(refusal);
+    expect(calls.flat()).not.toContain("ls-remote");
+    expect(calls.flat()).not.toContain("add");
+    expect(calls.flat()).not.toContain("push");
+    expect(run).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps read-only status in the badge cache even when no MR is open", async () => {
+  const { badge, workspace } = panel("ssh-1");
+  const readonly = { pullRequest: null, canCreate: false };
+  badge.mockResolvedValueOnce(readonly);
+  for (let i = 0; i < 2; i++)
+    expect(
+      await workspace.pullRequest("task", "dir", { branch: "topic" }),
+    ).toEqual(readonly);
+  expect(badge).toHaveBeenCalledOnce();
 });
 
 it("ignores old directory links after a converted project unbinds its checkout", async () => {

@@ -67,6 +67,7 @@ export type ChangesState = Pick<
       WorkspaceState,
       | "annotationAccess"
       | "refreshReview"
+      | "canCreatePullRequest"
       | "createPullRequest"
       | "prefetchDiff"
       | "syncBranch"

@@ -641,7 +641,7 @@ describe("daemon workspace RPC capabilities", () => {
         { base: "yuki/task-245", explicitBase: true },
       ),
     ).toBe("origin/main");
-    // Never falsely match a nested suffix like `origin/feature/main` for `defaultBranch: "main"`.
+    // An unavailable configured branch matches neither a nested suffix nor another remote default.
     expect(
       selectAutomaticComparisonTarget(
         {
@@ -653,6 +653,6 @@ describe("daemon workspace RPC capabilities", () => {
         },
         { defaultBranch: "main" },
       ),
-    ).toBe("origin/develop");
+    ).toBeNull();
   });
 });

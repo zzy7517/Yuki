@@ -45,7 +45,7 @@
 
 工作区面板在「文件」页签头部保留紧凑的手动刷新按钮，并继续随面板打开、切回前台（`lifecycle() === "active"`）、重连恢复、智能体运行或工具步骤结束、保存文件、提交、刷新远端与分支同步自动刷新。
 
-「更改」页签顶部展示清爽的分支行（分支名 + 右侧 PR 标识与折叠式更改筛选搜索图标按钮；多仓模式搜索图标位于面板顶部工具位，点击按需展开/收起搜索框，不再单独占行显示「所有更改」汇总行）。当主机声明 `taskWorkspace.pullRequest` 时，客户端在打开「更改」页签后通过独立无序的 `taskWorkspace.pullRequest` 异步查询当前分支关联的 PR/MR（本机直接执行、SSH 远端经守护进程 `workspace.pullRequest` 执行，主机按 `(machineId, path, remoteName, branch)` 合并并发查询，命中缓存 60 秒，空结果缓存 15 秒，较早的查询不能覆盖刷新或建单结果，缺失 CLI/认证失败/超时/旧远端守护进程均静默降级为 `null`，不阻塞 `taskWorkspace.status` 或 `tree`）：有 PR 时在分支行右侧展示外部链接标识，并用不同图标与状态色区分未合入（Open 为绿色 `gitPullRequest`、Draft 为中性 `gitPullRequest`）与已合入（Merged 为紫色 `gitMerge`）。没有关联的 PR 时，任务分支可在同一位置发起创建。
+「更改」页签顶部展示清爽的分支行（分支名 + 右侧 PR 标识与折叠式更改筛选搜索图标按钮；多仓模式搜索图标位于面板顶部工具位，点击按需展开/收起搜索框，不再单独占行显示「所有更改」汇总行）。当主机声明 `taskWorkspace.pullRequest` 时，客户端在打开「更改」页签后通过独立无序的 `taskWorkspace.pullRequest` 异步查询当前分支关联的 PR/MR（本机直接执行、SSH 远端经守护进程 `workspace.pullRequest` 执行，主机按 `(machineId, path, remoteName, branch)` 合并并发查询，命中缓存 60 秒，空结果缓存 15 秒，较早的查询不能覆盖刷新或建单结果，缺失 CLI/认证失败/超时/旧远端守护进程均静默降级为 `null`，不阻塞 `taskWorkspace.status` 或 `tree`）：有 PR 时在分支行右侧展示外部链接标识，并用不同图标与状态色区分未合入（Open 为绿色 `gitPullRequest`、Draft 为中性 `gitPullRequest`）与已合入（Merged 为紫色 `gitMerge`）。GitHub 任务分支没有关联的 PR 时，可在同一位置发起创建。GitLab 沿用只读 MR 徽章，查询返回 `canCreate: false`，隐藏创建入口。
 
 [创建 PR](../../apps/client/src/pages/chat/workspace-create-review.tsx) 只在任务工作区开放，按目录分别操作。主机支持 `taskWorkspace.queuePullRequest` 和进度查询时，主按钮「让智能体创建 PR」把请求送到任务执行会话。干净分支点一次即可排队。有未提交更改时，先用 `previewPullRequest(scopeOnly: true)` 显示范围，可选择草稿。用户确认后才允许提交全部更改，包括未跟踪且未被忽略的文件。旁边的编辑入口可直接预览、修改标题与正文、选择草稿并交给主机创建。仅支持直接创建和预览的旧主机保留「创建 PR」按钮。排队失败时不自动切换为直接创建。
 
@@ -57,9 +57,9 @@
 
 自动提交前，执行机用[临时索引和对象目录](../../packages/reposcan/src/hosted-review.ts)计算待提交的 Git 树，保留原有暂存状态。远端已分叉时在暂存前停止。实际暂存后再次核对文件树，提交后核对树和父提交。如果钩子改变了内容，保留本地提交并停止推送。生成描述后再确认远端源分支仍指向本次推送的提交，若已变化则停止建单。
 
-[徽章和建单查重](../../packages/reposcan/src/hosted-review.ts) 共用执行机的 `gh` 或 `glab` 查询。两者都按检出配置的远端指定仓库，核对返回链接和源分支，排除 fork 的同名分支。徽章优先显示最新的开放请求，其次是已合入请求。建单前绕过缓存，只查开放请求。只有明确查到零条才创建，恰好一条就直接关联，结果不完整、存在多条或查询失败时停止。SSH 通过 [workspace.hostedReview](../../apps/remote/src/daemon/daemon.ts) 执行，旧守护进程需重连升级。创建超时、重复或回执不明时，只反查一次，不重放写入。绑定后直接更新徽章并丢弃过期查询。
+[GitHub 徽章和建单查重](../../packages/reposcan/src/hosted-review.ts) 共用执行机的 `gh` 查询。两者都按检出配置的远端指定仓库，核对返回链接和源分支，排除 fork 的同名分支。徽章优先显示最新的开放请求，其次是已合入请求。建单前绕过缓存，只查开放请求。只有明确查到零条才创建，恰好一条就直接关联，结果不完整、存在多条或查询失败时停止。SSH 通过 [workspace.hostedReview](../../apps/remote/src/daemon/daemon.ts) 执行，旧守护进程需重连升级。创建超时、重复或回执不明时，只反查一次，不重放写入。绑定后直接更新徽章并丢弃过期查询。
 
-描述生成读取 HEAD 树中的常用 GitHub 或 GitLab 模板，只按普通文件的 Git 对象 ID 读内容，不会经过工作区的软链。任务执行者直接写描述时，不调用第二个模型。直接创建或编辑预览时，若配置了 [simple 档](../subsystems/tasks.md) 时，主机在工作区所在机器上发起一次受限会话，提供任务说明、最近汇报、[代码评审插件](../../apps/host/src/plugins/code-review/index.ts)已存的同任务同目录评审摘要、提交列表和截断后的差异。自动生成只接受模型返回的有效标题和正文。直接建单缺少标题或正文且未配置模型时，会在提交、推送前停止。推送后遇到模型超时、调用失败或输出无效，保留已推送的分支，停止建单。预览无法生成时留空标题和正文，用户可以手动填写并确认，也可以重新打开预览再试。手动提供标题和正文时跳过生成，正文可明确留空。两种 CLI 均从标准输入读取正文。
+描述生成读取 HEAD 树中的常用 GitHub PR 模板，只按普通文件的 Git 对象 ID 读内容，不会经过工作区的软链。任务执行者直接写描述时，不调用第二个模型。直接创建或编辑预览时，若配置了 [simple 档](../subsystems/tasks.md) 时，主机在工作区所在机器上发起一次受限会话，提供任务说明、最近汇报、[代码评审插件](../../apps/host/src/plugins/code-review/index.ts)已存的同任务同目录评审摘要、提交列表和截断后的差异。自动生成只接受模型返回的有效标题和正文。直接建单缺少标题或正文且未配置模型时，会在提交、推送前停止。推送后遇到模型超时、调用失败或输出无效，保留已推送的分支，停止建单。预览无法生成时留空标题和正文，用户可以手动填写并确认，也可以重新打开预览再试。手动提供标题和正文时跳过生成，正文可明确留空。`gh pr create --body-file -` 从标准输入读取正文。
 
 验证用 `pnpm exec vitest run apps/host/test/task-runs.test.ts -t "workspace PR"`、`pnpm exec vitest run apps/host/test/workspace-pr.test.ts packages/reposcan/test/hosted-review.test.ts apps/remote/test/workspace-ops.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
 

@@ -311,6 +311,8 @@ export interface WorkspacePullRequestView {
 
 /** `taskWorkspace.pullRequest`: optional PR status for the current branch (null when none/unavailable). */
 export interface TaskWorkspacePullRequestResult {
+  /** A read-only review provider can show a badge but cannot create a PR. */
+  canCreate?: boolean;
   pullRequest: WorkspacePullRequestView | null;
 }
 

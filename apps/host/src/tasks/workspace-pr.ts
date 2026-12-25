@@ -258,6 +258,11 @@ export class WorkspaceReview {
     const push = (
       await this.#git(["remote", "get-url", "--push", "--all", remote])
     ).trim();
+    if (hosted && detectPullRequestProvider(url) !== "github")
+      throw new Refusal(
+        "pr_remote",
+        "PR creation requires a GitHub repository",
+      );
     const key = this.where.canonicalKey;
     if (
       key &&
@@ -439,11 +444,7 @@ export class WorkspaceReview {
       mergeBase,
       ...(dirty ? [] : [head]),
     ];
-    const template = await reviewTemplate(
-      (args) => this.#git(args),
-      head,
-      detectPullRequestProvider("https://" + source.repo) === "gitlab",
-    );
+    const template = await reviewTemplate((args) => this.#git(args), head);
     const commits = (
       await this.#git([
         "log",

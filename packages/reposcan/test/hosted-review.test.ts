@@ -37,40 +37,34 @@ it("pins the target, drops credentials and refuses unsupported URLs", () => {
   expect(reviewRepo("file:///tmp/demo")).toBeUndefined();
 });
 
-it.each(["github", "gitlab"])(
-  "uses non-interactive %s creation and sends the body via stdin",
-  async (provider) => {
-    const lab = provider === "gitlab";
-    const repo = provider + ".com/team/demo";
-    const url =
-      "https://" + repo + (lab ? "/-/merge_requests/" : "/pull/") + "12";
-    const result = await hostedReview(
-      { ...input, repo, create },
-      async (cmd, args, cwd, options) => {
-        expect(cwd).toBe(input.root);
-        expect(cmd).toBe(lab ? "glab" : "gh");
-        expect(args).toEqual(
-          expect.arrayContaining([
-            "create",
-            "--draft",
-            "--title",
-            create.title,
-            lab ? "--description-file" : "--body-file",
-            "-",
-            input.branch,
-            create.base,
-          ]),
-        );
-        expect(args.join(" ")).not.toContain(create.body);
-        expect(options?.stdin).toBe(create.body);
-        return { ok: true, stdout: url + "\n" };
-      },
-    );
-    expect(result).toEqual({
-      pullRequest: { url, number: 12, state: "draft", title: create.title },
-    });
-  },
-);
+it("creates a GitHub PR non-interactively and sends its body via stdin", async () => {
+  const url = "https://" + input.repo + "/pull/12";
+  const result = await hostedReview(
+    { ...input, create },
+    async (cmd, args, cwd, options) => {
+      expect(cwd).toBe(input.root);
+      expect(cmd).toBe("gh");
+      expect(args).toEqual(
+        expect.arrayContaining([
+          "create",
+          "--draft",
+          "--title",
+          create.title,
+          "--body-file",
+          "-",
+          input.branch,
+          create.base,
+        ]),
+      );
+      expect(args.join(" ")).not.toContain(create.body);
+      expect(options?.stdin).toBe(create.body);
+      return { ok: true, stdout: url + "\n" };
+    },
+  );
+  expect(result).toEqual({
+    pullRequest: { url, number: 12, state: "draft", title: create.title },
+  });
+});
 it("writes stdin bytes through the real child process adapter", async () => {
   const result = await defaultExec(
     process.execPath,
@@ -106,24 +100,17 @@ it("accepts only confirmed absence or matching open same-project requests", asyn
   expect(
     await query(JSON.stringify([{ ...row, isCrossRepository: true }])),
   ).toEqual({ pullRequest: null });
-  expect(
-    await hostedReview(
-      { ...input, repo: "gitlab.com/team/demo" },
-      async () => ({
-        ok: true,
-        stdout: JSON.stringify([
-          {
-            source_branch: "topic",
-            iid: 3,
-            target_project_id: 4,
-            source_project_id: 4,
-            state: "opened",
-            web_url: "https://gitlab.com/team/demo/-/merge_requests/3",
-          },
-        ]),
+});
+
+it("rejects GitLab lookup and creation through the write API without invoking a CLI", async () => {
+  const target = { ...input, repo: "gitlab.com/team/demo" };
+  for (const request of [target, { ...target, create }]) {
+    expect(
+      await hostedReview(request, async () => {
+        throw new Error("unexpected CLI");
       }),
-    ),
-  ).toMatchObject({ pullRequest: { number: 3 } });
+    ).toEqual({ error: "pr_lookup_failed" });
+  }
 });
 
 it.skipIf(process.platform === "win32")(
@@ -143,17 +130,19 @@ it.skipIf(process.platform === "win32")(
       );
       symlinkSync("ignored", join(root, ".github"));
       symlinkSync(".env", join(root, "pull_request_template.md"));
-      mkdirSync(join(root, ".gitlab", "merge_request_templates"), {
-        recursive: true,
-      });
+      await git(["add", "-A"]);
+      expect(
+        await reviewTemplate(git, (await git(["write-tree"])).trim()),
+      ).toBe("");
+      mkdirSync(join(root, "docs"));
       writeFileSync(
-        join(root, ".gitlab", "merge_request_templates", "Default.md"),
+        join(root, "docs", "PULL_REQUEST_TEMPLATE.md"),
         "## Test plan",
       );
       await git(["add", "-A"]);
-      const tree = (await git(["write-tree"])).trim();
-      expect(await reviewTemplate(git, tree, false)).toBe("");
-      expect(await reviewTemplate(git, tree, true)).toBe("## Test plan");
+      expect(
+        await reviewTemplate(git, (await git(["write-tree"])).trim()),
+      ).toBe("## Test plan");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

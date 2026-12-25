@@ -1026,6 +1026,8 @@ function Fixture(props: {
       }
     }
     if (action === "pullRequest") {
+      if (scenario === "pr-create-agent-readonly")
+        return { pullRequest: null, canCreate: false };
       if (scenario === "pr-slow") {
         await new Promise<void>((done) => {
           releasePrLookup = done;

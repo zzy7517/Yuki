@@ -1043,6 +1043,15 @@ test("reopening Changes observes a running PR and binds its result without issui
   expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
 });
 
+test("a read-only MR provider without a badge has no PR action", async () => {
+  const app = await openAt("pr-create-agent-readonly");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:Changes");
+  await app.waitUntil(() => /taskWorkspace\.pullRequest\b/.test(sent(app)));
+  expect(app.shows("label:Ask agent to create PR")).toBe(false);
+  expect(app.shows("label:Create PR")).toBe(false);
+});
+
 test("the PR action asks the current task agent and observes the badge without creating twice", async () => {
   const app = await openAt("pr-create-agent");
   await app.waitFor("label:src/util.ts");

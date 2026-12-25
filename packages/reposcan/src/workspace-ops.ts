@@ -11,7 +11,7 @@ import {
   type WorkspaceDiffHunk,
   type WorkspaceDiffLine,
   type WorkspaceDiffView,
-  type WorkspacePullRequestView,
+  type TaskWorkspacePullRequestResult,
   type WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { constants } from "node:fs";
@@ -103,9 +103,7 @@ export type WorkspacePullRequestRequest = {
   readonly branch?: string | null;
 };
 
-export type WorkspacePullRequestReply = {
-  readonly pullRequest: WorkspacePullRequestView | null;
-};
+export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
 
 export interface WorkspaceExecOptions {
   timeoutMs?: number;

@@ -246,10 +246,6 @@ export const taskWorkspaceMessages = {
     "Check GitHub CLI and run gh auth login on the workspace machine",
     "在工作区所在机器上检查 GitHub CLI 并运行 gh auth login",
   ],
-  workspacePrGlab: [
-    "Check GitLab CLI and run glab auth login on the workspace machine",
-    "在工作区所在机器上检查 GitLab CLI 并运行 glab auth login",
-  ],
   workspacePrForce: [
     "Check remote commits and sync, or explicitly confirm a force push in the terminal",
     "请核对远端提交并同步，如需强推请在终端确认",

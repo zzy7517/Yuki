@@ -22,7 +22,6 @@ import type {
   WorkspaceDiffLine,
   WorkspaceDiffView,
   WorkspaceFileView,
-  WorkspacePullRequestView,
   WorkspaceStatusView,
   WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
@@ -232,16 +231,17 @@ export class TaskWorkspace {
   }
 
   // One entry serves all readers, both while the CLI is running and during its TTL.
-  #rememberPr(key: string, read: Promise<WorkspacePullRequestView | null>) {
+  #rememberPr(key: string, read: Promise<TaskWorkspacePullRequestResult>) {
     const result: Promise<TaskWorkspacePullRequestResult> = read.then(
-      (pullRequest) => {
+      (reply) => {
         const latest = this.#prCache.get(key);
         // A refresh or creation supersedes this lookup, including an explicit null.
         if (latest?.result !== result)
           return latest?.result ?? { pullRequest: null };
         latest.expiresAt =
-          Date.now() + (pullRequest ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS);
-        return { pullRequest };
+          Date.now() +
+          (reply.pullRequest ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS);
+        return reply;
       },
     );
     this.#prCache.delete(key);
@@ -280,8 +280,8 @@ export class TaskWorkspace {
         scope: where.scope,
         ...(branch ? { branch } : {}),
       })
-      .then((reply) => reply?.pullRequest ?? null)
-      .catch(() => null);
+      .then((reply) => reply ?? { pullRequest: null })
+      .catch(() => ({ pullRequest: null }));
     return this.#rememberPr(cacheKey, lookup);
   }
 
@@ -362,7 +362,7 @@ export class TaskWorkspace {
       this.#prCache.delete(prCacheKey(where, ""));
       this.#rememberPr(
         prCacheKey(where, result.branch),
-        Promise.resolve(result.pullRequest),
+        Promise.resolve({ pullRequest: result.pullRequest }),
       );
       return result;
     });
