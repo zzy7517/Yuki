@@ -41,10 +41,13 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
+import type { LayerMountSlots } from "@yuki/client-contracts";
 import {
   hasLayer,
   isBrokenMount,
   isBrokenMountError,
+  layerMountedPaths,
+  layerMountSnapshot,
   removeDeadLayer,
   takeLayer,
 } from "./layerfs";
@@ -953,6 +956,10 @@ export async function leftoverWorktrees(
 export interface WorktreeInventory {
   readonly leftovers: readonly Leftover[];
   readonly layerOverlays?: Record<string, number | null>;
+  /** Workspace paths currently occupying a host-sandbox LayerFS mount slot. */
+  readonly layerMounted?: Record<string, boolean>;
+  /** Live LayerFS host-sandbox mount slot usage and capacity on this machine. */
+  readonly layerSlots?: LayerMountSlots;
 }
 
 /** Only the settings scan requests this inventory. Cleanup never needs storage metadata. */
@@ -962,10 +969,24 @@ export async function worktreeInventory(
 ): Promise<WorktreeInventory> {
   const leftovers = await leftoverWorktrees(root, claimed);
   const paths = [...claimed, ...leftovers.map((one) => one.path)];
-  const layerOverlays = await layerOverlaySizes(root, paths).catch(() => null);
-  return layerOverlays !== null && Object.keys(layerOverlays).length > 0
-    ? { leftovers, layerOverlays }
-    : { leftovers };
+  const [layerOverlays, snapshot] = await Promise.all([
+    layerOverlaySizes(root, paths).catch(() => null),
+    layerMountSnapshot(root).catch(() => undefined),
+  ]);
+  const layerMounted =
+    snapshot !== undefined
+      ? await layerMountedPaths(root, paths, snapshot).catch(() => undefined)
+      : undefined;
+  return {
+    leftovers,
+    ...(layerOverlays !== null && Object.keys(layerOverlays).length > 0
+      ? { layerOverlays }
+      : {}),
+    ...(layerMounted !== undefined && Object.keys(layerMounted).length > 0
+      ? { layerMounted }
+      : {}),
+    ...(snapshot !== undefined ? { layerSlots: snapshot.slots } : {}),
+  };
 }
 
 /**

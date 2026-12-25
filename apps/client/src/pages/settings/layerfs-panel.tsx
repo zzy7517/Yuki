@@ -1,10 +1,14 @@
 import { holdHostWhile } from "./host-switch";
-import type {
-  LayerAction,
-  LayerChatResult,
-  LayerGuide,
-  LayerStatus,
-  LayerTaskResult,
+import {
+  LAYERFS_MAX_WORKSPACES,
+  LAYERFS_MIN_WORKSPACES,
+  type LayerAction,
+  type LayerChatResult,
+  type LayerGuide,
+  type LayerMountSlots,
+  type LayerStatus,
+  type LayerTaskResult,
+  type LayerUpdateLimitResult,
 } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
@@ -12,11 +16,20 @@ import { StatusDot } from "../../components/status-dot";
 import { control, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { showToast } from "../../components/toast";
+import {
+  layerSlotPercent,
+  layerSlotSeverity,
+} from "../../components/workspace-text";
+import { createFieldValidation, Field, Progress } from "../../ui";
 import { RuntimeButton } from "./agents/runtime";
 import { useHost } from "../../services/host";
 import { refusalCode } from "../../services/leader-refusal";
 import { problemText } from "../../services/problem-text";
 import { command, LayerChecklist, LayerHelp, nextStep } from "./layerfs-guide";
+
+const LIMIT_PRESETS = [16, 32, 64] as const;
+/** Compact numeric input width for 1–256 workspace limits. */
+const limitFieldWidth = 72;
 
 const descriptions = {
   automatic: "layerAutomatic",
@@ -57,7 +70,43 @@ export function LayerPanel(props: {
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const asking = signal(false);
-  holdHostWhile(() => asking() || busy() === "install" || busy() === "disable");
+  const savingLimit = signal(false);
+  const limitDraft = signal("");
+  const limitMessage = signal("");
+  let limitSeq = 0;
+  holdHostWhile(
+    () =>
+      asking() || savingLimit() || busy() === "install" || busy() === "disable",
+  );
+  const slots = (): LayerMountSlots | undefined => {
+    const value = checks()?.slots;
+    if (
+      !value ||
+      !Number.isSafeInteger(value.mountedCount) ||
+      value.mountedCount < 0 ||
+      !Number.isSafeInteger(value.maxWorkspaces) ||
+      value.maxWorkspaces < LAYERFS_MIN_WORKSPACES
+    )
+      return undefined;
+    return value;
+  };
+  const panelSlots = (): LayerMountSlots | undefined =>
+    !props.projectId && props.online && !working() ? slots() : undefined;
+  const parsedLimit = (): number | undefined => {
+    const trimmed = limitDraft().trim();
+    if (!/^\d+$/u.test(trimmed)) return undefined;
+    const value = Number.parseInt(trimmed, 10);
+    if (
+      !Number.isSafeInteger(value) ||
+      value < LAYERFS_MIN_WORKSPACES ||
+      value > LAYERFS_MAX_WORKSPACES
+    )
+      return undefined;
+    return value;
+  };
+  const limitValidation = createFieldValidation(() =>
+    parsedLimit() === undefined ? uiText("layerLimitInvalid") : undefined,
+  );
   const askFailure = signal("");
   const choices = signal<{ id: string; name: string }[]>([]);
   const workerFor = signal("");
@@ -130,6 +179,10 @@ export function LayerPanel(props: {
       const response = await inspect(machineId);
       if (current !== generation) return;
       checks.set(response.checks);
+      if (response.checks?.slots) {
+        limitDraft.set(String(response.checks.slots.maxWorkspaces));
+        limitValidation.reset();
+      }
       const result = response.status;
       status.set(result);
       if (result === "installing")
@@ -152,14 +205,94 @@ export function LayerPanel(props: {
     failure.set(undefined);
     status.set(online ? undefined : "offline");
     busy.set(undefined);
+    limitSeq++;
+    savingLimit.set(false);
+    limitDraft.set("");
+    limitMessage.set("");
+    limitValidation.reset();
     resetAsk();
     if (shown() && online) void request("status", machineId);
     cleanup(() => {
       generation++;
       askSeq++;
+      limitSeq++;
       clearTimeout(timer);
     });
   });
+  async function saveLimit() {
+    limitValidation.reveal();
+    const next = parsedLimit();
+    const currentSlots = slots();
+    if (
+      next === undefined ||
+      !currentSlots ||
+      savingLimit() ||
+      working() ||
+      !props.online ||
+      !host.can("layerfs.setLimit")
+    )
+      return;
+    const seq = ++limitSeq;
+    const machineId = props.machineId;
+    savingLimit.set(true);
+    limitMessage.set("");
+    try {
+      const result = await host.call<LayerUpdateLimitResult>(
+        "layerfs",
+        "setLimit",
+        { machineId, maxWorkspaces: next },
+        { timeoutMs: 20_000 },
+      );
+      if (seq !== limitSeq) return;
+      if (result.slots) {
+        const currentChecks = checks();
+        if (currentChecks) {
+          checks.set({ ...currentChecks, slots: result.slots });
+        }
+      }
+      if (result.ok) {
+        if (!result.slots) {
+          const currentChecks = checks();
+          if (currentChecks) {
+            checks.set({
+              ...currentChecks,
+              slots: {
+                ...currentSlots,
+                maxWorkspaces: result.maxWorkspaces,
+              },
+            });
+          }
+        }
+        limitDraft.set(String(result.maxWorkspaces));
+        limitValidation.reset();
+        showToast({
+          title: uiText("layerLimitSaved", { max: result.maxWorkspaces }),
+          tone: "green",
+        });
+        return;
+      }
+      if (result.reason === "inUse") {
+        const mounted = result.slots?.mountedCount ?? currentSlots.mountedCount;
+        limitMessage.set(
+          mounted > 0
+            ? uiText("layerLimitInUseMounted", { count: mounted })
+            : uiText("layerLimitInUseIdle"),
+        );
+      } else if (result.reason === "invalid") {
+        limitMessage.set(uiText("layerLimitInvalid"));
+      } else if (result.reason === "upgrade") {
+        limitMessage.set(uiText("layerUpgrade"));
+      } else if (result.reason === "offline") {
+        limitMessage.set(uiText("layerOffline"));
+      } else {
+        limitMessage.set(uiText("layerLimitSaveFailed"));
+      }
+    } catch {
+      if (seq === limitSeq) limitMessage.set(uiText("layerLimitSaveFailed"));
+    } finally {
+      if (seq === limitSeq) savingLimit.set(false);
+    }
+  }
   const run = (action: LayerAction) => {
     if (!working() && props.online && host.can(`layerfs.${action}`)) {
       resetAsk();
@@ -360,6 +493,151 @@ export function LayerPanel(props: {
         <Label variant="small" tone="muted">
           {uiText("layerMachineScope")}
         </Label>
+        <If when={panelSlots()}>
+          {(slotInfo) => {
+            const severity = () =>
+              layerSlotSeverity(
+                slotInfo().mountedCount,
+                slotInfo().maxWorkspaces,
+              );
+            const pct = () =>
+              layerSlotPercent(
+                slotInfo().mountedCount,
+                slotInfo().maxWorkspaces,
+              );
+            const ratio = () =>
+              uiText("layerMountSlotsValue", {
+                used: slotInfo().mountedCount,
+                max: slotInfo().maxWorkspaces,
+              });
+            return (
+              <View
+                testID={`layerfs-slots-${props.machineId}`}
+                style={{
+                  gap: space[8],
+                  paddingTop: space[8],
+                  borderTopWidth: 1,
+                  borderColor: c().border,
+                }}
+              >
+                <View
+                  style={{
+                    ...row,
+                    gap: space[8],
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Label variant="small" weight={weight.medium}>
+                    {uiText("layerMountSlots")}
+                  </Label>
+                  <Label
+                    variant="small"
+                    mono
+                    tone={
+                      severity() === "full"
+                        ? "red"
+                        : severity() === "warning"
+                          ? "warningInk"
+                          : "ink"
+                    }
+                  >
+                    {ratio()}
+                  </Label>
+                </View>
+                <Progress
+                  value={pct()}
+                  label={`${uiText("layerMountSlots")} ${ratio()}`}
+                  tone={
+                    severity() === "full"
+                      ? "danger"
+                      : severity() === "warning"
+                        ? "warning"
+                        : "info"
+                  }
+                />
+                <If when={host.can("layerfs.setLimit")}>
+                  <View
+                    style={{
+                      ...row,
+                      gap: space[8],
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <Label variant="small" tone="mutedInk">
+                      {uiText("layerMountLimit")}
+                    </Label>
+                    <Each of={[...LIMIT_PRESETS]}>
+                      {(preset) => (
+                        <Button
+                          label={String(preset())}
+                          size={control.sm}
+                          tone={parsedLimit() === preset() ? "plain" : "ghost"}
+                          disabled={savingLimit() || working()}
+                          onPress={() => {
+                            limitDraft.set(String(preset()));
+                            limitMessage.set("");
+                            limitValidation.reset();
+                          }}
+                        />
+                      )}
+                    </Each>
+                    <Field
+                      label={uiText("layerMountLimit")}
+                      value={limitDraft()}
+                      compact
+                      maxLength={3}
+                      invalid={!!limitValidation.error()}
+                      style={{ width: limitFieldWidth }}
+                      onChange={(value) => {
+                        limitDraft.set(value);
+                        limitMessage.set("");
+                      }}
+                      onBlur={() => limitValidation.reveal()}
+                      onSubmit={() => void saveLimit()}
+                    />
+                    <Button
+                      label={
+                        savingLimit()
+                          ? uiText("layerLimitSaving")
+                          : uiText("layerLimitSave")
+                      }
+                      size={control.sm}
+                      tone="plain"
+                      busy={savingLimit()}
+                      disabled={
+                        savingLimit() ||
+                        working() ||
+                        parsedLimit() === slotInfo().maxWorkspaces
+                      }
+                      onPress={() => void saveLimit()}
+                    />
+                  </View>
+                  <If when={limitValidation.error()}>
+                    {(err) => (
+                      <Label variant="small" tone="red">
+                        {err()}
+                      </Label>
+                    )}
+                  </If>
+                  <If when={limitMessage() !== ""}>
+                    <Label variant="small" tone="warningInk">
+                      {limitMessage()}
+                    </Label>
+                  </If>
+                  <Label variant="small" tone="muted">
+                    {uiText(
+                      slotInfo().daemonRunning
+                        ? "layerLimitDaemonHint"
+                        : "layerLimitIdleHint",
+                    )}
+                  </Label>
+                </If>
+              </View>
+            );
+          }}
+        </If>
         <If when={canAskChat() && needAgent()}>
           <Label variant="small">{uiText("layerNeedAgent")}</Label>
           <If when={host.can("agents.resolveRuntime")}>

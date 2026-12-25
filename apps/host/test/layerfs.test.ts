@@ -51,6 +51,34 @@ it.skipIf(process.platform === "win32")(
       vi.stubEnv("YUKI_LAYERFS_BIN", bin);
       expect(await world.call("layerfs", "disable", local)).toBe("disabled");
       expect(await world.call("layerfs", "install", local)).toBe("enabled");
+      expect(
+        await world.call("layerfs", "setLimit", {
+          ...local,
+          maxWorkspaces: 0,
+        }),
+      ).toEqual({ ok: false, reason: "invalid" });
+      expect(
+        await world.call("layerfs", "setLimit", {
+          ...local,
+          maxWorkspaces: 257,
+        }),
+      ).toEqual({ ok: false, reason: "invalid" });
+      expect(
+        await world.call("layerfs", "setLimit", {
+          ...remote,
+          maxWorkspaces: 32,
+        }),
+      ).toEqual({ ok: false, reason: "offline" });
+      expect(
+        await world.call("layerfs", "setLimit", {
+          ...local,
+          maxWorkspaces: 32,
+        }),
+      ).toEqual({
+        ok: true,
+        maxWorkspaces: 32,
+        slots: { mountedCount: 0, maxWorkspaces: 32, daemonRunning: false },
+      });
       await lab.connect(host.id);
       await until(
         () => lab.connection(host.id)?.program?.status === "running",
@@ -59,7 +87,13 @@ it.skipIf(process.platform === "win32")(
       );
       expect(
         world.host.ssh.requireProgram(host.machineId).hello.capabilities,
-      ).toContain("worktree.layerGuide");
+      ).toEqual(
+        expect.arrayContaining([
+          "worktree.layerGuide",
+          "worktree.layerLimit",
+          "worktree.unmountLayer",
+        ]),
+      );
       expect(await world.call("layerfs", "guide", remote)).toMatchObject({
         status: await world.call("layerfs", "status", remote),
       });

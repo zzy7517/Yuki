@@ -11,8 +11,10 @@
 import { holdHostWhile } from "./host-switch";
 import type {
   WorkspaceCleanupSettings,
+  WorkspaceMachineLayerSlots,
   WorkspaceSections,
   WorkspaceView,
+  WorkspacesUnmountFinishedResult,
 } from "@yuki/client-contracts";
 import {
   DEFAULT_WORKSPACE_CLEANUP_SETTINGS,
@@ -30,15 +32,23 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
+import { showToast } from "../../components/toast";
 import { ToggleSwitch } from "../../ui/selection-controls";
-import { control, space } from "../../components/tokens";
+import { control, space, weight } from "../../components/tokens";
 import { WorkspaceHistory } from "./workspace-history";
 import { WorkspaceRemoveDialog } from "./workspace-remove-dialog";
-import { factsText, verdictText } from "../../components/workspace-text";
+import {
+  factsText,
+  layerSlotPercent,
+  layerSlotSeverity,
+  verdictText,
+} from "../../components/workspace-text";
 import { formatLocale, uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import {
+  Badge,
+  Progress,
   Selectable,
   SettingCell,
   SettingGroup,
@@ -90,6 +100,32 @@ function daysOf(count: number | null) {
     : uiText("workspacesDays", { days: count });
 }
 
+function formatUnmountSummary(result: WorkspacesUnmountFinishedResult): string {
+  const { unmounted, skippedBusy, skippedRunning, skippedOther, failed } =
+    result.counts;
+  const details: string[] = [];
+  if (skippedBusy > 0)
+    details.push(
+      uiText("workspacesUnmountSkippedBusy", { count: skippedBusy }),
+    );
+  if (skippedRunning > 0)
+    details.push(
+      uiText("workspacesUnmountSkippedRunning", { count: skippedRunning }),
+    );
+  if (skippedOther > 0)
+    details.push(
+      uiText("workspacesUnmountSkippedOther", { count: skippedOther }),
+    );
+  if (failed > 0)
+    details.push(uiText("workspacesUnmountFailedCount", { count: failed }));
+  if (unmounted === 0 && details.length === 0) {
+    return uiText("workspacesUnmountNone");
+  }
+  const head =
+    unmounted > 0 ? uiText("workspacesUnmountDone", { unmounted }) : "";
+  return [head, ...details].filter((part) => part !== "").join(" · ");
+}
+
 export function WorkspaceSettings(props: {
   phone?: boolean;
   machineId?: string;
@@ -100,7 +136,9 @@ export function WorkspaceSettings(props: {
   const features = useFeatures();
   const saving = signal(false);
   const working = signal<"scan" | "runNow">();
-  holdHostWhile(() => saving() || !!working());
+  const unmounting = signal<string>();
+  const unmountResults = signal<Record<string, string>>({});
+  holdHostWhile(() => saving() || !!working() || !!unmounting());
   const showHistory = signal(false);
   const picked = signal<readonly string[]>([]);
   // Hello carries a snapshot; without a subscription the page keeps that copy and misses every
@@ -117,6 +155,10 @@ export function WorkspaceSettings(props: {
     (
       host.section<WorkspaceSections["list"]>("workspaces", "list") ?? []
     ).filter((item) => !props.machineId || item.machineId === props.machineId);
+  const layerMachines = (): WorkspaceMachineLayerSlots[] =>
+    (report()?.layerfsMachines ?? []).filter(
+      (item) => !props.machineId || item.machineId === props.machineId,
+    );
 
   async function save(patch: Partial<WorkspaceCleanupSettings>) {
     if (saving()) return;
@@ -125,10 +167,39 @@ export function WorkspaceSettings(props: {
     saving.set(false);
   }
   async function run(action: "scan" | "runNow") {
-    if (working() || props.machineId) return;
+    if (working() || unmounting() || props.machineId) return;
     working.set(action);
+    unmountResults.set({});
     await host.action(() => host.call("workspaces", action, {}));
     working.set(undefined);
+  }
+  async function unmountFinished(machineId: string) {
+    if (unmounting() || working() || !host.can("workspaces.unmountFinished"))
+      return;
+    unmounting.set(machineId);
+    const result = await host.action(() =>
+      host.call<WorkspacesUnmountFinishedResult>(
+        "workspaces",
+        "unmountFinished",
+        { machineId },
+      ),
+    );
+    unmounting.set(undefined);
+    if (result === undefined) return;
+    const summary = formatUnmountSummary(result);
+    unmountResults.update((prev) => ({ ...prev, [machineId]: summary }));
+    const toastTone =
+      result.counts.failed > 0
+        ? ("red" as const)
+        : result.counts.unmounted > 0
+          ? ("green" as const)
+          : result.counts.skippedBusy > 0
+            ? ("warning" as const)
+            : undefined;
+    showToast({
+      title: summary,
+      ...(toastTone !== undefined ? { tone: toastTone } : {}),
+    });
   }
   const time = (at: number) =>
     new Intl.DateTimeFormat(formatLocale(), {
@@ -164,6 +235,129 @@ export function WorkspaceSettings(props: {
         <SmoothScroll style={grow} scrollbar={false}>
           <SettingsPageContainer phone={props.phone}>
             {props.header}
+            <If when={layerMachines().length > 0}>
+              <SettingGroup
+                title={uiText("workspacesLayerSlotsTitle")}
+                testID="workspaces-layerfs-slots"
+              >
+                <Each of={layerMachines()} key={(item) => item.machineId}>
+                  {(machine) => {
+                    const severity = () =>
+                      layerSlotSeverity(
+                        machine().mountedCount,
+                        machine().maxWorkspaces,
+                      );
+                    const pct = () =>
+                      layerSlotPercent(
+                        machine().mountedCount,
+                        machine().maxWorkspaces,
+                      );
+                    const ratioText = () =>
+                      uiText("workspacesLayerSlotsRatio", {
+                        used: machine().mountedCount,
+                        max: machine().maxWorkspaces,
+                      });
+                    const feedback = () =>
+                      unmountResults()[machine().machineId];
+                    return (
+                      <SettingCell
+                        testID={`workspaces-layerfs-slot-${machine().machineId}`}
+                        style={{
+                          paddingHorizontal: space[16],
+                          paddingVertical: space[12],
+                          gap: space[8],
+                        }}
+                      >
+                        <View
+                          style={{
+                            ...row,
+                            gap: space[8],
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <Label variant="small" weight={weight.medium}>
+                            {machine().machineName}
+                          </Label>
+                          <Label
+                            variant="small"
+                            mono
+                            tone={
+                              severity() === "full"
+                                ? "red"
+                                : severity() === "warning"
+                                  ? "warningInk"
+                                  : "mutedInk"
+                            }
+                          >
+                            {ratioText()}
+                          </Label>
+                        </View>
+                        <Progress
+                          value={pct()}
+                          label={ratioText()}
+                          tone={
+                            severity() === "full"
+                              ? "danger"
+                              : severity() === "warning"
+                                ? "warning"
+                                : "info"
+                          }
+                        />
+                        <If when={host.can("workspaces.unmountFinished")}>
+                          <View
+                            style={{
+                              ...row,
+                              gap: space[8],
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <Button
+                              label={
+                                unmounting() === machine().machineId
+                                  ? uiText("workspacesUnmounting")
+                                  : uiText("workspacesUnmountFinished")
+                              }
+                              accessibilityLabel={uiText(
+                                "workspacesUnmountFinishedOf",
+                                { machine: machine().machineName },
+                              )}
+                              size={control.sm}
+                              tone="plain"
+                              busy={unmounting() === machine().machineId}
+                              disabled={
+                                !!unmounting() ||
+                                !!working() ||
+                                machine().mountedCount === 0
+                              }
+                              onPress={() =>
+                                void unmountFinished(machine().machineId)
+                              }
+                            />
+                            <Label
+                              variant="caption"
+                              tone="muted"
+                              style={{ flexShrink: 1 }}
+                            >
+                              {uiText("workspacesUnmountFinishedHint")}
+                            </Label>
+                          </View>
+                        </If>
+                        <If when={feedback()}>
+                          {(text) => (
+                            <Label variant="small" tone="mutedInk">
+                              {text()}
+                            </Label>
+                          )}
+                        </If>
+                      </SettingCell>
+                    );
+                  }}
+                </Each>
+              </SettingGroup>
+            </If>
             <If
               when={!props.machineId}
               else={
@@ -397,6 +591,16 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
     task()
       ? `#${props.view.number ?? "?"} ${props.view.title ?? ""}`.trim()
       : uiText("workspacesLeftover");
+  const isMounted = () =>
+    props.view.layerfsMounted === true ||
+    props.view.facts?.layerfsMounted === true;
+  const isRunning = () =>
+    props.view.running === true || props.view.verdict?.cause === "run-going";
+  const isFinishedTask = () =>
+    task() &&
+    (props.view.status === "done" ||
+      props.view.status === "cancelled" ||
+      props.view.archived);
   return (
     <SettingCell
       style={{
@@ -408,7 +612,7 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
       }}
     >
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-        <View style={{ ...row, gap: space[4] }}>
+        <View style={{ ...row, gap: space[4], alignItems: "center" }}>
           <If when={task()}>
             <Selectable>
               <Label variant="small" tone="muted" mono lines={1}>
@@ -422,9 +626,33 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
             </Label>
           </Selectable>
         </View>
-        <Label variant="small" tone="muted" lines={1}>
-          {props.view.machineName}
-        </Label>
+        <View
+          style={{
+            ...row,
+            gap: space[8],
+            alignItems: "center",
+            flexWrap: "wrap",
+          }}
+        >
+          <Label variant="small" tone="muted" lines={1}>
+            {props.view.machineName}
+          </Label>
+          <If when={isMounted()}>
+            <Badge
+              size="caption"
+              tone={
+                isRunning() ? "blue" : isFinishedTask() ? "warning" : "neutral"
+              }
+              label={uiText(
+                isRunning()
+                  ? "workspacesLayerMountedRunning"
+                  : isFinishedTask()
+                    ? "workspacesLayerMountedFinished"
+                    : "workspacesLayerMountedIdle",
+              )}
+            />
+          </If>
+        </View>
         <If when={props.view.branch}>
           {(branch) => (
             <Selectable>

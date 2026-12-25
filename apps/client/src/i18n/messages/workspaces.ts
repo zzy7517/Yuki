@@ -172,4 +172,49 @@ export const workspacesMessages = {
     "上次清理：删除 {{removed}} 个，保留 {{kept}} 个",
   ],
   workspacesNoLookYet: ["Nothing has been looked at yet", "还没有清理过"],
+  workspacesLayerSlotsTitle: ["LayerFS mount slots", "LayerFS 挂载槽位"],
+  workspacesLayerSlotsRatio: [
+    "LayerFS mounts: {{used}} / {{max}}",
+    "LayerFS 挂载：{{used}} / {{max}}",
+  ],
+  workspacesLayerMountedRunning: [
+    "LayerFS mounted · Running",
+    "LayerFS 已挂载 · 运行中",
+  ],
+  workspacesLayerMountedFinished: [
+    "LayerFS mounted · Finished",
+    "LayerFS 已挂载 · 已结束",
+  ],
+  workspacesLayerMountedIdle: [
+    "LayerFS mounted · Idle",
+    "LayerFS 已挂载 · 空闲",
+  ],
+  workspacesUnmountFinished: ["Unmount finished mounts", "一键卸载已完成挂载"],
+  workspacesUnmountFinishedOf: [
+    "Unmount finished LayerFS mounts on {{machine}}",
+    "卸载 {{machine}} 上已完成的 LayerFS 挂载",
+  ],
+  workspacesUnmounting: ["Unmounting…", "正在卸载…"],
+  workspacesUnmountFinishedHint: [
+    "Unmounts finished tasks to free slots while keeping snapshots and uncommitted changes",
+    "只卸载已结束任务的挂载并保留快照与未合并改动，不删除代码",
+  ],
+  workspacesUnmountNone: [
+    "No finished LayerFS mounts to unmount",
+    "没有可卸载的已完成 LayerFS 挂载",
+  ],
+  workspacesUnmountDone: [
+    "Unmounted {{unmounted}} finished mount(s); snapshots kept",
+    "已卸载 {{unmounted}} 个已完成挂载，快照与改动已保留",
+  ],
+  workspacesUnmountSkippedBusy: [
+    "{{count}} busy skipped",
+    "跳过 {{count}} 个占用中",
+  ],
+  workspacesUnmountSkippedRunning: [
+    "{{count}} running skipped",
+    "跳过 {{count}} 个运行中",
+  ],
+  workspacesUnmountSkippedOther: ["{{count}} skipped", "跳过 {{count}} 个"],
+  workspacesUnmountFailedCount: ["{{count}} failed", "{{count}} 个失败"],
 };

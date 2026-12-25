@@ -32,6 +32,7 @@ import {
   type LayerSettings,
 } from "./cli";
 import { layerChecks, layerIssue, layerSystem } from "./checks";
+import { layerMountSnapshot } from "./slots";
 import { layerStorage } from "./storage";
 import { serializeLayer } from "./serialize";
 
@@ -383,7 +384,7 @@ export async function layerGuide(
   const root = resolve(directory);
   const installDir = managedLayerDir(root);
   const buildDir = managedLayerBuildDir(root);
-  if (busy.has(root) || process.env.YUKI_LAYERFS_BIN !== undefined)
+  if (busy.has(root) || process.env.YUKI_LAYERFS_BIN === "")
     return {
       status: await manageLayer(
         root,
@@ -397,19 +398,27 @@ export async function layerGuide(
       buildDir,
     };
   const settings = await layerSettings(root);
-  const [requirements, system, bin, storage] = await Promise.all([
+  const [requirements, system, bin, storage, snapshot] = await Promise.all([
     layerChecks(root),
     layerSystem(),
     installedLayer(root, settings),
     layerStorage(root),
+    layerMountSnapshot(root, { includeWhenInactive: true }).catch(
+      () => undefined,
+    ),
   ]);
+  const status =
+    process.env.YUKI_LAYERFS_BIN !== undefined
+      ? selection(bin, settings, packages)
+      : (layerIssue(requirements) ?? selection(bin, settings, packages));
   return {
-    status: layerIssue(requirements) ?? selection(bin, settings, packages),
+    status,
     checks: {
       ...requirements,
       ...system,
       installed: bin !== undefined,
       ...(storage && { storage }),
+      ...(snapshot && { slots: snapshot.slots }),
     },
     installDir,
     buildDir,

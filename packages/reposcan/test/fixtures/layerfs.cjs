@@ -7,14 +7,49 @@ const [family, op, name, arg, ...flags] = process.argv.slice(2);
 const root = process.env.LAYERFS_ROOT;
 const at = (...names) => join(root, ...names);
 const copy = (a, b) => fs.cpSync(a, b, { recursive: true });
+const hostMachine = process.platform === "darwin" ? "macos-host" : "linux-host";
 const answer = (data) => {
   console.log(JSON.stringify(data));
   process.exit(0);
 };
-const refuse = (error) => {
-  console.error(JSON.stringify({ error, message: error }));
+const refuse = (error, message = error) => {
+  console.error(JSON.stringify({ error, message }));
   process.exit(125);
 };
+const machineRecordPath = (machine = hostMachine) =>
+  at("home", "machine", machine, "record.json");
+const readMachineRecord = (machine = hostMachine) => {
+  const file = machineRecordPath(machine);
+  if (!fs.existsSync(file)) return undefined;
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+};
+const writeMachineRecord = (data, machine = hostMachine) => {
+  const file = machineRecordPath(machine);
+  fs.mkdirSync(join(root, "home", "machine", machine), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data));
+};
+const listMounted = () => {
+  if (!fs.existsSync(root)) return [];
+  const items = [];
+  for (const file of fs.readdirSync(root)) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(at(file), "utf8"));
+      if (parsed && typeof parsed.workspace === "string" && parsed.path) {
+        items.push(parsed);
+      }
+    } catch {
+      // Ignore non-mount JSON files.
+    }
+  }
+  return items;
+};
+const capacity = () => {
+  const rec = readMachineRecord();
+  return rec && Number.isInteger(rec.workspaces) ? rec.workspaces : 16;
+};
+const daemonAlive = () =>
+  listMounted().length > 0 || fs.existsSync(at("daemon-running"));
 if (
   !root ||
   !root.match(/yuki-(layer-test|test|remote|ssh)-/) ||
@@ -37,7 +72,90 @@ switch (family + "." + op) {
   case "home.get":
     answer({ state: "ready", version: "2.0.0" });
   case "home.init":
-    answer({ home: root });
+    fs.mkdirSync(at("home", "machine", hostMachine), { recursive: true });
+    if (!fs.existsSync(machineRecordPath())) {
+      writeMachineRecord({ v: 1, name: hostMachine, platform: "host" });
+    }
+    answer({ home: at("home") });
+  case "machine.get": {
+    if (name !== "linux-host" && name !== "macos-host") refuse("NotFound");
+    answer({
+      platform: "host",
+      state: "ready",
+      machine: name,
+      sandboxes: fs.existsSync(at("home", "sandbox", "host")) ? ["host"] : [],
+    });
+  }
+  case "machine.update": {
+    if (name !== "linux-host" && name !== "macos-host") refuse("NotFound");
+    const idx = process.argv.indexOf("--workspaces");
+    if (idx < 0) refuse("InvalidInput");
+    const raw = Number(process.argv[idx + 1]);
+    if (!Number.isInteger(raw) || raw < 1 || raw > 256) refuse("InvalidInput");
+    if (daemonAlive()) {
+      refuse(
+        "InUse",
+        `Sandbox host runs on machine ${name}: unmount its Workspaces and wait for its daemons to end once idle`,
+      );
+    }
+    const prev = readMachineRecord(name) ?? {
+      v: 1,
+      name,
+      platform: "host",
+    };
+    writeMachineRecord({ ...prev, workspaces: raw }, name);
+    // Real layerfs 2.0.0 prints workspaces: null in machine update --detail for host machines.
+    answer({
+      ok: true,
+      outcome: "updated",
+      machine: name,
+      platform: "host",
+      workspaces: null,
+    });
+  }
+  case "sandbox.get": {
+    if (name !== "host") refuse("NotFound");
+    const mounted = listMounted();
+    if (mounted.length === 0 && !fs.existsSync(at("home", "sandbox", "host"))) {
+      refuse("NotFound", "no Sandbox named host");
+    }
+    const max = capacity();
+    const alive = daemonAlive();
+    answer({
+      state: "ready",
+      sandbox: "host",
+      machine: hostMachine,
+      workspace_capacity: max,
+      workspaces: mounted.map((item) => ({
+        workspace: item.workspace,
+        branch: item.branch,
+        path: item.path,
+        state: "ready",
+      })),
+      daemons: [
+        {
+          store: "tasks",
+          workspaces: max,
+          started: true,
+          mounted: alive ? mounted.length : null,
+          ended: !alive,
+        },
+      ],
+    });
+  }
+  case "workspace.list": {
+    const mounted = listMounted();
+    if (mounted.length === 0 && !fs.existsSync(at("home", "sandbox", "host"))) {
+      refuse("NotFound", "no Sandbox named host");
+    }
+    answer({
+      items: mounted.map((item) => ({
+        workspace: item.workspace,
+        branch: item.branch,
+        caller: process.env.LAYERFS_CALLER,
+      })),
+    });
+  }
   case "store.get":
   case "project.get":
     if (!fs.existsSync(at(name))) refuse("NotFound");
@@ -91,7 +209,9 @@ switch (family + "." + op) {
     const workspace = "host:" + flags[flags.indexOf("--name") + 1];
     if (fs.existsSync(state(workspace))) refuse("Exists");
     if (fs.existsSync(at("fail-mount"))) refuse("Unavailable");
+    if (listMounted().length >= capacity()) refuse("Capacity");
     copy(at(name, arg), path);
+    fs.mkdirSync(at("home", "sandbox", "host"), { recursive: true });
     fs.writeFileSync(
       state(workspace),
       JSON.stringify({ path, workspace, branch: arg, project: name }),
@@ -118,6 +238,7 @@ switch (family + "." + op) {
       refuse("Busy");
     }
     if (!force && fs.existsSync(at("busy"))) refuse("Busy");
+    if (!discard && fs.existsSync(at("dirty-on-unmount"))) refuse("Dirty");
     if (fs.existsSync(path)) {
       for (const f of fs.readdirSync(path))
         fs.rmSync(join(path, f), { recursive: true, force: true });

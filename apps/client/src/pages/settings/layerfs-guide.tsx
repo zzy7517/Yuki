@@ -6,6 +6,7 @@ import type {
 import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { openUrl, View } from "nsh";
 import { Button, Label, row } from "../../components";
+import { layerSlotSeverity } from "../../components/workspace-text";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { CopyButton } from "../../ui";
@@ -60,6 +61,16 @@ const validSize = (bytes: number): boolean =>
 
 export function LayerChecklist(props: { checks: Checks }) {
   const data = () => props.checks;
+  const slots = () => {
+    const value = data().slots;
+    return value &&
+      Number.isSafeInteger(value.mountedCount) &&
+      value.mountedCount >= 0 &&
+      Number.isSafeInteger(value.maxWorkspaces) &&
+      value.maxWorkspaces >= 1
+      ? value
+      : undefined;
+  };
   const storage = (): LayerStorage | undefined => {
     const usage = data().storage;
     return usage && validSize(usage.sharedBytes) ? usage : undefined;
@@ -101,6 +112,21 @@ export function LayerChecklist(props: { checks: Checks }) {
         name={uiText("layerProgram")}
         value={uiText(data().installed ? "layerDetected" : "layerMissing")}
       />
+      <If when={slots()}>
+        {(value) => (
+          <Check
+            name={uiText("layerMountSlots")}
+            value={uiText("layerMountSlotsValue", {
+              used: value().mountedCount,
+              max: value().maxWorkspaces,
+            })}
+            issue={
+              layerSlotSeverity(value().mountedCount, value().maxWorkspaces) !==
+              "normal"
+            }
+          />
+        )}
+      </If>
       <If when={storage()}>
         {(usage) => (
           <>
