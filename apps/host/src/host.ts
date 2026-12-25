@@ -30,6 +30,7 @@ import { Machines } from "./machines";
 import { createWire } from "./pipe/wire-service";
 import { type PipeServer, servePipe } from "./pipe/serve";
 import { Projects } from "./projects";
+import { ADHD_STYLE } from "./project-style";
 import {
   RustAccelerationService,
   type LocalRustOptions,
@@ -424,11 +425,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
       conversationTools.serve(agentId, conversationId, scope),
     browserTools: (agentId, conversationId, scope) =>
       browserTools.serve(agentId, conversationId, scope),
-    rustAcceleration: async (record) => {
+    projectSettings: async (record) => {
       const pid = projectIdForSession(record);
       const project = pid === null ? null : (projects.get(pid) ?? null);
       const agentMachine = agents.get(record.agentId)?.machineId ?? primary.id;
-      return await rustAcceleration.resolveForProject(project, agentMachine);
+      return {
+        rust: await rustAcceleration.resolveForProject(project, agentMachine),
+        style:
+          project?.kind === "project" && project.adhdMode === true
+            ? ADHD_STYLE
+            : "",
+      };
     },
   });
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that

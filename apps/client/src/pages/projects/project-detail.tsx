@@ -88,6 +88,62 @@ const propertyHeight = 32;
 const activityOf = (project: ProjectView) =>
   project.lastActivityAt ?? project.updatedAt;
 
+function ProjectToggle(props: {
+  project: ProjectView;
+  field: "shareReports" | "adhdMode";
+  testID: string;
+  label: string;
+  hint: string;
+}) {
+  const host = useHost();
+  const saving = signal(false);
+  async function save(checked: boolean) {
+    if (saving() || props.project.archived) return;
+    const projectId = props.project.id;
+    const patch = { [props.field]: checked };
+    saving.set(true);
+    try {
+      await host.optimistic(projectId, patch, () =>
+        host.call("projects", "update", { projectId, ...patch }),
+      );
+    } catch (problem) {
+      showToast({
+        title: uiText("saveFailed"),
+        body: problemText(problem, host.names),
+        tone: "red",
+      });
+    } finally {
+      saving.set(false);
+    }
+  }
+  return (
+    <View style={{ paddingTop: space[4], gap: space[8] }}>
+      <View
+        testID={props.testID}
+        style={{
+          ...row,
+          alignItems: "center",
+          gap: space[12],
+          minHeight: propertyHeight,
+        }}
+      >
+        <Label variant="small" lines={1} style={{ flex: 1 }}>
+          {props.label}
+        </Label>
+        <ToggleSwitch
+          label={props.label}
+          checked={props.project[props.field] === true}
+          disabled={saving() || props.project.archived}
+          onChange={save}
+        />
+      </View>
+      <Label variant="caption" tone="muted">
+        {props.hint}
+      </Label>
+    </View>
+  );
+}
+
 /**
  * A project's page: its name (which can be changed) and where it is; what the user wrote about it
  * for the agents, and how its tasks stand; and, as a tab of its own, the task board with this
@@ -118,25 +174,6 @@ export function ProjectDetail(props: {
   const c = colors();
   const features = useFeatures();
   const phone = () => props.layout === "phone";
-  /** Whether the project's agents are told of task reports they have not seen. */
-  const sharing = signal(false);
-  function setShareReports(shareReports: boolean) {
-    const id = project().id;
-    if (sharing()) return;
-    sharing.set(true);
-    void host
-      .optimistic(id, { shareReports }, () =>
-        host.call("projects", "update", { projectId: id, shareReports }),
-      )
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("saveFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      })
-      .finally(() => sharing.set(false));
-  }
   const isGitProject = () => project().mode === "git";
   const converting = signal(false);
   const convertOpen = signal(false);
@@ -563,36 +600,40 @@ export function ProjectDetail(props: {
             onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
           />
         </If>
+        <If
+          when={
+            host.can("projects.update") &&
+            project().kind === "project" &&
+            project().adhdMode !== undefined
+          }
+        >
+          <RailSection
+            label={uiText("projectReplyStyle")}
+            folded={isFolded("replyStyle")}
+            onToggle={() => fold("replyStyle")}
+          >
+            <ProjectToggle
+              project={project()}
+              field="adhdMode"
+              testID="project-adhd-mode"
+              label={uiText("adhdMode")}
+              hint={uiText("adhdModeHint")}
+            />
+          </RailSection>
+        </If>
         <If when={host.can("projects.update")}>
           <RailSection
             label={uiText("projectReportsSection")}
             folded={isFolded("reports")}
             onToggle={() => fold("reports")}
           >
-            <View style={{ paddingTop: space[4], gap: space[8] }}>
-              <View
-                testID="project-share-reports"
-                style={{
-                  ...row,
-                  alignItems: "center",
-                  gap: space[12],
-                  minHeight: propertyHeight,
-                }}
-              >
-                <Label variant="small" lines={1} style={{ flex: 1 }}>
-                  {uiText("shareReports")}
-                </Label>
-                <ToggleSwitch
-                  label={uiText("shareReports")}
-                  checked={project().shareReports === true}
-                  disabled={sharing() || project().archived}
-                  onChange={setShareReports}
-                />
-              </View>
-              <Label variant="caption" tone="muted">
-                {uiText("shareReportsHint")}
-              </Label>
-            </View>
+            <ProjectToggle
+              project={project()}
+              field="shareReports"
+              testID="project-share-reports"
+              label={uiText("shareReports")}
+              hint={uiText("shareReportsHint")}
+            />
           </RailSection>
         </If>
         <If

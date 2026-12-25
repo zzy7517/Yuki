@@ -11,9 +11,14 @@ import {
   type SessionOptions,
 } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
-import type { AgentResults, ConversationSummary } from "@yuki/client-contracts";
+import {
+  AGENT_RUNTIMES,
+  type AgentResults,
+  type ConversationSummary,
+} from "@yuki/client-contracts";
+import { offered } from "@yuki/runtimes";
 import { describe, expect, it } from "vitest";
-import { registryOf, World, type Turn } from "./world";
+import { registryOf, runtimeOf, World, type Turn } from "./world";
 
 /** The agent's words, as the host gives them to a session it opens. */
 const INSTRUCTIONS = "Be brief.";
@@ -352,6 +357,56 @@ describe("a session an option was refused at open", () => {
       await again.stop();
     }
   });
+});
+
+it("delivers the style once under each built-in runtime's declared prompt support", async () => {
+  const { registry } = offered();
+  const runtimes = AGENT_RUNTIMES.map((id) => ({
+    ...runtimeOf(id, (turn) => {
+      turn.say([turn.options.appendSystemPrompt, turn.input].join("\n"));
+    }),
+    refusedSessionOptions: registry.get(id)?.refusedSessionOptions ?? {},
+  }));
+  const world = await World.start({ runtimes: registryOf(...runtimes) });
+  try {
+    const { project } = await world.project();
+    await world.call("projects", "update", {
+      projectId: project.id,
+      adhdMode: true,
+    });
+    for (const id of AGENT_RUNTIMES) {
+      const agent = await world.agent(id, id);
+      const conversation = await world.workerChat(project.id, agent.id);
+      const answer = await said(world, conversation.id, "hello");
+      expect(answer.match(/i-have-adhd/g), id).toHaveLength(1);
+    }
+  } finally {
+    await world.stop();
+  }
+});
+
+it("keeps commands verbatim and gives the first ordinary turn the style when the runtime refuses system prompts", async () => {
+  const into: Opens = { seen: [], inputs: [] };
+  const runtime = refusing(talking(into, "claude"), (options) =>
+    options.appendSystemPrompt ? "appendSystemPrompt" : null,
+  );
+  const world = await World.start({ runtimes: registryOf(runtime) });
+  try {
+    const { conversation } = await chat(world, "claude");
+    await world.call("projects", "update", {
+      projectId: conversation.projectId,
+      adhdMode: true,
+    });
+    await said(world, conversation.id, "/review the diff");
+    expect(into.inputs[0]).toBe("/review the diff");
+    await said(world, conversation.id, "hello");
+    expect(into.inputs[1]).toContain(INSTRUCTIONS);
+    expect(into.inputs[1]).toContain("i-have-adhd");
+    await said(world, conversation.id, "again");
+    expect(into.inputs[2]).not.toContain("i-have-adhd");
+  } finally {
+    await world.stop();
+  }
 });
 
 describe("Leader launch policy", () => {

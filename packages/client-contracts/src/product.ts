@@ -284,6 +284,8 @@ export interface ProjectView {
    * reports they have not seen. Off by default. Absent from an older host.
    */
   shareReports?: boolean;
+  /** Use the built-in i-have-adhd style for project sessions. Off by default, absent on older hosts. */
+  adhdMode?: boolean;
   /**
    * Project-level Rust build acceleration override (`inherit` follows its host,
    * `enabled` forces it on when installed, `disabled` forces stock Cargo).
@@ -1668,6 +1670,7 @@ export interface ProjectArgs {
     archived?: boolean;
     /** Whether the project's agents are told of task reports they have not seen. */
     shareReports?: boolean;
+    adhdMode?: boolean;
     /** Project-level Rust build acceleration mode: inherit host setting, enable, or disable. */
     rustAcceleration?: RustAccelerationMode;
   };

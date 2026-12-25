@@ -104,4 +104,5 @@ Yuki 使用 [Apache-2.0](LICENSE) 许可，第三方代码与资源保留各自�
 - Yuki 使用了 [eta](https://github.com/0xfe-project/eta)（[MIT](scripts/vendor/eta-LICENSE)）、[Orca](https://github.com/stablyai/orca)（[MIT](scripts/vendor/orca-LICENSE)）和 [Paseo](https://github.com/getpaseo/paseo)（[Apache-2.0](packages/client-contracts/src/places/LICENSE)）的部分代码。
 - 感谢 [oar](https://github.com/botiverse/oar) 提供会话运行支持、[nsh](https://github.com/longbridge/nsh) 提供多端客户端框架，以及 [Multica](https://github.com/multica-ai/multica) 和 [Magpie](https://github.com/yetone/magpie) 提供设计灵感。
 - [Tone UI](https://github.com/realchendahuang/tonenote)（© 2026 ToneNote Contributors）、[角色模板](https://github.com/unicodef1wn/grokbot-field-notes)（© 2026 unicodef1wn）和[价格数据](https://models.dev)（© 2025 models.dev）适用相同的 [MIT 许可条款](scripts/vendor/eta-LICENSE#L5-L21)。
+- 项目内的 ADHD 模式改编自 [i-have-adhd](https://github.com/ayghri/i-have-adhd/blob/main/skills/i-have-adhd/SKILL.md)（© 2026 Ayoub Ghriss），适用 [MIT 许可条款](scripts/vendor/eta-LICENSE#L5-L21)。
 - 内嵌字体 Inter、Instrument Sans 与 IBM Plex Mono 使用 SIL OFL 1.1。商标归各自所有者所有。
