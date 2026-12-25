@@ -44,6 +44,18 @@ export function localDayKey(epochMs: number, tzOffsetMinutes?: number): string {
   return `${y}-${m}-${d}`;
 }
 
+/** Convert an epoch-ms instant to the viewer's local hour (`0..23`). */
+export function localHourOf(epochMs: number, tzOffsetMinutes?: number): number {
+  const offset = tzOffsetMinutes ?? new Date(epochMs).getTimezoneOffset();
+  const shifted = new Date(epochMs - offset * 60_000);
+  return shifted.getUTCHours();
+}
+
+/** Weekday index (`0` = Sun .. `6` = Sat) for a `YYYY-MM-DD` calendar key. */
+export function weekdayOfDayKey(day: string): number {
+  return new Date(`${day}T00:00:00Z`).getUTCDay();
+}
+
 /** Calendar arithmetic on `YYYY-MM-DD` keys without DST drift. */
 export function addLocalDays(day: string, delta: number): string {
   const date = new Date(`${day}T00:00:00Z`);
@@ -180,6 +192,157 @@ export interface UnpricedModelRow {
   readonly tokens: number;
 }
 
+export type UsageHeatLevel = 0 | 1 | 2 | 3 | 4;
+
+export interface UsageHeatScale {
+  readonly referenceValue: number;
+  readonly intensity: (value: number) => number;
+  readonly level: (value: number) => UsageHeatLevel;
+}
+
+const HEAT_MIN_INTENSITY = 0.12;
+const HEAT_REFERENCE_PERCENTILE = 0.9;
+const CALENDAR_WEEKS = 10;
+const CALENDAR_DAYS_PER_WEEK = 7;
+
+/**
+ * Continuous, outlier-resistant intensity ramp (90th-percentile anchor + gamma 0.6)
+ * mapped into both continuous `[0, 1]` intensity (for dot sizing) and discrete `0..4` heat levels.
+ */
+export function createHeatScale(
+  values: readonly number[],
+  percentile: number = HEAT_REFERENCE_PERCENTILE,
+): UsageHeatScale {
+  const active = values
+    .filter((v) => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  const maxVal = active.at(-1) ?? 0;
+  const pctIdx =
+    active.length > 0
+      ? Math.min(
+          active.length - 1,
+          Math.floor((active.length - 1) * percentile),
+        )
+      : 0;
+  const pctVal = active[pctIdx] ?? 0;
+  const referenceValue = pctVal > 0 ? pctVal : maxVal;
+
+  const intensity = (value: number): number => {
+    if (!Number.isFinite(value) || value <= 0 || referenceValue <= 0) return 0;
+    const normalized = Math.min(1, value / referenceValue);
+    return HEAT_MIN_INTENSITY + (1 - HEAT_MIN_INTENSITY) * normalized ** 0.6;
+  };
+
+  const level = (value: number): UsageHeatLevel => {
+    const t = intensity(value);
+    if (t <= 0) return 0;
+    if (t <= 0.34) return 1;
+    if (t <= 0.58) return 2;
+    if (t <= 0.82) return 3;
+    return 4;
+  };
+
+  return { referenceValue, intensity, level };
+}
+
+export interface UsageHourCell {
+  readonly day: string;
+  readonly hour: number;
+  readonly key: string;
+  readonly value: number;
+  readonly intensity: number;
+  readonly level: UsageHeatLevel;
+  readonly metrics: UsageSummaryMetrics;
+}
+
+export interface UsageWeekRow {
+  readonly day: string;
+  readonly weekday: number;
+  readonly dayOfMonth: number;
+  readonly hours: readonly UsageHourCell[];
+}
+
+export interface UsageCalendarCell {
+  readonly day: string;
+  readonly weekday: number;
+  readonly dayOfMonth: number;
+  readonly month: number;
+  readonly year: number;
+  readonly isToday: boolean;
+  readonly isFuture: boolean;
+  readonly inWindow: boolean;
+  readonly value: number;
+  readonly intensity: number;
+  readonly level: UsageHeatLevel;
+  readonly metrics: UsageSummaryMetrics;
+}
+
+export interface UsageCalendarMonthLabel {
+  readonly column: number;
+  readonly month: number;
+  readonly year: number;
+}
+
+export interface UsageCalendarGrid {
+  readonly weeks: readonly (readonly UsageCalendarCell[])[];
+  readonly cells: readonly UsageCalendarCell[];
+  readonly monthLabels: readonly UsageCalendarMonthLabel[];
+  readonly maxValue: number;
+  readonly referenceValue: number;
+}
+
+export interface UsageCompositionSegment {
+  readonly id: string;
+  readonly label: string;
+  readonly value: number;
+  readonly share: number;
+  readonly isOther: boolean;
+  readonly provider?: string | undefined;
+  readonly model?: string | undefined;
+  readonly agentId?: string | null | undefined;
+}
+
+export interface UsageTrendSeriesDef {
+  readonly id: string;
+  readonly label: string;
+  readonly total: number;
+  readonly isOther: boolean;
+  readonly provider?: string | undefined;
+  readonly model?: string | undefined;
+  readonly agentId?: string | null | undefined;
+}
+
+export interface UsageTrendBucket {
+  readonly key: string;
+  readonly label: string;
+  readonly total: number;
+  readonly values: readonly number[];
+}
+
+export interface UsageStackedTrend {
+  readonly series: readonly UsageTrendSeriesDef[];
+  readonly buckets: readonly UsageTrendBucket[];
+  readonly maxBucketTotal: number;
+}
+
+export interface UsageActivityStats {
+  readonly peakLabel: string | null;
+  readonly peakValue: number;
+  readonly activeSlots: number;
+  readonly totalSlots: number;
+  readonly activeDays: number;
+  readonly dailyAverage: number;
+  readonly hourlyAverage: number;
+}
+
+export interface UsageDayDetail {
+  readonly day: string;
+  readonly weekday: number;
+  readonly summary: UsageSummaryMetrics;
+  readonly models: readonly UsageModelRow[];
+  readonly agents: readonly UsageAgentRow[];
+}
+
 export interface UsageDashboard {
   readonly today: string;
   readonly sinceDay: string | null;
@@ -190,6 +353,14 @@ export interface UsageDashboard {
   readonly summary: UsageSummaryMetrics;
   readonly comparison: UsageComparison;
   readonly dailySeries: readonly UsageDayPoint[];
+  readonly hourlyToday: readonly UsageHourCell[];
+  readonly hourlyWeek: readonly UsageWeekRow[];
+  readonly calendar: UsageCalendarGrid;
+  readonly modelComposition: readonly UsageCompositionSegment[];
+  readonly agentComposition: readonly UsageCompositionSegment[];
+  readonly byModelTrend: UsageStackedTrend;
+  readonly byAgentTrend: UsageStackedTrend;
+  readonly activityStats: UsageActivityStats;
   readonly agents: readonly UsageAgentRow[];
   readonly models: readonly UsageModelRow[];
   readonly providers: readonly UsageProviderRow[];
@@ -406,6 +577,381 @@ function collectUnpriced(
   return [...map.values()].sort((a, b) => b.tokens - a.tokens);
 }
 
+function metricOf(m: UsageSummaryMetrics, metric: UsageMetricKey): number {
+  if (m.noData) return 0;
+  return metric === "cost" ? (m.cost ?? 0) : m.displayTokens;
+}
+
+function hourCellKey(day: string, hour: number): string {
+  return `${day}T${String(hour).padStart(2, "0")}`;
+}
+
+function buildCompositionSegments(
+  items: readonly {
+    id: string;
+    label: string;
+    value: number;
+    provider?: string | undefined;
+    model?: string | undefined;
+    agentId?: string | null | undefined;
+  }[],
+  limit = 4,
+): UsageCompositionSegment[] {
+  const positive = items.filter(
+    (item) => Number.isFinite(item.value) && item.value > 0,
+  );
+  if (positive.length === 0) return [];
+  const visible = positive.slice(0, limit);
+  const hidden = positive.slice(limit);
+  const total = positive.reduce((sum, item) => sum + item.value, 0);
+  const segments: UsageCompositionSegment[] = visible.map((item) => ({
+    id: item.id,
+    label: item.label,
+    value: item.value,
+    share: total > 0 ? item.value / total : 0,
+    isOther: false,
+    provider: item.provider,
+    model: item.model,
+    agentId: item.agentId,
+  }));
+  if (hidden.length > 0) {
+    const restValue = hidden.reduce((sum, item) => sum + item.value, 0);
+    segments.push({
+      id: "__other__",
+      label: "__other__",
+      value: restValue,
+      share: total > 0 ? restValue / total : 0,
+      isOther: true,
+    });
+  }
+  return segments;
+}
+
+function buildCalendarGrid(
+  byDay: ReadonlyMap<string, BucketAcc>,
+  today: string,
+  rangeDaySet: ReadonlySet<string>,
+  sinceDay: string | null,
+  metric: UsageMetricKey,
+  includeCacheReads: boolean,
+): UsageCalendarGrid {
+  const todayDow = weekdayOfDayKey(today);
+  const gridEnd = addLocalDays(today, CALENDAR_DAYS_PER_WEEK - 1 - todayDow);
+  const totalCells = CALENDAR_WEEKS * CALENDAR_DAYS_PER_WEEK;
+  const gridStart = addLocalDays(gridEnd, -(totalCells - 1));
+
+  const rawCells = Array.from({ length: totalCells }, (_, idx) => {
+    const day = addLocalDays(gridStart, idx);
+    const isFuture = day > today;
+    const acc = byDay.get(day) ?? emptyAcc();
+    const noData =
+      isFuture || sinceDay === null || (day < sinceDay && acc.requests === 0);
+    const metrics = finalizeMetrics(acc, includeCacheReads, noData);
+    const value = isFuture ? 0 : metricOf(metrics, metric);
+    const month = Number.parseInt(day.slice(5, 7), 10);
+    const year = Number.parseInt(day.slice(0, 4), 10);
+    const dayOfMonth = Number.parseInt(day.slice(8, 10), 10);
+    return {
+      day,
+      weekday: idx % CALENDAR_DAYS_PER_WEEK,
+      dayOfMonth,
+      month,
+      year,
+      isToday: day === today,
+      isFuture,
+      inWindow: !isFuture && rangeDaySet.has(day),
+      value,
+      metrics,
+    };
+  });
+
+  const scale = createHeatScale(
+    rawCells.filter((c) => !c.isFuture).map((c) => c.value),
+  );
+  const maxValue = rawCells.reduce((peak, c) => Math.max(peak, c.value), 0);
+  const cells: UsageCalendarCell[] = rawCells.map((c) => ({
+    ...c,
+    intensity: c.isFuture ? 0 : scale.intensity(c.value),
+    level: c.isFuture ? 0 : scale.level(c.value),
+  }));
+
+  const weeks: UsageCalendarCell[][] = Array.from(
+    { length: CALENDAR_WEEKS },
+    (_, col) =>
+      cells.slice(
+        col * CALENDAR_DAYS_PER_WEEK,
+        (col + 1) * CALENDAR_DAYS_PER_WEEK,
+      ),
+  );
+
+  const candidates: UsageCalendarMonthLabel[] = [];
+  let prevMonth = -1;
+  for (let col = 0; col < weeks.length; col++) {
+    const first = weeks[col]![0]!;
+    if (first.month === prevMonth) continue;
+    prevMonth = first.month;
+    candidates.push({ column: col, month: first.month, year: first.year });
+  }
+  const monthLabels: UsageCalendarMonthLabel[] = [];
+  let nextCol = CALENDAR_WEEKS;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const cand = candidates[i]!;
+    if (nextCol - cand.column < 2 && monthLabels.length > 0) continue;
+    nextCol = cand.column;
+    monthLabels.unshift(cand);
+  }
+
+  return {
+    weeks,
+    cells,
+    monthLabels,
+    maxValue,
+    referenceValue: scale.referenceValue,
+  };
+}
+
+function buildStackedTrend(
+  tagged: readonly { bucket: UsageHourBucket; day: string; hour: number }[],
+  range: UsageRangeKey,
+  today: string,
+  rangeDays: readonly string[],
+  filter: UsageFilter,
+  metric: UsageMetricKey,
+  includeCacheReads: boolean,
+  dimension: "model" | "agent",
+  maxSeries = 4,
+): UsageStackedTrend {
+  const hourlyMode = range === "today";
+  const slotKeys = hourlyMode
+    ? Array.from({ length: 24 }, (_, h) => ({
+        key: hourCellKey(today, h),
+        label: `${String(h).padStart(2, "0")}:00`,
+      }))
+    : rangeDays.map((day) => ({ key: day, label: shortDayLabel(day) }));
+  const slotIndex = new Map(slotKeys.map((s, idx) => [s.key, idx]));
+
+  const seriesTotals = new Map<
+    string,
+    {
+      id: string;
+      label: string;
+      provider?: string | undefined;
+      model?: string | undefined;
+      agentId?: string | null | undefined;
+      acc: BucketAcc;
+      bySlot: Map<number, BucketAcc>;
+    }
+  >();
+
+  for (const { bucket, day, hour } of tagged) {
+    if (!matchesFilter(bucket, filter)) continue;
+    const sk = hourlyMode ? hourCellKey(day, hour) : day;
+    const idx = slotIndex.get(sk);
+    if (idx === undefined) continue;
+
+    const id =
+      dimension === "model"
+        ? modelFilterKey(bucket.provider, bucket.model)
+        : bucket.agentId === null
+          ? "\u0000null"
+          : bucket.agentId;
+    let entry = seriesTotals.get(id);
+    if (entry === undefined) {
+      entry = {
+        id,
+        label:
+          dimension === "model"
+            ? bucket.model
+            : bucket.agentId === null
+              ? "__no_agent__"
+              : bucket.agentId,
+        provider: dimension === "model" ? bucket.provider : undefined,
+        model: dimension === "model" ? bucket.model : undefined,
+        agentId: dimension === "agent" ? bucket.agentId : undefined,
+        acc: emptyAcc(),
+        bySlot: new Map(),
+      };
+      seriesTotals.set(id, entry);
+    }
+    addBucket(entry.acc, bucket);
+    let slotAcc = entry.bySlot.get(idx);
+    if (slotAcc === undefined) {
+      slotAcc = emptyAcc();
+      entry.bySlot.set(idx, slotAcc);
+    }
+    addBucket(slotAcc, bucket);
+  }
+
+  const ranked = [...seriesTotals.values()]
+    .map((entry) => {
+      const m = finalizeMetrics(entry.acc, includeCacheReads);
+      return {
+        ...entry,
+        total: metricOf(m, metric),
+      };
+    })
+    .filter((entry) => entry.total > 0)
+    .sort((a, b) => b.total - a.total || a.label.localeCompare(b.label));
+
+  if (ranked.length === 0) {
+    return { series: [], buckets: [], maxBucketTotal: 0 };
+  }
+
+  const visible = ranked.slice(0, maxSeries);
+  const hidden = ranked.slice(maxSeries);
+
+  const series: UsageTrendSeriesDef[] = visible.map((entry) => ({
+    id: entry.id,
+    label: entry.label,
+    total: entry.total,
+    isOther: false,
+    provider: entry.provider,
+    model: entry.model,
+    agentId: entry.agentId,
+  }));
+
+  if (hidden.length > 0) {
+    series.push({
+      id: "__other__",
+      label: "__other__",
+      total: hidden.reduce((sum, entry) => sum + entry.total, 0),
+      isOther: true,
+    });
+  }
+
+  let maxBucketTotal = 0;
+  const buckets: UsageTrendBucket[] = slotKeys.map((slot, idx) => {
+    const values = visible.map((entry) => {
+      const slotAcc = entry.bySlot.get(idx);
+      if (!slotAcc) return 0;
+      return metricOf(finalizeMetrics(slotAcc, includeCacheReads), metric);
+    });
+    if (hidden.length > 0) {
+      let otherVal = 0;
+      for (const entry of hidden) {
+        const slotAcc = entry.bySlot.get(idx);
+        if (!slotAcc) continue;
+        otherVal += metricOf(
+          finalizeMetrics(slotAcc, includeCacheReads),
+          metric,
+        );
+      }
+      values.push(otherVal);
+    }
+    const total = values.reduce((sum, v) => sum + v, 0);
+    if (total > maxBucketTotal) maxBucketTotal = total;
+    return {
+      key: slot.key,
+      label: slot.label,
+      total,
+      values,
+    };
+  });
+
+  return { series, buckets, maxBucketTotal };
+}
+
+/**
+ * Compute single-day breakdown for the inline Day Detail drawer (works for any day in the
+ * 65-day hourly window, as well as legacy hosts).
+ */
+export function buildUsageDayDetail(
+  input: Pick<
+    UsageDashboardInput,
+    | "hourly"
+    | "legacy"
+    | "metric"
+    | "includeCacheReads"
+    | "filter"
+    | "tzOffsetMinutes"
+  > & { readonly day: string },
+): UsageDayDetail {
+  const weekday = weekdayOfDayKey(input.day);
+  if (input.hourly === undefined && input.legacy !== undefined) {
+    const match = input.legacy.days.find((d) => d.day === input.day);
+    const acc = emptyAcc();
+    if (match) addLegacyTotals(acc, match);
+    return {
+      day: input.day,
+      weekday,
+      summary: finalizeMetrics(acc, input.includeCacheReads, !match),
+      models: [],
+      agents: [],
+    };
+  }
+
+  const hourly = input.hourly ?? [];
+  const summaryAcc = emptyAcc();
+  const modelMap = new Map<
+    string,
+    { key: string; provider: string; model: string; acc: BucketAcc }
+  >();
+  const agentMap = new Map<
+    string,
+    { agentId: string | null; acc: BucketAcc }
+  >();
+
+  for (const bucket of hourly) {
+    if (localDayKey(bucket.hour, input.tzOffsetMinutes) !== input.day) continue;
+    if (!matchesFilter(bucket, input.filter)) continue;
+    addBucket(summaryAcc, bucket);
+
+    const mk = modelFilterKey(bucket.provider, bucket.model);
+    let mEntry = modelMap.get(mk);
+    if (mEntry === undefined) {
+      mEntry = {
+        key: mk,
+        provider: bucket.provider,
+        model: bucket.model,
+        acc: emptyAcc(),
+      };
+      modelMap.set(mk, mEntry);
+    }
+    addBucket(mEntry.acc, bucket);
+
+    const ak = bucket.agentId === null ? "\u0000null" : bucket.agentId;
+    let aEntry = agentMap.get(ak);
+    if (aEntry === undefined) {
+      aEntry = { agentId: bucket.agentId, acc: emptyAcc() };
+      agentMap.set(ak, aEntry);
+    }
+    addBucket(aEntry.acc, bucket);
+  }
+
+  const models = sortByMetric(
+    [...modelMap.values()].map(
+      (e): UsageModelRow => ({
+        key: e.key,
+        provider: e.provider,
+        model: e.model,
+        ...finalizeMetrics(e.acc, input.includeCacheReads),
+      }),
+    ),
+    input.metric,
+  );
+  const agents = sortByMetric(
+    [...agentMap.values()].map(
+      (e): UsageAgentRow => ({
+        agentId: e.agentId,
+        ...finalizeMetrics(e.acc, input.includeCacheReads),
+      }),
+    ),
+    input.metric,
+  );
+
+  return {
+    day: input.day,
+    weekday,
+    summary: finalizeMetrics(
+      summaryAcc,
+      input.includeCacheReads,
+      summaryAcc.requests === 0,
+    ),
+    models,
+    agents,
+  };
+}
+
 /**
  * Build the complete Settings › Usage dashboard view model from UTC hourly buckets (or legacy
  * host sections when connected to an older host).
@@ -440,15 +986,17 @@ export function buildUsageDashboard(
   const sinceDay =
     sinceMs !== null && sinceMs !== undefined ? localDayKey(sinceMs, tz) : null;
 
-  // Annotate each hourly bucket with its viewer-local YYYY-MM-DD day key once.
+  // Annotate each hourly bucket with its viewer-local YYYY-MM-DD day key and local hour once.
   const tagged = hourly.map((b) => ({
     bucket: b,
     day: localDayKey(b.hour, tz),
+    hour: localHourOf(b.hour, tz),
   }));
 
-  // Filtered buckets across all loaded days (for daily trend + period comparison).
+  // Filtered buckets across all loaded days (for daily trend, hourly matrices, calendar, and comparison).
   const byDay = new Map<string, BucketAcc>();
-  for (const { bucket, day } of tagged) {
+  const byHour = new Map<string, BucketAcc>();
+  for (const { bucket, day, hour } of tagged) {
     if (!matchesFilter(bucket, input.filter)) continue;
     let acc = byDay.get(day);
     if (acc === undefined) {
@@ -456,6 +1004,14 @@ export function buildUsageDashboard(
       byDay.set(day, acc);
     }
     addBucket(acc, bucket);
+
+    const hk = hourCellKey(day, hour);
+    let hAcc = byHour.get(hk);
+    if (hAcc === undefined) {
+      hAcc = emptyAcc();
+      byHour.set(hk, hAcc);
+    }
+    addBucket(hAcc, bucket);
   }
 
   const dailySeries: UsageDayPoint[] = rangeDays.map((day) => {
@@ -582,6 +1138,181 @@ export function buildUsageDashboard(
     input.metric,
   );
 
+  // 24h hourly cells for today.
+  const rawTodayHours = Array.from({ length: 24 }, (_, hour) => {
+    const key = hourCellKey(today, hour);
+    const acc = byHour.get(key) ?? emptyAcc();
+    const metrics = finalizeMetrics(
+      acc,
+      input.includeCacheReads,
+      acc.requests === 0,
+    );
+    return {
+      day: today,
+      hour,
+      key,
+      value: metricOf(metrics, input.metric),
+      metrics,
+    };
+  });
+  const todayScale = createHeatScale(rawTodayHours.map((c) => c.value));
+  const hourlyToday: UsageHourCell[] = rawTodayHours.map((c) => ({
+    ...c,
+    intensity: todayScale.intensity(c.value),
+    level: todayScale.level(c.value),
+  }));
+
+  // 7x24 hourly matrix for the 7 days ending today.
+  const weekDays = Array.from({ length: 7 }, (_, idx) =>
+    addLocalDays(today, idx - 6),
+  );
+  const rawWeekCells: {
+    day: string;
+    hour: number;
+    key: string;
+    value: number;
+    metrics: UsageSummaryMetrics;
+  }[] = [];
+  for (const day of weekDays) {
+    for (let hour = 0; hour < 24; hour++) {
+      const key = hourCellKey(day, hour);
+      const acc = byHour.get(key) ?? emptyAcc();
+      const metrics = finalizeMetrics(
+        acc,
+        input.includeCacheReads,
+        acc.requests === 0,
+      );
+      rawWeekCells.push({
+        day,
+        hour,
+        key,
+        value: metricOf(metrics, input.metric),
+        metrics,
+      });
+    }
+  }
+  const weekScale = createHeatScale(rawWeekCells.map((c) => c.value));
+  const hourlyWeek: UsageWeekRow[] = weekDays.map((day, dIdx) => ({
+    day,
+    weekday: weekdayOfDayKey(day),
+    dayOfMonth: Number.parseInt(day.slice(8, 10), 10),
+    hours: rawWeekCells.slice(dIdx * 24, (dIdx + 1) * 24).map((c) => ({
+      ...c,
+      intensity: weekScale.intensity(c.value),
+      level: weekScale.level(c.value),
+    })),
+  }));
+
+  // 10-week (70-day) calendar heatmap covering the full 65-day hourly window.
+  const calendar = buildCalendarGrid(
+    byDay,
+    today,
+    rangeDaySet,
+    sinceDay,
+    input.metric,
+    input.includeCacheReads,
+  );
+
+  // Composition bars (Top 4 + Other) using strictly filtered rows in active scope.
+  const filteredModels =
+    input.filter.modelKey === undefined
+      ? models
+      : models.filter((m) => m.key === input.filter.modelKey);
+  const filteredAgents =
+    input.filter.agentId === undefined
+      ? agents
+      : agents.filter((a) => a.agentId === input.filter.agentId);
+
+  const modelComposition = buildCompositionSegments(
+    filteredModels.map((m) => ({
+      id: m.key,
+      label: m.model,
+      value: metricOf(m, input.metric),
+      provider: m.provider,
+      model: m.model,
+    })),
+  );
+  const agentComposition = buildCompositionSegments(
+    filteredAgents.map((a) => ({
+      id: a.agentId === null ? "\u0000null" : a.agentId,
+      label: a.agentId === null ? "__no_agent__" : a.agentId,
+      value: metricOf(a, input.metric),
+      agentId: a.agentId,
+    })),
+  );
+
+  // Stacked area trends by model & by agent (Top 4 + Other).
+  const byModelTrend = buildStackedTrend(
+    tagged,
+    input.range,
+    today,
+    rangeDays,
+    input.filter,
+    input.metric,
+    input.includeCacheReads,
+    "model",
+  );
+  const byAgentTrend = buildStackedTrend(
+    tagged,
+    input.range,
+    today,
+    rangeDays,
+    input.filter,
+    input.metric,
+    input.includeCacheReads,
+    "agent",
+  );
+
+  // Activity metrics band summary stats.
+  const activeDays = dailySeries.filter(
+    (d) => metricOf(d, input.metric) > 0,
+  ).length;
+  const totalMetricValue = metricOf(summary, input.metric);
+  let peakLabel: string | null = null;
+  let peakValue = 0;
+  let activeSlots = activeDays;
+  let totalSlots = dailySeries.length;
+
+  if (input.range === "today") {
+    totalSlots = 24;
+    activeSlots = hourlyToday.filter((c) => c.value > 0).length;
+    for (const c of hourlyToday) {
+      if (c.value > peakValue) {
+        peakValue = c.value;
+        peakLabel = `${String(c.hour).padStart(2, "0")}:00`;
+      }
+    }
+  } else if (input.range === "7d") {
+    totalSlots = 168;
+    const flatWeek = hourlyWeek.flatMap((r) => r.hours);
+    activeSlots = flatWeek.filter((c) => c.value > 0).length;
+    for (const c of flatWeek) {
+      if (c.value > peakValue) {
+        peakValue = c.value;
+        peakLabel = `${shortDayLabel(c.day)} ${String(c.hour).padStart(2, "0")}:00`;
+      }
+    }
+  } else {
+    for (const d of dailySeries) {
+      const v = metricOf(d, input.metric);
+      if (v > peakValue) {
+        peakValue = v;
+        peakLabel = d.day;
+      }
+    }
+  }
+
+  const activityStats: UsageActivityStats = {
+    peakLabel,
+    peakValue,
+    activeSlots,
+    totalSlots,
+    activeDays,
+    dailyAverage:
+      dailySeries.length > 0 ? totalMetricValue / dailySeries.length : 0,
+    hourlyAverage: totalSlots > 0 ? totalMetricValue / totalSlots : 0,
+  };
+
   return {
     today,
     sinceDay,
@@ -592,6 +1323,14 @@ export function buildUsageDashboard(
     summary,
     comparison,
     dailySeries,
+    hourlyToday,
+    hourlyWeek,
+    calendar,
+    modelComposition,
+    agentComposition,
+    byModelTrend,
+    byAgentTrend,
+    activityStats,
     agents,
     models,
     providers,
@@ -766,6 +1505,50 @@ function buildLegacyDashboard(
     legacy.agents.length > 0 ||
     legacy.models.length > 0 ||
     legacy.providers.length > 0;
+  const summary = finalizeMetrics(sumAcc, input.includeCacheReads, !hasAnyData);
+  const calendar = buildCalendarGrid(
+    dayMap,
+    today,
+    new Set(rangeDays),
+    sinceDay,
+    input.metric,
+    input.includeCacheReads,
+  );
+  const modelComposition = buildCompositionSegments(
+    models.map((m) => ({
+      id: m.key,
+      label: m.model,
+      value: metricOf(m, input.metric),
+      provider: m.provider,
+      model: m.model,
+    })),
+  );
+  const agentComposition = buildCompositionSegments(
+    agents.map((a) => ({
+      id: a.agentId === null ? "\u0000null" : a.agentId,
+      label: a.agentId === null ? "__no_agent__" : a.agentId,
+      value: metricOf(a, input.metric),
+      agentId: a.agentId,
+    })),
+  );
+  const activeDayCount = dailySeries.filter(
+    (d) => metricOf(d, input.metric) > 0,
+  ).length;
+  let peakLabel: string | null = null;
+  let peakValue = 0;
+  for (const d of dailySeries) {
+    const v = metricOf(d, input.metric);
+    if (v > peakValue) {
+      peakValue = v;
+      peakLabel = d.day;
+    }
+  }
+  const totalMetricValue = metricOf(summary, input.metric);
+  const emptyTrend: UsageStackedTrend = {
+    series: [],
+    buckets: [],
+    maxBucketTotal: 0,
+  };
   return {
     today,
     sinceDay,
@@ -773,7 +1556,7 @@ function buildLegacyDashboard(
     hasAnyData,
     rangeDays,
     activeDay,
-    summary: finalizeMetrics(sumAcc, input.includeCacheReads, !hasAnyData),
+    summary,
     comparison: {
       tokenChange: null,
       costChange: null,
@@ -781,6 +1564,23 @@ function buildLegacyDashboard(
       baseDay: null,
     },
     dailySeries,
+    hourlyToday: [],
+    hourlyWeek: [],
+    calendar,
+    modelComposition,
+    agentComposition,
+    byModelTrend: emptyTrend,
+    byAgentTrend: emptyTrend,
+    activityStats: {
+      peakLabel,
+      peakValue,
+      activeSlots: activeDayCount,
+      totalSlots: dailySeries.length,
+      activeDays: activeDayCount,
+      dailyAverage:
+        dailySeries.length > 0 ? totalMetricValue / dailySeries.length : 0,
+      hourlyAverage: 0,
+    },
     agents,
     models,
     providers,

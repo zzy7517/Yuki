@@ -72,6 +72,13 @@ function colors(
     chartOutput: f.peach,
     chartCacheWrite: f.teal,
     chartCacheRead: f.lavender,
+    heatEmpty: mix(f.text, f.base, 0.07),
+    heatFuture: mix(f.text, f.base, 0.03),
+    heat1: mix(f.blue, f.base, 0.24),
+    heat2: mix(f.blue, f.base, 0.46),
+    heat3: mix(f.blue, f.base, 0.72),
+    heat4: f.blue,
+    heatRank: mix(f.blue, f.base, 0.2),
   };
 }
 

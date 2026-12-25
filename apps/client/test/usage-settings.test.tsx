@@ -30,10 +30,15 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   });
   await app.waitFor("text:Overview");
 
-  // Default 7d range shows combined 7d tokens (220.0k), partial cost ($0.4700+), unpriced banner, and both agents.
+  // Default 7d range shows combined 7d tokens (220.0k), partial cost ($0.4700+), Donut token mix,
+  // stacked trends, unpriced banner, and both agents.
   const initialTexts = app.texts();
   expect(initialTexts).toContain("220.0k");
   expect(initialTexts).toContain("$0.4700+");
+  expect(initialTexts).toContain("Usage activity");
+  expect(initialTexts).toContain("Token mix");
+  expect(initialTexts).toContain("Usage by model");
+  expect(initialTexts).toContain("Usage by agent");
   expect(initialTexts).toContain("1 unpriced model(s)");
   expect(initialTexts).toContain("local-ft-model");
   expect(initialTexts).toContain("Ada");
@@ -51,11 +56,16 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   await app.press("label:Tokens");
   await app.press("label:By agent");
 
-  // Switching to Today links KPIs AND agent list (only Ada ran today: 110.0k, $0.3500, no Bo).
-  await app.press("label:Today");
+  // Switching to 24h links KPIs, 24h bar matrix, Donut ring, AND agent list (only Ada ran today: 110.0k, $0.3500).
+  await app.press("label:24h");
   await app.waitFor("text:110.0k");
-  expect(app.texts()).toContain("$0.3500");
+  await app.waitFor("text:$0.3500");
+  expect(app.texts()).toContain("Hourly breakdown in local time");
   expect(app.texts()).not.toContain("220.0k");
+
+  // Clicking today's active 24h bar opens the inline Day breakdown drawer, and switching to 7d closes it.
+  await app.press("label:/2026-11-27 19:00.*110\\.0k/");
+  await app.waitFor("label:Day breakdown");
 
   // Toggling Include cache reads off updates headline from 110.0k -> 35.0k (excluding 75k cacheRead).
   await app.press("label:Include cache reads");
@@ -63,9 +73,21 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   await app.press("label:Include cache reads");
   await app.waitFor("text:110.0k");
 
-  // Switching back to 7d and clicking Ada filters models/providers and displays filter chip.
-  await app.press("label:7 days");
+  // Switching back to 7d closes the 24h day drawer and switches to the 7x24 dot bubble matrix.
+  await app.press("label:7d");
   await app.waitFor("text:220.0k");
+  expect(app.shows("label:Day breakdown")).toBe(false);
+  expect(app.texts()).toContain("7×24 hourly rhythm in local time");
+  // Clicking an active dot in 7x24 matrix opens the inline Day breakdown drawer for that day.
+  await app.press("label:/2026-11-25.*100\\.0k/");
+  await app.waitFor("label:Day breakdown");
+  // Switching to Cost while the drawer is open keeps unpriced models as "—" (never "$0.00+").
+  await app.press("label:Cost");
+  await app.waitFor("text:Cost ↓");
+  expect(app.texts()).not.toContain("$0.00+");
+  await app.press("label:Tokens");
+  await app.press("label:Close day breakdown");
+  await app.waitUntil(() => !app.shows("label:Day breakdown"));
   await app.press("label:Ada");
   await app.waitFor("text:Agent: Ada");
   expect(app.texts()).toContain("110.0k");
@@ -74,9 +96,22 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   await app.press("label:Remove Agent: Ada");
   await app.waitFor("text:220.0k");
 
-  // Switching to 14 days includes the 10-day-old 50k bucket -> 270.0k!
-  await app.press("label:14 days");
+  // Switching to 14d switches Activity Card to the 65-day calendar heatmap and includes the 10-day-old 50k bucket -> 270.0k!
+  await app.press("label:14d");
   await app.waitFor("text:270.0k");
+  expect(app.texts()).toContain(
+    "65-day calendar heatmap · highlighted within range",
+  );
+  // Clicking today's calendar cell opens the inline Day breakdown drawer with RankedBars.
+  await app.press("label:/2026-11-27.*110\\.0k/");
+  await app.waitFor("label:Day breakdown");
+  expect(app.texts()).toContain("110.0k");
+  // Switching 14d -> 30d shares the calendar grid and preserves the open day breakdown drawer.
+  await app.press("label:30d");
+  await app.waitFor("label:Day breakdown");
+  // Closing the day breakdown drawer removes it cleanly.
+  await app.press("label:Close day breakdown");
+  await app.waitUntil(() => !app.shows("label:Day breakdown"));
 
   // Refresh pricing calls host operation and shows updated catalog count.
   await app.press("label:Refresh pricing");
@@ -151,6 +186,10 @@ test("a legacy usage total is never attributed to a single host", async () => {
     urlScheme: "yuki://fixture/machines-legacy",
   });
   await app.waitFor("text:110.0k");
+  expect(app.texts()).toContain("Daily summary from host history");
+  expect(app.texts()).toContain(
+    "Hourly trend breakdown requires a newer host version",
+  );
   await app.press("label:View hosts");
   await app.press("label:devbox");
   await app.waitFor("text:Select All hosts to view usage on this version");
