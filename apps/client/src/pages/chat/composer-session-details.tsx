@@ -1,4 +1,4 @@
-import type { NativeChildView } from "@yuki/client-contracts";
+import type { NativeChildView, ViewCore } from "@yuki/client-contracts";
 import { computed, effect, signal, View, windowSize } from "nsh";
 import { HoverCard } from "nsh/base";
 import {
@@ -23,7 +23,7 @@ import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import { createDismissable } from "../../ui/behaviors";
 import { dialogWidth } from "../../ui/dialog";
-import { AgentTree } from "./children";
+import { AgentTree, effectiveNativeChildStatus } from "./children";
 import { AgentPlan } from "./member-steps";
 import { changeGoal, goalDetail } from "./native-goal";
 import type {
@@ -326,9 +326,14 @@ export function ReadOnlySubagentsBar(props: {
   const children = computed(() => {
     const id = props.sessionId();
     if (!id) return [];
-    return (
-      host.section<NativeChildView[]>(`sessions.${id}`, "nativeChildren") ?? []
-    );
+    const core = host.section<ViewCore>(`sessions.${id}`, "core");
+    const parentRunning = core?.running === true;
+    const raw =
+      host.section<NativeChildView[]>(`sessions.${id}`, "nativeChildren") ?? [];
+    return raw.map((child) => {
+      const status = effectiveNativeChildStatus(child, parentRunning);
+      return status === child.status ? child : { ...child, status };
+    });
   });
 
   const running = computed(

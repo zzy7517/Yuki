@@ -23,6 +23,7 @@ import { ConfirmDialog, hint } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
+import { effectiveNativeChildStatus } from "./children";
 
 import {
   artifactTabLabel,
@@ -38,7 +39,11 @@ import {
   type CenterTab,
   type CenterTabsController,
 } from "./center-tabs-state";
-import { stateTargets, type ArtifactDetail } from "@yuki/client-contracts";
+import {
+  stateTargets,
+  type ArtifactDetail,
+  type ViewCore,
+} from "@yuki/client-contracts";
 
 /** Cap each tab pill's width so several tabs stay legible on one horizontal row. */
 // design-value: tab strip pill max width matches desktop tab bar density
@@ -330,7 +335,13 @@ export function CenterTabBar(props: {
                   const subagentStatus = () => {
                     const current = tab();
                     if (current.kind !== "subagent") return undefined;
-                    return subagentView(current)?.status;
+                    const view = subagentView(current);
+                    if (!view) return undefined;
+                    const core = host.section<ViewCore>(
+                      `sessions.${current.sessionId}`,
+                      "core",
+                    );
+                    return effectiveNativeChildStatus(view, core?.running);
                   };
                   const browserLive = () => {
                     const current = tab();

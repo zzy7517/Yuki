@@ -4,6 +4,7 @@ import {
   keyedNativeChildSteps,
   projectNativeChildMessages,
 } from "../src/pages/chat/center-subagent-tab";
+import { effectiveNativeChildStatus } from "../src/pages/chat/children";
 
 const fixture = "./fixtures/center-subagent-tabs.tsx";
 
@@ -273,6 +274,60 @@ test("projects Antigravity summary_only subagent summary alongside terminal stat
   expect(app.texts().join(" ")).toContain("不转发子回合结束事件");
   expect(app.texts().join(" ")).toContain("antigravity");
   expect(app.shows("id:editor")).toBe(false);
+
+  // Once the parent session ends (e.g. task enters in_review and core.running becomes false),
+  // stale noTerminalEvent=true children (Antigravity + Vibe) no longer count or render as running,
+  // while live_stream Claude background child1 keeps its running status.
+  await app.press("label:Set in_review");
+  await app.press(
+    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"call_agy_2\\"]"]',
+  );
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+  await app.waitFor("role:button[子智能体 · 5 · 1 个运行中]");
+  await app.press("role:button[子智能体 · 5 · 1 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+  await app.press('id:native-child-open-["native-208","call_agy_1"]');
+  await app.waitFor("id:center-subagent-header");
+  expect(
+    app.shows("id:center-subagent-header >> text:已完成 · 后台 · antigravity"),
+  ).toBe(true);
+  expect(
+    app.shows("id:center-subagent-header >> text:运行中 · 后台 · antigravity"),
+  ).toBe(false);
+});
+
+test("effectiveNativeChildStatus converges stale noTerminalEvent running children when parent session is idle", () => {
+  expect(
+    effectiveNativeChildStatus(
+      { status: "running", noTerminalEvent: true },
+      false,
+    ),
+  ).toBe("completed");
+  expect(
+    effectiveNativeChildStatus(
+      { status: "running", noTerminalEvent: true },
+      false,
+      "stopped",
+    ),
+  ).toBe("stopped");
+  expect(
+    effectiveNativeChildStatus(
+      { status: "running", noTerminalEvent: true },
+      true,
+    ),
+  ).toBe("running");
+  expect(
+    effectiveNativeChildStatus(
+      { status: "running", noTerminalEvent: false },
+      false,
+    ),
+  ).toBe("running");
+  expect(
+    effectiveNativeChildStatus(
+      { status: "stopped", noTerminalEvent: true },
+      false,
+    ),
+  ).toBe("stopped");
 });
 
 test("preserves read-only subagent history entry when parent task is done, cancelled, or archived on wide and narrow screens", async () => {

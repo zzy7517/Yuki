@@ -101,6 +101,7 @@ import {
   loadNativeChildViews,
   NativeChildren,
   saveNativeChildRecord,
+  settlePersistedNativeChildren,
   splitNativeChildSteps,
   type NativeChildChange,
   type PersistedNativeChild,
@@ -1621,6 +1622,7 @@ export class Live {
         status: "failed",
         error: `the session was ended on the machine (${reason})`,
       });
+    this.settleNativeChildren("stopped", "all");
   }
 
   /**
@@ -1705,6 +1707,9 @@ export class Live {
     this.#off();
     this.#offClosed?.();
     this.#offGap?.();
+    // Settle before awaiting dispose so SQLite and subscribers never see a stale
+    // "running" window while the CLI process winds down (and no late event can reopen it).
+    this.settleNativeChildren("stopped", "all");
     // The host's shutdown sequence says what it could not do; a session's own teardown does too.
     await this.session
       .dispose()
@@ -1716,6 +1721,39 @@ export class Live {
       .catch((error: unknown) =>
         this.#warn(`[sessions] tools close failed: ${messageOf(error)}`),
       );
+  }
+
+  /**
+   * Settle active native subagents at a turn, task, or process boundary, persisting
+   * immediately and notifying subscribers.
+   */
+  settleNativeChildren(
+    status: "completed" | "stopped",
+    scope: "no_terminal_event" | "all",
+    at = Date.now(),
+  ): void {
+    const changes = this.nativeChildren.settleActive(status, { scope, at });
+    if (changes.length === 0) return;
+    this.#syncTasksFromNativeChildren(changes);
+    for (const change of changes) {
+      this.#onNativeChildChange?.(this, change);
+    }
+    this.#onChange(this);
+  }
+
+  #syncTasksFromNativeChildren(changes: readonly NativeChildChange[]): void {
+    if (this.#tasks.size === 0 || changes.length === 0) return;
+    const views = new Map(
+      this.nativeChildren.view().map((view) => [view.id, view]),
+    );
+    for (const [taskId, shown] of this.#tasks) {
+      const view = views.get(JSON.stringify([this.session.id, taskId]));
+      if (view === undefined) continue;
+      const nextStatus = shownTaskStatus(view.status, shown.status);
+      if (nextStatus !== shown.status) {
+        this.#tasks.set(taskId, { ...shown, status: nextStatus });
+      }
+    }
   }
 
   noteGap(): void {
@@ -1738,6 +1776,7 @@ export class Live {
   #observeWork(event: Event): void {
     const observed = this.#work.see(event);
     const changes = this.nativeChildren.observeAll(observed, this.session.id);
+    if (changes.length > 0) this.#syncTasksFromNativeChildren(changes);
     let summaryChanged = false;
     for (const change of changes) {
       this.#onNativeChildChange?.(this, change);
@@ -1799,6 +1838,7 @@ export class Live {
       this.#gone = true;
       if (this.#turn !== undefined)
         this.#finish(this.#turn, { status: "failed", error: exitText(event) });
+      this.settleNativeChildren("stopped", "all");
       return;
     }
     let turn = this.#turn;
@@ -2030,6 +2070,12 @@ export class Live {
         void this.#outcome(turn).then(hold.settle);
       }
     }
+    // Runtimes without native child completion events (`noTerminalEvent: true`,
+    // such as Antigravity and Mistral Vibe) must converge once their parent turn ends.
+    this.settleNativeChildren(
+      end.status === "completed" ? "completed" : "stopped",
+      "no_terminal_event",
+    );
     this.#onChange(this);
     this.#armIdle();
   }
@@ -3460,20 +3506,7 @@ export class Sessions {
         record.purpose !== "chat" ||
         record.nativeId !== entry.sessionId ||
         record.runtime !== entry.runtimeId ||
-        this.#store.value(
-          "SELECT 1 FROM task_run WHERE session_id=? AND status IN ('starting','running') LIMIT 1",
-          record.id,
-        ) ||
-        this.#store.value(
-          "SELECT 1 FROM participant p JOIN message m ON m.conversation_id = p.conversation_id AND m.agent_id = p.agent_id WHERE p.session_id = ? AND m.author = 'agent' AND m.status IN ('working','waiting_for_input') LIMIT 1",
-          record.id,
-        ) ||
-        (record.conversationId !== null &&
-          this.#store.value(
-            "SELECT 1 FROM message WHERE conversation_id=? AND agent_id=? AND author='agent' AND status IN ('working','waiting_for_input') LIMIT 1",
-            record.conversationId,
-            record.agentId,
-          ))
+        this.#hasActivePersistedTurn(record)
       )
         continue;
       const agent = this.#agentOf(record.agentId);
@@ -3619,7 +3652,10 @@ export class Sessions {
       turnEndedIn(taken.session, record.remoteSeq, record.runtime);
     if (!observing && !ended && !taken.underWay)
       await this.reconcile(record, taskRunId ?? null, remote, taken.session);
-    if (taken.dead && !ended) return { gone: true, why: over };
+    if (taken.dead && !ended) {
+      this.#settlePersisted(record.id, "stopped", "all");
+      return { gone: true, why: over };
+    }
     const live = this.#makeLive(record, remote, {
       session: taken.session,
       nativeWorkPrefix: taken.nativeWorkPrefix,
@@ -4252,6 +4288,139 @@ export class Sessions {
   letGoTask(taskId: string): void {
     for (const one of [...this.#live.values()])
       if (one.record.taskId === taskId) void this.#letGo(one);
+  }
+
+  /**
+   * Settle non-terminal native subagents owned by a task's sessions when the task enters
+   * `in_review`, `done`, or `cancelled`.
+   */
+  settleTaskNativeChildren(
+    taskId: string,
+    status: "completed" | "stopped",
+    liveScope: "no_terminal_event" | "all" = "no_terminal_event",
+    persistedScope: "no_terminal_event" | "all" = liveScope,
+  ): void {
+    const at = this.#now();
+    const handled = new Set<string>();
+    for (const live of this.#live.values()) {
+      if (live.record.taskId !== taskId) continue;
+      handled.add(live.record.id);
+      live.settleNativeChildren(status, liveScope, at);
+    }
+    const rows = this.#store.all<{ id: string }>(
+      `SELECT DISTINCT s.id
+         FROM session s
+         JOIN session_native_child nc ON nc.session_id = s.id
+        WHERE nc.status NOT IN ('completed', 'failed', 'stopped')
+          AND (
+            s.task_id = ?
+            OR s.conversation_id IN (SELECT id FROM conversation WHERE task_id = ?)
+          )`,
+      taskId,
+      taskId,
+    );
+    for (const row of rows) {
+      if (handled.has(row.id)) continue;
+      this.#settlePersisted(row.id, status, persistedScope, at);
+    }
+  }
+
+  /**
+   * Startup recovery for persisted native children left non-terminal by an earlier process:
+   * - Always converges `no_terminal_event = 1` rows (e.g. Antigravity, Mistral Vibe) whose
+   *   parent session has no active turn.
+   * - Converges all non-terminal rows for sessions whose runtime process cannot have survived
+   *   the host restart (local non-daemon runtimes or offline local SessionBroker).
+   * - Leaves daemon-hosted `no_terminal_event = 0` sessions (e.g. Claude/Codex background
+   *   work on SSH or a live local Broker) intact for `rejoinBackground`.
+   */
+  recoverNativeChildren(): void {
+    const at = this.#now();
+    const rows = this.#store.all<{ session_id: string }>(
+      `SELECT DISTINCT session_id
+         FROM session_native_child
+        WHERE status NOT IN ('completed', 'failed', 'stopped')`,
+    );
+    for (const row of rows) {
+      const sessionId = row.session_id;
+      if (this.#live.has(sessionId)) continue;
+      const record = this.get(sessionId);
+      if (record === undefined) continue;
+      if (this.#hasActivePersistedTurn(record)) continue;
+      const taskStatus =
+        record.taskId === null
+          ? undefined
+          : this.#store.value<string>(
+              "SELECT status FROM task WHERE id = ?",
+              record.taskId,
+            );
+      const noTerminalStatus: "completed" | "stopped" =
+        taskStatus === "in_review" || taskStatus === "done"
+          ? "completed"
+          : "stopped";
+      this.#settlePersisted(
+        sessionId,
+        noTerminalStatus,
+        "no_terminal_event",
+        at,
+      );
+      const agent = this.#agentOf(record.agentId);
+      const machineId = agent?.machineId ?? null;
+      const isPrimary = this.#machineNamed(machineId) === null;
+      const survives =
+        this.isDaemonHosted(machineId) &&
+        (!isPrimary || this.isLocalBrokerOnline());
+      if (!survives) {
+        this.#settlePersisted(sessionId, "stopped", "all", at);
+      }
+    }
+  }
+
+  #hasActivePersistedTurn(record: SessionRecord): boolean {
+    if (
+      this.#store.value(
+        "SELECT 1 FROM task_run WHERE session_id = ? AND status IN ('starting', 'running') LIMIT 1",
+        record.id,
+      ) !== undefined
+    ) {
+      return true;
+    }
+    if (
+      this.#store.value(
+        "SELECT 1 FROM participant p JOIN message m ON m.conversation_id = p.conversation_id AND m.agent_id = p.agent_id WHERE p.session_id = ? AND m.author = 'agent' AND m.status IN ('working', 'waiting_for_input') LIMIT 1",
+        record.id,
+      ) !== undefined
+    ) {
+      return true;
+    }
+    if (
+      record.conversationId !== null &&
+      this.#store.value(
+        "SELECT 1 FROM message WHERE conversation_id = ? AND agent_id = ? AND author = 'agent' AND status IN ('working', 'waiting_for_input') LIMIT 1",
+        record.conversationId,
+        record.agentId,
+      ) !== undefined
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  #settlePersisted(
+    sessionId: string,
+    status: "completed" | "stopped",
+    scope: "no_terminal_event" | "all",
+    at = this.#now(),
+  ): void {
+    const settled = settlePersistedNativeChildren(
+      this.#store,
+      sessionId,
+      status,
+      { scope, at },
+    );
+    if (settled.length === 0) return;
+    this.#changed(sessionId);
+    this.#pushChildStreams(sessionId);
   }
 
   /**
@@ -5239,6 +5408,17 @@ export class Sessions {
     remote: RemoteRuntimes | null,
     options: LiveStart,
   ): Live {
+    if (
+      options.skipBefore === undefined &&
+      options.persistedNativeChildren === undefined
+    ) {
+      // Launching a fresh process (not reattaching to a live daemon stream):
+      // any persisted non-terminal children from a prior dead process cannot still be running.
+      settlePersistedNativeChildren(this.#store, record.id, "stopped", {
+        scope: "all",
+        at: this.#now(),
+      });
+    }
     const persistedNativeChildren =
       options.persistedNativeChildren ??
       loadNativeChildRecords(this.#store, record.id);

@@ -416,10 +416,12 @@ describe("an open runtime session", () => {
     }
   });
 
-  it("shows a Vibe child after the parent turn and keeps a listed query from creating one", async () => {
+  it("shows a Vibe child after the parent turn, converges its status on turn end, and keeps a listed query from creating one", async () => {
     const p = puppet("vibe");
     const { live } = open(p, "vibe");
+    let say: (body: Say) => void = () => {};
     p.play((emit) => {
+      say = emit;
       emit({
         kind: "tool_call_started",
         callId: "list-1",
@@ -441,16 +443,28 @@ describe("an open runtime session", () => {
         nativeType: "explore",
         background: true,
       });
-      end(emit);
     });
     try {
-      await live.prompt("delegate");
-      expect(live.running).toBe(false);
-      expect(live.hasWork).toBe(true);
+      const turn = live.prompt("delegate");
+      await until(
+        () => live.nativeChildren.view().length === 1,
+        "vibe child visible during parent turn",
+      );
       expect(live.nativeChildren.view()).toMatchObject([
         {
           name: "Reply with pong.",
           status: "running",
+          background: true,
+        },
+      ]);
+      end(say);
+      await turn;
+      expect(live.running).toBe(false);
+      expect(live.hasWork).toBe(false);
+      expect(live.nativeChildren.view()).toMatchObject([
+        {
+          name: "Reply with pong.",
+          status: "completed",
           background: true,
         },
       ]);

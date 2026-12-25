@@ -358,7 +358,7 @@ function Fixture() {
     },
     "sessions.sess-208": {
       sections: {
-        core: { session: "sess-208", running: false },
+        core: { session: "sess-208", running: true },
         nativeChildren: [child1, child2, childVibe],
         tasks: [],
         nativeGoal: null,
@@ -379,7 +379,10 @@ function Fixture() {
     };
     targets["sessions.sess-208"] = {
       sections: {
-        core: { session: "sess-208", running: false },
+        core: {
+          session: "sess-208",
+          running: taskStatus() === "in_progress" && !taskArchived(),
+        },
         nativeChildren: [...childrenByKey.values()],
         tasks: [],
         nativeGoal: null,
@@ -651,6 +654,11 @@ function Fixture() {
                   label="Set active"
                   tone="ghost"
                   onPress={() => setStatus("in_progress", false)}
+                />
+                <Button
+                  label="Set in_review"
+                  tone="ghost"
+                  onPress={() => setStatus("in_review", false)}
                 />
                 <Button label="Toggle cap" tone="ghost" onPress={toggleCap} />
                 <Button

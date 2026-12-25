@@ -190,9 +190,26 @@ function trimmedString(value: unknown): string | undefined {
     : undefined;
 }
 
+interface AntigravityPendingInvoke {
+  readonly prompt?: string;
+  readonly typeName?: string;
+  readonly childSessionId?: string;
+}
+
+interface AntigravityPendingManage {
+  readonly action?: string;
+  readonly conversationIds?: readonly string[];
+}
+
+interface AntigravityListItem {
+  readonly id?: string;
+  readonly role?: string;
+  readonly state?: string;
+}
+
 function parseAntigravityInvokeInput(
   raw: string | undefined,
-): { prompt?: string; typeName?: string } | undefined {
+): AntigravityPendingInvoke | undefined {
   const obj = parseJsonObject(raw);
   if (obj === null) return undefined;
   const prompt = trimmedString(obj.Prompt) ?? trimmedString(obj.prompt);
@@ -207,13 +224,150 @@ function parseAntigravityInvokeInput(
   };
 }
 
-function parseAntigravityManageAction(
-  raw: string | undefined,
+function childIdOf(record: Record<string, unknown> | null): string | undefined {
+  if (record === null) return undefined;
+  return (
+    trimmedString(record.conversationId) ??
+    trimmedString(record.conversation_id) ??
+    trimmedString(record.childSessionId) ??
+    trimmedString(record.child_session_id)
+  );
+}
+
+function extractAntigravityChildId(
+  content:
+    | readonly { readonly type: string; readonly text?: string }[]
+    | undefined,
 ): string | undefined {
+  for (const part of content ?? []) {
+    if (part.type !== "text" || typeof part.text !== "string") continue;
+    const match =
+      /"(?:conversationId|conversation_id|childSessionId|child_session_id)"\s*:\s*"([^"\s]+)"/u.exec(
+        part.text,
+      );
+    const id = trimmedString(match?.[1]);
+    if (id !== undefined) return id;
+  }
+  return undefined;
+}
+
+function parseAntigravityManageInput(
+  raw: string | undefined,
+): AntigravityPendingManage | undefined {
   const obj = parseJsonObject(raw);
   if (obj === null) return undefined;
-  const action = trimmedString(obj.Action) ?? trimmedString(obj.action);
-  return action?.toLowerCase();
+  const action = (
+    trimmedString(obj.Action) ?? trimmedString(obj.action)
+  )?.toLowerCase();
+  const rawIds = obj.ConversationIds ?? obj.conversationIds;
+  const conversationIds = Array.isArray(rawIds)
+    ? [
+        ...new Set(
+          rawIds.flatMap((item) => {
+            const id = trimmedString(item);
+            return id === undefined ? [] : [id];
+          }),
+        ),
+      ]
+    : undefined;
+  if (action === undefined && conversationIds === undefined) return undefined;
+  return {
+    ...(action === undefined ? {} : { action }),
+    ...(conversationIds === undefined ? {} : { conversationIds }),
+  };
+}
+
+/**
+ * Parse Antigravity's `manage_subagents(Action="list")` JSON payload
+ * (e.g. `You have N active subagent(s):\n[...]`). Non-JSON output is unknown (`null`).
+ */
+function parseAntigravitySubagentList(
+  content:
+    | readonly { readonly type: string; readonly text?: string }[]
+    | undefined,
+): { items: AntigravityListItem[]; empty: boolean } | null {
+  const text = (content ?? [])
+    .flatMap((part) =>
+      part.type === "text" && typeof part.text === "string" ? [part.text] : [],
+    )
+    .join("\n")
+    .trim();
+  if (text === "") return null;
+
+  let parsed: unknown;
+  const slices = [text];
+  for (const [opener, closer] of [
+    ["\n[", "]"],
+    ["\n{", "}"],
+  ] as const) {
+    const start = text.indexOf(opener);
+    const end = text.lastIndexOf(closer);
+    if (start !== -1 && end > start + 1)
+      slices.push(text.slice(start + 1, end + 1));
+  }
+  for (const slice of slices) {
+    try {
+      parsed = JSON.parse(slice);
+      break;
+    } catch {
+      // Try next JSON slice.
+    }
+  }
+  const rawItems = Array.isArray(parsed)
+    ? parsed
+    : parsed !== null &&
+        typeof parsed === "object" &&
+        Array.isArray((parsed as Record<string, unknown>).subagents)
+      ? ((parsed as Record<string, unknown>).subagents as unknown[])
+      : undefined;
+  if (rawItems === undefined) return null;
+  if (rawItems.length === 0) return { items: [], empty: true };
+  const items: AntigravityListItem[] = [];
+  for (const raw of rawItems) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    const id = childIdOf(rec);
+    const role = trimmedString(rec.role) ?? trimmedString(rec.Role);
+    const state = trimmedString(rec.state) ?? trimmedString(rec.status);
+    if (id !== undefined || role !== undefined || state !== undefined) {
+      items.push({
+        ...(id === undefined ? {} : { id }),
+        ...(role === undefined ? {} : { role }),
+        ...(state === undefined ? {} : { state }),
+      });
+    }
+  }
+  return items.length === 0 ? null : { items, empty: false };
+}
+
+const ANTIGRAVITY_TERMINAL_STATES: Readonly<
+  Record<string, "completed" | "failed" | "stopped">
+> = {
+  completed: "completed",
+  done: "completed",
+  finished: "completed",
+  idle: "completed",
+  failed: "failed",
+  error: "failed",
+  stopped: "stopped",
+  killed: "stopped",
+  terminated: "stopped",
+  cancelled: "stopped",
+  canceled: "stopped",
+  aborted: "stopped",
+  unspecified: "stopped",
+  unknown: "stopped",
+};
+
+function mapAntigravityListState(
+  raw: string | undefined,
+): "completed" | "failed" | "stopped" | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:subagent_|agent_|cascade_|task_)?(?:state_|status_)/u, "");
+  return ANTIGRAVITY_TERMINAL_STATES[normalized];
 }
 
 function formatAntigravitySummary(
@@ -480,6 +634,57 @@ export function saveNativeChildRecord(
   });
 }
 
+/**
+ * Settle persisted non-terminal native children in SQLite for sessions without a live process.
+ * Reuses `NativeChildren.settleActive` and `saveNativeChildRecord` as the single source of truth
+ * for step budgets, truncation reasons, and schema persistence.
+ */
+export function settlePersistedNativeChildren(
+  store: Store,
+  sessionId: string,
+  status: "completed" | "stopped",
+  options: {
+    readonly scope: "no_terminal_event" | "all";
+    readonly at: number;
+    readonly limits?: Partial<NativeChildLimits> | undefined;
+  },
+): string[] {
+  const whereExtra =
+    options.scope === "no_terminal_event" ? " AND no_terminal_event = 1" : "";
+  const rows = store.all<Row>(
+    `SELECT child_key, parent_key, depth, name, status, background, model, runtime,
+            capability, no_terminal_event, summary, output, rounds, step_count,
+            seq, source_seq, truncated, truncation_reasons, steps_json,
+            address, call_address, started_at, updated_at
+       FROM session_native_child
+      WHERE session_id = ?
+        AND status NOT IN ('completed', 'failed', 'stopped')${whereExtra}
+      ORDER BY started_at ASC, rowid ASC`,
+    sessionId,
+  );
+  if (rows.length === 0) return [];
+  const maxChildren = Math.max(MAX_NATIVE_CHILDREN, rows.length);
+  const tracker = new NativeChildren("", {
+    reattaching: true,
+    limits: { ...options.limits, maxChildren },
+  });
+  tracker.hydrate(rows.map(persistedFromRow));
+  const changes = tracker.settleActive(status, {
+    scope: options.scope,
+    at: options.at,
+  });
+  if (changes.length === 0) return [];
+  store.transaction(() => {
+    for (const change of changes) {
+      const record = tracker.persisted(change.childKey);
+      if (record !== undefined) {
+        saveNativeChildRecord(store, sessionId, record, maxChildren);
+      }
+    }
+  });
+  return changes.map((change) => change.childKey);
+}
+
 /** Build a `NativeChildDetail` from a persisted record when no live session is open. */
 export function detailFromPersisted(
   sessionId: string,
@@ -565,11 +770,8 @@ export function splitNativeChildSteps(
  */
 export class NativeChildren {
   readonly #entries = new Map<string, Entry>();
-  readonly #pendingInvoke = new Map<
-    string,
-    { prompt?: string; typeName?: string }
-  >();
-  readonly #pendingManageAction = new Map<string, string>();
+  readonly #pendingInvoke = new Map<string, AntigravityPendingInvoke>();
+  readonly #pendingManage = new Map<string, AntigravityPendingManage>();
   readonly #runtime: string;
   readonly #limits: NativeChildLimits;
   readonly #reattaching: boolean;
@@ -756,6 +958,43 @@ export class NativeChildren {
     return changes;
   }
 
+  /**
+   * Settle active non-terminal children at a parent turn or process boundary.
+   * - `scope: "no_terminal_event"` only settles runtimes that omit child completion events
+   *   (e.g. Antigravity, Mistral Vibe), preserving genuine background subagents (Claude/Codex).
+   * - `scope: "all"` settles every non-terminal child when the owning process has exited or closed.
+   */
+  settleActive(
+    status: "completed" | "stopped",
+    options: {
+      readonly scope: "no_terminal_event" | "all";
+      readonly at?: number | undefined;
+    },
+  ): NativeChildChange[] {
+    const at = options.at ?? Date.now();
+    const changes: NativeChildChange[] = [];
+    for (const entry of this.#entries.values()) {
+      if (isTerminalStatus(entry.task.status)) continue;
+      if (
+        options.scope === "no_terminal_event" &&
+        entry.task.noTerminalEvent !== true
+      ) {
+        continue;
+      }
+      entry.updatedAt = Math.max(entry.updatedAt, at);
+      entry.rawToolInputs.clear();
+      entry.task.status = status;
+      this.#appendStatus(entry, status, at);
+      changes.push({
+        childKey: entry.task.id,
+        summaryChanged: true,
+        detailChanged: true,
+        structural: true,
+      });
+    }
+    return changes;
+  }
+
   see(event: Event, root: string): boolean {
     return this.observeAll(event, root).length > 0;
   }
@@ -785,9 +1024,6 @@ export class NativeChildren {
         event.agentPath,
         event.toolCallId ?? event.taskId,
       );
-      const childAddress = event.childSessionId
-        ? address(event.childSessionId, [])
-        : call;
       const explicitDescription = event.description?.trim();
       const name = preview(
         sanitizeText(explicitDescription || event.nativeType || event.taskId),
@@ -796,6 +1032,11 @@ export class NativeChildren {
         this.#runtime === "antigravity"
           ? this.#takePendingInvoke(call)
           : undefined;
+      const effectiveChildSessionId =
+        event.childSessionId ?? launchInfo?.childSessionId;
+      const childAddress = effectiveChildSessionId
+        ? address(effectiveChildSessionId, [])
+        : call;
       const launchSummary =
         this.#runtime === "antigravity"
           ? formatAntigravitySummary(launchInfo, event.nativeType, name)
@@ -973,12 +1214,21 @@ export class NativeChildren {
           entry.seq += 1;
         }
       } else {
-        entry.updatedAt = Math.max(entry.updatedAt, at);
-        entry.rawToolInputs.clear();
-        task.status = event.status;
         const cleanSummary = event.summary
           ? preview(sanitizeText(event.summary))
           : undefined;
+        // Avoid duplicating an identical terminal status transition (e.g. when both
+        // `manage_subagents kill` tool_call_ended and OAR's `task_ended` fire together).
+        if (
+          task.status === event.status &&
+          cleanSummary === undefined &&
+          !event.output
+        ) {
+          return [];
+        }
+        entry.updatedAt = Math.max(entry.updatedAt, at);
+        entry.rawToolInputs.clear();
+        task.status = event.status;
         if (cleanSummary !== undefined) task.summary = cleanSummary;
         if (event.output) {
           const cleanOutput = sanitizeText(event.output);
@@ -1114,33 +1364,70 @@ export class NativeChildren {
     };
   }
 
-  #rememberPendingInvoke(
-    call: string,
-    info: { prompt?: string; typeName?: string },
-  ): void {
+  #rememberPendingInvoke(call: string, info: AntigravityPendingInvoke): void {
+    const existing = this.#pendingInvoke.get(call);
     this.#pendingInvoke.delete(call);
-    this.#pendingInvoke.set(call, info);
+    this.#pendingInvoke.set(call, { ...existing, ...info });
     while (this.#pendingInvoke.size > MAX_PENDING_TOOL_META) {
       this.#pendingInvoke.delete(this.#pendingInvoke.keys().next().value!);
     }
   }
 
-  #takePendingInvoke(
-    call: string,
-  ): { prompt?: string; typeName?: string } | undefined {
+  #takePendingInvoke(call: string): AntigravityPendingInvoke | undefined {
     const info = this.#pendingInvoke.get(call);
     if (info !== undefined) this.#pendingInvoke.delete(call);
     return info;
   }
 
-  #rememberManageAction(call: string, action: string): void {
-    this.#pendingManageAction.delete(call);
-    this.#pendingManageAction.set(call, action);
-    while (this.#pendingManageAction.size > MAX_PENDING_TOOL_META) {
-      this.#pendingManageAction.delete(
-        this.#pendingManageAction.keys().next().value!,
-      );
+  #rememberManage(call: string, info: AntigravityPendingManage): void {
+    const existing = this.#pendingManage.get(call);
+    this.#pendingManage.delete(call);
+    this.#pendingManage.set(call, {
+      ...(existing?.action === undefined ? {} : { action: existing.action }),
+      ...(existing?.conversationIds === undefined
+        ? {}
+        : { conversationIds: existing.conversationIds }),
+      ...info,
+    });
+    while (this.#pendingManage.size > MAX_PENDING_TOOL_META) {
+      this.#pendingManage.delete(this.#pendingManage.keys().next().value!);
     }
+  }
+
+  #transitionEntry(
+    entry: Entry,
+    status: "completed" | "failed" | "stopped",
+    eventSeq: number,
+    at: number,
+  ): NativeChildChange | null {
+    if (isTerminalStatus(entry.task.status)) return null;
+    if (this.#reattaching && eventSeq <= entry.sourceSeq) return null;
+    this.#checkReplayGap(entry, eventSeq);
+    entry.sourceSeq = Math.max(entry.sourceSeq, eventSeq);
+    entry.updatedAt = Math.max(entry.updatedAt, at);
+    entry.rawToolInputs.clear();
+    entry.task.status = status;
+    this.#appendStatus(entry, status, at);
+    return {
+      childKey: entry.task.id,
+      summaryChanged: true,
+      detailChanged: true,
+      structural: true,
+    };
+  }
+
+  #findEntryByChildId(
+    sessionId: string,
+    agentPath: readonly string[],
+    id: string,
+  ): Entry | undefined {
+    const direct = this.#entries.get(address(sessionId, agentPath, id));
+    if (direct !== undefined) return direct;
+    const targetAddress = address(id, []);
+    for (const entry of this.#entries.values()) {
+      if (entry.address === targetAddress) return entry;
+    }
+    return undefined;
   }
 
   #observeAntigravityParentTool(
@@ -1156,8 +1443,8 @@ export class NativeChildren {
         const info = parseAntigravityInvokeInput(event.input);
         this.#rememberPendingInvoke(call, info ?? {});
       } else if (event.tool === "manage_subagents") {
-        const action = parseAntigravityManageAction(event.input);
-        this.#rememberManageAction(call, action ?? "");
+        const info = parseAntigravityManageInput(event.input);
+        this.#rememberManage(call, info ?? {});
       }
       return [];
     }
@@ -1165,35 +1452,113 @@ export class NativeChildren {
       if (this.#pendingInvoke.has(call)) {
         const info = parseAntigravityInvokeInput(event.input);
         if (info !== undefined) this.#rememberPendingInvoke(call, info);
-      } else if (this.#pendingManageAction.has(call)) {
-        const action = parseAntigravityManageAction(event.input);
-        if (action !== undefined) this.#rememberManageAction(call, action);
+      } else if (this.#pendingManage.has(call)) {
+        const info = parseAntigravityManageInput(event.input);
+        if (info !== undefined) this.#rememberManage(call, info);
       }
       return [];
     }
-    if (this.#pendingInvoke.has(call) && event.result === "failed") {
-      this.#pendingInvoke.delete(call);
+    if (this.#pendingInvoke.has(call)) {
+      if (event.result === "failed") {
+        this.#pendingInvoke.delete(call);
+      } else {
+        const childSessionId = extractAntigravityChildId(event.content);
+        if (childSessionId !== undefined) {
+          this.#rememberPendingInvoke(call, { childSessionId });
+        }
+      }
+    } else if (event.result === "ok") {
+      const childSessionId = extractAntigravityChildId(event.content);
+      if (childSessionId !== undefined) {
+        for (const entry of this.#entries.values()) {
+          if (entry.call === call && entry.address === call) {
+            entry.address = address(childSessionId, []);
+            break;
+          }
+        }
+      }
     }
-    const action = this.#pendingManageAction.get(call);
-    if (action !== undefined) {
-      this.#pendingManageAction.delete(call);
-      if (action === "kill_all" && event.result !== "failed") {
+    const manage = this.#pendingManage.get(call);
+    if (manage !== undefined) {
+      this.#pendingManage.delete(call);
+      if (event.result !== "ok") return [];
+      if (manage.action === "kill_all") {
         const changes: NativeChildChange[] = [];
         for (const entry of this.#entries.values()) {
-          if (isTerminalStatus(entry.task.status)) continue;
-          if (this.#reattaching && event.seq <= entry.sourceSeq) continue;
-          this.#checkReplayGap(entry, event.seq);
-          entry.sourceSeq = Math.max(entry.sourceSeq, event.seq);
-          entry.updatedAt = Math.max(entry.updatedAt, at);
-          entry.rawToolInputs.clear();
-          entry.task.status = "stopped";
-          this.#appendStatus(entry, "stopped", at);
-          changes.push({
-            childKey: entry.task.id,
-            summaryChanged: true,
-            detailChanged: true,
-            structural: true,
-          });
+          const change = this.#transitionEntry(entry, "stopped", event.seq, at);
+          if (change !== null) changes.push(change);
+        }
+        return changes;
+      }
+      if (manage.action === "kill" && manage.conversationIds?.length) {
+        const changes: NativeChildChange[] = [];
+        const touched = new Set<string>();
+        for (const id of manage.conversationIds) {
+          const entry = this.#findEntryByChildId(
+            event.sessionId,
+            event.agentPath,
+            id,
+          );
+          if (entry === undefined || touched.has(entry.task.id)) continue;
+          touched.add(entry.task.id);
+          const change = this.#transitionEntry(entry, "stopped", event.seq, at);
+          if (change !== null) changes.push(change);
+        }
+        return changes;
+      }
+      if (manage.action === "list") {
+        const parsed = parseAntigravitySubagentList(event.content);
+        if (parsed === null) return [];
+        const changes: NativeChildChange[] = [];
+        const matchedKeys = new Set<string>();
+        for (const item of parsed.items) {
+          let entry =
+            item.id === undefined
+              ? undefined
+              : this.#findEntryByChildId(
+                  event.sessionId,
+                  event.agentPath,
+                  item.id,
+                );
+          if (entry === undefined && item.role !== undefined) {
+            const opaqueMatches = [...this.#entries.values()].filter(
+              (candidate) =>
+                !matchedKeys.has(candidate.task.id) &&
+                candidate.task.name === item.role &&
+                candidate.call !== undefined &&
+                candidate.address === candidate.call,
+            );
+            if (opaqueMatches.length === 1) {
+              entry = opaqueMatches[0];
+              if (entry !== undefined && item.id !== undefined) {
+                entry.address = address(item.id, []);
+              }
+            }
+          }
+          if (entry === undefined) continue;
+          matchedKeys.add(entry.task.id);
+          const terminal = mapAntigravityListState(item.state);
+          if (terminal !== undefined) {
+            const change = this.#transitionEntry(
+              entry,
+              terminal,
+              event.seq,
+              at,
+            );
+            if (change !== null) changes.push(change);
+          }
+        }
+        if (parsed.empty) {
+          for (const entry of this.#entries.values()) {
+            if ((entry.task.depth ?? 0) !== 0) continue;
+            const change = this.#transitionEntry(
+              entry,
+              "stopped",
+              event.seq,
+              at,
+            );
+            if (change !== null) changes.push(change);
+          }
         }
         return changes;
       }
@@ -1208,9 +1573,11 @@ export class NativeChildren {
       address(event.sessionId, event.agentPath, event.taskId),
     );
     if (direct !== undefined) return direct;
-    if (this.#runtime === "codex") {
-      const byAddress = this.#at(address(event.sessionId, event.agentPath));
-      if (byAddress !== undefined) return byAddress;
+    if (this.#runtime === "codex" || this.#runtime === "antigravity") {
+      if (this.#runtime === "codex") {
+        const byAddress = this.#at(address(event.sessionId, event.agentPath));
+        if (byAddress !== undefined) return byAddress;
+      }
       for (const entry of this.#entries.values()) {
         if (entry.address === address(event.taskId, [])) return entry;
       }

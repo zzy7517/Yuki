@@ -358,3 +358,332 @@ it("preserves explicit task_started title across Claude-style task_updated progr
   ).toEqual([]);
   expect(children.view()[1]?.name).toBe("Investigate flaky test");
 });
+
+it("handles Antigravity manage_subagents kill by ConversationIds via parent tool events without duplicating status steps", () => {
+  const children = new NativeChildren("antigravity");
+  let seq = 1;
+  const feed = (body: EventBody) =>
+    children.observeAll(
+      {
+        ...body,
+        agentPath: [],
+        sessionId: "root",
+        seq: seq++,
+        receivedAt: seq * 100,
+      },
+      "root",
+    );
+
+  // Launch two subagents: one with childSessionId in task_started, one whose id arrives on tool_call_ended.
+  feed({
+    kind: "tool_call_started",
+    callId: "call-1",
+    tool: "invoke_subagent",
+    input: JSON.stringify({
+      Role: "Researcher A",
+      TypeName: "research",
+      Prompt: "Research A",
+    }),
+  });
+  feed({
+    kind: "tool_call_ended",
+    callId: "call-1",
+    result: "ok",
+    content: [{ type: "text", text: '{"conversationId":"conv-a"}' }],
+  });
+  feed({
+    kind: "task_started",
+    taskType: "agent",
+    taskId: "call-1",
+    toolCallId: "call-1",
+    description: "Researcher A",
+    background: true,
+  });
+
+  feed({
+    kind: "tool_call_started",
+    callId: "call-2",
+    tool: "invoke_subagent",
+    input: JSON.stringify({
+      Role: "Researcher B",
+      TypeName: "research",
+      Prompt: "Research B",
+    }),
+  });
+  feed({ kind: "tool_call_ended", callId: "call-2", result: "ok" });
+  feed({
+    kind: "task_started",
+    taskType: "agent",
+    taskId: "conv-b",
+    childSessionId: "conv-b",
+    toolCallId: "call-2",
+    description: "Researcher B",
+    background: true,
+  });
+
+  // Failed or cancelled kill must NOT stop running subagents.
+  feed({
+    kind: "tool_call_started",
+    callId: "kill-fail",
+    tool: "manage_subagents",
+    input: JSON.stringify({ Action: "kill", ConversationIds: ["conv-a"] }),
+  });
+  expect(
+    feed({ kind: "tool_call_ended", callId: "kill-fail", result: "failed" }),
+  ).toEqual([]);
+  feed({
+    kind: "tool_call_started",
+    callId: "kill-cancel",
+    tool: "manage_subagents",
+    input: JSON.stringify({ Action: "kill", ConversationIds: ["conv-a"] }),
+  });
+  expect(feed({ kind: "tool_call_ended", callId: "kill-cancel" })).toEqual([]);
+  expect(children.view().map((v) => [v.name, v.status])).toEqual([
+    ["Researcher A", "running"],
+    ["Researcher B", "running"],
+  ]);
+
+  // Successful kill via tool_call_started/tool_call_input/tool_call_ended settles only conv-a.
+  feed({
+    kind: "tool_call_started",
+    callId: "kill-1",
+    tool: "manage_subagents",
+  });
+  feed({
+    kind: "tool_call_input",
+    callId: "kill-1",
+    input: JSON.stringify({ Action: "kill", ConversationIds: ["conv-a"] }),
+  });
+  const killChanges = feed({
+    kind: "tool_call_ended",
+    callId: "kill-1",
+    result: "ok",
+  });
+  expect(killChanges).toHaveLength(1);
+  // If OAR's antigravityTaskViews ALSO emits task_ended(stopped) in the same frame, it is idempotent.
+  expect(
+    feed({ kind: "task_ended", taskId: "conv-a", status: "stopped" }),
+  ).toEqual([]);
+
+  const aId = children.view().find((v) => v.name === "Researcher A")!.id;
+  const aDetail = children.detail("sess-1", aId, "s-a", true)!;
+  expect(aDetail.steps.filter((s) => s.kind === "status")).toHaveLength(1);
+  expect(children.view().map((v) => [v.name, v.status])).toEqual([
+    ["Researcher A", "stopped"],
+    ["Researcher B", "running"],
+  ]);
+});
+
+it("reconciles Antigravity subagents from manage_subagents list non-running states without creating ghost entries", () => {
+  const children = new NativeChildren("antigravity");
+  let seq = 1;
+  const feed = (body: EventBody) =>
+    children.observeAll(
+      {
+        ...body,
+        agentPath: [],
+        sessionId: "root",
+        seq: seq++,
+        receivedAt: seq * 100,
+      },
+      "root",
+    );
+
+  // Launch 3 research subagents (mirroring Task #395: two with ids, one opaque agy 1.6.2 call).
+  for (const spec of [
+    {
+      callId: "c1",
+      role: "Lody Preview Diff GenUI Researcher",
+      childId: "conv-1",
+    },
+    {
+      callId: "c2",
+      role: "Lody UX Workflow Researcher",
+      childId: "conv-2",
+    },
+    {
+      callId: "c3",
+      role: "Lody Architecture & Setsuna Gap Researcher",
+      childId: undefined,
+    },
+  ]) {
+    feed({
+      kind: "task_started",
+      taskType: "agent",
+      taskId: spec.childId ?? spec.callId,
+      ...(spec.childId ? { childSessionId: spec.childId } : {}),
+      toolCallId: spec.callId,
+      description: spec.role,
+      nativeType: "research",
+      background: true,
+    });
+  }
+
+  // Unparseable or empty list output is treated as unknown (no state change, no ghost entry).
+  feed({
+    kind: "tool_call_started",
+    callId: "list-empty-text",
+    tool: "manage_subagents",
+    input: JSON.stringify({ Action: "list" }),
+  });
+  expect(
+    feed({
+      kind: "tool_call_ended",
+      callId: "list-empty-text",
+      result: "ok",
+      content: [{ type: "text", text: "Subagent status check completed." }],
+    }),
+  ).toEqual([]);
+  expect(children.view().every((v) => v.status === "running")).toBe(true);
+
+  // Structured list reporting state="unspecified", "completed", and "running" (plus an unknown ghost id).
+  feed({
+    kind: "tool_call_started",
+    callId: "list-1",
+    tool: "manage_subagents",
+    input: JSON.stringify({ Action: "list" }),
+  });
+  const listChanges = feed({
+    kind: "tool_call_ended",
+    callId: "list-1",
+    result: "ok",
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          subagents: [
+            {
+              conversationId: "conv-1",
+              role: "Lody Preview Diff GenUI Researcher",
+              state: "unspecified",
+            },
+            {
+              conversationId: "conv-2",
+              role: "Lody UX Workflow Researcher",
+              state: "completed",
+            },
+            {
+              conversationId: "conv-3-discovered",
+              role: "Lody Architecture & Setsuna Gap Researcher",
+              state: "running",
+            },
+            {
+              conversationId: "ghost-not-tracked",
+              role: "Ghost Subagent",
+              state: "running",
+            },
+          ],
+        }),
+      },
+    ],
+  });
+  expect(listChanges).toHaveLength(2);
+  expect(children.view()).toHaveLength(3); // Ghost id was NOT added.
+  expect(children.view().map((v) => [v.name, v.status])).toEqual([
+    ["Lody Preview Diff GenUI Researcher", "stopped"],
+    ["Lody UX Workflow Researcher", "completed"],
+    ["Lody Architecture & Setsuna Gap Researcher", "running"],
+  ]);
+
+  // Because list bound conv-3-discovered to the opaque 3rd entry, a subsequent kill by ConversationIds settles it!
+  feed({
+    kind: "tool_call_started",
+    callId: "kill-discovered",
+    tool: "manage_subagents",
+    input: JSON.stringify({
+      Action: "kill",
+      ConversationIds: ["conv-3-discovered"],
+    }),
+  });
+  expect(
+    feed({
+      kind: "tool_call_ended",
+      callId: "kill-discovered",
+      result: "ok",
+    }),
+  ).toHaveLength(1);
+  expect(children.view().map((v) => [v.name, v.status])).toEqual([
+    ["Lody Preview Diff GenUI Researcher", "stopped"],
+    ["Lody UX Workflow Researcher", "completed"],
+    ["Lody Architecture & Setsuna Gap Researcher", "stopped"],
+  ]);
+
+  // Authoritative empty list in Antigravity's real wire format settles remaining direct running entries.
+  feed({
+    kind: "task_started",
+    taskType: "agent",
+    taskId: "conv-4",
+    childSessionId: "conv-4",
+    toolCallId: "c4",
+    description: "Late Researcher",
+    background: true,
+  });
+  feed({
+    kind: "tool_call_started",
+    callId: "list-empty-json",
+    tool: "manage_subagents",
+    input: JSON.stringify({ Action: "list" }),
+  });
+  expect(
+    feed({
+      kind: "tool_call_ended",
+      callId: "list-empty-json",
+      result: "ok",
+      content: [{ type: "text", text: "You have 0 active subagent(s):\n[]" }],
+    }),
+  ).toHaveLength(1);
+  expect(
+    children.view().find((v) => v.name === "Late Researcher")?.status,
+  ).toBe("stopped");
+});
+
+it("settleActive respects no_terminal_event scope for Antigravity/Vibe while leaving Claude/Codex background children untouched", () => {
+  const agy = new NativeChildren("antigravity");
+  agy.see(
+    {
+      kind: "task_started",
+      taskType: "agent",
+      taskId: "agy-1",
+      description: "Antigravity Worker",
+      background: true,
+      sessionId: "root",
+      agentPath: [],
+      seq: 1,
+      receivedAt: 100,
+    },
+    "root",
+  );
+  const claude = new NativeChildren("claude");
+  claude.see(
+    {
+      kind: "task_started",
+      taskType: "agent",
+      taskId: "claude-bg",
+      description: "Claude Background Worker",
+      background: true,
+      sessionId: "root",
+      agentPath: [],
+      seq: 1,
+      receivedAt: 100,
+    },
+    "root",
+  );
+
+  expect(
+    agy.settleActive("completed", { scope: "no_terminal_event", at: 200 }),
+  ).toHaveLength(1);
+  expect(agy.view()[0]?.status).toBe("completed");
+  // Idempotent on already-terminal entries.
+  expect(agy.settleActive("stopped", { scope: "all", at: 300 })).toEqual([]);
+  expect(agy.view()[0]?.status).toBe("completed");
+
+  // Claude background child is untouched by no_terminal_event scope, but settled by scope: "all".
+  expect(
+    claude.settleActive("completed", { scope: "no_terminal_event", at: 200 }),
+  ).toEqual([]);
+  expect(claude.view()[0]?.status).toBe("running");
+  expect(
+    claude.settleActive("stopped", { scope: "all", at: 300 }),
+  ).toHaveLength(1);
+  expect(claude.view()[0]?.status).toBe("stopped");
+});
