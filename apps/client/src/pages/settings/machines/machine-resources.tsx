@@ -21,6 +21,7 @@ import { StatusDot } from "../../../components/status-dot";
 import type { light } from "../../../components/theme";
 import { space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
+import { formatBytes } from "../../../services/format-bytes";
 import { useHost } from "../../../services/host";
 import { Meter } from "../../../ui";
 
@@ -36,23 +37,8 @@ const LIVE_REFRESH_MS = 5_000;
 
 export type ResourceAlertLevel = "normal" | "warning" | "critical";
 
-export function formatResourceBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  const formatted =
-    unit === 0
-      ? String(Math.round(value))
-      : value >= 100
-        ? String(Math.round(value))
-        : value.toFixed(1).replace(/\.0$/, "");
-  return `${formatted} ${units[unit]!}`;
-}
+const compactBytes = (bytes: number): string =>
+  formatBytes(bytes, { compact: true });
 
 export function cpuAlertLevel(
   resources: MachineResourcesView,
@@ -197,13 +183,13 @@ export function MachineResourceSummary(props: {
         });
   const memText = () =>
     uiText("machineResourceMemShort", {
-      used: formatResourceBytes(props.resources.memory.usedBytes),
-      total: formatResourceBytes(props.resources.memory.totalBytes),
+      used: compactBytes(props.resources.memory.usedBytes),
+      total: compactBytes(props.resources.memory.totalBytes),
     });
   const diskText = () =>
     props.resources.disk
       ? uiText("machineResourceDiskShort", {
-          free: formatResourceBytes(props.resources.disk.freeBytes),
+          free: compactBytes(props.resources.disk.freeBytes),
         })
       : null;
 
@@ -300,7 +286,7 @@ function SessionResourceRow(props: {
   const metrics = () => {
     const parts: string[] = [];
     if (props.session.memoryBytes !== null) {
-      parts.push(formatResourceBytes(props.session.memoryBytes));
+      parts.push(compactBytes(props.session.memoryBytes));
     }
     if (props.session.cpuPercentOfMachine !== null) {
       parts.push(
@@ -501,16 +487,16 @@ export function MachineResourcePanel(props: {
 
   const memValueText = (res: MachineResourcesView) =>
     uiText("machineResourceMemDetail", {
-      used: formatResourceBytes(res.memory.usedBytes),
-      total: formatResourceBytes(res.memory.totalBytes),
+      used: compactBytes(res.memory.usedBytes),
+      total: compactBytes(res.memory.totalBytes),
       percent: res.memory.usedPercent,
     });
 
   const diskValueText = (res: MachineResourcesView) =>
     res.disk
       ? uiText("machineResourceDiskDetail", {
-          free: formatResourceBytes(res.disk.freeBytes),
-          total: formatResourceBytes(res.disk.totalBytes),
+          free: compactBytes(res.disk.freeBytes),
+          total: compactBytes(res.disk.totalBytes),
         })
       : "";
 

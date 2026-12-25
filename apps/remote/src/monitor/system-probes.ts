@@ -147,7 +147,7 @@ export function parseSelfCgroupV2Path(raw: string): string | null {
   return null;
 }
 
-async function readFileSafe(path: string): Promise<string | null> {
+export async function readFileSafe(path: string): Promise<string | null> {
   try {
     return await readFile(path, "utf8");
   } catch {

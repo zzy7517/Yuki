@@ -449,7 +449,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
     });
   });
 
-  it("reads exact Linux cgroup v2 session usage only when distinct from daemon cgroup", () => {
+  it("reads exact Linux cgroup v2 session usage only when distinct from daemon cgroup", async () => {
     expect(
       parseCgroupCpuUsageUsec("usage_usec 4500000\nuser_usec 3000000"),
     ).toBe(4_500_000);
@@ -460,7 +460,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
       "/sys/fs/cgroup/yuki/sessions/s-a/pids.current": "5\n",
       "/proc/300/cgroup": "0::/yuki/daemon\n",
     };
-    const distinct = readCgroupSessionUsage(200, "/yuki/daemon", {
+    const distinct = await readCgroupSessionUsage(200, "/yuki/daemon", {
       readText: (p) => fsMap[p] ?? null,
     });
     expect(distinct).toEqual({
@@ -470,7 +470,7 @@ describe("Process tree attribution and cgroup v2 per-session accounting", () => 
     });
     // Same cgroup as daemon must return null so it falls back to process-tree accounting.
     expect(
-      readCgroupSessionUsage(300, "/yuki/daemon", {
+      await readCgroupSessionUsage(300, "/yuki/daemon", {
         readText: (p) => fsMap[p] ?? null,
       }),
     ).toBeNull();

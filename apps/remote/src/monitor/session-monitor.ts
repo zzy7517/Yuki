@@ -15,7 +15,6 @@ import type {
   SessionMeasurementQuality,
   SessionMemoryKind,
 } from "@yuki/client-contracts";
-import { readFileSync } from "node:fs";
 import process from "node:process";
 import type { MachinePresenceResourceSampler } from "./machine-resources";
 import { readProcessTable, type ProcessTableSnapshot } from "./process-table";
@@ -25,7 +24,7 @@ import {
   resolveSessionRootPid,
   type CgroupSessionReading,
 } from "./process-tree";
-import { parseSelfCgroupV2Path } from "./system-probes";
+import { parseSelfCgroupV2Path, readFileSafe } from "./system-probes";
 
 export const MAX_SESSION_RESOURCE_ROWS = 50;
 const OAR_FALLBACK_TIMEOUT_MS = 1_500;
@@ -90,11 +89,11 @@ export interface SessionResourceMonitorDeps {
   readonly now?: () => number;
   readonly maxSessions?: number;
   readonly readProcessTable?: () => Promise<ProcessTableSnapshot>;
-  readonly readDaemonCgroupPath?: () => string | null;
+  readonly readDaemonCgroupPath?: () => Promise<string | null> | string | null;
   readonly readCgroupSession?: (
     rootPid: number,
     daemonCgroupPath: string | null,
-  ) => CgroupSessionReading | null;
+  ) => Promise<CgroupSessionReading | null> | CgroupSessionReading | null;
   readonly readOwnMemoryBytes?: () => number;
   readonly readOwnCpuTimeMicros?: () => number;
 }
@@ -104,13 +103,12 @@ interface CpuBaseline {
   readonly cpuTimeMicros: number;
 }
 
-function defaultReadDaemonCgroupPath(platform: NodeJS.Platform): string | null {
+async function defaultReadDaemonCgroupPath(
+  platform: NodeJS.Platform,
+): Promise<string | null> {
   if (platform !== "linux") return null;
-  try {
-    return parseSelfCgroupV2Path(readFileSync("/proc/self/cgroup", "utf8"));
-  } catch {
-    return null;
-  }
+  const raw = await readFileSafe("/proc/self/cgroup");
+  return raw === null ? null : parseSelfCgroupV2Path(raw);
 }
 
 async function withTimeout<T>(
@@ -170,9 +168,15 @@ function computeCpuCores(
     : null;
 }
 
-function compareSessionResources(
-  a: RemoteSessionResourceEntry,
-  b: RemoteSessionResourceEntry,
+export function compareSessionResources(
+  a: Pick<
+    RemoteSessionResourceEntry,
+    "running" | "memoryBytes" | "cpuCores" | "startedAt"
+  >,
+  b: Pick<
+    RemoteSessionResourceEntry,
+    "running" | "memoryBytes" | "cpuCores" | "startedAt"
+  >,
 ): number {
   if (a.running !== b.running) return a.running ? -1 : 1;
   const memDiff = (b.memoryBytes ?? -1) - (a.memoryBytes ?? -1);
@@ -190,11 +194,11 @@ export class SessionResourceMonitor {
   readonly #now: () => number;
   readonly #maxSessions: number;
   readonly #readProcessTable: () => Promise<ProcessTableSnapshot>;
-  readonly #readDaemonCgroupPath: () => string | null;
+  readonly #readDaemonCgroupPath: () => Promise<string | null> | string | null;
   readonly #readCgroupSession: (
     rootPid: number,
     daemonCgroupPath: string | null,
-  ) => CgroupSessionReading | null;
+  ) => Promise<CgroupSessionReading | null> | CgroupSessionReading | null;
   readonly #readOwnMemoryBytes: () => number;
   readonly #readOwnCpuTimeMicros: () => number;
 
@@ -305,17 +309,26 @@ export class SessionResourceMonitor {
     // On Linux, try exact cgroup v2 accounting first for sessions running in their own cgroup.
     const daemonCgroupPath =
       this.#platform === "linux" && resolvedRoots.size > 0
-        ? this.#readDaemonCgroupPath()
+        ? await this.#readDaemonCgroupPath()
         : null;
     const cgroupReadings = new Map<string, CgroupSessionReading>();
     if (this.#platform === "linux") {
-      for (const [sessionId, roots] of resolvedRoots) {
-        if (roots.length !== 1) continue;
-        const reading = this.#readCgroupSession(roots[0]!, daemonCgroupPath);
-        if (reading !== null) {
-          cgroupReadings.set(sessionId, reading);
-        }
-      }
+      const singleRootEntries = [...resolvedRoots.entries()].filter(
+        ([, roots]) => roots.length === 1,
+      );
+      await mapBounded(
+        singleRootEntries,
+        OAR_FALLBACK_CONCURRENCY,
+        async ([sessionId, roots]) => {
+          const reading = await this.#readCgroupSession(
+            roots[0]!,
+            daemonCgroupPath,
+          );
+          if (reading !== null) {
+            cgroupReadings.set(sessionId, reading);
+          }
+        },
+      );
     }
 
     // Aggregate process tree usage for sessions with resolved roots not covered by cgroup.

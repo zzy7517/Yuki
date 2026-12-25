@@ -19,6 +19,7 @@ import type {
   MachineSessionResourceView,
 } from "@yuki/client-contracts";
 import {
+  compareSessionResources,
   MachinePresenceResourceSampler,
   MAX_SESSION_RESOURCE_ROWS,
   resourcesMeaningfullyChanged,
@@ -29,6 +30,7 @@ import {
 } from "@yuki/remote/monitor";
 import type { LocalDaemon } from "./local-daemon";
 import type { Sessions } from "./sessions";
+import { lookupSessionOwner } from "./sessions/owner";
 import type { SshHosts } from "./ssh/hosts";
 import type { Store } from "./store";
 
@@ -47,28 +49,6 @@ export interface MachineResourceServiceDeps {
   readonly now?: (() => number) | undefined;
   readonly sampler?: MachinePresenceResourceSampler | undefined;
   readonly onPrimaryChanged?: (() => void) | undefined;
-}
-
-interface SessionMetadata {
-  readonly agentId: string;
-  readonly agentName: string | null;
-  readonly taskId: string | null;
-  readonly taskNumber: number | null;
-  readonly taskTitle: string | null;
-  readonly conversationId: string | null;
-  readonly conversationTitle: string | null;
-}
-
-function compareSessions(
-  a: MachineSessionResourceView,
-  b: MachineSessionResourceView,
-): number {
-  if (a.running !== b.running) return a.running ? -1 : 1;
-  const memDiff = (b.memoryBytes ?? -1) - (a.memoryBytes ?? -1);
-  if (memDiff !== 0) return memDiff;
-  const cpuDiff = (b.cpuCores ?? -1) - (a.cpuCores ?? -1);
-  if (cpuDiff !== 0) return cpuDiff;
-  return b.startedAt - a.startedAt;
 }
 
 export class MachineResourceService {
@@ -204,7 +184,7 @@ export class MachineResourceService {
         }
         const enriched = [...merged.values()]
           .map((entry) => this.#enrichSession(entry))
-          .sort(compareSessions);
+          .sort(compareSessionResources);
         const sessionsTruncated =
           truncated || enriched.length > MAX_SESSION_RESOURCE_ROWS;
         return {
@@ -225,7 +205,7 @@ export class MachineResourceService {
     this.#latestPrimary = direct.machine;
     const enriched = direct.sessions
       .map((entry) => this.#enrichSession(entry))
-      .sort(compareSessions);
+      .sort(compareSessionResources);
     return {
       machineId: this.#primaryId,
       sampledAt: direct.sampledAt,
@@ -277,7 +257,7 @@ export class MachineResourceService {
       this.#ssh.updateResources(machineId, snapshot.machine);
       const enriched = snapshot.sessions
         .map((entry) => this.#enrichSession(entry))
-        .sort(compareSessions);
+        .sort(compareSessionResources);
       return {
         machineId,
         sampledAt: snapshot.sampledAt,
@@ -311,7 +291,7 @@ export class MachineResourceService {
   #enrichSession(
     entry: RemoteSessionResourceEntry,
   ): MachineSessionResourceView {
-    const meta = this.#metadataOf(entry.hostId);
+    const meta = lookupSessionOwner(this.#store, entry.hostId);
     return {
       sessionId: entry.sessionId,
       runtimeId: entry.runtimeId,
@@ -337,73 +317,6 @@ export class MachineResourceService {
       memoryKind: entry.memoryKind,
       quality: entry.quality,
       ...(entry.shared === true ? { shared: true } : {}),
-    };
-  }
-
-  #metadataOf(hostId: string | null | undefined): SessionMetadata | undefined {
-    if (hostId === null || hostId === undefined || hostId === "") {
-      return undefined;
-    }
-    const row = this.#store.get<{
-      agent_id: string;
-      agent_name: string | null;
-      task_id: string | null;
-      task_number: number | null;
-      task_title: string | null;
-      conversation_id: string | null;
-      conversation_title: string | null;
-    }>(
-      `SELECT s.agent_id,
-              a.name AS agent_name,
-              COALESCE(c.task_id, c.workspace_task_id, s.task_id) AS task_id,
-              t.number AS task_number,
-              t.title AS task_title,
-              COALESCE(
-                CASE
-                  WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.id
-                  ELSE NULL
-                END,
-                (
-                  SELECT p.conversation_id FROM participant p
-                    JOIN conversation own ON own.id = p.conversation_id
-                   WHERE p.session_id = s.id
-                     AND own.scope != 'task'
-                     AND own.workspace_task_id IS NULL
-                     AND own.deleted_at IS NULL
-                   ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
-                )
-              ) AS conversation_id,
-              COALESCE(
-                CASE
-                  WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.name
-                  ELSE NULL
-                END,
-                (
-                  SELECT own.name FROM participant p
-                    JOIN conversation own ON own.id = p.conversation_id
-                   WHERE p.session_id = s.id
-                     AND own.scope != 'task'
-                     AND own.workspace_task_id IS NULL
-                     AND own.deleted_at IS NULL
-                   ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
-                )
-              ) AS conversation_title
-         FROM session s
-         LEFT JOIN agent a ON a.id = s.agent_id
-         LEFT JOIN conversation c ON c.id = s.conversation_id AND c.deleted_at IS NULL
-         LEFT JOIN task t ON t.id = COALESCE(c.task_id, c.workspace_task_id, s.task_id)
-        WHERE s.id = ?`,
-      hostId,
-    );
-    if (row === undefined) return undefined;
-    return {
-      agentId: row.agent_id,
-      agentName: row.agent_name,
-      taskId: row.task_id,
-      taskNumber: row.task_number === null ? null : Number(row.task_number),
-      taskTitle: row.task_title,
-      conversationId: row.conversation_id,
-      conversationTitle: row.conversation_title,
     };
   }
 }

@@ -86,6 +86,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Wire } from "../pipe/wire-service";
 import { SqliteMcpIdempotency } from "../mcp/idempotency";
 import { isValidMachineResources } from "../machine-resources";
+import { lookupSessionOwner } from "../sessions/owner";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { op, publish, Refusal } from "../wire";
@@ -1145,49 +1146,17 @@ export class SshHosts {
       // What the machine was told the session is for: the host's record of it, where there is one.
       // The record says too whose it is and what it works on, which is how a reader tells the
       // sessions of one computer apart: the agent, and its task or its conversation.
-      const own =
-        one.hostId === null
-          ? undefined
-          : this.#store.get<{
-              id: string;
-              agent_id: string;
-              task_id: string | null;
-              conversation_id: string | null;
-            }>(
-              // An instance of an agent's context in a project is no one chat's (`SessionRecord.projectId`):
-              // the page is taken to one it works in, the main chat before a topic.
-              `SELECT s.id, s.agent_id,
-                 COALESCE(c.task_id, c.workspace_task_id, s.task_id) AS task_id,
-                 COALESCE(
-                   CASE
-                     WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.id
-                     ELSE NULL
-                   END,
-                   (
-                     SELECT p.conversation_id FROM participant p
-                       JOIN conversation own ON own.id = p.conversation_id
-                      WHERE p.session_id = s.id
-                        AND own.scope != 'task'
-                        AND own.workspace_task_id IS NULL
-                        AND own.deleted_at IS NULL
-                      ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
-                   )
-                 ) AS conversation_id
-                 FROM session s
-                 LEFT JOIN conversation c ON c.id = s.conversation_id AND c.deleted_at IS NULL
-                WHERE s.id = ?`,
-              one.hostId,
-            );
+      const own = lookupSessionOwner(this.#store, one.hostId);
       return {
         sessionId: one.sessionId,
         hostId: own?.id ?? null,
         ...(own === undefined
           ? {}
           : {
-              agentId: own.agent_id,
-              taskId: own.task_id,
+              agentId: own.agentId,
+              taskId: own.taskId,
               // The SSH page links to either the task or an ordinary chat.
-              conversationId: own.task_id === null ? own.conversation_id : null,
+              conversationId: own.taskId === null ? own.conversationId : null,
             }),
         runtimeId: one.runtimeId,
         cwd: one.cwd ?? "",

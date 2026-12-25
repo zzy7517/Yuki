@@ -6,9 +6,8 @@
  * 2. POSIX process group ID match (`processGroupId`)
  * 3. Ancestor chain walk with PID-reuse guard (`parent.startedAtMs <= child.startedAtMs`)
  */
-import { readFileSync } from "node:fs";
 import type { ProcessTableEntry } from "./process-table";
-import { parseSelfCgroupV2Path } from "./system-probes";
+import { parseSelfCgroupV2Path, readFileSafe } from "./system-probes";
 
 export interface ProcessTreeRootSet {
   readonly sessionId: string;
@@ -134,14 +133,6 @@ export function resolveSessionRootPid(
   return current.pid;
 }
 
-function readFileSafe(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-}
-
 export function parseCgroupCpuUsageUsec(raw: string): number | null {
   const match = /^usage_usec\s+(\d+)$/mu.exec(raw);
   if (match?.[1] === undefined) return null;
@@ -153,21 +144,23 @@ export function parseCgroupCpuUsageUsec(raw: string): number | null {
  * Read exact Linux cgroup v2 accounting for a session root PID when it runs inside a
  * dedicated cgroup distinct from the daemon's own cgroup.
  */
-export function readCgroupSessionUsage(
+export async function readCgroupSessionUsage(
   rootPid: number,
   daemonCgroupPath: string | null,
   options?: {
-    readonly readText?: (path: string) => string | null;
+    readonly readText?: (
+      path: string,
+    ) => Promise<string | null> | string | null;
     readonly procRoot?: string;
     readonly cgroupRoot?: string;
   },
-): CgroupSessionReading | null {
+): Promise<CgroupSessionReading | null> {
   if (rootPid <= 1) return null;
   const readText = options?.readText ?? readFileSafe;
   const procRoot = options?.procRoot ?? "/proc";
   const cgroupRoot = options?.cgroupRoot ?? "/sys/fs/cgroup";
 
-  const rawCgroup = readText(`${procRoot}/${String(rootPid)}/cgroup`);
+  const rawCgroup = await readText(`${procRoot}/${String(rootPid)}/cgroup`);
   if (rawCgroup === null) return null;
   const sessionCgroupPath = parseSelfCgroupV2Path(rawCgroup);
   if (
@@ -179,16 +172,18 @@ export function readCgroupSessionUsage(
   }
 
   const prefix = `${cgroupRoot}${sessionCgroupPath}`;
-  const memRaw = readText(`${prefix}/memory.current`);
+  const [memRaw, cpuRaw, pidsRaw] = await Promise.all([
+    readText(`${prefix}/memory.current`),
+    readText(`${prefix}/cpu.stat`),
+    readText(`${prefix}/pids.current`),
+  ]);
   if (memRaw === null) return null;
   const memoryBytes = Number.parseInt(memRaw.trim(), 10);
   if (!Number.isFinite(memoryBytes) || memoryBytes < 0) return null;
 
-  const cpuRaw = readText(`${prefix}/cpu.stat`);
   const cpuTimeMicros =
     cpuRaw === null ? null : parseCgroupCpuUsageUsec(cpuRaw);
 
-  const pidsRaw = readText(`${prefix}/pids.current`);
   const parsedPids =
     pidsRaw === null ? Number.NaN : Number.parseInt(pidsRaw.trim(), 10);
   const processCount =

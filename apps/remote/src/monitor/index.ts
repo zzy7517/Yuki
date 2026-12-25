@@ -25,6 +25,7 @@ export {
   type ProcessTreeRootSet,
 } from "./process-tree";
 export {
+  compareSessionResources,
   MAX_SESSION_RESOURCE_ROWS,
   SessionResourceMonitor,
   type MonitoredSessionInput,
