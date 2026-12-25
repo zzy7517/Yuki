@@ -37,6 +37,8 @@ export interface ReportCursor {
 export interface ReportDigest {
   /** The reports, with what they are, ready to go in front of the turn's words. */
   text: string;
+  /** Number of reports included in `text`. */
+  count: number;
   /** Where the cursor stands once the runtime took them: undefined when there was nothing. */
   seen: ReportCursor | undefined;
 }
@@ -170,6 +172,7 @@ export class SharedReports {
     const leftOut = met.size - givenAlready - lines.length;
     return {
       seen,
+      count: lines.length,
       text:
         lines.length === 0
           ? ""

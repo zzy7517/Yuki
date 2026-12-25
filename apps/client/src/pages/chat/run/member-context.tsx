@@ -1,8 +1,9 @@
 import type {
+  SessionLiveFactsView,
   SessionViewSections,
   ViewDiagnostics,
 } from "@yuki/client-contracts";
-import { Clipboard, signal, View } from "nsh";
+import { cleanup, Clipboard, effect, signal, View } from "nsh";
 import {
   Button,
   Caption,
@@ -19,9 +20,14 @@ import {
 import { useContextUsage } from "../../../components/context-ring";
 import { control, icon, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
-import { runtimeName } from "../../../services/machine-refusal";
 import { followSession, useHost } from "../../../services/host";
 import { Disclosure } from "../../../ui";
+import {
+  ContextSourcesView,
+  displayRuntimeLabel,
+  parseContextBreakdownResponse,
+  type ParsedContextSources,
+} from "../context-sources-view";
 import { ToolOutput } from "./tool-code";
 
 /** A prompt block's or a tool's row, folded. */
@@ -51,16 +57,19 @@ function keyed<T extends { name: string }>(items: T[]) {
   });
 }
 
+type SourcesState =
+  | "idle"
+  | "loading"
+  | "failed"
+  | "legacy"
+  | ParsedContextSources;
+
 /**
- * What a member's session has in its context, the old web Inspect: the system prompt block by
- * block (which half of the cache each is in, how long it is, its words) and the tools it can
- * call, every row folded onto its text. Read from the session's own view (`prompt`, `tools`).
- *
- * Three states are kept apart: a view still on its way is being read; a session with no `prompt`
- * (or no session yet) has not composed one, which is not a failure; only a session the host
- * cannot open is an error. An agent on an external runtime (Claude Code, Codex, an ACP agent)
- * sends its own prompt and tools: the view's `prompt` and `tools` there are the host's side of it, not
- * what the runtime sends, so they are not drawn as if they were.
+ * What a member's session has in its context, aligned with `ContextTray`:
+ * reads host-injected context sources and any cached runtime breakdown snapshot without triggering
+ * live provider `count_tokens` calls automatically, and lets users manually query runtime
+ * breakdown when the live session supports it. Falls back to legacy `prompt`/`tools` sections
+ * only when connected to an older host that does not publish `hostSources`.
  */
 export function MemberContext(props: {
   session: string;
@@ -78,6 +87,13 @@ export function MemberContext(props: {
   const usage = useContextUsage(() => props.session || undefined);
   const open = signal<Record<string, boolean>>({});
   const copied = signal("");
+  const sourcesState = signal<SourcesState>("idle");
+  const queryingRuntime = signal(false);
+
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
 
   const agent = () => host.agent(props.agentId);
   const runtime = () => agent()?.runtime ?? "";
@@ -87,10 +103,74 @@ export function MemberContext(props: {
     Boolean(target()) && Boolean(host.state().missing[target()]);
   const section = <K extends keyof SessionViewSections & string>(name: K) =>
     target() ? host.section<SessionViewSections[K]>(target(), name) : undefined;
+  const liveFacts = () =>
+    target()
+      ? host.section<SessionLiveFactsView | null>(target(), "liveFacts")
+      : undefined;
   const prompt = () => section("prompt") as ViewDiagnostics | undefined;
 
-  // The blocks cross a process boundary: checked, not assumed, so an older host leaves an empty
-  // list rather than a blank screen.
+  const canBreakdown = () =>
+    Boolean(props.session && host.can("sessions.breakdown"));
+
+  async function loadSources(includeRuntime: boolean) {
+    const session = props.session;
+    if (!session || !host.can("sessions.breakdown")) return;
+    if (includeRuntime) {
+      if (queryingRuntime()) return;
+      queryingRuntime.set(true);
+    } else {
+      sourcesState.set("loading");
+    }
+    try {
+      const response = await host.call(
+        "sessions",
+        "breakdown",
+        includeRuntime ? { session } : { session, includeRuntime: false },
+      );
+      if (disposed || session !== props.session) return;
+      const parsed = parseContextBreakdownResponse(response);
+      if (parsed.hasData) {
+        sourcesState.set(parsed);
+      } else {
+        sourcesState.set("legacy");
+      }
+    } catch {
+      if (disposed || session !== props.session) return;
+      if (!includeRuntime) sourcesState.set("failed");
+    } finally {
+      if (!disposed && session === props.session && includeRuntime) {
+        queryingRuntime.set(false);
+      }
+    }
+  }
+
+  effect(() => {
+    retryTick();
+    const session = props.session;
+    if (session && host.can("sessions.breakdown")) {
+      void loadSources(false);
+    } else {
+      sourcesState.set("legacy");
+    }
+  });
+
+  const parsedSources = (): ParsedContextSources | undefined => {
+    const current = sourcesState();
+    return typeof current === "object" ? current : undefined;
+  };
+
+  const canQueryRuntime = () => {
+    const facts = liveFacts();
+    if (facts === null) return false;
+    if (facts?.contextBreakdown !== undefined) return facts.contextBreakdown;
+    const meta = parsedSources()?.runtimeBreakdown;
+    return Boolean(meta?.live && meta.supported);
+  };
+
+  const runtimeLabel = () =>
+    displayRuntimeLabel(parsedSources()?.hostSources?.runtime ?? runtime());
+
+  // Legacy built-in loop blocks (older hosts only).
   const blocks = (): FoldItem[] =>
     keyed(
       (Array.isArray(prompt()?.sections) ? prompt()!.sections : [])
@@ -109,6 +189,7 @@ export function MemberContext(props: {
       }),
       body: item.text,
     }));
+
   const tools = (): FoldItem[] => {
     const list = section("tools");
     return keyed(
@@ -124,6 +205,7 @@ export function MemberContext(props: {
       body: item.description,
     }));
   };
+
   const summary = () => {
     const current = usage();
     if (!current) return "";
@@ -135,16 +217,15 @@ export function MemberContext(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const loadingContext = () =>
+
+  const loadingLegacy = () =>
     !runtime() && !!target() && !failed() && !arrived();
-  /** The state of the read, for a session without a named runtime: what to say instead of the lists. */
-  const notice = () => {
+
+  const legacyNotice = () => {
     if (runtime())
       return uiText("contextOtherRuntime", {
         name: agent()?.name ?? uiText("agent"),
-        runtime: runtime().startsWith("acp.")
-          ? runtime().slice(4)
-          : runtimeName(runtime()),
+        runtime: displayRuntimeLabel(runtime()),
       });
     if (!target()) return uiText("contextNoPrompt");
     if (failed()) return uiText("contextReadFailed");
@@ -292,63 +373,112 @@ export function MemberContext(props: {
   return (
     <SmoothScroll style={grow} scrollbar={false}>
       <View style={{ padding: inset, gap: space[16] }}>
+        <If when={summary()}>
+          <Label variant="small" tone="muted">
+            {summary()}
+          </Label>
+        </If>
         <If
-          when={!loadingContext() && !notice()}
+          when={canBreakdown() && sourcesState() !== "legacy"}
           else={
             <If
-              when={loadingContext()}
+              when={!loadingLegacy() && !legacyNotice()}
               else={
-                <View style={{ alignItems: "flex-start", gap: space[8] }}>
-                  <Label variant="small" tone="muted">
-                    {notice()}
-                  </Label>
-                  <If when={failed()}>
-                    <Button
-                      label={uiText("retry")}
-                      icon="refresh"
-                      onPress={() => {
-                        retryTick.update((count) => count + 1);
-                        host.reconnect();
-                      }}
-                    />
-                  </If>
-                </View>
+                <If
+                  when={loadingLegacy()}
+                  else={
+                    <View style={{ alignItems: "flex-start", gap: space[8] }}>
+                      <Label variant="small" tone="muted">
+                        {legacyNotice()}
+                      </Label>
+                      <If when={failed()}>
+                        <Button
+                          label={uiText("retry")}
+                          icon="refresh"
+                          onPress={() => {
+                            retryTick.update((count) => count + 1);
+                            host.reconnect();
+                          }}
+                        />
+                      </If>
+                    </View>
+                  }
+                >
+                  <DetailSkeleton
+                    label={uiText("contextReading")}
+                    style={{ padding: 0 }}
+                  />
+                </If>
               }
             >
-              <DetailSkeleton
-                label={uiText("contextReading")}
-                style={{ padding: 0 }}
+              <Group
+                title={uiText("contextPrompt")}
+                caption={
+                  prompt()
+                    ? uiText("contextPromptSummary", {
+                        stable: prompt()!.stableChars.toLocaleString(),
+                        adaptive: prompt()!.adaptiveChars.toLocaleString(),
+                        count: String(blocks().length),
+                      })
+                    : ""
+                }
+                items={blocks}
+                empty={uiText("contextNoPrompt")}
+              />
+              <Group
+                title={uiText("contextTools")}
+                caption={uiText("contextToolCount", {
+                  count: String(tools().length),
+                })}
+                items={tools}
+                empty={uiText("contextNoTools")}
               />
             </If>
           }
         >
-          <If when={summary()}>
-            <Label variant="small" tone="muted">
-              {summary()}
-            </Label>
+          <If when={sourcesState() === "loading"}>
+            <DetailSkeleton
+              label={uiText("contextReading")}
+              style={{ padding: 0 }}
+            />
           </If>
-          <Group
-            title={uiText("contextPrompt")}
-            caption={
-              prompt()
-                ? uiText("contextPromptSummary", {
-                    stable: prompt()!.stableChars.toLocaleString(),
-                    adaptive: prompt()!.adaptiveChars.toLocaleString(),
-                    count: String(blocks().length),
-                  })
-                : ""
-            }
-            items={blocks}
-            empty={uiText("contextNoPrompt")}
-          />
-          <Group
-            title={uiText("contextTools")}
-            caption={uiText("contextToolCount", {
-              count: String(tools().length),
-            })}
-            items={tools}
-            empty={uiText("contextNoTools")}
-          />
+          <If when={sourcesState() === "failed"}>
+            <View style={{ alignItems: "flex-start", gap: space[8] }}>
+              <Label variant="small" tone="muted">
+                {uiText("contextReadFailed")}
+              </Label>
+              <Button
+                label={uiText("retry")}
+                icon="refresh"
+                onPress={() => retryTick.update((count) => count + 1)}
+              />
+            </View>
+          </If>
+          <If when={parsedSources()}>
+            {(current) => (
+              <View style={{ gap: space[12] }}>
+                <If when={current().breakdown !== null && canQueryRuntime()}>
+                  <View style={{ alignItems: "flex-start" }}>
+                    <Button
+                      label={uiText("contextRefreshRuntimeBreakdown")}
+                      tone="ghost"
+                      size={control.md}
+                      icon="refresh"
+                      busy={queryingRuntime()}
+                      onPress={() => void loadSources(true)}
+                    />
+                  </View>
+                </If>
+                <ContextSourcesView
+                  data={current()}
+                  runtimeLabel={runtimeLabel()}
+                  canQueryRuntime={canQueryRuntime()}
+                  queryingRuntime={queryingRuntime()}
+                  onQueryRuntime={() => void loadSources(true)}
+                />
+              </View>
+            )}
+          </If>
         </If>
       </View>
     </SmoothScroll>

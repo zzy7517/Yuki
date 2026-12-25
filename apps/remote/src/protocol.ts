@@ -369,6 +369,12 @@ export interface Methods extends BrowserMethods {
     MembersReply,
     typeof ErrorCode.unknown_session
   >;
+  /** Read the runtime's exact context breakdown once, isolated from `session.members`. */
+  readonly "session.contextBreakdown": Method<
+    { readonly sessionId: string },
+    { readonly breakdown: ContextBreakdown | null },
+    typeof ErrorCode.unknown_session | typeof ErrorCode.runtime_error
+  >;
   /** The daemon's own copy of a session's records, for the host to compare its mirror against. */
   readonly "session.records": Method<
     { readonly sessionId: string },
@@ -992,6 +998,7 @@ export interface Attached {
 /** What `session.members` answers. */
 export interface MembersReply {
   readonly resources?: SessionResources | { readonly error: string } | null;
+  /** Legacy daemons only; newer daemons serve this via `session.contextBreakdown`. */
   readonly contextBreakdown?:
     | ContextBreakdown
     | { readonly error: string }

@@ -1653,10 +1653,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         session.resources === undefined
           ? undefined
           : await safe(() => session.resources!()),
-      contextBreakdown:
-        session.contextBreakdown === undefined
-          ? undefined
-          : await safe(() => session.contextBreakdown!()),
       nativeSessionFile:
         session.nativeSessionFile === undefined
           ? undefined
@@ -2348,6 +2344,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     },
     "session.members": async (client, id, params) =>
       respond(client, id, await members(requireEntry(params))),
+    "session.contextBreakdown": async (client, id, params) => {
+      const entry = requireEntry(params);
+      if (entry.session.contextBreakdown === undefined) {
+        respond(client, id, { breakdown: null });
+        return;
+      }
+      try {
+        const breakdown = await entry.session.contextBreakdown();
+        respond(client, id, { breakdown });
+      } catch (error) {
+        const shaped = remoteError(error);
+        throw new Refused(shaped.code, shaped.message, shaped.data);
+      }
+    },
     "session.records": (client, id, params) => {
       // The daemon's own copy of the stream, for the host to compare its mirror against.
       const entry = requireEntry(params);

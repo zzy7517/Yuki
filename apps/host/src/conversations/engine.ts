@@ -77,7 +77,12 @@ import {
 import { offline } from "../ssh/runtimes";
 import { explain } from "../sessions/failure";
 import { HeldRecalls } from "./recall";
-import type { HeldTurn, RunOutcome, TurnOptions } from "../sessions";
+import type {
+  HeldTurn,
+  RunOutcome,
+  StoredTurnContextSources,
+  TurnOptions,
+} from "../sessions";
 import { laneKey, messageOf, newId, type Store } from "../store";
 import { Refusal } from "../wire";
 import { briefing, type Briefing, filesOfRow } from "./briefing";
@@ -465,9 +470,11 @@ export class Engine {
     string,
     { view: InteractionView; ask: ChatAsk; createdAt: number }
   >();
+  readonly #now: () => number;
   #closing = false;
 
   constructor(deps: EngineDeps) {
+    this.#now = deps.now ?? Date.now;
     this.#projectWorkspace = deps.projectWorkspace;
     this.#workspaceLocation = deps.workspaceLocation;
     this.#scheduleFor = deps.scheduleFor;
@@ -2587,11 +2594,74 @@ export class Engine {
                 conversationId: conversation.id,
                 upTo: trigger.seq,
               });
+        const leaderText = this.#leaderNote(agent, conversation.id, project);
+        const overviewChars = location.note.length + leaderText.length;
+        const triggerFiles = filesOfRow(trigger);
+        const triggerArtifacts = messageArtifactCitationsOf(trigger.data);
+        const attachmentItems = [
+          ...triggerFiles.map((file) => ({
+            name: file.name,
+            meta: isPictureType(file.contentType) ? "image" : "file",
+          })),
+          ...triggerArtifacts.map((cite) => ({
+            name: cite.title ?? cite.artifactId,
+            meta: "artifact",
+          })),
+        ];
+        const fileCount = triggerFiles.filter(
+          (file) => !isPictureType(file.contentType),
+        ).length;
+        const imageCount = Math.max(
+          told.images.length,
+          triggerFiles.filter((file) => isPictureType(file.contentType)).length,
+        );
+        const artifactCount = triggerArtifacts.length;
+        const contextSources: StoredTurnContextSources = {
+          observedAt: this.#now(),
+          ...(!verbatim && remembered.length > 0
+            ? { memory: { chars: remembered.length } }
+            : {}),
+          ...(!verbatim && overviewChars > 0
+            ? { leaderOverview: { chars: overviewChars } }
+            : {}),
+          ...(!verbatim && reports && reports.text.length > 0
+            ? {
+                sharedReports: {
+                  chars: reports.text.length,
+                  count: reports.count,
+                },
+              }
+            : {}),
+          ...(told.text.length > 0
+            ? {
+                briefing: {
+                  chars: told.text.length,
+                  mode:
+                    transferred !== undefined
+                      ? ("transfer" as const)
+                      : verbatim
+                        ? ("slash" as const)
+                        : ("briefing" as const),
+                },
+              }
+            : {}),
+          ...(fileCount + imageCount + artifactCount > 0
+            ? {
+                attachments: {
+                  files: fileCount,
+                  images: imageCount,
+                  artifacts: artifactCount,
+                  items: attachmentItems,
+                },
+              }
+            : {}),
+        };
         return {
           prompt: verbatim
             ? told.text
-            : `${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${remembered}${told.text}`,
+            : `${location.note}${leaderText}${reports?.text ?? ""}${remembered}${told.text}`,
           images: told.images,
+          contextSources,
           verbatim,
           compact: verbatim && command !== undefined && bareCompact(command),
           // The runtime took the words: what they told of is not told again.
@@ -2623,6 +2693,10 @@ export class Engine {
           eager = {
             prompt: command,
             images: [],
+            contextSources: {
+              observedAt: this.#now(),
+              briefing: { chars: command.length, mode: "slash" },
+            },
             verbatim: true,
             compact: bareCompact(command),
             accepted: undefined,
@@ -2661,6 +2735,9 @@ export class Engine {
           options: {
             hostQuestions: direct,
             verbatim: eager?.verbatim === true,
+            ...(eager?.contextSources === undefined
+              ? {}
+              : { contextSources: eager.contextSources }),
             ...(pendingFork === undefined
               ? {}
               : {
@@ -2771,6 +2848,7 @@ export class Engine {
       prepare?: (live: Live) => Promise<{
         prompt: string;
         images: readonly InputImage[];
+        contextSources?: StoredTurnContextSources | undefined;
         seen?: number | undefined;
         accepted?: (() => void) | undefined;
       }>;
@@ -2931,7 +3009,13 @@ export class Engine {
                     built.seen,
                   );
               }
-              return { prompt: built.prompt, images: built.images };
+              return {
+                prompt: built.prompt,
+                images: built.images,
+                ...(built.contextSources === undefined
+                  ? {}
+                  : { contextSources: built.contextSources }),
+              };
             }
           : input.prompt;
         const result = await (input.compact

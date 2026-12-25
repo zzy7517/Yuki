@@ -7,7 +7,7 @@ import {
 import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Execution } from "../conversations/execution";
-import type { Live, Sessions } from "../sessions";
+import type { Live, Sessions, StoredTurnContextSources } from "../sessions";
 import type { TaskChats } from "./chats";
 import { Unavailable } from "../sessions";
 import { messageOf } from "../store";
@@ -397,10 +397,41 @@ export class TaskConversation {
               };
           }
         }
+        const contextSources: StoredTurnContextSources = {
+          observedAt: Date.now(),
+          ...(remembered.length > 0
+            ? { memory: { chars: remembered.length } }
+            : {}),
+          ...(prepared.prompt.length > 0
+            ? {
+                briefing: {
+                  chars: prepared.prompt.length,
+                  mode:
+                    run.role === "bug_review"
+                      ? ("review_prompt" as const)
+                      : ("task_briefing" as const),
+                },
+              }
+            : {}),
+          ...(prepared.images.length > 0
+            ? {
+                attachments: {
+                  files: 0,
+                  images: prepared.images.length,
+                  artifacts: 0,
+                  items: [],
+                },
+              }
+            : {}),
+        };
         const input = {
           prompt: remembered + prepared.prompt,
           images: prepared.images,
-          options: { taskRunId: run.id, hostQuestions: run.agentId === null },
+          options: {
+            taskRunId: run.id,
+            hostQuestions: run.agentId === null,
+            contextSources,
+          },
           go: () =>
             this.stopped === undefined &&
             (!this.closing() || execution.resumed !== undefined),
