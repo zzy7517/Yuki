@@ -33,6 +33,11 @@ import type { TaskDrafts } from "./drafts";
 import { finished } from "./status";
 import { landingStatus } from "./drafts";
 
+/** The sentence shared by dispatch instructions and proposal tool descriptions. */
+export const PROPOSAL_CONSTRAINTS_RULE =
+  "Preserve key user wording, explicit constraints, and hard project rules verbatim rather than " +
+  "paraphrasing them away.";
+
 /**
  * The body a proposal shows, in three parts: what it is for, what the work already knows, and
  * what makes it done. A reader who knows nothing else decides from these, so the goal and the

@@ -84,6 +84,7 @@ import {
   type TaskQuestions,
 } from "./questions";
 import {
+  PROPOSAL_CONSTRAINTS_RULE,
   proposalSaid,
   proposedDescription,
   rejectWorkspaceArg,
@@ -1204,8 +1205,8 @@ function runTools(
           `(pass \`project\` from list_projects, including projects on another SSH host). Keep ` +
           `working on your own part and use get_task to read their report when needed. Your status ` +
           `is independent. This creates a draft for the user to confirm. Give a self-contained ` +
-          `goal and acceptance criteria. When the user has turned drafts off in the settings, it ` +
-          `is the subtask itself at once. ${ARCHIVED_RULE}`
+          `goal and acceptance criteria. ${PROPOSAL_CONSTRAINTS_RULE} When the user has ` +
+          `turned drafts off in the settings, it is the subtask itself at once. ${ARCHIVED_RULE}`
         : `Propose a subtask on the board under this task, with independent status: a change to make, a build or a ` +
           `run to do, anything the user should accept as a result. Pass \`project\` from ` +
           `list_projects to target another active project (including on another SSH host). It is a ` +
@@ -1214,7 +1215,7 @@ function runTools(
           `Hand it to another agent with \`assignee\` or choose a \`runtime\` on the target ` +
           `project's machine (see list_host_runtimes / list_agents). What stays here: reading, looking ` +
           `things up, explaining. Write the goal and the acceptance for a reader who knows nothing ` +
-          `else. ${ARCHIVED_RULE}`,
+          `else. ${PROPOSAL_CONSTRAINTS_RULE} ${ARCHIVED_RULE}`,
     inputSchema: schema(
       {
         title: {
