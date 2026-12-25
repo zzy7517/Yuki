@@ -21,6 +21,7 @@ import {
   conversationTools,
   type ConversationToolDeps,
 } from "../src/tasks/conversation-tools";
+import { taskTools } from "../src/tasks/tools";
 
 /* ---------------------------------------------------------------- what a call says */
 
@@ -1163,6 +1164,54 @@ describe("the tools of a chat session", () => {
     expect(listAgents.description).not.toContain(
       "takes nothing else in that project until free",
     );
+  });
+
+  it("reminds chat and worker dispatch prompts to preserve key user wording and constraints verbatim", () => {
+    const expected =
+      "Preserve key user wording, explicit constraints, and hard project rules verbatim rather than paraphrasing them away.";
+    expect(DISPATCH_INSTRUCTIONS).toContain(expected);
+
+    const chatTools = conversationTools(depsOf({}), who);
+    const chatDraft = chatTools.find((one) => one.name === "draft_task")!;
+    expect(chatDraft.description).toContain(expected);
+
+    const parentTask = taskOf({
+      number: 1,
+      title: "Parent task",
+      assigneeAgentId: "ada",
+    });
+    const base = depsOf({ tasks: [parentTask] });
+    const workerDeps: Parameters<typeof taskTools>[0] = {
+      board: {
+        ...base.board,
+        update: vi.fn(),
+        isPlan: () => false,
+      },
+      runner: {
+        workingRunOf: () => undefined,
+        requireGoing: vi.fn(),
+        submit: vi.fn(),
+        answer: vi.fn(),
+      },
+      agentOf: base.agentOf,
+      proposals: base.proposals,
+      questions: {
+        ask: vi.fn(),
+        cancelPendingOf: vi.fn(),
+        waiting: () => null,
+      },
+      proposalConversation: () => conversation.id,
+    };
+    const workerTools = taskTools(workerDeps, {
+      agentId: "ada",
+      taskId: parentTask.id,
+    });
+    const workerDraft = workerTools.find((one) => one.name === "draft_task")!;
+    const workerSubtask = workerTools.find(
+      (one) => one.name === "create_subtask",
+    )!;
+    expect(workerDraft.description).toContain(expected);
+    expect(workerSubtask.description).toContain(expected);
   });
 
   it("allows global Leader to access projectless tasks while refusing archived project tasks with a clear reason", async () => {

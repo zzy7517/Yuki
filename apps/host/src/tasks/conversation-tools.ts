@@ -70,6 +70,7 @@ import { archivedNote } from "./archived";
 import { resolveAssignee } from "./assignee";
 import type { TaskProposals } from "./proposals";
 import {
+  PROPOSAL_CONSTRAINTS_RULE,
   projectsOf,
   proposalSaid,
   proposedDescription,
@@ -222,7 +223,7 @@ export const DISPATCH_INSTRUCTIONS = [
   "These tools connect to this host's task board and inbox. Read current tool output rather " +
     "than relying on earlier chat memory, and refer to tasks by plain title as well as #number.",
   "For draft_task, write goal, known facts and clear scope boundaries in `decided`, and " +
-    "concrete verifiable `acceptance` criteria for a Worker with no context of this chat. " +
+    `concrete verifiable \`acceptance\` criteria for a Worker with no context of this chat. ${PROPOSAL_CONSTRAINTS_RULE} ` +
     "Pass `runtime` (from list_host_runtimes) with optional model/thinkingLevel, or a named " +
     "`assignee` (from list_agents); keep tightly coupled changes in one task and use `depends_on` " +
     "when tasks must run in order. Tell the user truthfully whether draft_task wrote a draft " +
@@ -911,7 +912,7 @@ export function conversationTools(
       "bound to a project), pass `project` from list_projects. Its answer says whether it is a " +
       "draft the user confirms or, when they have turned drafts off in the settings, the task " +
       "itself. Write the goal, known facts/boundaries, and acceptance for a reader who knows " +
-      "nothing else.",
+      `nothing else. ${PROPOSAL_CONSTRAINTS_RULE}`,
     inputSchema: schema(
       {
         title: {
