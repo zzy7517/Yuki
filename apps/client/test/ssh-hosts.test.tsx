@@ -1218,3 +1218,83 @@ test("a connected SSH link does not make a failed remote program an online machi
   expect(count(app, "sshHosts.connect")).toBe(0);
   app.dispose();
 });
+
+test("Machines and details show CPU/memory/disk readings and active session resources when supported", async () => {
+  const app = await pane({
+    width: 1440,
+    urlScheme: "yuki://fixture/combined-resources",
+    ready: "text:studio",
+  });
+  // Primary machine row shows restrained mono summary.
+  expect(app.shows("id:machine-summary-m-studio")).toBe(true);
+  expect(app.texts().join("\n")).toContain("CPU 25%");
+  expect(app.texts().join("\n")).toContain("Mem 12 GiB / 32 GiB");
+  expect(app.texts().join("\n")).toContain("Disk 180 GiB free");
+  // Connected SSH host shows its resource summary; offline `box` omits resources quietly.
+  expect(app.shows("id:ssh-summary-s-lab")).toBe(true);
+  expect(app.shows("id:ssh-summary-s-box")).toBe(false);
+
+  // Open primary details -> fetches `machines.resources` and lists active session resources.
+  await app.press("label:studio");
+  await app.waitFor("text:Active session resources");
+  expect(args(app, "machines.resources")).toEqual({ machineId: "m-studio" });
+  expect(app.texts().join("\n")).toContain("Refactor monitor");
+  expect(app.texts().join("\n")).toContain("512 MiB");
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("text:Active session resources"));
+
+  // Open SSH host details -> fetches `machines.resources`, never `sshHosts.sessions`, shows alert + task session.
+  await app.press("label:lab");
+  await app.waitFor("text:Memory critical");
+  expect(args(app, "machines.resources")).toEqual({ machineId: "m-lab" });
+  expect(count(app, "sshHosts.sessions")).toBe(0);
+  expect(app.texts().join("\n")).toContain("#42 Build release");
+  expect(app.texts().join("\n")).toContain("6 proc");
+  app.dispose();
+
+  // Chinese locale + phone layout render cleanly with bilingual labels.
+  const zhPhone = await pane({
+    width: 390,
+    height: 844,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/combined-resources",
+    ready: "text:studio",
+  });
+  expect(zhPhone.texts().join("\n")).toContain("内存 12 GiB / 32 GiB");
+  await zhPhone.press("label:lab");
+  await zhPhone.waitFor("text:内存告急");
+  expect(zhPhone.texts().join("\n")).toContain("活跃会话资源");
+  expect(zhPhone.texts().join("\n")).toContain("6 进程");
+  zhPhone.dispose();
+});
+
+test("Legacy hosts and legacy remote daemons omit resource telemetry quietly without errors", async () => {
+  // Old host without `machines.resources` op and without presence resources.
+  const legacyHost = await pane({
+    width: 1440,
+    urlScheme: "yuki://fixture/combined-single",
+    ready: "text:studio",
+  });
+  expect(legacyHost.shows("id:machine-summary-m-studio")).toBe(false);
+  expect(legacyHost.shows("id:ssh-summary-s-lab")).toBe(false);
+  await legacyHost.press("label:lab");
+  await legacyHost.waitFor("text:9f2c71e");
+  expect(count(legacyHost, "machines.resources")).toBe(0);
+  expect(legacyHost.shows("id:machine-resources-m-lab")).toBe(false);
+  legacyHost.dispose();
+
+  // New host connected to an older remote daemon that returns `sessionsSupported: false, machine: null`.
+  const legacyRemote = await pane({
+    width: 1440,
+    urlScheme: "yuki://fixture/combined-single-resources-legacy-remote",
+    ready: "text:studio",
+  });
+  expect(legacyRemote.shows("id:ssh-summary-s-lab")).toBe(false);
+  await legacyRemote.press("label:lab");
+  await legacyRemote.waitFor("text:9f2c71e");
+  await legacyRemote.waitUntil(
+    () => count(legacyRemote, "machines.resources") >= 1,
+  );
+  expect(legacyRemote.shows("id:machine-resources-m-lab")).toBe(false);
+  legacyRemote.dispose();
+});

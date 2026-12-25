@@ -17,6 +17,7 @@ import type { ChatAnswer } from "./ask";
 import type { ThinkingLevel } from "./data";
 import type { DaemonInstall } from "./link";
 import { OPERATION_ACTIONS } from "./operations";
+import type { MachineResourcesView } from "./resources";
 import type { RustAccelerationMode } from "./rust-acceleration";
 
 /* ------------------------------------------------------------------ views */
@@ -121,6 +122,8 @@ export interface MachineView {
    * builds carried, or a daemon that has not said).
    */
   build: "current" | "outdated" | "updating" | null;
+  /** Latest low-frequency CPU / memory / disk snapshot while online; omitted on older hosts or offline machines. */
+  resources?: MachineResourcesView | null;
 }
 
 type ProjectKind = "project" | "agent_home";
@@ -1307,6 +1310,8 @@ export interface SshHostView {
    * hosts for a command at a time: there is nothing to connect or to show.
    */
   connection?: SshConnection;
+  /** Latest low-frequency CPU / memory / disk snapshot while connected with a supporting daemon. */
+  resources?: MachineResourcesView | null;
   createdAt: number;
   updatedAt: number;
 }

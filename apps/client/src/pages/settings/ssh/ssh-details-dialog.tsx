@@ -5,6 +5,7 @@ import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { Descriptions } from "../../../ui";
+import { MachineResourcePanel } from "../machines/machine-resources";
 
 /**
  * The program's build as a fact says it: a digest is named by its first characters, as the
@@ -35,6 +36,7 @@ const systemOf = (os: string | null): string | undefined =>
 export function SshDetailsDialog(props: {
   item: SshHostView;
   phone: boolean;
+  onTask?: (id: string, returnToPage?: boolean) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -122,6 +124,16 @@ export function SshDetailsDialog(props: {
             ]}
           />
         </View>
+        <MachineResourcePanel
+          machineId={info().machineId}
+          online={
+            info().connection?.status === "connected" &&
+            info().connection?.program?.status !== "failed"
+          }
+          initial={info().resources ?? null}
+          phone={phone()}
+          onTask={props.onTask}
+        />
       </SmoothScroll>
     </Modal>
   );

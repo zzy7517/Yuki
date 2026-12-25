@@ -9,23 +9,12 @@ import { showToast } from "../../components/toast";
 import { ToggleSwitch } from "../../ui/selection-controls";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { formatBytes } from "../../services/format-bytes";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { Callout, ConfirmDialog, Descriptions, StatusDot } from "../../ui";
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return unit === 0
-    ? `${Math.round(value)} B`
-    : `${value.toFixed(1)} ${units[unit]}`;
-}
+export { formatBytes };
 
 function statusMeta(
   view: RustHostStatusView | undefined,

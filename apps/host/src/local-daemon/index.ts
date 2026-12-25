@@ -242,6 +242,14 @@ export class LocalDaemon {
     return out;
   }
 
+  /** All connected `RemoteProgram` clients across current and draining legacy generations. */
+  allPrograms(): readonly RemoteProgram[] {
+    const out: RemoteProgram[] = [];
+    if (this.#program !== null) out.push(this.#program);
+    for (const slot of this.#legacy.values()) out.push(slot.program);
+    return out;
+  }
+
   /**
    * Resolve which broker generation holds `nativeId` (for `resumeTask` / `resumeChat`).
    * Checks live mirrors and discovered session IDs across current and draining legacy brokers.

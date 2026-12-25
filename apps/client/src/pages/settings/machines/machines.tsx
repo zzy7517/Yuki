@@ -1,17 +1,18 @@
 import type { MachineView } from "@yuki/client-contracts";
 import type { Layout } from "../../../components";
-import { computed, signal } from "nsh";
+import { computed, signal, View } from "nsh";
 import {
   ActionItem,
   colors,
   grow,
   Header,
   Icon,
+  Label,
   SmoothScroll,
 } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
 import { ListSkeleton } from "../../../components/loading-skeleton";
-import { icon } from "../../../components/tokens";
+import { icon, space } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { useFeatures } from "../../../services/features";
 import { relativeTime } from "../../../services/host";
@@ -30,6 +31,7 @@ import {
   machineSystem,
 } from "./machine-detail";
 import { RemoveMachine } from "./machine-dialogs";
+import { MachineResourceSummary } from "./machine-resources";
 
 function MachineRow(props: {
   item: MachineView;
@@ -68,7 +70,27 @@ function MachineRow(props: {
           title={props.item.name}
           titleTone={props.item.status === "offline" ? "muted" : "ink"}
           leading={<Icon name="monitor" size={icon.md} tone="muted" />}
-          meta={metadata()}
+          meta={
+            props.item.resources ? (
+              <View style={{ gap: space[4] }}>
+                <If when={metadata() !== ""}>
+                  <Label variant="small" tone="muted">
+                    {metadata()}
+                  </Label>
+                </If>
+                <If when={props.item.resources}>
+                  {(resources) => (
+                    <MachineResourceSummary
+                      resources={resources()}
+                      testID={`machine-summary-${props.item.id}`}
+                    />
+                  )}
+                </If>
+              </View>
+            ) : (
+              metadata()
+            )
+          }
           status={{ label: machineStatus(props.item), color: statusColor() }}
           wideMeta={props.phone}
           caret={primary()}
@@ -194,6 +216,7 @@ export function Machines(props: {
           <SshDetailsDialog
             item={item()}
             phone={phone()}
+            onTask={props.onTask}
             onClose={() => sshId.set("")}
           />
         )}

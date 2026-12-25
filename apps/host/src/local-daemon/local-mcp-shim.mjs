@@ -63,7 +63,7 @@ const send = (method, params) => {
 };
 
 socket.once("connect", () => {
-  send("mcp.open", { bridgeId, pid: process.pid });
+  send("mcp.open", { bridgeId, pid: process.pid, ppid: process.ppid });
 });
 
 socket.on("data", (chunk) => {

@@ -16,7 +16,8 @@
     "./workspace-file": "./src/workspace-file.ts",
     "./workspace-ops": "./src/workspace-ops.ts",
     "./project-files": "./src/project-files.ts",
-    "./rust-acceleration": "./src/rust-acceleration.ts"
+    "./rust-acceleration": "./src/rust-acceleration.ts",
+    "./monitor": "./src/monitor/index.ts"
   },
   "scripts": {
     "build": "node ../../scripts/remote.mjs build",

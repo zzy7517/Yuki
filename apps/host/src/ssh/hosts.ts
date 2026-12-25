@@ -33,6 +33,7 @@ import {
 import type {
   MachinePlaceOp,
   MachinePlaceReply,
+  MachineResourcesView,
   MachineView,
   NestedScan,
   PlaceListing,
@@ -88,6 +89,8 @@ import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Wire } from "../pipe/wire-service";
 import { SqliteMcpIdempotency } from "../mcp/idempotency";
+import { isValidMachineResources } from "../machine-resources";
+import { lookupSessionOwner } from "../sessions/owner";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { op, publish, Refusal } from "../wire";
@@ -258,6 +261,10 @@ export class SshHosts {
   readonly #kept = new Map<string, string[]>();
   /** Each machine's runtimes as thin clients of its remote program (`ssh/runtimes.ts`), by machine. */
   readonly #runtimes = new Map<string, RemoteRuntimes>();
+  /** Currently joined remote program per host id (in-memory guard for async teardown/push callbacks). */
+  readonly #activePrograms = new Map<string, RemoteProgram>();
+  /** Latest low-frequency CPU / memory / disk snapshot pushed by each connected SSH daemon, by host id. */
+  readonly #resources = new Map<string, MachineResourcesView>();
   /** Told whenever how a host stands moved: a run that waited for a machine looks again. */
   readonly #moved = new Set<(machineId: string) => void>();
   /** Told before a session is ended from the page (`stopSession`), by the machine's id of it: the run that works in it is stopped as the user stopped it. */
@@ -329,6 +336,25 @@ export class SshHosts {
           program.on("host.note", (params) =>
             this.#note(record, String(params.line)),
           );
+        if (record !== undefined) {
+          this.#activePrograms.set(record.id, program);
+          if (isValidMachineResources(program.hello.resources)) {
+            this.#resources.set(record.id, program.hello.resources);
+          }
+          program.on("machine.resources", (params) => {
+            if (this.#activePrograms.get(record.id) !== program) return;
+            if (!isValidMachineResources(params)) return;
+            this.#resources.set(record.id, params);
+            this.#wire.push("sshHosts");
+            this.#wire.push("machines");
+          });
+          void program.ended.then(() => {
+            if (this.#activePrograms.get(record.id) === program) {
+              this.#activePrograms.delete(record.id);
+              this.#resources.delete(record.id);
+            }
+          });
+        }
         for (const method of [
           "session.record",
           "session.closed",
@@ -337,6 +363,7 @@ export class SshHosts {
           "mcp.close",
           "mcp.hostLost",
           "host.note",
+          "machine.resources",
           "schedules.runUpdated",
           "browser.frame",
           "browser.state",
@@ -617,7 +644,26 @@ export class SshHosts {
           : connection.program?.status === "update-pending"
             ? "outdated"
             : "current",
+      ...(program !== null && this.#resources.has(record.id)
+        ? { resources: this.#resources.get(record.id)! }
+        : {}),
     };
+  }
+
+  /** Latest cached machine resource snapshot for an online SSH machine, if any. */
+  cachedResources(machineId: string): MachineResourcesView | undefined {
+    const record = this.byMachine(machineId);
+    if (record === undefined || this.#joined(record) === null) return undefined;
+    return this.#resources.get(record.id);
+  }
+
+  /** Update cached presence resources after an on-demand `machine.resources` probe. */
+  updateResources(machineId: string, snapshot: MachineResourcesView): void {
+    const record = this.byMachine(machineId);
+    if (record === undefined || this.#joined(record) === null) return;
+    this.#resources.set(record.id, snapshot);
+    this.#wire.push("sshHosts");
+    this.#wire.push("machines");
   }
 
   /**
@@ -1117,6 +1163,9 @@ export class SshHosts {
       lastTest: record.lastTest,
       // How the host's connection stands: of a host never connected, disconnected since it was added.
       connection: this.#links.get(record).view(),
+      ...(this.#joined(record) !== null && this.#resources.has(record.id)
+        ? { resources: this.#resources.get(record.id)! }
+        : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -1138,49 +1187,17 @@ export class SshHosts {
       // What the machine was told the session is for: the host's record of it, where there is one.
       // The record says too whose it is and what it works on, which is how a reader tells the
       // sessions of one computer apart: the agent, and its task or its conversation.
-      const own =
-        one.hostId === null
-          ? undefined
-          : this.#store.get<{
-              id: string;
-              agent_id: string;
-              task_id: string | null;
-              conversation_id: string | null;
-            }>(
-              // An instance of an agent's context in a project is no one chat's (`SessionRecord.projectId`):
-              // the page is taken to one it works in, the main chat before a topic.
-              `SELECT s.id, s.agent_id,
-                 COALESCE(c.task_id, c.workspace_task_id, s.task_id) AS task_id,
-                 COALESCE(
-                   CASE
-                     WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.id
-                     ELSE NULL
-                   END,
-                   (
-                     SELECT p.conversation_id FROM participant p
-                       JOIN conversation own ON own.id = p.conversation_id
-                      WHERE p.session_id = s.id
-                        AND own.scope != 'task'
-                        AND own.workspace_task_id IS NULL
-                        AND own.deleted_at IS NULL
-                      ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
-                   )
-                 ) AS conversation_id
-                 FROM session s
-                 LEFT JOIN conversation c ON c.id = s.conversation_id AND c.deleted_at IS NULL
-                WHERE s.id = ?`,
-              one.hostId,
-            );
+      const own = lookupSessionOwner(this.#store, one.hostId);
       return {
         sessionId: one.sessionId,
         hostId: own?.id ?? null,
         ...(own === undefined
           ? {}
           : {
-              agentId: own.agent_id,
-              taskId: own.task_id,
+              agentId: own.agentId,
+              taskId: own.taskId,
               // The SSH page links to either the task or an ordinary chat.
-              conversationId: own.task_id === null ? own.conversation_id : null,
+              conversationId: own.taskId === null ? own.conversationId : null,
             }),
         runtimeId: one.runtimeId,
         cwd: one.cwd ?? "",
@@ -1486,6 +1503,8 @@ export class SshHosts {
     this.#facts.delete(id);
     this.#failed.delete(id);
     this.#machines.delete(id);
+    this.#activePrograms.delete(id);
+    this.#resources.delete(id);
     this.#links.forget(id);
     this.#kept.delete(id);
     this.#watchers.delete(id);
@@ -2006,12 +2025,16 @@ export class SshHosts {
    * its master with it, and nothing more runs for one. Nothing is saved: the store may be closed.
    */
   halt(): void {
+    this.#activePrograms.clear();
+    this.#resources.clear();
     this.#links.halt();
     this.#endAsked();
   }
 
   /** Every connection is taken down, and what was asked of the user is ended: the host is stopping. */
   dispose(): void {
+    this.#activePrograms.clear();
+    this.#resources.clear();
     this.#links.dispose();
     this.#endAsked();
     LIVING.delete(this);

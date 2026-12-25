@@ -86,3 +86,12 @@
 - 主机侧由 [SshBrowsers](../../apps/host/src/ssh/browsers.ts) 的 `attachToRegistry` / `attachSshBrowserNodes` 在 [Tasks](../../apps/host/src/tasks/index.ts) 启动时自动接入 [TaskBrowsers](../../apps/host/src/tasks/browser.ts) 与 [BrowserNodeRegistry](../../apps/host/src/tasks/browser-registry.ts)：在线 SSH 机器自动登记为 `ssh:<machineId>` 节点并支持按机器名/标签路由（如 `MacBook-Pro-96`），断连自动摘除并向所有订阅客户端发送 `closed(node_disconnected)`；SSH Linux 工作区默认落在该机器本地执行并直连远端 `127.0.0.1`；跨机路由到在线 Mac 节点时不透传本机工作区 `workspaceRoot` 且硬拦截跨机文件上传（`browser_policy_denied`）。旧版未声明 `browser.*` 能力的守护进程标记为 `unavailable` 并在打开时返回 `browser_unavailable`，离线机器返回 `machine_offline` 且绝不回退到本机。
 
 验证：`apps/remote/test/browsers.test.ts`、`apps/host/test/ssh-browsers.test.ts` 与 `apps/host/test/browser-w3-e2e.test.ts`。
+
+## 机器与会话轻量资源监控
+
+本机与 SSH 远端守护程序共用 [资源采集模块](../../apps/remote/src/monitor/index.ts)，提供两层低开销监控：
+
+- **机器级低频快照**：[MachinePresenceResourceSampler](../../apps/remote/src/monitor/machine-resources.ts) 在不阻塞事件循环的前提下，通过 `os.cpus()` 差值计算 CPU 占用，并按防抖缓存（默认内存 30 秒、磁盘 60 秒；失败时保留上次有效读数）异步采集可回收内存（Linux 读取 `/proc/meminfo` 的 `MemAvailable` 并叠加 cgroup v2 `memory.max`/`memory.current`/`memory.stat`/`memory.pressure`；macOS 读取 `vm_stat` 与 `kern.memorystatus_vm_pressure_level`）及数据目录磁盘剩余空间（`fs.statfs`）。远端守护程序随 `hello.resources` 返回初始快照，并在有主机连接时按 15 秒低频推送有变化的 `machine.resources` 通知（不增加额外轮询请求，背压时跳过）；[SshHosts](../../apps/host/src/ssh/hosts.ts) 将其附带到在线机器的 `SshHostView.resources` / `MachineView.resources`，断连或移除时清除。
+- **按需会话进程树监控**：仅当客户端查看机器详情并发起 `machines.resources` 时，[MachineResourceService](../../apps/host/src/machine-resources.ts) 对本机（优先经 `LocalDaemon` 的 `machine.resources` RPC，并合并直连进程会话）或支持 `machine.resources` 能力的在线 SSH 守护程序发起按需采样。[SessionResourceMonitor](../../apps/remote/src/monitor/session-monitor.ts) 经 MCP shim 溯源各活跃会话的根进程：Linux 优先读取独立 cgroup v2 精确计数（`memory.current`/`cpu.stat`/`pids.current`），否则走进程树聚合（`ps` + macOS `top -l 1` physical footprint，失败降级 RSS），无 PID 时退回 OAR `session.resources()`；按运行态与内存降序排列并截断上限（默认 50 条），主机补齐智能体、任务与会话标题。旧版未声明 `machine.resources` 的远端守护程序与离线机器均静默返回 `sessionsSupported: false`，不发未知 RPC 也不报错。
+
+验证：`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。

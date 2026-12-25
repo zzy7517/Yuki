@@ -41,6 +41,7 @@ import {
 } from "../../../services/ssh-hosts";
 import { ConfirmDialog, SettingCell, SettingGroup } from "../../../ui";
 import { emptyStyle } from "../section";
+import { MachineResourceSummary } from "../machines/machine-resources";
 import { ForgetKeyLine } from "./forget-key";
 import { SshHostForm } from "./ssh-host-form";
 
@@ -309,6 +310,14 @@ function SshHostRow(props: {
               <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
                 <Label lines={1}>{item().name}</Label>
                 {meta()}
+                <If when={item().resources}>
+                  {(resources) => (
+                    <MachineResourceSummary
+                      resources={resources()}
+                      testID={`ssh-summary-${item().id}`}
+                    />
+                  )}
+                </If>
               </View>
             </View>
             <If when={!props.phone}>{trailing()}</If>
