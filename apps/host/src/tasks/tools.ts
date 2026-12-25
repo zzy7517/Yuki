@@ -1477,8 +1477,9 @@ function runTools(
           options,
           multi: multi === true,
         });
+        const currentStatus = deps.board.find(on.id)?.status ?? on.status;
         return (
-          `Your question is waiting for the user. Task #${on.number} is [blocked]. End your ` +
+          `Your question is waiting for the user. Task #${on.number} is [${currentStatus}]. End your ` +
           `turn now: do no more work until their answer starts your next run.` +
           (archived?.after() ?? "")
         );

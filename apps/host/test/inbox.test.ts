@@ -1189,4 +1189,62 @@ describe("the inbox table", () => {
     expect(inbox.unreadCount(now + 1)).toBe(0);
     expect(inbox.get("t1")?.archived).toBe(true);
   });
+
+  it("archives review/question/failure rows when a task is moved to later and does not resurrect them on leave", () => {
+    const inbox = open();
+    const reviewMove = activity("r1", "status", "agent", now, {
+      agentId: "ada",
+      data: { from: "in_progress", to: "in_review" },
+    });
+    inbox.sync(
+      task({
+        status: "in_review",
+        activities: [reviewMove],
+      }),
+      now,
+    );
+    expect(inbox.list("open", undefined, now)).toHaveLength(1);
+    expect(inbox.reviews()).toHaveLength(1);
+
+    const toLater = activity("l1", "status", "user", now + 1, {
+      data: { from: "in_review", to: "later" },
+    });
+    inbox.sync(
+      task({
+        status: "later",
+        activities: [reviewMove, toLater],
+      }),
+      now + 1,
+    );
+    expect(inbox.list("open", undefined, now + 1)).toEqual([]);
+    expect(inbox.reviews()).toEqual([]);
+    expect(inbox.unreadCount(now + 1)).toBe(0);
+
+    // Failures and questions while in later stay archived and quiet.
+    const failInLater = activity("f1", "run_failed", "system", now + 2, {
+      body: "Timed out",
+    });
+    inbox.sync(
+      task({
+        status: "later",
+        question: { id: "q1", prompt: "Need choice?" },
+        activities: [reviewMove, toLater, failInLater],
+      }),
+      now + 2,
+    );
+    expect(inbox.list("open", undefined, now + 2)).toEqual([]);
+
+    // Moving back from later does not resurrect earlier pre-later alerts.
+    const backToWork = activity("w1", "status", "user", now + 3, {
+      data: { from: "later", to: "in_progress" },
+    });
+    inbox.sync(
+      task({
+        status: "in_progress",
+        activities: [reviewMove, toLater, backToWork],
+      }),
+      now + 3,
+    );
+    expect(inbox.list("open", undefined, now + 3)).toEqual([]);
+  });
 });

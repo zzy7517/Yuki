@@ -70,9 +70,20 @@ export function panelAttention(
   id: string,
   _leaderProjectId?: string,
 ) {
+  const laterTasks = new Set(
+    host
+      .tasks()
+      .filter((task) => task.status === "later")
+      .map((task) => task.id),
+  );
   return (
-    host.pending().filter((entry) => entry.conversationId === id).length +
-    waitingProposals(host, id).length
+    host
+      .pending()
+      .filter(
+        (entry) =>
+          entry.conversationId === id &&
+          !(entry.taskId && laterTasks.has(entry.taskId)),
+      ).length + waitingProposals(host, id).length
   );
 }
 

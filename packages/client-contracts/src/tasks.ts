@@ -44,6 +44,7 @@ export const TASK_NEXT_ACTIONS = [
   "fix_failure",
   "in_progress",
   "queued",
+  "later",
   "backlog",
   "done",
 ] as const;
@@ -62,6 +63,7 @@ export function deriveTaskNextAction(input: {
   waitingOnCount?: number | undefined;
 }): TaskNextAction {
   if (input.status === "done" || input.status === "cancelled") return "done";
+  if (input.status === "later") return "later";
   if (input.hasQuestion) return "answer_question";
   if (input.runStatus === "failed" || input.runStatus === "interrupted")
     return "fix_failure";
@@ -94,6 +96,7 @@ export const TASK_STATUSES = [
   "todo",
   "in_progress",
   "in_review",
+  "later",
   "done",
   "blocked",
   "cancelled",

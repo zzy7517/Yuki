@@ -6,7 +6,8 @@ import {
 import { compareGroupNames } from "./group-sort";
 
 export const running = (task: BoardTaskView) =>
-  task.status === "in_progress" && isExecutingRunStatus(task.runStatus);
+  (task.status === "in_progress" || task.status === "later") &&
+  isExecutingRunStatus(task.runStatus);
 export const problem = (task: BoardTaskView) =>
   task.status === "blocked" ||
   (task.status === "in_progress" && task.runStatus === "failed");

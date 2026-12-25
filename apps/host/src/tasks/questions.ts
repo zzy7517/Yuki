@@ -340,7 +340,9 @@ export class TaskQuestions {
         finished(latest.status) ||
         (latest.archivedAt !== null && latest.archivedAt !== undefined) ||
         board.isPlan(latest.id) ||
-        (latest.status !== task.status && latest.status !== "blocked")
+        (latest.status !== task.status &&
+          latest.status !== "blocked" &&
+          latest.status !== "later")
       ) {
         this.cancelPendingOf(
           task.id,
@@ -357,7 +359,8 @@ export class TaskQuestions {
           throw new Error(`no such task: ${task.id}`);
         return viewOf(cancelled);
       }
-      board.update(task.id, { status: "blocked" }, actor);
+      if (latest.status !== "later")
+        board.update(task.id, { status: "blocked" }, actor);
     } catch (error) {
       this.cancelPendingOf(
         task.id,
@@ -408,7 +411,7 @@ export class TaskQuestions {
       // as it is when the user answers. One that ended leaves the task as it stands until the run
       // these words wake starts.
       if (
-        task.status === "blocked" &&
+        (task.status === "blocked" || task.status === "later") &&
         !board.isPlan(task.id) &&
         runner.workingRunOf(task.id)?.id === row.run_id
       )
@@ -445,7 +448,10 @@ export class TaskQuestions {
     if (task === undefined)
       return { interaction: viewOf(this.#row(id)!), answered: true };
     // The task is worked on again before the words arrive, so a run woken by them finds it so.
-    if (task.status === "blocked" && !board.isPlan(task.id))
+    if (
+      (task.status === "blocked" || task.status === "later") &&
+      !board.isPlan(task.id)
+    )
       board.update(task.id, { status: "in_progress" }, USER);
     await board.postMessage(task.id, text, USER);
     return { interaction: viewOf(this.#row(id)!), answered: true };
@@ -553,11 +559,9 @@ export class TaskQuestions {
       this.cancelPendingOf(taskId, "the task now has subtasks");
       return;
     }
-    if (!this.#asking.has(pending.id) && task.status !== "blocked") {
-      this.cancelPendingOf(taskId, `the task moved to ${task.status}`);
-      return;
-    }
     // Old events can still name a different agent. Only messages for the executor answer a question.
+    // Check user comment answers before status-move cancellation so replying on a `later` task
+    // records the answer reason accurately even though `recordMessage` moves it to `in_progress`.
     const executor = executorOf(task);
     const asked = Number(pending.created_at);
     const answered = this.#deps.board
@@ -569,7 +573,16 @@ export class TaskQuestions {
           entry.createdAt >= asked &&
           commentForExecutor(commentEntry(entry.data), executor),
       );
-    if (answered)
+    if (answered) {
       this.cancelPendingOf(taskId, "the user answered with a comment");
+      return;
+    }
+    if (
+      !this.#asking.has(pending.id) &&
+      task.status !== "blocked" &&
+      task.status !== "later"
+    ) {
+      this.cancelPendingOf(taskId, `the task moved to ${task.status}`);
+    }
   }
 }

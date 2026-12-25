@@ -876,6 +876,8 @@ export class TaskBoard {
   update(id: string, input: FieldsInput, actor: TaskActor): BoardTaskDetail {
     const before = this.#existing(id);
     const fields = this.#fieldsOf(input, before);
+    if (fields.status === "later" && actor.kind !== "user")
+      throw new Error("Only the user can move a task to later.");
     const graph = this.graph();
     const parent =
       fields.status !== undefined &&
@@ -915,8 +917,13 @@ export class TaskBoard {
           { taskId: id },
         );
     }
+    const deriveParents =
+      fields.status === "later" && before.status !== "later"
+        ? []
+        : [before.parentId];
     // Its parent takes its status again in the same write: a parent's status is a copy of what
     // its subtasks make, and a copy written apart from them is one a crash in between leaves stale.
+    // Parking a subtask in `later` never changes its parent's status.
     this.#commit(
       id,
       "changed",
@@ -941,7 +948,7 @@ export class TaskBoard {
         )
           this.#deps.chats.updateRequest(updated);
       },
-      [before.parentId],
+      deriveParents,
     );
     // A step cancelled with its parent is a change of its own: what waits for it reads it again,
     // and its runs stop.
@@ -1112,8 +1119,9 @@ export class TaskBoard {
     actor: TaskActor,
     write: () => MessageRecord,
   ): MessageRecord {
-    this.#existing(id);
+    const before = this.#existing(id);
     let message!: MessageRecord;
+    let resumed = false;
     this.#commit(id, "changed", () => {
       message = write();
       this.#deps.tasks.record(id, "comment", actor, {
@@ -1123,7 +1131,17 @@ export class TaskBoard {
           actor.kind === "system" &&
           message.data.code === "bug_review_write_reverted",
       });
+      if (
+        actor.kind === "user" &&
+        before.status === "later" &&
+        message.data.delivery !== "record" &&
+        !this.isPlan(id)
+      ) {
+        this.#deps.tasks.update(id, { status: "in_progress" }, actor);
+        resumed = true;
+      }
     });
+    if (resumed) this.#graphChanged();
     return message;
   }
 
@@ -1208,14 +1226,14 @@ export class TaskBoard {
           this.#deps.tasks.record(taskId, "dependency", SYSTEM, {
             data: { action: "blocked", ...this.#refOf(cancelled) },
           });
-        if (task.status !== "blocked")
+        if (task.status !== "blocked" && task.status !== "later")
           this.#deps.tasks.update(
             taskId,
             { status: "blocked", statusReason: DEPENDENCY_CANCELLED },
             SYSTEM,
           );
       },
-      [task.parentId],
+      task.status === "later" ? [] : [task.parentId],
     );
     // The run ends with no words: the `blocked` entry above says why, in the reader's language.
     this.#runs?.withdraw(taskId);

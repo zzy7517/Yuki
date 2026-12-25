@@ -230,6 +230,7 @@ export class TaskGraph {
       .filter((status) => status !== "cancelled");
     if (live.length === 0)
       return { status: "blocked", reason: "all_cancelled" };
+    if (live.every((status) => status === "later")) return undefined;
     const status = DERIVATION.find(([holds]) => holds(live))![1];
     return { status, reason: "subtasks" };
   }

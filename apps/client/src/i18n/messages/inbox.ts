@@ -8,6 +8,7 @@ export const inboxMessages = {
   needsReports: ["{{count}} FYI", "{{count}} 条汇报"],
   needsSource: ["Source", "查看来源"],
   needsApprove: ["Accept delivery", "验收通过"],
+  needsLater: ["Later", "晚点再看"],
   needsFeedback: ["What needs changing?", "哪里需要修改？"],
   needsReturn: ["Send back", "打回修改"],
   needsAllow: ["Allow access", "允许私聊"],

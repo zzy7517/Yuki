@@ -213,14 +213,14 @@ describe("the task board", () => {
       });
       expect(outside[0]?.assigneeAgentId).toBe(outsider.id);
       // Only todo and backlog are statuses a task can start in.
-      for (const status of ["done", "in_progress", "cancelled"])
+      for (const status of ["done", "in_progress", "later", "cancelled"])
         await expect(
           make(world, { ...inGroup, status, tasks: one(`Not ${status}`) }),
         ).rejects.toThrow(
           new RegExp(`a new task starts in todo or backlog, not ${status}`),
         );
       await expect(
-        make(world, { ...inGroup, status: "later", tasks: one("Later") }),
+        make(world, { ...inGroup, status: "bogus", tasks: one("Bogus") }),
       ).rejects.toThrow(/status must be one of backlog, todo, in_progress/);
       // A batch that is not a list, or a task without a title.
       await expect(
@@ -2766,6 +2766,146 @@ describe("the task board", () => {
       expect(next.number).toBe(3);
     } finally {
       await after.stop();
+    }
+  });
+});
+
+describe("later status", () => {
+  it("allows only the user to move a task to later, keeps parents unchanged, and wakes only on user messages", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, conversation } = await place(world);
+      const { tasks } = await make(world, {
+        conversationId: conversation.id,
+        tasks: [
+          { title: "Plan", assignee: agent.id },
+          { title: "Child one", assignee: agent.id, under: 0 },
+          { title: "Child two", assignee: agent.id, under: 0 },
+        ],
+      });
+      const plan = tasks[0]!;
+      const childOne = tasks[1]!;
+      const childTwo = tasks[2]!;
+
+      // Move both children to in_review so the plan derives in_review.
+      await update(world, childOne.id, { status: "in_review" });
+      await update(world, childTwo.id, { status: "in_review" });
+      expect(world.host.product.tasks.board.detail(plan.id)?.status).toBe(
+        "in_review",
+      );
+
+      // An agent cannot move a task to later.
+      expect(() =>
+        world.host.product.tasks.board.update(
+          childOne.id,
+          { status: "later" },
+          { kind: "agent", agentId: agent.id },
+        ),
+      ).toThrow(/Only the user/);
+
+      // User moves both children to later: the plan parent's status is unaffected.
+      await update(world, childOne.id, { status: "later" });
+      expect(world.host.product.tasks.board.detail(childOne.id)?.status).toBe(
+        "later",
+      );
+      expect(world.host.product.tasks.board.detail(plan.id)?.status).toBe(
+        "in_review",
+      );
+      await update(world, childTwo.id, { status: "later" });
+      expect(world.host.product.tasks.board.detail(plan.id)?.status).toBe(
+        "in_review",
+      );
+      expect(world.host.product.tasks.board.reconcile()).toEqual([]);
+      expect(world.host.product.tasks.board.detail(plan.id)?.status).toBe(
+        "in_review",
+      );
+
+      // Non-user comments do not change a later task's status.
+      await world.host.product.tasks.board.postMessage(
+        childOne.id,
+        "Agent note while parked",
+        { kind: "agent", agentId: agent.id },
+        { deliver: false },
+      );
+      expect(world.host.product.tasks.board.detail(childOne.id)?.status).toBe(
+        "later",
+      );
+
+      // A user message moves the later task back to in_progress.
+      await world.host.product.tasks.board.postMessage(
+        childOne.id,
+        "Back to this now",
+        { kind: "user", agentId: null },
+        { deliver: false },
+      );
+      expect(world.host.product.tasks.board.detail(childOne.id)?.status).toBe(
+        "in_progress",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("migration 0070 preserves existing tasks, foreign keys, and AUTOINCREMENT high-water mark", async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { fileURLToPath } = await import("node:url");
+    const { applyMigrations, loadMigrations, openDatabase } = await import(
+      "../src/db"
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "yuki-mig-0070-"));
+    try {
+      const db = openDatabase(join(dir, "yuki.sqlite"));
+      const all = loadMigrations(
+        fileURLToPath(new URL("../src/migrations/", import.meta.url)),
+      );
+      const before = all.filter((m) => m.id < "0070-");
+      const target = all.filter((m) => m.id >= "0070-");
+      applyMigrations(db, before);
+
+      db.prepare(
+        "INSERT INTO task (id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+      ).run("t1", "Keep me", "in_review", 1000, 1000);
+      db.prepare(
+        "INSERT INTO task (id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+      ).run("t2", "Deleted highest", "todo", 1001, 1001);
+      db.prepare(
+        "INSERT INTO task_activity (id, task_id, kind, actor, data, created_at) VALUES (?, ?, 'created', 'user', '{}', 1000)",
+      ).run("a1", "t1");
+      db.prepare("DELETE FROM task WHERE id = ?").run("t2");
+
+      // Before 0070, 'later' violates the CHECK constraint.
+      expect(() =>
+        db.prepare("UPDATE task SET status = 'later' WHERE id = ?").run("t1"),
+      ).toThrow();
+
+      applyMigrations(db, target);
+
+      // Existing row and foreign-key child stay intact, and 'later' is now accepted.
+      db.prepare("UPDATE task SET status = 'later' WHERE id = ?").run("t1");
+      expect(
+        db.prepare("SELECT status FROM task WHERE id = ?").get("t1"),
+      ).toEqual({ status: "later" });
+      expect(
+        db
+          .prepare("SELECT COUNT(*) AS n FROM task_activity WHERE task_id = ?")
+          .get("t1"),
+      ).toEqual({ n: 1 });
+
+      // Next inserted task must get #3, never reusing deleted #2.
+      db.prepare(
+        "INSERT INTO task (id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+      ).run("t3", "Fresh", "todo", 1002, 1002);
+      expect(
+        db.prepare("SELECT number FROM task WHERE id = ?").get("t3"),
+      ).toEqual({ number: 3 });
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

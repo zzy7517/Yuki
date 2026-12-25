@@ -85,8 +85,15 @@ export function groupAttention(
       },
     });
   };
+  const laterTasks = new Set(
+    tasks.filter((task) => task.status === "later").map((task) => task.id),
+  );
   for (const item of pending)
-    if (item.status === "pending" && item.conversationId)
+    if (
+      item.status === "pending" &&
+      item.conversationId &&
+      !(item.taskId && laterTasks.has(item.taskId))
+    )
       note(item.conversationId, "asks", item.createdAt);
   for (const operation of operations) {
     const origin = operation.payload.originConversationId;

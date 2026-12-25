@@ -35,7 +35,7 @@ CONSTANTS
   Nothing,        (* the "no previous status" value. *)
   Days            (* the quiet period after which a finished task is archived. *)
 
-Statuses == {"backlog", "todo", "in_progress", "in_review", "done", "blocked", "cancelled"}
+Statuses == {"backlog", "todo", "in_progress", "in_review", "later", "done", "blocked", "cancelled"}
 
 Workable(s) == s \in {"todo", "in_progress", "in_review", "done", "blocked"}
 Finished(s) == s \in {"done", "cancelled"}
@@ -82,7 +82,20 @@ Move(s) ==
   /\ by' = "user"
   /\ runs' = (IF Finished(s) THEN 0 ELSE runs)
   /\ reason' = "none"
-  /\ question' = (IF s = "blocked" THEN question ELSE "none")
+  /\ question' = (IF s \in {"blocked", "later"} THEN question ELSE "none")
+  /\ UNCHANGED <<archived, parent, gate, rows, quiet>>
+
+\* board.ts `recordMessage` — only a user message on a `later` task moves it back to `in_progress`.
+UserRepliesInLater ==
+  /\ status = "later"
+  /\ ~parent
+  /\ ~archived
+  /\ status' = "in_progress"
+  /\ from' = "later"
+  /\ by' = "user"
+  /\ runs' = 1
+  /\ reason' = "none"
+  /\ question' = (IF question = "pending" THEN "answered" ELSE question)
   /\ UNCHANGED <<archived, parent, gate, rows, quiet>>
 
 \* runner.ts:1822 — a run starts and takes the task to `in_progress`. `blocked` is workable
@@ -116,6 +129,25 @@ Finishes(s) ==
   /\ runs' = 0
   /\ UNCHANGED <<archived, parent, gate, rows, quiet>>
 
+\* runner.ts `submit` — finishing a run that was already moved to `later` leaves it in `later`.
+FinishesWhileLater ==
+  /\ status = "later"
+  /\ runs = 1
+  /\ ~parent
+  /\ runs' = 0
+  /\ UNCHANGED <<status, from, by, archived, parent, reason, gate, rows, quiet, question>>
+
+\* questions.ts `ask` — asking while the task is already `later` records the question without leaving `later`.
+AskUserWhileLater ==
+  /\ status = "later"
+  /\ runs = 1
+  /\ ~parent
+  /\ ~archived
+  /\ question = "none"
+  /\ question' = "pending"
+  /\ runs' = 0
+  /\ UNCHANGED <<status, from, by, archived, parent, reason, gate, rows, quiet>>
+
 \* questions.ts:302 `ask_user` — the agent needs a person, so the task is blocked on one.
 AskUser ==
   /\ status = "in_progress"
@@ -130,10 +162,28 @@ AskUser ==
   /\ runs' = 0
   /\ UNCHANGED <<archived, parent, gate, rows, quiet>>
 
+\* runner.ts `submit` — finishing a run that was already moved to `later` leaves it in `later`.
+FinishesWhileLater ==
+  /\ status = "later"
+  /\ runs = 1
+  /\ ~parent
+  /\ runs' = 0
+  /\ UNCHANGED <<status, from, by, archived, parent, reason, gate, rows, quiet, question>>
+
+\* questions.ts `ask` — asking while the task is already `later` records the question without leaving `later`.
+AskUserWhileLater ==
+  /\ status = "later"
+  /\ runs = 1
+  /\ ~parent
+  /\ ~archived
+  /\ question = "none"
+  /\ question' = "pending"
+  /\ runs' = 0
+  /\ UNCHANGED <<status, from, by, archived, parent, reason, gate, rows, quiet>>
+
 \* questions.ts:328, 383 — checked to be `pending`, then answered, and the work resumes.
 Answered ==
-  /\ status = "blocked"
-  /\ reason = "subtasks"
+  /\ ((status = "blocked" /\ reason = "subtasks") \/ status = "later")
   /\ question = "pending"
   /\ ~parent
   /\ ~archived
@@ -169,6 +219,7 @@ AnswerArchivedQuestion ==
 BlockOnCancelled ==
   /\ gate = "broken"
   /\ status # "blocked"
+  /\ status # "later"
   /\ status' = "blocked"
   /\ from' = status
   /\ by' = "run"
@@ -261,16 +312,22 @@ Idle == UNCHANGED vars
 Next ==
   \/ \E s \in {"todo", "backlog"}: Create(s)
   \/ \E s \in Statuses: Move(s)
+  \/ UserRepliesInLater
   \/ RunStarts
   \/ \E s \in {"in_review", "blocked"}: Finishes(s)
-  \/ AskUser \/ Answered \/ CancelQuestion \/ AnswerArchivedQuestion
+  \/ FinishesWhileLater
+  \/ AskUser \/ AskUserWhileLater \/ Answered \/ CancelQuestion \/ AnswerArchivedQuestion
   \/ BlockOnCancelled \/ UnblockWhenGateHeals
   \/ \E to \in {"resolved", "waiting", "broken"}: GateMoves(to)
   \/ Derive \/ BecomesParent
   \/ Archive \/ Unarchive \/ AppendRow \/ ArchiveStale
   \/ Tick \/ Idle
 
-Ends == (\E s \in {"in_review", "blocked"}: Finishes(s)) \/ AskUser
+Ends ==
+  (\E s \in {"in_review", "blocked"}: Finishes(s))
+  \/ FinishesWhileLater
+  \/ AskUser
+  \/ AskUserWhileLater
 
 Spec ==
   Init /\ [][Next]_vars
@@ -295,10 +352,13 @@ BlockedByTheHostSaysWhy == (status = "blocked" /\ by = "run") => reason # "none"
 \* status is never derived into one.
 CancelledIsTheUsers == (status = "cancelled" /\ by = "derived") => FALSE
 
-\* A question waits on a person only while the task is blocked on it, and an answer is only ever
-\* for a question that was still waiting (questions.ts:328).
+\* Only a user parks a task in `later`; runs and parent derivations never move a task there.
+LaterIsTheUsers == (status = "later" /\ by \in {"run", "derived"}) => FALSE
+
+\* A question waits on a person only while the task is blocked or parked in later, and an answer is
+\* only ever for a question that was still waiting (questions.ts:328).
 QuestionWaitsOnlyOnABlockedTask ==
-  question = "pending" => status = "blocked" \/ archived
+  question = "pending" => status \in {"blocked", "later"} \/ archived
 
 \* `finish_task` stops the run (runner.ts:1109-1110).
 FinishedHasNoRuns == Finished(status) => runs = 0

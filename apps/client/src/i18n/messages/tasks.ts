@@ -287,6 +287,7 @@ export const tasksMessages = {
   taskGrouping: ["Group: {{name}}", "分组：{{name}}"],
   taskToDo: ["To do", "待办"],
   taskInReview: ["In review", "待验收"],
+  taskLater: ["Later", "晚点再看"],
   taskBlocked: ["Blocked", "已阻塞"],
   taskDone: ["Done", "完成"],
   taskNeedsYou: ["Needs you", "待你处理"],
@@ -580,6 +581,10 @@ export const tasksMessages = {
     "Finished, waiting for you; tasks that depend on it go ahead",
     "做完了，等你看；依赖它的任务会被放行",
   ],
+  statusHintLater: [
+    "Set aside for later; stays here until you reply",
+    "先放一放，等你发消息或改状态再继续",
+  ],
   statusHintDone: ["Accepted", "验收通过"],
   statusHintBlocked: ["Needs your decision to go on", "需要你决定才能继续"],
   statusHintCancelled: ["Dropped", "不做了"],
@@ -670,6 +675,7 @@ export const tasksMessages = {
   taskNextActionFixFailure: ["Fix failure", "处理失败"],
   taskNextActionInProgress: ["Working", "进行中"],
   taskNextActionQueued: ["Queued", "排队中"],
+  taskNextActionLater: ["Later", "晚点再看"],
   taskNextActionBacklog: ["Backlog", "待规划"],
   taskNextActionDone: ["Done", "已完成"],
 } as const;

@@ -560,3 +560,15 @@ test("chats marked type free stay in the Free chats folder even before their age
     chats: [freeChat],
   });
 });
+
+test("groupAttention keeps questions on later tasks quiet while still surfacing active runs", () => {
+  const parked = task("t9", "g1", { status: "later", runStatus: "running" });
+  const parkedAsk: InteractionView = {
+    ...question("q9", "g1", now + 10),
+    taskId: "t9",
+  };
+  const info = groupAttention([parkedAsk], [parked]);
+  expect(info.get("g1")?.asks).toBeUndefined();
+  expect(info.get("g1")?.reviews).toBeUndefined();
+  expect(info.get("g1")?.runs?.count).toBe(1);
+});

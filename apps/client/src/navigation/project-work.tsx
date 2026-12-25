@@ -7,7 +7,7 @@ import type {
   ProjectView,
   ViewCore,
 } from "@yuki/client-contracts";
-import { executorOf } from "@yuki/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
 import type { MotionSpec, Point, ViewRef } from "nsh";
 import {
   cleanup,
@@ -523,7 +523,9 @@ function ProjectTask(props: {
   const streaming = () => running(props.task) && host.taskStreaming(props.task);
   const state = () => {
     const { status, runStatus } = props.task;
-    return status === "in_progress" && runStatus
+    return (status === "in_progress" ||
+      (status === "later" && isExecutingRunStatus(runStatus))) &&
+      runStatus
       ? runStateText(runStatus, "log")
       : statusName(status);
   };
@@ -538,7 +540,8 @@ function ProjectTask(props: {
           ? `#${above.task.number}`
           : undefined,
       showProject ? (project() ?? uiText("chatUnknownFolder")) : undefined,
-      ["backlog", "done", "cancelled"].includes(props.task.status)
+      ["backlog", "done", "cancelled"].includes(props.task.status) ||
+      (props.task.status === "later" && !running(props.task))
         ? state()
         : undefined,
     ]

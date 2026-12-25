@@ -10,6 +10,7 @@ import {
   commentForExecutor,
   conversationData,
   conversationEntry,
+  deriveTaskNextAction,
   executorProgressData,
   leaderCommentData,
   reviewerCommentData,
@@ -257,5 +258,25 @@ describe("task message metadata and comment classification", () => {
         delivery: "queue",
       }),
     ).toEqual({});
+  });
+});
+
+describe("later status contracts", () => {
+  it("parses later status entries and keeps nextAction quiet even with questions or failed runs", () => {
+    expect(statusEntry(statusData({ from: "in_review", to: "later" }))).toEqual(
+      {
+        from: "in_review",
+        to: "later",
+        reason: null,
+      },
+    );
+    expect(
+      deriveTaskNextAction({
+        status: "later",
+        runStatus: "failed",
+        hasQuestion: true,
+        waitingOnCount: 2,
+      }),
+    ).toBe("later");
   });
 });

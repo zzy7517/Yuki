@@ -90,6 +90,17 @@ export function NeedActions(props: { item: Need }): JSX.Element {
                 host.call("inbox", "review", { ...review, decision: "accept" }),
               () => !text().trim(),
             )}
+            <If when={host.can("tasks.update")}>
+              {button(
+                "needsLater",
+                () =>
+                  host.call("tasks", "update", {
+                    taskId: item.taskId,
+                    status: "later",
+                  }),
+                () => !text().trim(),
+              )}
+            </If>
             {button(
               "needsReturn",
               () =>

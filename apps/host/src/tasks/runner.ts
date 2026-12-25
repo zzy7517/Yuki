@@ -715,6 +715,7 @@ export class TaskRunner implements TaskRuns {
       const review = reviews.settle(id, error);
       if (!review) return;
       const task = this.#task(id);
+      // A `later` task settles its Bug Review silently: keep `later`, skip repair turns and Leader delivery.
       if (
         task.archivedAt !== null ||
         task.status !== "in_progress" ||
@@ -929,9 +930,13 @@ export class TaskRunner implements TaskRuns {
     const summary = submission.summary.trim();
     if (summary === "") throw new Error("finish_task needs a summary");
     const split = this.#deps.board.isPlan(task.id);
+    const deferred = task.status === "later";
     const gated = this.#deps.store.transaction(() => {
       const pending =
-        !split && submission.status === "in_review" && run.role === "executor"
+        !split &&
+        !deferred &&
+        submission.status === "in_review" &&
+        run.role === "executor"
           ? this.#deps.reviews.begin(task.id, summary)
           : undefined;
       if (pending) {
@@ -954,7 +959,8 @@ export class TaskRunner implements TaskRuns {
       }
       this.#deps.board.report(task.id, run.id, summary, executor, !!pending);
       // A manual plan takes its status from the children. A delegating Worker reports independently.
-      if (!split && !pending)
+      // A task parked in `later` keeps its status and stays quiet until the user returns to it.
+      if (!split && !pending && !deferred)
         this.#deps.board.update(
           task.id,
           { status: submission.status },
@@ -965,6 +971,8 @@ export class TaskRunner implements TaskRuns {
     });
     if (gated)
       return "Summary recorded. Stop work now so Bug Review can begin.";
+    if (deferred)
+      return `Task #${task.number} stays [later] and your summary is posted.`;
     const review = deliverReport(
       this.#deps,
       task,
@@ -1432,7 +1440,7 @@ export class TaskRunner implements TaskRuns {
         !review ||
         agent.systemRole ||
         task.archivedAt !== null ||
-        task.status !== "in_progress"
+        (task.status !== "in_progress" && task.status !== "later")
       )
         return {
           ended: { status: "failed", error: "The review target changed." },
@@ -1782,6 +1790,7 @@ export class TaskRunner implements TaskRuns {
           if (
             !reviewing &&
             task.status !== "in_progress" &&
+            task.status !== "later" &&
             !board.isPlan(task.id)
           )
             board.update(task.id, { status: "in_progress" }, SYSTEM);

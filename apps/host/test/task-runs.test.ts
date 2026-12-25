@@ -9804,3 +9804,164 @@ it("keeps an automatic Bug Review draft stable after a preference change", async
     await world.stop();
   }
 });
+
+describe("later status during execution", () => {
+  it("does not interrupt an active run, stays later silently after finish_task, and resumes to in_progress only on user message", async () => {
+    const finishGate = latch();
+    let turns = 0;
+    const worker = model(async (turn, tools) => {
+      turns++;
+      if (turns === 1) {
+        turn.say("Working on first pass.");
+        await waitFor(turn, finishGate.wait);
+        const said = await served(tools).call("finish_task", {
+          summary: "Finished quietly while parked.",
+        });
+        turn.say(said.text);
+        return;
+      }
+      const said = await served(tools).call("finish_task", {
+        summary: "Finished second pass after user message.",
+      });
+      turn.say(said.text);
+    });
+    const { world, task } = await yard({
+      runtimes: [runtimeOf("claude", worker.turn)],
+    });
+    try {
+      await world.follow("inbox");
+      const created = await task({ title: "Quiet later run" });
+      await page(world, created.id);
+      await runsAre(world, created.id, 1, "running");
+
+      // User moves the running task to later: run keeps going undisturbed.
+      await world.call("tasks", "update", {
+        taskId: created.id,
+        status: "later",
+      });
+      expect(world.host.product.tasks.board.detail(created.id)?.status).toBe(
+        "later",
+      );
+      expect(runOf(world, created.id)?.status).toBe("running");
+
+      // Release the run so it calls finish_task while in later.
+      finishGate.open();
+      await runsAre(world, created.id, 1, "completed");
+
+      // Status stays later, no inbox review/item is opened, summary is still recorded on the task chat.
+      expect(world.host.product.tasks.board.detail(created.id)?.status).toBe(
+        "later",
+      );
+      const reviews = section<readonly { taskId: string }[]>(
+        world.client,
+        "inbox",
+        "reviews",
+      );
+      expect(reviews).toBeDefined();
+      expect(reviews!.some((r) => r.taskId === created.id)).toBe(false);
+      const items = section<readonly InboxItemView[]>(
+        world.client,
+        "inbox",
+        "items",
+      );
+      expect(items).toBeDefined();
+      expect(
+        items!.filter((i) => i.taskId === created.id && !i.archived),
+      ).toEqual([]);
+
+      // User sends a follow-up message in the task chat: moves to in_progress and runs again.
+      const execChatId = world.host.product.tasks.board.detail(created.id)!
+        .executionConversationId!;
+      await world.follow(`conversations.${execChatId}`);
+      await until(
+        () =>
+          world
+            .timeline(execChatId)
+            .some((row) => row.text.includes("Finished quietly while parked.")),
+        "task report on execution chat",
+      );
+      await world.send({
+        conversationId: execChatId,
+        text: "Now add one more tweak",
+      });
+      await runsAre(world, created.id, 2, "completed");
+      expect(world.host.product.tasks.board.detail(created.id)?.status).toBe(
+        "in_review",
+      );
+      expect(turns).toBe(2);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("keeps later status when ask_user is called while parked, and moves to in_progress when answered", async () => {
+    const askGate = latch();
+    let turns = 0;
+    const worker = model(async (turn, tools) => {
+      turns++;
+      if (turns === 1) {
+        await waitFor(turn, askGate.wait);
+        await asks("Pick A or B?", { options: ["A", "B"] })(turn, tools);
+        return;
+      }
+      await finishes("Applied user choice.")(turn, tools);
+    });
+    const { world, task } = await yard({
+      runtimes: [runtimeOf("claude", worker.turn)],
+    });
+    try {
+      await world.follow("inbox");
+      const created = await task({ title: "Ask while later" });
+      await page(world, created.id);
+      await runsAre(world, created.id, 1, "running");
+
+      await world.call("tasks", "update", {
+        taskId: created.id,
+        status: "later",
+      });
+      askGate.open();
+      await runsAre(world, created.id, 1, "completed");
+
+      // Task stayed later (not moved to blocked) and inbox stays quiet.
+      expect(world.host.product.tasks.board.detail(created.id)?.status).toBe(
+        "later",
+      );
+      await until(
+        () =>
+          (
+            section<readonly InteractionView[]>(
+              world.client,
+              "inbox",
+              "list",
+            ) ?? []
+          ).some((q) => q.taskId === created.id && q.status === "pending"),
+        "pending question on later task",
+      );
+      const pending = section<readonly InteractionView[]>(
+        world.client,
+        "inbox",
+        "list",
+      )!.find((q) => q.taskId === created.id && q.status === "pending");
+      expect(pending).toBeDefined();
+      expect(
+        section<readonly InboxItemView[]>(
+          world.client,
+          "inbox",
+          "items",
+        )!.filter((i) => i.taskId === created.id && !i.archived),
+      ).toEqual([]);
+
+      // Answering as user moves it to in_progress and runs the next turn.
+      await answer(world, pending!.id, {
+        kind: "selection",
+        selections: ["A"],
+      });
+      await runsAre(world, created.id, 2, "completed");
+      expect(world.host.product.tasks.board.detail(created.id)?.status).toBe(
+        "in_review",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+});

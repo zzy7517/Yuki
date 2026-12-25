@@ -86,7 +86,10 @@ export function needsYou(host: ReturnType<typeof useHost>, now: number): Needs {
   for (const q of host.pending()) {
     const task = q.taskId ? tasks.get(q.taskId) : undefined;
     const chat = q.conversationId ? chats.get(q.conversationId) : undefined;
-    if (q.taskId && (!task || task.status === "done")) {
+    if (
+      q.taskId &&
+      (!task || task.status === "done" || task.status === "later")
+    ) {
       continue;
     }
     if (

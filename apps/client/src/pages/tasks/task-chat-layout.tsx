@@ -349,6 +349,28 @@ export function TaskChatLayout(props: {
                     compact
                     align="end"
                   />
+                  <If
+                    when={
+                      !compact() &&
+                      item().status !== "later" &&
+                      item().status !== "done" &&
+                      item().status !== "cancelled" &&
+                      (!item().children?.length || !!item().runsWithChildren) &&
+                      host.can("tasks.update")
+                    }
+                  >
+                    <Button
+                      testID="task-later-button"
+                      label={uiText("taskLater")}
+                      tooltip={uiText("taskLater")}
+                      icon="clock"
+                      iconOnly
+                      tone="ghost"
+                      size={actionSize()}
+                      disabled={state.changing() !== undefined}
+                      onPress={() => state.change("later")}
+                    />
+                  </If>
                 </If>
                 <If when={canBrowse()}>
                   <CenterAddMenu

@@ -153,6 +153,15 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## Priority 与 Next Action 解耦及可选 Triage 插件
 
-核心任务契约（[tasks.ts](../../packages/client-contracts/src/tasks.ts)、[inbox.ts](../../packages/client-contracts/src/inbox.ts)）将「Priority（人工置顶 `pinned` 与下游阻塞任务数 `downstreamBlockCount`）」与「Next Action（`deriveTaskNextAction` 派生的 `answer_question` / `unblock` / `review` / `fix_failure` / `in_progress` / `queued` / `backlog` / `done`）」清晰解耦，分别由 [TaskBoard](../../apps/host/src/tasks/board.ts) 与 [Tasks](../../apps/host/src/tasks/index.ts) 投影至看板与收件箱，并通过 [TaskTriageBadges](../../apps/client/src/pages/tasks/priority-badge.tsx) 展示。
+核心任务契约（[tasks.ts](../../packages/client-contracts/src/tasks.ts)、[inbox.ts](../../packages/client-contracts/src/inbox.ts)）将「Priority（人工置顶 `pinned` 与下游阻塞任务数 `downstreamBlockCount`）」与「Next Action（`deriveTaskNextAction` 派生的 `answer_question` / `unblock` / `review` / `fix_failure` / `in_progress` / `queued` / `later` / `backlog` / `done`）」清晰解耦，分别由 [TaskBoard](../../apps/host/src/tasks/board.ts) 与 [Tasks](../../apps/host/src/tasks/index.ts) 投影至看板与收件箱，并通过 [TaskTriageBadges](../../apps/client/src/pages/tasks/priority-badge.tsx) 展示。
+
+### 晚点再看（`later`）
+
+`later` 是仅允许用户手动切入的未结束状态（[`status.ts`](../../apps/host/src/tasks/status.ts) 中 `reviewed: false, workable: false`，数据库迁移 [`0070-task-later-status.sql`](../../apps/host/src/migrations/0070-task-later-status.sql)）：
+
+- **运行与静默**：切入 `later` 不中断运行中的轮次，也不清理或卸载工作区；后台运行完成、调用 `finish_task`、附属 Bug Review 结算、发起 `ask_user` 或上游依赖取消时均保持 `later` 状态不变，总结照常写入该任务聊天，但退出收件箱与「待我处理」且不主动唤醒全局 Leader。
+- **用户唤醒**：只有用户手动改状态、在任务聊天发送非 `record` 消息或回答挂起提问时（[`board.ts`](../../apps/host/src/tasks/board.ts) `recordMessage` / [`questions.ts`](../../apps/host/src/tasks/questions.ts) `answer`），才会自动转为 `in_progress` 并恢复执行；其他智能体或系统消息不改变 `later` 状态。
+- **权限与父子关系**：Agent 工具不能将任务设为 `later`；子任务切入 `later` 不改写纯计划父任务的状态（[`board.ts`](../../apps/host/src/tasks/board.ts) `update`、[`graph.ts`](../../apps/host/src/tasks/graph.ts) `derive`）。
+- **界面呈现**：左侧边栏不隐藏 `later` 任务，后台仍有运行中的轮次时继续显示蓝色运行环，结束后呈现安静的中性时钟图标；任务详情顶栏与「待我处理」待验收卡片提供一键切入 `later` 入口。
 
 可选内置宿主插件 `yuki.triage`（[triage/index.ts](../../apps/host/src/plugins/triage/index.ts)、[triage/analyzer.ts](../../apps/host/src/plugins/triage/analyzer.ts)）在收件箱与任务顶栏、`Cmd/Ctrl+K` 及 `/triage` 提供按需只读分诊扫描，结合任务列表、`workspace-comparison` 与 `cleanup` 事实标出重复、已被覆盖、基线严重漂移的可关闭/可清理候选并附原因说明，绝不自动关闭任务或删除 worktree。
