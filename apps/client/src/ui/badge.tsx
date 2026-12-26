@@ -9,8 +9,6 @@ import { formatUnread, unreadCap } from "../services/unread";
 import { icon, radius, space } from "../components/tokens";
 import { Icon, Label } from "./text";
 
-export { StatusDot, dotSize } from "../components/status-dot";
-
 const badgeTones = {
   neutral: { text: "mutedInk", icon: undefined },
   blue: { text: "blue", icon: "info" },

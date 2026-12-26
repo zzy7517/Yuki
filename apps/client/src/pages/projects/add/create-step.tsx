@@ -30,7 +30,7 @@ import {
 } from "../../../ui";
 import { projectFailure, type ProjectFailure } from "../project-failure";
 import { toastAdded } from "./added";
-import { FolderBrowser, IconIconButton } from "./folder-browser";
+import { FolderBrowser, FolderIconButton } from "./folder-browser";
 
 /** Two paths joined as one, for the machine to normalize. */
 const joined = (parent: string, name: string) =>
@@ -307,7 +307,7 @@ export function CreateStep(props: {
                           justifyContent: "center",
                         }}
                       >
-                        <IconIconButton
+                        <FolderIconButton
                           icon="folder"
                           label={uiText("apChooseFolder")}
                           onPress={() => picking.set(true)}

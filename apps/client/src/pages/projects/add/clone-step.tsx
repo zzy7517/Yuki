@@ -1,6 +1,5 @@
 import type {
   CloneView,
-  PlaceFailure,
   PlaceRef,
   PlacesResults,
   RecentPlace,
@@ -26,8 +25,8 @@ import { shownWhile } from "../../../components/pending";
 import { control, opacity, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
-import { failureText, placeFailure } from "../place-errors";
-import { FolderBrowser, IconIconButton } from "./folder-browser";
+import { cloneFailureText, placeFailure } from "../place-errors";
+import { FolderBrowser, FolderIconButton } from "./folder-browser";
 
 /** The repository's own name in a URL: the last of the path, without `.git`. */
 const nameOfUrl = (url: string) =>
@@ -42,22 +41,6 @@ const nameOfUrl = (url: string) =>
 /** Two paths joined as one, for the machine to normalize. */
 const joined = (parent: string, name: string) =>
   `${parent.trim().replace(/\/+$/, "")}/${name.trim().replace(/^\/+/, "")}`;
-
-/** What a failure of a clone says, after orca: the places' words, and for the three a person can act on what to do. */
-function cloneFailureText(failure: PlaceFailure): string {
-  const detail = failure.detail ?? "";
-  if (failure.code === "exists")
-    return uiText("apCloneExists", { path: detail });
-  if (failure.code === "auth") {
-    if (/host key verification failed/i.test(detail))
-      return uiText("apCloneHostKey");
-    if (/permission denied \(publickey/i.test(detail))
-      return `${uiText("apCloneKeyPassphrase")}${detail ? `\n${detail}` : ""}`;
-  }
-  const words = failureText(failure);
-  // What git said, under the words for it, as orca shows the last of stderr.
-  return detail && failure.code !== "other" ? `${words}\n${detail}` : words;
-}
 
 /**
  * Clone from a URL (after orca's `AddRepoCloneStep`): the Git URL, the folder it goes into
@@ -345,7 +328,7 @@ export function CloneStep(props: {
                   justifyContent: "center",
                 }}
               >
-                <IconIconButton
+                <FolderIconButton
                   icon="folder"
                   label={uiText("apChooseFolder")}
                   onPress={() => picking.set(true)}

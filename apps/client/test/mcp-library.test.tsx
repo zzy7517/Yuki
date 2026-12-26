@@ -13,6 +13,11 @@ import {
   readServers,
   suggestName,
 } from "../src/pages/settings/mcp/model";
+import {
+  editorJson,
+  formFromLaunch,
+  serverWrites,
+} from "../src/pages/settings/mcp/server-edit";
 import type { McpHealth, McpServerView, McpWhy } from "@yuki/client-contracts";
 import { detailOf, statusOf } from "../src/pages/settings/mcp/health";
 import { control } from "../src/components/tokens";
@@ -236,6 +241,122 @@ test("a saved value is sent as null, never as what was saved, and the JSON leave
     launchOf({ ...opened, env: [{ id: 9, name: "", value: "", saved: false }] })
       .env,
   ).toBeUndefined();
+});
+
+test("JSON edits keep catalog fields in the form and update only the first launch before adding the rest", () => {
+  const before = {
+    ...emptyDraft(),
+    enabled: false,
+    direct: true,
+    agents: ["ada"],
+    about: "Local",
+  };
+  const existing = { id: "s1", envNames: ["TOKEN"], headerNames: [] };
+  const launches = readServers(
+    JSON.stringify({
+      mcpServers: {
+        local: { command: "node", env: { TOKEN: "" } },
+        remote: { url: "https://example.org/mcp" },
+      },
+    }),
+  );
+  const first = formFromLaunch(before, launches[0]!, existing);
+  expect(first).toMatchObject({
+    name: "local",
+    enabled: false,
+    direct: true,
+    agents: ["ada"],
+    about: "Local",
+  });
+  expect(first.env[0]?.saved).toBe(true);
+  const writes = serverWrites(before, [], existing, launches);
+  expect(writes).toEqual([
+    {
+      action: "update",
+      args: {
+        id: "s1",
+        name: "local",
+        transport: "stdio",
+        command: "node",
+        args: [],
+        env: { TOKEN: null },
+        direct: true,
+      },
+    },
+    {
+      action: "add",
+      args: { ...addOf(draftOfLaunch(launches[1]!)), name: "remote" },
+    },
+  ]);
+  expect(serverWrites(first, [], existing)).toEqual([
+    { action: "update", args: { id: "s1", ...addOf(first) } },
+  ]);
+  expect(
+    serverWrites(
+      before,
+      [],
+      existing,
+      readServers('{"local":{"command":"node"}}'),
+    ),
+  ).toMatchObject([{ action: "update", args: { env: {} } }]);
+});
+
+test("HTTP JSON replaces the header set, preserving only explicitly retained secrets", () => {
+  const existing = {
+    id: "s1",
+    envNames: [],
+    headerNames: ["Authorization", "Old"],
+  };
+  const launches = readServers(
+    JSON.stringify({
+      remote: {
+        url: "https://example.org/mcp",
+        headers: { Authorization: "", New: "value" },
+      },
+    }),
+  );
+  expect(
+    serverWrites({ ...emptyDraft(), direct: true }, [], existing, launches),
+  ).toMatchObject([
+    {
+      action: "update",
+      args: {
+        id: "s1",
+        name: "remote",
+        direct: false,
+        headers: { Authorization: null, New: "value" },
+      },
+    },
+  ]);
+  const cleared = readServers('{"remote":{"url":"https://example.org/mcp"}}');
+  expect(serverWrites(emptyDraft(), [], existing, cleared)).toMatchObject([
+    { action: "update", args: { headers: {} } },
+  ]);
+});
+
+test("the MCP editor validates the full batch before any request", () => {
+  const empty = emptyDraft();
+  expect(editorJson(empty)).toBe("");
+  expect(serverWrites(empty, [], undefined, [])).toBe("json");
+  const server = readServers("npx @playwright/mcp")[0]!;
+  expect(serverWrites(empty, [], undefined, [server, server])).toBe("taken");
+  expect(serverWrites(empty, ["playwright"], undefined, [server])).toBe(
+    "taken",
+  );
+  expect(
+    serverWrites(empty, [], undefined, [
+      server,
+      { ...server, name: "bad name" },
+    ]),
+  ).toBe("name");
+  const draft = {
+    ...empty,
+    name: "local",
+    command: "node",
+    env: [{ id: 1, name: "TOKEN", required: true, value: "", saved: false }],
+  };
+  expect(serverWrites(draft, [], undefined)).toBe("required");
+  expect(serverWrites(draft, ["local"], undefined)).toBe("taken");
 });
 
 test("what is wrong with a draft, in the word its field says", () => {

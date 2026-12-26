@@ -20,7 +20,7 @@ import { Popover } from "../ui/popover";
 import { NotificationPreferences } from "../services/notification-preferences";
 import { screenInsets } from "./safe-area";
 import { StatusDot } from "./status-dot";
-import { Caption, Icon, Label } from "./text";
+import { Caption, Icon, Label } from "../ui/text";
 import { colors, focusRing, row, textFaces } from "./theme";
 import { border, icon, layer, radius, shadow, space, weight } from "./tokens";
 
