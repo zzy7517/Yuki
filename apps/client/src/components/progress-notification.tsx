@@ -9,9 +9,9 @@ import {
   View,
 } from "nsh";
 import { uiText } from "../i18n";
-import { canHover, touchScreen } from "./menu";
+import { canHover, touchScreen } from "./pointer";
 import { motion } from "./motion";
-import { Icon, Label } from "./text";
+import { Icon, Label } from "../ui/text";
 import { colors, focusRing, row } from "./theme";
 import {
   border,

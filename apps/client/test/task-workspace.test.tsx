@@ -1118,6 +1118,22 @@ test("distinguishes Open, Draft, and Merged PR badges with distinct icons and op
   await mergedPr.dispose();
 });
 
+test("a branch switch hides the previous PR while the new lookup waits and after it fails", async () => {
+  const app = await openAt("pr-switch");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
+  await app.waitFor("text:PR #2591");
+  await app.press("label:Finish step");
+  await app.waitFor("text:feature/other");
+  await app.waitUntil(
+    () => sent(app).split("taskWorkspace.pullRequest").length >= 3,
+  );
+  expect(app.shows("id:workspace-pr-link")).toBe(false);
+  await app.press("label:Finish PR");
+  await app.waitUntil(() => sent(app).includes("PR lookup failed"));
+  expect(app.shows("id:workspace-pr-link")).toBe(false);
+});
+
 test("PR status loads asynchronously without blocking Changes and degrades silently on failure", async () => {
   const slow = await openAt("pr-slow");
   await slow.waitFor("label:Changes");

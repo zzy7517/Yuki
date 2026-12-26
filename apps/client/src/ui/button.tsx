@@ -3,7 +3,7 @@ import type { IconName } from "../components/icons";
 import type { light, TextVariant } from "../components/theme";
 import { keymap, View } from "nsh";
 import { pickerTarget } from "../components/element-picker";
-import { touchSlop } from "../components/menu";
+import { touchSlop } from "../components/pointer";
 import { shownWhile } from "../components/pending";
 import { Spinner, SpinningIcon } from "../components/spinner";
 import { colors, densityDefaults, row } from "../components/theme";

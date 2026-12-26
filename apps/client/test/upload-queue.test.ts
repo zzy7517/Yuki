@@ -1,5 +1,8 @@
 import { expect, test } from "nsh/test";
-import { landTaskFiles, uploadTaskFiles } from "../src/services/upload-queue";
+import {
+  prepareTaskSubmission,
+  uploadTaskFiles,
+} from "../src/services/upload-queue";
 
 // Pictures pasted into a task's description before the task exists (a new task's form, a draft
 // being confirmed): sent once it does, each on its own, and put on the description. One that
@@ -63,16 +66,43 @@ test("each is sent on its own: one that cannot be does not take the others with 
 
 test("those sent are put on the description, and how many are not on the task is said: the one not sent, or all when none could be put on", async () => {
   const first = hostWith((_action, args) => args.name === "two.png");
-  expect(await landTaskFiles(first.host, "t1", "A task", pasted())).toBe(1);
+  expect(
+    await prepareTaskSubmission(
+      first.host,
+      "A task",
+      pasted(),
+      "backlog",
+    ).finish("t1"),
+  ).toBe(1);
   expect(first.calls.at(-1)).toEqual([
     "tasks",
     "update",
-    { taskId: "t1", description: "A task", attachments: ["one", "three"] },
+    {
+      taskId: "t1",
+      description: "A task",
+      attachments: ["one", "three"],
+      initialAttachments: true,
+    },
   ]);
   const second = hostWith((action) => action === "update");
-  expect(await landTaskFiles(second.host, "t1", "A task", pasted())).toBe(3);
+  expect(
+    await prepareTaskSubmission(
+      second.host,
+      "A task",
+      pasted(),
+      "backlog",
+    ).finish("t1"),
+  ).toBe(3);
   const third = hostWith();
-  expect(await landTaskFiles(third.host, "t1", "A task", pasted())).toBe(0);
+  expect(
+    await prepareTaskSubmission(
+      third.host,
+      "A task",
+      pasted(),
+      "backlog",
+    ).finish("t1"),
+  ).toBe(0);
+  expect(third.calls.at(-1)?.[2].status).toBe(undefined);
   expect(third.calls.at(-1)?.[2]).toMatchObject({
     attachments: ["one", "two", "three"],
   });
@@ -80,6 +110,33 @@ test("those sent are put on the description, and how many are not on the task is
 
 test("with nothing pasted the host is asked for nothing", async () => {
   const { host, calls } = hostWith();
-  expect(await landTaskFiles(host, "t1", "A task", [])).toBe(0);
+  expect(
+    await prepareTaskSubmission(host, "A task", [], "backlog").finish("t1"),
+  ).toBe(0);
   expect(calls).toEqual([]);
+});
+
+test("tasks start only in the update that claims every pasted file", async () => {
+  const { host, calls } = hostWith();
+  const submission = prepareTaskSubmission(host, "A task", pasted(), "todo");
+  expect(submission.initialStatus).toBe("backlog");
+  expect(prepareTaskSubmission(host, "A task", [], "todo").initialStatus).toBe(
+    "todo",
+  );
+  await submission.finish("t1");
+  expect(calls.at(-1)?.[2]).toMatchObject({
+    attachments: ["one", "two", "three"],
+    status: "todo",
+    initialAttachments: true,
+  });
+  const partial = hostWith((_op, args) => args.name === "two.png");
+  expect(
+    await prepareTaskSubmission(
+      partial.host,
+      "A task",
+      pasted(),
+      "todo",
+    ).finish("t1"),
+  ).toBe(1);
+  expect(partial.calls.at(-1)?.[2].status).toBe(undefined);
 });

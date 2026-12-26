@@ -42,6 +42,7 @@
 
 ## 约束
 
+- 标题属于产物元数据。[`Artifacts.write`](../../apps/host/src/artifacts/index.ts) 发布正文时，只有显式传入非空标题才改名，否则提交时保留 SQLite 的当前标题。[`restoreVersion`](../../apps/host/src/artifacts/index.ts) 使用历史版本的内容与文件名，保留当前标题。即使在读写版本文件期间通过 `artifacts.updateMeta` 改名，新版本也沿用改后的名称。[模板工具](../../apps/host/src/artifacts/tools.ts)只在新建时填入默认标题，更新时保留调用者省略标题的意图。验证见[并发改名测试](../../apps/host/test/artifacts.test.ts)和[模板更新测试](../../apps/host/test/artifact-check.test.ts)。
 - 文本产物上限 2 MiB，二进制/图片上限 20 MiB（对齐 `MAX_ATTACHMENT_BYTES`）；单产物 KV 上限 256 KiB、单 key 128 字符、单值 64 KiB，清空走原子 `artifacts.kvClear`。
 - HTTP `/artifacts/<id>/v<N>/<name>` 必须核对 `<name>` 与版本文件名一致（不匹配返回 404），`HEAD` 仅 `stat` 不读正文；返回 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Cross-Origin-Resource-Policy`（dev `allowedOrigin` 放行 `cross-origin`，其余 `same-origin`）；仅 `kind === "image"` 的纯栅格图片（不含 `image/svg+xml`）允许内联，其余类型强制 `Content-Type: application/octet-stream`、`Content-Security-Policy: default-src 'none'; sandbox` 与 `Content-Disposition: attachment`。
 - 渲染进程与 WebView 绝不持有 Yuki `access-token` 或会话 Cookie；`window.yuki.sendPrompt` / `window.sendPrompt` 仅接受 `event.isTrusted` 用户点击触发。

@@ -1,6 +1,6 @@
 import type { AccessibilityRole, AccessibilityState, ViewStyle } from "nsh";
 import { signal } from "nsh";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../components/pointer";
 import { hoverFade, pressFade } from "../../components/motion";
 import { colors, focusRing } from "../../components/theme";
 

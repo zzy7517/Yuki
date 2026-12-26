@@ -27,7 +27,7 @@ import type {
   ScheduleView,
 } from "@yuki/client-contracts";
 import { gitEnv } from "@yuki/reposcan";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Agents } from "../src/agents";
 import { Engine } from "../src/conversations/engine";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
@@ -41,7 +41,7 @@ import { SshHosts } from "../src/ssh/hosts";
 import { Store } from "../src/store";
 import { TaskInbox } from "../src/tasks/inbox";
 import { section, until } from "./client";
-import { CLAUDE, World, registryOf } from "./world";
+import { CLAUDE, World, registryOf, runtimeOf } from "./world";
 
 const dirs: string[] = [];
 
@@ -256,91 +256,159 @@ describe("host schedules", () => {
     }
   });
 
-  it("ingests remote SSH runs idempotently into standalone conversations and Inbox", () => {
-    const clock = Date.parse("2026-06-01T09:05:00.000Z");
-    const h = createHarness({
-      clock: () => clock,
-      runner: async () => ({
-        output: "unused",
-        error: null,
-        nativeSessionId: null,
-      }),
-    });
-    try {
-      h.store.run(
-        "INSERT INTO machine (id, kind, name, status, created_at, last_seen_at) VALUES (?, 'ssh', ?, 'online', ?, ?)",
-        "ssh-machine-1",
-        "Remote Box",
-        clock,
-        clock,
-      );
-      const sshProject = h.projects.ensure({
-        name: "Remote Repo",
-        path: "/srv/remote-repo",
-        machineId: "ssh-machine-1",
-        git: false,
-      }).record;
-      const remoteSched = h.schedules.store.create({
-        name: "Nightly remote audit",
-        prompt: "Audit remote repo",
-        projectId: sshProject.id,
-        directoryId: sshProject.directories[0]!.id,
-        machineId: "ssh-machine-1",
-        agentId: null,
-        runtimeId: "claude",
-        model: null,
-        thinkingLevel: null,
-        cron: "0 9 * * *",
-        timezone: "UTC",
-        isolation: "local",
-        archiveOnFinish: false,
-        maxRuns: null,
-        status: "active",
-        nextRunAt: Date.parse("2026-06-01T09:00:00.000Z"),
-        lastRunAt: null,
-        pausedAt: null,
-        lastError: null,
-        remoteSyncedAt: clock,
-        createdAt: clock - 60_000,
-        updatedAt: clock - 60_000,
+  it.each(["unchanged", "edited", "legacy", "manual", "moved"])(
+    "ingests SSH history once without replacing newer progress (%s)",
+    async (scenario) => {
+      const clock = Date.parse("2026-06-01T09:05:00.000Z");
+      const h = createHarness({
+        clock: () => clock,
+        runner: async () => ({
+          output: "unused",
+          error: null,
+          nativeSessionId: null,
+        }),
       });
+      try {
+        h.store.run(
+          "INSERT INTO machine (id, kind, name, status, created_at, last_seen_at) VALUES (?, 'ssh', ?, 'online', ?, ?)",
+          "ssh-machine-1",
+          "Remote Box",
+          clock,
+          clock,
+        );
+        const sshProject = h.projects.ensure({
+          name: "Remote Repo",
+          path: "/srv/remote-repo",
+          machineId: "ssh-machine-1",
+          git: false,
+        }).record;
+        const remoteSched = h.schedules.store.create({
+          name: "Nightly remote audit",
+          prompt: "Audit remote repo",
+          projectId: sshProject.id,
+          directoryId: sshProject.directories[0]!.id,
+          machineId: "ssh-machine-1",
+          agentId: null,
+          runtimeId: "claude",
+          model: null,
+          thinkingLevel: null,
+          cron: "0 9 * * *",
+          timezone: "UTC",
+          isolation: "local",
+          archiveOnFinish: false,
+          maxRuns: scenario === "edited" || scenario === "legacy" ? 1 : null,
+          status: "active",
+          nextRunAt: Date.parse("2026-06-01T09:00:00.000Z"),
+          lastRunAt: null,
+          pausedAt: null,
+          lastError: null,
+          remoteSyncedAt: clock,
+          createdAt: clock - 600_000,
+          updatedAt: clock - 600_000,
+        });
 
-      const remoteRun: RemoteScheduleRun = {
-        id: "remote-run-42",
-        scheduleId: remoteSched.id,
-        trigger: "schedule",
-        scheduledFor: Date.parse("2026-06-01T09:00:00.000Z"),
-        startedAt: Date.parse("2026-06-01T09:00:01.000Z"),
-        finishedAt: Date.parse("2026-06-01T09:02:00.000Z"),
-        status: "succeeded",
-        runtimeId: "claude",
-        cwd: "/srv/remote-repo",
-        nativeSessionId: "rem-sess-42",
-        output: "Remote audit complete: no issues.",
-        error: null,
-        targetGone: false,
-        nextRunAt: Date.parse("2026-06-02T09:00:00.000Z"),
-        scheduleStatus: "active",
-        runCount: 1,
-      };
+        const remoteRun: RemoteScheduleRun = {
+          id: "remote-run-42",
+          scheduleId: remoteSched.id,
+          trigger: "schedule",
+          scheduledFor: Date.parse("2026-06-01T09:00:00.000Z"),
+          startedAt: Date.parse("2026-06-01T09:00:01.000Z"),
+          finishedAt: Date.parse("2026-06-01T09:02:00.000Z"),
+          status: "succeeded",
+          runtimeId: "claude",
+          cwd: "/srv/remote-repo",
+          nativeSessionId: "rem-sess-42",
+          output: "Remote audit complete: no issues.",
+          error: null,
+          targetGone: false,
+          nextRunAt: Date.parse("2026-06-02T09:00:00.000Z"),
+          scheduleStatus: "active",
+          runCount: 1,
+        };
 
-      const first = h.schedules.ingestRemoteRun("ssh-machine-1", remoteRun);
-      const second = h.schedules.ingestRemoteRun("ssh-machine-1", remoteRun);
-      expect(first?.conversationId).toBeTruthy();
-      expect(second?.conversationId).toBe(first?.conversationId);
-      expect(h.inbox.list("open")).toHaveLength(1);
-      expect(h.inbox.list("open")[0]).toMatchObject({
-        kind: "schedule",
-        taskId: null,
-        conversationId: first?.conversationId,
-        detail: "Remote audit complete: no issues.",
-      });
-      const chat = h.engine.conversations.get(first!.conversationId!)!;
-      expect(chat.archived).toBe(false);
-    } finally {
-      h.close();
-    }
-  });
+        if (scenario !== "legacy" && scenario !== "unchanged") {
+          remoteRun.definition = {
+            prompt: remoteSched.prompt,
+            name: remoteSched.name,
+            cron: remoteSched.cron,
+            timezone: remoteSched.timezone,
+            maxRuns: remoteSched.maxRuns,
+            archiveOnFinish: false,
+            cwd: remoteRun.cwd,
+            owner: {
+              projectId: sshProject.id,
+              directoryId: remoteSched.directoryId,
+              agentId: null,
+            },
+          };
+        }
+        if (scenario === "manual") {
+          remoteRun.trigger = "manual";
+          remoteRun.scheduleStatus = "paused";
+          remoteRun.nextRunAt = null;
+          await h.schedules.pauseSchedule(remoteSched.id);
+          await h.schedules.resumeSchedule(remoteSched.id);
+        } else if (scenario === "edited" || scenario === "legacy") {
+          remoteRun.nextRunAt = null;
+          remoteRun.scheduleStatus = "completed";
+          await h.schedules.updateSchedule({
+            id: remoteSched.id,
+            prompt: "Changed",
+            name: "New plan",
+            maxRuns: 5,
+            cron: "0 12 * * *",
+            archiveOnFinish: true,
+          });
+          // An upsert may already have been acknowledged before the old run is pulled.
+          h.schedules.store.update(remoteSched.id, { remoteSyncedAt: clock });
+        } else if (scenario === "moved") {
+          const other = h.projects.ensure({
+            name: "Other",
+            path: "/srv/other",
+            machineId: "ssh-machine-1",
+            git: false,
+          }).record;
+          await h.schedules.updateSchedule({
+            id: remoteSched.id,
+            projectId: other.id,
+          });
+        }
+        const before = h.schedules.getView(remoteSched.id);
+        const first = h.schedules.ingestRemoteRun("ssh-machine-1", remoteRun);
+        const second = h.schedules.ingestRemoteRun("ssh-machine-1", remoteRun);
+        expect(first?.conversationId).toBeTruthy();
+        expect(second?.conversationId).toBe(first?.conversationId);
+        expect(h.inbox.list("open")).toHaveLength(1);
+        expect(h.inbox.list("open")[0]).toMatchObject({
+          kind: "schedule",
+          taskId: null,
+          conversationId: first?.conversationId,
+          detail: "Remote audit complete: no issues.",
+        });
+        const after = h.schedules.getView(remoteSched.id);
+        expect(after?.status).toBe("active");
+        expect(after?.nextRunAt).toBe(
+          scenario === "unchanged" ? remoteRun.nextRunAt : before?.nextRunAt,
+        );
+        const chatId = first?.conversationId;
+        if (!chatId) throw new Error("Missing run conversation");
+        const chat = h.engine.conversations.get(chatId);
+        expect(chat?.projectId).toBe(sshProject.id);
+        if (scenario !== "legacy") {
+          expect(chat?.archived).toBe(false);
+          expect(h.engine.timeline.window(chatId, 10).messages[0]?.text).toBe(
+            remoteSched.prompt,
+          );
+        } else {
+          expect(
+            h.engine.timeline.window(chatId, 10).messages[0]?.text,
+          ).toContain("unavailable");
+        }
+      } finally {
+        h.close();
+      }
+    },
+  );
 
   it("recovers interrupted local runs on startup and fast-forwards missed nextRunAt", () => {
     let clock = Date.parse("2026-06-01T08:00:00.000Z");
@@ -1626,4 +1694,111 @@ describe("host schedules", () => {
       h.close();
     }
   });
+});
+
+it.each(["installation", "session", "pause-resume"])(
+  "rechecks an automatic run paused during %s before sending",
+  async (phase) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const pauseDuring = async (step: string) => {
+      if ((phase === "pause-resume" ? "installation" : phase) !== step) return;
+      entered.resolve();
+      await release.promise;
+    };
+    const calls: string[] = [];
+    const runtime = runtimeOf("claude", () => {
+      calls.push("prompt");
+    });
+    const install = runtime.installation?.bind(runtime);
+    if (!install) throw new Error("Missing installation probe");
+    vi.spyOn(runtime, "installation").mockImplementation(async (...args) => {
+      await pauseDuring("installation");
+      return install(...args);
+    });
+    const open = runtime.session.bind(runtime);
+    vi.spyOn(runtime, "session").mockImplementation(async (...args) => {
+      calls.push("session");
+      const session = await open(...args);
+      const abort = session.abort.bind(session);
+      const dispose = session.dispose.bind(session);
+      vi.spyOn(session, "abort").mockImplementation(async () => {
+        calls.push("abort");
+        return abort();
+      });
+      vi.spyOn(session, "dispose").mockImplementation(async () => {
+        calls.push("dispose");
+        return dispose();
+      });
+      await pauseDuring("session");
+      return session;
+    });
+    let now = Date.parse("2026-06-01T09:00:00Z");
+    const h = createHarness({ clock: () => now, runtimeOf: () => runtime });
+    try {
+      const schedule = await h.schedules.createSchedule({
+        projectId: h.project.id,
+        cron: "* * * * *",
+        agentId: h.agent.id,
+        prompt: "Do not send after a pause",
+      });
+      now = schedule.nextRunAt!;
+      await h.schedules.tick(now);
+      await entered.promise;
+      await h.schedules.pauseSchedule(schedule.id);
+      if (phase === "pause-resume")
+        await h.schedules.resumeSchedule(schedule.id);
+      release.resolve();
+      await h.schedules.waitForIdle();
+      expect(calls).toEqual(
+        phase === "session" ? ["session", "abort", "dispose"] : [],
+      );
+      expect(h.schedules.listRuns(schedule.id)).toEqual([]);
+      expect(h.inbox.list("open")).toEqual([]);
+    } finally {
+      release.resolve();
+      await h.schedules.waitForIdle();
+      h.close();
+    }
+  },
+);
+
+it("merges only supplied schedule fields after resolving an executor", async () => {
+  const h = createHarness({ clock: () => Date.parse("2026-06-01T09:00:00Z") });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  try {
+    const { id } = await h.schedules.createSchedule({
+      projectId: h.project.id,
+      agentId: h.agent.id,
+      cron: "0 9 * * *",
+      prompt: "Initial prompt",
+    });
+    h.bindings.resolve = async () => {
+      entered.resolve();
+      await release.promise;
+      return h.agent;
+    };
+    const pending = h.schedules.updateSchedule({
+      id,
+      agentId: null,
+      runtimeId: "claude",
+    });
+    await entered.promise;
+    const edited = await h.schedules.updateSchedule({
+      id,
+      prompt: "Changed",
+      cron: "0 12 * * *",
+    });
+    release.resolve();
+    await pending;
+    expect(h.schedules.getView(id)).toMatchObject({
+      prompt: "Changed",
+      cron: "0 12 * * *",
+      nextRunAt: edited.nextRunAt,
+    });
+  } finally {
+    release.resolve();
+    h.close();
+  }
 });

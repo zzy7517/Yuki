@@ -66,6 +66,7 @@ import type { Attachments } from "../attachments";
 import type { MachineRecord } from "../machines";
 import type { Store } from "../store";
 import { settlesWithin, type Engine } from "../conversations/engine";
+import { withdrawsSteers } from "../conversations/execution";
 import { Unavailable, type Sessions } from "../sessions";
 import {
   INTERRUPTED_TURN_CONTINUATION_EVENT,
@@ -80,6 +81,7 @@ import type { MachineOf } from "../machine-work";
 import { workable } from "./status";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 import type { TaskBoard, TaskRuns } from "./board";
+import type { TaskGraph } from "./graph";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { type Worktree, WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
@@ -233,7 +235,7 @@ interface TaskRunnerDeps extends ReportDelivery {
  *   its lane has ended; until then it says which it waits for. `pump` looks at the queue and is
  *   called by everything that can change the answer.
  * - **A run that starts the work waits for the task's dependencies** (its first run, a rerun:
- *   `waitsForDeps`). A comment's wake and a reviewer's answer do not.
+ *   `waitsForDeps`). Only a real continuation or a reviewer's answer can skip that wait.
  * - **A task report uses `finish_task`.** The executor calls it to say what it did: the task moves to
  *   review (or `blocked`) and its summary is kept on the task timeline. An ordinary reply ends
  *   just the run. Failure and interruption also leave the task status unchanged.
@@ -736,14 +738,14 @@ export class TaskRunner implements TaskRuns {
     this.#deps.cleanup.schedule("linked");
   }
 
-  withdraw(taskId: string, which: "start" | "executor" = "start"): void {
+  withdraw(taskId: string, reason: "dependency" | "plan"): void {
     for (const run of this.#deps.runs.openOf(taskId))
       if (
         run.status === "queued" &&
         run.agentId === null &&
-        (which === "executor" || run.waitsForDeps)
+        (reason === "plan" || run.waitsForDeps)
       )
-        this.#stop(run);
+        this.#endWaiting(run, reason === "dependency" ? "keep" : "discard");
   }
 
   active(taskId: string): boolean {
@@ -795,7 +797,7 @@ export class TaskRunner implements TaskRuns {
       if (live && !live.stopped) {
         if (await live.trySteer(input)) return;
         if ("id" in input) this.#deps.engine.markNotJoined(input.id);
-        if (live.stopped && live.stopped !== "closing") return;
+        if (withdrawsSteers(live.stopped)) return;
       } else if ("id" in input) {
         this.#deps.engine.markNotJoined(input.id);
       }
@@ -829,37 +831,48 @@ export class TaskRunner implements TaskRuns {
       );
   }
 
-  /**
-   * Ask for a run of each task whose comments found nobody to read them. Part of `pump` because
-   * that is where the answer to "should something run?" is worked out, and because there are
-   * moments other than a comment that change it: a run ending.
-   */
-  #wakeWaiting(): void {
+  /** Only input continuing a real session can bypass first-start dependencies.
+   * A temporarily blocked lane stays in conversation_input until the board can resume it. */
+  #pendingStart(
+    lane: Lane & { fresh: number },
+    graph: TaskGraph,
+  ): "hold" | "discard" | { continuation: RunRecord | undefined } {
+    if (this.#openIn(lane).length > 0) return "hold";
+    const task = this.#deps.tasks.get(lane.taskId);
+    if (task === undefined || task.archivedAt !== null) return "discard";
+    const { agentId } = lane;
+    const continuation = lane.fresh
+      ? undefined
+      : this.#deps.runs.lastSessionOf(task.id, agentId);
+    // Reviewers may answer regardless of task status.
+    if (agentId !== null) return { continuation };
+    if (graph.derivesStatus(task.id)) return "discard";
+    if (task.status === "later") return "hold";
+    if (!workable(task.status)) return "discard";
+    if (this.#deps.waitingForQuestion?.(task.id)) return "hold";
+    // Several blocks can lift in one pass. Leave each restart to the board until
+    // its own status has changed; a manually blocked task can have a broken gate too.
+    if (this.#deps.board.blockedByDependency(task)) return "hold";
+    if (
+      !continuation &&
+      task.status === "blocked" &&
+      graph.gate(task.id).state === "broken"
+    )
+      return "hold";
+    return { continuation };
+  }
+
+  #wakeWaiting(graph: TaskGraph): void {
     for (const lane of this.#inputs.lanes()) {
-      // A run of the lane is in the queue or going: it will read what is waiting.
-      if (this.#openIn(lane).length > 0) continue;
-      const task = this.#deps.tasks.get(lane.taskId);
-      // A reviewer answers whatever the task's status; the executor works only a workable one.
-      if (
-        task === undefined ||
-        task.archivedAt !== null ||
-        (lane.agentId === null && !workable(task.status))
-      ) {
+      const start = this.#pendingStart(lane, graph);
+      if (start === "hold") continue;
+      if (start === "discard") {
         this.#inputs.clear(lane);
         continue;
       }
-      // Do not start a new executor run while the task is waiting on a durable `ask_user` answer.
-      if (
-        lane.agentId === null &&
-        this.#deps.waitingForQuestion?.(lane.taskId) === true
-      )
-        continue;
       try {
         // Keep the input until the runtime starts the turn, even across restarts.
-        this.#queue(lane.taskId, {
-          continues: !lane.fresh,
-          agentId: lane.agentId,
-        });
+        this.#queue(lane.taskId, { ...start, agentId: lane.agentId });
       } catch (error) {
         this.#inputs.clear(lane);
         this.#deps.warn(
@@ -1213,7 +1226,7 @@ export class TaskRunner implements TaskRuns {
   #queue(
     taskId: string,
     options: {
-      continues?: boolean;
+      continuation?: RunRecord | undefined;
       agentId?: string | null;
       retry?: MessageView[];
     } = {},
@@ -1244,9 +1257,8 @@ export class TaskRunner implements TaskRuns {
       throw new Error("this task's project is gone, so it has nowhere to run");
     const followUp = options.retry?.some((input) => input.seq > 1);
     const continued =
-      options.continues === true || followUp
-        ? runs.lastSessionOf(task.id, agentId)
-        : undefined;
+      options.continuation ??
+      (followUp ? runs.lastSessionOf(task.id, agentId) : undefined);
     // Where it works: its agent's machine (every agent of this host's is on one), else the
     // task's or project's machine.
     const laneAgentId = agentId ?? executorOf(task);
@@ -1258,14 +1270,13 @@ export class TaskRunner implements TaskRuns {
       project.machineId ??
       this.#deps.machine().id;
     // The executor's run that starts the work (a first run, a rerun) waits for the task's
-    // dependencies; one woken by a comment carries on work that started, and a reviewer
-    // only answers.
+    // dependencies. A comment can arrive before the first session ever opened.
     const run = runs.create(
       task.id,
       machineId,
       continued?.id ?? null,
       agentId,
-      agentId === null && options.continues !== true,
+      agentId === null && options.continuation === undefined,
     );
     // The first message is already in the task brief. A failed follow-up
     // reuses its session and the original attachment references.
@@ -1310,15 +1321,15 @@ export class TaskRunner implements TaskRuns {
    */
   #pass(): void {
     // A comment is such a moment: it is a request for the executor to look at the task again.
-    this.#wakeWaiting();
     const { runs, board } = this.#deps;
     const graph = board.graph();
+    this.#wakeWaiting(graph);
     for (const run of runs.queued()) {
       if (run.role === "bug_review") this.#watchReview(run);
       if (run.agentId === null && graph.derivesStatus(run.taskId)) {
         // An executor queued before a task became a plan should have been withdrawn
         // (its `subtask` entries say why).
-        this.withdraw(run.taskId, "executor");
+        this.withdraw(run.taskId, "plan");
         continue;
       }
       const gate = run.waitsForDeps ? graph.gate(run.taskId) : undefined;
@@ -1402,47 +1413,43 @@ export class TaskRunner implements TaskRuns {
     return this.#deps.ssh?.machineOf(machineId);
   }
 
-  /**
-   * Stop a run, saying why. A run withdrawn by the board has no words of its own (`why` absent):
-   * the board's entry next to it says why, in the reader's language.
-   */
-  #stop(run: RunRecord, why?: string): void {
+  /** A dependency pause ends a run without cancelling the messages waiting for it. */
+  #endWaiting(run: RunRecord, inputs: "keep" | "discard", why?: string): void {
     const lane = laneOf(run);
     const throughSeq = this.#inputs.maxSeq(lane);
+    const ended = this.#deps.runs.finish(run.id, "interrupted", why ?? null);
+    // Record before clearing so TaskChats can still read the stopped input ids.
+    if (ended)
+      this.#deps.board.runEvent(run.taskId, {
+        kind: "run_interrupted",
+        runId: run.id,
+        body: why,
+        data: { throughSeq },
+        ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
+      });
+    if (inputs === "discard") this.#inputs.clear(lane, false, throughSeq);
+    if (ended) this.pump();
+  }
+
+  #stop(run: RunRecord, why: string): void {
     const live = this.#live.get(run.id);
     if (live === undefined) {
       if (run.role === "bug_review") {
         this.#unwatch(run.id);
         this.#away.delete(run.id);
-        if (this.#deps.runs.finish(run.id, "interrupted", why ?? null)) {
+        if (this.#deps.runs.finish(run.id, "interrupted", why)) {
           if (!this.#deps.reviews.guarded(run.taskId))
-            this.#resolveReview(run.taskId, why ?? "Review interrupted.");
+            this.#resolveReview(run.taskId, why);
           this.#deps.board.runEvent(run.taskId);
           this.#recoverGuards();
           this.pump();
         }
         return;
       }
-      // It never started: it never will. Finish and record the run event before
-      // clearing queued inputs so `TaskChats.runEvent` can preserve `inputIds`.
-      if (
-        this.#deps.runs.finish(run.id, "interrupted", why ?? null) !== undefined
-      ) {
-        this.#deps.board.runEvent(run.taskId, {
-          kind: "run_interrupted",
-          runId: run.id,
-          body: why,
-          data: { throughSeq },
-          ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
-        });
-        this.#inputs.clear(lane, false, throughSeq);
-        this.pump();
-      } else {
-        this.#inputs.clear(lane, false, throughSeq);
-      }
+      this.#endWaiting(run, "discard", why);
       return;
     }
-    live.stop("interrupt", why, throughSeq);
+    live.stop("interrupt", why, this.#inputs.maxSeq(laneOf(run)));
   }
 
   /**
@@ -2007,13 +2014,7 @@ export class TaskRunner implements TaskRuns {
         started: () => {
           const cwd = where[0]!.cwd;
           runs.running(run.id);
-          if (
-            !reviewing &&
-            task.status !== "in_progress" &&
-            task.status !== "later" &&
-            !board.isPlan(task.id)
-          )
-            board.update(task.id, { status: "in_progress" }, SYSTEM);
+          if (!reviewing) board.executorStarted(task.id);
           board.runEvent(task.id, {
             kind: "run_started",
             runId: run.id,

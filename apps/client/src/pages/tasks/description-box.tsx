@@ -155,7 +155,7 @@ export function createDescription(options: {
   const limits = limit(DESCRIPTION_MAX);
   const count = signal(0);
   const members = useAgents(options.agents);
-  const takesFiles = () => host.can("tasks.attach");
+  const takesFiles = () => host.can("tasks.attach") && host.can("tasks.update");
   const remembered = signal<AttachmentView[]>([...(options.attachments ?? [])]);
   const queue = createUploadQueue({
     onDone(id, attachment) {

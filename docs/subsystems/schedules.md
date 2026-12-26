@@ -16,6 +16,12 @@
 - 远端独立调度：`apps/remote/src/daemon/schedules.ts`（`createRemoteSchedules`）、`apps/remote/src/protocol.ts`（`schedules.sync` / `upsert` / `delete` / `runNow` / `pullRuns`）与 `apps/remote/src/daemon/daemon.ts`（1 秒 `sweep` 驱动、`hasActiveWork()` 保活、`hasInFlightRuns()` 保护 `daemon.stop({ ifIdle: true })`）。
 - 客户端界面：`apps/client/src/pages/schedules/schedules.tsx`、`apps/client/src/pages/schedules/schedule-form.tsx`，由 `useFeatures().schedules` 按 `hello.ops` 门控；智能体创建的定时任务以中性来源徽标展示创建者；点击收件箱或运行记录中的条目直接打开对应独立会话。
 
+## 启动、编辑与迟到的回执
+
+[共享执行器](../../packages/runtimes/src/scheduled-prompt.ts)在探测安装状态前后以及创建会话后检查计划是否仍存在、目标是否一致、自动触发是否仍获准执行。暂停会撤销正在准备的自动运行，立即恢复也只允许后续触发。被撤销的占位不计次，也不生成历史和通知。手动触发可在暂停期间运行。执行者解析返回后，主机从最新计划合并未提交的字段。解析依赖的目标或执行者已经改变时返回 `version_conflict`。
+
+SSH 运行占位保存 `RemoteScheduleRun.definition`，包括当时的提示词、归档设置、项目、目录、执行者及调度参数。主机按执行时的归属生成会话，按当前计划决定是否完成。当前目录已经无法核实时保留运行记录。手动回执不推进触发时间。旧守护进程没有快照，无法确认原文时标注不可用。
+
 ## 主要运行路径
 
 1. 用户在客户端「定时任务」页新建或编辑任务（`schedules.create` / `schedules.update`），或由对话智能体经 `yuki` MCP 工具（`manage_schedule` 的 `create` / `update` / `pause` / `resume` / `delete`）直接调用 `HostSchedules` 同一套领域方法；主机校验 5 字段 Cron、IANA 时区、活跃项目与同机执行者，计算下次 UTC 触发时间并落盘 SQLite，实时推送到客户端「定时任务」页。

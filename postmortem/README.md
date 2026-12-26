@@ -61,3 +61,13 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 007  | 2026-12-26 | [完整 Chrome 无法读取沙盒子进程的验收结果](007-artifact-preview-frame-process.md)                             | #383          |
 | 008  | 2026-12-26 | [历史页面仍可改写新版产物的键值数据](008-artifact-stale-page-kv.md)                                           | #383          |
 | 009  | 2026-12-26 | [运行过早期产物版本的主机升级时重复添加数据库列](009-artifact-preview-migration-repeated.md)                  | #383          |
+| 010  | 2026-12-26 | [上游取消后，下游丢掉已收的指令或跳过依赖开工](010-cancelled-dependency-lost-input.md)                        | #384          |
+| 011  | 2026-12-26 | [停止后旧插话再开一轮，启动期间选的「晚点再看」被覆盖](011-late-task-callbacks.md)                            | #384          |
+| 012  | 2026-12-26 | [编辑历史消息会清掉未发送的草稿和附件](012-history-edit-lost-draft.md)                                        | #384          |
+| 013  | 2026-12-26 | [草稿读取或迁移失败时会丢失草稿和待发消息](013-draft-storage-read-failure.md)                                 | #384          |
+| 014  | 2026-12-26 | [工作区切换分支后仍显示上一分支的 PR 链接](014-stale-branch-pr-badge.md)                                      | #384          |
+| 015  | 2026-12-26 | [编辑重跑后历史日志漏掉新问答](015-memory-rewind-missed-revisions.md)                                         | #384          |
+| 016  | 2026-12-26 | [发布新版本时已确认的产物改名被撤销](016-artifact-rename-lost-on-publish.md)                                  | #384          |
+| 017  | 2026-12-26 | [定时任务暂停后仍向执行者发送提示词](017-paused-schedule-still-started.md)                                    | #384          |
+| 018  | 2026-12-26 | [旧回执关闭了已经修改的计划，并把新提示词写入旧会话](018-stale-schedule-overwrote-edits.md)                   | #384          |
+| 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                    | #384          |

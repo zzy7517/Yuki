@@ -134,50 +134,54 @@ export function productMemory({
     dataDir,
     hostDb: store.db,
     warn,
-    resolvers: {
-      conversationScope: (row) => {
-        if (row.deletedAt !== null) return undefined;
-        const policy = describeConversation(
-          {
-            id: row.id,
-            scope:
-              row.scope === "task" ||
-              row.scope === "project" ||
-              row.scope === "free"
-                ? row.scope
-                : undefined,
-            taskId: row.taskId,
-            workspaceTaskId: row.workspaceTaskId,
-            main: row.main === 1,
-            archived: row.archived === 1,
-          },
-          {
-            kind: row.projectKind === "agent_home" ? "agent_home" : "project",
-            archived: row.projectArchived === 1,
-          },
-          { globalLeaderId: globalLeader()?.conversationId },
-        );
-        switch (policy.memoryMode) {
-          case "global_leader":
-            return PERSONAL;
-          case "task_worker":
-          case "project_legacy_main":
-          case "project_chat":
-            return projectScope(row.projectId);
-          case "none":
+    resolvers: () => {
+      // The leader can change between reads. Resolve it once for this synchronous pass.
+      const globalLeaderId = globalLeader()?.conversationId;
+      return {
+        conversationScope: (row) => {
+          if (row.deletedAt !== null) return undefined;
+          const policy = describeConversation(
+            {
+              id: row.id,
+              scope:
+                row.scope === "task" ||
+                row.scope === "project" ||
+                row.scope === "free"
+                  ? row.scope
+                  : undefined,
+              taskId: row.taskId,
+              workspaceTaskId: row.workspaceTaskId,
+              main: row.main === 1,
+              archived: row.archived === 1,
+            },
+            {
+              kind: row.projectKind === "agent_home" ? "agent_home" : "project",
+              archived: row.projectArchived === 1,
+            },
+            { globalLeaderId },
+          );
+          switch (policy.memoryMode) {
+            case "global_leader":
+              return PERSONAL;
+            case "task_worker":
+            case "project_legacy_main":
+            case "project_chat":
+              return projectScope(row.projectId);
+            case "none":
+              return undefined;
+          }
+        },
+        taskScope: (row) => {
+          if (
+            row.archived === 1 ||
+            row.projectArchived === 1 ||
+            row.projectKind !== "project"
+          ) {
             return undefined;
-        }
-      },
-      taskScope: (row) => {
-        if (
-          row.archived === 1 ||
-          row.projectArchived === 1 ||
-          row.projectKind !== "project"
-        ) {
-          return undefined;
-        }
-        return projectScope(row.projectId);
-      },
+          }
+          return projectScope(row.projectId);
+        },
+      };
     },
   });
   plugins.register(memoryLog);
@@ -846,9 +850,9 @@ export function productMemory({
         if (longTermPage < 1 || !Number.isSafeInteger(longTermPage)) {
           throw new Refusal("invalid_page", "Choose a valid memory page.");
         }
-        const entries = memoryLog.listCache([scope], includeInactive);
-        const sessions = memoryLog.listSessions([scope], {
-          limit: sessionLimit,
+        const { entries, sessions } = memoryLog.readScope(scope, {
+          includeInactive,
+          sessionLimit,
         });
         let longTerm:
           | {

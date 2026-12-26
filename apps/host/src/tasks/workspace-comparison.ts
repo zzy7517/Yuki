@@ -1,23 +1,22 @@
 import {
   formatComparisonSnapshot,
-  type WorkspaceChangeView,
   type WorkspaceComparison,
 } from "@yuki/client-contracts";
 import {
+  CHANGES_MAX,
   isValidBranchRef,
   parseAheadBehind,
+  parseRawAndNumstat,
+  parseRawEntries,
+  parseRemoteRefs,
+  readDiffOutput,
+  rowsOf,
   selectAutomaticComparisonTarget,
 } from "@yuki/reposcan/workspace-ops";
 import { sanitizeSecretText } from "../redact";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
-import {
-  CHANGES_MAX,
-  gitFailed,
-  readDiff,
-  rowsOf,
-  type Checkout,
-} from "./workspace-git";
+import { gitFailed, type Checkout } from "./workspace-git";
 
 export { isValidBranchRef };
 
@@ -62,21 +61,13 @@ function saidOf(error: unknown): string {
 }
 
 export async function remoteRefs(where: Checkout) {
-  const refs = new Map<string, string>();
-  const defaults = new Map<string, string>();
   const out = await git(
     where,
     "for-each-ref",
     "--format=%(refname)%09%(objectname)%09%(symref)",
     prefix,
   );
-  for (const row of rowsOf(out)) {
-    const [ref, oid, link] = row.split("\t");
-    const name = ref!.slice(prefix.length);
-    if (link) defaults.set(name, link.slice(prefix.length));
-    else if (oid && !name.endsWith("/HEAD")) refs.set(name, oid);
-  }
-  return { refs, defaults };
+  return parseRemoteRefs(out);
 }
 
 // Network access only on a deliberate refresh. Never honor configured fetch
@@ -123,83 +114,17 @@ async function fetchRemote(where: Repository, target: string | null) {
 // tabs, newlines and both names of a rename out of the metadata.
 async function changesBetween(where: Checkout, base: string, head: string) {
   if (base === head) return [];
-  const out = (
-    await git(where, ...diffArgs, "--raw", "--numstat", "-z", base, head, "--")
-  ).split("\0");
-  let i = 0;
-  const changes: WorkspaceChangeView[] = [];
-  while (out[i]?.startsWith(":")) {
-    const code = out[i++]!.split(" ").at(-1)![0];
-    const from = code === "R" ? out[i++]! : null;
-    const path = out[i++]!;
-    changes.push({
-      path,
-      from,
-      staged: false,
-      plus: 0,
-      minus: 0,
-      change:
-        code === "R"
-          ? "renamed"
-          : code === "A"
-            ? "added"
-            : code === "D"
-              ? "deleted"
-              : "modified",
-    });
-  }
-  for (const change of changes) {
-    const [plus, minus] = out[i++]!.split("\t");
-    if (change.from !== null) i += 2;
-    change.plus = plus === "-" ? -1 : Number(plus);
-    change.minus = minus === "-" ? -1 : Number(minus);
-  }
-  return changes;
-}
-
-async function rawEntriesBetween(
-  where: Checkout,
-  base: string,
-  head: string,
-  paths?: readonly string[],
-) {
-  if (base === head) return [];
-  const out = (
-    await git(
-      where,
-      ...diffArgs,
-      "--raw",
-      "-z",
-      base,
-      head,
-      "--",
-      ...(paths ?? []),
-    )
-  ).split("\0");
-  let i = 0;
-  const entries: {
-    path: string;
-    from: string | null;
-    change: WorkspaceChangeView["change"];
-  }[] = [];
-  while (out[i]?.startsWith(":")) {
-    const code = out[i++]!.split(" ").at(-1)![0];
-    const from = code === "R" ? out[i++]! : null;
-    const path = out[i++]!;
-    entries.push({
-      path,
-      from,
-      change:
-        code === "R"
-          ? "renamed"
-          : code === "A"
-            ? "added"
-            : code === "D"
-              ? "deleted"
-              : "modified",
-    });
-  }
-  return entries;
+  const out = await git(
+    where,
+    ...diffArgs,
+    "--raw",
+    "--numstat",
+    "-z",
+    base,
+    head,
+    "--",
+  );
+  return parseRawAndNumstat(out);
 }
 
 /** Fetch remote tracking refs ahead of reading status so working and committed views stay consistent. */
@@ -413,13 +338,18 @@ export async function committedDiff(
     if (!range || range.snapshot !== snapshot)
       throw new Refusal("stale_comparison", "Refresh the comparison");
     const { base, head } = range;
-    const entries = await rawEntriesBetween(
+    if (base === head) throw gone();
+    const raw = await git(
       where,
+      ...diffArgs,
+      "--raw",
+      "-z",
       base,
       head,
-      from ? [from, path] : undefined,
+      "--",
+      ...(from ? [from, path] : []),
     );
-    const entry = entries.find((one) => one.path === path);
+    const entry = parseRawEntries(raw).get(path);
     if (!entry) throw gone();
     const out = await git(
       where,
@@ -432,7 +362,7 @@ export async function committedDiff(
       ...(entry.from ? [entry.from] : []),
       path,
     );
-    const diff = readDiff(path, out);
+    const diff = readDiffOutput(path, out);
     if (!diff) throw gone();
     return { ...diff, change: entry.change, from: entry.from };
   } catch (error) {

@@ -36,6 +36,49 @@ async function withBusyChat(
     await w.stop();
   }
 }
+it("does not requeue a steer rejected while stop-all is withdrawing a held turn", async () => {
+  await withBusyChat(async (w, conversationId, inputs, release) => {
+    const { engine, sessions } = w.host.product;
+    const queued = await w.send({
+      conversationId,
+      text: "held",
+      mode: "queue",
+    });
+    const steering = Promise.withResolvers<void>();
+    const accepted = Promise.withResolvers<boolean>();
+    const steer = vi.spyOn(sessions, "steer").mockImplementationOnce(() => {
+      steering.resolve();
+      return accepted.promise;
+    });
+    const original = sessions.withdrawHold.bind(sessions);
+    const withdraw = vi.spyOn(sessions, "withdrawHold");
+    try {
+      const pending = engine.send({ conversationId, text: "old steer" });
+      await steering.promise;
+      withdraw.mockImplementationOnce(async (...args) => {
+        accepted.resolve(false);
+        await pending;
+        return original(...args);
+      });
+      await engine.stop(conversationId);
+      expect(withdraw).toHaveBeenCalledOnce();
+      expect(engine.timeline.get(replyId(queued))?.status).toBe("stopped");
+      const sent = await pending;
+      expect(sent.message.data.woke).toEqual([]);
+      expect(sent.replies).toEqual([]);
+      release();
+      const next = await w.send({ conversationId, text: "new instruction" });
+      await w.settled(conversationId, replyId(next), "done");
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]).toContain("new instruction");
+    } finally {
+      accepted.resolve(false);
+      steer.mockRestore();
+      withdraw.mockRestore();
+    }
+  });
+});
+
 it("unsuccessful recall preserves delivery of the earlier queued message", async () => {
   await withBusyChat(async (w, conversationId, inputs, release) => {
     const a = await w.send({ conversationId, text: "alpha", mode: "queue" });

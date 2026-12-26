@@ -20,7 +20,7 @@ import {
 import { Button } from "../ui/button";
 import { Selectable } from "../ui/selectable";
 import { motion } from "./motion";
-import { Icon, Label } from "./text";
+import { Icon, Label } from "../ui/text";
 import { Fonts, monoFontFamily, row } from "./theme";
 import { control, icon, space } from "./tokens";
 import { Empty, emptyWidth } from "../ui/empty";

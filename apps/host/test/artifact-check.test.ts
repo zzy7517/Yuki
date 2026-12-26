@@ -246,6 +246,22 @@ it("uses template grants only on creation and preserves explicitly revoked capab
   expect(artifacts.get(artifact_id)?.currentVersion).toBe(5);
 });
 
+it("keeps a concurrent rename while loading a replacement template unless a new title was requested", async () => {
+  const { write, id, artifacts } = fixture();
+  await write({ type: "docs", title: "Original" });
+  const artifact_id = id();
+  const updating = write({ artifact_id, type: "slides" });
+  // The tool has read the current metadata and is awaiting the template file.
+  artifacts.updateMeta(artifact_id, { title: "Renamed" });
+  await updating;
+  expect(artifacts.get(artifact_id)).toMatchObject({
+    title: "Renamed",
+    currentVersion: 2,
+  });
+  await write({ artifact_id, type: "docs", title: "Requested" });
+  expect(artifacts.get(artifact_id)?.title).toBe("Requested");
+});
+
 it("creates a template and manages assets independently of versions", async () => {
   const { write, id, call, artifacts } = fixture();
   expect(text(await write({ type: "docs", title: "Brief" }))).toContain(

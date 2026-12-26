@@ -19,8 +19,8 @@
  *   a request is not changed or deleted under it.
  * - What goes wrong after a reply was accepted and before its turn could begin ends that reply:
  *   one left waiting would hold the agent in every chat of the project.
- * - A message that could not join the turn it was sent into takes nothing in its chat when
- *   another chat of the project took the agent while the join was tried.
+ * - A rejected steer starts a fresh reply in its own chat after a natural end, even while
+ *   another chat is active. Stopping the original reply withdraws the steer instead.
  *
  * The model is a script; what it is told and what its tools answer are read from the host.
  */
@@ -33,7 +33,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { until } from "./client";
 import { toolsOf } from "./tools";
@@ -53,7 +53,7 @@ interface Said {
  *
  * - `ASK <agent> <consult|delegate> [<project>] : <text>` asks another agent.
  * - `list …` and `draft …` ask `list_tasks` and make a `draft_task`.
- * - `HOLD` waits to be stopped; `EXIT` ends by the process going away, as a crash does.
+ * - `HOLD` waits for release or stop. `EXIT` ends by the process going away, as a crash does.
  * - anything else is answered with `ok: <that line>`.
  *
  * A turn woken for a request of another agent answers `ANSWERED <token>` for the request's
@@ -71,12 +71,14 @@ function brain() {
   const hooks: {
     title?: (() => void) | undefined;
     exit?: (() => void) | undefined;
+    finishHold?: () => void;
   } = {};
   const chain: { agent?: string; project?: string } = {};
   const hold = (said: ScriptedTurn) =>
-    new Promise<void>((resolve) =>
-      said.signal.addEventListener("abort", () => resolve()),
-    );
+    new Promise<void>((resolve) => {
+      hooks.finishHold = resolve;
+      said.signal.addEventListener("abort", () => resolve());
+    });
   const call = async (
     said: ScriptedTurn,
     name: string,
@@ -1016,25 +1018,27 @@ describe("a message that could not join the turn it was sent into", () => {
     const engine = world.host.product.engine;
     const working = await world.send({ conversationId: main, text: "HOLD" });
     await world.settled(main, working.replies[0]!.id, "working");
+    await until(() => !!model.hooks.finishHold, "the first turn to be held");
 
-    // While the join is tried, the turn under way ends and another chat starts its own turn:
-    // independent project chats do not block each other, so `main` starts its own reply.
-    const steer = engine.trySteer.bind(engine);
-    engine.trySteer = (async () => {
-      await engine.stop(main, working.replies[0]!.id);
-      await engine.send({
-        conversationId: side.id,
-        text: "HOLD",
-        mentions: [ada.id],
+    // Finish normally while the join is pending. An explicit stop would withdraw the steer.
+    const steer = vi
+      .spyOn(engine, "trySteer")
+      .mockImplementationOnce(async () => {
+        model.hooks.finishHold!();
+        await world.settled(main, working.replies[0]!.id, "done");
+        const other = await engine.send({
+          conversationId: side.id,
+          text: "HOLD",
+          mentions: [ada.id],
+        });
+        await world.settled(side.id, other.replies[0]!.id, "working");
+        return false;
       });
-      return false;
-    }) as typeof engine.trySteer;
     const sent = await world.send({
       conversationId: main,
       text: "while you work",
     });
-    engine.trySteer = steer;
-
+    expect(steer).toHaveBeenCalledTimes(1);
     expect(sent.replies).toHaveLength(1);
     await world.settled(main, sent.replies[0]!.id, "done");
     expect(
@@ -1044,4 +1048,26 @@ describe("a message that could not join the turn it was sent into", () => {
     const next = await say(world, main, "hello again");
     expect(next.text).toBe("ok: hello again");
   }, 20000);
+
+  it("withdraws a rejected steer when the user stops its specific reply", async () => {
+    const model = brain();
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    const { main } = await stage(world);
+    const engine = world.host.product.engine;
+    const working = await world.send({ conversationId: main, text: "HOLD" });
+    const replyId = working.replies[0]!.id;
+    await world.settled(main, replyId, "working");
+    vi.spyOn(engine, "trySteer").mockImplementationOnce(async () => {
+      await engine.stop(main, replyId);
+      return false;
+    });
+
+    const sent = await world.send({
+      conversationId: main,
+      text: "while you work",
+    });
+    await world.settled(main, replyId, "stopped");
+    expect(sent.replies).toEqual([]);
+    expect(sent.message.data.woke).toEqual([]);
+  });
 });
