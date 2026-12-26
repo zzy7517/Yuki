@@ -1,19 +1,3 @@
-/*
- * A folder read as a skill's files: hashed, copied and moved.
- *
- * The library keeps one copy of a skill and every placement is a link to it, so a folder is
- * copied in twice only: when it is added (from the user's folder, or from a fetch of git), and
- * where a link cannot be made and a copy is placed instead. What a copy keeps is the skill's own
- * files: `.git` is left out, a link is read as what it points to (a file by its content, a
- * folder walked), and one that points at nothing is left out.
- *
- * A skill's `hash` is what says whether it was changed since it was added or last updated: a
- * sha256 over every file's path and content. Around a skill's own files a folder may hold what
- * no skill is (a `node_modules` someone installed inside it, Python's caches, a lock file), and
- * that is left out, so installing there is not an edit. The content is not read again for every
- * view of the library: a view asks each file's size and time first, and reads the files only
- * when one of those moved (`FolderHashes`).
- */
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import {
@@ -33,10 +17,12 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 
-/** What a skill's hash leaves out: what is around a skill's files, not in them. */
+// Imported skills keep their dependencies. Installing or rebuilding them must not mark a skill edited.
+const GIT_METADATA = ".git";
+const NODE_MODULES = "node_modules";
 const NOT_HASHED = new Set([
-  ".git",
-  "node_modules",
+  GIT_METADATA,
+  NODE_MODULES,
   ".venv",
   "venv",
   "__pycache__",
@@ -54,6 +40,10 @@ const NOT_HASHED = new Set([
 
 const hashed = (name: string): boolean =>
   !NOT_HASHED.has(name) && !name.endsWith(".pyc") && !name.endsWith(".pyo");
+
+// An explicit probe also searches visible directories such as venv.
+const probeDirectory = (name: string): boolean =>
+  !name.startsWith(".") && name !== NODE_MODULES;
 
 /** A file that counts, as its stat tells it. */
 interface Kept {
@@ -191,7 +181,7 @@ export async function copyFolder(
 ): Promise<void> {
   await mkdir(to, { recursive: true });
   for (const entry of await readdir(from, { withFileTypes: true })) {
-    if (entry.name === ".git") continue;
+    if (entry.name === GIT_METADATA) continue;
     const source = join(from, entry.name);
     const target = join(to, entry.name);
     const followed = await stat(source).catch(() => undefined);
@@ -264,11 +254,9 @@ export function skillFile(folder: string): string | undefined {
   return undefined;
 }
 
-/** How deep inside a folder the skills in it are looked for, to say where they are. */
 const SEARCH_DEPTH = 3;
-
-/** How many of those are named; the rest is counted, as a refusal is one sentence. */
-const SEARCH_SHOWN = 20;
+const SUGGESTION_LIMIT = 20;
+const PROBE_DESCENT_LIMIT = 200;
 
 /** The folders inside one that are skills, to say where they are. */
 export interface SkillsInside {
@@ -277,15 +265,16 @@ export interface SkillsInside {
   more: boolean;
 }
 
-/**
- * The folders inside `folder`, to a depth, that are skills (they hold a `SKILL.md`): their
- * paths from `folder`. For a refusal that says the folder is not a skill: what is pointed at is
- * often a repository of skills, or the folder above one.
- */
-export function skillsInside(folder: string): SkillsInside {
+/** Finish the current directory even after reaching the threshold. The probe has no paging,
+ * so a hard result cap would hide selectable siblings in large skill packs. */
+function nestedSkills(
+  folder: string,
+  include: (name: string) => boolean,
+  stopDescendingAt: number,
+): string[] {
   const found: string[] = [];
   const walk = (dir: string, under: string, depth: number): void => {
-    if (depth > SEARCH_DEPTH || found.length > SEARCH_SHOWN) return;
+    if (depth > SEARCH_DEPTH || found.length >= stopDescendingAt) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -293,7 +282,7 @@ export function skillsInside(folder: string): SkillsInside {
       return;
     }
     for (const entry of entries) {
-      if (!hashed(entry.name) || !entry.isDirectory()) continue;
+      if (!entry.isDirectory() || !include(entry.name)) continue;
       const path = join(dir, entry.name);
       const relative = under === "" ? entry.name : `${under}/${entry.name}`;
       if (skillFile(path) !== undefined) found.push(relative);
@@ -301,9 +290,19 @@ export function skillsInside(folder: string): SkillsInside {
     }
   };
   walk(folder, "", 1);
+  return found;
+}
+
+export function probeFolders(folder: string): string[] {
+  return nestedSkills(folder, probeDirectory, PROBE_DESCENT_LIMIT).sort();
+}
+
+/** When add fails, suggest folders covered by the content hash, including hidden ones. */
+export function skillsInside(folder: string): SkillsInside {
+  const found = nestedSkills(folder, hashed, SUGGESTION_LIMIT + 1);
   return {
-    folders: found.slice(0, SEARCH_SHOWN).sort(),
-    more: found.length > SEARCH_SHOWN,
+    folders: found.slice(0, SUGGESTION_LIMIT).sort(),
+    more: found.length > SUGGESTION_LIMIT,
   };
 }
 
