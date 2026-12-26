@@ -47,6 +47,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 
 - `postmortem/` 保存单次事故的精炼现场与根因（同提交落盘）。
 - [LESSONS.md](../LESSONS.md) 追踪同类问题在不同天的复发次数；同一类根因出现 3 次后，升进 [docs/code-standards.md](../docs/code-standards.md) 成为正式规范或自动化守卫。
+- 防复发按「类型与状态机约束 > 自动化测试与静态守卫 > 文档规则」顺序前移，前两层能兜住就不往规范文档加字。
 
 ## 索引
 
