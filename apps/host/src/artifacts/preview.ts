@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { Refusal } from "../wire";
 import type { Artifacts } from "./index";
-import { compileArtifactScript } from "./jsx";
+import { compileArtifactScript, usesCompanionScripts } from "./jsx";
 import { artifactLibrary } from "./libs";
 
 const libraryPath = /^(?:(?:artifacts|a)\/)?_libs\/([\w.-]+)$/;
@@ -46,7 +46,7 @@ export async function artifactResource(
   if (compiledScript.test(path)) {
     const source = resource.bytes.toString("utf8");
     const companions = new Map<string, string>();
-    if (/(?:from|import|require)\s*\(?\s*['"]\./.test(source)) {
+    if (usesCompanionScripts(source)) {
       for (const file of view.files ?? []) {
         if (file.path !== path && /\.(?:[cm]?[jt]sx?|json)$/i.test(file.path)) {
           const part = await artifacts.readPart(id, version, file.path);

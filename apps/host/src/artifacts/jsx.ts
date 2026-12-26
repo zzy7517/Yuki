@@ -41,6 +41,10 @@ function loaderFor(path: string): Loader {
   return "js";
 }
 
+export function usesCompanionScripts(source: string): boolean {
+  return /(?:from|import|require)\s*\(?\s*['"]\./u.test(source);
+}
+
 // esbuild's bundler may expand dynamic import globs outside its resolver plugins.
 // Transform only strings and resolve every module in the sandbox, from this version's map.
 const moduleLoader = `
@@ -184,21 +188,62 @@ export async function compileArtifactScript(
   }
 }
 
+const extras = [
+  ["d3.js", /["']d3["']|\bd3\./],
+  ["three-188.js", /["']three["']|\bTHREE\./],
+  ["chart.js", /["']chart\.js(?:\/auto)?["']|\bnew Chart\(/],
+  ["katex.js", /["']katex["']|\bkatex\./],
+  ["marked.js", /["']marked["']/],
+  ["mermaid.js", /["']mermaid["']/],
+  ["papaparse.js", /["']papaparse["']/],
+  ["recharts.js", /["']recharts["']/],
+  ["lodash.js", /["']lodash["']/],
+  ["pele.js", /["']pele["']/],
+] as const;
+
+export function componentLibraries(
+  source: string,
+  names = new Set<string>(),
+): Set<string> {
+  for (const [name, match] of extras) {
+    if (!names.has(name) && match.test(source)) {
+      names.add(name);
+    }
+  }
+  return names;
+}
+
+/** Only refresh a document if it is exactly the generated wrapper, including its previous libraries. */
+export function wrappedComponentPath(html: string): string | undefined {
+  const script = /<script src="([^"]+\.[jt]sx)"><\/script>/iu.exec(html)?.[1];
+  if (script === undefined) {
+    return undefined;
+  }
+  const previous = new Set<string>();
+  for (const [name] of extras) {
+    if (html.includes(`src="/artifacts/_libs/${name}"`)) {
+      previous.add(name);
+    }
+  }
+  try {
+    const path = decodeURIComponent(script);
+    return html === wrapArtifactComponent(path, previous) ? path : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The immutable JSX source stays a separate file. Only its escaped URL goes in the HTML. */
-export function wrapArtifactComponent(path: string, source = ""): string {
-  const script = path.split("/").map(encodeURIComponent).join("/");
-  const extras = [
-    ["d3.js", /["']d3["']|\bd3\./],
-    ["three-188.js", /["']three["']|\bTHREE\./],
-    ["chart.js", /["']chart\.js(?:\/auto)?["']|\bnew Chart\(/],
-    ["katex.js", /["']katex["']|\bkatex\./],
-    ["marked.js", /["']marked["']/],
-    ["mermaid.js", /["']mermaid["']/],
-    ["papaparse.js", /["']papaparse["']/],
-    ["recharts.js", /["']recharts["']/],
-    ["lodash.js", /["']lodash["']/],
-    ["pele.js", /["']pele["']/],
-  ] as const;
+export function wrapArtifactComponent(
+  path: string,
+  source: string | ReadonlySet<string> = "",
+): string {
+  const script = path
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+  const dependencies =
+    typeof source === "string" ? componentLibraries(source) : source;
   const names = [
     "tailwind.js",
     "react.js",
@@ -206,7 +251,11 @@ export function wrapArtifactComponent(path: string, source = ""): string {
     "lucide.js",
     "jsx.js",
   ];
-  for (const [name, match] of extras) if (match.test(source)) names.push(name);
+  for (const [name] of extras) {
+    if (dependencies.has(name)) {
+      names.push(name);
+    }
+  }
   const scripts = names
     .map((name) => `<script src="/artifacts/_libs/${name}"></script>`)
     .join("\n");

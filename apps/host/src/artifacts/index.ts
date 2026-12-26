@@ -63,7 +63,12 @@ import {
   handleAsset,
   readAssetBytes,
 } from "./assets";
-import { wrapArtifactComponent } from "./jsx";
+import {
+  componentLibraries,
+  usesCompanionScripts,
+  wrapArtifactComponent,
+  wrappedComponentPath,
+} from "./jsx";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -329,11 +334,15 @@ function fileBytes(
   );
 }
 
-function packageOf(
+async function packageOf(
   input: WriteArtifactInput,
   kind: ArtifactKind,
   title: string,
-  base?: ArtifactVersionView,
+  base?: ArtifactVersionView & {
+    read: (
+      file: Pick<ArtifactFile, "path" | "size" | "sha256">,
+    ) => Promise<Buffer>;
+  },
 ) {
   const changes = input.files ?? [];
   const declared = input.capabilities ?? base?.capabilities ?? [];
@@ -389,21 +398,6 @@ function packageOf(
     if (files.get(path)?.sha256 !== sha256) changed.set(path, data);
     files.set(path, { path, contentType, size: data.length, sha256 });
   }
-  const scriptEntry =
-    kind === "html" &&
-    /\.(?:[jt]sx|ts)$/i.test(filename) &&
-    bytes !== undefined;
-  if (scriptEntry && bytes !== undefined) {
-    validatePartPath(filename);
-    touched.add(filename);
-    setFile(filename, bytes, partMime(filename));
-    bytes = Buffer.from(
-      /\.ts$/i.test(filename)
-        ? `<!doctype html><meta charset="utf-8"><div id="app"></div><script src="${encodeURIComponent(filename)}"></script>`
-        : wrapArtifactComponent(filename, bytes.toString("utf8")),
-    );
-    filename = "index.html";
-  }
   for (const change of changes) {
     if (!change || typeof change !== "object")
       throw new Refusal("bad_args", "invalid file change");
@@ -434,16 +428,73 @@ function packageOf(
     if (data === undefined) files.delete(path);
     else setFile(path, data, type);
   }
+  const script = /\.[cm]?[jt]sx?$/iu;
+  const scriptEntry =
+    kind === "html" &&
+    /\.(?:[jt]sx|ts)$/iu.test(filename) &&
+    bytes !== undefined;
+  let component =
+    scriptEntry && /\.[jt]sx$/iu.test(filename) ? filename : undefined;
+  if (scriptEntry && bytes !== undefined) {
+    if (touched.has("index.html")) {
+      throw new Refusal("bad_args", "entry was supplied twice");
+    }
+    validatePartPath(filename);
+    setFile(filename, bytes, partMime(filename));
+    bytes =
+      component === undefined
+        ? Buffer.from(
+            `<!doctype html><meta charset="utf-8"><div id="app"></div><script src="${encodeURIComponent(filename)}"></script>`,
+          )
+        : undefined;
+    filename = "index.html";
+  } else if (
+    bytes === undefined &&
+    kind === "html" &&
+    filename === "index.html" &&
+    base?.filename === filename &&
+    base.files?.some((file) => /\.[jt]sx$/iu.test(file.path)) === true &&
+    changes.some(({ path }) => script.test(path))
+  ) {
+    const previous = await base.read({ ...base, path: filename });
+    component = wrappedComponentPath(previous.toString("utf8"));
+  }
+  const manifest = Array.from(files.values()).sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+  validateLayout(filename, manifest);
+  if (component !== undefined) {
+    const entry = files.get(component);
+    if (!entry) {
+      throw new Refusal("bad_args", "cannot delete the component entry");
+    }
+    const source = async (file: ArtifactFile): Promise<string> => {
+      const data = changed.get(file.path) ?? (await base?.read(file));
+      if (!data) {
+        throw new Refusal("bad_args", "missing component source");
+      }
+      return data.toString("utf8");
+    };
+    const main = await source(entry);
+    const libraries = componentLibraries(main);
+    if (usesCompanionScripts(main)) {
+      for (const file of manifest) {
+        if (file !== entry && script.test(file.path)) {
+          componentLibraries(await source(file), libraries);
+        }
+      }
+    }
+    const page = Buffer.from(wrapArtifactComponent(component, libraries));
+    if (base?.filename !== filename || base.sha256 !== digest(page)) {
+      bytes = page;
+    }
+  }
   if (bytes === undefined && (!base || filename !== base.filename)) {
     throw new Refusal(
       "bad_args",
       "a new artifact or filename requires entry content",
     );
   }
-  const manifest = Array.from(files.values()).sort((a, b) =>
-    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
-  );
-  validateLayout(filename, manifest);
   const size = bytes?.length ?? base?.size ?? 0;
   if (
     manifest.reduce((sum, file) => sum + file.size, size) > MAX_VERSION_BYTES
@@ -753,7 +804,22 @@ export class Artifacts {
       changed,
       capabilities,
       manifest,
-    } = packageOf(input, kind, title, base);
+    } = await packageOf(
+      input,
+      kind,
+      title,
+      base && {
+        ...base,
+        read: async (file): Promise<Buffer> => {
+          const { bytes } = await this.#checkedPart(
+            base.artifactId,
+            base.version,
+            file,
+          );
+          return bytes;
+        },
+      },
+    );
     const summary = (input.summary ?? "").trim();
 
     if (existing !== undefined) {
