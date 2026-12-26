@@ -81,7 +81,10 @@ export const text = (which: 0 | 1 | 2, same: boolean) => {
   );
 };
 
-const record = () => children.allPersisted()[0];
+const record = (): ReturnType<NativeChildren["persisted"]> => {
+  const first = children.view()[0];
+  return first === undefined ? undefined : children.persisted(first.id);
+};
 
 /** The serialized steps payload, in bytes. Everything here is ASCII, so characters are bytes. */
 const payloadBytes = (steps: unknown): number => JSON.stringify(steps).length;

@@ -57,6 +57,7 @@ function utf8Bytes(value: unknown): number {
 }
 
 export class NativeChildSteps {
+  readonly #limits: NativeChildStepLimits;
   readonly #rawToolInputs = new Map<string, string>();
   #approxBytes: number;
   readonly steps: NativeChildStep[];
@@ -65,12 +66,13 @@ export class NativeChildSteps {
   rounds: number;
 
   constructor(
-    private readonly limits: NativeChildStepLimits,
+    limits: NativeChildStepLimits,
     snapshot?: Pick<NativeChildSteps, "seq" | "rounds"> & {
       readonly steps: readonly NativeChildStep[];
       readonly truncationReasons: readonly NativeChildTruncationReason[];
     },
   ) {
+    this.#limits = limits;
     this.steps = snapshot?.steps.map((step) => ({ ...step })) ?? [];
     this.rounds = snapshot?.rounds ?? 1;
     this.seq = snapshot?.seq ?? 1;
@@ -89,13 +91,33 @@ export class NativeChildSteps {
     return true;
   }
 
+  #maxFittingLength(
+    maxLength: number,
+    fits: (length: number) => boolean,
+  ): number {
+    if (maxLength < 0 || !fits(0)) {
+      return -1;
+    }
+    let lo = 0;
+    let hi = maxLength;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi + 1) / 2);
+      if (fits(mid)) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
+
   #tryPushStep(step: NativeChildStep): boolean {
-    if (this.steps.length >= this.limits.maxSteps) {
+    if (this.steps.length >= this.#limits.maxSteps) {
       this.truncate("step_limit");
       return false;
     }
-    const cost = utf8Bytes(step) + 1;
-    if (this.#approxBytes + cost > this.limits.maxTotalBytes) {
+    const cost = utf8Bytes(step) + (this.steps.length === 0 ? 0 : 1);
+    if (this.#approxBytes + cost > this.#limits.maxTotalBytes) {
       this.truncate("size_limit");
       return false;
     }
@@ -130,90 +152,121 @@ export class NativeChildSteps {
   }
 
   appendText(text: string, at: number, mergeWithLast: boolean): void {
+    if (text.length === 0) {
+      return;
+    }
     const last = mergeWithLast ? this.lastText() : undefined;
     if (last !== undefined) {
       const beforeBytes = utf8Bytes(last);
+      const baseBytes = Math.max(0, this.#approxBytes - beforeBytes);
+      const nextSeq = this.seq + 1;
       const remainingChars = Math.max(
         0,
-        this.limits.maxStepTextChars - last.text.length,
+        this.#limits.maxStepTextChars - last.text.length,
       );
-      const remainingBytes = Math.max(
-        0,
-        this.limits.maxTotalBytes - this.#approxBytes,
-      );
-      if (remainingChars === 0 || remainingBytes <= 4) {
-        const hitBudget = remainingBytes <= 4;
-        if (!last.truncated) {
-          last.truncated = true;
-          this.seq += 1;
-          last.seq = this.seq;
-          const afterBytes = utf8Bytes(last);
-          this.#approxBytes += Math.max(0, afterBytes - beforeBytes);
-        }
-        if (hitBudget) this.truncate("size_limit");
-        return;
-      }
-      let slice =
+      const maxSlice =
         text.length > remainingChars ? text.slice(0, remainingChars) : text;
       const clippedByStep = text.length > remainingChars;
-      let clippedByBudget = false;
-      while (
-        slice.length > 0 &&
-        Buffer.byteLength(slice, "utf8") > remainingBytes
-      ) {
-        slice = slice.slice(0, Math.floor(slice.length / 2));
-        clippedByBudget = true;
+      const candidateFor = (
+        slice: string,
+        truncated: boolean,
+      ): Extract<NativeChildStep, { kind: "text" }> => ({
+        ...last,
+        seq: nextSeq,
+        text: last.text + slice,
+        ...(truncated || last.truncated === true ? { truncated: true } : {}),
+      });
+      const fits = (slice: string, truncated: boolean): boolean =>
+        baseBytes + utf8Bytes(candidateFor(slice, truncated)) <=
+        this.#limits.maxTotalBytes;
+
+      if (maxSlice.length === 0) {
+        if (last.truncated !== true) {
+          if (fits("", true)) {
+            last.truncated = true;
+            this.seq = nextSeq;
+            last.seq = nextSeq;
+            this.#approxBytes = baseBytes + utf8Bytes(last);
+          } else {
+            this.truncate("size_limit");
+          }
+        }
+        return;
       }
-      const clipped = clippedByStep || clippedByBudget;
-      if (slice.length > 0 || (clipped && !last.truncated)) {
-        last.text += slice;
-        if (clipped) last.truncated = true;
-        this.seq += 1;
-        last.seq = this.seq;
-        const afterBytes = utf8Bytes(last);
-        this.#approxBytes += Math.max(0, afterBytes - beforeBytes);
+
+      if (fits(maxSlice, clippedByStep)) {
+        last.text += maxSlice;
+        if (clippedByStep) {
+          last.truncated = true;
+        }
+        this.seq = nextSeq;
+        last.seq = nextSeq;
+        this.#approxBytes = baseBytes + utf8Bytes(last);
+        return;
       }
-      if (clippedByBudget) this.truncate("size_limit");
+
+      const fittedLen = this.#maxFittingLength(maxSlice.length - 1, (len) =>
+        fits(maxSlice.slice(0, len), true),
+      );
+      if (fittedLen > 0) {
+        last.text += maxSlice.slice(0, fittedLen);
+        last.truncated = true;
+        this.seq = nextSeq;
+        last.seq = nextSeq;
+        this.#approxBytes = baseBytes + utf8Bytes(last);
+      } else if (fittedLen === 0 && last.truncated !== true) {
+        last.truncated = true;
+        this.seq = nextSeq;
+        last.seq = nextSeq;
+        this.#approxBytes = baseBytes + utf8Bytes(last);
+      }
+      this.truncate("size_limit");
       return;
     }
 
-    let body = text;
-    let clippedByStep = false;
-    let clippedByBudget = false;
-    if (body.length > this.limits.maxStepTextChars) {
-      body = body.slice(0, this.limits.maxStepTextChars);
-      clippedByStep = true;
-    }
-    const remainingBytes = Math.max(
-      0,
-      this.limits.maxTotalBytes - this.#approxBytes - 96,
-    );
-    if (remainingBytes <= 0) {
-      this.truncate("size_limit");
+    if (this.steps.length >= this.#limits.maxSteps) {
+      this.truncate("step_limit");
       return;
     }
-    while (
-      body.length > 0 &&
-      Buffer.byteLength(body, "utf8") > remainingBytes
-    ) {
-      body = body.slice(0, Math.floor(body.length / 2));
-      clippedByBudget = true;
-    }
-    if (body.length === 0) {
-      this.truncate("size_limit");
-      return;
-    }
-    const clipped = clippedByStep || clippedByBudget;
-    this.seq += 1;
-    const step: Extract<NativeChildStep, { kind: "text" }> = {
-      seq: this.seq,
+    const maxBody =
+      text.length > this.#limits.maxStepTextChars
+        ? text.slice(0, this.#limits.maxStepTextChars)
+        : text;
+    const clippedByStep = text.length > this.#limits.maxStepTextChars;
+    const commaCost = this.steps.length === 0 ? 0 : 1;
+    const nextSeq = this.seq + 1;
+    const stepFor = (
+      body: string,
+      truncated: boolean,
+    ): Extract<NativeChildStep, { kind: "text" }> => ({
+      seq: nextSeq,
       round: this.rounds,
       at,
       kind: "text",
       text: body,
-      ...(clipped ? { truncated: true } : {}),
-    };
-    const pushed = this.#tryPushStep(step);
+      ...(truncated ? { truncated: true } : {}),
+    });
+    const fitsNew = (body: string, truncated: boolean): boolean =>
+      this.#approxBytes + commaCost + utf8Bytes(stepFor(body, truncated)) <=
+      this.#limits.maxTotalBytes;
+
+    let body = maxBody;
+    let clippedByBudget = false;
+    if (!fitsNew(maxBody, clippedByStep)) {
+      const fittedLen = this.#maxFittingLength(maxBody.length - 1, (len) =>
+        fitsNew(maxBody.slice(0, len), true),
+      );
+      if (fittedLen <= 0) {
+        this.truncate("size_limit");
+        return;
+      }
+      body = maxBody.slice(0, fittedLen);
+      clippedByBudget = true;
+    }
+    this.seq = nextSeq;
+    const pushed = this.#tryPushStep(
+      stepFor(body, clippedByStep || clippedByBudget),
+    );
     if (pushed && clippedByBudget) this.truncate("size_limit");
   }
 
@@ -253,7 +306,7 @@ export class NativeChildSteps {
         }
         const sanitized = sanitizeToolInput(
           event.input,
-          this.limits.maxToolInputChars,
+          this.#limits.maxToolInputChars,
         );
         this.seq += 1;
         const step: Extract<NativeChildStep, { kind: "tool" }> = {
@@ -271,8 +324,8 @@ export class NativeChildSteps {
       }
       case "tool_call_input": {
         const cappedRaw =
-          event.input.length > this.limits.maxToolInputChars * 2
-            ? event.input.slice(0, this.limits.maxToolInputChars * 2)
+          event.input.length > this.#limits.maxToolInputChars * 2
+            ? event.input.slice(0, this.#limits.maxToolInputChars * 2)
             : event.input;
         this.#rawToolInputs.set(event.callId, cappedRaw);
         const step = this.#findToolStep(event.callId);
@@ -284,7 +337,7 @@ export class NativeChildSteps {
       case "tool_call_input_delta": {
         const prevRaw = this.#rawToolInputs.get(event.callId) ?? "";
         const nextRaw =
-          prevRaw.length >= this.limits.maxToolInputChars * 2
+          prevRaw.length >= this.#limits.maxToolInputChars * 2
             ? prevRaw
             : prevRaw + event.delta;
         this.#rawToolInputs.set(event.callId, nextRaw);
@@ -296,67 +349,118 @@ export class NativeChildSteps {
       }
       case "tool_call_ended": {
         this.#rawToolInputs.delete(event.callId);
-        let step = this.#findToolStep(event.callId);
-        const beforeBytes = step === undefined ? 0 : utf8Bytes(step);
+        const existing = this.#findToolStep(event.callId);
         const rawOutput = (event.content ?? [])
           .flatMap((part) => (part.type === "text" ? [part.text] : []))
           .join("\n");
         let output = rawOutput === "" ? "" : sanitizeSecretText(rawOutput);
         let outputTruncated = false;
         let hitTotalBudget = false;
-        if (output.length > this.limits.maxToolOutputChars) {
-          output = output.slice(0, this.limits.maxToolOutputChars);
+        if (output.length > this.#limits.maxToolOutputChars) {
+          output = output.slice(0, this.#limits.maxToolOutputChars);
           outputTruncated = true;
-        }
-        const remainingBytes = Math.max(
-          0,
-          this.limits.maxTotalBytes - (this.#approxBytes - beforeBytes) - 256,
-        );
-        if (
-          output.length > 0 &&
-          Buffer.byteLength(output, "utf8") > remainingBytes
-        ) {
-          outputTruncated = true;
-          hitTotalBudget = true;
-          while (
-            output.length > 0 &&
-            Buffer.byteLength(output, "utf8") > remainingBytes
-          ) {
-            output = output.slice(0, Math.floor(output.length / 2));
-          }
         }
         const status: "completed" | "failed" =
           event.result === "failed" ? "failed" : "completed";
-        if (step === undefined) {
-          this.seq += 1;
-          step = {
-            seq: this.seq,
+
+        if (existing === undefined) {
+          if (this.steps.length >= this.#limits.maxSteps) {
+            this.truncate("step_limit");
+            return;
+          }
+          const commaCost = this.steps.length === 0 ? 0 : 1;
+          const nextSeq = this.seq + 1;
+          const stepFor = (
+            out: string,
+            outTrunc: boolean,
+          ): Extract<NativeChildStep, { kind: "tool" }> => ({
+            seq: nextSeq,
             round: this.rounds,
             at,
             kind: "tool",
             callId: event.callId,
             name: event.callId,
             status,
-            ...(output !== "" ? { output } : {}),
-            ...(outputTruncated ? { outputTruncated: true } : {}),
+            ...(out !== "" ? { output: out } : {}),
+            ...(outTrunc ? { outputTruncated: true } : {}),
             ...(event.exitCode === undefined
               ? {}
               : { exitCode: event.exitCode }),
-          };
-          this.#tryPushStep(step);
-        } else {
-          step.status = status;
-          if (output !== "") step.output = output;
-          if (outputTruncated) step.outputTruncated = true;
-          if (event.exitCode !== undefined) step.exitCode = event.exitCode;
-          this.seq += 1;
-          step.seq = this.seq;
-          const afterBytes = utf8Bytes(step);
-          this.#approxBytes = Math.max(
-            0,
-            this.#approxBytes + (afterBytes - beforeBytes),
-          );
+          });
+          const fitsNew = (out: string, outTrunc: boolean): boolean =>
+            this.#approxBytes + commaCost + utf8Bytes(stepFor(out, outTrunc)) <=
+            this.#limits.maxTotalBytes;
+          if (!fitsNew(output, outputTruncated) && output.length > 0) {
+            hitTotalBudget = true;
+            const fittedLen = this.#maxFittingLength(output.length - 1, (len) =>
+              fitsNew(output.slice(0, len), true),
+            );
+            if (fittedLen > 0) {
+              output = output.slice(0, fittedLen);
+              outputTruncated = true;
+            } else if (fittedLen === 0) {
+              output = "";
+              outputTruncated = true;
+            } else {
+              output = "";
+              outputTruncated = false;
+            }
+          }
+          this.seq = nextSeq;
+          const pushed = this.#tryPushStep(stepFor(output, outputTruncated));
+          if (pushed && hitTotalBudget) {
+            this.truncate("size_limit");
+          }
+          return;
         }
+
+        const beforeBytes = utf8Bytes(existing);
+        const baseBytes = Math.max(0, this.#approxBytes - beforeBytes);
+        const nextSeq = this.seq + 1;
+        const candidateFor = (
+          out: string,
+          outTrunc: boolean,
+        ): Extract<NativeChildStep, { kind: "tool" }> => ({
+          ...existing,
+          seq: nextSeq,
+          status,
+          ...(out !== "" ? { output: out } : {}),
+          ...(outTrunc ? { outputTruncated: true } : {}),
+          ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }),
+        });
+        const fitsUpdate = (out: string, outTrunc: boolean): boolean =>
+          baseBytes + utf8Bytes(candidateFor(out, outTrunc)) <=
+          this.#limits.maxTotalBytes;
+
+        if (!fitsUpdate(output, outputTruncated) && output.length > 0) {
+          hitTotalBudget = true;
+          const fittedLen = this.#maxFittingLength(output.length - 1, (len) =>
+            fitsUpdate(output.slice(0, len), true),
+          );
+          if (fittedLen > 0) {
+            output = output.slice(0, fittedLen);
+            outputTruncated = true;
+          } else if (fittedLen === 0) {
+            output = "";
+            outputTruncated = true;
+          } else {
+            output = "";
+            outputTruncated = false;
+          }
+        }
+        existing.status = status;
+        if (output !== "") {
+          existing.output = output;
+        }
+        if (outputTruncated) {
+          existing.outputTruncated = true;
+        }
+        if (event.exitCode !== undefined) {
+          existing.exitCode = event.exitCode;
+        }
+        this.seq = nextSeq;
+        existing.seq = nextSeq;
+        this.#approxBytes = Math.max(0, baseBytes + utf8Bytes(existing));
         if (hitTotalBudget) this.truncate("size_limit");
         return;
       }
@@ -369,17 +473,19 @@ export class NativeChildSteps {
   ): void {
     const beforeBytes = utf8Bytes(step);
     const baseBytes = Math.max(0, this.#approxBytes - beforeBytes);
+    const nextSeq = this.seq + 1;
     const sanitized = sanitizeToolInput(
       rawInput,
-      this.limits.maxToolInputChars,
+      this.#limits.maxToolInputChars,
     );
     let hitTotalBudget = false;
     if (sanitized !== undefined) {
       const candidate: Extract<NativeChildStep, { kind: "tool" }> = {
         ...step,
+        seq: nextSeq,
         input: sanitized.value,
       };
-      if (baseBytes + utf8Bytes(candidate) <= this.limits.maxTotalBytes) {
+      if (baseBytes + utf8Bytes(candidate) <= this.#limits.maxTotalBytes) {
         step.input = sanitized.value;
       } else {
         hitTotalBudget = true;
@@ -387,25 +493,31 @@ export class NativeChildSteps {
           typeof sanitized.value === "string"
             ? sanitized.value
             : JSON.stringify(sanitized.value);
-        let clipped = serialized;
-        while (
-          clipped.length > 0 &&
-          baseBytes +
-            utf8Bytes({
-              ...step,
-              input: { input: `${clipped}…`, truncated: true },
-            }) >
-            this.limits.maxTotalBytes
-        ) {
-          clipped = clipped.slice(0, Math.floor(clipped.length / 2));
-        }
-        if (clipped.length > 0) {
-          step.input = { input: `${clipped}…`, truncated: true };
+        const fittedLen = this.#maxFittingLength(
+          serialized.length,
+          (len) =>
+            len === 0 ||
+            baseBytes +
+              utf8Bytes({
+                ...step,
+                seq: nextSeq,
+                input: {
+                  input: `${serialized.slice(0, len)}…`,
+                  truncated: true,
+                },
+              }) <=
+              this.#limits.maxTotalBytes,
+        );
+        if (fittedLen > 0) {
+          step.input = {
+            input: `${serialized.slice(0, fittedLen)}…`,
+            truncated: true,
+          };
         }
       }
     }
-    this.seq += 1;
-    step.seq = this.seq;
+    this.seq = nextSeq;
+    step.seq = nextSeq;
     this.#approxBytes = Math.max(0, baseBytes + utf8Bytes(step));
     if (hitTotalBudget) this.truncate("size_limit");
   }

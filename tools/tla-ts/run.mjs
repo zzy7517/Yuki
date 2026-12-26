@@ -116,13 +116,12 @@ const COPIES = [
     why: "the file weighs text with `Buffer.byteLength`, which the checker's realm leaves out",
     files: [
       { from: "apps/host/src/redact.ts", to: "native/redact.ts" },
-      { from: "apps/host/src/text.ts", to: "native/text.ts" },
+      { from: "packages/host-core/src/text.ts", to: "native/text.ts" },
       {
-        from: "apps/host/src/sessions/native-children.ts",
-        to: "native/native-children.ts",
+        from: "apps/host/src/sessions/native-child-steps.ts",
+        to: "native/native-child-steps.ts",
         edits: [
           { find: 'from "../redact";', replace: 'from "./redact.ts";' },
-          { find: 'from "../text";', replace: 'from "./text.ts";' },
           {
             find: "function utf8Bytes(value: unknown): number {",
             replace: `${UTF8_LENGTH}\n\nfunction utf8Bytes(value: unknown): number {`,
@@ -130,7 +129,20 @@ const COPIES = [
           { find: "Buffer.byteLength(", replace: "utf8ByteLength(" },
         ],
         // A use the edits did not reach would be one the checker cannot run.
-        noneLeft: /\bBuffer\b/,
+        noneLeft: /\bBuffer\b/u,
+      },
+      {
+        from: "apps/host/src/sessions/native-children.ts",
+        to: "native/native-children.ts",
+        edits: [
+          { find: 'from "../redact";', replace: 'from "./redact.ts";' },
+          { find: 'from "../text";', replace: 'from "./text.ts";' },
+          {
+            find: 'from "./native-child-steps";',
+            replace: 'from "./native-child-steps.ts";',
+          },
+        ],
+        noneLeft: /\bBuffer\b/u,
       },
     ],
   },
