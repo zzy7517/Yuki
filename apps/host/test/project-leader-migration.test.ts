@@ -270,6 +270,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0069-session-context-sources",
         "0070-task-later-status",
         "0071-schedule-creator",
+        "0072-prompt-shortcuts",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

@@ -23,6 +23,7 @@ export * from "./openui-lang";
 export * from "./operations";
 export * from "./places";
 export * from "./product";
+export * from "./prompt-shortcuts";
 export * from "./providers";
 export * from "./resources";
 export * from "./routines";

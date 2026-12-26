@@ -6,6 +6,7 @@ import type {
   NativeChildView,
   ProjectResults,
   ProjectView,
+  PromptShortcutScope,
 } from "@yuki/client-contracts";
 import type {
   MenuArtifact,
@@ -19,12 +20,14 @@ import {
 } from "@yuki/client-contracts/composer-target";
 import { routeMessage } from "@yuki/client-contracts/routing";
 import { computed, effect, signal, untracked, View } from "nsh";
+import { focus } from "nsh/base";
 import { Button, colors, Label, row, textFaces } from "../../components";
 import { chatText } from "../../components/editor";
 import { StatusDot } from "../../components/status-dot";
 import { border, control, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { artifactKindLabel, useArtifactsList } from "../../services/artifacts";
+import { machineOfAgent } from "../../services/agent-machine";
 import { useFeatures } from "../../services/features";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
@@ -43,7 +46,12 @@ import {
 } from "./composer-outbox-controller";
 import { ComposerRecipients } from "./composer-recipients";
 import { ComposerSessionTray } from "./composer-session-details";
-import { ComposerSlashPanel, useComposerSlash } from "./composer-slash";
+import {
+  ComposerSlashPanel,
+  type ComposerSlashState,
+  type SlashEntry,
+  useComposerSlash,
+} from "./composer-slash";
 import { Dictation } from "./dictation";
 import { HeldMessages } from "./held-messages";
 import { rememberChatAgent } from "./last-chat-agent";
@@ -327,6 +335,8 @@ function ComposerBody(
   const outboxSignal = signal<
     ReturnType<typeof createComposerOutboxController> | undefined
   >(undefined);
+  const slashSignal = signal<ComposerSlashState | undefined>(undefined);
+  let selectSlashEntryRef: ((entry: SlashEntry) => void) | undefined;
 
   const editorHost = useComposerEditorHost({
     host,
@@ -372,6 +382,18 @@ function ComposerBody(
     },
     canPullHeld: () => Boolean(outboxSignal()?.heldQueue.canPullLatest()),
     onPullHeld: () => void outboxSignal()?.heldQueue.pullLatest(),
+    slashKeys: {
+      canNavigate: () => Boolean(slashSignal()?.canNavigate()),
+      canEnter: () => Boolean(slashSignal()?.canInterceptEnter()),
+      canTab: () => Boolean(slashSignal()?.canInterceptTab()),
+      canEscape: () => Boolean(slashSignal()?.canDismiss()),
+      onMove: (delta) => slashSignal()?.moveSelection(delta),
+      onPick: () => {
+        const entry = slashSignal()?.activeEntry();
+        if (entry) selectSlashEntryRef?.(entry);
+      },
+      onEscape: () => slashSignal()?.dismiss(),
+    },
   });
 
   const { editor, files$, limits, out, quotes, draftPlugin, typingGuard } =
@@ -481,9 +503,37 @@ function ComposerBody(
     );
   };
 
+  const activeAgentId = computed(() => {
+    if (namedOnly()) {
+      const ids = target().ids;
+      if (ids.length === 1) return ids[0];
+      return ids.length === 0 ? (props.leader ?? undefined) : undefined;
+    }
+    return props.leader ?? props.members[0]?.agentId ?? undefined;
+  });
+
+  const promptScope = computed((): PromptShortcutScope => {
+    const id = activeAgentId();
+    const agent = id ? host.agent(id) : undefined;
+    const projectId = props.projectId ?? props.taskProject?.id ?? null;
+    const project = projectId ? host.projectDisplay(projectId) : undefined;
+    const projectMachineId =
+      project && "machineId" in project ? project.machineId : undefined;
+    const machineId =
+      props.workspaceMachineId ??
+      (agent ? machineOfAgent(agent, host.primaryId()) : undefined) ??
+      projectMachineId ??
+      props.taskProject?.machineId ??
+      host.primaryId() ??
+      null;
+    const runtime = agent?.runtime ?? null;
+    return { projectId, machineId, runtime };
+  });
+
   const slash = useComposerSlash({
     conversationId,
     projectId: () => props.projectId,
+    scope: promptScope,
     commandsEnabled: () => props.commandsEnabled,
     membersCount: () => props.members.length,
     isTaskChat: () => props.agentPicker === "task",
@@ -492,6 +542,35 @@ function ComposerBody(
     text,
     onClear: editorHost.clearProgrammatically,
   });
+  slashSignal.set(slash);
+
+  function selectSlashEntry(entry: SlashEntry) {
+    if (entry.kind === "command") {
+      editorHost.runProgrammaticEdit(() => {
+        editor.clear();
+        editor.insert(
+          blocksOf(
+            chatText.read({
+              text: `/${entry.name} `,
+              mentions: mentionRefs(),
+            }),
+          ),
+        );
+      });
+      editor.focus();
+      return;
+    }
+    if (entry.disabled) return;
+    editorHost.setDocProgrammatically(
+      chatText.read({
+        text: entry.shortcut.prompt,
+        mentions: mentionRefs(),
+      }),
+    );
+    editor.session.run(focus("end"));
+    editor.focus();
+  }
+  selectSlashEntryRef = selectSlashEntry;
 
   const state = () => out.state();
   const routingBlocked = () =>
@@ -608,14 +687,6 @@ function ComposerBody(
     if (!dictationAgentId()) dictationOpen.set(false);
   });
 
-  const activeAgentId = computed(() => {
-    if (namedOnly()) {
-      const ids = target().ids;
-      if (ids.length === 1) return ids[0];
-      return ids.length === 0 ? (props.leader ?? undefined) : undefined;
-    }
-    return props.leader ?? props.members[0]?.agentId ?? undefined;
-  });
   const activeMember = computed(() => {
     const id = activeAgentId();
     if (id) return props.members.find((m) => m.agentId === id);
@@ -851,20 +922,7 @@ function ComposerBody(
       <ComposerSlashPanel
         slash={slash}
         canListCommands={host.can("conversations.commands")}
-        onSelectCommand={(name) => {
-          editorHost.runProgrammaticEdit(() => {
-            editor.clear();
-            editor.insert(
-              blocksOf(
-                chatText.read({
-                  text: `/${name} `,
-                  mentions: mentionRefs(),
-                }),
-              ),
-            );
-          });
-          editor.focus();
-        }}
+        onSelect={selectSlashEntry}
       />
       <ComposerSessionTray
         details={details}

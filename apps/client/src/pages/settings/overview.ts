@@ -4,6 +4,7 @@ import type {
   HostPluginView,
   MachineView,
   McpServerView,
+  PromptShortcutView,
   RelayStatusView,
   SkillView,
   UpgradeCheckView,
@@ -32,6 +33,7 @@ export const sections = [
   ["Skills", "book", "skills", "settingsExecution"],
   ["Plugins", "plugins", "plugins", "settingsExecution"],
   ["Chats", "chat", "chats", "settingsWork"],
+  ["Prompts", "lines", "prompts", "settingsWork"],
   ["Memory", "book", "memoryTitle", "settingsWork"],
   ["Tasks", "tasks", "tasks", "settingsWork"],
   ["Workspaces", "folder", "workspaces", "settingsWork"],
@@ -65,6 +67,7 @@ export const settingSectionsOf = (
     Features,
     | "logs"
     | "memory"
+    | "prompts"
     | "mcp"
     | "skills"
     | "plugins"
@@ -94,6 +97,8 @@ export const settingSectionsOf = (
         return features.logs();
       case "Memory":
         return features.memory();
+      case "Prompts":
+        return features.prompts();
       case "MCP servers":
         return features.mcp();
       case "Skills":
@@ -187,6 +192,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
   follow(() => (features.mcp() ? "mcp" : undefined));
+  follow(() => (features.prompts() ? "prompts" : undefined));
   follow(() => (features.skills() ? "skills" : undefined));
   follow(() => (features.plugins() ? "plugins" : undefined));
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
@@ -335,6 +341,10 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "Chats":
       case "Usage":
         return { text: "" };
+      case "Prompts":
+        return {
+          text: String(host.list<PromptShortcutView>("prompts").length),
+        };
       case "Workspaces": {
         const id = viewId();
         const list =
