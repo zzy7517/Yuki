@@ -1,0 +1,113 @@
+export const promptsMessages = {
+  promptsSettingsHint: [
+    "Reusable templates expanded with / in chats and tasks",
+    "可复用的提示词模板，在聊天和任务输入框中输入 / 即可展开",
+  ],
+  promptsNew: ["New prompt", "新建提示词"],
+  promptsEdit: ["Edit prompt", "编辑提示词"],
+  promptsDelete: ["Delete prompt", "删除提示词"],
+  promptsDeleteTitle: ["Delete “{{name}}”?", "删除「{{name}}」？"],
+  promptsDeleteDescription: [
+    "This removes /{{slug}} from future slash lookups. Drafts and sent messages where it was already expanded are unchanged.",
+    "删除后无法再通过 /{{slug}} 触发。已展开到草稿和历史消息中的内容不受影响。",
+  ],
+  promptsDeletedToast: ["Deleted /{{slug}}", "已删除 /{{slug}}"],
+  promptsSearchPlaceholder: [
+    "Search by /command, name, or description",
+    "按 /命令、名称或说明搜索",
+  ],
+  promptsEmpty: ["No prompts yet", "还没有自定义提示词"],
+  promptsEmptyHint: [
+    "Save a prompt you reuse often, then expand it with / in any matching chat or task",
+    "把常用提示词保存为模板，在匹配的聊天或任务里输入 / 即可展开",
+  ],
+  promptsSearchEmpty: [
+    "No prompts match “{{query}}”",
+    "没有匹配「{{query}}」的提示词",
+  ],
+  promptsUnsupported: [
+    "This host does not support custom prompts yet",
+    "这台主机暂不支持自定义提示词",
+  ],
+  promptsFieldName: ["Name", "名称"],
+  promptsFieldNamePlaceholder: ["Code review checklist", "代码审查清单"],
+  promptsFieldSlug: ["Slash command", "命令 /slug"],
+  promptsFieldSlugPlaceholder: ["code-review", "code-review"],
+  promptsFieldSlugHint: [
+    "Lowercase letters, numbers, and hyphens",
+    "小写字母、数字和连字符",
+  ],
+  promptsFieldDescription: ["Description (optional)", "说明（可选）"],
+  promptsFieldDescriptionPlaceholder: [
+    "Shown next to the command in the / menu",
+    "在 / 菜单里显示在命令旁",
+  ],
+  promptsFieldScope: ["Applies to", "适用范围"],
+  promptsFieldScopeHint: [
+    "Leave as Any to use this prompt in every chat and task",
+    "保持「任意」即可在所有聊天和任务中使用",
+  ],
+  promptsScopeProject: ["Project", "项目"],
+  promptsScopeMachine: ["Machine", "机器"],
+  promptsScopeRuntime: ["Runtime", "运行方式"],
+  promptsScopeAnyProject: ["Any project", "任意项目"],
+  promptsScopeAnyMachine: ["Any machine", "任意机器"],
+  promptsScopeAnyRuntime: ["Any runtime", "任意运行方式"],
+  promptsScopeArchivedProject: ["{{name}} (archived)", "{{name}}（已归档）"],
+  promptsScopeOfflineMachine: ["{{name}} (offline)", "{{name}}（离线）"],
+  promptsFieldBody: ["Prompt", "提示词正文"],
+  promptsFieldBodyPlaceholder: [
+    "Write the prompt template to expand into your draft. You can include plain text or @ references.",
+    "输入要展开到草稿的提示词正文，可直接写纯文本或 @ 引用。",
+  ],
+  promptsCreateAction: ["Create prompt", "创建提示词"],
+  promptsSaveAction: ["Save prompt", "保存提示词"],
+  promptsSaving: ["Saving…", "正在保存…"],
+  promptsDeleting: ["Deleting…", "正在删除…"],
+  promptErrorNameRequired: ["Give this prompt a name", "请填写提示词名称"],
+  promptErrorNameInvalid: [
+    "Name must be 1 to 60 characters",
+    "名称长度需为 1 到 60 个字符",
+  ],
+  promptErrorSlugInvalid: [
+    "Use lowercase letters, numbers, and hyphens, starting with a letter or number (up to 40 characters)",
+    "需以小写字母或数字开头，仅含小写字母、数字和连字符，最多 40 个字符",
+  ],
+  promptErrorSlugConflict: [
+    "Command /{{slug}} is already in use",
+    "命令 /{{slug}} 已被占用",
+  ],
+  promptErrorSlugConflictGeneric: [
+    "This command is already in use",
+    "这个命令已被占用",
+  ],
+  promptErrorDescriptionInvalid: [
+    "Description must be at most 240 characters",
+    "说明最多 240 个字符",
+  ],
+  promptErrorBodyInvalid: ["Enter the prompt text", "请填写提示词正文"],
+  promptErrorBodyTooLarge: [
+    "Prompt text exceeds the 256 KiB limit",
+    "提示词正文超过 256 KiB 上限",
+  ],
+  promptErrorScopeInvalid: ["Invalid scope selection", "适用范围无效"],
+  promptErrorNotFound: ["This prompt no longer exists", "该提示词已不存在"],
+  slashKindPrompt: ["Prompt", "提示词"],
+  slashKindCommand: ["Command", "命令"],
+  slashKindPlugin: ["Plugin", "插件"],
+  promptOnlyForProject: ["Only for project {{name}}", "仅适用于项目 {{name}}"],
+  promptOnlyForOtherProject: [
+    "Requires a different project",
+    "仅适用于其他项目",
+  ],
+  promptOnlyForMachine: ["Only for machine {{name}}", "仅适用于机器 {{name}}"],
+  promptOnlyForOtherMachine: [
+    "Requires a different machine",
+    "仅适用于其他机器",
+  ],
+  promptOnlyForRuntime: ["Only for {{runtime}}", "仅适用于 {{runtime}}"],
+  promptOnlyForOtherRuntime: [
+    "Requires a different runtime",
+    "仅适用于其他运行方式",
+  ],
+} as const;

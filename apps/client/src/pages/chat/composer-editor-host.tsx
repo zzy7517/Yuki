@@ -96,6 +96,90 @@ function queueRecallKey(options: {
   };
 }
 
+function slashKeyPlugin(options: {
+  canNavigate: () => boolean;
+  canEnter: () => boolean;
+  canTab: () => boolean;
+  canEscape: () => boolean;
+  onMove: (delta: -1 | 1) => void;
+  onPick: () => void;
+  onEscape: () => void;
+}): TextPlugin {
+  let handle: EditorHandle | undefined;
+  const ready = () =>
+    Boolean(
+      handle &&
+        !handle.session.composing &&
+        !handle.composing() &&
+        !overlayShowing(),
+    );
+  const bindings: readonly {
+    plugin: RichEditorPlugin;
+    guard: () => boolean;
+  }[] = [
+    {
+      guard: options.canNavigate,
+      plugin: new RichEditorPlugin("composerSlashNav").captureKeys(
+        ["ArrowUp", "ArrowDown"],
+        (key) => {
+          if (ready() && options.canNavigate())
+            options.onMove(key === "ArrowUp" ? -1 : 1);
+        },
+      ),
+    },
+    {
+      guard: options.canEnter,
+      plugin: new RichEditorPlugin("composerSlashEnter").captureKeys(
+        ["Enter"],
+        () => {
+          if (ready() && options.canEnter()) options.onPick();
+        },
+      ),
+    },
+    {
+      guard: options.canTab,
+      plugin: new RichEditorPlugin("composerSlashTab").captureKeys(
+        ["Tab"],
+        () => {
+          if (ready() && options.canTab()) options.onPick();
+        },
+      ),
+    },
+    {
+      guard: options.canEscape,
+      plugin: new RichEditorPlugin("composerSlashEscape").captureKeys(
+        ["Escape"],
+        () => {
+          if (ready() && options.canEscape()) options.onEscape();
+        },
+      ),
+    },
+  ];
+  return {
+    name: "composerSlashKeys",
+    editor: {
+      extensions: [
+        defineExtension({
+          name: "composerSlashKeys",
+          // Below mentionSuggestion (1100), above submitKeys (1000).
+          priority: 1050,
+          addProseMirrorPlugins: () => bindings.map((entry) => entry.plugin),
+        }),
+      ],
+      setup(editor) {
+        handle = editor;
+        effect(() => {
+          editor.revision();
+          const idle = !editor.composing() && !overlayShowing();
+          for (const entry of bindings) {
+            entry.plugin.capturing = idle && entry.guard();
+          }
+        });
+      },
+    },
+  };
+}
+
 export interface ComposerEditorHostOptions {
   host: Host;
   store: DraftStore;
@@ -118,6 +202,17 @@ export interface ComposerEditorHostOptions {
   escape: (ctx: { isBlank: () => boolean }) => (() => void) | undefined;
   canPullHeld: () => boolean;
   onPullHeld: () => void;
+  slashKeys?:
+    | {
+        canNavigate: () => boolean;
+        canEnter: () => boolean;
+        canTab: () => boolean;
+        canEscape: () => boolean;
+        onMove: (delta: -1 | 1) => void;
+        onPick: () => void;
+        onEscape: () => void;
+      }
+    | undefined;
 }
 
 /**
@@ -152,6 +247,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   const editor = chatText.createEditor({
     doc: untracked(() => store.doc()),
     plugins: [
+      ...(options.slashKeys ? [slashKeyPlugin(options.slashKeys)] : []),
       submitKeys({
         onSubmit: options.onSubmit,
         escape: () => options.escape({ isBlank }),

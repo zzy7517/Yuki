@@ -34,6 +34,7 @@ import { Machines } from "./machines/machines";
 import { MachineLibrary } from "./library/machine-library";
 import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
+import { PromptShortcutsSettings } from "./prompts";
 import { HostSwitchLocks } from "./host-switch";
 import { HostChoices, SettingsHostPicker } from "./host-picker";
 import {
@@ -172,6 +173,8 @@ function SettingsSession(props: SettingsProps) {
         return uiText("notificationsSettingsHint");
       case "Chats":
         return uiText("chatsSettingsHint");
+      case "Prompts":
+        return uiText("promptsSettingsHint");
       case "Tasks":
         return uiText("tasksSettingsHint");
       case "Memory":
@@ -474,6 +477,9 @@ function SettingsSession(props: SettingsProps) {
               </If>
               <If when={current() === "Chats"}>
                 <ChatSettings phone={phone()} header={pageHeader(current())} />
+              </If>
+              <If when={current() === "Prompts"}>
+                <PromptShortcutsSettings phone={phone()} />
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings

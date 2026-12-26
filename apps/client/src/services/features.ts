@@ -26,6 +26,8 @@ export interface Features {
   pending: () => boolean;
   /** User-configured recurring schedules (`schedules` target). */
   schedules: () => boolean;
+  /** User-configured reusable prompt shortcuts (`prompts` target). */
+  prompts: () => boolean;
   /** The host's own library of skills, each a folder with a `SKILL.md` (the `skills` target). */
   skills: () => boolean;
   /** Host plugins managed by `HostPluginManager` (`plugins.setEnabled`). */
@@ -78,6 +80,7 @@ export function useFeatures(): Features {
     // whose tasks never ask has no such place.
     pending: served("inbox"),
     schedules: () => has("schedules"),
+    prompts: () => has("prompts"),
     skills: served("skills"),
     plugins: () => host.can("plugins.setEnabled"),
     mcp: served("mcp"),

@@ -42,6 +42,10 @@ import type {
   UpgradeResults,
 } from "./product";
 import type { PlacesResults } from "./places";
+import type {
+  PromptShortcutArgs,
+  PromptShortcutResults,
+} from "./prompt-shortcuts";
 import type { MachinesArgs, MachinesResults } from "./resources";
 import type {
   RustAccelerationArgs,
@@ -234,6 +238,7 @@ export const OPERATION_ACTIONS = {
     "setMachineConfig",
     "convertToGit",
   ],
+  prompts: ["create", "update", "delete"],
   layerfs: [
     "status",
     "guide",
@@ -447,6 +452,7 @@ export interface OperationResults extends UnknownResults {
   places: PlacesResults;
   plugins: HostPluginsResults;
   projects: ProjectResults;
+  prompts: PromptShortcutResults;
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
     setLimit: LayerUpdateLimitResult;
@@ -545,6 +551,7 @@ export interface OperationArgs extends UnknownArgs {
   places: PlaceArgs;
   plugins: HostPluginsArgs;
   projects: ProjectArgs;
+  prompts: PromptShortcutArgs;
   layerfs: Record<LayerAction | "guide", { machineId: string }> & {
     setLimit: {
       machineId: string;

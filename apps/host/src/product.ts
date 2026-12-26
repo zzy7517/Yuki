@@ -40,6 +40,7 @@ import {
 import { open as openFile } from "node:fs/promises";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { addGitProject, registerProjectGitOps } from "./project-git-ops";
+import { PromptShortcuts } from "./prompts";
 import { createLayerInstallChat } from "./layerfs-chat";
 import { HostSchedules } from "./schedules";
 import { installTask, setLayerLimit } from "./tasks/layerfs";
@@ -274,6 +275,8 @@ export interface Product {
   tasks: Tasks;
   /** User-configured recurring independent sessions landing in the Inbox. */
   schedules: HostSchedules;
+  /** User-configured reusable prompt shortcuts triggered via `/` in composers. */
+  prompts: PromptShortcuts;
   /** Aggregated token and cost ledger (`usage` target + conversation totals). */
   usage: UsageLedger;
   /** End the replies a process that went away left in flight, and say so where they were. */
@@ -1088,6 +1091,12 @@ export function registerProduct(deps: ProductDeps): Product {
     now: deps.now,
     timer: deps.timer,
     warn: deps.warn,
+  });
+
+  const prompts = new PromptShortcuts({
+    store,
+    wire,
+    now: deps.now,
   });
 
   /**
@@ -3975,6 +3984,7 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks.register(),
     ssh.register(),
     schedules.register(),
+    prompts.register(),
     registerPluginsWire({
       wire,
       plugins,
@@ -4080,6 +4090,7 @@ export function registerProduct(deps: ProductDeps): Product {
     sessions,
     tasks,
     schedules,
+    prompts,
     usage,
     recover(): void {
       engine.recover();
