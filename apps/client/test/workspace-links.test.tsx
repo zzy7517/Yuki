@@ -21,6 +21,42 @@ function lineInView(app: App, line: string) {
   return row.y >= box.y - 1 && row.y + row.height <= box.y + box.height + 1;
 }
 
+test("GitHub references keep their link targets, custom wording and code", async () => {
+  const pull = "https://github.com/owner/project/pull/83#issuecomment-42";
+  const issue = "https://github.com/owner/project/issues/84";
+  const app = await chat(
+    "group",
+    [
+      `[PR #83](${pull})`,
+      `[project#84](${issue})`,
+      `[Review this patch](${pull})`,
+      `[#45](${pull})`,
+      `[other#83](${pull})`,
+      `[PR #84](${issue})`,
+      `[#83](https://github.com.example.org/owner/project/pull/83)`,
+      "`" + pull + "`",
+    ].join("\n\n"),
+  );
+  // TextView represents the inline icon as one object in its paragraph.
+  const chip = (number: number) => `text:\ufffc owner/project #${number}`;
+  await app.waitFor(chip(83));
+  expect(app.shows("label:Pull request")).toBe(true);
+  expect(app.shows("label:Issue")).toBe(true);
+  for (const label of [
+    "Review this patch",
+    "#45",
+    "other#83",
+    "PR #84",
+    "#83",
+    pull,
+  ])
+    expect(app.shows(`text:${label}`)).toBe(true);
+  await app.press(chip(83), { position: { x: 52, y: 10 } });
+  await app.press(chip(84), { position: { x: 52, y: 10 } });
+  expect(app.openedUrls()).toEqual([pull, issue]);
+  app.dispose();
+});
+
 test("an agent's file link opens the named project in the chat workspace", async () => {
   const app = await chat(
     "group",

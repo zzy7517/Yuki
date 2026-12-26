@@ -7,6 +7,10 @@ import type {
 import type { Layout } from "../../src/components";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
+import {
+  ChatColumn,
+  defaultChatWidth,
+} from "../../src/pages/tasks/reading-column";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -358,16 +362,23 @@ function Fixture() {
         <If when={scenario === "held"}>
           <Button label="Deliver" onPress={deliver} />
         </If>
-        <Conversation
-          id={conversationId}
-          captain={scenario === "captain-review"}
-          rail={scenario === "short"}
-          layout={layout()}
-          onTask={noop}
-          onRelatedTask={noop}
-          onAccessLost={noop}
-          onCloseTask={noop}
-        />
+        <ChatColumn.Provider
+          value={() => ({
+            width: defaultChatWidth,
+            sidebarCollapsed: false,
+            rail: scenario === "short",
+          })}
+        >
+          <Conversation
+            id={conversationId}
+            captain={scenario === "captain-review"}
+            layout={layout()}
+            onTask={noop}
+            onRelatedTask={noop}
+            onAccessLost={noop}
+            onCloseTask={noop}
+          />
+        </ChatColumn.Provider>
         <If when={lastSend()}>
           <Text>{lastSend()}</Text>
         </If>

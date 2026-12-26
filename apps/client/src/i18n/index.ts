@@ -87,6 +87,10 @@ const messages = {
     "In a narrow window, some of these look the same.",
     "窗口窄时，几个选项看起来可能一样。",
   ],
+  comfortableWidthHint: [
+    "Comfortable adds side margins and limits text to 768 px.",
+    "舒适模式两侧留白，正文最宽 768 像素。",
+  ],
   picturesInMessages: ["Images in messages", "消息里的图片"],
   picturesInMessagesHint: [
     "Compact shows the file's name; expanded shows the image.",
@@ -96,6 +100,7 @@ const messages = {
   picturesExpanded: ["Expanded", "展开"],
   extraNarrow: ["Extra narrow", "最窄"],
   narrow: ["Narrow", "窄"],
+  comfortable: ["Comfortable", "舒适"],
   standard: ["Standard", "标准"],
   full: ["Full", "占满"],
   fonts: ["Fonts", "字体"],

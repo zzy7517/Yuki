@@ -22,18 +22,14 @@ const rgba = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
 const shows = (app: App, label: string, text: string) =>
   app.shows(`label:${label} >> text:${text}`);
 
-// A table's header used to be the only part of a chat body with no token of its own: the header
-// cell took nothing but `fit()` (sizing), so its colour and weight were the renderer's defaults
-// and clashed with the palette. It is a label now — the palette's muted ink, strong — and the
-// body's cells say the ink outright, so the two read apart in either palette.
-test("a table's header takes the theme's tokens, not the renderer's default", async () => {
+test("a table distinguishes its header by fill and rule while keeping the same text", async () => {
   const app = await start();
   await app.waitFor("label:Spaced");
   const head = app.spanStyle("label:Spaced >> text:Name");
   const cell = app.spanStyle("label:Spaced >> text:alpha");
-  expect(head.color).toBe(rgba(light.mutedInk));
+  expect(head.color).toBe(rgba(light.ink));
   expect(cell.color).toBe(rgba(light.ink));
-  expect(head.fontWeight).toBe(weight.strong);
+  expect(head.fontWeight).toBe(weight.regular);
   expect(cell.fontWeight).toBe(weight.regular);
 });
 

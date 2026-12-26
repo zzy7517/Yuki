@@ -1,4 +1,5 @@
 import { bareCode, codeBlock } from "./plugins/code-block";
+import { githubReferences } from "./plugins/github-references";
 import { mermaid } from "./plugins/mermaid";
 import { pasteBlock } from "./plugins/paste-block";
 import { pictures } from "./plugins/picture";
@@ -15,6 +16,7 @@ export const chatText = createTextSystem([
   richText(),
   codeBlock(),
   mermaid(),
+  githubReferences(),
   pasteBlock(),
   pictures(),
 ]);

@@ -43,6 +43,21 @@ async function page() {
   return app;
 }
 
+test("the bottom fade appears above more content and clears on returning to the end", async () => {
+  const app = await page();
+  const fade = "id:timeline-bottom-fade";
+  expect(app.shows(fade)).toBe(false);
+  await app.scroll(messages, -300);
+  await app.waitFor(fade);
+  expect(app.layout(fade)!.height).toBe(40);
+  await app.press("label:Grow last");
+  expect(app.shows(fade)).toBe(true);
+  await app.scroll(messages, 3000);
+  await app.waitUntil(() => !app.shows(fade));
+  expect(inView(app, "text:More 1")).toBe(true);
+  app.dispose();
+});
+
 test("at the end, a reply that grows is followed", async () => {
   const app = await page();
   await app.press("label:Grow last");

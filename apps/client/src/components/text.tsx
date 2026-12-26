@@ -21,7 +21,14 @@ import {
   textSmoothing,
   textStyle,
 } from "./theme";
-import { weight } from "./tokens";
+import { space, weight } from "./tokens";
+import {
+  githubMarker,
+  mayHaveReference,
+  referenceDocument,
+  referenceIcon,
+} from "./editor/plugins/github-references";
+import { tableStyles } from "./editor/look";
 
 export { Caption, Icon, Label, RowChevron } from "../ui/text";
 
@@ -71,6 +78,7 @@ export function Markdown(props: {
       props.heading?.variant ?? (compact() ? variant() : "subtitle"),
     );
     return {
+      color: c().strongInk,
       fontSize: face.size,
       lineHeight: face.line,
       fontWeight: props.heading?.weight ?? base.weight,
@@ -79,26 +87,34 @@ export function Markdown(props: {
     };
   };
   const headings = () => props.compactHeadings || props.dense || compact();
-  const mermaidDoc = computed(() => {
-    if (props.document) {
-      return documentHasMermaid(props.document)
-        ? transformMermaidDocument(props.document)
-        : undefined;
+  const rendered = computed(() => {
+    const value = props.value ?? "";
+    const diagrams = props.document
+      ? documentHasMermaid(props.document)
+      : hasMermaidFence(value);
+    const references =
+      !props.streaming && (Boolean(props.document) || mayHaveReference(value));
+    if (!diagrams && !references) return props.document;
+    let doc =
+      props.document ??
+      TextView.parse(value, {
+        html: false,
+        streaming: props.streaming,
+      });
+    if (diagrams) {
+      doc = transformMermaidDocument(doc, {
+        incompleteLast:
+          !props.document &&
+          props.streaming === true &&
+          hasUnclosedMermaidFence(value),
+      });
     }
-    if (!props.value || !hasMermaidFence(props.value)) return undefined;
-    const parsed = TextView.parse(props.value, {
-      html: false,
-      streaming: props.streaming,
-    });
-    return transformMermaidDocument(parsed, {
-      incompleteLast:
-        props.streaming === true && hasUnclosedMermaidFence(props.value),
-    });
+    return references ? referenceDocument(doc, c().referenceFill) : doc;
   });
   return (
     <TextView
-      markdown={mermaidDoc() ? undefined : props.value}
-      document={mermaidDoc() ?? props.document}
+      markdown={rendered() ? undefined : props.value}
+      document={rendered()}
       options={{ html: false, streaming: props.streaming }}
       selectable
       onSelectionChange={(event) => {
@@ -107,7 +123,9 @@ export function Markdown(props: {
       }}
       links="open"
       renderCustom={(node) =>
-        node.name === MERMAID_NODE ? (
+        node.name === githubMarker ? (
+          referenceIcon(node)
+        ) : node.name === MERMAID_NODE ? (
           <MermaidBlock
             code={node.text ?? ""}
             incomplete={node.attributes?.incomplete === "true"}
@@ -127,33 +145,20 @@ export function Markdown(props: {
           color: c().ink,
         },
         paragraph: { marginTop: 0, marginBottom: 0 },
+        list:
+          variant() === "body" && !props.dense ? { gap: space[8] } : undefined,
+        strong: { color: c().strongInk, fontWeight: weight.strong },
         // The item's marker is quieter than its text: it says where an item starts, not what it says.
         listMarker: { color: c().muted },
         codeBlockCode: { ...code(), ...fit() },
-        code: code(),
-        heading1: headings() ? heading() : undefined,
-        heading2: headings() ? heading() : undefined,
-        heading3: headings() ? heading() : undefined,
-        heading4: compact() ? heading() : undefined,
-        heading5: compact() ? heading() : undefined,
-        heading6: compact() ? heading() : undefined,
-        tableGrid: {
-          borderTopColor: c().border,
-          borderLeftColor: c().border,
-        },
-        tableHead: { backgroundColor: c().selectedSoft },
-        tableCell: {
-          ...fit(),
-          borderRightColor: c().border,
-          borderBottomColor: c().border,
-        },
-        tableHeaderCell: {
-          ...fit(),
-          color: c().mutedInk,
-          fontWeight: weight.strong,
-          borderRightColor: c().border,
-          borderBottomColor: c().border,
-        },
+        code: { ...code(), color: c().ink, backgroundColor: c().inlineCode },
+        heading1: headings() ? heading() : { color: c().strongInk },
+        heading2: headings() ? heading() : { color: c().strongInk },
+        heading3: headings() ? heading() : { color: c().strongInk },
+        heading4: compact() ? heading() : { color: c().strongInk },
+        heading5: compact() ? heading() : { color: c().strongInk },
+        heading6: compact() ? heading() : { color: c().strongInk },
+        ...tableStyles(c(), fit()),
         link: { color: c().blue },
       }}
       codeBlockActions={[{ id: "copy" }]}

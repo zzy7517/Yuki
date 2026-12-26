@@ -56,7 +56,7 @@ export function TimeField(props: {
         separatorStyle={{
           fontFamily: fontFamily(fonts().interface),
           ...textStyle(type("small")),
-          color: c().ink,
+          color: c().foreground,
         }}
       />
       <Icon name="routines" size={props.iconSize ?? icon.sm} />

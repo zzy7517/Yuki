@@ -161,7 +161,7 @@ export function Field(
       }}
       focusStyle={{ borderColor: props.invalid ? color().red : color().ink }}
       style={{
-        color: color().ink,
+        color: color().foreground,
         placeholderColor: props.compact ? color().faint : color().muted,
         // design-value: invalid input wash over motion.error until corrected
         backgroundColor: props.invalid ? color().redFill : color().input,

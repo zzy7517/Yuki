@@ -1,3 +1,4 @@
+import type { light } from "./theme";
 import type { MotionSpec } from "nsh";
 import { cleanup, createMotion, effect, Image, reduceMotion, View } from "nsh";
 import { motion } from "./motion";
@@ -158,6 +159,15 @@ export function linearStatusSvg(kind: LinearStatusKind, color: string): string {
   return `data:image/svg+xml,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${body}</svg>`,
   )}`;
+}
+
+/** Keep failures, questions and decisions at their full semantic colour. */
+export function sidebarStatusColor(c: typeof light, tone: keyof typeof light) {
+  return tone === "blue"
+    ? c.activityBlue
+    : tone === "green"
+      ? c.activityGreen
+      : c[tone];
 }
 
 /**

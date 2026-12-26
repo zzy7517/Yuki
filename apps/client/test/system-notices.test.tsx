@@ -119,6 +119,7 @@ for (const [locale, expected] of [
     );
     const divider = app.layout("id:context-cleared-divider")!;
     const label = app.layout(`id:context-cleared-divider >> text:${expected}`)!;
+    expect(divider.height).toBe(34);
     const dividerMid = divider.x + divider.width / 2;
     const labelMid = label.x + label.width / 2;
     expect(Math.abs(labelMid - dividerMid)).toBeLessThanOrEqual(1);

@@ -41,6 +41,7 @@ function assertAligned(
 for (const [setting, expectedWidth] of [
   ["extra-narrow", 600],
   ["compact", 640],
+  ["comfortable", 800],
   ["standard", 1120],
   ["wide", undefined],
 ] as const) {
@@ -53,6 +54,9 @@ for (const [setting, expectedWidth] of [
     });
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
+    if (setting === "comfortable") {
+      expect(app.layout("id:reply-meta >> nth=0")!.width).toBe(768);
+    }
     if (setting === "compact") {
       expect(
         app
@@ -90,6 +94,7 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
     ["Full", undefined],
     ["Extra narrow", 600],
     ["Narrow", 640],
+    ["Comfortable", 800],
     ["Standard", 1120],
   ] as const) {
     await app.press("label:Settings");
@@ -103,6 +108,32 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
   }
+  app.dispose();
+});
+
+test("comfortable adds equal margins in a three-pane window even below the cap", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 960,
+    locale: "en-US",
+    urlScheme: "yuki://fixture?width=comfortable&theme=dark",
+  });
+  await app.waitFor("label:Task draft");
+  const reply = () => app.layout("id:reply-meta >> nth=0")!;
+  const box = app.layout("id:conversation-messages")!;
+  const composer = app.layout("id:conversation-composer")!;
+  // The middle pane is 792 wide. An extra 4% plus the normal gutter gives 48 per side.
+  expect(Math.abs(box.width - 792 * 0.92)).toBeLessThanOrEqual(1);
+  expect(Math.abs(reply().width - 696)).toBeLessThanOrEqual(1);
+  expect(composer.x).toBe(box.x);
+  expect(composer.width).toBe(box.width);
+  expect(reply().x - box.x).toBe(16);
+  expect(box.x + box.width - reply().x - reply().width).toBe(16);
+  assertAligned(app, taskCardLabel);
+  await app.press("label:Hide panel");
+  await app.waitUntil(() => reply().width === 768);
+  await app.press("label:Show panel");
+  await app.waitUntil(() => reply().width < 720);
   app.dispose();
 });
 

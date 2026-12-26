@@ -19,6 +19,35 @@ test("finds an exact number among 215 completed tasks", async () => {
   await app.waitFor("text:Working on #21: 历史已完成任务 #21");
 });
 
+test("changing chat width in Settings resizes an open task conversation", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1920,
+    height: 1024,
+    locale: "zh-CN",
+    reducedMotion: true,
+  });
+  await app.waitFor("id:leader-tasks");
+  await app.press("label:打开任务总览");
+  await app.waitFor("id:overview-row-t-182");
+  await app.press("id:overview-row-t-182");
+  const messages = "id:task-chat >> id:conversation-messages";
+  await app.waitFor(messages);
+  for (const [choice, width] of [
+    ["窄", 640],
+    ["舒适", 848],
+    ["标准", 1120],
+  ] as const) {
+    await app.press("label:设置");
+    await app.press("text:外观");
+    await app.press("label:聊天内容宽度");
+    await app.press(`label:${choice}`);
+    await app.press("id:settings-page >> label:返回");
+    await app.waitFor(messages);
+    expect(app.layout(messages)!.width).toBe(width);
+  }
+  app.dispose();
+});
+
 test("opens from Leader, goes straight to review and returns to the same queue", async () => {
   const app = await open(workspaceFixture, {
     width: 1440,

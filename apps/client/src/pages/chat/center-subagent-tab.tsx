@@ -47,6 +47,7 @@ import {
   nativeChildStatusLabel,
   nativeChildStatusTone,
 } from "./children";
+import { useChatColumn } from "../tasks/reading-column";
 import { ConversationTimeline } from "./conversation-timeline";
 import type { OpenReference } from "./workspace-links";
 
@@ -342,6 +343,7 @@ export function CenterSubagentTabView(props: {
   const host = useHost();
   const c = colors();
   const layout = Screen();
+  const column = useChatColumn(layout);
   const phone = () => layout() === "phone";
   const loading = signal(true);
   const problem = signal("");
@@ -691,9 +693,11 @@ export function CenterSubagentTabView(props: {
             >
               <View
                 testID="center-subagent-timeline"
-                style={{ ...grow, minHeight: 0 }}
+                style={{ ...grow, minHeight: 0, ...column().style }}
               >
                 <ConversationTimeline
+                  compact={column().compact}
+                  rail={column().rail}
                   readOnly
                   title={child()?.name ?? props.tab.name}
                   accessible

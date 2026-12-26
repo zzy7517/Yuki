@@ -398,7 +398,7 @@ export function LayoutSelect(
           ...(props.popupStyle as ViewStyle | undefined),
         }}
         itemStyle={{
-          color: c().ink,
+          color: c().foreground,
           fontFamily: fontFamily(fonts().interface),
           fontSize: type("small").size,
           paddingHorizontal: space[8],
@@ -406,7 +406,7 @@ export function LayoutSelect(
           ...itemStyle(),
         }}
         searchStyle={{
-          color: c().ink,
+          color: c().foreground,
           placeholderColor: c().muted,
           paddingHorizontal: space[8],
           height: searchHeight,

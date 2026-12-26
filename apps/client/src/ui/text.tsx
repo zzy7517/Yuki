@@ -32,6 +32,12 @@ export function Label(props: {
   const type = textFaces();
   const density = densityDefaults();
   const face = () => type(props.variant ?? density().text);
+  const defaultTone = () =>
+    props.variant === "title" ||
+    props.variant === "subtitle" ||
+    props.variant === "display"
+      ? "strongInk"
+      : "foreground";
   return (
     <Text
       style={{
@@ -42,7 +48,7 @@ export function Label(props: {
         lineHeight: face().line,
         fontWeight: props.weight ?? weight.regular,
         fontSmoothing: textSmoothing(),
-        color: color()[props.tone ?? "ink"],
+        color: color()[props.tone ?? defaultTone()],
         numberOfLines: props.lines,
         ...(props.tracking
           ? { letterSpacing: tracking[props.tracking] * face().size }

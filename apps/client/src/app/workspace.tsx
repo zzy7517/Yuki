@@ -81,8 +81,7 @@ import {
   pendingProjectId,
 } from "../services/conversation-kind";
 import { createFocusAreas, FocusAreas } from "./focus-areas";
-import { chatColumnCap } from "../pages/tasks/reading-column";
-import { desktopSidebarCollapsed } from "./appearance-preferences";
+import { ChatColumn } from "../pages/tasks/reading-column";
 import { link, workspaceLocation } from "../navigation/location";
 import { sectionsOf } from "../navigation/routes";
 import { PhoneNavigation } from "../navigation/phone-tabs";
@@ -239,14 +238,11 @@ export function Workspace(props: {
         onPress={() => zen.showSidebar()}
       />
     ) : undefined;
-  const narrowChat = () =>
-    props.layout === "desktop" &&
-    desktopRail() &&
-    props.chatWidth === "standard";
-  effect(() => {
-    desktopSidebarCollapsed.set(props.layout === "desktop" && desktopRail());
+  const chatColumn = () => ({
+    width: props.chatWidth,
+    sidebarCollapsed: props.layout === "desktop" && desktopRail(),
+    rail: props.chatRail,
   });
-  const conversationWidth = () => chatColumnCap(props.chatWidth, narrowChat());
   const taskStack = signal<readonly string[]>([]);
   const task = computed(() => taskStack().at(-1) ?? "");
   const phone = () => layout() === "phone";
@@ -1205,9 +1201,6 @@ export function Workspace(props: {
             onTaskPage={page() === "chat" ? openChatTask : undefined}
             onAccessLost={leaveUnavailableChat}
             onRelatedTask={openRelatedTask}
-            contentWidth={conversationWidth()}
-            alignComposer={narrowChat()}
-            rail={props.chatRail}
             taskId={task()}
             onCloseTask={closeTask}
             phoneStatus={inlineStatus() ? status : undefined}
@@ -1843,11 +1836,13 @@ export function Workspace(props: {
     );
   };
   return (
-    <If when={waitingForHost()} else={workspace()}>
-      <PhoneHostSetup
-        noModel={!models().length}
-        hostName={hostDisplayOrigin(host.address()) || undefined}
-      />
-    </If>
+    <ChatColumn.Provider value={chatColumn}>
+      <If when={waitingForHost()} else={workspace()}>
+        <PhoneHostSetup
+          noModel={!models().length}
+          hostName={hostDisplayOrigin(host.address()) || undefined}
+        />
+      </If>
+    </ChatColumn.Provider>
   );
 }

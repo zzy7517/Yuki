@@ -465,7 +465,7 @@ for (const width of [1440, 1024, 390]) {
     // Collapsing still folds to just the header; expanding restores full height.
     await app.press("label:Thinking process");
     const collapsedWindow = app.layout("id:process-window")!;
-    expect(collapsedWindow.height).toBe(24);
+    expect(collapsedWindow.height).toBe(34);
     await app.press("label:Thinking process");
     expect(app.layout("id:process-window")!.height).toBe(afterWindow.height);
 
@@ -495,7 +495,7 @@ async function assertStopButtonFlush(
   const stopBox = app.layout("label:Stop")!;
   expect(stopBox.x + stopBox.width).toBe(windowBox.x + windowBox.width);
   expect(stopBox.y).toBeGreaterThanOrEqual(windowBox.y);
-  expect(stopBox.y + stopBox.height).toBeLessThanOrEqual(windowBox.y + 24);
+  expect(stopBox.y + stopBox.height).toBeLessThanOrEqual(windowBox.y + 34);
 
   if (width >= 600) {
     expect(app.viewStyle("label:Stop")?.backgroundColor ?? null).toBeNull();
@@ -509,7 +509,7 @@ async function assertStopButtonFlush(
   await app.press("id:process-window >> label:Thinking process");
   const collapsedWindow = app.layout("id:process-window")!;
   const collapsedStop = app.layout("label:Stop")!;
-  expect(collapsedWindow.height).toBe(24);
+  expect(collapsedWindow.height).toBe(34);
   expect(collapsedStop.x + collapsedStop.width).toBe(
     collapsedWindow.x + collapsedWindow.width,
   );

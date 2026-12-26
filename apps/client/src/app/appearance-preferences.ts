@@ -1,5 +1,10 @@
 import type { PaletteId } from "../components/palettes";
-import type { ChatWidth, Theme } from "../pages/settings/appearance";
+import {
+  chatWidths,
+  defaultChatWidth,
+  type ChatWidth,
+} from "../pages/tasks/reading-column";
+import type { Theme } from "../pages/settings/appearance";
 import { effect, setColorScheme, signal, Storage } from "nsh";
 import { onlyMode } from "../components/palettes";
 import { isLocalId } from "../components/local-themes";
@@ -7,31 +12,6 @@ import { readStored } from "../services/stored";
 const themeKey = "yuki.appearance";
 
 const chatWidthKey = "yuki.chat.width";
-
-/** The chat width, shared so the task page's column follows the same setting. */
-export const chatWidthPreference = signal<ChatWidth>("standard");
-/** The desktop sidebar folded to its icon rail. The standard chat width draws one step in then. */
-export const desktopSidebarCollapsed = signal(false);
-
-const chatWidths = ["extra-narrow", "compact", "wide", "standard"] as const;
-
-function storedChatWidth(stored: string | null): ChatWidth | undefined {
-  return chatWidths.find((width) => width === stored);
-}
-
-let chatWidthLoaded = false;
-
-/** Read the saved chat width once. The settings page writes the same signal. */
-export function ensureChatWidth(): void {
-  if (chatWidthLoaded) return;
-  chatWidthLoaded = true;
-  void readStored(chatWidthKey)
-    .then((stored) => {
-      const width = storedChatWidth(stored);
-      if (width) chatWidthPreference.set(width);
-    })
-    .catch(() => {});
-}
 
 const chatRailKey = "yuki.chat.rail";
 
@@ -84,9 +64,17 @@ export function createAppearancePreferences() {
     fonts.set(normalized);
     void Storage.setItem(fontsKey, JSON.stringify(normalized)).catch(() => {});
   }
-  ensureChatWidth();
+  const chatWidth = signal<ChatWidth>(defaultChatWidth);
+  let widthChosen = false;
+  void readStored(chatWidthKey)
+    .then((stored) => {
+      const width = chatWidths.find((choice) => choice === stored);
+      if (width && !widthChosen) chatWidth.set(width);
+    })
+    .catch(() => {});
   function changeChatWidth(width: ChatWidth) {
-    chatWidthPreference.set(width);
+    widthChosen = true;
+    chatWidth.set(width);
     void Storage.setItem(chatWidthKey, width).catch(() => {});
   }
   void readStored(themeKey)
@@ -101,7 +89,7 @@ export function createAppearancePreferences() {
   return {
     theme,
     fonts,
-    chatWidth: chatWidthPreference,
+    chatWidth,
     chatRail,
     paletteId,
     changeTheme,

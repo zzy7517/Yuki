@@ -7,7 +7,7 @@ import { motion, passing } from "../../components/motion";
 import { icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Badge, Card, Disclosure, Icon } from "../../ui";
-import { StatusDot } from "../../components/status-dot";
+import { sidebarStatusColor, StatusDot } from "../../components/status-dot";
 import { useHost } from "../../services/host";
 import { dispatchLabel } from "./dispatch";
 import { runLine, runTone, runUnderWay } from "./facts";
@@ -137,6 +137,7 @@ export function taskNeedsAttention(task: BoardTaskView): boolean {
 }
 
 export function TaskGlyph(props: {
+  sidebar?: boolean;
   status: BoardTaskStatus;
   size?: number;
   tone?: keyof typeof light | undefined;
@@ -145,7 +146,12 @@ export function TaskGlyph(props: {
   const c = colors();
   const shape = (status: BoardTaskStatus, tone?: keyof typeof light) =>
     statusShapes[status]
-      .replaceAll("currentColor", c()[tone ?? tones[status]])
+      .replaceAll(
+        "currentColor",
+        props.sidebar
+          ? sidebarStatusColor(c(), tone ?? tones[status])
+          : c()[tone ?? tones[status]],
+      )
       .replaceAll("paper", c().canvas);
   // A status becoming another: the one leaving fades off the one arriving (`motion.check`), so
   // a circle turning into a check reads as one mark changing rather than two drawn over each

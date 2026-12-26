@@ -152,6 +152,7 @@ export function preserveActiveHitIndex(
 export function highlightTextViewDocument(
   document: TextViewDocument,
   rawQuery: string,
+  color: string,
 ): TextViewDocument {
   const query = normalizeSearchQuery(rawQuery);
   if (!query) return document;
@@ -170,6 +171,7 @@ export function highlightTextViewDocument(
       }
       pieces.push({
         type: "highlight",
+        color,
         content: [
           { type: "text", text: node.text.slice(range.start, range.end) },
         ],
@@ -203,14 +205,19 @@ export function searchHighlightPlugin(): TextPlugin {
   return {
     name: "timeline-search-highlight",
     view: {
-      shown: () => {
+      shown: (view) => {
         const search = TimelineSearchHighlight();
         return {
           touches: ({ markdown }) => {
             const query = search.query();
             return Boolean(query) && hasSearchMatch(markdown, query);
           },
-          document: (doc) => highlightTextViewDocument(doc, search.query()),
+          document: (doc) =>
+            highlightTextViewDocument(
+              doc,
+              search.query(),
+              view.theme.colors.highlight,
+            ),
         };
       },
     },

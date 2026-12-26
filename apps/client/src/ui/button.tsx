@@ -115,7 +115,7 @@ export function Button(props: {
         ? "red"
         : press.hovered() && props.hoverTone
           ? props.hoverTone
-          : (props.labelTone ?? "ink");
+          : (props.labelTone ?? "foreground");
   return (
     <View
       {...picker}

@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { palette } from "../src/components/theme";
 
 // A text shown (`TextSystem.View`, nsh TextView) with the view half of its plugins: the blocks the
 // editor makes come back as the same blocks, and a plugin's two halves both take effect.
@@ -33,6 +34,28 @@ test("a plugin's editor half and view half both take effect", async () => {
   expect(app.shows("text:view-looks: 2")).toBe(true);
 });
 
+test("controls, headings and both prose paths use their dark reading roles", async () => {
+  const app = await open("./fixtures/reading.tsx", {
+    width: 800,
+    height: 720,
+    locale: "en-US",
+    colorScheme: "dark",
+  });
+  const c = palette("dark");
+  await app.waitFor("text:Heading");
+  expect(app.spanStyle("text:Reading").color).toBe(c.foreground + "ff");
+  for (const title of ["Heading", "强调", "重点"])
+    expect(app.spanStyle(`text:${title}`).color).toBe(c.strongInk + "ff");
+  for (const code of ["inline", "example"]) {
+    const style = app.spanStyle(`text:${code}`);
+    expect(style.color).toBe(c.ink + "ff");
+    expect(style.backgroundColor).toBe(c.inlineCode);
+  }
+  expect(app.shows("label:Pull request")).toBe(true);
+  expect(app.shows("label:Issue")).toBe(true);
+  app.dispose();
+});
+
 test("chat paragraphs have breathing room without padding single breaks or compact text", async () => {
   const app = await open("./fixtures/reading.tsx", {
     width: 600,
@@ -45,6 +68,6 @@ test("chat paragraphs have breathing room without padding single breaks or compa
   expect(height("Paragraphs") - height("Lines")).toBe(12);
   expect(height("Streaming")).toBe(height("Paragraphs"));
   expect(height("Compact")).toBe(44);
-  expect(height("List") - height("Lines")).toBe(2);
+  expect(height("List") - height("Lines")).toBe(8);
   app.dispose();
 });

@@ -4,7 +4,10 @@ import { colors, Label, row } from "../../components";
 import { canHover } from "../../components/menu";
 import { hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
-import { LinearStatusIcon } from "../../components/status-dot";
+import {
+  sidebarStatusColor,
+  LinearStatusIcon,
+} from "../../components/status-dot";
 import {
   border,
   control,
@@ -440,7 +443,7 @@ export function LeaderTasks(props: {
                   >
                     <LinearStatusIcon
                       kind={glyphKind()}
-                      color={c()[state().iconTone]}
+                      color={sidebarStatusColor(c(), state().iconTone)}
                       size={icon.md}
                       testID={`leader-task-state-${glyphKind()}-${task().id}`}
                     />

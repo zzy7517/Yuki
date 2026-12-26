@@ -134,7 +134,7 @@ export function SectionHeader(props: {
           <Label
             weight={weight.strong}
             lines={1}
-            tone={props.muted ? "muted" : "ink"}
+            tone={props.muted ? "muted" : "foreground"}
           >
             {props.title}
           </Label>

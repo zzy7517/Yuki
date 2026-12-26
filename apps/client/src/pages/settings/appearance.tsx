@@ -40,6 +40,7 @@ import {
   settingTriggerStyle,
   SettingTitle,
 } from "../../ui";
+import { chatWidths, type ChatWidth } from "../tasks/reading-column";
 import { SettingsPageContainer } from "./layout";
 import { pickThemeFile, rolesOf } from "./theme-file";
 import { ThemeTile } from "./theme-preview";
@@ -53,10 +54,11 @@ export type Theme = keyof typeof themeLabels;
 const widthLabels = {
   "extra-narrow": "extraNarrow",
   compact: "narrow",
+  comfortable: "comfortable",
   standard: "standard",
   wide: "full",
 } as const;
-export type ChatWidth = keyof typeof widthLabels;
+export type { ChatWidth };
 /** A font's field: a font's name is short, and the line under its name wants the rest. */
 const fontFieldWidth = 144;
 /** How tall the box holding an exported theme's file is, to scroll in. */
@@ -386,8 +388,12 @@ export function Appearance(
         <SettingGroup title={text("chat")}>
           <ChoiceRow
             title={text("chatWidth")}
-            hint={text("chatWidthHint")}
-            choices={["extra-narrow", "compact", "standard", "wide"] as const}
+            hint={text(
+              !phone && props.chatWidth === "comfortable"
+                ? "comfortableWidthHint"
+                : "chatWidthHint",
+            )}
+            choices={chatWidths}
             value={props.chatWidth}
             name={(width) => text(widthLabels[width])}
             set={props.onChatWidth}

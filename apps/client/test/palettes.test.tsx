@@ -1,6 +1,7 @@
 import { setColorScheme } from "nsh";
 import { expect, test } from "nsh/test";
 import { storedPalette } from "../src/app/appearance-preferences";
+import { sidebarStatusColor } from "../src/components/status-dot";
 import { onlyMode, paletteIds } from "../src/components/palettes";
 import { palette, textSmoothing } from "../src/components/theme";
 
@@ -37,6 +38,12 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
     "#191a1d",
     "#e4e5e7",
   ]);
+  expect(contrast(night.foreground, night.canvas)).toBeLessThanOrEqual(13);
+  expect(contrast(night.strongInk, night.canvas)).toBeLessThanOrEqual(16.3);
+  expect(luminance(night.mutedInk)).toBeLessThan(luminance(night.foreground));
+  expect(luminance(night.foreground)).toBeLessThan(luminance(night.ink));
+  expect(luminance(night.ink)).toBeLessThan(luminance(night.strongInk));
+  expect(day.foreground).toBe(day.ink);
   expect(day.chrome).toBe(day.surface);
   expect(night.chrome).toMatch(/^#[0-9a-f]{8}$/i);
   expect(luminance(night.canvas)).toBeLessThan(luminance(night.surface));
@@ -82,6 +89,20 @@ test("prose keeps system smoothing while dark controls stay antialiased", () => 
     expect(textSmoothing()).toBe("auto");
   } finally {
     setColorScheme("system");
+  }
+});
+
+test("sidebar activity icons keep their contrast and leave warnings and failures alone", () => {
+  for (const mode of modes) {
+    const c = palette(mode);
+    for (const tone of ["red", "warning", "faint"] as const)
+      expect(sidebarStatusColor(c, tone)).toBe(c[tone]);
+    for (const tone of ["blue", "green"] as const) {
+      const quiet = sidebarStatusColor(c, tone);
+      expect(quiet).not.toBe(c[tone]);
+      expect(quiet.length).toBe(7);
+      expect(contrast(quiet, c.surface)).toBeGreaterThan(3);
+    }
   }
 });
 
