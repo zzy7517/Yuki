@@ -4,13 +4,15 @@
  * (the page's and the TUI's WebSocket) and one that does not (the phone's).
  */
 import type { ClientFrame } from "@yuki/client-wire-proto";
-import type { WireSocketEvents, WireState } from "../src/wire";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   initialWireState,
   wakeOnPageEvents,
   Wire,
   WireError,
+  type WireOptions,
+  type WireSocketEvents,
+  type WireState,
 } from "../src/wire";
 
 class Socket {
@@ -53,7 +55,10 @@ const snapshot = (value: unknown, revision = "1") => ({
 });
 
 function setup(
-  timing: { heartbeatMs?: number; heartbeatTimeoutMs?: number } = {},
+  timing: Pick<
+    WireOptions,
+    "heartbeatMs" | "heartbeatTimeoutMs" | "retryDelayMs"
+  > = {},
 ) {
   let state = initialWireState();
   const store = {
@@ -376,6 +381,66 @@ describe("an attempt that never hears hello", () => {
 });
 
 describe("waking", () => {
+  it("resumes a paused retry with the same subscriptions, without replaying calls", async () => {
+    const { wire, last, sockets } = setup({ retryDelayMs: () => 700 });
+    const release = wire.subscribe("t");
+    last().receive(hello());
+    const call = wire.call("a", "go");
+    last().events.close();
+    expect(wire.pauseRetries()).toBe(true);
+    await expect(call).rejects.toMatchObject({ code: "disconnected" });
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(1);
+    wire.wake();
+    last().receive(hello());
+    expect(last().sent).toEqual([{ op: "subscribe", target: "t" }]);
+    last().events.close();
+    vi.advanceTimersByTime(699);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(3);
+    release();
+    wire.close();
+  });
+
+  it("shortens an outstanding ping but repeated wakeups cannot extend it", () => {
+    const { wire, last, state } = setup();
+    const socket = last();
+    socket.receive(hello({}, { heartbeat: true }));
+    vi.advanceTimersByTime(15_000);
+    wire.wake(5000);
+    vi.advanceTimersByTime(4000);
+    wire.wake(5000);
+    expect(pings(socket)).toBe(1);
+    vi.advanceTimersByTime(1000);
+    expect(socket.closed).toBe(true);
+    expect(state().status).toBe("reconnecting");
+    wire.close();
+  });
+
+  it("a host frame clears the short wake deadline without shortening normal heartbeats", () => {
+    const { wire, last, state } = setup();
+    last().receive(hello({}, { heartbeat: true }));
+    wire.wake(5000);
+    last().receive({ type: "pong" });
+    vi.advanceTimersByTime(21_000);
+    expect(pings(last())).toBe(2);
+    expect(state().status).toBe("open");
+    wire.close();
+  });
+
+  it("limits an old handshake on wake but leaves the new attempt its full timeout", () => {
+    const { wire, last, sockets } = setup();
+    const stuck = last();
+    wire.wake(5000);
+    vi.advanceTimersByTime(5100);
+    expect(stuck.closed).toBe(true);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(6000);
+    expect(last().closed).toBe(false);
+    wire.close();
+  });
+
   it("reconnects at once instead of waiting out a long pause", () => {
     const { wire, sockets, last } = setup();
     // In the background: every attempt fails, and the pause grows to its cap.

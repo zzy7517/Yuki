@@ -92,6 +92,12 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 手机和平板保留扫码和粘贴配对链接。平板使用 [ConnectionFormDialog](../../apps/client/src/pages/connection/visuals.tsx)，扫码时让出整个屏幕，手机继续使用全屏表单。验证见[启动链路](../../scripts/mac-desktop-host.test.mjs)和[连接界面](../../apps/client/test/connection-convergence.test.tsx)。
 
+## 手机配对
+
+[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
+
+配对中断时，[selectDialCredential](../../apps/client/src/services/relay-transport.ts) 优先尝试已保存的待确认凭据，即使原邀请已过期。已关闭连接的回调不能再修改设备凭据。断网和回到前台时的行为见[手机中转](../state-machines.md#手机中转)。验证见[中转连接](../../apps/client/test/relay-connection.test.tsx)、[凭据恢复](../../apps/client/test/relay-transport.test.ts)和[远程连接设置](../../apps/client/test/remote-access-settings.test.tsx)。
+
 ## 更新与重连
 
 「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/product.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，旧主机缺字段或值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。
