@@ -39,7 +39,7 @@ import {
  * without asking anyone.
  */
 import type { Row, Store } from "../store";
-import { FINISHED_SQL } from "./status";
+import { DEFAULT_TASK_STATUS, FINISHED_SQL } from "./status";
 import { newId } from "../store";
 
 /**
@@ -555,7 +555,7 @@ export class TaskStore {
   create(input: NewTask): TaskRecord {
     const id = newId();
     const now = Date.now();
-    const status = input.status ?? "todo";
+    const status = input.status ?? DEFAULT_TASK_STATUS;
     // The directories it works in, the first first: one row each, and the task's own columns are
     // the first row's. The project it belongs to is its own column, not a directory's.
     const directoryIds = input.directoryIds ?? [];

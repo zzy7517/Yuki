@@ -8,6 +8,7 @@ import type {
   Usage,
   ViewMessageRow,
 } from "@yuki/client-contracts";
+import { bindParticipantSession } from "../conversations/participant-session";
 import { charge, reconcileRequests } from "../usage/requests";
 import { RETENTION_MS } from "../usage";
 import { modelAskedFor } from "./model-id";
@@ -299,13 +300,17 @@ export class SessionStore {
     return row === undefined ? undefined : recordOf(row);
   }
 
-  markTold(sessionId: string, conversationId: string, seq: number): void {
+  #saveSeen(sessionId: string, conversationId: string, seq: number): void {
     this.#store.run(
       "INSERT INTO session_seen (session_id, conversation_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (session_id, conversation_id) DO UPDATE SET last_seq = excluded.last_seq",
       sessionId,
       conversationId,
       seq,
     );
+  }
+
+  markTold(sessionId: string, conversationId: string, seq: number): void {
+    this.#saveSeen(sessionId, conversationId, seq);
     this.#store.run(
       "UPDATE participant SET last_seq = ? WHERE session_id = ? AND conversation_id = ? AND last_seq < ?",
       seq,
@@ -762,32 +767,23 @@ export class SessionStore {
     this.#store.transaction(() => {
       if (isNew) this.insert(record);
       const marks = input.marks();
-      // What the instance leaving was shown each chat stays with it, for a turn that goes back.
-      if (current !== undefined)
-        for (const mark of marks)
+      if (current) {
+        for (const mark of marks) {
           if (mark.sessionId === current.id)
-            this.#store.run(
-              "INSERT INTO session_seen (session_id, conversation_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (session_id, conversation_id) DO UPDATE SET last_seq = excluded.last_seq",
-              current.id,
-              mark.conversationId,
-              mark.lastSeq,
-            );
-      for (const mark of marks) {
-        const told = this.seen(record.id, mark.conversationId);
-        // How far this instance was shown the chat, and no further back than where the agent's
-        // context starts in it.
-        const shown = Math.max(told, mark.from ?? 0);
-        this.#store.run(
-          "UPDATE participant SET session_id = ?, last_seq = ? WHERE conversation_id = ? AND agent_id = ?",
-          record.id,
-          shown,
-          mark.conversationId,
-          record.agentId,
-        );
-        // The context went on in that chat without this instance: what it got to there is handed
-        // over by the caller.
-        if (mark.lastSeq > shown)
-          carried.set(mark.conversationId, { from: shown, upTo: mark.lastSeq });
+            this.#saveSeen(current.id, mark.conversationId, mark.lastSeq);
+        }
+      }
+      for (const { conversationId, lastSeq, from = 0 } of marks) {
+        // A context-clear divider is a lower bound even for an older instance.
+        const shown = Math.max(this.seen(record.id, conversationId), from);
+        bindParticipantSession(this.#store, {
+          conversationId,
+          agentId: record.agentId,
+          sessionId: record.id,
+          lastSeq: shown,
+        });
+        if (lastSeq > shown)
+          carried.set(conversationId, { from: shown, upTo: lastSeq });
       }
       this.#store.run(
         "INSERT INTO agent_context (project_id, agent_id, session_id) VALUES (?, ?, ?) ON CONFLICT (project_id, agent_id) DO UPDATE SET session_id = excluded.session_id",
@@ -804,16 +800,20 @@ export class SessionStore {
     this.#store.run("UPDATE session SET cwd = ? WHERE id = ?", cwd, id);
   }
 
+  #bindFreshSession({ id, agentId, conversationId }: SessionRecord): void {
+    if (conversationId === null) return;
+    bindParticipantSession(this.#store, {
+      conversationId,
+      agentId,
+      sessionId: id,
+      lastSeq: 0,
+    });
+  }
+
   insertForMember(record: SessionRecord): void {
     this.#store.transaction(() => {
       this.insert(record);
-      // A fresh session replaces the previous one only for this member.
-      this.#store.run(
-        "UPDATE participant SET session_id = ?, last_seq = 0 WHERE conversation_id = ? AND agent_id = ?",
-        record.id,
-        record.conversationId,
-        record.agentId,
-      );
+      this.#bindFreshSession(record);
     });
   }
 
@@ -959,28 +959,19 @@ export class SessionStore {
         agentId,
         ...ids,
       );
-      // The next wake makes a session on the new runtime and points the member at it. Its mark
-      // goes back to the start with it: the new runtime's session was told nothing of what was
-      // said here, so the member is shown the conversation again, its own replies among it.
+      // Independent chats replay from scratch. Legacy shared contexts need their
+      // marks to brief the next instance on what happened in the other chats.
       this.#store.run(
         `UPDATE participant SET session_id = NULL, last_seq = 0
           WHERE agent_id = ? AND conversation_id NOT IN (${SHARED_CHATS})`,
         agentId,
       );
-      // In a project whose chats share the agent's context there is no session to point at until
-      // its next turn makes one. The mark stays: it is how far the agent was shown that chat, and
-      // the instance made next is told that much of the other chats as background.
-      this.#store.transaction(() => {
-        this.#store.run(
-          `UPDATE participant SET session_id = NULL
-            WHERE agent_id = ? AND session_id IS NOT NULL AND conversation_id IN (${SHARED_CHATS})`,
-          agentId,
-        );
-        this.#store.run(
-          "DELETE FROM agent_context WHERE agent_id = ?",
-          agentId,
-        );
-      });
+      this.#store.run(
+        `UPDATE participant SET session_id = NULL
+          WHERE agent_id = ? AND session_id IS NOT NULL AND conversation_id IN (${SHARED_CHATS})`,
+        agentId,
+      );
+      this.#store.run("DELETE FROM agent_context WHERE agent_id = ?", agentId);
     });
 
     return records;
@@ -1008,10 +999,7 @@ export class SessionStore {
     const { conversationId, agentId } = record;
     this.#store.transaction(() => {
       this.retire(record.id);
-      // A run's session is its task's, not a conversation's; one that was a member's side after
-      // all takes its mark back to the start as `retireAgent` does for the sides it retires
-      // itself, so the member is told the conversation again. Only while the member still points
-      // here: a session it was moved on to since is not this one's to undo.
+      // Late retirement must not detach a replacement or reset its progress.
       if (conversationId !== null)
         this.#store.run(
           "UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ? AND agent_id = ? AND session_id = ?",
@@ -1097,17 +1085,8 @@ export class SessionStore {
         record.id,
       );
       this.insert(next);
-      // The member keeps the new session, and its mark goes back to the start: this one was told
-      // nothing of what was said before it, so its next wake is shown the conversation again.
-      if (record.conversationId !== null)
-        this.#store.run(
-          "UPDATE participant SET session_id = ?, last_seq = 0 WHERE conversation_id = ? AND agent_id = ?",
-          next.id,
-          record.conversationId,
-          record.agentId,
-        );
-      // The instance of a context moves the same way: it is the context's current one now, and
-      // every chat of the project's mark on the agent starts over with it.
+      this.#bindFreshSession(next);
+      // Legacy project instances can have several participants bound to the same session.
       if (record.projectId !== null) {
         this.#store.run(
           "UPDATE agent_context SET session_id = ? WHERE session_id = ?",

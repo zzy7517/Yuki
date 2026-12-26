@@ -13,7 +13,6 @@ export const CODE_REVIEW_MANIFEST: HostPluginManifest = {
     "storage:own",
     "wire:ops",
     "ui:actions",
-    "events:read",
     "workspace:read",
     "review:session",
   ],

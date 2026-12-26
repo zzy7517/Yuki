@@ -306,6 +306,9 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
       taskRuns: false,
     });
     try {
+      expect(
+        world.host.product.plugins.get(CODE_REVIEW_PLUGIN_ID)?.capabilities,
+      ).not.toContain("events:read");
       const worker = await world.agent("Worker", "claude");
       await world.agent("Reviewer", "codex");
       const { project } = await world.project(repoDir);
@@ -446,6 +449,31 @@ describe("Phase 2 & 3: Code Review, Diff Explain, Priority/NextAction, and Triag
         taskId: task.id,
       })) as { report: DiffExplainReport | null };
       expect(fetchedExplain.report?.viewedFiles).toEqual(["src/index.ts"]);
+
+      for (const [plugin, saved] of [
+        ["codeReview", report],
+        ["diffExplain", explainReport],
+      ] as const) {
+        const { taskId, directoryId, baseRef, headSha } = saved;
+        const get = (query: Record<string, string>) =>
+          world.call(plugin, "get", { taskId, ...query });
+        // A partial key asks for the latest report in this directory. A complete
+        // key must never return a different revision, even if it is the latest.
+        expect(await get({ directoryId, baseRef: "missing" })).toMatchObject({
+          report: { headSha, baseRef },
+        });
+        expect(await get({ directoryId: "elsewhere" })).toEqual({
+          report: null,
+        });
+        expect(await get({ directoryId, baseRef, headSha: "missing" })).toEqual(
+          {
+            report: null,
+          },
+        );
+        expect(await get({ directoryId, baseRef, headSha })).toMatchObject({
+          report: { headSha, baseRef },
+        });
+      }
 
       const localExplain = (await world.call(
         "diffExplain",

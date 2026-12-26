@@ -1,6 +1,5 @@
 import {
   cleanup,
-  context,
   effect,
   Overlay,
   safeArea,
@@ -40,9 +39,6 @@ interface ActiveHost {
   depth: number;
   seq: number;
 }
-
-/** Current dialog/modal nesting depth so root hosts never shadow open dialogs regardless of mount order. */
-export const NotificationDepth = context<() => number>(() => 0);
 
 const activeHosts = signal<ActiveHost[]>([]);
 let nextHostId = 0;
@@ -252,12 +248,11 @@ export function NotificationHost(props: {
   };
   const layout = Screen();
   const host = Host();
-  const inheritedDepth = NotificationDepth();
   const id = ++nextHostId;
 
   effect(() => {
     const active = props.active !== false;
-    const depth = props.depth ?? inheritedDepth();
+    const depth = props.depth ?? 0;
     untracked(() => {
       if (active) {
         activeHosts.update((all) => {

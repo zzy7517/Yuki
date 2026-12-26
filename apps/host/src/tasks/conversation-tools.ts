@@ -1,48 +1,12 @@
-/*
- * The tools a chat session is opened with: what a bot talking in a conversation can ask of the
- * board, and how it hands work to another agent.
+/**
+ * A chat can inspect projects and agents, propose work and follow its progress.
+ * Tools requiring a running task, including finish_task and create_subtask, live
+ * in tools.ts. TaskProposals applies the current draft setting on each call.
  *
- * A chatting bot dispatches work the way the user asks for it (Multica's chat flow): look first
- * (`list_agents`, `list_tasks`, `get_task`),
- * then propose (`draft_task`), then follow up (`comment_task`).
- *
- * What is here and what is not:
- * - The executor's tools stay the executor's (`tools.ts`): `finish_task`, `ask_user`, `update_task`
- *   and `create_subtask` speak for a run of a task, and a chat session works on none. `get_task`
- *   is shared, so a model reads a task the same way wherever it asks.
- * - Nothing is created on the bot's own initiative: the descriptions say so, and the tools are the
- *   only way to make a task from a chat. By default a proposal is a draft the user confirms, edits
- *   or discards (`drafts.ts`); with `tasks.createTasksDirectly` on it is the task at once
- *   (`proposals.ts`), and either way the setting is read at the call, not when the session opened.
- * - Who a task may be given to is not limited to the chat's members (the single-bot chat of PR #33
- *   has one): any agent of this host that can run on the machine of every project the chat works
- *   in. `list_agents` says which those are, and why not for the others.
- * - The same project and parent with a title that reads the same is one piece of work: a second
- *   task is refused unless `allow_duplicate` says it was meant (`proposals.ts`).
- * - The global Leader sees every project's work (`ADR-0004`, `docs/project-leader.md`):
- *   `list_tasks` reads `scope: "leading"` (by the role of the turn, never the model's word,
- *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); that scope is
- *   the global Leader's door only, and all task scopes stay within the projects of that role.
- *   `list_projects` says which code projects exist and which host each is on;
- *   `list_host_runtimes` checks which runtimes are actually available on a host;
- *   `list_agents` says which custom agents exist and where each is working. The tools for asking
- *   another agent are `../collab/`.
- *
- * The words the model reads are where the discipline is: a model that is told only when
- * the user asked, and what a draft means, does not announce a task that nobody confirmed.
- *
- * Guidance across the tools goes in the MCP server's `instructions` (`serveMcpTools`), which the
- * runtime shows the model once per session. A conversation's briefing (`conversations/briefing.ts`)
- * is untouched: it is the message a woken agent reads, said on every wake, and a paragraph of tool
- * guidance there would drown the message it is about.
+ * The Leader's role and visible projects come from the turn (ADR-0004).
+ * Refresh authorization after runtime discovery and before writing a proposal.
  */
-import {
-  bugReviewProperty,
-  bugReviewSpec,
-  workerProperties,
-  withSkills,
-  type WorkerRuntime,
-} from "./worker-runtime";
+import type { WorkerRuntime } from "./worker-runtime";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -56,7 +20,9 @@ import {
   leaderCommentData,
   TASK_STATUSES,
 } from "@yuki/client-contracts";
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool } from "@botiverse/oar/mcp";
+import { failure, schema, stringOf } from "./tool-input";
+import { requireTask } from "./graph";
 import type { Agents } from "../agents";
 import type { Artifacts } from "../artifacts";
 import {
@@ -83,8 +49,10 @@ import {
   PROPOSAL_CONSTRAINTS_RULE,
   projectsOf,
   proposalSaid,
-  proposedDescription,
-  rejectWorkspaceArg,
+  proposalSchema,
+  proposalText,
+  proposalStart,
+  proposalExecution,
 } from "./proposals";
 import { executorOf } from "./store";
 import {
@@ -256,26 +224,6 @@ export const DISPATCH_INSTRUCTIONS = [
   ARTIFACT_TOOLS_INSTRUCTIONS,
 ].join("\n\n");
 
-/** A failure the model can act on, from anything the board refused. */
-const failure = (error: unknown): HostToolResult => ({
-  content: [
-    {
-      type: "text",
-      text: error instanceof Error ? error.message : String(error),
-    },
-  ],
-  isError: true,
-});
-
-/** One of the fields a model sends, as a string when it sent one. */
-function stringOf(
-  input: Readonly<Record<string, unknown>>,
-  key: string,
-): string | undefined {
-  const value = input[key];
-  return typeof value === "string" ? value : undefined;
-}
-
 /** A list of strings a model sent; absent is none, and anything else is refused. */
 function stringsOf(
   input: Readonly<Record<string, unknown>>,
@@ -289,18 +237,6 @@ function stringsOf(
     .map((one) => one.trim())
     .filter((one) => one !== "");
 }
-
-/** A tool's input: an object of the given properties, the required ones required. */
-const schema = (
-  properties: Record<string, unknown>,
-  required: readonly string[] = [],
-  closed = false,
-) => ({
-  type: "object",
-  properties,
-  ...(required.length === 0 ? {} : { required }),
-  ...(closed ? { additionalProperties: false } : {}),
-});
 
 /**
  * The tools of one chat session: `agentId` is the agent the session is, `conversationId` the
@@ -912,8 +848,7 @@ export function conversationTools(
 
   /** The task a name or number stands for, or a refusal naming it. */
   const taskOf = (asked: string) => {
-    const task = board.find(asked.trim());
-    if (task === undefined) throw new Error(`no such task: ${asked}`);
+    const task = requireTask(asked, board.find(asked.trim()));
     authorize(task.projectId);
     return task;
   };
@@ -931,67 +866,7 @@ export function conversationTools(
       "draft the user confirms or, when they have turned drafts off in the settings, the task " +
       "itself. Write the goal, known facts/boundaries, and acceptance for a reader who knows " +
       `nothing else. ${PROPOSAL_CONSTRAINTS_RULE}`,
-    inputSchema: schema(
-      {
-        title: {
-          type: "string",
-          description: "A short title for this piece of work",
-        },
-        goal: { type: "string", description: "What it should achieve" },
-        decided: {
-          type: "string",
-          description:
-            "What you have already established, so the executor need not rediscover it",
-        },
-        acceptance: {
-          type: "string",
-          description: "How it will be judged done",
-        },
-        project: {
-          type: "string",
-          description:
-            "The target project, by name, name@host, path, or id, as list_projects names them. Required when this " +
-            "chat is not bound to a project; optional in a project chat to dispatch work to another project",
-        },
-        ...workerProperties,
-        bug_review: bugReviewProperty,
-        assignee: {
-          type: "string",
-          description:
-            "The agent to do it, by name or id, as list_agents names them. It has " +
-            "to run on the machine of the target project: list_agents says which do",
-        },
-        status: {
-          type: "string",
-          enum: ["todo", "backlog"],
-          description:
-            "todo (starts as soon as it is on the board, the default) or backlog (put on the board and started when the user moves it)",
-        },
-        base: {
-          type: "string",
-          description:
-            "The branch, commit or `#N` of another task the worktree starts at; absent is the project checkout's HEAD",
-        },
-        parent: {
-          type: "string",
-          description:
-            "The task this one is a subtask of, by #number or id; absent is none. The parent then takes its status from its subtasks",
-        },
-        depends_on: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "The tasks this one waits for, by #number or id: it starts once they are in review or done",
-        },
-        allow_duplicate: {
-          type: "boolean",
-          description:
-            "Only when this really is another task of the same name: without it a task already open with this title, in this project and under this parent, is refused and named",
-        },
-      },
-      ["title", "goal", "acceptance"],
-      true,
-    ),
+    inputSchema: proposalSchema("chat"),
     async handler(input) {
       try {
         const currentChat = conversation();
@@ -1001,13 +876,10 @@ export function conversationTools(
             : checkChainDepthBudget(
                 deps.turnChainDepth(who.agentId, currentChat.id),
               );
-        const title = stringOf(input, "title")?.trim() ?? "";
-        if (title === "") throw new Error("a task needs a title");
-        const description = withSkills(proposedDescription(input), input);
-        const asked = stringOf(input, "assignee")?.trim() ?? "";
+        const { title, description, askedAssignee, askedProject } =
+          proposalText(input, "chat");
         const askedParent = stringOf(input, "parent")?.trim() ?? "";
         const parent = askedParent === "" ? undefined : taskOf(askedParent);
-        const askedProject = stringOf(input, "project")?.trim() ?? "";
         let targetProject: ProjectRecord | undefined;
         if (askedProject !== "") {
           targetProject = resolveProject(askedProject);
@@ -1046,24 +918,22 @@ export function conversationTools(
           leaderAtOpen,
           parent?.machineId ?? undefined,
         );
-        if (role() !== leaderAtOpen || conversation().id !== source)
-          throw new Error("Leader changed. Retry in a new turn.");
-        if (projectId) authorize(projectId);
+        const checkSource = () => {
+          if (role() !== leaderAtOpen || conversation().id !== source)
+            throw new Error("Leader changed. Retry in a new turn.");
+          if (projectId) authorize(projectId);
+        };
+        checkSource();
         const assignee =
-          selected?.id ?? resolveAssignee(asked, agents) ?? who.agentId;
-        const modelOverride = selected?.modelOverride;
+          selected?.id ?? resolveAssignee(askedAssignee, agents) ?? who.agentId;
         deps.assigneeFits(
           conversation().id,
           assignee,
           parent?.id,
           parent === undefined ? targetProject?.id : undefined,
         );
-        rejectWorkspaceArg(input);
-        const status = stringOf(input, "status") ?? "todo";
-        if (status !== "todo" && status !== "backlog")
-          throw new Error(`status is todo or backlog, not ${status}`);
-        const base = stringOf(input, "base")?.trim();
-        if (base?.startsWith("#") && ledProjects()) taskOf(base);
+        const start = proposalStart(input);
+        if (start.base?.startsWith("#") && ledProjects()) taskOf(start.base);
         const seenDeps = new Set<string>();
         const dependsOn: { taskId: string; requireDone: boolean }[] = [];
         for (const askedDep of stringsOf(input, "depends_on")) {
@@ -1076,19 +946,15 @@ export function conversationTools(
           seenDeps.add(task.id);
           dependsOn.push({ taskId: task.id, requireDone: false });
         }
-        const review = bugReviewSpec(input.bug_review);
         const data: TaskDraftData = {
-          ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
-          ...(review ? { bugReview: review } : {}),
+          ...proposalExecution(input, selected),
           title,
           description,
-          status,
+          ...start,
           assignee,
-          ...(modelOverride ? { modelOverride } : {}),
           ...(parent === undefined && targetProject !== undefined
             ? { projectId: targetProject.id }
             : {}),
-          ...(base === undefined || base === "" ? {} : { base }),
           ...(parent === undefined ? {} : { parentId: parent.id }),
           ...(dependsOn.length === 0 ? {} : { dependsOn }),
         };
@@ -1098,11 +964,7 @@ export function conversationTools(
           data,
           allowDuplicate: input.allow_duplicate === true,
           ...(budget === undefined ? {} : { chainDepth: budget.nextDepth }),
-          beforeCreate: () => {
-            if (role() !== leaderAtOpen || conversation().id !== source)
-              throw new Error("Leader changed. Retry in a new turn.");
-            if (projectId) authorize(projectId);
-          },
+          beforeCreate: checkSource,
           ...(deps.turnOf === undefined
             ? {}
             : {

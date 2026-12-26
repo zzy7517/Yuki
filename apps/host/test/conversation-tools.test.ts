@@ -22,6 +22,7 @@ import {
   type ConversationToolDeps,
 } from "../src/tasks/conversation-tools";
 import { taskTools } from "../src/tasks/tools";
+import type { RunRecord } from "../src/tasks/runs";
 
 /* ---------------------------------------------------------------- what a call says */
 
@@ -331,6 +332,46 @@ function depsOf(options: {
 }
 
 const who = { agentId: "ada", conversationId: "chat" };
+
+function proposalTools() {
+  const parentTask = taskOf({
+    number: 1,
+    title: "Parent task",
+    assigneeAgentId: "ada",
+  });
+  const base = depsOf({ tasks: [parentTask] });
+  const workerDeps: Parameters<typeof taskTools>[0] = {
+    board: {
+      ...base.board,
+      update: vi.fn(),
+      isPlan: () => false,
+    },
+    runner: {
+      workingRunOf: () => ({ id: "run-1", taskId: parentTask.id }) as RunRecord,
+      requireGoing: vi.fn(),
+      submit: vi.fn(),
+      answer: vi.fn(),
+    },
+    agentOf: base.agentOf,
+    proposals: base.proposals,
+    questions: {
+      ask: vi.fn(),
+      cancelPendingOf: vi.fn(),
+      waiting: () => null,
+    },
+    proposalConversation: () => conversation.id,
+  };
+  const workerTools = taskTools(workerDeps, {
+    agentId: "ada",
+    taskId: parentTask.id,
+  });
+  return {
+    chatTools: conversationTools(base, who),
+    workerTools,
+    written: base.written,
+    parentTask,
+  };
+}
 
 /* ---------------------------------------------------------------- the tests */
 
@@ -1166,52 +1207,65 @@ describe("the tools of a chat session", () => {
     );
   });
 
+  it.each([
+    ["chat", "draft_task", "a task needs a title"],
+    ["worker", "draft_task", "a draft needs a title"],
+    ["worker", "create_subtask", "a draft needs a title"],
+  ])(
+    "validates proposals before writing through %s %s",
+    async (source, tool, missingTitle) => {
+      const { chatTools, workerTools, written, parentTask } = proposalTools();
+      const tools = source === "chat" ? chatTools : workerTools;
+      const request = {
+        title: "  Fix  ",
+        goal: " a ",
+        acceptance: " b ",
+        base: " #1 ",
+        skills: ["x", " x "],
+      };
+      const propose = (edits: Record<string, unknown>) =>
+        call(tools, tool, { ...request, ...edits });
+      expect(await propose({ title: " ", goal: "" })).toEqual({
+        refused: true,
+        text: missingTitle,
+      });
+      expect(await propose({ workspace: "local", status: "later" })).toEqual({
+        refused: true,
+        text: expect.stringContaining("workspace is chosen automatically"),
+      });
+      expect(await propose({ status: "later", bug_review: false })).toEqual({
+        refused: true,
+        text: "status is todo or backlog, not later",
+      });
+      expect(written).toHaveLength(0);
+      expect((await propose({})).refused).toBe(false);
+      expect(written[0]?.data).toEqual({
+        title: "Fix",
+        description:
+          "**Goal**\n\na\n\n**Done when**\n\nb\n\nUse these skills for this task: x",
+        base: "#1",
+        status: "todo",
+        ...(source === "chat"
+          ? { assignee: who.agentId }
+          : { parentId: parentTask.id, delegated: true }),
+      });
+    },
+  );
+
   it("reminds chat and worker dispatch prompts to preserve key user wording and constraints verbatim", () => {
     const expected =
       "Preserve key user wording, explicit constraints, and hard project rules verbatim rather than paraphrasing them away.";
     expect(DISPATCH_INSTRUCTIONS).toContain(expected);
 
-    const chatTools = conversationTools(depsOf({}), who);
-    const chatDraft = chatTools.find((one) => one.name === "draft_task")!;
-    expect(chatDraft.description).toContain(expected);
-
-    const parentTask = taskOf({
-      number: 1,
-      title: "Parent task",
-      assigneeAgentId: "ada",
-    });
-    const base = depsOf({ tasks: [parentTask] });
-    const workerDeps: Parameters<typeof taskTools>[0] = {
-      board: {
-        ...base.board,
-        update: vi.fn(),
-        isPlan: () => false,
-      },
-      runner: {
-        workingRunOf: () => undefined,
-        requireGoing: vi.fn(),
-        submit: vi.fn(),
-        answer: vi.fn(),
-      },
-      agentOf: base.agentOf,
-      proposals: base.proposals,
-      questions: {
-        ask: vi.fn(),
-        cancelPendingOf: vi.fn(),
-        waiting: () => null,
-      },
-      proposalConversation: () => conversation.id,
-    };
-    const workerTools = taskTools(workerDeps, {
-      agentId: "ada",
-      taskId: parentTask.id,
-    });
-    const workerDraft = workerTools.find((one) => one.name === "draft_task")!;
+    const { chatTools, workerTools } = proposalTools();
+    const chatDraft = chatTools.find((one) => one.name === "draft_task");
+    expect(chatDraft?.description).toContain(expected);
+    const workerDraft = workerTools.find((one) => one.name === "draft_task");
     const workerSubtask = workerTools.find(
       (one) => one.name === "create_subtask",
-    )!;
-    expect(workerDraft.description).toContain(expected);
-    expect(workerSubtask.description).toContain(expected);
+    );
+    expect(workerDraft?.description).toContain(expected);
+    expect(workerSubtask?.description).toContain(expected);
   });
 
   it("allows global Leader to access projectless tasks while refusing archived project tasks with a clear reason", async () => {
