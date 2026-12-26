@@ -114,7 +114,9 @@ export const viewOf = ({
   ...view
 }: RunRecord): TaskRunView => view;
 
-const ACTIVE_RUN_SQL = ACTIVE_RUN_STATUSES.map((s) => `'${s}'`).join(", ");
+export const ACTIVE_RUN_SQL = ACTIVE_RUN_STATUSES.map((s) => `'${s}'`).join(
+  ", ",
+);
 const EXECUTING_RUN_SQL = EXECUTING_RUN_STATUSES.map((s) => `'${s}'`).join(
   ", ",
 );

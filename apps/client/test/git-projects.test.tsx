@@ -1,7 +1,23 @@
 import { expect, open, test } from "nsh/test";
 import { filterRemoteBranches } from "../src/pages/projects/git-branch-dialog";
+import { cloneFailureText } from "../src/pages/projects/place-errors";
+import { uiText } from "../src/i18n";
 
 const fixture = "./fixtures/git-projects.tsx";
+
+test("clone errors distinguish SSH trust from key authentication and show raw Git detail once", () => {
+  const detail = "git@example.org: Permission denied (publickey).";
+  expect(cloneFailureText({ code: "auth", detail })).toBe(
+    `${uiText("apCloneKeyPassphrase")}\n${detail}`,
+  );
+  expect(
+    cloneFailureText({ code: "auth", detail: "Host key verification failed." }),
+  ).toBe(uiText("apCloneHostKey"));
+  expect(cloneFailureText({ code: "exists", detail: "/repo" })).toBe(
+    uiText("apCloneExists", { path: "/repo" }),
+  );
+  expect(cloneFailureText({ code: "other", detail })).toBe(detail);
+});
 
 test("filterRemoteBranches ranks exact, prefix, and substring matches with remote default first", () => {
   const list = [

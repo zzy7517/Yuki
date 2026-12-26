@@ -1,7 +1,7 @@
 import type { PlaceFailure } from "@yuki/client-contracts";
 import { PLACE_PROBLEMS } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
-import { localizedText } from "../../i18n";
+import { localizedText, uiText } from "../../i18n";
 
 export function placeFailure(error: unknown): PlaceFailure {
   const problem = error instanceof WireError ? error.problem : undefined;
@@ -85,4 +85,18 @@ export function failureText(failure: PlaceFailure) {
         )
       );
   }
+}
+
+export function cloneFailureText(failure: PlaceFailure): string {
+  const detail = failure.detail ?? "";
+  if (failure.code === "exists")
+    return uiText("apCloneExists", { path: detail });
+  if (failure.code === "auth") {
+    if (/host key verification failed/i.test(detail))
+      return uiText("apCloneHostKey");
+    if (/permission denied \(publickey/i.test(detail))
+      return `${uiText("apCloneKeyPassphrase")}\n${detail}`;
+  }
+  const words = failureText(failure);
+  return detail && failure.code !== "other" ? `${words}\n${detail}` : words;
 }

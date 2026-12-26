@@ -12,7 +12,7 @@ import {
 import { colors, densityDefaults } from "./theme";
 import type { TextVariant } from "./theme";
 import { radius } from "./tokens";
-import { Label } from "./text";
+import { Label } from "../ui/text";
 
 /** The type scale's step a character takes in an avatar of `size`: each step reads in its own
  * range of sizes, so the glyph is never a size the scale does not have. */

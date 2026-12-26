@@ -2,6 +2,7 @@ import { CODE_REVIEW_PLUGIN_ID, CodeReviewPlugin } from "./code-review";
 import { DIFF_EXPLAIN_PLUGIN_ID, DiffExplainPlugin } from "./diff-explain";
 import { GENERATIVE_UI_PLUGIN_ID, GenerativeUiPlugin } from "./generative-ui";
 import type { HostPluginManager } from "./manager";
+import { marketWatchPlugin } from "./market-watch";
 import { pixelOfficePlugin } from "./pixel-office";
 import { TRIAGE_PLUGIN_ID, TriagePlugin } from "./triage";
 
@@ -11,6 +12,7 @@ export const BUILTIN_PLUGIN_DEFAULTS: Readonly<Record<string, boolean>> = {
   [CODE_REVIEW_PLUGIN_ID]: true,
   [DIFF_EXPLAIN_PLUGIN_ID]: true,
   [TRIAGE_PLUGIN_ID]: true,
+  [marketWatchPlugin.manifest.id]: false,
   [pixelOfficePlugin.manifest.id]: true,
 };
 
@@ -20,6 +22,7 @@ export function registerBuiltinPlugins(plugins: HostPluginManager): void {
   plugins.register(new CodeReviewPlugin());
   plugins.register(new DiffExplainPlugin());
   plugins.register(new TriagePlugin());
+  plugins.register(marketWatchPlugin);
   plugins.register(pixelOfficePlugin);
 }
 

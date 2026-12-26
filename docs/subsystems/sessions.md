@@ -12,6 +12,7 @@
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 负责选择聊天或任务的会话实例、绑定工具和发布视图。对外入口不变。
 - [SessionStore](../../apps/host/src/sessions/store.ts) 读写会话记录、上下文、转录和用量。用途有 `chat`、`task`、`naming` 三种。原生会话 ID 和启动上下文在同一事务中保存，提交后才登记进程。每次提交把新增转录、请求账目、远端游标和计费基线写入同一个事务。历史按 `seq` 向前分页，旧条目保留原有 ID。见[旧库升级与分页测试](../../apps/host/test/session-store.test.ts)。
+- [绑定参与者与会话](../../apps/host/src/conversations/participant-session.ts)时，接回已有会话保留 `participant.last_seq`，新建或替换独立会话时归零。旧版项目共用上下文切换实例时，取目标实例上次进度与清除上下文分界中较大的一项。旧会话迟到的退休操作只能解除仍指向它的绑定。见[会话存储测试](../../apps/host/test/session-store.test.ts)。
 - [SessionLauncher](../../apps/host/src/sessions/launch.ts) 根据安装能力组装启动选项，处理运行时拒绝的可选参数。[Live](../../apps/host/src/sessions/live.ts) 持有进程、当前轮、排队输入、事件订阅和空闲计时器。
 - [SessionLifecycle](../../apps/host/src/sessions/lifecycle.ts) 按会话 ID 合并同时发生的启动和重接。释放时核对实例身份，旧实例的迟到回调不会移除新实例。启动前登记归属，关闭时撤销对应的启动和重接请求。主机关闭时分离守护进程，释放本机直连进程。若运行时迟到返回，启动方回收直连进程并跳过注册。见[并发与关闭测试](../../apps/host/test/session-lifecycle.test.ts)和[启动取消及落库失败回归](../../apps/host/test/session-open.test.ts)。
 - [resumeStream](../../apps/host/src/sessions/rejoin.ts) 接回 Broker 或 SSH 上已有的进程，恢复工具桥和待答问题，并按游标决定哪些事件应参与重放。

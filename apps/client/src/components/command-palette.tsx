@@ -7,7 +7,7 @@ import { Modal, dialogWidth } from "../ui/dialog";
 import { SearchField } from "../ui/search-field";
 import { bindListKeys, createRovingFocus } from "../ui/behaviors/roving-focus";
 import { colors, focusRing, row } from "./theme";
-import { Caption, Icon, Label } from "./text";
+import { Caption, Icon, Label } from "../ui/text";
 import { control, icon, radius, space } from "./tokens";
 
 /** Something the palette runs: a page to go to, a thing to open, a setting to change. */

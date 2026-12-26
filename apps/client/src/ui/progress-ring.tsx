@@ -9,7 +9,6 @@ import {
   untracked,
   View,
 } from "nsh";
-import { crossfade } from "../components/context-ring";
 import { motion } from "../components/motion";
 import { colors, fill } from "../components/theme";
 import { hint } from "./tooltip";
@@ -33,6 +32,16 @@ const ringMetrics: Record<ProgressRingSize, { px: number; stroke: number }> = {
   md: { px: 42, stroke: 2 },
   lg: { px: 64, stroke: 2.5 },
 };
+
+/** Keep the shorter arc visible and fade the longer arc in or out as the reading changes. */
+export function crossfade(from: number, to: number) {
+  const grew = to > from;
+  return {
+    under: Math.min(from, to),
+    over: Math.max(from, to),
+    fade: [grew ? 0 : 1, grew ? 1 : 0] as [number, number],
+  };
+}
 
 function resolveTone(
   tone: ProgressRingTone,

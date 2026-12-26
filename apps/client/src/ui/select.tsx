@@ -8,9 +8,8 @@ import {
   MenuFrame,
   menuPresentation,
   MenuRow,
-  touchRow,
-  touchScreen,
 } from "../components/menu";
+import { touchRow, touchScreen } from "../components/pointer";
 import {
   colors,
   focusRing,

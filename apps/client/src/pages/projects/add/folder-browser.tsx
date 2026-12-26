@@ -395,14 +395,14 @@ export function FolderBrowser(props: {
       >
         {/* Where this is: up, home, and the way down, each step pressable. */}
         <View style={{ ...row, gap: space[4], alignItems: "center" }}>
-          <IconIconButton
+          <FolderIconButton
             icon="back"
             label={uiText("apBrowserUp")}
             size={touch()}
             disabled={!shown()?.parent}
             onPress={up}
           />
-          <IconIconButton
+          <FolderIconButton
             icon="house"
             label={uiText("apBrowserHome")}
             size={touch()}
@@ -585,7 +585,7 @@ export function FolderBrowser(props: {
 }
 
 /** A small square button with an icon alone, named for what it does. */
-export function IconIconButton(props: {
+export function FolderIconButton(props: {
   icon: IconName;
   label: string;
   /** The square's side; a control's height. */

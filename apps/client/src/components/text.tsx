@@ -30,8 +30,6 @@ import {
 } from "./editor/plugins/github-references";
 import { tableStyles } from "./editor/look";
 
-export { Caption, Icon, Label, RowChevron } from "../ui/text";
-
 export function Markdown(props: {
   value?: string;
   document?: TextViewDocument;

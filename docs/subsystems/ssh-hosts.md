@@ -18,6 +18,8 @@
 
 [共享协议包](../../packages/remote-protocol/src/index.ts)定义协议版本、13 字节帧头、能力名称、参数与响应。主机和守护进程都直接引用 `@yuki/remote-protocol`。旧入口 `@yuki/remote/protocol` 继续透传同一份导出。新增调度绑定通过 `hello.capabilities` 协商，保持主协议版本 1。
 
+[运行时错误](../../packages/remote-protocol/src/runtime-errors.ts)在独立入口配对编码和解码，转发帧的程序无需加载 OAR。主机只在必要字段有效时恢复对应的运行时错误。缺少会话 ID 等异常报文保留错误消息，避免误触发会话恢复。见[协议回放测试](../../apps/host/test/ssh-replay.test.ts)。
+
 [守护进程](../../apps/remote/src/daemon/daemon.ts)汇总注册表并从实际方法名生成能力列表，拒绝未知方法，统一处理停机检查和帧发送。[RPC 适配器](../../apps/remote/src/daemon/rpc.ts)按方法检查参数和返回类型，具体处理器仍校验来自连接的数据。
 
 - [会话请求](../../apps/remote/src/daemon/session-rpc.ts)处理接回、控制、重复操作、缺口和成员查询。开启、接回和控制的响应仍须等对应记录发送后才能写出。

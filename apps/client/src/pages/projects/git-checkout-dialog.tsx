@@ -40,25 +40,11 @@ import { Callout, Disclosure, DownloadProgressBar, Segmented } from "../../ui";
 import { FormField } from "../../ui/input";
 import { useHostChoices } from "../hosts/host-choices";
 import { useHostConnect } from "../hosts/host-list";
-import { FolderBrowser, IconIconButton } from "./add/folder-browser";
-import { failureText, placeFailure } from "./place-errors";
+import { FolderBrowser, FolderIconButton } from "./add/folder-browser";
+import { cloneFailureText, placeFailure } from "./place-errors";
 import { projectFailure } from "./project-failure";
 
 const browserHeight = 480;
-
-function cloneFailureText(failure: PlaceFailure): string {
-  const detail = failure.detail ?? "";
-  if (failure.code === "exists")
-    return uiText("apCloneExists", { path: detail });
-  if (failure.code === "auth") {
-    if (/host key verification failed/i.test(detail))
-      return uiText("apCloneHostKey");
-    if (/permission denied \(publickey/i.test(detail))
-      return `${uiText("apCloneKeyPassphrase")}${detail ? `\n${detail}` : ""}`;
-  }
-  const words = failureText(failure);
-  return detail && failure.code !== "other" ? `${words}\n${detail}` : words;
-}
 
 /**
  * Prepare a Git project's repository checkout on a specific machine:
@@ -346,7 +332,7 @@ export function GitCheckoutDialog(props: {
                 onSubmit={() => void startClone()}
                 style={{ ...fieldStyle(), flex: 1, minWidth: 0 }}
               />
-              <IconIconButton
+              <FolderIconButton
                 icon="folder"
                 label={uiText("apChooseFolder")}
                 onPress={() => pickingParent.set(true)}

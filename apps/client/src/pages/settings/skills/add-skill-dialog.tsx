@@ -24,7 +24,7 @@ import {
 } from "../../../ui";
 import {
   FolderBrowser,
-  IconIconButton,
+  FolderIconButton,
 } from "../../projects/add/folder-browser";
 import { LibraryOnline } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
@@ -170,7 +170,7 @@ export function AddSkillDialog(props: {
               style={{ ...field(), flex: 1, minWidth: 0 }}
             />
             <If when={online() && host.can("places.list")}>
-              <IconIconButton
+              <FolderIconButton
                 icon="folder"
                 label={uiText("apChooseFolder")}
                 size={props.phone ? space[48] : space[32]}

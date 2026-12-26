@@ -16,6 +16,7 @@ import {
   SafeArea,
   Screen,
 } from "../../src/components";
+import { DialogOverlay } from "../../src/ui/dialog";
 import { NotificationHost } from "../../src/components/notifications";
 import { Lightbox } from "../../src/components/picture-viewer";
 import { startProgress } from "../../src/components/progress-notification";
@@ -459,9 +460,11 @@ function Fixture(props: {
 void Promise.all([Storage.getItem("scene"), Storage.getItem("theme")]).then(
   ([scene, theme]) =>
     mount(() => (
-      <Fixture
-        scene={scene ?? "interactive"}
-        themeOverride={theme === "light" || theme === "dark" ? theme : null}
-      />
+      <DialogOverlay.Provider value={NotificationHost}>
+        <Fixture
+          scene={scene ?? "interactive"}
+          themeOverride={theme === "light" || theme === "dark" ? theme : null}
+        />
+      </DialogOverlay.Provider>
     )),
 );

@@ -22,7 +22,7 @@ test("FloatingBar runs actions and clears on Escape or Clear button", async () =
   expect(app.texts()).not.toContain("2 selected");
 });
 
-test("Progress, CodeBlock line numbers, KpiCard, ThinkingShimmer, Kbd, and quiet ConfirmDialog Cancel render", async () => {
+test("Progress, CodeBlock line numbers, KpiCard, ThinkingShimmer, and quiet ConfirmDialog Cancel render", async () => {
   const app = await open(fixture, { width: 800, height: 640 });
   expect(app.shows("label:Upload progress")).toBe(true);
   expect(app.shows("label:Checking status")).toBe(true);

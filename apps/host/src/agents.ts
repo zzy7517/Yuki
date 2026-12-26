@@ -9,6 +9,8 @@
  * remote program (`ssh/hosts.ts`). An agent's machine never changes: its directory, its chats and
  * its sessions are there.
  */
+import { agentHasWork } from "./work-in-flight";
+import { IN_FLIGHT_SQL, RUN_ID_SQL } from "./conversations/message-queries";
 import type {
   AgentFields,
   AgentRuntime,
@@ -282,7 +284,8 @@ export class Agents {
   #replies(): Map<string, AgentStatus> {
     const statuses = new Map<string, AgentStatus>();
     for (const row of this.#store.all<Row>(
-      "SELECT agent_id, status FROM message WHERE agent_id IS NOT NULL AND json_extract(data, '$.taskRunId') IS NULL AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')",
+      `SELECT agent_id, status FROM message
+        WHERE agent_id IS NOT NULL AND ${RUN_ID_SQL} IS NULL AND status IN ${IN_FLIGHT_SQL}`,
     )) {
       const agentId = row.agent_id as string;
       const status: AgentStatus =
@@ -506,38 +509,7 @@ export class Agents {
           channels: channels.map((one) => one.name).join(","),
         },
       );
-    const busy = this.#store.value<number>(
-      `SELECT 1 FROM (SELECT ? AS target_id) WHERE
-        EXISTS (
-          SELECT 1 FROM message
-           WHERE agent_id = target_id
-             AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')
-        )
-        OR EXISTS (
-          SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
-           WHERE r.status IN ('queued', 'starting', 'running')
-             AND (
-               r.agent_id = target_id
-               OR (r.agent_id IS NULL AND COALESCE(t.assignee_agent, t.created_by_agent) = target_id)
-             )
-        )
-        OR EXISTS (
-          SELECT 1 FROM agent_request
-           WHERE status IN ('queued', 'working')
-             AND (from_agent_id = target_id OR to_agent_id = target_id)
-        )
-        OR EXISTS (
-          SELECT 1 FROM task_question
-           WHERE agent_id = target_id AND status = 'pending'
-        )
-        OR EXISTS (
-          SELECT 1 FROM schedule_run
-           WHERE agent_id = target_id AND status = 'running'
-        )
-    `,
-      agentId,
-    );
-    if (busy)
+    if (agentHasWork(this.#store, agentId))
       throw new Refusal(
         "agent_in_use",
         `${agent.name} is currently working on a chat or task. Wait for it to finish or stop its work first.`,

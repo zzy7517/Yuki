@@ -4,7 +4,7 @@ import { uiText } from "../i18n";
 import { Chip } from "./editor/chip";
 import { SkeletonBar } from "./loading-skeleton";
 import { picturePreview } from "./picture-viewer";
-import { Label } from "./text";
+import { Label } from "../ui/text";
 import { colors, focusRing, row } from "./theme";
 import { space } from "./tokens";
 

@@ -4,6 +4,10 @@
  * and runaway multi-hop delegation chains deterministically across projects and hosts.
  */
 import {
+  HAS_JOINED_REPLIES_SQL,
+  LAST_RUN_REPLY_SQL,
+} from "../conversations/message-queries";
+import {
   taskMessageMeta,
   type WorkerMessageKind,
 } from "@yuki/client-contracts";
@@ -339,7 +343,7 @@ function collectTurnInputs(
     }>(
       `SELECT id, seq, author, data FROM message
         WHERE conversation_id = ? AND seq >= ?
-          AND json_extract(data, '$.joinedReplies') IS NOT NULL
+          AND ${HAS_JOINED_REPLIES_SQL}
         ORDER BY seq ASC`,
       conversationId,
       minSeq,
@@ -384,14 +388,7 @@ export function resolveTaskTurnOrchestration(
       seq: number;
       agent_id: string | null;
       data: string;
-    }>(
-      `SELECT id, seq, agent_id, data FROM message
-        WHERE conversation_id = ? AND author = 'agent'
-          AND json_extract(data, '$.taskRunId') = ?
-        ORDER BY seq DESC LIMIT 1`,
-      chatId,
-      runId,
-    );
+    }>(`SELECT id, seq, agent_id, data ${LAST_RUN_REPLY_SQL}`, chatId, runId);
     if (replyRow !== undefined) {
       const initial: SequencedInput[] = [];
       for (const inputId of taskMessageMeta(parseJsonRecord(replyRow.data))

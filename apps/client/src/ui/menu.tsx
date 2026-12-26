@@ -4,17 +4,19 @@ import type { light } from "../components/theme";
 import { signal, View } from "nsh";
 import { pickerTarget } from "../components/element-picker";
 import {
-  canHover,
   inSheet,
   MenuFrame,
   menuPresentation,
   MenuRow,
   MenuSub,
+  useMenu,
+} from "../components/menu";
+import {
+  canHover,
   touchRow,
   touchScreen,
   touchSlop,
-  useMenu,
-} from "../components/menu";
+} from "../components/pointer";
 import { colors, focusRing, grow, row, Screen } from "../components/theme";
 import {
   control,
