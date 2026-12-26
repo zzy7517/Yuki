@@ -244,9 +244,7 @@ export function Workspace(props: {
     desktopRail() &&
     props.chatWidth === "standard";
   effect(() => {
-    desktopSidebarCollapsed.set(
-      props.layout === "desktop" && (desktopRail() || zenActive()),
-    );
+    desktopSidebarCollapsed.set(props.layout === "desktop" && desktopRail());
   });
   const conversationWidth = () => chatColumnCap(props.chatWidth, narrowChat());
   const taskStack = signal<readonly string[]>([]);
@@ -1159,7 +1157,13 @@ export function Workspace(props: {
             <ConversationEmpty
               captain={false}
               onCreate={() => createChat()}
-              onExpandList={listHidden() ? toggleList : undefined}
+              onExpandList={
+                listHidden()
+                  ? toggleList
+                  : zenActive()
+                    ? () => zen.showSidebar()
+                    : undefined
+              }
               attachExpandList={attachListToggle}
             />
           }

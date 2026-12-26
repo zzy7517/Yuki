@@ -1013,14 +1013,20 @@ function ComposerBody(
             canAttach={takesFiles() && props.canAttach !== false}
             onAttach={pickFiles}
             editingQueued={Boolean(outbox.editingQueued())}
-            disabled={
-              outbox.editingQueued()
-                ? outbox.savingQueuedEdit() ||
-                  limits.tooLong() ||
-                  state().blank ||
-                  blocked()
-                : !sendable()
-            }
+            disabled={(() => {
+              const editing = outbox.editingQueued();
+              if (!editing) return !sendable();
+              const row = props.held.find((m) => m.id === editing.messageId);
+              const hasAttachments =
+                Array.isArray(row?.data.attachments) &&
+                row.data.attachments.length > 0;
+              return (
+                outbox.savingQueuedEdit() ||
+                limits.tooLong() ||
+                (state().blank && !hasAttachments) ||
+                blocked()
+              );
+            })()}
             onSend={outbox.send}
             onStop={props.writing ? stopConversation : undefined}
           >

@@ -534,7 +534,17 @@ export function ConversationTimeline(props: {
     timelineFocus?.focus();
   }
   effect(() => {
-    if (props.searchActive === false || isCodeEditorFocused()) return;
+    if (props.searchActive === false) {
+      if (untracked(searchOpen)) {
+        searchOpen.set(false);
+        searchQuery.set("");
+        searchHitIndex.set(-1);
+        lastSearchHit = undefined;
+        lastSearchQuery = "";
+      }
+      return;
+    }
+    if (isCodeEditorFocused()) return;
     return keymap.bind(
       shortcuts.find,
       () => {

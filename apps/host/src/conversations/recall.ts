@@ -72,8 +72,8 @@ interface QueuedEditEntry {
   messageId: string;
   editingStartedAt: number;
   expiresAt: number;
-  withdrawnReplies: Set<string>;
-  deferredReplies: Set<string>;
+  /** Queued replies withdrawn from native runtime holds or skipped by `#execute` while locked. */
+  pendingReplies: Set<string>;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
@@ -89,12 +89,12 @@ export interface ReleasedQueuedEdit {
  * - A lease prevents the scheduler from starting that queued message until saved, unlocked, or
  *   expired.
  * - Renewals push `expiresAt` forward while keeping the original `editingStartedAt`.
- * - Tracks replies withdrawn from native runtime queues (`withdrawnReplies`) or skipped by the
- *   host scheduler (`deferredReplies`) so releasing or expiring the lease reschedules them cleanly.
+ * - Tracks replies withdrawn from native runtime queues or skipped by the host scheduler in a
+ *   single `pendingReplies` set so releasing or expiring the lease reschedules them cleanly.
  */
 export class QueuedEditLocks {
   readonly #entries = new Map<string, QueuedEditEntry>();
-  readonly #withdrawnByReply = new Set<string>();
+  readonly #withdrawingReplies = new Set<string>();
   readonly #now: () => number;
   #leaseMs: number;
 
@@ -136,6 +136,7 @@ export class QueuedEditLocks {
     conversationId: string,
     messageId: string,
     onExpire: (released: ReleasedQueuedEdit) => void,
+    initialPendingReplies?: readonly string[],
   ): QueuedEditLease {
     const now = this.#now();
     const expiresAt = now + this.#leaseMs;
@@ -143,6 +144,9 @@ export class QueuedEditLocks {
     if (existing !== undefined) {
       if (existing.timer !== undefined) clearTimeout(existing.timer);
       existing.expiresAt = expiresAt;
+      if (initialPendingReplies) {
+        for (const id of initialPendingReplies) existing.pendingReplies.add(id);
+      }
       existing.timer = setTimeout(() => {
         const current = this.#entries.get(messageId);
         if (current !== existing) return;
@@ -159,8 +163,7 @@ export class QueuedEditLocks {
       messageId,
       editingStartedAt: now,
       expiresAt,
-      withdrawnReplies: new Set(),
-      deferredReplies: new Set(),
+      pendingReplies: new Set(initialPendingReplies),
       timer: undefined,
     };
     entry.timer = setTimeout(() => {
@@ -176,20 +179,19 @@ export class QueuedEditLocks {
     };
   }
 
-  /** Record a reply withdrawn from native runtime queueing so `#scheduleHeld` preserves it as queued. */
-  markWithdrawn(messageId: string, replyId: string): void {
-    this.#withdrawnByReply.add(replyId);
-    this.#entries.get(messageId)?.withdrawnReplies.add(replyId);
+  /** Mark a reply as being withdrawn from native runtime queueing so `#scheduleHeld` preserves it. */
+  beginWithdrawal(replyId: string): void {
+    this.#withdrawingReplies.add(replyId);
   }
 
-  /** Consume the withdrawn marker inside `#scheduleHeld` when `held.done` resolves after withdrawal. */
-  takeWithdrawn(replyId: string): boolean {
-    return this.#withdrawnByReply.delete(replyId);
+  /** Consume the withdrawal marker once inside `#scheduleHeld` (or rollback if withdrawal failed). */
+  consumeWithdrawal(replyId: string): boolean {
+    return this.#withdrawingReplies.delete(replyId);
   }
 
   /** Record a queued reply skipped by `#execute` while its message was locked for editing. */
   markDeferred(messageId: string, replyId: string): void {
-    this.#entries.get(messageId)?.deferredReplies.add(replyId);
+    this.#entries.get(messageId)?.pendingReplies.add(replyId);
   }
 
   /** Release a lease and return all reply ids that need to be rescheduled. */
@@ -198,14 +200,10 @@ export class QueuedEditLocks {
     if (entry === undefined) return undefined;
     if (entry.timer !== undefined) clearTimeout(entry.timer);
     this.#entries.delete(messageId);
-    const repliesToReschedule = new Set<string>([
-      ...entry.withdrawnReplies,
-      ...entry.deferredReplies,
-    ]);
     return {
       conversationId: entry.conversationId,
       messageId: entry.messageId,
-      repliesToReschedule,
+      repliesToReschedule: new Set(entry.pendingReplies),
     };
   }
 
@@ -224,6 +222,6 @@ export class QueuedEditLocks {
       if (entry.timer !== undefined) clearTimeout(entry.timer);
     }
     this.#entries.clear();
-    this.#withdrawnByReply.clear();
+    this.#withdrawingReplies.clear();
   }
 }

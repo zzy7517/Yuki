@@ -124,7 +124,10 @@ export function Header(props: {
           onPress={() => props.onBack?.()}
         />
       </If>
-      {props.leading ?? (!props.dialog ? zenLeading() : undefined)}
+      {props.leading ??
+        (!props.dialog && props.layout === "desktop"
+          ? zenLeading()
+          : undefined)}
       <View
         accessibilityLabel={props.titleSlot ? props.title : undefined}
         style={{ minWidth: 0, flexShrink: 1 }}

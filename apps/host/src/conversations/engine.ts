@@ -480,6 +480,7 @@ export class Engine {
   readonly #now: () => number;
   readonly #editLocks: QueuedEditLocks;
   readonly #nativeHeldReplies = new Set<string>();
+  readonly #startingReplies = new Set<string>();
   readonly #lockingEdits = new Set<string>();
   #closing = false;
 
@@ -2112,6 +2113,7 @@ export class Engine {
       );
 
     await this.#whileClearing(conversation.id, async () => {
+      this.#editLocks.clearConversation(conversation.id);
       const next: MessageRecord[] = [];
       this.#store.transaction(() => {
         this.#timeline.deleteAfter(conversation.id, message.seq);
@@ -2315,7 +2317,7 @@ export class Engine {
     void this.inSequence(conversationId, agentId, async () => {
       try {
         const outcome = await held.done;
-        if (this.#editLocks.takeWithdrawn(replyId)) return;
+        if (this.#editLocks.consumeWithdrawal(replyId)) return;
         const retry = this.#recalls.retry(key, replyId);
         if (retry && (await retry)) return await this.#execute(replyId);
         const row = this.#timeline.get(replyId);
@@ -2374,6 +2376,32 @@ export class Engine {
     this.#changed([released.conversationId]);
   }
 
+  /** Return the still-queued, not-yet-starting replies of a user message, or undefined if not editable. */
+  #editableQueuedReplies(
+    conversationId: string,
+    messageId: string,
+  ): { message: MessageRecord; replies: MessageRecord[] } | undefined {
+    const message = this.#timeline.get(messageId);
+    if (
+      message === undefined ||
+      message.conversationId !== conversationId ||
+      message.author !== "user"
+    )
+      return undefined;
+    const replies = this.#timeline.repliesTo(messageId);
+    if (
+      replies.length === 0 ||
+      replies.some(
+        (reply) =>
+          reply.status !== "queued" ||
+          reply.agentId === null ||
+          this.#startingReplies.has(reply.id),
+      )
+    )
+      return undefined;
+    return { message, replies };
+  }
+
   /**
    * Acquire or renew a timed editing lease on a queued message so the scheduler skips it while
    * the user edits in place. Withdraws any native runtime hold first so the runtime cannot start
@@ -2383,21 +2411,8 @@ export class Engine {
     conversationId: string,
     messageId: string,
   ): Promise<{ locked: boolean; expiresAt?: number }> {
-    const message = this.#timeline.get(messageId);
-    if (
-      message === undefined ||
-      message.conversationId !== conversationId ||
-      message.author !== "user"
-    )
-      return { locked: false };
-    const replies = this.#timeline.repliesTo(messageId);
-    if (
-      replies.length === 0 ||
-      replies.some(
-        (reply) => reply.status !== "queued" || reply.agentId === null,
-      )
-    )
-      return { locked: false };
+    const editable = this.#editableQueuedReplies(conversationId, messageId);
+    if (editable === undefined) return { locked: false };
 
     // Fast path: renewing an active lease does not re-withdraw from runtimes.
     if (
@@ -2417,18 +2432,18 @@ export class Engine {
     this.#lockingEdits.add(messageId);
     const withdrawn: MessageRecord[] = [];
     try {
-      for (const reply of replies) {
+      for (const reply of editable.replies) {
         if (!this.#nativeHeldReplies.has(reply.id)) continue;
         const sessionId = this.#conversations.participant(
           conversationId,
           reply.agentId ?? "",
         )?.sessionId;
         if (!sessionId) return { locked: false };
-        // Mark withdrawn before awaiting so `#scheduleHeld` preserves `queued` status when `held.done` settles.
-        this.#editLocks.markWithdrawn(messageId, reply.id);
+        // Mark withdrawing before awaiting so `#scheduleHeld` preserves `queued` status when `held.done` settles.
+        this.#editLocks.beginWithdrawal(reply.id);
         const ok = await this.#sessions.withdrawHold(sessionId, reply.id);
         if (!ok) {
-          this.#editLocks.takeWithdrawn(reply.id);
+          this.#editLocks.consumeWithdrawal(reply.id);
           // Re-schedule any earlier recipients we already withdrew so their turns are not lost.
           for (const prev of withdrawn) {
             if (prev.agentId)
@@ -2440,13 +2455,9 @@ export class Engine {
         withdrawn.push(reply);
       }
 
-      // Re-verify after awaiting withdrawal that every reply is still queued.
-      const fresh = this.#timeline.repliesTo(messageId);
+      // Re-verify after awaiting withdrawal that every reply is still queued and not starting.
       if (
-        fresh.length === 0 ||
-        fresh.some(
-          (reply) => reply.status !== "queued" || reply.agentId === null,
-        )
+        this.#editableQueuedReplies(conversationId, messageId) === undefined
       ) {
         for (const prev of withdrawn) {
           if (
@@ -2463,10 +2474,8 @@ export class Engine {
         conversationId,
         messageId,
         (released) => this.#rescheduleReleasedEdit(released),
+        withdrawn.map((reply) => reply.id),
       );
-      for (const prev of withdrawn) {
-        this.#editLocks.markWithdrawn(messageId, prev.id);
-      }
       this.#changed([conversationId]);
       return { locked: true, expiresAt: lease.expiresAt };
     } finally {
@@ -2493,27 +2502,13 @@ export class Engine {
     messageId: string,
     input: { text: string; blocks?: [number, number][] },
   ): { saved: boolean; message?: MessageRecord } {
-    const message = this.#timeline.get(messageId);
-    if (
-      message === undefined ||
-      message.conversationId !== conversationId ||
-      message.author !== "user"
-    ) {
+    const editable = this.#editableQueuedReplies(conversationId, messageId);
+    if (editable === undefined) {
       const released = this.#editLocks.release(messageId);
       if (released) this.#rescheduleReleasedEdit(released);
       return { saved: false };
     }
-    const replies = this.#timeline.repliesTo(messageId);
-    if (
-      replies.length === 0 ||
-      replies.some(
-        (reply) => reply.status !== "queued" || reply.agentId === null,
-      )
-    ) {
-      const released = this.#editLocks.release(messageId);
-      if (released) this.#rescheduleReleasedEdit(released);
-      return { saved: false };
-    }
+    const { message } = editable;
     const hasAttachments =
       Array.isArray(message.data.attachments) &&
       message.data.attachments.length > 0;
@@ -2939,7 +2934,12 @@ export class Engine {
       this.#editLocks.markDeferred(reply.replyToId, reply.id);
       return;
     }
-    return await this.#runReply(replyId);
+    this.#startingReplies.add(replyId);
+    try {
+      return await this.#runReply(replyId);
+    } finally {
+      this.#startingReplies.delete(replyId);
+    }
   }
 
   /** Run one accepted reply: its turn in the instance of the agent's context that works where its chat does. */

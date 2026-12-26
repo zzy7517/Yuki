@@ -1,5 +1,5 @@
 import type { InputRef, KeyEvent } from "nsh";
-import { effect, signal, View } from "nsh";
+import { effect, signal, untracked, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import {
   border,
@@ -50,8 +50,10 @@ export function TimelineSearchBar(props: {
   effect(() => {
     const _signal = props.focusSignal;
     if (!props.open) return;
-    fieldRef?.focus();
-    if (props.query) fieldRef?.setSelection(0, props.query.length);
+    untracked(() => {
+      fieldRef?.focus();
+      if (props.query) fieldRef?.setSelection(0, props.query.length);
+    });
   });
 
   const counterText = () => {
