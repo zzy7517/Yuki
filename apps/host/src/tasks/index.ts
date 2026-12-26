@@ -1957,6 +1957,12 @@ export class Tasks {
                 ? undefined
                 : this.#deps.turnOf?.(agentId, currentId);
             },
+            waveSeq: () => {
+              const currentId = conversationIdOf();
+              return currentId === null
+                ? undefined
+                : this.#deps.engine.lookupWaveSeq(currentId, agentId);
+            },
             isActive: isGlobalLeader,
           })
         : undefined;
