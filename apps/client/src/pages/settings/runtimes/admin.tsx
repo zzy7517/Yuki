@@ -6,7 +6,7 @@ import type {
   RuntimeAction,
 } from "@yuki/client-contracts";
 import { cleanup, openUrl, signal, View } from "nsh";
-import { SearchField } from "../../../ui";
+import { CopyButton, SearchField } from "../../../ui";
 import { Button, Field, Label, row, Selectable } from "../../../components";
 import { space, control } from "../../../components/tokens";
 import { localizedText as tr, uiText } from "../../../i18n";
@@ -29,6 +29,10 @@ export function RuntimeAdminPanel(props: {
   machine: MachineView;
   runtime: string;
   account: AgentRuntimeAccount;
+  /** Present when managing an isolated account profile rather than the machine's default home. */
+  profileId?: string;
+  /** Optional display label for the isolated account profile. */
+  profileLabel?: string;
 }) {
   const host = useHost();
   const busy = signal(false);
@@ -54,6 +58,7 @@ export function RuntimeAdminPanel(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const runtime = props.runtime;
   const machine = props.machine;
+  const profileId = props.profileId;
   const send = (request: RuntimeAdminRequest) =>
     host.call<RuntimeAdminResult>(
       "agents",
@@ -61,6 +66,7 @@ export function RuntimeAdminPanel(props: {
       {
         runtime,
         ...(machine.kind === "primary" ? {} : { machineId: machine.id }),
+        ...(profileId === undefined ? {} : { profileId }),
         request,
       },
       {
@@ -86,7 +92,8 @@ export function RuntimeAdminPanel(props: {
     if (login) cancel(login.ticket);
     answer.set("");
   });
-  const refresh = () => props.listing.loadAccount(machine, runtime, true);
+  const refresh = () =>
+    props.listing.loadAccount(machine, runtime, true, profileId);
   const failed = (reason: string) => {
     error.set(uiText("failed") + " · " + reason);
     const login = pending();
@@ -154,7 +161,9 @@ export function RuntimeAdminPanel(props: {
           );
           if (value.status !== "cancelled") {
             refresh();
-            void props.listing.refresh(machine);
+            if (profileId === undefined) {
+              void props.listing.refresh(machine);
+            }
           }
           break;
       }
@@ -190,8 +199,13 @@ export function RuntimeAdminPanel(props: {
       onPress={onPress}
     />
   );
-  const signIn = () => tr("Sign in", "登录");
+  const signIn = () =>
+    profileId && props.account.auth?.kind === "logged_in"
+      ? tr("Sign in again", "重新登录")
+      : tr("Sign in", "登录");
   const signOut = () => tr("Sign out", "退出登录");
+  const subject = () =>
+    [runtime, props.profileLabel, machine.name].filter(Boolean).join(" · ");
   return (
     <If when={supported()}>
       <View style={{ gap: space[4] }}>
@@ -298,8 +312,20 @@ export function RuntimeAdminPanel(props: {
           {(choice) => (
             <View style={{ gap: space[4] }}>
               <Label variant="small">
-                {choice().label + " · " + runtime + " · " + machine.name}
+                {choice().label + " · " + subject()}
               </Label>
+              <If
+                when={
+                  profileId !== undefined && choice().request.action === "login"
+                }
+              >
+                <Label variant="caption" tone="muted">
+                  {tr(
+                    "The browser will not open automatically. Copy the sign-in link into a separate browser profile or private window.",
+                    "隔离账号不会自动弹出默认浏览器，可复制登录链接粘贴到独立浏览器配置文件或无痕窗口登录。",
+                  )}
+                </Label>
+              </If>
               <Each of={choice().details ?? []}>
                 {(detail) => (
                   <Label variant="caption" tone="muted">
@@ -326,15 +352,39 @@ export function RuntimeAdminPanel(props: {
               <Label variant="small">
                 {tr("Waiting for sign-in", "正在等待登录") +
                   " · " +
-                  machine.name}
+                  (props.profileLabel
+                    ? `${props.profileLabel} · ${machine.name}`
+                    : machine.name)}
               </Label>
+              <If when={profileId !== undefined}>
+                <Label variant="caption" tone="muted">
+                  {tr(
+                    "Copy the link below to sign in with another browser profile or private window.",
+                    "请复制下方链接，在独立浏览器配置文件或无痕窗口中完成登录。",
+                  )}
+                </Label>
+              </If>
               <If when={login().url}>
-                {(url) =>
-                  button(
-                    tr("Open sign-in page", "打开登录页"),
-                    () => void openUrl(url()),
-                  )
-                }
+                {(url) => (
+                  <View style={buttons}>
+                    <CopyButton
+                      testID={
+                        profileId
+                          ? `runtime-profile-copy-link-${profileId}`
+                          : "runtime-copy-login-link"
+                      }
+                      value={url()}
+                      label={tr("Copy sign-in link", "复制登录链接")}
+                      copiedLabel={tr("Link copied", "已复制链接")}
+                      tone="plain"
+                      size={control.sm}
+                    />
+                    {button(
+                      tr("Open sign-in page", "打开登录页"),
+                      () => void openUrl(url()),
+                    )}
+                  </View>
+                )}
               </If>
               <If when={login().instructions}>
                 <Selectable>

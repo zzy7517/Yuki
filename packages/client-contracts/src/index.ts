@@ -30,6 +30,7 @@ export * from "./resources";
 export * from "./routines";
 export * from "./run";
 export * from "./runtime-inventory";
+export * from "./runtime-profiles";
 export * from "./rust-acceleration";
 export * from "./schedules";
 export * from "./skill-files";

@@ -40,6 +40,10 @@ export function AgentGeneral(props: {
     nothingToRunOn,
     chooseRuntime,
     runtime,
+    profileId,
+    availableProfiles,
+    hasProfilesFor,
+    chooseProfile,
     selectedRuntime,
     installed,
     probing,
@@ -165,6 +169,11 @@ export function AgentGeneral(props: {
    */
   const reasonOf = (id: string) => {
     const reason = runtimeReasonOf(id);
+    if (reason === "unauthenticated" && hasProfilesFor(id)) {
+      return canLeadHere(id as AgentRuntime)
+        ? undefined
+        : uiText("leaderCantLead");
+    }
     return reason
       ? uiText(reasonText[reason])
       : canLeadHere(id as AgentRuntime)
@@ -281,6 +290,44 @@ export function AgentGeneral(props: {
           </Each>
         </ActionMenu>
       </EditorRow>
+      <If when={availableProfiles().length > 0 || profileId() !== null}>
+        <EditorRow
+          label={localizedText("Account", "账号")}
+          stack={stacked()}
+          phone={phoneEditor()}
+        >
+          <ActionMenu
+            label={localizedText("Account", "账号")}
+            value={
+              profileId() === null
+                ? localizedText("Host default", "宿主默认账号")
+                : (availableProfiles().find((p) => p.id === profileId())
+                    ?.label ?? localizedText("Removed account", "已删除账号"))
+            }
+            triggerStyle={selectStyle()}
+          >
+            <ActionItem
+              label={localizedText("Host default", "宿主默认账号")}
+              checked={profileId() === null}
+              onSelect={() => chooseProfile(null)}
+            />
+            <Each of={availableProfiles()} key={(item) => item.id}>
+              {(item) => (
+                <ActionItem
+                  label={item().label}
+                  detail={
+                    item().sharedHostAssets
+                      ? localizedText("Shared skills", "共享宿主技能")
+                      : undefined
+                  }
+                  checked={profileId() === item().id}
+                  onSelect={() => chooseProfile(item().id)}
+                />
+              )}
+            </Each>
+          </ActionMenu>
+        </EditorRow>
+      </If>
       <EditorRow
         label={uiText("model")}
         stack={stacked()}

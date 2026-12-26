@@ -51,6 +51,7 @@ import type {
   NativeChildStep,
   NativeChildView,
 } from "./runtime-inventory";
+import type { RuntimeProfileSections } from "./runtime-profiles";
 import type { RustAccelerationSections } from "./rust-acceleration";
 import type { ScheduleSections } from "./schedules";
 import type {
@@ -104,6 +105,7 @@ export const STATE_TARGET_SECTIONS = {
   projects: ["singleLeader", "list", "deleted"],
   prompts: ["list"],
   relay: ["status", "devices"],
+  runtimeProfiles: ["list"],
   rustAcceleration: ["hosts"],
   schedules: ["list"],
   skills: ["list", "roots", "projects"],
@@ -273,6 +275,7 @@ export interface StaticStateSectionPayloads {
     status: RelayStatusView;
     devices: RelayDeviceView[];
   };
+  runtimeProfiles: RuntimeProfileSections;
   rustAcceleration: RustAccelerationSections;
   schedules: ScheduleSections;
   skills: {

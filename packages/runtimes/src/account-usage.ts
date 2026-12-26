@@ -10,6 +10,7 @@ import type {
   AccountUsageSnapshot,
   AccountUsageWindow,
   Runtime,
+  SessionOptions,
 } from "@botiverse/oar";
 
 /** Why a reader could not answer, in words a page can act on and nothing of the runtime's own. */
@@ -51,13 +52,43 @@ export type AccountRead =
 /** How long a runtime's installation probe may take, whatever the read is given. */
 const PROBE_MS = 20_000;
 
+/**
+ * Whether this runtime's usage reader explicitly honors an isolated config-dir
+ * environment variable (and that variable is set in `env`). When false, isolated
+ * profile quota reads fail closed with `unsupported` rather than leaking the
+ * machine's default-account usage.
+ */
+export function supportsIsolatedAccountUsage(
+  runtime: Runtime,
+  env: SessionOptions["env"] | undefined,
+): boolean {
+  const dirEnv = runtime.credentials?.usageDirectoryEnv;
+  if (!dirEnv || !env) return false;
+  const value = env[dirEnv];
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /** One runtime's account usage, from the machine this runs on. */
 export async function accountUsageOf(
   runtime: Runtime,
-  options: { timeoutMs: number },
+  options: {
+    timeoutMs: number;
+    env?: SessionOptions["env"];
+    /** True when reading an isolated account profile rather than the host default home. */
+    isolatedProfile?: boolean;
+  },
 ): Promise<AccountRead> {
   const read = runtime.accountUsage;
   if (!read) return { kind: "no_reader" };
+  if (
+    options.isolatedProfile === true &&
+    !supportsIsolatedAccountUsage(runtime, options.env)
+  ) {
+    return {
+      kind: "snapshot",
+      snapshot: { kind: "unsupported", reason: "capability_unavailable" },
+    };
+  }
   const deadline = Date.now() + options.timeoutMs;
   try {
     const found = await runtime.installation?.({
@@ -71,6 +102,7 @@ export async function accountUsageOf(
       await read(found, {
         timeoutMs,
         limitResetDetails: false,
+        ...(options.env === undefined ? {} : { env: options.env }),
       }),
     );
     return { kind: "snapshot", snapshot };

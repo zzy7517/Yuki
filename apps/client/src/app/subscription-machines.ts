@@ -24,9 +24,26 @@ export const subscriptionNames: Record<SubscriptionSource, string> = {
 };
 
 export interface SubscriptionSummary {
+  /** Stable key across default-home (`source`) and isolated-profile (`source:profileId`) readings. */
+  key: string;
   reading: SubscriptionReading;
   peak: number;
   label: string;
+}
+
+export function readingKey(
+  reading: Pick<SubscriptionReading, "source" | "profileId">,
+): string {
+  return reading.profileId
+    ? `${reading.source}:${reading.profileId}`
+    : reading.source;
+}
+
+export function subscriptionDisplayName(
+  reading: Pick<SubscriptionReading, "source" | "profileLabel">,
+): string {
+  const base = subscriptionNames[reading.source];
+  return reading.profileLabel ? `${base} · ${reading.profileLabel}` : base;
 }
 
 export interface SubscriptionHostEntry {
@@ -129,16 +146,19 @@ export function readingSummary(
         .join(" ");
     }
   }
-  return peak === undefined ? undefined : { reading, peak, label };
+  return peak === undefined
+    ? undefined
+    : { key: readingKey(reading), reading, peak, label };
 }
 
 export function machineSummaries(
   subscription: SubscriptionMachine | undefined,
   now: number,
 ): SubscriptionSummary[] {
-  const readings = subscription?.readings;
-  if (!readings?.length) return [];
-  return SUBSCRIPTION_SOURCES.flatMap((source) => {
+  const readings = subscription?.readings ?? [];
+  const profileReadings = subscription?.profileReadings ?? [];
+  if (!readings.length && !profileReadings.length) return [];
+  const base = SUBSCRIPTION_SOURCES.flatMap((source) => {
     const reading = readings.find((r) => r.source === source);
     if (
       !reading ||
@@ -149,6 +169,13 @@ export function machineSummaries(
     }
     return readingSummary(reading, now) ?? [];
   });
+  const profiles = profileReadings.flatMap((reading) => {
+    if (reading.status === "idle" || reading.status === "unavailable") {
+      return [];
+    }
+    return readingSummary(reading, now) ?? [];
+  });
+  return [...base, ...profiles];
 }
 
 /**

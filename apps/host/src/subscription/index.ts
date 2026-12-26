@@ -60,10 +60,18 @@ export class SourceFailure extends Error {
   }
 }
 
+export interface SubscriptionProfileDescriptor {
+  readonly id: string;
+  readonly source: SubscriptionSource;
+  readonly label: string;
+}
+
 /** How the module reaches the machines: what it may show, and how one source of one is asked. */
 export interface SubscriptionRoute {
   /** Every machine whose readings this host keeps, this one first. */
   machines: () => readonly string[];
+  /** Active isolated account profiles on `machineId` whose runtime is a subscription source. */
+  profiles?: (machineId: string) => readonly SubscriptionProfileDescriptor[];
   magpie?: {
     enabled: (id: string) => boolean;
     set: (id: string, on: boolean) => void;
@@ -77,6 +85,7 @@ export interface SubscriptionRoute {
     machineId: string,
     source: SubscriptionSource,
     timeoutMs: number,
+    profileId?: string,
   ) => Promise<AccountRead>;
 }
 
@@ -126,46 +135,97 @@ export class SubscriptionUsage {
 
   /** What the cache holds, one entry per machine and per source; it asks nothing. */
   machines(): SubscriptionMachine[] {
-    return this.#route.machines().map((machineId) => ({
-      machineId,
-      magpieDetected: this.#cards.get(machineId)?.detected ?? false,
-      ...(this.#unread.has(machineId) ? { magpieUnread: true as const } : {}),
-      useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
-      readings: SUBSCRIPTION_SOURCES.map(
-        (source) =>
-          this.#shownCards.get(key(machineId, source)) ??
-          this.#kept.get(key(machineId, source))?.reading ??
-          idle(source),
-      ),
-    }));
+    return this.#route.machines().map((machineId) => {
+      const profiles = this.#route.profiles?.(machineId) ?? [];
+      const profileReadings: SubscriptionReading[] = profiles.map((profile) => {
+        const stored = this.#kept.get(
+          key(machineId, profile.source, profile.id),
+        )?.reading;
+        const base = stored ?? idle(profile.source);
+        return {
+          ...base,
+          profileId: profile.id,
+          profileLabel: profile.label,
+        };
+      });
+      return {
+        machineId,
+        magpieDetected: this.#cards.get(machineId)?.detected ?? false,
+        ...(this.#unread.has(machineId) ? { magpieUnread: true as const } : {}),
+        useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
+        readings: SUBSCRIPTION_SOURCES.map(
+          (source) =>
+            this.#shownCards.get(key(machineId, source)) ??
+            this.#kept.get(key(machineId, source))?.reading ??
+            idle(source),
+        ),
+        ...(profileReadings.length > 0 ? { profileReadings } : {}),
+      };
+    });
   }
 
   /**
-   * Ask one machine's sources again — the one named, or all five. `force` crosses the time a
-   * reading stands, and not the floor between two asks.
+   * Ask one machine's sources again — the one named, or all five (plus active isolated profiles).
+   * `force` crosses the time a reading stands, and not the floor between two asks.
    */
   async refresh(args: {
     machineId: string;
     source?: SubscriptionSource | undefined;
+    profileId?: string | undefined;
     force?: boolean | undefined;
   }): Promise<SubscriptionMachine> {
     const machineId = args.machineId;
     if (!this.#route.machines().includes(machineId)) {
       throw new Refusal("unknown_machine", "No such machine", { machineId });
     }
+    const profiles = this.#route.profiles?.(machineId) ?? [];
+    if (args.profileId !== undefined) {
+      const target = profiles.find((one) => one.id === args.profileId);
+      if (
+        target === undefined ||
+        (args.source !== undefined && target.source !== args.source)
+      ) {
+        throw new Refusal("unknown_profile", "No such account profile", {
+          machineId,
+          profileId: args.profileId,
+        });
+      }
+      // Isolated profiles never read from global Magpie cards.
+      await this.#ask(
+        machineId,
+        target.source,
+        args.force === true,
+        target.id,
+        target.label,
+      );
+      const view = this.machines().find((one) => one.machineId === machineId);
+      return view ?? { machineId, readings: [] };
+    }
     await this.#loadCards(machineId, args.force === true);
     const sources =
       args.source === undefined ? SUBSCRIPTION_SOURCES : [args.source];
-    await Promise.all(
-      sources.map((source) => {
-        const card = this.#cards.get(machineId)?.readings[source];
-        if (card) {
-          this.#shownCards.set(key(machineId, source), card);
-          return card;
-        }
-        return this.#ask(machineId, source, args.force === true);
-      }),
-    );
+    const tasks: Promise<unknown>[] = sources.map((source) => {
+      const card = this.#cards.get(machineId)?.readings[source];
+      if (card) {
+        this.#shownCards.set(key(machineId, source), card);
+        return Promise.resolve(card);
+      }
+      return this.#ask(machineId, source, args.force === true);
+    });
+    if (args.source === undefined) {
+      for (const profile of profiles) {
+        tasks.push(
+          this.#ask(
+            machineId,
+            profile.source,
+            args.force === true,
+            profile.id,
+            profile.label,
+          ),
+        );
+      }
+    }
+    await Promise.all(tasks);
     const view = this.machines().find((one) => one.machineId === machineId);
     return view ?? { machineId, readings: sources.map(idle) };
   }
@@ -276,6 +336,7 @@ export class SubscriptionUsage {
         async (args) => {
           const machineId = args.string("machineId");
           const wanted = args.optionalString("source");
+          const profileId = args.optionalString("profileId");
           if (wanted !== undefined && !isSubscriptionSource(wanted)) {
             throw new Refusal("unknown_source", "No such subscription source", {
               source: wanted,
@@ -284,6 +345,7 @@ export class SubscriptionUsage {
           const view = await this.refresh({
             machineId,
             ...(wanted === undefined ? {} : { source: wanted }),
+            ...(profileId === undefined ? {} : { profileId }),
             force: args.optionalBoolean("force") ?? false,
           });
           wire.pushNow("subscription");
@@ -297,10 +359,16 @@ export class SubscriptionUsage {
     };
   }
 
-  invalidate(machineId: string, source: SubscriptionSource) {
-    const id = key(machineId, source);
-    this.#loading.delete(machineId);
-    this.#forgetCard(machineId, source);
+  invalidate(
+    machineId: string,
+    source: SubscriptionSource,
+    profileId?: string,
+  ) {
+    const id = key(machineId, source, profileId);
+    if (profileId === undefined) {
+      this.#loading.delete(machineId);
+      this.#forgetCard(machineId, source);
+    }
     this.#kept.delete(id);
     this.#flights.delete(id);
   }
@@ -321,8 +389,10 @@ export class SubscriptionUsage {
     machineId: string,
     source: SubscriptionSource,
     force: boolean,
+    profileId?: string,
+    profileLabel?: string,
   ): Promise<SubscriptionReading> {
-    const id = key(machineId, source);
+    const id = key(machineId, source, profileId);
     const flight = this.#flights.get(id);
     if (flight !== undefined) return await flight;
     const askedAt = this.#now();
@@ -334,17 +404,24 @@ export class SubscriptionUsage {
     ) {
       return kept.reading;
     }
-    const card = this.#shownCards.get(id);
-    const run = this.#take(machineId, source, kept?.reading);
+    const card = profileId === undefined ? this.#shownCards.get(id) : undefined;
+    const run = this.#take(
+      machineId,
+      source,
+      kept?.reading,
+      profileId,
+      profileLabel,
+    );
     this.#flights.set(id, run);
     try {
       const reading = await run;
       if (this.#flights.get(id) === run) {
         this.#kept.set(id, { reading, askedAt });
         if (
-          reading.reason === "not_signed_in" ||
-          reading.reason === "credentials_rejected" ||
-          reading.reason === "credentials_expired"
+          profileId === undefined &&
+          (reading.reason === "not_signed_in" ||
+            reading.reason === "credentials_rejected" ||
+            reading.reason === "credentials_expired")
         ) {
           this.#forgetCard(machineId, source);
         }
@@ -373,19 +450,31 @@ export class SubscriptionUsage {
     machineId: string,
     source: SubscriptionSource,
     previous: SubscriptionReading | undefined,
+    profileId?: string,
+    profileLabel?: string,
   ): Promise<SubscriptionReading> {
+    const annotate = (reading: SubscriptionReading): SubscriptionReading =>
+      profileId === undefined
+        ? reading
+        : {
+            ...reading,
+            profileId,
+            ...(profileLabel === undefined ? {} : { profileLabel }),
+          };
     try {
       const read = await within(
-        this.#route.read(machineId, source, this.#timeoutMs),
+        this.#route.read(machineId, source, this.#timeoutMs, profileId),
         this.#timeoutMs + graceOf(this.#timeoutMs),
       );
       const at = this.#now();
       if (read.kind === "failed") {
-        return failed(
-          source,
-          read.reason,
-          at,
-          read.discardPrevious ? undefined : previous,
+        return annotate(
+          failed(
+            source,
+            read.reason,
+            at,
+            read.discardPrevious ? undefined : previous,
+          ),
         );
       }
       const reading = subscriptionReadingOf(source, read, at);
@@ -395,11 +484,11 @@ export class SubscriptionUsage {
         read.snapshot.kind === "available" &&
         reading.pools.length === 0
       ) {
-        return failed(source, "unreadable", at, previous);
+        return annotate(failed(source, "unreadable", at, previous));
       }
-      return reading;
+      return annotate(reading);
     } catch (error) {
-      return failed(source, reasonOf(error), this.#now(), previous);
+      return annotate(failed(source, reasonOf(error), this.#now(), previous));
     }
   }
 }
@@ -487,6 +576,12 @@ function within<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
-function key(machineId: string, source: SubscriptionSource): string {
-  return `${machineId}\u0000${source}`;
+function key(
+  machineId: string,
+  source: SubscriptionSource,
+  profileId?: string,
+): string {
+  return profileId === undefined
+    ? `${machineId}\u0000${source}`
+    : `${machineId}\u0000${source}\u0000${profileId}`;
 }

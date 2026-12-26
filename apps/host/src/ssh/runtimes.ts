@@ -102,6 +102,7 @@ import {
   type MembersReply,
   type MethodName,
   type ParamsOf,
+  type RemoteProfileRef,
   type RemoteSessionStatus,
   type ReplyOf,
   type SessionAlreadyExistsData,
@@ -162,6 +163,9 @@ function parseAlreadyExists(
       : {}),
     ...(typeof data.cwd === "string" || data.cwd === null
       ? { cwd: data.cwd }
+      : {}),
+    ...(typeof data.profileId === "string" || data.profileId === null
+      ? { profileId: data.profileId }
       : {}),
   };
 }
@@ -1280,6 +1284,7 @@ export class RemoteRuntimes {
     extra?: {
       readonly rustSignature?: string;
       readonly runtimeLibrary?: boolean;
+      readonly profile?: RemoteProfileRef;
       readonly rustAcceleration?: {
         readonly enabled: boolean;
         readonly includePromptHint?: boolean;
@@ -1287,6 +1292,16 @@ export class RemoteRuntimes {
     },
   ): Promise<Session> {
     const program = this.require();
+    if (
+      extra?.profile !== undefined &&
+      !this.hasCapability("runtime.profilePrepare")
+    ) {
+      throw new Refusal(
+        "remote_upgrade_required",
+        "Reconnect this SSH machine to upgrade the remote daemon before using isolated account profiles.",
+        { machineId: this.machineId },
+      );
+    }
     // The host's tools do not cross: what crosses is a bridge name, which the machine turns into a
     // stdio MCP server for the CLI there.
     const bridges: { name: string; bridgeId: string }[] = [];
@@ -1325,6 +1340,7 @@ export class RemoteRuntimes {
             ? { rustSignature: extra.rustSignature }
             : {}),
           mcp: bridges.map(({ name, bridgeId }) => ({ name, bridgeId })),
+          ...(extra?.profile === undefined ? {} : { profile: extra.profile }),
           ...(extra?.rustAcceleration === undefined
             ? {}
             : { rustAcceleration: extra.rustAcceleration }),
@@ -1354,6 +1370,16 @@ export class RemoteRuntimes {
       } else if (already.restricted === true) {
         throw new Error(
           "Existing SSH process is restricted to Leader permissions. Close that session and retry.",
+          { cause: error },
+        );
+      }
+      const expectedProfileId = extra?.profile?.id ?? null;
+      if (
+        (expectedProfileId !== null || already.profileId !== undefined) &&
+        (already.profileId ?? null) !== expectedProfileId
+      ) {
+        throw new Error(
+          "Existing SSH process belongs to a different account profile. Close that session and retry.",
           { cause: error },
         );
       }

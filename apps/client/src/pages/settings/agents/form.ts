@@ -5,6 +5,7 @@ import type {
   AgentRuntimeInfo,
   AgentView,
   MachineView,
+  RuntimeProfileView,
   TaskTierRuntimeCandidate,
   ThinkingLevel,
 } from "@yuki/client-contracts";
@@ -41,6 +42,7 @@ const AGENT_FIELD_EQUALS: {
   model: Object.is,
   thinkingLevel: Object.is,
   machineId: Object.is,
+  profileId: Object.is,
   plugins: (a, b) => JSON.stringify(a) === JSON.stringify(b),
 };
 
@@ -129,6 +131,7 @@ export function createAgentForm(props: AgentEditorProps) {
   const machineId = signal<string | null>(
     props.machineId ?? initial?.machineId ?? null,
   );
+  const profileId = signal<string | null>(initial?.profileId ?? null);
   const thinking = signal<ThinkingLevel | null>(
     spec ? (spec.thinkingLevel ?? null) : (initial?.thinkingLevel ?? null),
   );
@@ -190,7 +193,9 @@ export function createAgentForm(props: AgentEditorProps) {
     !busy() &&
     !saved?.runtimeOnly &&
     (runtimeOnly
-      ? !runtimeReasonOf(runtime()) &&
+      ? (!runtimeReasonOf(runtime()) ||
+          (profileId() !== null &&
+            runtimeReasonOf(runtime()) === "unauthenticated")) &&
         (!props.memory || runtime() === "claude" || runtime() === "codex") &&
         canLeadHere(runtime())
       : !!name().trim() && canLeadHere(runtime())) &&
@@ -201,6 +206,18 @@ export function createAgentForm(props: AgentEditorProps) {
         (item) => item.id === machineId() && item.status === "online",
       ));
   follow(() => "machines");
+  follow(() =>
+    host.can("runtimeProfiles.create") ? "runtimeProfiles" : undefined,
+  );
+  const profilesFor = (id: string) => {
+    const targetMachine = machineId() ?? host.primaryId();
+    if (!targetMachine) return [];
+    return host
+      .list<RuntimeProfileView>("runtimeProfiles")
+      .filter((one) => one.machineId === targetMachine && one.runtime === id);
+  };
+  const availableProfiles = () => profilesFor(runtime());
+  const hasProfilesFor = (id: string) => profilesFor(id).length > 0;
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
   // host keeps one and puts its program there), connected or not: the row says which it is, and
   // a machine not connected is connected from the form (after orca, whose picker keeps a host
@@ -352,11 +369,14 @@ export function createAgentForm(props: AgentEditorProps) {
   let lastMachine = machineId();
   effect(() => {
     const machine = machineId();
-    if (runtimeOnly && lastMachine && machine !== lastMachine) {
+    if (lastMachine && machine !== lastMachine) {
       untracked(() => {
-        model.set("");
-        thinking.set(null);
-        thinkingCleared.set(undefined);
+        profileId.set(null);
+        if (runtimeOnly) {
+          model.set("");
+          thinking.set(null);
+          thinkingCleared.set(undefined);
+        }
       });
     }
     lastMachine = machine;
@@ -502,9 +522,13 @@ export function createAgentForm(props: AgentEditorProps) {
   function setRuntime(next: AgentRuntime) {
     if (runtime() === next) return;
     runtime.set(next);
+    profileId.set(null);
     model.set("");
     thinking.set(null);
     settleThinking();
+  }
+  function chooseProfile(next: string | null) {
+    profileId.set(next);
   }
   function chooseModel(next: string) {
     if (model() === next) return;
@@ -540,6 +564,7 @@ export function createAgentForm(props: AgentEditorProps) {
         host.call<AgentResults["resolveRuntime"]>("agents", "resolveRuntime", {
           machineId: machineId(),
           runtime: runtime(),
+          ...(profileId() === null ? {} : { profileId: profileId() }),
           model: runtimeModel(),
           thinkingLevel: thinking(),
         }),
@@ -559,6 +584,7 @@ export function createAgentForm(props: AgentEditorProps) {
       plugins: plugins(),
       persona: "",
       machineId: machineId(),
+      profileId: profileId(),
       thinkingLevel: thinking(),
     };
     const patch = saved ? changedAgentFields(fields, saved) : fields;
@@ -607,6 +633,10 @@ export function createAgentForm(props: AgentEditorProps) {
     instructions,
     model,
     runtime,
+    profileId,
+    availableProfiles,
+    hasProfilesFor,
+    chooseProfile,
     plugins,
     machineId,
     thinking,

@@ -5,9 +5,28 @@
 export { cursorRuntime } from "./cursor-cli";
 export {
   accountUsageOf,
+  supportsIsolatedAccountUsage,
   type AccountRead,
   type AccountUsageFailureReason,
 } from "./account-usage";
+export {
+  AgentProfileStore,
+  applyProfileEnvOverlay,
+  buildProfileEnvOverlay,
+  canonicalizeProfileHomePath,
+  isValidProfileId,
+  ProfileRemovedError,
+  ProfileStorageError,
+  type AgentProfileStoreOptions,
+  type CanonicalProfileHome,
+  type PreparedAgentProfile,
+  type ProfileEnvOverlay,
+  type RemoveAgentProfileResult,
+} from "./agent-profiles";
+export {
+  syncAgentProfileSharedAssets,
+  type SyncAgentProfileSharedAssetsOptions,
+} from "./agent-profile-shared-assets";
 export {
   effortFor,
   effortsFor,
@@ -25,7 +44,11 @@ export {
 export { nativeUsage, type NativeUsage } from "./native-usage";
 export { dictate, validRecording } from "./dictation";
 
-export { RuntimeAdmin, adminRequest } from "./admin";
+export {
+  RuntimeAdmin,
+  adminRequest,
+  type RuntimeAdminRunOptions,
+} from "./admin";
 export {
   filterLeaderMcpServers,
   isLeaderAllowedMcpServer,

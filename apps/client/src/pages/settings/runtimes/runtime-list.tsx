@@ -14,6 +14,7 @@ import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { uiText, localizedText as tr } from "../../../i18n";
 import { RuntimeAdminPanel } from "./admin";
+import { RuntimeProfilesSection } from "./profiles";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
@@ -65,14 +66,16 @@ function Part(props: { title: string; children?: JSX.Element }) {
 }
 
 /** Who the runtime is signed in as, and how much of its plan is used: each only where it says. */
-function AccountParts(props: {
+export function AccountParts(props: {
   runtime: AgentRuntimeInfo;
   machine: MachineView;
   account: AgentRuntimeAccount;
+  isolatedProfile?: boolean;
 }) {
   const auth = () => props.account.auth;
   const usage = () => props.account.usage;
-  const command = () => LOGIN_COMMANDS[props.runtime.id];
+  const command = () =>
+    props.isolatedProfile ? undefined : LOGIN_COMMANDS[props.runtime.id];
   return (
     <>
       <If when={auth()}>
@@ -130,16 +133,24 @@ function AccountParts(props: {
                   <Label variant="small" tone="muted">
                     {value().kind === "error"
                       ? (value() as { detail: string }).detail
-                      : [
-                          uiText(
-                            value().kind === "reauth_required"
-                              ? "runtimeReauthRequired"
-                              : "runtimeUsageUnsupported",
-                          ),
-                          (value() as { reason?: string }).reason,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
+                      : props.isolatedProfile &&
+                          value().kind === "unsupported" &&
+                          (value() as { reason?: string }).reason ===
+                            "capability_unavailable"
+                        ? tr(
+                            "Isolated account quota is not supported by this runtime yet",
+                            "该运行方式暂不支持读取隔离账号的独立额度",
+                          )
+                        : [
+                            uiText(
+                              value().kind === "reauth_required"
+                                ? "runtimeReauthRequired"
+                                : "runtimeUsageUnsupported",
+                            ),
+                            (value() as { reason?: string }).reason,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
                   </Label>
                 </Selectable>
               }
@@ -274,6 +285,14 @@ function RuntimeDetail(props: {
             account={(ready() as { account: AgentRuntimeAccount }).account}
           />
         )}
+      </If>
+      <If when={!custom(props.runtime)}>
+        <RuntimeProfilesSection
+          listing={props.listing}
+          machine={props.machine}
+          runtime={props.runtime}
+          phone={props.phone}
+        />
       </If>
       <If when={props.weekUsage}>
         {(summary) => (

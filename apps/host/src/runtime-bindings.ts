@@ -16,6 +16,7 @@ export class RuntimeBindings {
     private readonly settings: Settings,
     private readonly machine: MachineOf,
     private readonly moved: () => void,
+    private readonly profileLabelOf?: (profileId: string) => string | undefined,
   ) {
     const ids = settings.get(key);
     this.#ids = new Set(
@@ -42,9 +43,18 @@ export class RuntimeBindings {
       machineId = null,
       model = null,
       thinkingLevel = null,
+      profileId = null,
     } = input;
     if (!runtime) throw new Refusal("unknown_runtime", "Choose a runtime.");
-    const base = [runtime, model?.slice(runtime.length + 1), thinkingLevel]
+    const profileLabel = profileId
+      ? this.profileLabelOf?.(profileId)
+      : undefined;
+    const base = [
+      runtime,
+      profileLabel,
+      model?.slice(runtime.length + 1),
+      thinkingLevel,
+    ]
       .filter(Boolean)
       .join(" · ")
       .slice(0, 60);
@@ -55,13 +65,14 @@ export class RuntimeBindings {
       let name = base;
       for (let n = 2; taken.has(name.toLowerCase()); n++)
         name = base + " · " + n;
-      return { name, runtime, machineId, model, thinkingLevel };
+      return { name, runtime, machineId, model, thinkingLevel, profileId };
     };
     // Revalidate installation and connectivity on reuse, too.
     const draft = this.agents.draft(fields());
     const tuple = JSON.stringify([
       draft.machineId,
       runtime,
+      draft.profileId,
       draft.model,
       draft.thinkingLevel,
     ]);
@@ -73,6 +84,7 @@ export class RuntimeBindings {
         record &&
         record.machineId === draft.machineId &&
         record.runtime === runtime &&
+        (record.profileId ?? null) === draft.profileId &&
         record.model === draft.model &&
         record.thinkingLevel === draft.thinkingLevel
       )

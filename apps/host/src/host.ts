@@ -35,6 +35,7 @@ import {
   RustAccelerationService,
   type LocalRustOptions,
 } from "./rust-acceleration";
+import { RuntimeProfiles } from "./runtime-profiles";
 import { PairedDevices } from "./relay/devices";
 import { RelayBridge } from "./relay/bridge";
 import { Settings } from "./settings";
@@ -341,6 +342,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
     : undefined;
   const hadLocalBroker =
     localDaemon !== undefined ? await localDaemon.tryConnectExisting() : false;
+  const runtimeProfiles = new RuntimeProfiles(store, {
+    primary,
+    dataDir,
+    runtimes,
+    ssh: {
+      isMachine: (machineId) => ssh.byMachine(machineId) !== undefined,
+      requireRuntimes: (machineId) => ssh.requireRuntimes(machineId),
+    },
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
   const agents = new Agents(store, projects, {
     primary,
     home: agentsHome,
@@ -353,6 +364,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       (localDaemon?.allRuntimes().some((r) => r.get(runtime) !== undefined) ??
         false) ||
       localDaemon?.runtimes.get(runtime) !== undefined,
+    profileOf: (profileId) => runtimeProfiles.get(profileId),
     // What a runtime declares it refuses at open, as a page is told whether an agent can be a
     // Leader: this computer's from the inventory, an SSH host's from what it has said.
     refused: (runtime, machineId) =>
@@ -423,6 +435,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     primary,
     remote: (machineId) => ssh.runtimes(machineId),
     localDaemon,
+    runtimeProfiles,
     warn,
     pricing,
     onUsage: (record) => usageHook.onUsage(record),
@@ -522,6 +535,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     ssh,
     localDaemon,
     rustAcceleration,
+    runtimeProfiles,
   });
   // Replies a process that went away left in flight are ended, as interrupted. (Runs of tasks
   // and daemon-hosted chats are spared so they can be rejoined once their daemon is linked.)
