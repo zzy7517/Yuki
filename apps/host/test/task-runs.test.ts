@@ -1472,6 +1472,7 @@ describe("a task's run", () => {
         },
       });
       expect(heldTask(world, made.id)!.runStartedAt).toBe(run.startedAt);
+      expect(heldTask(world, made.id)!.runFinishedAt).toBeUndefined();
       expect(run).toMatchObject({
         agentId: null,
         machineId: world.host.store.value<string>(
@@ -1545,6 +1546,7 @@ describe("a task's run", () => {
       expect(done.finishedAt).not.toBe(null);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
+        runFinishedAt: done.finishedAt,
       });
       // The task is in progress from the moment the run truly starts, and the
       // entry that says the run started follows.

@@ -750,15 +750,14 @@ export const settingsMessages = {
     "本机浏览器伴生进程已退出（{{code}}）。",
   ],
   hostPluginsHint: [
-    "Views and workspace tools update immediately. Session extensions apply to new sessions",
-    "视图和工作区工具立即生效，会话扩展对新会话生效",
+    "Workspace tools update immediately. Session extensions apply to new sessions",
+    "工作区工具立即生效，会话扩展对新会话生效",
   ],
   pluginsEmpty: ["No host plugins registered", "暂未注册宿主插件"],
   pluginsDidNotLoad: ["Plugins didn't load", "插件列表没加载出来"],
   pluginsManagedInMemory: ["Managed in Memory", "在「记忆」中管理"],
   pluginsManagedElsewhere: ["Managed separately", "独立管理"],
   pluginsOpenMemory: ["Open Memory", "前往记忆设置"],
-  pluginsTaskViewsGroup: ["Task views", "任务视图"],
   pluginsToolsGroup: ["Workspace tools", "工作区工具"],
   pluginsMarketDescription: [
     "Adds read-only Bitget USDT futures quotes and candlesticks to the Leader panel. No API key needed",
@@ -808,10 +807,6 @@ export const settingsMessages = {
   marketLow: ["L", "低"],
   marketClose: ["C", "收"],
   marketVolume: ["Vol", "量"],
-  pluginsPixelOfficeDescription: [
-    "Adds a room to the task overview. Select a worker to open its task conversation",
-    "在任务总览的搜索框旁添加房间入口。点小人就能查看和回复对应任务的消息",
-  ],
   pluginsSessionGroup: ["Session extensions", "会话扩展"],
   pluginsManagedGroup: ["Managed in other settings", "由专项设置管理"],
   pluginsStatusEnabled: ["Enabled", "已启用"],
