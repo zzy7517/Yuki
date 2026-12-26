@@ -518,7 +518,7 @@ describe("scripts/nsh.mjs shared cache", () => {
       nshArgsFor(["test", "--filter", "foo", "--", "-j", "8"], host16),
     ).toEqual(["test", "--filter", "foo", "-j", "2", "--", "-j", "8"]);
 
-    // Value of `--filter` that looks like `-j` does not suppress default jobs injection.
+    // Value of `--filter` / `--reporter` / `--retry` that looks like a flag does not suppress default jobs injection or lock acquisition.
     expect(nshArgsFor(["test", "--filter", "-j"], host16)).toEqual([
       "test",
       "--filter",
@@ -526,6 +526,15 @@ describe("scripts/nsh.mjs shared cache", () => {
       "-j",
       "2",
     ]);
+    expect(nshArgsFor(["test", "--reporter", "-h"], host16)).toEqual([
+      "test",
+      "--reporter",
+      "-h",
+      "-j",
+      "2",
+    ]);
+    expect(needsNshLock(["test", "--reporter", "-h"], {})).toBe(true);
+    expect(needsNshLock(["test", "--retry", "-h"], {})).toBe(true);
 
     // Explicit -j/--jobs in any clap form stays untouched.
     for (const explicit of [

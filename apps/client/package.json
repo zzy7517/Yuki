@@ -18,7 +18,7 @@
     "test": "node ../../scripts/nsh.mjs test"
   },
   "dependencies": {
-    "@botiverse/oar": "0.157.0",
+    "@botiverse/oar": "0.159.1",
     "@yuki/client-contracts": "*",
     "@yuki/relay-contract": "*",
     "diff": "^9.0.0",
