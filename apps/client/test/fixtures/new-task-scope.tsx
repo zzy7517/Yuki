@@ -60,7 +60,7 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: review ? ["tasks.skipBugReview"] : state.ops,
+    ops: ["tasks.create", ...(review ? ["tasks.skipBugReview"] : [])],
     targets: {
       ...state.targets,
       ...(review
@@ -97,6 +97,7 @@ function Fixture() {
                       id,
                       name: id,
                       display: "~/" + id,
+                      git: id === "sdk",
                     })),
                   },
                 ]
@@ -133,7 +134,10 @@ function Fixture() {
       tasks: {
         version: 1,
         revisions: {},
-        sections: { list: [designParent] },
+        sections: {
+          list: [designParent],
+          ...(multi ? { settings: { branchPrefix: "yuki" } } : {}),
+        },
       },
     },
   }));

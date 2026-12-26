@@ -34,6 +34,43 @@ import {
   type WorkspaceOpsDeps,
 } from "../src/workspace-ops";
 
+it("ignores semantic task names in automatic comparisons, including remote HEAD", () => {
+  const refs = new Map([
+    ["origin/yuki/fix-ui", "1"],
+    ["origin/team/add-chat", "2"],
+  ]);
+  const defaults = new Map([["origin/HEAD", "origin/yuki/fix-ui"]]);
+  const options = { taskBranchPrefix: "team", base: "team/add-chat" };
+  expect(
+    selectAutomaticComparisonTarget({ refs, defaults }, options),
+  ).toBeNull();
+  refs.set("origin/main", "3");
+  expect(selectAutomaticComparisonTarget({ refs, defaults }, options)).toBe(
+    "origin/main",
+  );
+  refs.set("team/main", "4");
+  expect(
+    selectAutomaticComparisonTarget(
+      { refs, defaults },
+      { ...options, remoteName: "team" },
+    ),
+  ).toBe("team/main");
+});
+
+it("respects the configured baseline even when the task prefix overlaps it", () => {
+  const refs = new Map([
+    ["origin/main", "1"],
+    ["origin/release/stable", "2"],
+  ]);
+  const options = {
+    taskBranchPrefix: "release",
+    defaultBranch: "release/stable",
+  };
+  expect(
+    selectAutomaticComparisonTarget({ refs, defaults: new Map() }, options),
+  ).toBe("origin/release/stable");
+});
+
 it("keeps automatic comparisons on the bound remote, even with an origin HEAD", () => {
   const available = {
     refs: new Map([

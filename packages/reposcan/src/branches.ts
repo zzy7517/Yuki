@@ -1,30 +1,95 @@
-/*
- * What a task's branch is called: the one place both programs name it by. A repository is shared
- * by every host and project that lists it, and a task's number is a host's own, so the first name
- * may be another task's; the host reads the names for the board, the tools and git
- * (`apps/host/src/tasks/graph.ts`), and the remote program makes the worktree's branch on its
- * machine by the same names (`worktree.ts` here).
- */
+import { isTaskBranchPrefix } from "@yuki/client-contracts";
 
-/** What a task's branch is called before the task's number. */
+/** Validate a proposed ref independently of the legacy task-number layout. */
+export function isValidTaskBranchName(name: string): boolean {
+  const slash = name.lastIndexOf("/");
+  const slug = name.slice(slash + 1);
+  return (
+    slash > 0 &&
+    isTaskBranchPrefix(name.slice(0, slash)) &&
+    name.length <= 128 &&
+    !/^task-\d/.test(slug) &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)
+  );
+}
+
+const MAX_CANDIDATES = 1000;
+
+/** Undo only suffixes that this allocator can produce. */
+function withoutSuffix(name: string): string {
+  return name.replace(/-([1-9]\d{0,3})$/, (part, digits: string) =>
+    Number(digits) >= 2 && Number(digits) <= MAX_CANDIDATES ? "" : part,
+  );
+}
+
+function withoutNamespaceSuffix(name: string): string {
+  const slash = name.indexOf("/");
+  return slash < 0
+    ? name
+    : withoutSuffix(name.slice(0, slash)) + name.slice(slash);
+}
+
+/** For automatic base selection only. A namespace never proves ownership. */
+export function isTaskBranchName(name: string, prefix?: string): boolean {
+  const matches = (branch: string): boolean =>
+    branch.startsWith("yuki/") ||
+    (prefix !== undefined && prefix !== "" && branch.startsWith(prefix + "/"));
+  return matches(name) || matches(withoutNamespaceSuffix(name));
+}
+
+/** Verify the allocating machine's response before recording the new branch as managed. */
+export function matchesTaskBranchAllocation(
+  preferred: string,
+  actual: string,
+): boolean {
+  return (
+    isValidTaskBranchName(preferred) &&
+    (preferred === actual ||
+      preferred === withoutSuffix(actual) ||
+      preferred === withoutNamespaceSuffix(actual))
+  );
+}
+
+/** A branch and its descendants cannot coexist in Git. Move the namespace only if a parent blocks it. */
+export function* taskBranchCandidates(
+  name: string,
+  occupied: readonly string[],
+): Generator<string> {
+  const parentBlocked = occupied.some((ref) => name.startsWith(ref + "/"));
+  const split = parentBlocked ? name.indexOf("/") : name.length;
+  for (let i = 1; i <= MAX_CANDIDATES; i++) {
+    const candidate =
+      i === 1 ? name : name.slice(0, split) + "-" + i + name.slice(split);
+    if (
+      !occupied.some(
+        (ref) =>
+          ref === candidate ||
+          ref.startsWith(candidate + "/") ||
+          candidate.startsWith(ref + "/"),
+      )
+    )
+      yield candidate;
+  }
+}
+
+/** Base of legacy task branch names. */
 const BRANCH = "yuki/task";
 
-/** The branch a task's worktree is made on when no other task of the repository has the name: named here alone, for the graph, the board, the tools and git. */
 export const branchOf = (number: number): string => `${BRANCH}-${number}`;
 
-/** The task a base names, when it is a task's default branch name as the board stores `#N` (`TaskBoard.#baseOf`); none for any other base. The reading of `branchOf`. */
+/** Read an unmarked legacy task reference. New references store the task number separately. */
 export const taskNumberIn = (base: string): number | undefined => {
   const mentioned = /^yuki\/task-(\d+)$/.exec(base.trim());
   return mentioned === null ? undefined : Number(mentioned[1]);
 };
 
-/** The task number named by any Yuki task branch (`yuki/task-<N>` or `yuki/task-<N>-<mark>…`). */
+/** The task number named by a legacy Yuki task branch (`yuki/task-<N>` or `yuki/task-<N>-<mark>…`). */
 export const taskNumberFromBranch = (base: string): number | undefined => {
   const mentioned = /^yuki\/task-(\d+)(?:-|$)/.exec(base.trim());
   return mentioned === null ? undefined : Number(mentioned[1]);
 };
 
-/** A project's mark in its tasks' branches: the first eight marks of its id, which no project of any host shares, a project's id being made once by the host that lists it. */
+/** Short directory ID used in worktree paths and legacy branch names. */
 export const projectMark = (projectId: string): string =>
   projectId.replaceAll("-", "").slice(0, 8);
 
@@ -58,12 +123,7 @@ export const parseLegacyWorktreeDir = (
   return match === null ? undefined : { number: Number(match[1]) };
 };
 
-/**
- * The names a task's branch may take, the first first. `yuki/task-<N>` unless another task of
- * the repository has it: a task of another project or of another host, for numbers are a host's
- * own and a repository is whoever's. Then `yuki/task-<N>-<the project's mark>`, and the same
- * with a count after it.
- */
+/** Legacy candidates for older hosts and for verifying ownership of historical branches. */
 export function branchNames(number: number, projectId: string): string[] {
   const marked = `${BRANCH}-${number}-${projectMark(projectId)}`;
   return [

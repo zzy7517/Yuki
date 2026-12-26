@@ -52,6 +52,24 @@ test("the switch is sent alone and the host's answer is shown", async () => {
   );
 });
 
+test("changes the task branch prefix without changing other settings", async () => {
+  const app = await openIt();
+  const field = "label:Branch prefix";
+  expect(app.value(field)).toBe("yuki");
+  await app.clear(field);
+  await app.type(field, "refs/heads");
+  await app.keyboard.press("enter");
+  await app.waitFor("text:Choose a lowercase prefix such as yuki or team/app");
+  expect(app.texts().some((text) => text.includes("tasks.setSettings"))).toBe(
+    false,
+  );
+  await app.clear(field);
+  await app.type(field, "team/dev");
+  await app.keyboard.press("enter");
+  await app.waitFor('text:Sent: tasks.setSettings {"branchPrefix":"team/dev"}');
+  expect(app.value(field)).toBe("team/dev");
+});
+
 test("a whole number of minutes in range is sent, anything else is refused with the range", async () => {
   const app = await openIt();
   await app.clear(minutes);

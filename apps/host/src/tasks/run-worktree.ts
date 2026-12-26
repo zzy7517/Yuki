@@ -1,3 +1,4 @@
+import { taskNumberFromBranch } from "@yuki/reposcan";
 import { prepareGitRemoteBase, projectDefaultBranch } from "../git-remotes";
 import type { Machine } from "../machine-work";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
@@ -8,6 +9,9 @@ interface WorktreeRequest {
   directory: DirectoryRecord;
   number: number;
   primary: boolean;
+  branchName?: string;
+  baseTaskNumber?: number;
+  reservedBranches?: readonly string[];
   base: string | null;
   previous: { path: string | null; branch: string | null } | undefined;
   upstreamMachine: (taskNumber: string) => string | null | undefined;
@@ -16,7 +20,13 @@ interface WorktreeRequest {
 type RemoteBase = { kind: "upstream" | "explicit"; branch: string };
 
 function remoteBaseFor(
-  { base, previous, directory, upstreamMachine }: WorktreeRequest,
+  {
+    base,
+    previous,
+    directory,
+    upstreamMachine,
+    baseTaskNumber,
+  }: WorktreeRequest,
   remoteName: string,
 ): RemoteBase | undefined {
   // Reopening a worktree or a known branch needs no fetch. The machine itself
@@ -24,11 +34,12 @@ function remoteBaseFor(
   if (previous?.path != null || previous?.branch != null || base === null)
     return undefined;
 
-  const taskNumber = Number(/^yuki\/task-(\d+)/.exec(base)?.[1] ?? "0");
+  const taskNumber = baseTaskNumber ?? taskNumberFromBranch(base) ?? 0;
   if (taskNumber > 0) {
     const upstream = upstreamMachine(String(taskNumber));
     if (upstream != null && upstream !== directory.machineId)
       return { kind: "upstream", branch: base };
+    if (baseTaskNumber !== undefined) return undefined;
   }
 
   const prefix = `${remoteName}/`;
@@ -65,6 +76,19 @@ export async function prepareRunWorktree(
   | { kind: "worktree_failed"; error: unknown }
 > {
   const { project, directory, previous } = request;
+  if (
+    request.baseTaskNumber !== undefined &&
+    request.base === null &&
+    !previous?.path &&
+    !previous?.branch
+  )
+    return {
+      kind: "fetch_failed",
+      message:
+        "Upstream task #" +
+        request.baseTaskNumber +
+        " has no recorded branch for this repository. Check the base and retry.",
+    };
   const checkout =
     project.mode === "git"
       ? project.checkouts.find((item) => item.directoryId === directory.id)
@@ -98,6 +122,13 @@ export async function prepareRunWorktree(
       projectPath: directory.path,
       projectId: directory.id,
       number: request.number,
+      ...(request.branchName ? { branchName: request.branchName } : {}),
+      ...(request.reservedBranches?.length
+        ? { reservedBranches: request.reservedBranches }
+        : {}),
+      ...(!remote && request.baseTaskNumber
+        ? { baseTaskNumber: request.baseTaskNumber }
+        : {}),
       base,
       defaultBranch,
       ...(checkout ? { remoteName } : {}),

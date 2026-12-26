@@ -134,9 +134,8 @@ export type BoardTaskStatus = (typeof TASK_STATUSES)[number];
 const TASK_WORKSPACE_MODES = ["worktree", "local"] as const;
 
 /**
- * Where a worktree starts: a branch name or commit, as the agent that proposed the task wrote it
- * (a `#number` naming another task is resolved to that task's `yuki/task-<number>` branch before
- * it is stored). Null is the old default: the project checkout's HEAD.
+ * A branch or commit to start from. The host resolves a task reference using
+ * the upstream task's workspace. Null requests the default base.
  */
 export type TaskBaseBranch = string | null;
 export type TaskWorkspaceMode = (typeof TASK_WORKSPACE_MODES)[number];
@@ -454,6 +453,8 @@ export interface TaskDraftTimeout {
 
 /** The board's own settings, on `tasks`. */
 export interface TaskBoardSettings {
+  /** Namespace for new task branches, without a trailing slash. */
+  branchPrefix?: string;
   /** Days a done or cancelled task stays quiet before the host archives it; null never does. */
   archiveAfterDays: TaskArchiveDays | null;
   /** Whether a finished task's result wakes the agent that made it, to review and follow up. Off by default. */
@@ -527,11 +528,7 @@ export interface TaskWorkspace {
   baseSync?: TaskBaseSyncView | null;
   /** The worktree's directory, once a run has made it; kept after the run. */
   path: string | null;
-  /**
-   * The worktree's branch: `yuki/task-<number>`, or `yuki/task-<number>-<the project's mark>`
-   * when another task of the repository has that name (a name to show as it is, never to parse).
-   * Null in `local`.
-   */
+  /** Recorded branch to display as-is. Null before allocation or in local mode. */
   branch: string | null;
 }
 
@@ -1300,6 +1297,8 @@ export interface TaskDraftData {
   bugReview?: TaskBugReviewSpec;
   bugReviewDispatch?: TaskDispatch;
   title: string;
+  /** Suggested short branch name without its namespace. */
+  branchSlug?: string;
   /** Markdown: goal, what was decided, acceptance, and where it came from. */
   description: string;
   /**
@@ -1314,9 +1313,7 @@ export interface TaskDraftData {
    */
   status?: TaskDraftStatus | undefined;
   /**
-   * The branch (or `#number` of another task) the worktree starts at; the board resolves a
-   * `#number` to `yuki/task-<number>` when it makes the task. Absent is the project checkout's
-   * HEAD, the old behavior.
+   * Branch, commit or `#number` of another task to start from. Omit for the default base.
    */
   base?: string | undefined;
   /**
@@ -1546,6 +1543,8 @@ export interface TaskFields {
  */
 export interface TaskDraftEdits extends TaskFields {
   bugReview?: TaskBugReviewSpec | null;
+  /** A replacement for the proposed branch slug. An empty string clears it. */
+  branchSlug?: string;
   /** The agent that does it: an id, or the name as the user typed it. Absent is the draft's own. */
   assignee?: string;
   modelOverride?: string | null;
@@ -1575,4 +1574,25 @@ export interface TaskResults {
   attach: { attachment: AttachmentView | null };
   unattach: { removed: boolean };
   attachment: { contentType: string; data: string };
+}
+
+/** A task branch is public once pushed. Accept only a short, deliberately supplied label. */
+export function isTaskBranchSlug(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 64 &&
+    /^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}$/.test(value) &&
+    !/^(?:task-\d|sk-|gh[opusr]-|github-pat-|glpat-|xox[baprs]-)/.test(value)
+  );
+}
+
+/** A namespace, without a trailing slash. */
+export function isTaskBranchPrefix(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 48 &&
+    /^[a-z0-9]+(?:[-/][a-z0-9]+)*$/.test(value) &&
+    !/(?:^|\/)task-\d/.test(value) &&
+    !/^(?:refs|head|main|master|dev|origin)(?:\/|$)/.test(value)
+  );
 }

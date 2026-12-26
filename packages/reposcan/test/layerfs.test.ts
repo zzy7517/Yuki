@@ -109,6 +109,42 @@ afterEach(() => {
 });
 
 it.skipIf(process.platform === "win32")(
+  "keeps reserved semantic branches unique and seeds from an unmounted upstream by task identity",
+  async () => {
+    const shared = {
+      projectPath: project(),
+      root: root(),
+      projectId: "alpha",
+      branchName: "yuki/add-cache",
+    };
+    const first = await prepareWorktree(runner, { ...shared, number: 1 });
+    writeFileSync(join(first.path, "f"), "changed");
+    git(first.path, "commit", "-qam", "upstream");
+    const tip = git(first.path, "rev-parse", "HEAD");
+    expect((await take(first.path)).result).toBe("removed");
+    const child = await prepareWorktree(runner, {
+      ...shared,
+      number: 2,
+      reservedBranches: [first.branch],
+      base: first.branch,
+      baseTaskNumber: 1,
+    });
+    expect(child.branch).toBe("yuki/add-cache-2");
+    expect(child.baseGone).toBeUndefined();
+    expect(git(child.path, "rev-parse", "HEAD")).toBe(tip);
+    const reopened = await prepareWorktree(runner, {
+      ...shared,
+      number: 1,
+      known: first.branch,
+      place: null,
+    });
+    expect(reopened.path).toBe(first.path);
+    expect(git(reopened.path, "rev-parse", "HEAD")).toBe(tip);
+  },
+  30000,
+);
+
+it.skipIf(process.platform === "win32")(
   "forks independent repositories from a clean SHA and resumes a saved branch",
   async () => {
     const [a, b] = await Promise.all([make(1), make(2)]);

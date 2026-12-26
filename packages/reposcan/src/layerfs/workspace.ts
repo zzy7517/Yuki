@@ -576,46 +576,53 @@ export async function layerPaths(
   return paths;
 }
 
-// A task branch lives in its own repository. A dependency can refer to it even after unmount.
-async function fromTask<T>(
+/** A dependency can live in a separate repository even after unmount. */
+export async function layerDependency(
   input: WorktreeInput,
   base: string,
-  cli: LayerCli,
-  use: (source: string) => Promise<T>,
-): Promise<T | undefined> {
-  const number = taskNumberFromBranch(base);
+): Promise<{ path: string; record: RecordOfLayer } | undefined> {
+  const number = input.baseTaskNumber ?? taskNumberFromBranch(base);
   if (number === undefined || number === input.number) return undefined;
-  for (const path of [
-    join(input.root, worktreeDirName(number, input.projectId, true)),
-    join(input.root, worktreeDirName(number, input.projectId, false)),
-  ]) {
+  for (const primary of [true, false]) {
+    const path = join(
+      input.root,
+      worktreeDirName(number, input.projectId, primary),
+    );
     const record = await read(path);
     if (
-      !record ||
-      record.branch !== base ||
-      record.source !== input.projectPath ||
-      record.directory !== input.projectId
+      record &&
+      record.source === input.projectPath &&
+      record.directory === input.projectId &&
+      (input.baseTaskNumber !== undefined || record.branch === base)
     )
-      continue;
-    if (!record.ready) throw new Error("The dependency is not ready");
-    if ((await probeMount(path)) === "mounted") {
-      await owned(path, record);
-      return use(path);
-    }
-    return temporary(cli.root, async (dir) => {
-      await cli.call(
-        "project",
-        "export",
-        record.project,
-        dir,
-        "--branch",
-        record.id,
-      );
-      await owned(dir, record);
-      return use(dir);
-    });
+      return { path, record };
   }
   return undefined;
+}
+
+async function fromTask<T>(
+  dependency: { path: string; record: RecordOfLayer },
+  cli: LayerCli,
+  use: (source: string) => Promise<T>,
+): Promise<T> {
+  const { path, record } = dependency;
+  if (!record.ready) throw new Error("The dependency is not ready");
+  if ((await probeMount(path)) === "mounted") {
+    await owned(path, record);
+    return use(path);
+  }
+  return temporary(cli.root, async (dir) => {
+    await cli.call(
+      "project",
+      "export",
+      record.project,
+      dir,
+      "--branch",
+      record.id,
+    );
+    await owned(dir, record);
+    return use(dir);
+  });
 }
 
 function assertCredentialFreeRemoteUrl(url: string): void {
@@ -1178,13 +1185,10 @@ export async function prepareLayer(
         return undefined;
       }
       const bin = await layerBinary(dirname(resolve(path)));
+      const upstream =
+        base && !input.known ? await layerDependency(input, base) : undefined;
       if (!bin) {
-        if (
-          baseGone &&
-          base &&
-          (await hasLayer(join(input.root, base.replace("yuki/", ""))))
-        )
-          throw new Error("The dependency requires LayerFS");
+        if (upstream) throw new Error("The dependency requires LayerFS");
         return undefined;
       }
       const cli = new LayerCli(bin, rootOf(path));
@@ -1210,8 +1214,8 @@ export async function prepareLayer(
         }
       };
       const dependency =
-        base && !input.known
-          ? await fromTask(input, base, cli, (source) =>
+        base && upstream
+          ? await fromTask(upstream, cli, (source) =>
               seed(
                 runner,
                 cli,

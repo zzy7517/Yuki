@@ -43,6 +43,7 @@ import {
 import type { Row, Store } from "../store";
 import { DEFAULT_TASK_STATUS, FINISHED_SQL } from "./status";
 import { newId } from "../store";
+import { branchSlug } from "./branch-name";
 
 /**
  * Where a task's runs work in one of its project's directories: the worktree's directory once a
@@ -53,7 +54,9 @@ interface TaskWorkspaceRecord {
   directoryId: string;
   /** The worktree's directory, once a run has made it; cleared when it is taken away. */
   path: string | null;
-  /** `yuki/task-<number>`, or a name of its own; null until made, and in `local`. */
+  /** The original allocation, unchanged when the user changes the checkout. */
+  allocatedBranch?: string;
+  /** Latest observed checkout. */
   branch: string | null;
   branchChanged?: true;
   /** The resolved base ref recorded when this directory's worktree was first created. */
@@ -66,6 +69,8 @@ interface TaskWorkspaceRecord {
 
 /** A task as stored: the view, and the description only its own page shows. */
 export interface TaskRecord extends BoardTaskView {
+  branchSlug?: string;
+  baseTaskNumber?: number;
   description: string;
   /** The files its description carries, in the order they were named. */
   descriptionAttachments: AttachmentView[];
@@ -89,6 +94,7 @@ export interface TaskRecord extends BoardTaskView {
 }
 
 export interface NewTask {
+  branchSlug?: string | undefined;
   title: string;
   description?: string | undefined;
   /** The files its description carries; claimed by the board before the row is written. */
@@ -100,8 +106,8 @@ export interface NewTask {
   assigneeAgent?: string | undefined;
   modelOverride?: string | undefined;
   dispatch?: BoardTaskView["dispatch"];
-  /** The branch or commit its worktree starts at; null is the project checkout's HEAD. */
-  baseBranch?: string | null | undefined;
+  /** A literal Git ref or commit, an upstream task number, or null for the default base. */
+  baseBranch?: string | number | null | undefined;
   /** The task it is a subtask of; checking it is the graph's. */
   parentId?: string | null | undefined;
   /** Where it is discussed, and, for good, where it came from. */
@@ -176,6 +182,9 @@ interface TaskRow extends Row {
   layerfs_machine_id: string | null;
   workspace_mode: string;
   base_branch: string | null;
+  branch_slug: string | null;
+  base_task_number: number | null;
+  upstream_branch: string | null;
   parent_id: string | null;
   runs_with_children: number;
   assignee_agent: string | null;
@@ -379,7 +388,11 @@ const recordOf = (
           ],
   ...(row.layerfs_machine_id ? { layerMachineId: row.layerfs_machine_id } : {}),
   workspaceMode: row.workspace_mode as TaskWorkspaceMode,
-  baseBranch: row.base_branch,
+  baseBranch: row.upstream_branch ?? row.base_branch,
+  ...(row.base_task_number == null
+    ? {}
+    : { baseTaskNumber: row.base_task_number }),
+  ...(row.branch_slug ? { branchSlug: row.branch_slug } : {}),
   parentId: row.parent_id,
   ...(row.runs_with_children === 1 ? { runsWithChildren: true } : {}),
   assigneeAgentId: row.assignee_agent,
@@ -484,6 +497,18 @@ const QUIET_TRANSITION_SQL = QUIET_TRANSITION_STATUSES.map(
  */
 const SELECT_TASK = `
   SELECT t.*,
+         CASE WHEN t.base_task_number IS NOT NULL THEN (
+           SELECT source.branch
+           FROM task upstream
+           JOIN task_workspace source ON source.task_id = upstream.id
+           JOIN task_workspace target ON target.task_id = t.id AND target.position = 0
+           WHERE upstream.number = t.base_task_number AND upstream.project_id = t.project_id
+             AND (source.directory_id = target.directory_id OR source.directory_id IN (
+               SELECT sibling.directory_id FROM project_repo_checkout mine
+               JOIN project_repo_checkout sibling ON sibling.repo_id = mine.repo_id
+               WHERE mine.directory_id = target.directory_id AND mine.project_id = t.project_id
+             ))
+         ) END AS upstream_branch,
          -- Old Worker proposals only recorded the execution chat. Never reattach
          -- a task the user has explicitly detached, or infer from a relinked chat.
          CASE WHEN t.parent_id IS NULL AND t.created_by_agent IS NOT NULL THEN
@@ -565,8 +590,8 @@ export class TaskStore {
       this.#store.run(
         `INSERT INTO task
            (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, dispatch, conversation_id, origin_conversation_id,
-            project_id, machine_id, layerfs_machine_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            project_id, machine_id, layerfs_machine_id, workspace_mode, base_branch, base_task_number, branch_slug, parent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -582,7 +607,9 @@ export class TaskStore {
         input.machineId ?? null,
         input.layerMachineId ?? null,
         input.workspaceMode ?? "local",
-        input.baseBranch ?? null,
+        typeof input.baseBranch === "string" ? input.baseBranch : null,
+        typeof input.baseBranch === "number" ? input.baseBranch : null,
+        branchSlug(input.branchSlug) ?? null,
         input.parentId ?? null,
         now,
         now,
@@ -682,11 +709,29 @@ export class TaskStore {
     return periods;
   }
 
+  /** A cleaned worktree (or an unmounted layer) still holds its name for a future run. */
+  reservedBranches(directoryId: string, taskId: string): string[] {
+    return this.#store
+      .all<{ branch: string }>(
+        `SELECT DISTINCT branch FROM task_workspace
+       WHERE task_id <> ? AND branch IS NOT NULL AND directory_id IN (
+         SELECT ? UNION
+         SELECT sibling.directory_id FROM project_repo_checkout mine
+         JOIN project_repo_checkout sibling ON sibling.repo_id = mine.repo_id
+         WHERE mine.directory_id = ?
+       )`,
+        taskId,
+        directoryId,
+        directoryId,
+      )
+      .map((row) => row.branch);
+  }
+
   /** Every task's workspaces, in their order, from one read. */
   #workspacesByTask(): Map<string, TaskWorkspaceRecord[]> {
     const out = new Map<string, TaskWorkspaceRecord[]>();
     for (const row of this.#store.all<Row>(
-      "SELECT task_id, directory_id, path, branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace ORDER BY task_id, position",
+      "SELECT task_id, directory_id, path, branch, allocated_branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace ORDER BY task_id, position",
     )) {
       const taskId = row.task_id as string;
       const one = this.#workspaceRow(taskId, row);
@@ -701,7 +746,7 @@ export class TaskStore {
   #workspacesOf(taskId: string): TaskWorkspaceRecord[] {
     return this.#store
       .all<Row>(
-        "SELECT directory_id, path, branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace WHERE task_id = ? ORDER BY position",
+        "SELECT directory_id, path, branch, allocated_branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace WHERE task_id = ? ORDER BY position",
         taskId,
       )
       .map((row) => this.#workspaceRow(taskId, row));
@@ -720,6 +765,9 @@ export class TaskStore {
       directoryId,
       path: (row.path as string | null) ?? null,
       branch: (row.branch as string | null) ?? null,
+      ...(typeof row.allocated_branch === "string"
+        ? { allocatedBranch: row.allocated_branch }
+        : {}),
       ...(row.branch_changed === 1 ? { branchChanged: true as const } : {}),
       ...(baseRef !== null ? { baseRef } : {}),
       ...(baseCommit !== null ? { baseCommit } : {}),
@@ -905,9 +953,18 @@ export class TaskStore {
     path: string,
     branch: string,
     baseSync?: TaskBaseSyncView,
+    allocated = false,
   ): void {
     const now = Date.now();
     this.#store.transaction(() => {
+      if (allocated) {
+        this.#store.run(
+          "UPDATE task_workspace SET allocated_branch = ? WHERE task_id = ? AND directory_id = ? AND branch IS NULL AND allocated_branch IS NULL",
+          branch,
+          id,
+          directoryId,
+        );
+      }
       if (baseSync !== undefined) {
         this.#store.run(
           `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
@@ -948,27 +1005,35 @@ export class TaskStore {
     });
   }
 
-  /**
-   * The task's worktree in a directory is gone (taken away, or never there): its path is nothing
-   * now. The branch stays, for a run again.
-   */
-  clearWorktree(id: string, directoryId: string): void {
-    this.#store.transaction(() => {
-      this.#store.run(
-        "UPDATE task_workspace SET path = NULL WHERE task_id = ? AND directory_id = ?",
+  /** Keep the last observed branch for reopening. A late cleanup cannot erase a newer checkout. */
+  clearWorktree(
+    id: string,
+    directoryId: string,
+    previous: { path: string; branch: string | null },
+    observed?: string,
+  ): boolean {
+    const branch = observed ?? previous.branch;
+    return this.#store.transaction(() => {
+      const position = this.#store.value<number>(
+        `UPDATE task_workspace
+            SET path = NULL, branch_changed = branch_changed OR (branch IS NOT ?), branch = ?
+          WHERE task_id = ? AND directory_id = ? AND path = ? AND branch IS ?
+          RETURNING position`,
+        branch,
+        branch,
         id,
         directoryId,
+        previous.path,
+        previous.branch,
       );
-      this.#store.run(
-        `UPDATE task SET worktree_path = NULL, updated_at = ?
-          WHERE id = ? AND EXISTS (
-            SELECT 1 FROM task_workspace
-             WHERE task_id = task.id AND directory_id = ? AND position = 0
-          )`,
-        Date.now(),
-        id,
-        directoryId,
-      );
+      if (position === 0)
+        this.#store.run(
+          "UPDATE task SET worktree_path = NULL, worktree_branch = ?, updated_at = ? WHERE id = ?",
+          branch,
+          Date.now(),
+          id,
+        );
+      return position !== undefined;
     });
   }
 

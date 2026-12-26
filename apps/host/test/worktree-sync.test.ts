@@ -195,6 +195,7 @@ describe("automatic worktree base-branch sync on task creation", {
     try {
       const agent = await world.agent("Ada");
       const { project } = await world.project(repo);
+      await world.call("tasks", "setSettings", { branchPrefix: "team/web" });
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
@@ -203,6 +204,7 @@ describe("automatic worktree base-branch sync on task creation", {
           tasks: [
             {
               title: "Read latest",
+              branchSlug: "read-latest",
               description: "Read app.txt and finish.",
               assignee: agent.id,
             },
@@ -233,7 +235,7 @@ describe("automatic worktree base-branch sync on task creation", {
           previousCommit: initial,
         },
         path: wt,
-        branch: "yuki/task-1",
+        branch: "team/web/read-latest",
       });
       const started = activityOf(world, task.id).find(
         (entry) => entry.kind === "run_started",
@@ -593,7 +595,12 @@ exec "${realGit}" "$@"
         await world.call<TaskResults["create"]>("tasks", "create", {
           projectId: project.id,
           tasks: [
-            { title: "Corrupt", description: "Test.", assignee: agent.id },
+            {
+              title: "Corrupt",
+              branchSlug: "test-corruption",
+              description: "Test.",
+              assignee: agent.id,
+            },
           ],
         })
       ).tasks[0]!;
@@ -605,7 +612,7 @@ exec "${realGit}" "$@"
       );
       const detail = detailOf(world, task.id);
       expect(detail.workspace.baseSync).toBeUndefined();
-      expect(detail.workspace.branch).toBe("yuki/task-1");
+      expect(detail.workspace.branch).toBe("yuki/test-corruption");
     } finally {
       await world.stop();
     }

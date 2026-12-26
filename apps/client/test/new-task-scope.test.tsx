@@ -17,16 +17,19 @@ test("a task can narrow the group to its second directory without offering other
   await app.press("label:In");
   await app.press("label:Design");
   await app.waitFor("label:Working directories");
+  expect(app.shows("label:Branch name")).toBe(false);
   await app.press("label:Working directories");
   await app.waitFor("label:~/sdk");
   expect(app.shows("label:~/ops")).toBe(false);
   await app.press("label:~/web");
   await app.keyboard.press("escape");
+  await app.waitFor("label:Branch name");
   await app.type("label:Title", "Review SDK");
   await app.press("label:Create");
   await app.waitUntil(() => created(app) !== "");
   const args = JSON.parse(created(app).slice("Calls: tasks.create ".length));
   expect(args.directoryIds).toEqual(["sdk"]);
+  expect(args.tasks[0].branchSlug).toBeUndefined();
   expect(args.conversationId).toBe("grp-lin");
 });
 

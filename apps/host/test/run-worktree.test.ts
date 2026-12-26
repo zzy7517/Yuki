@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { BranchAllocations } from "../src/tasks/branch-name";
 import type { AskGit } from "../src/git";
 import { prepareRunWorktree } from "../src/tasks/run-worktree";
 
@@ -56,7 +57,65 @@ function machine() {
   };
 }
 
+it("serializes competing allocations across checkouts and releases on failure", async () => {
+  const allocations = new BranchAllocations();
+  const gate = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const first = allocations.run("repo", "team/fix-cache", async () => {
+    order.push("first");
+    await gate.promise;
+    throw new Error("Git failed");
+  });
+  const other = allocations.run("repo", "team/fix-cache-2", async () =>
+    order.push("second"),
+  );
+  await allocations.run("elsewhere", "team/fix-cache", async () =>
+    order.push("unrelated"),
+  );
+  expect(order).toEqual(["first", "unrelated"]);
+  gate.resolve();
+  await expect(first).rejects.toThrow("Git failed");
+  await other;
+  expect(order).toEqual(["first", "unrelated", "second"]);
+});
+
 describe("per-directory worktree base", () => {
+  it("does not silently start on the default branch for an unresolved task reference", async () => {
+    const target = machine();
+    const input = { ...request, base: null, baseTaskNumber: 42 };
+    expect(await prepareRunWorktree(target, input)).toMatchObject({
+      kind: "fetch_failed",
+      message: expect.stringContaining("#42"),
+    });
+    expect(target.worktree).not.toHaveBeenCalled();
+  });
+
+  it("keeps a semantic base tied to its upstream across machines", async () => {
+    const target = machine();
+    const input = {
+      ...request,
+      base: "yuki/add-login",
+      baseTaskNumber: 42,
+      branchName: "team/fix-timeout",
+      reservedBranches: ["team/fix-timeout"],
+    };
+    const result = await prepareRunWorktree(target, input);
+    expect(result).toMatchObject({
+      kind: "ready",
+      base: "team/yuki/add-login",
+    });
+    expect(target.worktree).toHaveBeenCalledWith(
+      expect.objectContaining({
+        branchName: "team/fix-timeout",
+        reservedBranches: ["team/fix-timeout"],
+        base: "team/yuki/add-login",
+      }),
+    );
+    expect(target.worktree.mock.calls[0]).not.toEqual([
+      expect.objectContaining({ baseTaskNumber: 42 }),
+    ]);
+  });
+
   it.each([
     { input: {}, branch: request.base },
     { input: { base: "team/fix" }, branch: "fix" },

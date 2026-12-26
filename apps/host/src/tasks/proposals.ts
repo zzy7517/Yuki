@@ -9,6 +9,7 @@ import type {
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
 import type { TaskBoard } from "./board";
+import { branchSlug } from "./branch-name";
 import { taskFromDraft, taskTitle } from "./creation";
 import {
   bugReviewProperty,
@@ -25,7 +26,8 @@ import { finished, startingStatus, STARTING_STATUSES } from "./status";
 /** The sentence shared by dispatch instructions and proposal tool descriptions. */
 export const PROPOSAL_CONSTRAINTS_RULE =
   "Preserve key user wording, explicit constraints, and hard project rules verbatim rather than " +
-  "paraphrasing them away.";
+  "paraphrasing them away. Suggest a public-safe Git branch in `branch_slug`. " +
+  "Omit it if the task cannot be summarized without disclosing sensitive information.";
 
 type ProposalSource = "chat" | "worker";
 type ToolInput = Readonly<Record<string, unknown>>;
@@ -38,6 +40,12 @@ export function proposalSchema(source: ProposalSource) {
       title: {
         type: "string",
         description: "A short title for this piece of work",
+      },
+      branch_slug: {
+        type: "string",
+        description:
+          "Summarize the change in 2–5 lowercase English words joined by hyphens, " +
+          "e.g. fix-pr-status. Omit prefixes, task numbers, raw user text and sensitive details.",
       },
       goal: { type: "string", description: "What it should achieve" },
       decided: {
@@ -156,7 +164,12 @@ export function proposalStart(input: ToolInput) {
     );
   const status = startingStatus(stringOf(input, "status"), "tool");
   const base = stringOf(input, "base")?.trim();
-  return { status, ...(base ? { base } : {}) };
+  const slug = branchSlug(input.branch_slug);
+  return {
+    status,
+    ...(base ? { base } : {}),
+    ...(slug ? { branchSlug: slug } : {}),
+  };
 }
 
 export function proposalExecution(

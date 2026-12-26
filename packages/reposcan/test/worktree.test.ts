@@ -24,8 +24,11 @@ import {
   type Build,
   type GitReply,
   type GitRunner,
+  isTaskBranchName,
+  isValidTaskBranchName,
   isWorktreeCheckout,
   listWorktrees,
+  matchesTaskBranchAllocation,
   parseWorktreeDir,
   prepareWorktree,
   projectMark,
@@ -129,7 +132,45 @@ const worktreesOf = (project: string): string[] =>
     .map((line) => line.slice("worktree ".length));
 
 describe("a task's branch", () => {
-  it("is named by its number, then with the project's mark, then with a count", () => {
+  it("keeps generated names separate from legacy task IDs and from ordinary branches", () => {
+    for (const value of ["yuki/fix-pr-status", "team/dev/update-ssh-2"]) {
+      expect(isValidTaskBranchName(value)).toBe(true);
+      expect(taskNumberIn(value)).toBeUndefined();
+      expect(isTaskBranchName(value, "team/dev")).toBe(true);
+    }
+    for (const value of [
+      "main",
+      "yuki/task-7",
+      "yuki/task-7-login",
+      "yuki/--force",
+      "yuki//bug",
+      "yuki/secret\n",
+      "yuki/foo.lock",
+      "yuki/../bad",
+      "yuki/fix:bug",
+      "yuki/fix--cache",
+      "yuki/" + "a".repeat(128),
+    ])
+      expect(isValidTaskBranchName(value)).toBe(false);
+    expect(isTaskBranchName("yuki/task-7")).toBe(true);
+    expect(isTaskBranchName("team/develop/login", "team/dev")).toBe(false);
+    expect(isTaskBranchName("yuki-2/fix-ui")).toBe(true);
+    expect(isTaskBranchName("team-3/dev/fix-ui", "team/dev")).toBe(true);
+    const preferred = "yuki/fix-ui";
+    for (const valid of [preferred, "yuki/fix-ui-2", "yuki-2/fix-ui"])
+      expect(matchesTaskBranchAllocation(preferred, valid)).toBe(true);
+    for (const invalid of [
+      "yuki/fix-ui-1",
+      "yuki/fix-ui-02",
+      "yuki/fix-ui-mine",
+      "yuki-2/fix-ui-2",
+      "yuki/fix-ui-1001",
+      "main",
+    ])
+      expect(matchesTaskBranchAllocation(preferred, invalid)).toBe(false);
+  });
+
+  it("retains the legacy task number and project mark for historical branches", () => {
     expect(branchOf(12)).toBe("yuki/task-12");
     expect(projectMark("0a1b2c3d-4e5f-6789-0000-000000000000")).toBe(
       "0a1b2c3d",
@@ -151,6 +192,158 @@ describe("a task's branch", () => {
 });
 
 describe("a task's worktree", () => {
+  it("isolates the same task number from two hosts and reopens the second branch after cleanup", async () => {
+    const dir = scratch();
+    const runner = runnerOf("remote");
+    const shared = {
+      projectPath: repository(join(dir, "project")),
+      root: join(dir, "worktrees"),
+      number: 1,
+      primary: true,
+      branchName: "yuki/add-cache",
+      known: null,
+      place: null,
+    };
+    const first = await prepareWorktree(runner, {
+      ...shared,
+      projectId: "first",
+    });
+    const input = { ...shared, projectId: "12345678-aaaa" };
+    writeFileSync(join(first.path, "private"), "other host");
+    const second = await prepareWorktree(runner, input);
+    expect(second).toMatchObject({
+      path: join(shared.root, "task-1-12345678"),
+      branch: "yuki/add-cache-2",
+      created: true,
+    });
+    expect(existsSync(join(second.path, "private"))).toBe(false);
+    await expect(prepareWorktree(runner, input)).rejects.toThrow(
+      "another checkout",
+    );
+    expect(
+      await prepareWorktree(runner, {
+        ...input,
+        known: second.branch,
+        place: second.path,
+      }),
+    ).toMatchObject({
+      path: second.path,
+      branch: second.branch,
+      created: false,
+    });
+    execFileSync("git", [
+      "-C",
+      shared.projectPath,
+      "worktree",
+      "remove",
+      second.path,
+    ]);
+    expect(
+      await prepareWorktree(runner, { ...input, known: second.branch }),
+    ).toMatchObject({
+      path: second.path,
+      branch: second.branch,
+      created: true,
+    });
+    expect(readFileSync(join(first.path, "private"), "utf8")).toBe(
+      "other host",
+    );
+  });
+
+  it("moves the namespace safely if a branch blocks it", async () => {
+    const dir = scratch();
+    const projectPath = repository(join(dir, "project"));
+    for (const ref of ["yuki", "yuki-2/add-cache"])
+      execFileSync("git", ["-C", projectPath, "branch", ref]);
+    const made = await prepareWorktree(runnerOf("host"), {
+      projectPath,
+      root: join(dir, "worktrees"),
+      projectId: "p1",
+      number: 3,
+      branchName: "yuki/add-cache",
+    });
+    expect(made.branch).toBe("yuki-3/add-cache");
+    expect(matchesTaskBranchAllocation("yuki/add-cache", made.branch)).toBe(
+      true,
+    );
+  });
+
+  it("retries a semantic name when another process creates it after the probe", async () => {
+    const dir = scratch();
+    const projectPath = repository(join(dir, "project"));
+    const runner = runnerOf("host");
+    const branchName = "team/add-search";
+    const ask = runner.ask;
+    runner.ask = async (args, cwd, what) => {
+      if (args[0] === "worktree" && args.includes(branchName))
+        execFileSync("git", ["-C", projectPath, "branch", branchName]);
+      return ask(args, cwd, what);
+    };
+    const made = await prepareWorktree(runner, {
+      projectPath,
+      root: join(dir, "worktrees"),
+      projectId: "p1",
+      number: 1,
+      branchName,
+    });
+    expect(made.branch).toBe("team/add-search-2");
+  });
+
+  it("allocates a semantic branch without adopting local, tracked, or reserved names and keeps the actual branch on rerun", async () => {
+    const dir = scratch();
+    const projectPath = repository(join(dir, "project"));
+    const branchName = "yuki/fix-pr-status";
+    const git = (...args: string[]): string =>
+      execFileSync("git", ["-C", projectPath, ...args], {
+        encoding: "utf8",
+      }).trim();
+    git("branch", branchName);
+    git("update-ref", "refs/remotes/origin/yuki/fix-pr-status-2", "HEAD");
+    git("branch", "yuki/fix-pr-status-3/child");
+    const input = {
+      projectPath,
+      root: join(dir, "worktrees"),
+      projectId: "p1",
+      number: 19,
+      branchName,
+      reservedBranches: ["yuki/fix-pr-status-4"],
+    };
+    const runner = runnerOf("remote");
+    const made = await prepareWorktree(runner, input);
+    expect(made).toMatchObject({
+      path: join(input.root, "task-19"),
+      branch: "yuki/fix-pr-status-5",
+      created: true,
+    });
+    expect(git("-C", made.path, "branch", "--show-current")).toBe(made.branch);
+    expect(git("branch", "--list", branchName)).toContain(branchName);
+    git("-C", made.path, "branch", "-m", "fix/manual");
+    expect(
+      await prepareWorktree(runner, {
+        ...input,
+        known: made.branch,
+        place: made.path,
+      }),
+    ).toMatchObject({
+      branch: "fix/manual",
+      created: false,
+    });
+    git("worktree", "remove", made.path);
+    await expect(
+      prepareWorktree(runner, {
+        ...input,
+        known: "fix/manual",
+        reservedBranches: ["fix/manual"],
+      }),
+    ).rejects.toThrow("reserved by another task");
+    expect(
+      await prepareWorktree(runner, { ...input, known: "fix/manual" }),
+    ).toMatchObject({
+      branch: "fix/manual",
+      created: true,
+    });
+  });
+
   it("clears an empty directory that is not a checkout, and leaves one that holds files", async () => {
     const dir = scratch();
     const project = repository(join(dir, "project"));
@@ -611,6 +804,61 @@ describe("base branch upstream sync on first-time worktree creation", () => {
     return gitOut(cwd, "rev-parse", "HEAD");
   }
 
+  it("uses task identity for a renamed dependency, but refuses a missing explicit branch", async () => {
+    const dir = scratch();
+    const projectPath = repository(join(dir, "project"));
+    const runner = runnerOf("host");
+    const common = {
+      projectPath,
+      root: join(dir, "worktrees"),
+      projectId: "x",
+    };
+    const base = "custom/fix-login";
+    gitOut(projectPath, "branch", base);
+    const made = await prepareWorktree(runner, {
+      ...common,
+      number: 2,
+      base,
+      baseTaskNumber: 1,
+      branchName: "yuki/add-tests",
+    });
+    expect(made.baseSync).toMatchObject({ status: "fixed", baseRef: base });
+    gitOut(projectPath, "branch", "-D", base);
+    await expect(
+      prepareWorktree(runner, { ...common, number: 3, base }),
+    ).rejects.toThrow();
+    expect(
+      await prepareWorktree(runner, {
+        ...common,
+        number: 4,
+        base,
+        baseTaskNumber: 1,
+      }),
+    ).toMatchObject({
+      baseGone: true,
+      baseSync: { baseRef: "main" },
+    });
+  });
+
+  it("skips a local task checkout for a new automatic baseline, even under a custom prefix", async () => {
+    const dir = scratch();
+    const projectPath = repository(join(dir, "project"));
+    const initial = gitOut(projectPath, "rev-parse", "HEAD");
+    gitOut(projectPath, "switch", "-qc", "team/yuki/add-search");
+    commitFile(projectPath, "feature", "unmerged", "Feature");
+    const made = await prepareWorktree(runnerOf("host"), {
+      projectPath,
+      root: join(dir, "worktrees"),
+      projectId: "x",
+      number: 2,
+      branchName: "team/yuki/other-feature",
+    });
+    expect(made.baseSync).toMatchObject({
+      baseRef: "main",
+      startCommit: initial,
+    });
+  });
+
   it.each(["host", "remote"] as const)(
     "honors a configured branch without a remote on %s and leaves the original checkout alone",
     async (build) => {
@@ -624,6 +872,7 @@ describe("base branch upstream sync on first-time worktree creation", () => {
         projectId: "p",
         root: join(dir, "worktrees"),
         number: 9,
+        branchName: "release/fix-cache",
         defaultBranch: "release/v1",
       };
       const made = await prepareWorktree(runnerOf(build), input);
@@ -1107,6 +1356,7 @@ exec "${realGit}" "$@"
       projectPath: project,
       projectId: "p1",
       number: 252,
+      branchName: "release/fix-cache",
       root,
       defaultBranch: "release/v3",
     });

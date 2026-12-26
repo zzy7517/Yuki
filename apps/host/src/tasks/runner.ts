@@ -86,6 +86,8 @@ import type { TaskGraph } from "./graph";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
+import { matchesTaskBranchAllocation } from "@yuki/reposcan";
+import { BranchAllocations } from "./branch-name";
 import { prepareRunWorktree } from "./run-worktree";
 import type { ProjectRecord } from "../projects";
 
@@ -154,7 +156,8 @@ interface TaskRunnerDeps extends ReportDelivery {
   reviews: BugReviews;
   engine: Engine;
   board: TaskBoard;
-  tasks: Pick<TaskStore, "find" | "get">;
+  tasks: Pick<TaskStore, "find" | "get" | "reservedBranches">;
+  branchPrefix: () => string;
   /**
    * The worktrees of every machine, and the rules that take them away (`cleanup.ts`); `taking`
    * says whether a worktree of a task is being taken away now, which a run of it waits for, and
@@ -258,6 +261,7 @@ interface TaskRunnerDeps extends ReportDelivery {
  *   run of the task finds it again.
  */
 export class TaskRunner implements TaskRuns {
+  readonly #allocations = new BranchAllocations();
   readonly #deps: TaskRunnerDeps;
   readonly #timeouts = new Map<string, NodeJS.Timeout>();
   readonly #restoring = new Set<string>();
@@ -1835,6 +1839,9 @@ export class TaskRunner implements TaskRuns {
       // The machine the work is on: this one, or an SSH host, which makes the worktree and fills
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
+      const prefix = this.#deps.branchPrefix();
+      const branchName =
+        prefix + "/" + (task.branchSlug ?? task.id.slice(0, 8));
       for (const [index, workspace] of where.entries()) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
@@ -1842,15 +1849,58 @@ export class TaskRunner implements TaskRuns {
         const primary = index === 0;
         const description = primary ? undefined : workspace.name;
         const requested = board.baseFor(task, workspace.directoryId);
-        const prepared = await prepareRunWorktree(machine, {
-          project,
-          directory: paths.get(workspace.directoryId)!,
-          number: task.number,
-          primary,
-          base: requested.base,
-          previous,
-          upstreamMachine: (number) => tasks.find(number)?.machineId,
-        });
+        const repository =
+          project.checkouts.find(
+            (one) => one.directoryId === workspace.directoryId,
+          )?.repoId ?? workspace.directoryId;
+        const prepared = await this.#allocations.run(
+          repository,
+          branchName,
+          async () => {
+            if (live.stopped !== undefined) return undefined;
+            const result = await prepareRunWorktree(machine, {
+              project,
+              directory: paths.get(workspace.directoryId)!,
+              number: task.number,
+              primary,
+              branchName,
+              ...(!previous?.path
+                ? {
+                    reservedBranches: tasks.reservedBranches(
+                      workspace.directoryId,
+                      task.id,
+                    ),
+                  }
+                : {}),
+              base: requested.base,
+              ...(requested.baseTaskNumber === undefined
+                ? {}
+                : { baseTaskNumber: requested.baseTaskNumber }),
+              previous,
+              upstreamMachine: (number) => tasks.find(number)?.machineId,
+            });
+            if (result.kind === "ready") {
+              const { worktree } = result;
+              if (
+                previous?.path !== worktree.path ||
+                previous.branch !== worktree.branch ||
+                worktree.baseSync !== undefined
+              )
+                board.setWorktree(
+                  task.id,
+                  workspace.directoryId,
+                  worktree.path,
+                  worktree.branch,
+                  worktree.baseSync,
+                  worktree.created &&
+                    previous?.branch == null &&
+                    matchesTaskBranchAllocation(branchName, worktree.branch),
+                );
+            }
+            return result;
+          },
+        );
+        if (!prepared) return { ended: { status: "interrupted" } };
         if (prepared.kind === "fetch_failed")
           return { ended: { status: "failed", error: prepared.message } };
         if (prepared.kind === "worktree_failed")
@@ -1881,18 +1931,6 @@ export class TaskRunner implements TaskRuns {
           });
         workspace.cwd = worktree.cwd;
         workspace.branch = worktree.branch;
-        if (
-          previous?.path !== worktree.path ||
-          previous.branch !== worktree.branch ||
-          worktree.baseSync !== undefined
-        )
-          board.setWorktree(
-            task.id,
-            workspace.directoryId,
-            worktree.path,
-            worktree.branch,
-            worktree.baseSync,
-          );
       }
       if (live.stopped !== undefined)
         return { ended: { status: "interrupted" } };

@@ -112,7 +112,7 @@ const detailOf = (view: BoardTaskView, description: string) =>
       mode: "worktree",
       base: null,
       path: null,
-      branch: `yuki/task-${view.number}`,
+      branch: null,
     },
     workspaces: [
       {
@@ -121,7 +121,7 @@ const detailOf = (view: BoardTaskView, description: string) =>
         mode: "worktree",
         base: null,
         path: null,
-        branch: `yuki/task-${view.number}`,
+        branch: null,
       },
     ],
     originConversationId: "chat",
@@ -444,6 +444,7 @@ describe("the tools of a chat session", () => {
     expect(read.refused).toBe(false);
     expect(read.text).toContain("#1 [in_progress] Labels");
     expect(read.text).toContain("The description.");
+    expect(read.text).toContain("Works in a git worktree.");
     const missing = await call(tools, "get_task", { task: "#99" });
     expect(missing).toEqual({
       text: "no such task: #99",
@@ -1221,6 +1222,7 @@ describe("the tools of a chat session", () => {
         goal: " a ",
         acceptance: " b ",
         base: " #1 ",
+        branch_slug: "fix-pr-status",
         skills: ["x", " x "],
       };
       const propose = (edits: Record<string, unknown>) =>
@@ -1244,11 +1246,21 @@ describe("the tools of a chat session", () => {
         description:
           "**Goal**\n\na\n\n**Done when**\n\nb\n\nUse these skills for this task: x",
         base: "#1",
+        branchSlug: "fix-pr-status",
         status: "todo",
         ...(source === "chat"
           ? { assignee: who.agentId }
           : { parentId: parentTask.id, delegated: true }),
       });
+      expect((await propose({ branch_slug: "refs/heads/main" })).refused).toBe(
+        false,
+      );
+      expect(written[1]?.data).not.toHaveProperty("branchSlug");
+      expect(tools.find((one) => one.name === tool)?.inputSchema).toMatchObject(
+        {
+          properties: { branch_slug: { type: "string" } },
+        },
+      );
     },
   );
 

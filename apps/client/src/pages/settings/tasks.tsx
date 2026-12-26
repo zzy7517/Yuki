@@ -5,6 +5,7 @@ import type {
 } from "@yuki/client-contracts";
 import {
   defaultBugReviewerForMachine,
+  isTaskBranchPrefix,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
 } from "@yuki/client-contracts";
@@ -25,6 +26,7 @@ import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import {
+  createFieldValidation,
   ToggleSwitch,
   SettingGroup,
   SettingRow,
@@ -55,6 +57,27 @@ export function TaskSettings(
   const promptDraft = signal<string | undefined>(undefined);
   holdHostWhile(saving);
   const settings = () => host.section<TaskBoardSettings>("tasks", "settings");
+  const prefixDraft = signal<string | undefined>(undefined);
+  const prefix = () => prefixDraft() ?? settings()?.branchPrefix ?? "";
+  const prefixField = createFieldValidation(() =>
+    isTaskBranchPrefix(prefix().trim())
+      ? undefined
+      : uiText("taskPrefixInvalid"),
+  );
+  async function commitPrefix() {
+    prefixField.reveal();
+    if (saving() || !prefixField.valid()) return;
+    const branchPrefix = prefix().trim();
+    if (branchPrefix !== settings()?.branchPrefix) {
+      saving.set(true);
+      await host.action(() =>
+        host.call("tasks", "setSettings", { branchPrefix }),
+      );
+      saving.set(false);
+    }
+    prefixDraft.set(undefined);
+    prefixField.reset();
+  }
   const machines = () =>
     props.scope?.choices() ??
     host
@@ -261,6 +284,27 @@ export function TaskSettings(
               />
             </SettingRow>
           </SettingGroup>
+          <If when={settings()?.branchPrefix !== undefined}>
+            <SettingGroup title={uiText("taskGitBranches")}>
+              <SettingRow
+                wide
+                name={uiText("taskBranchPrefix")}
+                hint={uiText("taskPrefixHint")}
+                error={prefixField.error()}
+              >
+                <Field
+                  label={uiText("taskBranchPrefix")}
+                  value={prefix()}
+                  readonly={saving()}
+                  invalid={!!prefixField.error()}
+                  style={settingFieldStyle(undefined, !!prefixField.error())}
+                  onChange={prefixDraft.set}
+                  onSubmit={() => void commitPrefix()}
+                  onBlur={() => void commitPrefix()}
+                />
+              </SettingRow>
+            </SettingGroup>
+          </If>
           <SettingGroup title={uiText("taskDraftTimeout")}>
             <SettingRow
               name={uiText("createTasksDirectly")}

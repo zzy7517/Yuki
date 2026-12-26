@@ -38,6 +38,8 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.captureSnapshot`、`worktree.verifySnapshot`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 
+为支持[任务分支](tasks.md#任务分支)，`worktree.create` 可传入首选名 `branchName`、已保留的分支 `reservedBranches` 与同机上游任务编号 `baseTaskNumber`。主机保存执行机返回的实际分支。旧主机省略首选名时继续使用原编号规则。工作区比较可传入 `taskBranchPrefix`，让自动选择基线时跳过自定义前缀下的任务分支。
+
 `worktree.leftovers` 在扫描工作区时可附带按路径索引的写入层占用、当前 LayerFS 已挂载路径标记（`layerMounted`）与该机挂载槽位汇总（`layerSlots`）；`worktree.layerGuide` 可附带该执行机的数据库占用汇总与挂载槽位信息（`checks.slots`）。两者均在执行机本地只读采集，不传回登记表内容。远端程序同时声明 `worktree.layerLimit`（调用 `layerfs machine update --workspaces <K>` 调整上限 1–256，守护进程存活时如实返回 `inUse`）与 `worktree.unmountLayer`（先 `workspace commit` 再安全 `workspace unmount`，保留快照且不强杀 `Busy` 进程）。旧程序省略可选字段或未声明新能力时，主机分别沿用原有显示并返回 `upgrade` 提示。详见[任务工作空间](tasks.md#layerfs-工作空间)。
 
 主机收到 `layerfs.guide` 时向支持 `worktree.layerGuide` 的远端程序查询执行机检查结果。旧程序仅返回原有状态，无法查询时保留离线或升级提示。主机不会将本机的系统和安装建议套用到远端。

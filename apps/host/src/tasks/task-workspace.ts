@@ -1,5 +1,6 @@
 /** One panel for task checkouts and the directories of ordinary conversations.
  * Resolve the binding on every call. The wire never supplies a machine or a root. */
+import { branchPrefix } from "./branch-name";
 import { projectDefaultBranch } from "../git-remotes";
 import {
   validWorkspacePath,
@@ -105,6 +106,7 @@ export type BoundCheckout = Checkout & {
   defaultBranch?: string | null;
   /** Whether `base` came from an explicit user-supplied `task.baseBranch`. */
   explicitBase?: boolean;
+  taskBranchPrefix?: string;
   /** The binding's own key: what its terminals are listed and reached by. */
   scope: string;
   /** The directory id this checkout resolved to. */
@@ -390,6 +392,9 @@ export class TaskWorkspace {
       ...(where.remoteName ? { remoteName: where.remoteName } : {}),
       defaultBranch: where.defaultBranch ?? null,
       ...(where.explicitBase ? { explicitBase: true } : {}),
+      ...(where.taskBranchPrefix
+        ? { taskBranchPrefix: where.taskBranchPrefix }
+        : {}),
       ...(typeof saved === "string" ? { savedComparison: saved } : {}),
     };
   }
@@ -903,7 +908,9 @@ export class TaskWorkspace {
     const defaultBranch = projectDefaultBranch(matchedRepo, directory);
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
+    const prefix = this.#deps.settings && branchPrefix(this.#deps.settings);
     const where: BoundCheckout = {
+      ...(prefix && prefix !== "yuki" ? { taskBranchPrefix: prefix } : {}),
       ...(matchedRepo?.canonicalKey
         ? { canonicalKey: matchedRepo.canonicalKey }
         : {}),

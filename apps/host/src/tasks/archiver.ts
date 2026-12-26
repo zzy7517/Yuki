@@ -22,6 +22,7 @@ import type {
   TaskDispatchTiersByHost,
   TaskDispatchTiersConfig,
 } from "@yuki/client-contracts";
+import { branchPrefix, BRANCH_PREFIX_SETTING } from "./branch-name";
 import type { Agents } from "../agents";
 import type { Settings } from "../settings";
 import type { DepsTidy } from "@yuki/reposcan";
@@ -34,6 +35,7 @@ import {
   isDefaultBugReviewer,
   isDefaultBugReviewerByHost,
   isTaskDispatchPrompt,
+  isTaskBranchPrefix,
   isTaskDispatchTiers,
   isTaskDispatchTiersByHost,
   TASK_ARCHIVE_DAYS,
@@ -222,6 +224,7 @@ export function boardSettings(
     dispatchTiers: dispatchTiers(settings),
     dispatchTiersByHost: dispatchTiersByHost(settings),
     dispatchPrompt: dispatchPrompt(settings),
+    branchPrefix: branchPrefix(settings),
     defaultBugReviewer: defaultBugReviewer(settings),
     defaultBugReviewerByHost: defaultBugReviewerByHost(settings),
     draftTimeout,
@@ -253,6 +256,7 @@ export function saveBoardSettings(
     dispatchTiers?: unknown;
     dispatchTiersByHost?: unknown;
     dispatchPrompt?: unknown;
+    branchPrefix?: unknown;
     defaultBugReviewer?: unknown;
     defaultBugReviewerByHost?: unknown;
   },
@@ -401,6 +405,9 @@ export function saveBoardSettings(
       );
     }
   }
+  const prefix = input.branchPrefix;
+  if (prefix !== undefined && !isTaskBranchPrefix(prefix))
+    throw new Error("branchPrefix must be a valid task branch namespace");
   const days = input.archiveAfterDays;
   if (
     days !== undefined &&
@@ -471,6 +478,7 @@ export function saveBoardSettings(
       settings.set(DEFAULT_REVIEWER_SETTING, reviewer);
     if (writeReviewerByHost)
       settings.set(DEFAULT_REVIEWER_BY_HOST_SETTING, nextReviewerByHost);
+    if (prefix !== undefined) settings.set(BRANCH_PREFIX_SETTING, prefix);
     if (nextDispatchPrompt !== undefined)
       settings.set(DISPATCH_PROMPT_SETTING, nextDispatchPrompt);
     if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);

@@ -19,8 +19,7 @@
  * `cleanup.ts` now, with what else is read of a worktree and asked of its taking away. A task in
  * `local` mode works in the project's directory itself, and is not here.
  *
- * Git runs in a child process; the branch is `yuki/task-<number>`, or the next of the task's
- * names; and what a failure says is a sentence for a task's timeline: the project's path and
+ * Git runs in a child process. A failure is a sentence for the task timeline: the project's path and
  * git's own words are for the log, since a page shows a failure only when it is a sentence (the
  * client's `services/problem-text.ts`). A git that is not there is said to be that.
  *
@@ -29,16 +28,19 @@
  * reads git's own words (`WORDS`) alone.
  */
 import {
-  hasLayer,
+  layerDependency,
   layerPaths,
   LayerRecoveryError,
   prepareLayer,
 } from "./layerfs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   branchNames,
   branchOf,
+  isTaskBranchName,
+  isValidTaskBranchName,
+  taskBranchCandidates,
   taskNumberFromBranch,
   taskNumberIn,
   worktreeDirName,
@@ -144,6 +146,12 @@ export interface WorktreeInput {
   readonly projectPath: string;
   readonly projectId: string;
   readonly number: number;
+  /** First choice for a fresh branch, never an existing branch to check out. */
+  readonly branchName?: string | undefined;
+  /** Names held by other tasks, including those without a local Git ref. */
+  readonly reservedBranches?: readonly string[] | undefined;
+  /** Identity of a same-machine upstream task, independent of its branch spelling. */
+  readonly baseTaskNumber?: number | undefined;
   /** Where worktrees live: `<root>/task-<N>`, and `task-<N>-<mark>` for a later project. */
   readonly root: string;
   /**
@@ -216,7 +224,7 @@ export interface Worktree {
   readonly layerfs?: true;
   /**
    * Made from the project's checkout though the task named a base: the base was a task's branch
-   * (`taskNumberIn`) that is no longer in the repository — taken with its worktree once its work
+   * (`baseTaskNumber` or a legacy task reference) that is no longer in the repository — taken with its worktree once its work
    * landed (`cleanup.ts`, `deleteMergedBranch`), or by hand — and the checkout is where that work
    * is now. Said so the task's timeline can say it; any other base that is not there is refused.
    */
@@ -736,7 +744,7 @@ function splitRemoteShortName(
 
 /**
  * Select one remote branch before fetching when `base` is omitted:
- * 1. Project-configured `defaultBranch` (ignoring task branches `yuki/task-*`)
+ * 1. Project-configured `defaultBranch` (ignoring legacy task references)
  * 2. `origin/HEAD`, then any `<remote>/HEAD` symbolic ref
  * 3. `origin/main`, `origin/master`, then any `<remote>/(main|master)` tracking ref
  */
@@ -745,6 +753,7 @@ function resolveDefaultRemoteCandidate(
   refs: ReadonlyMap<string, string>,
   defaults: ReadonlyMap<string, string>,
   configuredDefaultBranch?: string | null | undefined,
+  taskBranchPrefix?: string,
 ): DefaultRemoteCandidate | undefined {
   if (!remotes.length) return;
   const preferred = remotes.includes("origin") ? "origin" : remotes[0]!;
@@ -755,6 +764,7 @@ function resolveDefaultRemoteCandidate(
     const target =
       splitRemoteShortName(remotes, configured) ??
       splitRemoteShortName(remotes, preferred + "/" + configured);
+    // A user-selected baseline may share the task namespace, e.g. release/stable.
     if (target && taskNumberFromBranch(target.remoteBranch) === undefined)
       return target;
   }
@@ -767,7 +777,7 @@ function resolveDefaultRemoteCandidate(
   ]) {
     if (!name) continue;
     const target = splitRemoteShortName(remotes, name);
-    if (target && taskNumberFromBranch(target.remoteBranch) === undefined)
+    if (target && !isTaskBranchName(target.remoteBranch, taskBranchPrefix))
       return target;
   }
   return undefined;
@@ -870,16 +880,17 @@ async function syncDefaultRemoteTarget(
  *   a lightweight single-branch fetch (falling back safely to cached remote-tracking ref when offline),
  *   so new tasks are never polluted by detached HEAD or leftover branches in the project checkout.
  * - For custom-branch repos without a default remote branch (or local-only repos), sync a non-task
- *   local branch with `pull --ff-only` equivalence, avoiding task branches (`yuki/task-*`).
+ *   local branch with `pull --ff-only` equivalence, avoiding task branches.
  * - Preserve fixed baselines (commits, tags, `#N` task branches) and explicit branch targets.
  */
 async function resolveBaseSync(
   runner: GitRunner,
   cwd: string,
   from: string | undefined,
-  defaultBranch?: string | null | undefined,
-  remoteName?: string,
+  input: WorktreeInput,
 ): Promise<ResolvedBase | undefined> {
+  const { defaultBranch, remoteName, branchName } = input;
+  const taskBranchPrefix = branchName?.slice(0, branchName.lastIndexOf("/"));
   if (from === undefined || from === "") {
     const { remotes, refs, defaults } = await readRemoteTrackingRefs(
       runner,
@@ -912,6 +923,7 @@ async function resolveBaseSync(
       refs,
       defaults,
       defaultBranch,
+      taskBranchPrefix,
     );
     if (target) return syncDefaultRemoteTarget(runner, cwd, target);
     if (remoteName && remotes.length > 1) {
@@ -929,7 +941,7 @@ async function resolveBaseSync(
       const ref = head.stdout.trim();
       if (ref.startsWith("refs/heads/")) {
         const localBranch = ref.slice("refs/heads/".length);
-        if (taskNumberFromBranch(localBranch) === undefined) {
+        if (!isTaskBranchName(localBranch, taskBranchPrefix)) {
           return await syncLocalBranch(runner, cwd, localBranch);
         }
         // Main checkout is sitting on a task branch (e.g. `yuki/task-245`): avoid cutting new
@@ -938,7 +950,7 @@ async function resolveBaseSync(
           const parsed = splitRemoteShortName(remotes, name);
           return (
             parsed !== undefined &&
-            taskNumberFromBranch(parsed.remoteBranch) === undefined
+            !isTaskBranchName(parsed.remoteBranch, taskBranchPrefix)
           );
         });
         if (nonTaskRemotes.length === 1) {
@@ -947,6 +959,11 @@ async function resolveBaseSync(
             return await syncDefaultRemoteTarget(runner, cwd, fallback);
           }
         }
+        for (const branch of ["main", "master"]) {
+          const local = await syncLocalBranch(runner, cwd, branch);
+          if (local) return local;
+        }
+        // Preserve the project checkout as a last resort in repositories with no conventional default.
         return await syncLocalBranch(runner, cwd, localBranch);
       }
     } else if (!(head.why === "refused" && head.exitCode === 1)) {
@@ -964,7 +981,10 @@ async function resolveBaseSync(
       },
     };
   }
-  if (taskNumberFromBranch(from) !== undefined) {
+  if (
+    input.baseTaskNumber !== undefined ||
+    taskNumberFromBranch(from) !== undefined
+  ) {
     const oid = await resolveCommit(runner, cwd, from);
     if (oid === undefined) return undefined;
     return {
@@ -1024,26 +1044,9 @@ async function resolveBaseSync(
   };
 }
 
-/** Whether a dependency task branch lives in LayerFS rather than the project's git refs. */
-async function hasLayerDependency(
-  input: WorktreeInput,
-  base: string,
-): Promise<boolean> {
-  const number = taskNumberIn(base);
-  if (number === undefined || number === input.number) return false;
-  for (const candidate of [
-    join(input.root, worktreeDirName(number, input.projectId, true)),
-    join(input.root, worktreeDirName(number, input.projectId, false)),
-  ]) {
-    if (await hasLayer(candidate).catch(() => false)) return true;
-  }
-  return false;
-}
-
 /**
  * Make the worktree of a task, or find the one an earlier run made (`WorktreeInput`). The
- * worktree is on the branch `yuki/task-<N>`, or the next of the task's names when another task
- * of the repository has that one, and starts at the commit the project's checkout is on unless
+ * worktree is on an unused branch and starts at the commit the project's checkout is on unless
  * the task names another. A worktree still there from an earlier run is used as it is, on
  * whatever branch it was made on. A project that is no repository is said to be that, as a task
  * in `local` mode works in its directory; so is a git that is not there.
@@ -1150,14 +1153,23 @@ export async function prepareWorktree(
   };
   const saved = path === allocated ? await layer() : undefined;
   if (saved) return saved;
-  // Made by an earlier run and still there: it is used as it is, on whatever branch it was made
-  // (the first of the task's names, or one with the project's mark), which is read of it.
+  // Reuse an earlier checkout on its actual branch, including a manual rename.
   // A directory with no `.git` of its own is not that worktree (`rev-parse` would answer for a
   // repository above it). An empty one, left when `worktree add` stopped after making the
   // directory, is cleared and made again. One that holds files is left, so they are not thrown
   // away, and the task is told.
   if (await isDirectory(path)) {
     if (await isCheckout(path)) {
+      // Host-local task numbers can coincide on a shared machine. A known branch survives
+      // cleanup, but only the recorded path identifies a checkout we can reuse.
+      if (input.branchName !== undefined && remembered !== path) {
+        if (input.primary !== false)
+          return prepareWorktree(runner, { ...input, primary: false });
+        throw new WorktreeFailure(
+          "This task's worktree directory is occupied by another checkout.",
+          path,
+        );
+      }
       const on = await ask(
         ["rev-parse", "--abbrev-ref", "HEAD"],
         path,
@@ -1178,16 +1190,53 @@ export async function prepareWorktree(
         NOT_A_CHECKOUT,
         `not a checkout and not empty: ${path}`,
       );
-    await rm(path, { recursive: true, force: true });
+    // A concurrent checkout may have populated this directory since the empty check.
+    await rmdir(path);
   }
   await mkdir(dirname(path), { recursive: true });
-  // The task's own branch when it had one, else its names in order; a name another task has (the
-  // branch is there, and not this task's) is left to it. The path comes before the base only
-  // once the branch is new: `git worktree add -b <branch> <path> <base>`; for a branch that
-  // exists, the path is the whole of it.
-  const names =
-    known === undefined ? branchNames(input.number, input.projectId) : [known];
-  for (const branch of names) {
+  // Only a recorded branch can be reused. A new task must allocate an unused ref.
+  const preferred = known ? undefined : input.branchName;
+  const names = known
+    ? [known]
+    : preferred === undefined
+      ? branchNames(input.number, input.projectId)
+      : [preferred];
+  let candidates: Iterable<string> = names;
+  if (preferred !== undefined) {
+    if (!isValidTaskBranchName(preferred))
+      throw new WorktreeFailure(
+        "Invalid task branch name.",
+        "invalid branchName",
+      );
+    const namespace = preferred.split("/")[0];
+    const refs = await ask(
+      [
+        "for-each-ref",
+        "--format=%(refname)",
+        `refs/heads/${namespace}*`,
+        `refs/heads/${namespace}*/**`,
+        `refs/remotes/*/${namespace}*`,
+        `refs/remotes/*/${namespace}*/**`,
+      ],
+      input.projectPath,
+      "could not list existing task branches",
+    );
+    candidates = taskBranchCandidates(preferred, [
+      ...refs
+        .split(/\r?\n/)
+        .map((ref) => ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, "")),
+      ...(input.reservedBranches ?? []),
+    ]);
+  }
+  if (
+    known &&
+    (!isValidBranchRef(known) || input.reservedBranches?.includes(known))
+  )
+    throw new WorktreeFailure(
+      "The previous task branch is invalid or reserved by another task.",
+      known,
+    );
+  for (const branch of candidates) {
     const exists = await taskBranchExists(runner, input.projectPath, branch);
     if (exists && branch !== known) continue;
     // The path comes before the base only once the branch is new (`worktree add -b <branch>
@@ -1198,7 +1247,11 @@ export async function prepareWorktree(
     // it is one rule on a machine reached over ssh as well.
     let from = base;
     let baseGone: true | undefined;
-    if (!exists && base !== undefined && taskNumberIn(base) !== undefined) {
+    if (
+      !exists &&
+      base !== undefined &&
+      (input.baseTaskNumber ?? taskNumberIn(base)) !== undefined
+    ) {
       if (!(await taskBranchExists(runner, input.projectPath, base))) {
         from = undefined;
         baseGone = true;
@@ -1212,15 +1265,9 @@ export async function prepareWorktree(
       !(
         baseGone === true &&
         base !== undefined &&
-        (await hasLayerDependency(input, base))
+        (await layerDependency(input, base))
       )
-        ? await resolveBaseSync(
-            runner,
-            input.projectPath,
-            from,
-            input.defaultBranch,
-            input.remoteName,
-          )
+        ? await resolveBaseSync(runner, input.projectPath, from, input)
         : undefined;
     const startRef = resolved?.start ?? from;
     const mounted = await layer(
@@ -1250,7 +1297,17 @@ export async function prepareWorktree(
       input.projectPath,
       `could not make the worktree (worktree add ${branch})`,
     );
-    if (!made.ok) throw refusedBy(runner, made, { branch, base });
+    if (!made.ok) {
+      // A competing writer can create the ref after our probe. A failed hook can leave a checkout.
+      if (
+        preferred &&
+        made.why === "refused" &&
+        !(await isDirectory(path)) &&
+        (await taskBranchExists(runner, input.projectPath, branch))
+      )
+        continue;
+      throw refusedBy(runner, made, { branch, base });
+    }
     return {
       path,
       cwd,

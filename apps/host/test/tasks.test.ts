@@ -147,6 +147,7 @@ const DEFAULTS: TaskBoardSettings = {
   dispatchTiers: {},
   dispatchTiersByHost: {},
   dispatchPrompt: "",
+  branchPrefix: "yuki",
   defaultBugReviewer: null,
   defaultBugReviewerByHost: {},
   draftTimeout: { enabled: false, minutes: 10, action: "discard" },
@@ -1624,6 +1625,15 @@ describe("the task board", () => {
       );
       expect(settings(world)).toEqual(DEFAULTS);
 
+      expect(
+        (await set({ branchPrefix: "team/dev" })).settings.branchPrefix,
+      ).toBe("team/dev");
+      await expect(set({ branchPrefix: "../escape" })).rejects.toThrow(
+        /branchPrefix/,
+      );
+      expect((await set({ branchPrefix: "yuki" })).settings.branchPrefix).toBe(
+        "yuki",
+      );
       for (const [input, message] of [
         [
           { archiveAfterDays: 5 },
@@ -1681,6 +1691,7 @@ describe("the task board", () => {
         dispatchTiers: {},
         dispatchTiersByHost: {},
         dispatchPrompt: "",
+        branchPrefix: "yuki",
         defaultBugReviewer: null,
         defaultBugReviewerByHost: {},
         createTasksDirectly: true,
@@ -2112,7 +2123,7 @@ describe("the task board", () => {
       ).tasks;
       expect(builds!.workspace).toEqual({
         ...worktree,
-        base: `yuki/task-${inRepo!.number}`,
+        base: `#${inRepo!.number}`,
       });
       const [onMain] = (
         await make(world, {

@@ -46,6 +46,7 @@ import {
 import { finished } from "./status";
 import {
   branchNames,
+  isValidBranchRef,
   keptForIgnoredFiles,
   type LayerUnmountResult,
   type Leftover,
@@ -62,7 +63,7 @@ import {
 } from "../projects";
 import type { Settings } from "../settings";
 import { basename } from "node:path";
-import type { TaskRecord } from "./store";
+import type { TaskRecord, TaskStore } from "./store";
 
 /** What a rule that counts days needs of a task: when it last moved. */
 const daysSince = (from: number, now: number): number =>
@@ -270,7 +271,7 @@ interface WorkspaceCleanupDeps {
   /** Let go the sessions of a task whose worktree is gone, so nothing works in a directory removed. */
   letGo: (taskId: string) => void;
   /** The path a task's workspace is cleared from once the directory is gone. */
-  clearWorktree: (taskId: string, directoryId: string) => void;
+  clearWorktree: TaskStore["clearWorktree"];
   settings: Pick<Settings, "get" | "set">;
   store: Store;
   /** The worktrees' root of this host: what a leftover of the local machine is found under. */
@@ -319,6 +320,7 @@ interface Claimed {
   path: string;
   branch: string | null;
   branchChanged: boolean;
+  allocatedBranch?: string;
   base: string | null;
 }
 
@@ -328,7 +330,9 @@ function ownsBranch(one: Claimed, facts: WorkspaceFactsView): boolean {
     !one.branchChanged &&
     one.branch !== null &&
     one.branch === facts.branch &&
-    branchNames(one.task.number, one.directoryId).includes(one.branch)
+    (one.allocatedBranch !== undefined
+      ? one.allocatedBranch === one.branch
+      : branchNames(one.task.number, one.directoryId).includes(one.branch))
   );
 }
 
@@ -532,6 +536,9 @@ export class WorkspaceCleanup {
           path: workspace.path,
           branch: workspace.branch,
           branchChanged: workspace.branchChanged === true,
+          ...(workspace.allocatedBranch
+            ? { allocatedBranch: workspace.allocatedBranch }
+            : {}),
           base: workspace.baseRef ?? workspace.baseCommit ?? task.baseBranch,
         });
       }
@@ -862,7 +869,7 @@ export class WorkspaceCleanup {
             scanned += 1;
             // A directory that is gone is not a workspace any more: the path it was kept at goes.
             if (facts.state === "missing")
-              this.#deps.clearWorktree(one.task.id, one.directoryId);
+              this.#deps.clearWorktree(one.task.id, one.directoryId, one);
           }
           this.#scanState.done += 1;
           this.#deps.onChange?.();
@@ -961,7 +968,8 @@ export class WorkspaceCleanup {
               one,
               machine,
               looked.verdict.rule,
-              settings.deleteMergedBranch && ownsBranch(one, looked.facts),
+              looked.facts,
+              settings.deleteMergedBranch,
               false,
             );
             rows.push(row);
@@ -1041,7 +1049,7 @@ export class WorkspaceCleanup {
     const view = asView(facts, this.#facts.get(key)?.facts.layerfsOverlayBytes);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     if (view.state === "missing")
-      this.#deps.clearWorktree(one.task.id, one.directoryId);
+      this.#deps.clearWorktree(one.task.id, one.directoryId, one);
     const verdict = verdictOf(
       {
         kind: "task",
@@ -1091,6 +1099,7 @@ export class WorkspaceCleanup {
     one: Claimed,
     machine: WorkspaceMachine,
     rule: WorkspaceRule | undefined,
+    facts: WorkspaceFactsView,
     deleteBranch: boolean,
     discardChanges: boolean,
   ): Promise<WorkspaceCleanupRunRow> {
@@ -1107,7 +1116,9 @@ export class WorkspaceCleanup {
         ...(one.branch === null ? {} : { branch: one.branch }),
         ...(one.base === null ? {} : { base: one.base }),
         ...(discardChanges ? { discardChanges: true } : {}),
-        ...(deleteBranch ? { deleteBranch: true } : {}),
+        ...(deleteBranch && ownsBranch(one, facts)
+          ? { deleteBranch: true }
+          : {}),
       });
       if (took.result === "kept")
         return {
@@ -1116,7 +1127,14 @@ export class WorkspaceCleanup {
           cause: "uncommitted",
           ...(rule === undefined ? {} : { rule }),
         };
-      this.#forget(one, nowhere);
+      const observed =
+        took.result === "removed" &&
+        facts.branch &&
+        facts.branch !== "HEAD" &&
+        isValidBranchRef(facts.branch)
+          ? facts.branch
+          : undefined;
+      this.#forget(one, nowhere, observed);
       return {
         key,
         outcome: "removed",
@@ -1154,9 +1172,10 @@ export class WorkspaceCleanup {
   }
 
   /** What the bookkeeping of a worktree that is gone: its path, its facts, its sessions. */
-  #forget(one: Claimed, nowhere: boolean): void {
+  #forget(one: Claimed, nowhere: boolean, observed?: string): void {
     const key = taskKey(one.task.id, one.directoryId);
-    this.#deps.clearWorktree(one.task.id, one.directoryId);
+    if (!this.#deps.clearWorktree(one.task.id, one.directoryId, one, observed))
+      return;
     this.#facts.delete(key);
     this.#layerMounted.delete(key);
     // A session whose working directory was in there has nowhere to be: it is let go, once the
@@ -1396,7 +1415,8 @@ export class WorkspaceCleanup {
       one,
       machine,
       undefined,
-      options.deleteBranches === true && ownsBranch(one, facts),
+      facts,
+      options.deleteBranches === true,
       discard,
     );
   }

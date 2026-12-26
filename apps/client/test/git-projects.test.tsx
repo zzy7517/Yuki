@@ -91,9 +91,12 @@ test("creates a Git project without binding, discovers and binds a checkout on d
   await app.waitFor("label:dev");
   await app.press("label:dev");
   await app.type("label:标题", "修复登录重连");
+  await app.type("label:分支名", "fix-login");
+  expect(app.texts()).toContain("feature/");
   await app.press("label:创建");
   await app.wait(100);
   expect(app.texts().join("\n")).toContain('"machineId":"m-dev"');
+  expect(app.texts().join("\n")).toContain('"branchSlug":"fix-login"');
 });
 
 test("fetches, filters, selects, and clears remote branches in default branch dialog (zh-CN)", async () => {

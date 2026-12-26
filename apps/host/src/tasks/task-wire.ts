@@ -111,6 +111,7 @@ function requireHostWorkspace(
  * `edits.workspace`; it is checked against the host-determined mode for the target directory.
  */
 function draftEditsOf(args: Args): FieldsInput & {
+  branchSlug?: string | undefined;
   assignee?: string | undefined;
   modelOverride?: string | null | undefined;
   bugReview?: TaskDraftEdits["bugReview"];
@@ -134,6 +135,7 @@ function draftEditsOf(args: Args): FieldsInput & {
   const projectId = edits.optionalString("projectId");
   return {
     ...fieldsOf(edits),
+    branchSlug: edits.optionalString("branchSlug"),
     bugReview: raw.bugReview === null ? null : bugReviewSpec(raw.bugReview),
     assignee: edits.optionalString("assignee"),
     modelOverride: edits.nullableString("modelOverride"),
@@ -169,6 +171,7 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
     return {
       bugReview: bugReviewSpec(entry.bugReview),
       title: one.string("title"),
+      branchSlug: one.optionalString("branchSlug"),
       description: one.optionalString("description"),
       assignee: one.string("assignee"),
       modelOverride: one.optionalString("modelOverride"),
@@ -845,6 +848,7 @@ export function registerTaskOps(
           dispatchTiers: args.raw("dispatchTiers"),
           dispatchTiersByHost: args.raw("dispatchTiersByHost"),
           dispatchPrompt: args.raw("dispatchPrompt"),
+          branchPrefix: args.raw("branchPrefix"),
         },
         deps.primary.id,
       );

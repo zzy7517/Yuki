@@ -76,6 +76,9 @@ import { Refusal } from "./wire";
 
 /** A task's worktree, as a machine makes it: what `@yuki/reposcan`'s rules are asked of it. */
 export interface WorktreeWanted {
+  readonly branchName?: string;
+  readonly reservedBranches?: readonly string[];
+  readonly baseTaskNumber?: number;
   /** The project's own directory: the checkout the worktree is made of. */
   readonly projectPath: string;
   readonly projectId: string;
@@ -411,6 +414,13 @@ function there(
         projectPath: wanted.projectPath,
         projectId: wanted.projectId,
         number: wanted.number,
+        ...(wanted.branchName ? { branchName: wanted.branchName } : {}),
+        ...(wanted.reservedBranches
+          ? { reservedBranches: wanted.reservedBranches }
+          : {}),
+        ...(wanted.baseTaskNumber
+          ? { baseTaskNumber: wanted.baseTaskNumber }
+          : {}),
         // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
         ...(wanted.base == null ? {} : { base: wanted.base }),
         ...(wanted.remoteName ? { remoteName: wanted.remoteName } : {}),

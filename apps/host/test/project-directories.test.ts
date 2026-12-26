@@ -530,7 +530,9 @@ describe("a project's directories", () => {
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
         conversationId: conversation.id,
         directoryIds: [sdk.id],
-        tasks: [{ title: "Only the sdk", assignee: ada.id }],
+        tasks: [
+          { title: "Only the sdk", branchSlug: "update-sdk", assignee: ada.id },
+        ],
       });
       const task = made.tasks[0]!;
       taskId = task.id;
@@ -557,7 +559,7 @@ describe("a project's directories", () => {
           directory_id: sdk.id,
           position: 0,
           path: worktree,
-          branch: "yuki/task-1",
+          branch: "yuki/update-sdk",
         },
       ]);
       // A follow-up in the chat that asked for it: a chat's own turn, no new worktree.
@@ -585,7 +587,7 @@ describe("a project's directories", () => {
           directory_id: sdk.id,
           position: 0,
           path: worktree,
-          branch: "yuki/task-1",
+          branch: "yuki/update-sdk",
         },
       ]);
       expect(existsSync(worktree)).toBe(true);
