@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { Conversations } from "../src/conversations/store";
 import { Fold } from "../src/sessions/fold";
 import { SessionStore } from "../src/sessions/store";
 import { Store } from "../src/store";
@@ -64,6 +65,76 @@ it("paginates a pre-cursor transcript across upgrade and the first daemon checkp
     );
     expect(all.at(-1)).toMatchObject({ seq: 203, message: { content: "new" } });
     expect(after.turnRows(saved.id, 202)).toEqual([all.at(-1)!.message]);
+  } finally {
+    db.close();
+  }
+});
+
+it("keeps a participant's mark on attachment, resets on replacement and restores per-instance progress", () => {
+  const db = openDatabase(":memory:");
+  try {
+    applyMigrations(
+      db,
+      loadMigrations(
+        fileURLToPath(new URL("../src/migrations", import.meta.url)),
+      ),
+    );
+    db.exec(`
+      INSERT INTO project(id,project_mode,name,created_at,updated_at) VALUES ('p','git','project',1,1);
+      INSERT INTO agent(id,name,runtime,created_at,updated_at) VALUES ('a','Agent','codex',1,1);
+      INSERT INTO conversation(id,project_id,kind,name,created_at,updated_at)
+        VALUES ('chat','p','group','Chat',1,1), ('topic','p','group','Topic',1,1);
+      INSERT INTO session(id,agent_id,conversation_id,project_id,purpose,runtime,cwd,created_at,updated_at)
+        VALUES ('own','a','chat',NULL,'chat','codex','.',1,1),
+               ('first','a',NULL,'p','chat','codex','one',1,1),
+               ('next','a',NULL,'p','chat','codex','two',1,1);
+    `);
+    const store = new Store(db);
+    const chats = new Conversations(store);
+    const sessions = new SessionStore(
+      store,
+      () => 2,
+      new PriceCatalog(),
+      undefined,
+    );
+    chats.touch("chat", "a");
+    chats.setSeen("chat", "a", 8);
+    chats.attachSession("chat", "a", "own");
+    expect(chats.participant("chat", "a")).toMatchObject({
+      sessionId: "own",
+      lastSeq: 8,
+    });
+    const previous = sessions.get("own")!;
+    const replacement = sessions.replace(previous);
+    chats.setSeen("chat", "a", 2);
+    sessions.retireMember(previous);
+    expect(chats.participant("chat", "a")).toMatchObject({
+      sessionId: replacement.id,
+      lastSeq: 2,
+    });
+
+    const first = sessions.get("first")!;
+    const next = sessions.get("next")!;
+    chats.touch("topic", "a");
+    chats.attachSession("topic", "a", first.id);
+    chats.setSeen("topic", "a", 11);
+    sessions.markTold(next.id, "topic", 3);
+    const turn = {
+      cwd: next.cwd,
+      marks: () => [{ ...chats.participant("topic", "a")!, from: 5 }],
+    };
+    const carried = sessions.activateInstance(next, false, first, turn);
+    expect(carried.get("topic")).toEqual({ from: 5, upTo: 11 });
+    expect(chats.participant("topic", "a")).toMatchObject({
+      sessionId: next.id,
+      lastSeq: 5,
+    });
+    sessions.activateInstance(first, false, next, { ...turn, cwd: first.cwd });
+    expect(chats.participant("topic", "a")).toMatchObject({
+      sessionId: first.id,
+      lastSeq: 11,
+    });
+    expect(chats.participant("chat", "a")?.lastSeq).toBe(2);
   } finally {
     db.close();
   }

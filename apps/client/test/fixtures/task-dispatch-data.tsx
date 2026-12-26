@@ -4,7 +4,6 @@ import type {
   BoardTaskStatus,
   BoardTaskView,
   ConversationSummary,
-  SendResult,
   InboxItemView,
   MachineView,
   MessageView,
@@ -28,7 +27,6 @@ import { Workspace } from "../../src/app/workspace";
 import { TaskWorkspace } from "../../src/pages/tasks/task-workspace";
 import { setUsageShown } from "../../src/pages/tasks/usage";
 import { createHost, Host } from "../../src/services/host";
-import { pixelOfficePlugin } from "./pixel-office-plugin";
 
 const fixedNow = Date.now();
 const today = new Date(fixedNow).setHours(0, 0, 0, 0);
@@ -346,6 +344,73 @@ function buildCrowdedTasks(): BoardTaskView[] {
 function buildTasks(scenario: string): BoardTaskView[] {
   if (scenario === "empty") return [];
   if (scenario === "crowded") return buildCrowdedTasks();
+  if (scenario === "reviews") {
+    const delivery = (
+      number: number,
+      title: string,
+      agent: string,
+      minutes: number,
+      wait: number,
+    ): BoardTaskView => {
+      const reviewStartedAt = fixedNow - wait * 60_000;
+      const runStartedAt = reviewStartedAt - minutes * 60_000;
+      return {
+        id: `t-${number}`,
+        number,
+        title,
+        status: "in_review",
+        projectId: "p-setsuna",
+        conversationId: "conv-leader",
+        createdBy: { kind: "user", agentId: null },
+        assigneeAgentId: agent,
+        runStatus: "completed",
+        runStartedAt,
+        runFinishedAt: reviewStartedAt,
+        waitPeriods: [{ status: "in_review", start: reviewStartedAt }],
+        createdAt: runStartedAt,
+        updatedAt: reviewStartedAt,
+        comments: 1,
+      };
+    };
+    return [
+      ...buildTasks("dense"),
+      {
+        id: "t-207",
+        number: 207,
+        title: "Sync project labels",
+        projectId: "p-setsuna",
+        conversationId: "conv-leader",
+        createdBy: { kind: "user", agentId: null },
+        assigneeAgentId: "mira",
+        createdAt: fixedNow - 40 * 60_000,
+        updatedAt: fixedNow - 32 * 60_000,
+        comments: 1,
+        status: "later",
+        runStatus: "running",
+        runStartedAt: fixedNow - 32 * 60_000,
+        waitPeriods: [{ status: "later", start: fixedNow - 20 * 60_000 }],
+      },
+      {
+        ...delivery(205, "Restore the last project filter", "mira", 48, 48),
+        // A fresh review event with 28 minutes already spent waiting before deferral.
+        updatedAt: fixedNow - 5 * 60_000,
+        waitPeriods: [
+          {
+            status: "in_review",
+            start: fixedNow - 48 * 60_000,
+            end: fixedNow - 20 * 60_000,
+          },
+          {
+            status: "later",
+            start: fixedNow - 20 * 60_000,
+            end: fixedNow - 5 * 60_000,
+          },
+          { status: "in_review", start: fixedNow - 5 * 60_000 },
+        ],
+      },
+      delivery(206, "Check keyboard navigation", "ada", 25, 11),
+    ];
+  }
   if (scenario === "long") {
     return buildTasks("dense").map((task) => ({
       ...task,
@@ -466,6 +531,14 @@ function buildTasks(scenario: string): BoardTaskView[] {
       assigneeAgentId: "mira",
       runStatus: "completed",
       runStartedAt: fixedNow - 55 * 60_000,
+      runFinishedAt: fixedNow - 45 * 60_000,
+      waitPeriods: [
+        {
+          status: "in_review",
+          start: fixedNow - 45 * 60_000,
+          end: Math.max(today, fixedNow - 40 * 60_000),
+        },
+      ],
       lastActivityAt: fixedNow - 40 * 60_000,
       comments: 2,
       createdAt: fixedNow - 6_800_000,
@@ -512,7 +585,9 @@ function buildTasks(scenario: string): BoardTaskView[] {
       createdBy: { kind: "agent", agentId: "ada" },
       assigneeAgentId: "kai",
       runStatus: "completed",
-      runStartedAt: fixedNow - 30 * 60_000,
+      runStartedAt: fixedNow - 90 * 60_000,
+      runFinishedAt: fixedNow - 52 * 60_000,
+      waitPeriods: [{ status: "in_review", start: fixedNow - 52 * 60_000 }],
       lastActivityAt: fixedNow - 12 * 60_000,
       comments: 4,
       createdAt: fixedNow - 5_400_000,
@@ -584,6 +659,7 @@ function buildTasks(scenario: string): BoardTaskView[] {
       assigneeAgentId: "runtime:claude",
       runStatus: "failed",
       runStartedAt: fixedNow - 22 * 60_000,
+      runFinishedAt: fixedNow - 9 * 60_000,
       lastActivityAt: fixedNow - 9 * 60_000,
       comments: 1,
       createdAt: fixedNow - 3_600_000,
@@ -602,6 +678,15 @@ function buildTasks(scenario: string): BoardTaskView[] {
       createdBy: { kind: "agent", agentId: "mira" },
       assigneeAgentId: "mira",
       runStatus: "completed",
+      runStartedAt: fixedNow - 146 * 60_000,
+      runFinishedAt: fixedNow - 122 * 60_000,
+      waitPeriods: [
+        {
+          status: "in_review",
+          start: fixedNow - 122 * 60_000,
+          end: Math.max(today, fixedNow - 90 * 60_000),
+        },
+      ],
       lastActivityAt: fixedNow - 90 * 60_000,
       comments: 2,
       createdAt: fixedNow - 9_600_000,
@@ -945,22 +1030,21 @@ export function DispatchFixture(props: {
     };
   }
 
-  const officeTarget = (enabled: boolean, version: number) => ({
-    version,
-    revisions: {},
-    sections: { list: [pixelOfficePlugin(enabled)], actions: [] },
-  });
-  const togglePlugin = () =>
-    host.state.update((state) => ({
-      ...state,
-      targets: {
-        ...state.targets,
-        plugins: officeTarget(
-          !host.list<{ enabled: boolean }>("plugins")[0]?.enabled,
-          (state.targets.plugins?.version ?? 0) + 1,
-        ),
-      },
-    }));
+  const reviewsFor = (list: BoardTaskView[]) =>
+    list.flatMap((task) =>
+      task.status === "in_review" &&
+      task.waitPeriods?.at(-1)?.status === "in_review"
+        ? [
+            {
+              id: `review:move-${task.number}:report-${task.number}`,
+              taskId: task.id,
+              at: task.waitPeriods.at(-1)!.start,
+              summary:
+                "Updated the task layout and verified the status indicators on desktop and phone.",
+            },
+          ]
+        : [],
+    );
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -976,11 +1060,10 @@ export function DispatchFixture(props: {
       "tasks.removeDependency",
       "inbox.markRead",
       "inbox.markAllRead",
-      ...(bootQuery.has("legacy") ? [] : ["plugins.setEnabled"]),
+      ...(bootQuery.has("legacy") ? [] : ["inbox.review"]),
     ],
     targets: {
       ...state.targets,
-      ...(bootQuery.has("noOffice") ? {} : { plugins: officeTarget(true, 1) }),
       machines: { version: 1, revisions: {}, sections: { list: machines } },
       agents: { version: 1, revisions: {}, sections: { list: baseAgents } },
       projects: { version: 1, revisions: {}, sections: { list: baseProjects } },
@@ -998,7 +1081,7 @@ export function DispatchFixture(props: {
       inbox: {
         version: 1,
         revisions: {},
-        sections: { items: inboxItems },
+        sections: { items: inboxItems, reviews: reviewsFor(tasks) },
       },
       tasks: {
         version: 1,
@@ -1038,14 +1121,30 @@ export function DispatchFixture(props: {
     host.state.update((state) => {
       const current =
         (state.targets.tasks?.sections.list as BoardTaskView[]) ?? [];
-      const next = current.map((one) =>
-        one.id === taskId ? { ...one, ...patch } : one,
-      );
+      const next = current.map((one) => {
+        if (one.id !== taskId) return one;
+        const result = { ...one, ...patch };
+        if (patch.status && patch.status !== one.status && !patch.waitPeriods) {
+          const at = Date.now();
+          const periods = (one.waitPeriods ?? []).map((p) =>
+            p.end === undefined ? { ...p, end: at } : p,
+          );
+          if (patch.status === "later" || patch.status === "in_review")
+            periods.push({ status: patch.status, start: at });
+          result.waitPeriods = periods;
+        }
+        return result;
+      });
       const updated = next.find((one) => one.id === taskId);
       return {
         ...state,
         targets: {
           ...state.targets,
+          inbox: {
+            version: (state.targets.inbox?.version ?? 1) + 1,
+            revisions: {},
+            sections: { items: inboxItems, reviews: reviewsFor(next) },
+          },
           tasks: {
             version: (state.targets.tasks?.version ?? 1) + 1,
             revisions: {},
@@ -1073,36 +1172,6 @@ export function DispatchFixture(props: {
       ...previous,
       `${target}.${action}:${JSON.stringify(args)}`,
     ]);
-    if (target === "conversations" && action === "send") {
-      const { conversationId, text, clientId } = args as {
-        conversationId: string;
-        text: string;
-        clientId: string;
-      };
-      return {
-        message: {
-          id: clientId,
-          conversationId,
-          seq: 2,
-          kind: "message",
-          author: "user",
-          agentId: null,
-          text,
-          thinking: "",
-          status: "done",
-          revision: 1,
-          rootMessageId: null,
-          replyToId: null,
-          mentions: [],
-          createdAt: fixedNow,
-          updatedAt: fixedNow,
-          data: {},
-        },
-        replies: [],
-        joined: [],
-        nobody: false,
-      } satisfies SendResult;
-    }
     if (target === "taskWorkspace" && action === "status") {
       const task = [...tasks, ...archivedTasks].find(
         (item) => item.id === (args as { taskId: string }).taskId,
@@ -1116,6 +1185,20 @@ export function DispatchFixture(props: {
           minus: 0,
           truncated: false,
         };
+    }
+    if (target === "inbox" && action === "review") {
+      const { taskId, decision } = args as { taskId: string; decision: string };
+      mutateTask(
+        taskId,
+        decision === "accept"
+          ? { status: "done", completedAt: Date.now() }
+          : {
+              status: "in_progress",
+              runStatus: "running",
+              runStartedAt: Date.now(),
+            },
+      );
+      return { taskId };
     }
     if (target === "tasks" && action === "update") {
       const payload = args as { taskId: string; status?: BoardTaskStatus };
@@ -1188,6 +1271,12 @@ export function DispatchFixture(props: {
     mutateTask(`t-${targetNumber}`, {
       status: runStatus === "completed" ? "in_review" : "in_progress",
       runStatus,
+      ...(runStatus === "completed"
+        ? {
+            waitPeriods: [{ status: "in_review", start: fixedNow - 60_000 }],
+            runFinishedAt: fixedNow - 60_000,
+          }
+        : {}),
       queueReason: runStatus === "queued" ? "machine_offline" : null,
     });
   };
@@ -1246,15 +1335,6 @@ export function DispatchFixture(props: {
                     alignItems: "center",
                   }}
                 >
-                  <If when={bootQuery.has("pluginControl")}>
-                    <View
-                      role="button"
-                      accessibilityLabel="Toggle plugin"
-                      onPress={togglePlugin}
-                    >
-                      <Text>Plugin</Text>
-                    </View>
-                  </If>
                   <View
                     role="button"
                     accessibilityLabel="Simulate reassign t-191"
@@ -1263,6 +1343,10 @@ export function DispatchFixture(props: {
                         assigneeAgentId: "kai",
                         status: "in_review",
                         runStatus: "completed",
+                        waitPeriods: [
+                          { status: "in_review", start: fixedNow - 120_000 },
+                        ],
+                        runFinishedAt: fixedNow - 120_000,
                       })
                     }
                   >
@@ -1298,8 +1382,10 @@ export function DispatchFixture(props: {
                   >
                     <Text>Accept</Text>
                   </View>
-                  <Text testID="fixture-calls">{calls().join(" | ")}</Text>
                 </View>
+                <Text testID="fixture-calls" style={{ numberOfLines: 1 }}>
+                  {calls().join(" | ")}
+                </Text>
               </If>
               <If when={isTasksOnly()}>
                 <TaskWorkspace

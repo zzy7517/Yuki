@@ -7,6 +7,12 @@ import type {
   WorkspaceDiffView,
 } from "@yuki/client-contracts";
 import { Refusal } from "../../wire";
+import {
+  diffAction,
+  diffReportQuery,
+  diffTarget,
+  type DiffTarget,
+} from "../diff-reports";
 import type { HostPlugin, HostPluginContext } from "../types";
 import {
   buildCodeReviewPrompt,
@@ -60,57 +66,20 @@ export class CodeReviewPlugin implements HostPlugin {
       if (this.#ctx === ctx) this.#ctx = undefined;
     });
 
-    ctx.onDomainEvent((event) => {
-      if (
-        event.kind === "task:status_changed" &&
-        event.status === "in_review"
-      ) {
-        // Lightweight passive observation; review runs on-demand to avoid unrequested spend.
-        void event.taskId;
-      }
+    ctx.registerWireOp("codeReview", "get", diffReportQuery(store), {
+      unordered: true,
     });
-
-    ctx.registerWireOp(
-      "codeReview",
-      "get",
-      (args) => {
-        const taskId = args.string("taskId");
-        const directoryId = args.optionalString("directoryId");
-        const baseRef = args.optionalString("baseRef");
-        const headSha = args.optionalString("headSha");
-        const report =
-          directoryId && baseRef && headSha
-            ? store.findReport(taskId, directoryId, baseRef, headSha)
-            : store.latestReport(taskId, directoryId);
-        return { report };
-      },
-      { unordered: true },
-    );
-
     ctx.registerWireOp(
       "codeReview",
       "run",
-      async (args) => {
-        const report = await this.runReview({
-          taskId: args.string("taskId"),
-          ...(args.optionalString("directoryId") === undefined
-            ? {}
-            : { directoryId: args.optionalString("directoryId")! }),
-          ...(args.optionalString("committed") === undefined
-            ? {}
-            : { committed: args.optionalString("committed")! }),
-          ...(args.optionalString("path") === undefined
-            ? {}
-            : { path: args.optionalString("path")! }),
-          ...(args.optionalString("agentId") === undefined
-            ? {}
-            : { agentId: args.optionalString("agentId")! }),
-          ...(args.optionalBoolean("force") === undefined
-            ? {}
-            : { force: args.optionalBoolean("force")! }),
-        });
-        return { report };
-      },
+      async (args) => ({
+        report: await this.runReview({
+          ...diffTarget(args),
+          path: args.optionalString("path"),
+          agentId: args.optionalString("agentId"),
+          force: args.optionalBoolean("force"),
+        }),
+      }),
       { unordered: true },
     );
 
@@ -161,36 +130,15 @@ export class CodeReviewPlugin implements HostPlugin {
     if (!ctx) {
       throw new Refusal("plugin_disabled", "Code Review plugin is disabled.");
     }
-    const workspace = ctx.readWorkspace();
-    const taskId = workspace.resolveTaskId({
-      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
-      ...(context.conversationId === undefined
-        ? {}
-        : { conversationId: context.conversationId }),
-    });
-    if (!taskId) {
-      throw new Refusal(
-        "task_required",
-        "Open a task or task workspace before running /review.",
-      );
-    }
-    const rawArgs = context.args?.trim() ?? "";
-    const force =
-      context.force === true || /(?:^|\s)--force(?:\s|$)/u.test(rawArgs);
-    const cleanedPath = rawArgs.replace(/(?:^|\s)--force(?=\s|$)/gu, "").trim();
-    const focusPath =
-      context.path ?? (cleanedPath !== "" ? cleanedPath : undefined);
+    const { target, path } = diffAction(
+      ctx.readWorkspace(),
+      context,
+      "/review",
+    );
     const report = await this.runReview({
-      taskId,
-      ...(context.directoryId === undefined
-        ? {}
-        : { directoryId: context.directoryId }),
-      ...(context.committed === undefined
-        ? {}
-        : { committed: context.committed }),
-      ...(focusPath === undefined ? {} : { path: focusPath }),
-      ...(context.agentId === undefined ? {} : { agentId: context.agentId }),
-      force,
+      ...target,
+      path,
+      agentId: context.agentId,
     });
     return {
       ok: true,
@@ -202,28 +150,24 @@ export class CodeReviewPlugin implements HostPlugin {
     };
   }
 
-  async runReview(input: {
-    taskId: string;
-    directoryId?: string;
-    committed?: string;
-    path?: string;
-    agentId?: string;
-    force?: boolean;
+  async runReview({
+    path,
+    agentId,
+    force,
+    ...target
+  }: DiffTarget & {
+    path?: string | undefined;
+    agentId?: string | undefined;
+    force?: boolean | undefined;
   }): Promise<CodeReviewReport> {
     const ctx = this.#ctx;
     const store = this.#store;
     if (!ctx || !store) {
       throw new Refusal("plugin_disabled", "Code Review plugin is disabled.");
     }
-    const snapshot = await ctx.readWorkspace().readSnapshot({
-      taskId: input.taskId,
-      ...(input.directoryId === undefined
-        ? {}
-        : { directoryId: input.directoryId }),
-      ...(input.committed === undefined ? {} : { committed: input.committed }),
-    });
+    const snapshot = await ctx.readWorkspace().readSnapshot(target);
 
-    if (!input.force && !input.path) {
+    if (!force && !path) {
       const cached = store.findReport(
         snapshot.taskId,
         snapshot.directoryId,
@@ -233,8 +177,8 @@ export class CodeReviewPlugin implements HostPlugin {
       if (cached) return cached;
     }
 
-    const targets = input.path
-      ? snapshot.changes.filter((item) => item.path === input.path)
+    const targets = path
+      ? snapshot.changes.filter((item) => item.path === path)
       : snapshot.changes.slice(0, MAX_REVIEW_FILES);
 
     const diffs: WorkspaceDiffView[] = [];
@@ -262,7 +206,7 @@ export class CodeReviewPlugin implements HostPlugin {
         summary: "No changed files to review in the current workspace diff.",
         standardsUsed,
         findings: [],
-        ...(input.path === undefined ? {} : { replaceFilePath: input.path }),
+        ...(path === undefined ? {} : { replaceFilePath: path }),
       });
     }
 
@@ -271,13 +215,13 @@ export class CodeReviewPlugin implements HostPlugin {
       snapshot,
       diffs,
       docs,
-      ...(input.path === undefined ? {} : { focusPath: input.path }),
+      ...(path === undefined ? {} : { focusPath: path }),
     });
 
     const sessionResult = await ctx.reviewSession().runReadOnly({
       taskId: snapshot.taskId,
       ...(snapshot.projectId ? { projectId: snapshot.projectId } : {}),
-      ...(input.agentId ? { preferredAgentId: input.agentId } : {}),
+      ...(agentId ? { preferredAgentId: agentId } : {}),
       ...(snapshot.executorAgentId
         ? { excludeAgentId: snapshot.executorAgentId }
         : {}),
@@ -306,7 +250,7 @@ export class CodeReviewPlugin implements HostPlugin {
       summary: evaluated.summary,
       standardsUsed,
       findings: evaluated.findings,
-      ...(input.path === undefined ? {} : { replaceFilePath: input.path }),
+      ...(path === undefined ? {} : { replaceFilePath: path }),
     });
   }
 }

@@ -27,14 +27,7 @@
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
  */
 import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
-import {
-  dispatchText,
-  bugReviewProperty,
-  bugReviewSpec,
-  workerProperties,
-  withSkills,
-  type WorkerRuntime,
-} from "./worker-runtime";
+import { dispatchText, type WorkerRuntime } from "./worker-runtime";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -56,7 +49,10 @@ import {
   titleEntry,
   unarchivedEntry,
 } from "@yuki/client-contracts";
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool } from "@botiverse/oar/mcp";
+import { failure, schema, stringOf } from "./tool-input";
+import { requireTask } from "./graph";
+import { baseTaskNumber } from "./creation";
 import { branchOf } from "@yuki/reposcan";
 import type { Agents } from "../agents";
 import type { Artifacts } from "../artifacts";
@@ -90,8 +86,10 @@ import {
 import {
   PROPOSAL_CONSTRAINTS_RULE,
   proposalSaid,
-  proposedDescription,
-  rejectWorkspaceArg,
+  proposalSchema,
+  proposalText,
+  proposalStart,
+  proposalExecution,
   type TaskProposals,
 } from "./proposals";
 import type { TaskRunner } from "./runner";
@@ -216,26 +214,6 @@ interface TaskToolDeps extends TaskReadingDeps {
   ) => string;
 }
 
-/** A failure the model can act on, from anything the board refused. */
-const failure = (error: unknown): HostToolResult => ({
-  content: [
-    {
-      type: "text",
-      text: error instanceof Error ? error.message : String(error),
-    },
-  ],
-  isError: true,
-});
-
-/** One of the fields a model sends, as a string when it sent one. */
-function stringOf(
-  input: Readonly<Record<string, unknown>>,
-  key: string,
-): string | undefined {
-  const value = input[key];
-  return typeof value === "string" ? value : undefined;
-}
-
 /** One edge in words: `#12 [in_review] Title (resolved, done required)`. */
 const edgeLine = (edge: TaskDependencyView): string =>
   `#${edge.number} [${edge.status}] ${edge.title} (${edge.state}${edge.requireDone ? ", done required" : ""})`;
@@ -255,9 +233,7 @@ function reading(deps: TaskReadingDeps) {
         : "the system";
 
   const taskOf = (idOrNumber: string): TaskRecord => {
-    const task = board.find(idOrNumber.trim());
-    if (task === undefined) throw new Error(`no such task: ${idOrNumber}`);
-    return task;
+    return requireTask(idOrNumber, board.find(idOrNumber.trim()));
   };
 
   const nameOf = (agentId: string): string =>
@@ -392,18 +368,6 @@ function reading(deps: TaskReadingDeps) {
 
   return { whoIs, taskOf, nameOf, archived, line, entry };
 }
-
-/** A tool's input: an object of the given properties, the required ones required, and closed to other keys when `closed`. */
-const schema = (
-  properties: Record<string, unknown>,
-  required: readonly string[] = [],
-  closed = false,
-) => ({
-  type: "object",
-  properties,
-  ...(required.length === 0 ? {} : { required }),
-  ...(closed ? { additionalProperties: false } : {}),
-});
 
 /**
  * The tool that reads one task in full: the executor's, a reviewer's and a chat's alike
@@ -1253,21 +1217,7 @@ function runTools(
     },
   };
 
-  /** The body a draft shows, as both proposers write it (`proposals.ts`). */
-  const described = (input: Readonly<Record<string, unknown>>): string =>
-    proposedDescription({
-      goal: stringOf(input, "goal"),
-      decided: stringOf(input, "decided"),
-      acceptance: stringOf(input, "acceptance"),
-    });
-
-  /**
-   * Both Worker tools delegate under the current task, even across projects. What it leaves is a draft the user confirms, and the board
-   * then makes the task as theirs in the proposer's name (`tasks/index.ts`, `drafts.ts`); with
-   * `tasks.createTasksDirectly` on, the user has said to skip that step, and the task is made at
-   * once (`proposals.ts`). The row it writes is a write like the others': only a run that is
-   * going leaves one (`requireGoing`).
-   */
+  /** Both Worker tools delegate under the running task, even across projects. */
   const proposal = (name: "draft_task" | "create_subtask"): HostTool => ({
     name,
     description:
@@ -1287,66 +1237,17 @@ function runTools(
           `project's machine (see list_host_runtimes / list_agents). What stays here: reading, looking ` +
           `things up, explaining. Write the goal and the acceptance for a reader who knows nothing ` +
           `else. ${PROPOSAL_CONSTRAINTS_RULE} ${ARCHIVED_RULE}`,
-    inputSchema: schema(
-      {
-        title: {
-          type: "string",
-          description: "A short title for this piece of work",
-        },
-        goal: { type: "string", description: "What it should achieve" },
-        decided: {
-          type: "string",
-          description:
-            "What you have already established, so the executor need not rediscover it",
-        },
-        acceptance: {
-          type: "string",
-          description: "How it will be judged done",
-        },
-        project: {
-          type: "string",
-          description:
-            "Optional target active project by name, name@host, path, or id, as list_projects names them, to run in another project (including on another host). Omit to stay in this task's project.",
-        },
-        ...workerProperties,
-        bug_review: bugReviewProperty,
-        assignee: {
-          type: "string",
-          description:
-            "The agent to do it, by name or id; absent defaults to you on the same machine, or pass `runtime` (from list_host_runtimes) across hosts. It has to run on the target project's machine (see list_agents). What the user's own task would be refused for is refused here, before anything is drafted",
-        },
-        status: {
-          type: "string",
-          description:
-            "todo (the user confirms it and it starts at once, the default) or backlog (it is only put on the board)",
-        },
-        base: {
-          type: "string",
-          description:
-            "The branch, commit or `#N` of another task the worktree starts at; absent is the project checkout's HEAD",
-        },
-        allow_duplicate: {
-          type: "boolean",
-          description:
-            "Only when this really is another task of the same name: without it a task already open with this title, in this project and under this parent, is refused and named",
-        },
-      },
-      ["title", "goal", "acceptance"],
-      true,
-    ),
+    inputSchema: proposalSchema("worker"),
     async handler(input) {
       try {
         runner.requireGoing(workingRun(), "the draft was not written");
         const archived = archivedNotice.before(who.taskId);
-        const title = stringOf(input, "title")?.trim() ?? "";
-        if (title === "") throw new Error("a draft needs a title");
-        const asked = stringOf(input, "assignee")?.trim() ?? "";
-        const description = withSkills(described(input), input);
+        const { title, description, askedAssignee, askedProject } =
+          proposalText(input, "worker");
         const run = workingRun();
         const source = task();
         const turnState = orchestrationStateOf(source.id, run.id);
         const budget = checkChainDepthBudget(turnState.chainDepth);
-        const askedProject = stringOf(input, "project")?.trim() ?? "";
         const targetProject =
           askedProject === ""
             ? undefined
@@ -1381,24 +1282,27 @@ function runTools(
           crossProject ? "cross_project" : undefined,
           crossProject ? undefined : (source.machineId ?? undefined),
         );
-        runner.requireGoing(run, "the draft was not written");
-        if (targetProject !== undefined) {
-          const latest = deps.projects?.get(targetProject.id);
-          if (!latest || latest.kind !== "project" || latest.archived)
-            throw new Error("Project changed. Retry the task.");
-        }
+        const checkSource = () => {
+          runner.requireGoing(run, "the draft was not written");
+          if (targetProject !== undefined) {
+            const latest = deps.projects?.get(targetProject.id);
+            if (!latest || latest.kind !== "project" || latest.archived)
+              throw new Error("Project changed. Retry the task.");
+          }
+        };
+        checkSource();
         let assignee: { id: string; name: string } | undefined;
         if (selected) {
           const selectedAgent = deps.agents?.get(selected.id);
           if (selectedAgent !== undefined && selectedAgent.systemRole !== null)
             throw new Error("Choose an ordinary agent.");
           assignee = { id: selected.id, name: nameOf(selected.id) };
-        } else if (asked !== "") {
+        } else if (askedAssignee !== "") {
           if (deps.agents === undefined)
-            throw new Error(`no agent is "${asked}"`);
-          const resolvedId = resolveAssignee(asked, deps.agents);
+            throw new Error(`no agent is "${askedAssignee}"`);
+          const resolvedId = resolveAssignee(askedAssignee, deps.agents);
           if (resolvedId === undefined)
-            throw new Error(`no agent is "${asked}"`);
+            throw new Error(`no agent is "${askedAssignee}"`);
           const agent = deps.agents.get(resolvedId);
           if (agent === undefined || agent.systemRole !== null)
             throw new Error("Choose an ordinary agent.");
@@ -1411,39 +1315,20 @@ function runTools(
           assignee?.id ?? who.agentId,
           explicitProjectId,
         );
-        rejectWorkspaceArg(input);
-        const status = stringOf(input, "status") ?? "todo";
-        if (status !== "todo" && status !== "backlog")
-          throw new Error(`status is todo or backlog, not ${status}`);
-        const base = stringOf(input, "base")?.trim();
-        if (base !== undefined && base !== "") {
-          const mentioned = /^#?(\d+)$/.exec(base);
-          if (mentioned !== null) {
-            const baseTask = board.find(mentioned[1]!);
-            if (
-              baseTask !== undefined &&
-              baseTask.projectId !== effectiveProjectId
-            )
-              throw new Error(
-                `base #${baseTask.number} belongs to a different project; choose a branch or task in the target project`,
-              );
-          }
-        }
-        const review = bugReviewSpec(input.bug_review);
+        const start = proposalStart(input);
+        if (start.base)
+          baseTaskNumber(start.base, effectiveProjectId, (number) =>
+            board.find(number),
+          );
         const data: TaskDraftData = {
-          ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
-          ...(review ? { bugReview: review } : {}),
+          ...proposalExecution(input, selected),
           title,
           description,
-          status,
+          ...start,
           ...(assignee === undefined ? {} : { assignee: assignee.id }),
-          ...(selected?.modelOverride
-            ? { modelOverride: selected.modelOverride }
-            : {}),
           ...(explicitProjectId === undefined
             ? {}
             : { projectId: explicitProjectId }),
-          ...(base === undefined || base === "" ? {} : { base }),
           parentId: who.taskId,
           delegated: true,
         };
@@ -1454,14 +1339,7 @@ function runTools(
           data,
           allowDuplicate: input.allow_duplicate === true,
           chainDepth: budget.nextDepth,
-          beforeCreate: () => {
-            runner.requireGoing(run, "the draft was not written");
-            if (targetProject !== undefined) {
-              const latest = deps.projects?.get(targetProject.id);
-              if (!latest || latest.kind !== "project" || latest.archived)
-                throw new Error("Project changed. Retry the task.");
-            }
-          },
+          beforeCreate: checkSource,
         });
         const said =
           proposalSaid({

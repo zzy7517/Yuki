@@ -20,9 +20,9 @@ import {
   suggestion,
 } from "nsh/base";
 import { uiText } from "../../../i18n";
-import { EmptyState } from "../../empty-state";
+import { EmptyMenu } from "../../../ui/empty";
 import { SmoothScroll } from "../../smooth-scroll";
-import { Caption, Label } from "../../text";
+import { Caption, Label } from "../../../ui/text";
 import { colors, row } from "../../theme";
 import { control, opacity, shadow, space, weight } from "../../tokens";
 import { MentionChip } from "../chip";
@@ -438,12 +438,8 @@ function SuggestionList(props: {
           </Each>
         </SmoothScroll>
         <If when={!props.menu() && props.missed()}>
-          <EmptyState
-            size="menu"
-            status="empty"
-            loading={null}
-            error={null}
-            empty={{ title: missedText() }}
+          <EmptyMenu
+            title={missedText()}
             announce
             style={{ paddingHorizontal: space[12] }}
           />

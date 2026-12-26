@@ -3,7 +3,8 @@
  * chat sessions (`conversation-tools.ts`) and task Workers (`tools.ts`), so both name projects,
  * hosts and agents the same way and apply the same active-project checks.
  */
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool } from "@botiverse/oar/mcp";
+import { failure } from "./tool-input";
 import type { AgentRuntimeInfo } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { ProjectRecord } from "../projects";
@@ -268,15 +269,6 @@ export function listHostRuntimesTool(options: {
   hostRuntimes?: HostRuntimesReader | undefined;
   before?: (() => void) | undefined;
 }): HostTool {
-  const fail = (error: unknown): HostToolResult => ({
-    content: [
-      {
-        type: "text",
-        text: error instanceof Error ? error.message : String(error),
-      },
-    ],
-    isError: true,
-  });
   return {
     name: "list_host_runtimes",
     description:
@@ -327,7 +319,7 @@ export function listHostRuntimesTool(options: {
         const rows = await options.hostRuntimes(target.id);
         return formatHostRuntimes(target, rows);
       } catch (error) {
-        return fail(error);
+        return failure(error);
       }
     },
   };

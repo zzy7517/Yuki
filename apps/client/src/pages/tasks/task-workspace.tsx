@@ -1,19 +1,13 @@
 import type { JSX } from "nsh";
 import type { Layout } from "../../components";
-import { effect, signal, View } from "nsh";
+import { View } from "nsh";
 import { colors, fill, grow, row } from "../../components";
-import { border } from "../../components/tokens";
 import { pushed } from "../../components/motion";
-import { usePixelOffice } from "../../plugins/task-views";
 import { TaskDetail } from "./task-detail";
 import { Tasks } from "./tasks";
 
 /** The list beside an open task on a tablet. */
 export const taskPaneListWidth = 300;
-const minimumSplitWidth = 840;
-const minimumStackHeight = 700;
-const officeHeight = "38%";
-const officeWidth = "54%";
 
 export function TaskWorkspace(props: {
   layout: Layout;
@@ -35,19 +29,6 @@ export function TaskWorkspace(props: {
   // change at once.
   const phone = () => props.layout === "phone";
   const push = pushed();
-  // Only a selection inside the room keeps it on screen. Deep links, history
-  // and related tasks keep their normal workspace and navigation behaviour.
-  const office = usePixelOffice();
-  const roomTask = signal("");
-  const size = signal({ width: 0, height: 0 });
-  const sideBySide = () => size().width >= minimumSplitWidth;
-  const canShare = () => sideBySide() || size().height >= minimumStackHeight;
-  const inOffice = () => !!props.taskId && roomTask() === props.taskId;
-  const sharing = () => inOffice() && canShare();
-  const stacked = () => sharing() && !sideBySide();
-  effect(() => {
-    if (!props.taskId || !office.available()) roomTask.set("");
-  });
   /** The task going back off the list, drawn while it goes. */
   let leaving = "";
   /** Runs a change of the open task, then moves it as it changed: done in the same turn, so no
@@ -69,60 +50,42 @@ export function TaskWorkspace(props: {
   const open = moving((id: string) => props.onOpen(id));
   const related = moving((id: string) => props.onRelatedTask(id));
   const close = moving(() => props.onClose());
-  function openInOffice(id: string) {
-    if (!canShare()) return open(id);
-    roomTask.set(id);
-    props.onOpen(id);
-  }
   const listHidden = () => !!props.taskId && !push.under();
   const detail = (id: string) => (
     <TaskDetail
       id={id}
       unread={props.unread}
-      layout={sharing() ? (stacked() ? "phone" : "tablet") : props.layout}
-      onClose={() => (inOffice() ? props.onClose() : close())}
+      layout={props.layout}
+      onClose={close}
       onTask={related}
     />
   );
   return (
     <View
-      onLayout={({ bounds }) => size.set(bounds.size)}
       style={{
         ...grow,
         ...row,
-        flexDirection: stacked() ? "column" : "row",
         alignItems: "stretch",
         backgroundColor: c().canvas,
       }}
     >
       <View
         style={
-          sharing()
+          props.taskId && props.layout === "tablet"
             ? {
+                width: taskPaneListWidth,
                 flexShrink: 0,
+                borderRightWidth: 1,
                 borderColor: c().border,
-                ...(stacked()
-                  ? { height: officeHeight, borderBottomWidth: border.hair }
-                  : { width: officeWidth, borderRightWidth: border.hair }),
               }
-            : props.taskId && props.layout === "tablet"
-              ? {
-                  width: taskPaneListWidth,
-                  flexShrink: 0,
-                  borderRightWidth: 1,
-                  borderColor: c().border,
-                }
-              : { ...grow, display: listHidden() ? "none" : "flex" }
+            : { ...grow, display: listHidden() ? "none" : "flex" }
         }
       >
         <Tasks
           hidden={props.hidden}
           layout={props.layout}
           projectId={props.projectId}
-          condensed={!sharing() && !!props.taskId && props.layout === "tablet"}
-          officeLayout={sharing() ? (stacked() ? "stack" : "side") : undefined}
-          onOfficeOpen={openInOffice}
-          onExpand={() => roomTask.set("")}
+          condensed={!!props.taskId && props.layout === "tablet"}
           selected={props.taskId}
           unread={() => <If when={!props.taskId}>{props.unread?.()}</If>}
           onOpen={open}
@@ -132,7 +95,7 @@ export function TaskWorkspace(props: {
       </View>
       <If when={props.taskId || (phone() && push.leaving())}>
         <If
-          when={phone() && !inOffice()}
+          when={phone()}
           else={<Each of={[props.taskId]}>{(id) => detail(id())}</Each>}
         >
           <View

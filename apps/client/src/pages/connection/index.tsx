@@ -2,12 +2,16 @@ import type { Layout } from "../../components";
 import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
 import { parsePairingOffer } from "@yuki/relay-contract";
-import { cleanup, effect, signal, View } from "nsh";
+import { cleanup, effect, signal, type Signal, View } from "nsh";
 import { colors, grow } from "../../components";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
 import { useHost } from "../../services/host";
-import { createRelayProfileFromOffer } from "../../services/relay-transport";
+import {
+  createRelayProfileFromOffer,
+  ExpiredPairingError,
+  selectDialCredential,
+} from "../../services/relay-transport";
 import { ConnectionDialog, LostPhoneConnection } from "./connection-errors";
 import { diagnose } from "./diagnostics";
 import type { LocalHostFailure, ConnectionMode } from "./mode";
@@ -26,6 +30,98 @@ const failureText = {
   lost: ["connectLostTitle", "connectAgentsContinue"],
 } as const;
 
+function createPairingInput(begin: (address: HostAddress) => void): {
+  pairingLink: Signal<string>;
+  pasteOpen: Signal<boolean>;
+  scanned: Signal<boolean>;
+  scanFailure: Signal<"unavailable" | "invalid" | undefined>;
+  formError: Signal<string>;
+  preparing: Signal<boolean>;
+  code: (text: string) => void;
+  pair: (text: string, fromScanner: boolean) => Promise<void>;
+  editPairingLink: (value: string) => void;
+} {
+  const pairingLink = signal("");
+  const pasteOpen = signal(false);
+  const scanned = signal(false);
+  const scanFailure = signal<"unavailable" | "invalid">();
+  const formError = signal("");
+  const preparing = signal(false);
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
+
+  function code(text: string): void {
+    scanned.set(false);
+    void pair(text, true);
+  }
+
+  async function pair(text: string, fromScanner: boolean): Promise<void> {
+    if (preparing()) {
+      return;
+    }
+    const invalid = (): void => {
+      if (fromScanner) {
+        scanFailure.set("invalid");
+      } else {
+        formError.set(uiText("connectInvalidCode"));
+      }
+    };
+    const offer = parsePairingOffer(text);
+    if (!offer) {
+      invalid();
+      return;
+    }
+    formError.set("");
+    scanFailure.set(undefined);
+    preparing.set(true);
+    try {
+      const profiled = await createRelayProfileFromOffer(offer);
+      if (!disposed) {
+        pairingLink.set("");
+        pasteOpen.set(false);
+        begin(profiled);
+      }
+    } catch (error) {
+      if (disposed) {
+        return;
+      }
+      if (error instanceof ExpiredPairingError) {
+        formError.set(uiText("connectPairingExpired"));
+      } else {
+        invalid();
+      }
+    } finally {
+      if (!disposed) {
+        preparing.set(false);
+      }
+    }
+  }
+
+  function editPairingLink(value: string): void {
+    pairingLink.set(value);
+    if (formError() !== "") {
+      formError.set("");
+    }
+    if (scanFailure() !== undefined) {
+      scanFailure.set(undefined);
+    }
+  }
+
+  return {
+    pairingLink,
+    pasteOpen,
+    scanned,
+    scanFailure,
+    formError,
+    preparing,
+    code,
+    pair,
+    editPairingLink,
+  };
+}
+
 export function Connection(props: {
   layout: Layout;
   resuming: boolean;
@@ -39,22 +135,29 @@ export function Connection(props: {
   const host = useHost();
   const localOnlyDesktop = () => props.mode === "desktop-local";
   const mobilePair = () => props.mode === "mobile-pair";
-  const pairingLink = signal("");
-  const pasteOpen = signal(false);
-  const scanned = signal(false);
-  const scanFailure = signal<"unavailable" | "invalid" | undefined>(undefined);
-  const error = signal("");
+  const {
+    pairingLink,
+    pasteOpen,
+    scanned,
+    scanFailure,
+    formError,
+    preparing,
+    code,
+    pair,
+    editPairingLink,
+  } = createPairingInput(begin);
+  const lost = host.paused() && host.hasConnected();
   const problem = signal<ConnectionFailure | undefined>(
-    host.paused() ? "lost" : undefined,
+    lost ? "lost" : undefined,
   );
   const attempt = signal<HostAddress | undefined>(
-    host.paused() ? (host.address() ?? undefined) : undefined,
+    lost ? (host.address() ?? undefined) : undefined,
   );
   const phone = () => props.layout === "phone" && !localOnlyDesktop();
   const activeProblem = () =>
     problem() ?? (localOnlyDesktop() ? props.localFailure?.kind : undefined);
   const activeError = () =>
-    error() ||
+    formError() ||
     (localOnlyDesktop() ? props.localFailure?.detail : props.offerError) ||
     "";
   const remoteFailure = () =>
@@ -69,7 +172,8 @@ export function Connection(props: {
     scanFailure() === "invalid"
       ? uiText("connectInvalidCode")
       : uiText("connectScannerUnavailableLink");
-  const connecting = () => !!host.address() && host.failures() === 0;
+  const connecting = (): boolean =>
+    preparing() || (host.address() !== null && host.failures() === 0);
   const busy = () => connecting() || props.resuming;
   const message = () => {
     const next = activeProblem();
@@ -83,16 +187,29 @@ export function Connection(props: {
   };
   let generation = 0;
   let diagnosedFor: HostAddress | undefined;
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+    generation++;
+  });
 
   effect(() => {
     const next = host.address();
-    if (
-      host.failures() < 1 ||
-      !next ||
-      host.hasConnected() ||
-      diagnosedFor === next
-    )
+    if (host.failures() < 1 || !next || host.hasConnected()) {
       return;
+    }
+    // A pending token can still finish an interrupted pairing after the invite expired.
+    if (next.relay && selectDialCredential(next.relay) === null) {
+      generation++;
+      host.start(null);
+      attempt.set(undefined);
+      problem.set(undefined);
+      formError.set(uiText("connectPairingExpired"));
+      return;
+    }
+    if (diagnosedFor === next) {
+      return;
+    }
     diagnosedFor = next;
     const revision = ++generation;
     void diagnose(next).then((reason) => {
@@ -121,7 +238,16 @@ export function Connection(props: {
           const ready = address.relay
             ? reason === "lost"
             : reason !== "address";
-          if (ready && problem() === "lost") begin(address);
+          if (
+            ready &&
+            !disposed &&
+            problem() === "lost" &&
+            attempt() === address &&
+            host.address() === address &&
+            host.paused()
+          ) {
+            begin(address);
+          }
         })
         .finally(() => {
           waiting = false;
@@ -133,7 +259,7 @@ export function Connection(props: {
   function begin(address: HostAddress) {
     generation++;
     diagnosedFor = undefined;
-    error.set("");
+    formError.set("");
     scanFailure.set(undefined);
     problem.set(undefined);
     attempt.set(address);
@@ -142,42 +268,7 @@ export function Connection(props: {
 
   function submitPairingLink() {
     if (busy() || !pairingLink().trim()) return;
-    const offer = parsePairingOffer(pairingLink());
-    if (!offer) {
-      error.set(uiText("connectInvalidCode"));
-      return;
-    }
-    error.set("");
-    scanFailure.set(undefined);
-    void createRelayProfileFromOffer(offer)
-      .then((profiled) => {
-        pairingLink.set("");
-        pasteOpen.set(false);
-        begin(profiled);
-      })
-      .catch(() => error.set(uiText("connectInvalidCode")));
-  }
-
-  function code(text: string) {
-    scanned.set(false);
-    const offer = parsePairingOffer(text);
-    if (!offer) {
-      scanFailure.set("invalid");
-      return;
-    }
-    void createRelayProfileFromOffer(offer)
-      .then((profiled) => {
-        pairingLink.set("");
-        pasteOpen.set(false);
-        begin(profiled);
-      })
-      .catch(() => scanFailure.set("invalid"));
-  }
-
-  function editPairingLink(value: string) {
-    pairingLink.set(value);
-    if (error()) error.set("");
-    if (scanFailure()) scanFailure.set(undefined);
+    void pair(pairingLink(), false);
   }
 
   function retryConnection() {
@@ -185,7 +276,7 @@ export function Connection(props: {
       generation++;
       diagnosedFor = undefined;
       problem.set(undefined);
-      error.set("");
+      formError.set("");
       props.onRetryLocal();
       return;
     }
@@ -198,7 +289,7 @@ export function Connection(props: {
     diagnosedFor = undefined;
     host.start(null);
     problem.set(undefined);
-    error.set("");
+    formError.set("");
     attempt.set(undefined);
     pairingLink.set("");
     pasteOpen.set(false);
@@ -311,7 +402,7 @@ export function Connection(props: {
   );
 
   function scan() {
-    error.set("");
+    formError.set("");
     scanFailure.set(undefined);
     scanned.set(true);
   }

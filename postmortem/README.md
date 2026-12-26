@@ -84,4 +84,8 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                        | `8e7a8b0e`    |
 | 031  | 2026-12-26 | [手动模拟的 MCP 连接被测试进程抢占](031-duplicate-test-mcp-shim.md)                                           | #393          |
 | 032  | 2026-12-26 | [MCP 桥接测试清理目录时模拟 CLI 仍在退出](032-mcp-fixture-teardown.md)                                        | #393          |
-| 033  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](033-inbox-archived-chat-redirect.md)                   | #457          |
+| 033  | 2026-12-26 | [远端错误缺少字段时，主机仍按会话丢失处理](033-malformed-runtime-errors.md)                                   | `e66f0444`    |
+| 034  | 2026-12-26 | [迟到的推送让 Leader 右栏重新显示过期报价](034-delayed-market-tick.md)                                        | #395          |
+| 035  | 2026-12-26 | [任务中断测试在运行时收到任务说明前就检查输入次数](035-task-brief-test-race.md)                               | #397          |
+| 036  | 2026-12-26 | [手机重连时，旧连接的关闭通知可能清掉待确认凭据](036-stale-relay-credential.md)                               | #397          |
+| 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                   | #457          |

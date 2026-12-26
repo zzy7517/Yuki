@@ -335,16 +335,48 @@ export class HostPluginManager {
             );
             return () => undefined;
           }
+          let active = true;
+          const subscriptions = new Set<() => void>();
           const off = wire.handle(
             target,
             action,
-            async (call) => ({
-              result: await handler(new Args(call)),
+            async (call, { socketId, reply }) => ({
+              result: await handler(
+                new Args(call),
+                socketId === undefined
+                  ? undefined
+                  : {
+                      id: socketId,
+                      emit(name, data) {
+                        if (active)
+                          reply({ type: "event", target, name, data });
+                      },
+                      onDrop(listener) {
+                        if (!active) return () => undefined;
+                        const detach = wire.onSocketDrop((id) => {
+                          if (id !== socketId) return;
+                          release();
+                          listener();
+                        });
+                        function release() {
+                          if (subscriptions.delete(release)) detach();
+                        }
+                        subscriptions.add(release);
+                        return release;
+                      },
+                    },
+              ),
             }),
             meta,
           );
-          disposers.push(off);
-          return off;
+          const dispose = () => {
+            if (!active) return;
+            active = false;
+            off();
+            for (const release of subscriptions) release();
+          };
+          disposers.push(dispose);
+          return dispose;
         },
         registerAction: (registration: PluginActionRegistration) => {
           requireCapability("ui:actions");

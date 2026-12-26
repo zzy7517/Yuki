@@ -44,50 +44,44 @@ import {
   sealSession,
   type SessionKernel,
 } from "@botiverse/oar/kernel";
-import {
-  ModelConfirmationError,
-  ResumeCwdError,
-  RuntimeFailureError,
-  SessionNotFoundError,
-  SessionUnavailableError,
-  UnsupportedOptionError,
-  type AuthStatus,
-  type AuthStatusOptions,
-  type AvailableInstallation,
-  type CompactionOutcome,
-  type CommandEntry,
-  type ControlOutcome,
-  type ControlResult,
-  type ContextBreakdown,
-  type Cursor,
-  type GoalSetOptions,
-  type InventoryReader,
-  type InventoryResult,
-  type SkillEntry,
-  type ToolEntry,
-  type McpServerEntry,
-  type InstallationProbeOptions,
-  type InstallationSnapshot,
-  type InventoryOptions,
-  type InputOptions,
-  type ListModelsOptions,
-  type ListModelsResult,
-  type McpServer,
-  type McpToolsListChanged,
-  type ManualCompaction,
-  type ModelLister,
-  type PlacementRequest,
-  type PromptOptions,
-  type RawEvent,
-  type RawEventObserver,
-  type ResumedSessionOptions,
-  type Runtime,
-  type RuntimeBrand,
-  type RuntimePlatform,
-  type Session,
-  type SessionCapabilityDeclaration,
-  type SessionOptions,
-  type SessionResources,
+import type {
+  AuthStatus,
+  AuthStatusOptions,
+  AvailableInstallation,
+  CompactionOutcome,
+  CommandEntry,
+  ControlOutcome,
+  ControlResult,
+  ContextBreakdown,
+  Cursor,
+  GoalSetOptions,
+  InventoryReader,
+  InventoryResult,
+  SkillEntry,
+  ToolEntry,
+  McpServerEntry,
+  InstallationProbeOptions,
+  InstallationSnapshot,
+  InventoryOptions,
+  InputOptions,
+  ListModelsOptions,
+  ListModelsResult,
+  McpServer,
+  McpToolsListChanged,
+  ManualCompaction,
+  ModelLister,
+  PlacementRequest,
+  PromptOptions,
+  RawEvent,
+  RawEventObserver,
+  ResumedSessionOptions,
+  Runtime,
+  RuntimeBrand,
+  RuntimePlatform,
+  Session,
+  SessionCapabilityDeclaration,
+  SessionOptions,
+  SessionResources,
 } from "@botiverse/oar";
 import type {
   AgentRuntimeInfo,
@@ -110,6 +104,7 @@ import {
   type SessionAlreadyExistsData,
   type Started,
 } from "@yuki/remote-protocol";
+import { rebuildRemoteError } from "@yuki/remote-protocol/runtime-errors";
 import {
   filterLeaderMcpServers,
   isLeaderLaunch,
@@ -179,55 +174,6 @@ export function offline(machineId: string): Refusal {
     "That SSH host is not linked right now, so nothing can be asked of it: connect it, and try again.",
     { machineId },
   );
-}
-
-/** What oar threw on the machine, rebuilt here as the class it was: the words are oar's own, and the data carries what the class knows. */
-function rebuildRemoteError(error: RemoteRefusal): Error {
-  const data = (error.data ?? {}) as Record<string, unknown>;
-  switch (data.kind) {
-    case "unsupported_option": {
-      if (data.resumeCwd !== undefined) {
-        const details = data.resumeCwd as ConstructorParameters<
-          typeof ResumeCwdError
-        >[1];
-        return new ResumeCwdError(error.message, details);
-      }
-      return new UnsupportedOptionError(data.option as never, error.message);
-    }
-    case "session_not_found":
-      return new SessionNotFoundError(String(data.sessionId), error.message, {
-        method: "oar/open",
-        native: {},
-      });
-    case "session_unavailable":
-      return new SessionUnavailableError(
-        String(data.sessionId),
-        error.message,
-        {
-          reason: data.reason as "archived" | "in_use",
-          method: "oar/open",
-          native: {},
-        },
-      );
-    case "runtime_failure": {
-      const status = data.status;
-      return new RuntimeFailureError(
-        data.failure as never,
-        error.message,
-        typeof status === "number" ? { status } : {},
-      );
-    }
-    case "model_confirmation":
-      return new ModelConfirmationError(error.message, {
-        requested: String(data.requested),
-        reported: (data.reported as string | null) ?? null,
-      });
-    default: {
-      const rebuilt = new Error(error.message);
-      rebuilt.name = String(data.name ?? "Error");
-      return rebuilt;
-    }
-  }
 }
 
 /** One session's stream as the host holds it: the machine's records, in a kernel of the host's own. */
@@ -1164,7 +1110,7 @@ export class RemoteRuntimes {
         error instanceof RemoteRefusal &&
         error.remoteCode === ErrorCode.runtime_error
       )
-        throw rebuildRemoteError(error);
+        throw rebuildRemoteError(error.message, error.data);
       throw error;
     }
   }

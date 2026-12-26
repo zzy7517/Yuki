@@ -13,6 +13,8 @@
 
 [写入草稿或直接创建任务](../../apps/host/src/tasks/proposals.ts)时，三种派单方式都按执行者所在机器选择 Git 工作目录。同一项目、同一父任务下有标题相同的未完成任务时拒绝重复派单，除非明确传入 `allow_duplicate`。直接创建时，等待工作目录检查结束后会再查重。见[跨机 Git 测试](../../apps/host/test/git-projects.test.ts)和[具名智能体测试](../../apps/host/test/leader-roles.test.ts)。
 
+[任务板和草稿](../../apps/host/src/tasks/creation.ts)共用标题、起点和确认时的字段转换规则。[初始状态](../../apps/host/src/tasks/status.ts)缺省为 `todo`，也接受 `backlog`。任务图校验保留内部错误，主机操作保留拒绝码，工具将错误作为 `isError` 文本返回。见[创建规则测试](../../apps/host/test/task-invariants.test.ts)与[工具测试](../../apps/host/test/conversation-tools.test.ts)。
+
 ### 按难度派单
 
 [任务设置](../../apps/client/src/pages/settings/tasks.tsx)复用[设置页 Host 切换器](../../apps/client/src/pages/settings/host-picker.tsx)与[执行者选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)，在所选 Host 维度下统一管理[按难度派单](../../apps/client/src/pages/settings/dispatch-tiers.tsx)与下方「Bug 评审 · 默认评审者」。写入 `tasks.setSettings` 时按 `machineId` 合并持久化 [`tasks.dispatchTiersByHost`](../../apps/host/src/tasks/archiver.ts) 与 `tasks.defaultBugReviewerByHost`，并透明兼容升级前的旧全局 `tasks.dispatchTiers` / `tasks.defaultBugReviewer`（对尚未单独配置过该 Host 的机器自动回退读取旧配置，显式保存该 Host 后互不串味）；旧主机未提供新字段时客户端自动回退兼容路径。按[契约](../../packages/client-contracts/src/dispatch-tiers.ts) 从易到难依次是 `simple`、`normal`、`complex`、`ultra`，每档候选同时支持**该机具名智能体**（`{ agentId }`）与**该机已安装裸运行时**（`{ runtime, model?, thinkingLevel? }`），模型和思考档留空时使用运行方式默认值。另支持全局可选的统一**派单提示词**（`tasks.dispatchPrompt`，上限 2000 字），留空沿用内置 4 档说明，填写后直接写入 `draft_task` / `create_subtask` 的 `tier` 参数描述与 MCP `instructions`。
@@ -184,9 +186,17 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [BoardTaskView.completedAt](../../packages/client-contracts/src/tasks.ts) 仅在当前状态为 `done` 且有状态记录时提供。[SELECT_TASK](../../apps/host/src/tasks/store.ts) 按写入顺序取最近一条状态记录的时间，[viewOf](../../apps/host/src/tasks/board.ts) 随原列表下发。按客户端本地自然日计数，归档保留，评论不改写，重开移出，再完成按新时间计一次。旧主机缺失时间时不从更新时间推断。仅有时间未知的完成记录时显示未知，有当日记录时只计可证实的数量。
 
-[pixels](../../apps/client/src/plugins/pixel-office.tsx)按同一份检索结果分组显示未归档的活跃任务，完整结果保留在列表和编号栏里。执行方式由 [taskExecutorRuntime](../../apps/client/src/pages/tasks/facts.ts) 从执行者记录或直接绑定的运行时 ID 取得。未分派或找不到对应图标时用通用终端图标占位。[TaskWorkspace](../../apps/client/src/pages/tasks/task-workspace.tsx) 只在从房间选择活跃任务且空间足够时并排或上下展示房间和 [TaskDetail](../../apps/client/src/pages/tasks/task-detail.tsx)，同时只打开一条执行会话。任务 ID 决定选中项，执行会话 ID 决定消息和草稿。切换筛选或任务状态变化不会自动改选其他会话。停用[任务视图插件](client-capabilities.md#任务视图插件)时收起房间，保留当前任务详情和草稿，返回标准总览时沿用原有的检索条件。已完成、取消、归档和其他入口仍按原路由进入任务。主机协议和状态判定不变。
+## 任务统计
 
-验证见[主机看板](../../apps/host/test/tasks.test.ts)、[检索和日期边界](../../apps/client/test/task-overview-model.test.ts)、[总览交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
+[总览](../../apps/client/src/pages/tasks/workspace-overview.tsx)的「统计」复用任务列表。项目、执行者和父任务限定顶部读数的范围，搜索和状态筛选只改变下方时间轴、验收卡和执行者排行。点「待我验收」或「晚点再看」即按对应状态筛选，再点恢复全部状态。
+
+[SELECT_TASK](../../apps/host/src/tasks/store.ts) 按创建时间和写入顺序取最近一轮执行者运行，排除独立的审查运行。`runStartedAt` 在排队时可能是入队时间，只有真正启动过才下发 `runFinishedAt`。[客户端任务列表](../../apps/host/src/tasks/task-wire.ts)请求计时投影时，[看板](../../apps/host/src/tasks/board.ts)调用 `TaskStore.waitPeriods` 一次批量读取选中任务的状态记录。按写入顺序从进入 `in_review` 或 `later` 算到离开该状态，当前段保留开放的结束时间。评论、编辑、后台运行和归档不改变分段。从完成或取消状态重开后重新累计。区间随 [BoardTaskView.waitPeriods](../../packages/client-contracts/src/tasks.ts) 下发，无需新增操作或数据库迁移。
+
+[计时模型](../../apps/client/src/pages/tasks/timing-model.ts)只汇总未归档任务，跳过仅汇总子任务进度的父任务。每项交付最多贡献一次最近已完成的执行时长。每项任务先加总所有待验收段，再按当前待验收、已完成两组分别求平均。「晚点再看」显示当前数量，累计时长包括已恢复任务的搁置记录。例如先等 52 分钟，晚点再看 16 小时，再等 8 分钟，验收等待合计 60 分钟，搁置合计 16 小时。缺失、逆序、重叠或超出有效范围的区间不参与相应统计。旧主机没有计时字段时保留任务和已知数量。
+
+[时间轴](../../apps/client/src/pages/tasks/workspace-timing.tsx)按待我处理、运行中、等待中、晚点再看、历史排列，组内保留总览顺序。晚点再看默认收起，搜索或按状态筛选时自动展开。后台运行中的搁置任务只在该组出现一次。验收卡优先显示累计等待最久的可操作交付，点其他交付行切换。执行者按各自待验收任务的平均等待降序排列。交付操作复用[待我处理](../task-reports.md#全局-leader-右栏的待我处理)的事件与[能力检查](client-capabilities.md#任务统计与验收)。
+
+验证见[主机看板](../../apps/host/test/tasks.test.ts)、[执行轮次](../../apps/host/test/task-runs.test.ts)、[计时和日期边界](../../apps/client/test/task-overview-model.test.ts)与[总览交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 ## Priority 与 Next Action 解耦及可选 Triage 插件
 

@@ -6,6 +6,8 @@ import {
 import { projectsOf } from "../../services/bindings";
 import {
   classifyLeaderTask,
+  describeLeaderTaskState,
+  linearKindOf,
   type ClassifiedLeaderTask,
   type LeaderTaskQuestionIndex,
 } from "../chat/leader-tasks-model";
@@ -13,6 +15,21 @@ import {
 export const stages = ["attention", "running", "queued", "today"] as const;
 export type Stage = (typeof stages)[number];
 export type OverviewFilter = "all" | Stage | BoardTaskStatus;
+
+/** Both overview views distinguish a decision from a failed run. */
+export function describeOverviewTask(
+  entry: ClassifiedLeaderTask,
+  lookup: Parameters<typeof describeLeaderTaskState>[1],
+) {
+  const state = describeLeaderTaskState(entry, lookup);
+  const decision = entry.kind === "blocked_decision";
+  return {
+    ...state,
+    iconKind: decision ? "question" : linearKindOf(entry.kind),
+    iconTone:
+      entry.kind === "done" ? "green" : decision ? "warning" : state.iconTone,
+  } as const;
+}
 
 export function projectNames(
   task: BoardTaskView,
@@ -124,5 +141,5 @@ export function overviewOf(
     }
     return rows;
   }
-  return { counts, hours, missingTime, results };
+  return { board, counts, hours, missingTime, results };
 }

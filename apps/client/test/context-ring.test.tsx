@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { crossfade } from "../src/components/context-ring";
+import { crossfade } from "../src/ui/progress-ring";
 
 // The context ring's change of reading (pure): which two arcs a change draws, and which way the
 // longer one fades. The ring itself is one image drawn from the reading, so an arc is not a style

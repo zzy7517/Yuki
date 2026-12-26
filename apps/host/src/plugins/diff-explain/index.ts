@@ -6,6 +6,12 @@ import type {
   PluginActionResult,
 } from "@yuki/client-contracts";
 import { Refusal } from "../../wire";
+import {
+  diffAction,
+  diffReportQuery,
+  diffTarget,
+  type DiffTarget,
+} from "../diff-reports";
 import type { HostPlugin, HostPluginContext } from "../types";
 import {
   buildDiffExplainPrompt,
@@ -55,41 +61,18 @@ export class DiffExplainPlugin implements HostPlugin {
       if (this.#ctx === ctx) this.#ctx = undefined;
     });
 
-    ctx.registerWireOp(
-      "diffExplain",
-      "get",
-      (args) => {
-        const taskId = args.string("taskId");
-        const directoryId = args.optionalString("directoryId");
-        const baseRef = args.optionalString("baseRef");
-        const headSha = args.optionalString("headSha");
-        const report =
-          directoryId && baseRef && headSha
-            ? store.findReport(taskId, directoryId, baseRef, headSha)
-            : store.latestReport(taskId, directoryId);
-        return { report };
-      },
-      { unordered: true },
-    );
-
+    ctx.registerWireOp("diffExplain", "get", diffReportQuery(store), {
+      unordered: true,
+    });
     ctx.registerWireOp(
       "diffExplain",
       "run",
-      async (args) => {
-        const report = await this.explainDiff({
-          taskId: args.string("taskId"),
-          ...(args.optionalString("directoryId") === undefined
-            ? {}
-            : { directoryId: args.optionalString("directoryId")! }),
-          ...(args.optionalString("committed") === undefined
-            ? {}
-            : { committed: args.optionalString("committed")! }),
-          ...(args.optionalBoolean("force") === undefined
-            ? {}
-            : { force: args.optionalBoolean("force")! }),
-        });
-        return { report };
-      },
+      async (args) => ({
+        report: await this.explainDiff({
+          ...diffTarget(args),
+          force: args.optionalBoolean("force"),
+        }),
+      }),
       { unordered: true },
     );
 
@@ -118,17 +101,17 @@ export class DiffExplainPlugin implements HostPlugin {
       "diffExplain",
       "explainSelection",
       async (args) => {
-        const result = await this.explainSelection({
-          ...(args.optionalString("taskId") === undefined
-            ? {}
-            : { taskId: args.optionalString("taskId")! }),
-          path: args.string("path"),
-          snippet: args.string("snippet"),
-          ...(args.optionalString("lineRange") === undefined
-            ? {}
-            : { lineRange: args.optionalString("lineRange")! }),
+        const taskId = args.optionalString("taskId");
+        const path = args.string("path");
+        const snippet = args.string("snippet");
+        const lineRange = args.optionalString("lineRange");
+        const explanation = await this.explainSelection({
+          path,
+          snippet,
+          ...(taskId === undefined ? {} : { taskId }),
+          ...(lineRange === undefined ? {} : { lineRange }),
         });
-        return { explanation: result };
+        return { explanation };
       },
       { unordered: true },
     );
@@ -180,31 +163,8 @@ export class DiffExplainPlugin implements HostPlugin {
       };
     }
 
-    const taskId = ctx.readWorkspace().resolveTaskId({
-      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
-      ...(context.conversationId === undefined
-        ? {}
-        : { conversationId: context.conversationId }),
-    });
-    if (!taskId) {
-      throw new Refusal(
-        "task_required",
-        "Open a task or task workspace before running /explain.",
-      );
-    }
-    const rawArgs = context.args?.trim() ?? "";
-    const force =
-      context.force === true || /(?:^|\s)--force(?:\s|$)/u.test(rawArgs);
-    const report = await this.explainDiff({
-      taskId,
-      ...(context.directoryId === undefined
-        ? {}
-        : { directoryId: context.directoryId }),
-      ...(context.committed === undefined
-        ? {}
-        : { committed: context.committed }),
-      force,
-    });
+    const { target } = diffAction(ctx.readWorkspace(), context, "/explain");
+    const report = await this.explainDiff(target);
     return {
       ok: true,
       kind: "diff_groups",
@@ -215,26 +175,18 @@ export class DiffExplainPlugin implements HostPlugin {
     };
   }
 
-  async explainDiff(input: {
-    taskId: string;
-    directoryId?: string;
-    committed?: string;
-    force?: boolean;
-  }): Promise<DiffExplainReport> {
+  async explainDiff({
+    force,
+    ...target
+  }: DiffTarget & { force?: boolean | undefined }): Promise<DiffExplainReport> {
     const ctx = this.#ctx;
     const store = this.#store;
     if (!ctx || !store) {
       throw new Refusal("plugin_disabled", "Diff Explain plugin is disabled.");
     }
-    const snapshot = await ctx.readWorkspace().readSnapshot({
-      taskId: input.taskId,
-      ...(input.directoryId === undefined
-        ? {}
-        : { directoryId: input.directoryId }),
-      ...(input.committed === undefined ? {} : { committed: input.committed }),
-    });
+    const snapshot = await ctx.readWorkspace().readSnapshot(target);
 
-    if (!input.force) {
+    if (!force) {
       const cached = store.findReport(
         snapshot.taskId,
         snapshot.directoryId,

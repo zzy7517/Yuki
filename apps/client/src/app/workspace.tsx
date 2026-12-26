@@ -1,5 +1,6 @@
 import type {
   AgentView,
+  ConversationInfo,
   ConversationResults,
   ConversationSummary,
   GlobalLeaderView,
@@ -818,11 +819,7 @@ export function Workspace(props: {
   follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
-  follow(() =>
-    host.can("plugins.invokeAction") || features.plugins()
-      ? "plugins"
-      : undefined,
-  );
+  follow(() => (host.can("plugins.invokeAction") ? "plugins" : undefined));
   follow(() => (features.artifacts() ? "artifacts" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
   if (platform.os === "web")
@@ -1030,6 +1027,8 @@ export function Workspace(props: {
       : activeId();
   const conversationVisible = () =>
     Boolean(shownChat()) && (!phone() || mobileOpen() || chatPush.leaving());
+  let trackedChat = "";
+  let activeWasListed = false;
   effect(() => {
     if (
       !checkedSetup &&
@@ -1095,21 +1094,33 @@ export function Workspace(props: {
       }
     }
     const active = conversation();
+    if (active !== trackedChat) {
+      trackedChat = active;
+      activeWasListed = false;
+    }
+    const inList = Boolean(active) && all.some((item) => item.id === active);
+    if (inList) activeWasListed = true;
+    const disappearedFromList =
+      activeWasListed &&
+      host.section<ConversationInfo>(`conversations.${active}`, "info")
+        ?.archived !== true;
     // Archived chats are not in `conversations.list` until `archivedConversations` is subscribed,
-    // yet their individual `conversations.<id>` target still loads on the host. Only clear a
-    // conversation once the host actually reports its target missing, and never hijack an active
-    // chat view to an unrelated chat (`ConversationTimeline` renders the missing-chat notice).
+    // yet their individual `conversations.<id>` target still loads on the host. Fall back only
+    // when a previously listed live chat vanishes without being archived (e.g. machine removal),
+    // or when a background chat is confirmed missing while not viewing it.
     if (
       active &&
       host.hasTarget("conversations") &&
-      !all.some((item) => item.id === active) &&
+      !inList &&
       !isKnownConversationDraft(from, active) &&
-      host.missing(`conversations.${active}`) &&
-      (Boolean(settings()) || page() !== "chat")
+      (disappearedFromList ||
+        (host.missing(`conversations.${active}`) &&
+          (Boolean(settings()) || page() !== "chat")))
     ) {
       const next = phone() ? undefined : defaultChat(all, active);
       conversation.set(next?.id ?? "");
       if (phone()) showConversation(false);
+      if (!settings() && page() === "chat") link("chat", next?.id || undefined);
     }
     if (conversation() || projectChat()) return;
     if (hasGlobalHome()) {
@@ -1193,6 +1204,7 @@ export function Workspace(props: {
         {(id) => (
           <Conversation
             id={id()}
+            covered={!viewingChat()}
             focusComposer={
               props.layout === "desktop" &&
               selectedChat === id() &&

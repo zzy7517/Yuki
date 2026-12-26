@@ -12,7 +12,7 @@ import { uiText } from "../../../i18n";
 import { AttachmentFiles } from "../../../services/attachment-files";
 import { Host } from "../../../services/host";
 import { isPicture, useAttachmentPictures } from "../../../services/pictures";
-import { hint } from "../../../ui/button";
+import { hint } from "../../../ui/tooltip";
 import { Lightbox, picturePreview } from "../../picture-viewer";
 import { colors } from "../../theme";
 import { showToast } from "../../toast";

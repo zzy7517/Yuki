@@ -1,6 +1,6 @@
 import type { McpServerView } from "@yuki/client-contracts";
 import type { JSX, TextStyle } from "nsh";
-import { openUrl, signal, View, windowSize } from "nsh";
+import { computed, openUrl, signal, View, windowSize } from "nsh";
 import { SmoothScroll } from "../../../components/smooth-scroll";
 import { useLibraryEffects } from "../library/controller";
 import { colors, Fonts, monoFontFamily, row } from "../../../components/theme";
@@ -24,65 +24,36 @@ import type { ChipAgent } from "../library/agent-chips";
 import { AgentChips } from "../library/agent-chips";
 import { SignInBox } from "./sign-in";
 import {
-  addOf,
   type Draft,
   draftOf,
-  draftOfLaunch,
   emptyDraft,
-  jsonOf,
-  keeping,
-  launchOf,
   nameOk,
   problemOf,
   readServers,
   suggestName,
   type KeyValue,
-  type Launch,
   line,
 } from "./model";
+import {
+  editorJson,
+  formFromLaunch,
+  missingValue,
+  type ServerEditProblem,
+  serverWrites,
+} from "./server-edit";
 
-/** Whether nothing was written of a draft yet. */
-const untouched = (draft: Draft): boolean =>
-  draft.name === "" &&
-  draft.command === "" &&
-  draft.url === "" &&
-  draft.args === "" &&
-  [...draft.env, ...draft.headers].every(
-    (row) => row.name === "" && row.value === "",
-  );
-
-/** How tall the JSON is while it is written in: about nine lines of it. */
 const jsonHeight = 240;
-/** What the dialog has under its form, over what it offers to press: on a computer, and on a
- *  phone, where the hint of where the saved values stay takes a line of its own. */
+// The hint and actions occupy separate lines on phones.
 const footerRoom = 64;
 const footerRoomPhone = 96;
 
-/** What is wrong with what was written, as the editor says it under its field. */
-type Problem = "name" | "taken" | "command" | "url" | "json" | "required";
-
-/** A line the server cannot run without, and whose field is still empty. */
-const needed = (draft: Draft): KeyValue | undefined =>
-  [...draft.env, ...draft.headers].find(
-    (row) =>
-      row.required === true &&
-      !row.saved &&
-      row.name.trim() !== "" &&
-      row.value.trim() === "",
-  );
-
-/**
- * The editor of a server: a form, or the JSON it is in a `.mcp.json`, whichever is being
- * looked at. Values the host keeps are never sent back, so a saved one is a line whose field is
- * empty; what is typed in its place replaces it.
- */
+/** The host withholds saved secrets. Typing in a blank saved field replaces its value. */
 export function ServerForm(props: {
   phone: boolean;
   agents: readonly ChipAgent[];
   primaryId?: string | undefined;
-  /** Names other servers have. */
   taken: readonly string[];
-  /** The draft it opens on: a server from Discover, or an empty one. */
+  /** Initial values from Discover. */
   start?: Draft;
   existing?: McpServerView;
   onSaved?: (servers: McpServerView[]) => void;
@@ -97,10 +68,9 @@ export function ServerForm(props: {
   );
   const mode = signal<"form" | "json">("form");
   const json = signal("");
-  const problem = signal<Problem | undefined>(undefined);
+  const problem = signal<ServerEditProblem | undefined>(undefined);
   const saving = signal(false);
-  /** The name was typed, and no longer follows what starts the server. */
-  const named = signal(draft().name.trim() !== "");
+  const hasExplicitName = signal(draft().name.trim() !== "");
   const formHeight = () =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2) -
     (props.phone ? footerRoomPhone : footerRoom);
@@ -109,17 +79,15 @@ export function ServerForm(props: {
   const c = colors();
   const mono = () => ({ fontFamily: monoFontFamily(fonts()) });
   const taken = () => props.taken.filter((name) => name !== existing?.name);
-  /** The line a required value is missing from, while the editor says so. */
   const missing = (): KeyValue | undefined =>
-    problem() === "required" ? needed(draft()) : undefined;
+    problem() === "required" ? missingValue(draft()) : undefined;
 
   const set = (patch: Partial<Draft>): void => {
     draft.set({ ...draft(), ...patch });
   };
-  /** What starts the server was written: a name nobody typed follows it. */
   const setLaunch = (patch: Partial<Draft>): void => {
     const next = { ...draft(), ...patch };
-    if (!named())
+    if (!hasExplicitName())
       next.name = suggestName(
         next.transport === "stdio"
           ? [next.command, next.args].join(" ")
@@ -128,139 +96,48 @@ export function ServerForm(props: {
     draft.set(next);
   };
   const setRows = (kind: "env" | "headers", rows: KeyValue[]): void => {
-    set({ [kind]: rows } as Partial<Draft>);
+    set({ [kind]: rows });
   };
 
-  /** What is in the JSON, and whether it is anything. */
-  const read = (): Launch[] => readServers(json());
-  const checkJson = (): Launch[] | undefined => {
-    const ones = read();
-    problem.set(ones.length === 0 ? "json" : undefined);
-    return ones.length === 0 ? undefined : ones;
-  };
+  const importedServers = computed(() => readServers(json()));
   const switchTo = (next: "form" | "json"): void => {
     if (next === mode()) return;
-    // A new server nothing was written of yet starts blank, for what is pasted into it.
-    if (next === "json")
-      json.set(
-        existing === undefined && untouched(draft()) ? "" : jsonOf(draft()),
-      );
-    else {
-      const ones = checkJson();
-      if (ones === undefined) return;
-      // What the JSON does not hold is as the form had it: who it is given to, whether it is
-      // on, what it is for.
-      const before = draft();
-      const next = draftOfLaunch(ones[0] as Launch);
-      draft.set({
-        ...next,
-        ...keeping(next, existing),
-        direct: before.direct,
-        enabled: before.enabled,
-        agents: before.agents,
-        about: before.about,
-      });
-      named.set(true);
+    if (next === "json") {
+      json.set(editorJson(draft(), existing));
+    } else {
+      const first = importedServers()[0];
+      if (!first) {
+        problem.set("json");
+        return;
+      }
+      problem.set(undefined);
+      draft.set(formFromLaunch(draft(), first, existing));
+      hasExplicitName.set(true);
     }
     mode.set(next);
   };
 
-  /** The servers to add, each with a name of its own: said where two would have one. */
-  const toAdd = (): { name: string; draft: Draft }[] | undefined => {
-    const ones = read();
-    if (ones.length === 0) {
-      problem.set("json");
-      return undefined;
-    }
-    const out: { name: string; draft: Draft }[] = [];
-    for (const one of ones) {
-      const next = draftOfLaunch(one);
-      const name =
-        one.name.trim() === ""
-          ? suggestName(
-              one.transport === "stdio"
-                ? [one.command ?? "", ...one.args].join(" ")
-                : (one.url ?? ""),
-            )
-          : one.name.trim();
-      out.push({ name, draft: next });
-    }
-    const names = out.map((one) => one.name);
-    const bad = names.find((name) => !nameOk(name));
-    const clash = names.find(
-      (name, at) => taken().includes(name) || names.indexOf(name) !== at,
-    );
-    if (bad !== undefined || clash !== undefined) {
-      problem.set(bad !== undefined ? "name" : "taken");
-      return undefined;
-    }
-    return out;
-  };
-
-  const updatePayload = (
-    id: string,
-    fields: Record<string, unknown>,
-  ): { id: string } & Record<string, unknown> => ({ id, ...fields });
-
   async function save(): Promise<void> {
     if (!online() || saving()) return;
-    if (mode() === "json") {
-      const ones = toAdd();
-      if (ones === undefined) return;
-      saving.set(true);
-      try {
-        const saved: McpServerView[] = [];
-        for (const [at, one] of ones.entries()) {
-          if (existing !== undefined && at === 0) {
-            // How the server is started, as the JSON says it, and nothing else: who it is
-            // given to, whether it is on and what it is for are not in the JSON, and stay.
-            const launch = launchOf(keeping(one.draft, existing));
-            const reply = await host.call(
-              "mcp",
-              "update",
-              updatePayload(existing.id, {
-                name: one.name,
-                ...launch,
-                // The JSON is all it says of the values: a name it leaves out is gone.
-                ...(launch.transport === "stdio"
-                  ? { env: launch.env ?? {}, direct: draft().direct }
-                  : { headers: launch.headers ?? {} }),
-              }),
-            );
-            saved.push(reply.server);
-            continue;
-          }
-
-          const reply = await host.call("mcp", "add", {
-            ...addOf(one.draft),
-            name: one.name,
-          });
-          saved.push(reply.server);
-        }
-        props.onSaved?.(saved);
-        props.onClose();
-      } catch (error) {
-        notify({ title: problemDetail(error) });
-      } finally {
-        saving.set(false);
-      }
+    const writes = serverWrites(
+      draft(),
+      taken(),
+      existing,
+      mode() === "json" ? importedServers() : undefined,
+    );
+    if (typeof writes === "string") {
+      problem.set(writes);
       return;
     }
-    const now = draft();
-    const found = problemOf(now);
-    const clash = found === undefined && taken().includes(now.name.trim());
-    problem.set(
-      found ??
-        (clash ? "taken" : needed(now) === undefined ? undefined : "required"),
-    );
-    if (problem() !== undefined) return;
+    problem.set(undefined);
     saving.set(true);
     try {
-      const body = addOf(now);
-      const reply = existing
-        ? await host.call("mcp", "update", updatePayload(existing.id, body))
-        : await host.call("mcp", "add", body);
-      props.onSaved?.([reply.server]);
+      const saved: McpServerView[] = [];
+      for (const write of writes) {
+        const reply = await host.call("mcp", write.action, write.args);
+        saved.push(reply.server);
+      }
+      props.onSaved?.(saved);
       props.onClose();
     } catch (error) {
       notify({ title: problemDetail(error) });
@@ -286,7 +163,6 @@ export function ServerForm(props: {
       : undefined,
   );
 
-  /** The form: what starts the server, the values it needs, who it is given to, and what it is for. */
   const form = (): JSX.Element => (
     <View style={{ gap: space[12] }}>
       <FormField
@@ -301,7 +177,7 @@ export function ServerForm(props: {
       >
         <Field
           label={uiText("mcpName")}
-          value={one().name}
+          value={draft().name}
           placeholder={uiText("mcpNamePlaceholder")}
           invalid={
             problem() === "name" ||
@@ -310,7 +186,7 @@ export function ServerForm(props: {
           }
           onBlur={nameField.reveal}
           onChange={(value) => {
-            named.set(true);
+            hasExplicitName.set(true);
             set({ name: value });
             problem.set(undefined);
           }}
@@ -325,7 +201,7 @@ export function ServerForm(props: {
               { value: "http", label: uiText("mcpHttp") },
               { value: "sse", label: uiText("mcpSse") },
             ]}
-            value={one().transport}
+            value={draft().transport}
             onChange={(value) =>
               setLaunch(
                 value === "stdio"
@@ -348,7 +224,7 @@ export function ServerForm(props: {
             >
               <Field
                 label={uiText("mcpUrl")}
-                value={one().url}
+                value={draft().url}
                 placeholder="https://mcp.example.com/mcp"
                 invalid={problem() === "url" || Boolean(urlField.error())}
                 style={mono()}
@@ -361,7 +237,7 @@ export function ServerForm(props: {
             </FormField>
             <KeyValueEditor
               label={uiText("mcpHeaders")}
-              rows={one().headers}
+              rows={draft().headers}
               onChange={(rows) => setRows("headers", rows)}
             />
             <MissingValue row={missing()} />
@@ -379,7 +255,7 @@ export function ServerForm(props: {
           >
             <Field
               label={uiText("mcpCommand")}
-              value={one().command}
+              value={draft().command}
               placeholder="npx"
               invalid={problem() === "command" || Boolean(commandField.error())}
               style={mono()}
@@ -393,7 +269,7 @@ export function ServerForm(props: {
           <FormField label={uiText("mcpArgs")}>
             <Field
               label={uiText("mcpArgs")}
-              value={one().args}
+              value={draft().args}
               placeholder="-y @example/server"
               style={mono()}
               onChange={(value) => setLaunch({ args: value })}
@@ -401,14 +277,14 @@ export function ServerForm(props: {
           </FormField>
           <KeyValueEditor
             label={uiText("mcpEnv")}
-            rows={one().env}
+            rows={draft().env}
             onChange={(rows) => setRows("env", rows)}
           />
           <MissingValue row={missing()} />
           <SettingRow name={uiText("mcpDirect")} hint={uiText("mcpDirectHint")}>
             <ToggleSwitch
               label={uiText("mcpDirect")}
-              checked={one().direct}
+              checked={draft().direct}
               onChange={(value) => set({ direct: value })}
             />
           </SettingRow>
@@ -417,7 +293,7 @@ export function ServerForm(props: {
       <SettingRow name={uiText("mcpEnabled")}>
         <ToggleSwitch
           label={uiText("mcpEnabled")}
-          checked={one().enabled}
+          checked={draft().enabled}
           onChange={(value) => set({ enabled: value })}
         />
       </SettingRow>
@@ -426,10 +302,10 @@ export function ServerForm(props: {
           <Label variant="caption">{uiText("mcpAgents")}</Label>
           <AgentChips
             agents={props.agents}
-            ticked={one().agents}
+            ticked={draft().agents}
             blocked={(id) => {
               if (!existing?.diffRuntimes?.length) return undefined;
-              if (one().name.trim() !== existing.name) return undefined;
+              if (draft().name.trim() !== existing.name) return undefined;
               const target = props.agents.find((agent) => agent.id === id);
               if (!id.startsWith("runtime:")) {
                 const person = host.agent(id);
@@ -462,7 +338,7 @@ export function ServerForm(props: {
       <FormField label={uiText("mcpAbout")} hint={uiText("mcpAboutHint")}>
         <Field
           label={uiText("mcpAbout")}
-          value={one().about}
+          value={draft().about}
           placeholder={uiText("mcpAboutPlaceholder")}
           maxLength={200}
           onChange={(value) => set({ about: value })}
@@ -474,9 +350,6 @@ export function ServerForm(props: {
     </View>
   );
 
-  const counts = () => read().length;
-  const one = () => draft();
-  /** Where the saved values stay, said under the form; off a phone, beside what it presses. */
   const hint = (): JSX.Element => (
     <Label
       variant="small"
@@ -529,13 +402,12 @@ export function ServerForm(props: {
                 </Label>
               </If>
               <Label variant="small" tone="muted">
-                {uiText("mcpJsonHint", { count: counts() })}
+                {uiText("mcpJsonHint", { count: importedServers().length })}
               </Label>
             </View>
           </If>
         </View>
       </SmoothScroll>
-      {/* Under the form, never scrolled out of the dialog: what it offers to press. */}
       <View
         style={{
           borderTopWidth: border.hair,
@@ -558,13 +430,17 @@ export function ServerForm(props: {
           </If>
           <Button
             label={
-              mode() === "json" && existing === undefined && counts() > 1
-                ? uiText("mcpAddCount", { count: counts() })
+              mode() === "json" &&
+              existing === undefined &&
+              importedServers().length > 1
+                ? uiText("mcpAddCount", { count: importedServers().length })
                 : uiText("mcpSave")
             }
             tone="primary"
             busy={saving()}
-            disabled={!online() || (mode() === "json" && counts() === 0)}
+            disabled={
+              !online() || (mode() === "json" && importedServers().length === 0)
+            }
             onPress={() => void save()}
           />
         </View>

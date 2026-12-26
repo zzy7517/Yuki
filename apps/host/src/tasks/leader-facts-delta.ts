@@ -9,6 +9,10 @@
  *   ahead of any in-flight Worker reply (`queued`/`working`/`waiting_for_input`/`stopping`).
  * - Leaves tasks deferred by Top-K or character budget at their prior cursor for the next turn.
  */
+import {
+  IN_FLIGHT_SQL,
+  TASK_RESULT_SQL,
+} from "../conversations/message-queries";
 import { taskMessageMeta } from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import { clipWords } from "../text";
@@ -21,7 +25,6 @@ export const DELTA_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const MAX_CANDIDATE_SCAN = 200;
 const MAX_MESSAGES_PER_TASK = 24;
-const IN_FLIGHT_SQL = "'queued', 'working', 'waiting_for_input', 'stopping'";
 const NOTABLE_INITIAL_STATUSES = new Set([
   "in_review",
   "blocked",
@@ -37,7 +40,7 @@ const CANDIDATE_SELECT = `
             WHERE m.conversation_id = c.id
               AND m.seq < COALESCE((
                 SELECT MIN(f.seq) FROM message f
-                 WHERE f.conversation_id = c.id AND f.status IN (${IN_FLIGHT_SQL})
+                 WHERE f.conversation_id = c.id AND f.status IN ${IN_FLIGHT_SQL}
               ), 9223372036854775807)
          ), 0) AS settled_msg_seq,
          COALESCE((SELECT MAX(m.updated_at) FROM message m WHERE m.conversation_id = c.id), 0) AS latest_msg_at,
@@ -370,8 +373,7 @@ export class LeaderFactsDelta {
     const row = this.#store.get<{ created_at: number }>(
       `SELECT created_at FROM message
         WHERE conversation_id = ? AND seq <= ?
-          AND json_extract(data, '$.event') = 'task_result'
-          AND json_extract(data, '$.taskId') = ?
+          AND ${TASK_RESULT_SQL}
         ORDER BY seq DESC LIMIT 1`,
       conversationId,
       upToSeq,

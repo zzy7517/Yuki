@@ -22,6 +22,7 @@
  * that host's home. A host that was forgotten leaves its projects recorded and out of the lists
  * (`list`), so they come back when the host is added again.
  */
+import { projectHasWork } from "./work-in-flight";
 import {
   MAX_PROJECT_DESCRIPTION,
   RUST_ACCELERATION_MODES,
@@ -1394,7 +1395,7 @@ export class Projects {
             { projectId: project.id, name: project.name },
           );
         }
-        if (this.#hasWorkInFlight(project.id)) {
+        if (projectHasWork(this.#store, project.id)) {
           throw new Refusal(
             "project_in_use",
             `${project.name} still has active work in flight. Wait for it to finish or stop it before deleting.`,
@@ -1414,43 +1415,6 @@ export class Projects {
       }
       return targets.map((one) => one.id);
     });
-  }
-
-  #hasWorkInFlight(projectId: string): boolean {
-    const busy = this.#store.value<number>(
-      `SELECT 1 FROM (SELECT ? AS target_id) WHERE
-        EXISTS (
-          SELECT 1 FROM message m
-            JOIN conversation c ON c.id = m.conversation_id
-           WHERE c.project_id = target_id
-             AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
-        )
-        OR EXISTS (
-          SELECT 1 FROM task_run r
-            JOIN task t ON t.id = r.task_id
-           WHERE t.project_id = target_id
-             AND r.status IN ('queued', 'starting', 'running')
-        )
-        OR EXISTS (
-          SELECT 1 FROM agent_request
-           WHERE status IN ('queued', 'working')
-             AND (from_project_id = target_id OR to_project_id = target_id)
-        )
-        OR EXISTS (
-          SELECT 1 FROM task_question q
-            JOIN task t ON t.id = q.task_id
-           WHERE t.project_id = target_id
-             AND q.status = 'pending'
-        )
-        OR EXISTS (
-          SELECT 1 FROM schedule_run r
-            JOIN schedule s ON s.id = r.schedule_id
-           WHERE s.project_id = target_id
-             AND r.status = 'running'
-        )`,
-      projectId,
-    );
-    return busy !== undefined;
   }
 
   /* ---------------------------------------------------------------- a project's directories */

@@ -31,6 +31,7 @@ import {
   saveBoardSettings,
   type TaskArchiver,
 } from "./archiver";
+import { confirmedModel, taskFromDraft } from "./creation";
 import { landingStatus } from "./drafts";
 import type { TaskQuestions } from "./questions";
 import { executorOf } from "./store";
@@ -39,6 +40,10 @@ import type { TaskRunner } from "./runner";
 import type { Tasks, TasksDeps } from "./index";
 
 const USER: TaskActor = { kind: "user", agentId: null };
+
+function unknownTask(id: string, message = `no task is ${id}`): Refusal {
+  return new Refusal("unknown_task", message, { id });
+}
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -249,18 +254,16 @@ export function registerTaskOps(
     if (already === undefined) return undefined;
     const made = board.detail(already.taskId);
     if (made === undefined)
-      throw new Refusal(
-        "unknown_task",
+      throw unknownTask(
+        already.taskId,
         `the task this draft made is gone: ${already.taskId}`,
-        { id: already.taskId },
       );
     return { task: made, message: already.row };
   }
 
   /** A task a call names, before anything is read or written: a refusal when there is none. */
   function knownTask(taskId: string): void {
-    if (board.find(taskId) === undefined)
-      throw new Refusal("unknown_task", `no task is ${taskId}`, { id: taskId });
+    if (board.find(taskId) === undefined) throw unknownTask(taskId);
   }
 
   offs.push(
@@ -268,8 +271,8 @@ export function registerTaskOps(
       wire,
       "tasks",
       {
-        list: () => board.list(),
-        archived: () => board.list({ archived: "only" }),
+        list: () => board.list({ timing: true }),
+        archived: () => board.list({ archived: "only", timing: true }),
         settings: () => boardSettings(deps.settings),
       },
       { eager: true },
@@ -279,11 +282,7 @@ export function registerTaskOps(
     op(wire, "tasks", "usage", async (args): Promise<TaskResults["usage"]> => {
       const taskId = args.string("taskId");
       const includeSubtasks = args.optionalBoolean("includeSubtasks") ?? false;
-      if (board.detail(taskId) === undefined) {
-        throw new Refusal("unknown_task", `no task is ${taskId}`, {
-          id: taskId,
-        });
-      }
+      if (board.detail(taskId) === undefined) throw unknownTask(taskId);
       // Explicit history requests may recover late native records. The board's
       // reactive reads remain synchronous and never initiate filesystem I/O.
       for (const id of taskTreeIds(deps.store, taskId, includeSubtasks)) {
@@ -346,11 +345,7 @@ export function registerTaskOps(
             // in a project chat the project is theirs. A free chat supplies only the source.
             const named = args.optionalString("projectId");
             const project =
-              named === undefined ? undefined : deps.projects.get(named);
-            if (named !== undefined && project === undefined)
-              throw new Refusal("unknown_project", `no project is ${named}`, {
-                id: named,
-              });
+              named === undefined ? undefined : deps.projects.require(named);
             const source =
               conversationId && deps.conversations.get(conversationId);
             const free =
@@ -457,13 +452,7 @@ export function registerTaskOps(
         const targetProjectId = edits.projectId ?? data.projectId;
         const checkTargetProject = (parentId: string | undefined): void => {
           if (targetProjectId !== undefined) {
-            const targetProject = deps.projects.get(targetProjectId);
-            if (targetProject === undefined)
-              throw new Refusal(
-                "unknown_project",
-                `no project is ${targetProjectId}`,
-                { id: targetProjectId },
-              );
+            const targetProject = deps.projects.require(targetProjectId);
             if (targetProject.kind === "agent_home" || targetProject.archived)
               throw new Refusal(
                 "invalid_project",
@@ -511,9 +500,7 @@ export function registerTaskOps(
           ? await services.resolveReview(
               spec,
               assignee,
-              edits.modelOverride === undefined && assignee === data.assignee
-                ? data.modelOverride
-                : (edits.modelOverride ?? undefined),
+              confirmedModel(data, assignee, edits.modelOverride),
               {
                 frozen: data.bugReviewDispatch,
                 taskTier: data.dispatch?.tier,
@@ -528,34 +515,7 @@ export function registerTaskOps(
         checkTargetProject(latest.data.parentId);
         const [task] = board.make(
           {
-            tasks: [
-              {
-                review,
-                title: edits.title ?? latest.data.title,
-                description: edits.description ?? latest.data.description,
-                dispatch: latest.data.dispatch,
-                assignee,
-                modelOverride:
-                  edits.modelOverride === undefined
-                    ? assignee === latest.data.assignee
-                      ? latest.data.modelOverride
-                      : undefined
-                    : (edits.modelOverride ?? undefined),
-                ...(latest.data.base === undefined
-                  ? {}
-                  : { base: latest.data.base }),
-                ...(latest.data.dependsOn === undefined
-                  ? {}
-                  : {
-                      dependsOn: latest.data.dependsOn.map(
-                        (edge): DependencyInput => ({
-                          task: edge.taskId,
-                          requireDone: edge.requireDone,
-                        }),
-                      ),
-                    }),
-              },
-            ],
+            tasks: [{ ...taskFromDraft(latest.data, assignee, edits), review }],
             conversationId,
             ...(latest.data.parentId === undefined
               ? {}
@@ -566,13 +526,7 @@ export function registerTaskOps(
             ...(targetProjectId === undefined
               ? {}
               : { projectId: targetProjectId }),
-            // A task starts in todo or backlog; the draft says which, and the user may say.
-            status: landingStatus(
-              latest.data,
-              edits.status === "backlog" || edits.status === "todo"
-                ? edits.status
-                : undefined,
-            ),
+            status: landingStatus(latest.data, edits.status),
             workspace,
             ...(latest.row.agentId === null
               ? {}
@@ -773,7 +727,10 @@ export function registerTaskOps(
 
   offs.push(
     op(wire, "tasks", "list", (args): TaskResults["list"] => ({
-      tasks: board.list({ archived: archivedFilterOf(args.raw("archived")) }),
+      tasks: board.list({
+        archived: archivedFilterOf(args.raw("archived")),
+        timing: true,
+      }),
     })),
   );
 
