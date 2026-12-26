@@ -3,7 +3,7 @@ import {
   type ProjectView,
   type TaskBoardSettings,
 } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { type JSX, type Signal, signal, View } from "nsh";
 import { Label, row } from "../../components";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -14,24 +14,42 @@ import { createFieldValidation, Field, FormField } from "../../ui";
 const prefixMaxWidth = "40%";
 
 /** The host chooses the workspace. Show naming only for known Git targets. */
-export function gitTarget(project?: ProjectView, ids?: readonly string[]) {
-  if (project?.mode === "git") return true;
-  if (!ids?.length || !project?.directories) return project?.git === true;
+export function gitTarget(
+  project?: ProjectView,
+  ids?: readonly string[],
+): boolean {
+  if (project?.mode === "git") {
+    return true;
+  }
+  const directories = project?.directories;
+  if (ids === undefined || ids.length === 0 || directories === undefined) {
+    return project?.git === true;
+  }
   return ids.every(
-    (id) => project.directories?.find((entry) => entry.id === id)?.git === true,
+    (id) => directories.find((entry) => entry.id === id)?.git === true,
   );
 }
 
-export function createBranchName(enabled: () => boolean, suggestion = "") {
+type BranchName = ReturnType<typeof createFieldValidation> & {
+  prefix: () => string;
+  visible: () => boolean;
+  value: Signal<string>;
+  args: () => { branchSlug?: string };
+};
+
+export function createBranchName(
+  enabled: () => boolean,
+  suggestion = "",
+): BranchName {
   const host = useHost();
-  const prefix = () =>
-    host.section<TaskBoardSettings>("tasks", "settings")?.branchPrefix;
-  const visible = () => !!prefix() && enabled();
+  const prefix = (): string =>
+    host.section<TaskBoardSettings>("tasks", "settings")?.branchPrefix ?? "";
+  const visible = (): boolean => prefix() !== "" && enabled();
   const initial = isTaskBranchSlug(suggestion) ? suggestion : "";
   const value = signal(initial);
-  const slug = () => value().trim();
+  const slug = (): string => value().trim();
   const validation = createFieldValidation(() =>
-    visible() && slug() && !isTaskBranchSlug(slug())
+    visible() && slug() !== "" && !isTaskBranchSlug(slug())
       ? uiText("taskBranchInvalid")
       : undefined,
   );
@@ -45,9 +63,7 @@ export function createBranchName(enabled: () => boolean, suggestion = "") {
   };
 }
 
-export function BranchNameField(props: {
-  branch: ReturnType<typeof createBranchName>;
-}) {
+export function BranchNameField(props: { branch: BranchName }): JSX.Element {
   const branch = props.branch;
   return (
     <If when={branch.visible()}>
@@ -69,9 +85,11 @@ export function BranchNameField(props: {
             label={uiText("taskBranchName")}
             placeholder={uiText("taskBranchAuto")}
             value={branch.value()}
-            invalid={!!branch.error()}
+            invalid={branch.error() !== undefined}
             onBlur={branch.reveal}
-            onChange={branch.value.set}
+            onChange={(text) => {
+              branch.value.set(text);
+            }}
             style={{ flex: 1, minWidth: 0 }}
           />
         </View>

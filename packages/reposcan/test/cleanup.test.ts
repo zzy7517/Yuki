@@ -643,7 +643,7 @@ describe("taking a worktree away", () => {
       result: "removed",
       branch: "kept",
     });
-    expect(git(project, "rev-parse", "refs/heads/" + branch)).toBe(tip);
+    expect(git(project, "rev-parse", `refs/heads/${branch}`)).toBe(tip);
     expect(facts.branch).toBe(branch);
   });
 
@@ -654,13 +654,13 @@ describe("taking a worktree away", () => {
     git(work, "commit", "-qam", "Private");
     git(work, "tag", "main");
     const input = { path: work, projectPath: project };
-    expect(
-      (await inspectWorktree(runner, { ...input, base: "main" })).ahead,
-    ).toBeNull();
-    expect(
-      (await inspectWorktree(runner, { ...input, base: "refs/heads/main" }))
-        .ahead,
-    ).toBe(1);
+    const ambiguous = await inspectWorktree(runner, { ...input, base: "main" });
+    expect(ambiguous.ahead).toBeNull();
+    const explicit = await inspectWorktree(runner, {
+      ...input,
+      base: "refs/heads/main",
+    });
+    expect(explicit.ahead).toBe(1);
   });
 
   it("deletes a squash-merged branch when asked, and keeps it when unmerged", async () => {

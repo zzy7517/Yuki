@@ -209,7 +209,7 @@ export async function inspectWorktree(
   const atRisk = await atRiskFiles(runner, { path, checkout }, ask);
   return {
     state: "present",
-    branch: on?.trim() || null,
+    branch: on === null || on.trim() === "" ? null : on.trim(),
     head: head === null ? null : head.trim(),
     changed: status === null ? null : countChanges(status),
     ahead,
@@ -268,9 +268,12 @@ async function baseThere(
   checkout: string | undefined,
 ): Promise<string | null> {
   const base = baseOf(input, checkout);
-  if (base === null) return null;
-  if (checkout === undefined || taskNumberIn(base) === undefined)
+  if (base === null) {
+    return null;
+  }
+  if (checkout === undefined || taskNumberIn(base) === undefined) {
     return cleanupBaseRef(runner, checkout ?? input.path, base);
+  }
   try {
     return (await taskBranchExists(runner, checkout, base))
       ? `refs/heads/${base}`

@@ -60,7 +60,7 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["tasks.create", ...(review ? ["tasks.skipBugReview"] : [])],
+    ops: ["tasks.create", ...(review === true ? ["tasks.skipBugReview"] : [])],
     targets: {
       ...state.targets,
       ...(review
@@ -136,7 +136,7 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [designParent],
-          ...(multi ? { settings: { branchPrefix: "yuki" } } : {}),
+          ...(multi === true ? { settings: { branchPrefix: "yuki" } } : {}),
         },
       },
     },

@@ -536,7 +536,7 @@ export class WorkspaceCleanup {
           path: workspace.path,
           branch: workspace.branch,
           branchChanged: workspace.branchChanged === true,
-          ...(workspace.allocatedBranch
+          ...(workspace.allocatedBranch !== undefined
             ? { allocatedBranch: workspace.allocatedBranch }
             : {}),
           base: workspace.baseRef ?? workspace.baseCommit ?? task.baseBranch,
@@ -867,9 +867,9 @@ export class WorkspaceCleanup {
               checkedAt: this.#now(),
             });
             scanned += 1;
-            // A directory that is gone is not a workspace any more: the path it was kept at goes.
-            if (facts.state === "missing")
-              this.#deps.clearWorktree(one.task.id, one.directoryId, one);
+          }
+          if (facts?.state === "missing") {
+            this.#deps.clearWorktree(one.task.id, one.directoryId, one);
           }
           this.#scanState.done += 1;
           this.#deps.onChange?.();
@@ -1048,8 +1048,9 @@ export class WorkspaceCleanup {
     if (facts === undefined) return null;
     const view = asView(facts, this.#facts.get(key)?.facts.layerfsOverlayBytes);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
-    if (view.state === "missing")
+    if (view.state === "missing") {
       this.#deps.clearWorktree(one.task.id, one.directoryId, one);
+    }
     const verdict = verdictOf(
       {
         kind: "task",
@@ -1130,13 +1131,15 @@ export class WorkspaceCleanup {
       // A deleted name may be taken by someone else before this task reopens.
       let remaining = one.branch;
       if (took.result === "removed") {
-        if (took.branch === "deleted") remaining = null;
-        else if (
-          facts.branch &&
+        if (took.branch === "deleted") {
+          remaining = null;
+        } else if (
+          typeof facts.branch === "string" &&
           facts.branch !== "HEAD" &&
           isValidBranchRef(facts.branch)
-        )
+        ) {
           remaining = facts.branch;
+        }
       }
       this.#forget(one, nowhere, remaining);
       return {
@@ -1178,8 +1181,11 @@ export class WorkspaceCleanup {
   /** What the bookkeeping of a worktree that is gone: its path, its facts, its sessions. */
   #forget(one: Claimed, nowhere: boolean, remaining: string | null): void {
     const key = taskKey(one.task.id, one.directoryId);
-    if (!this.#deps.clearWorktree(one.task.id, one.directoryId, one, remaining))
+    if (
+      !this.#deps.clearWorktree(one.task.id, one.directoryId, one, remaining)
+    ) {
       return;
+    }
     this.#facts.delete(key);
     this.#layerMounted.delete(key);
     // A session whose working directory was in there has nowhere to be: it is let go, once the

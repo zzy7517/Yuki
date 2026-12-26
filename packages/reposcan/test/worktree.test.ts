@@ -149,16 +149,18 @@ describe("a task's branch", () => {
       "yuki/../bad",
       "yuki/fix:bug",
       "yuki/fix--cache",
-      "yuki/" + "a".repeat(128),
-    ])
+      `yuki/${"a".repeat(128)}`,
+    ]) {
       expect(isValidTaskBranchName(value)).toBe(false);
+    }
     expect(isTaskBranchName("yuki/task-7")).toBe(true);
     expect(isTaskBranchName("team/develop/login", "team/dev")).toBe(false);
     expect(isTaskBranchName("yuki-2/fix-ui")).toBe(true);
     expect(isTaskBranchName("team-3/dev/fix-ui", "team/dev")).toBe(true);
     const preferred = "yuki/fix-ui";
-    for (const valid of [preferred, "yuki/fix-ui-2", "yuki-2/fix-ui"])
+    for (const valid of [preferred, "yuki/fix-ui-2", "yuki-2/fix-ui"]) {
       expect(matchesTaskBranchAllocation(preferred, valid)).toBe(true);
+    }
     for (const invalid of [
       "yuki/fix-ui-1",
       "yuki/fix-ui-02",
@@ -166,8 +168,9 @@ describe("a task's branch", () => {
       "yuki-2/fix-ui-2",
       "yuki/fix-ui-1001",
       "main",
-    ])
+    ]) {
       expect(matchesTaskBranchAllocation(preferred, invalid)).toBe(false);
+    }
   });
 
   it("retains the legacy task number and project mark for historical branches", () => {
@@ -253,8 +256,9 @@ describe("a task's worktree", () => {
   it("moves the namespace safely if a branch blocks it", async () => {
     const dir = scratch();
     const projectPath = repository(join(dir, "project"));
-    for (const ref of ["yuki", "yuki-2/add-cache"])
+    for (const ref of ["yuki", "yuki-2/add-cache"]) {
       execFileSync("git", ["-C", projectPath, "branch", ref]);
+    }
     const made = await prepareWorktree(runnerOf("host"), {
       projectPath,
       root: join(dir, "worktrees"),
@@ -273,10 +277,11 @@ describe("a task's worktree", () => {
     const projectPath = repository(join(dir, "project"));
     const runner = runnerOf("host");
     const branchName = "team/add-search";
-    const ask = runner.ask;
+    const ask = runner.ask.bind(runner);
     runner.ask = async (args, cwd, what) => {
-      if (args[0] === "worktree" && args.includes(branchName))
+      if (args[0] === "worktree" && args.includes(branchName)) {
         execFileSync("git", ["-C", projectPath, "branch", branchName]);
+      }
       return ask(args, cwd, what);
     };
     const made = await prepareWorktree(runner, {

@@ -960,12 +960,12 @@ async function resolveBaseSync(
             return await syncDefaultRemoteTarget(runner, cwd, fallback);
           }
         }
-        for (const branch of ["main", "master"]) {
-          const local = await syncLocalBranch(runner, cwd, branch);
-          if (local) return local;
-        }
         // Preserve the project checkout as a last resort in repositories with no conventional default.
-        return await syncLocalBranch(runner, cwd, localBranch);
+        return (
+          (await syncLocalBranch(runner, cwd, "main")) ??
+          (await syncLocalBranch(runner, cwd, "master")) ??
+          (await syncLocalBranch(runner, cwd, localBranch))
+        );
       }
     } else if (!(head.why === "refused" && head.exitCode === 1)) {
       throw failed(runner, head);
@@ -988,11 +988,12 @@ async function resolveBaseSync(
   ) {
     // A short ref can resolve to a tag even when a branch exists.
     const oid = await resolveCommit(runner, cwd, `refs/heads/${from}`);
-    if (oid === undefined)
+    if (oid === undefined) {
       throw new WorktreeFailure(
         "The upstream task branch could not be read.",
         from,
       );
+    }
     return {
       start: oid,
       sync: {
@@ -1157,27 +1158,35 @@ export async function prepareWorktree(
       );
     }
   };
-  const alternate = () => {
-    if (input.primary !== false)
-      return prepareWorktree(runner, { ...input, primary: false });
+  const alternate = async (): Promise<Worktree> => {
+    if (input.primary !== false) {
+      const secondary = await prepareWorktree(runner, {
+        ...input,
+        primary: false,
+      });
+      return secondary;
+    }
     throw new WorktreeFailure(
       "This task's worktree directory is occupied by another checkout.",
       path,
     );
   };
   const saved = await layer();
-  if (saved === "occupied") return alternate();
+  if (saved === "occupied") {
+    return alternate();
+  }
   if (saved) return saved;
   // After unmount the alternate path can be absent even though its snapshot remains.
   if (
-    known &&
+    known !== undefined &&
     input.primary !== false &&
     !remembered &&
     (await hasLayer(
       worktreePath(input.root, input.number, input.projectId, false),
     ))
-  )
+  ) {
     return alternate();
+  }
   // Reuse an earlier checkout on its actual branch, including a manual rename.
   // A directory with no `.git` of its own is not that worktree (`rev-parse` would answer for a
   // repository above it). An empty one, left when `worktree add` stopped after making the
@@ -1187,8 +1196,9 @@ export async function prepareWorktree(
     if (await isCheckout(path)) {
       // Host-local task numbers can coincide on a shared machine. A known branch survives
       // cleanup, but only the recorded path identifies a checkout we can reuse.
-      if (input.branchName !== undefined && remembered !== path)
+      if (input.branchName !== undefined && remembered !== path) {
         return alternate();
+      }
       const on = await ask(
         ["branch", "--show-current"],
         path,
@@ -1214,20 +1224,19 @@ export async function prepareWorktree(
   }
   await mkdir(dirname(path), { recursive: true });
   // Only a recorded branch can be reused. A new task must allocate an unused ref.
-  const preferred = known ? undefined : input.branchName;
-  const names = known
-    ? [known]
-    : preferred === undefined
-      ? branchNames(input.number, input.projectId)
-      : [preferred];
+  const preferred = known === undefined ? input.branchName : undefined;
+  const name = known ?? preferred;
+  const names =
+    name === undefined ? branchNames(input.number, input.projectId) : [name];
   let candidates: Iterable<string> = names;
   const tags = new Set<string>();
   if (preferred !== undefined) {
-    if (!isValidTaskBranchName(preferred))
+    if (!isValidTaskBranchName(preferred)) {
       throw new WorktreeFailure(
         "Invalid task branch name.",
         "invalid branchName",
       );
+    }
     const namespace = preferred.split("/")[0];
     const refs = await ask(
       [
@@ -1243,23 +1252,29 @@ export async function prepareWorktree(
       "could not list existing task branches",
     );
     const occupied = [...(input.reservedBranches ?? [])];
-    for (const ref of refs.split(/\r?\n/)) {
-      if (ref.startsWith("refs/tags/"))
+    for (const ref of refs.split(/\r?\n/u)) {
+      if (ref.startsWith("refs/tags/")) {
         tags.add(ref.slice("refs/tags/".length));
-      else occupied.push(ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, ""));
+      } else {
+        occupied.push(ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//u, ""));
+      }
     }
     candidates = taskBranchCandidates(preferred, occupied);
   }
   if (
-    known &&
-    (!isValidBranchRef(known) || input.reservedBranches?.includes(known))
-  )
+    known !== undefined &&
+    (!isValidBranchRef(known) ||
+      input.reservedBranches?.includes(known) === true)
+  ) {
     throw new WorktreeFailure(
       "The previous task branch is invalid or reserved by another task.",
       known,
     );
+  }
   for (const branch of candidates) {
-    if (tags.has(branch)) continue;
+    if (tags.has(branch)) {
+      continue;
+    }
     const exists = await taskBranchExists(runner, input.projectPath, branch);
     if (exists && branch !== known) continue;
     // The path comes before the base only once the branch is new (`worktree add -b <branch>
@@ -1273,12 +1288,11 @@ export async function prepareWorktree(
     if (
       !exists &&
       base !== undefined &&
-      (input.baseTaskNumber ?? taskNumberIn(base)) !== undefined
+      (input.baseTaskNumber ?? taskNumberIn(base)) !== undefined &&
+      !(await taskBranchExists(runner, input.projectPath, base))
     ) {
-      if (!(await taskBranchExists(runner, input.projectPath, base))) {
-        from = undefined;
-        baseGone = true;
-      }
+      from = undefined;
+      baseGone = true;
     }
     // Only on first-time creation (never on reuse, rerun of a known branch, or LayerFS task
     // dependency): sync the selected base branch with its upstream using pull --ff-only semantics.
@@ -1294,7 +1308,7 @@ export async function prepareWorktree(
         : undefined;
     const startRef =
       resolved?.start ??
-      (from && input.baseTaskNumber !== undefined
+      (from !== undefined && from !== "" && input.baseTaskNumber !== undefined
         ? `refs/heads/${from}`
         : from);
     const mounted = await layer(
@@ -1303,7 +1317,9 @@ export async function prepareWorktree(
       baseGone,
       exists ? undefined : startRef,
     );
-    if (mounted === "occupied") return alternate();
+    if (mounted === "occupied") {
+      return alternate();
+    }
     if (mounted) {
       return {
         ...mounted,
@@ -1328,12 +1344,13 @@ export async function prepareWorktree(
     if (!made.ok) {
       // A competing writer can create the ref after our probe. A failed hook can leave a checkout.
       if (
-        preferred &&
+        preferred !== undefined &&
         made.why === "refused" &&
         !(await isDirectory(path)) &&
         (await taskBranchExists(runner, input.projectPath, branch))
-      )
+      ) {
         continue;
+      }
       throw refusedBy(runner, made, { branch, base });
     }
     return {

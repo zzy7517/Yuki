@@ -173,15 +173,14 @@ describe("the rules at work against a machine", () => {
   it("does not delete a branch just because its name looks like a task suggestion", async () => {
     const branch = "yuki/fix-login";
     const here = machine("here", async () => ({ ...clean, branch }));
-    const { remove } = yard({
+    const setup = yard({
       machines: [here],
       tasks: [
         doneTask({ workspaces: [{ directoryId: "p1", path: PATH, branch }] }),
       ],
     });
-    expect((await remove({ deleteBranches: true })).rows).toMatchObject([
-      { outcome: "removed" },
-    ]);
+    const { rows } = await setup.remove({ deleteBranches: true });
+    expect(rows).toMatchObject([{ outcome: "removed" }]);
     expect(here.taken).toHaveLength(1);
     expect(here.taken[0]).not.toHaveProperty("deleteBranch");
   });

@@ -615,13 +615,13 @@ export function selectAutomaticComparisonTarget(
         [...available.refs].filter(([name]) => name.startsWith(remote + "/")),
       )
     : available.refs;
-  const branchOfRef = (name: string) =>
+  const branchOfRef = (name: string): string =>
     available.refs.has(name) ? name.slice(name.indexOf("/") + 1) : name;
   // An explicit or configured branch may share the task prefix. Legacy task references
   // still encode a dependency in the branch name.
-  const baseline = (raw: string | null | undefined) => {
-    const name = raw?.trim().replace(/^refs\/(heads|remotes)\//, "");
-    return name && taskNumberFromBranch(branchOfRef(name)) === undefined
+  const baseline = (raw: string | null | undefined): string | undefined => {
+    const name = raw?.trim().replace(/^refs\/(heads|remotes)\//u, "") ?? "";
+    return name !== "" && taskNumberFromBranch(branchOfRef(name)) === undefined
       ? name
       : undefined;
   };
@@ -639,7 +639,7 @@ export function selectAutomaticComparisonTarget(
     return list;
   };
   const hint = baseline(options?.base);
-  if (options?.explicitBase && hint) {
+  if (options?.explicitBase === true && hint !== undefined) {
     const explicit = available.refs.has(hint)
       ? hint
       : expand(hint).find((name) => refs.has(name));
@@ -651,7 +651,8 @@ export function selectAutomaticComparisonTarget(
   }
   const isTaskBranchRefName = (name: string): boolean =>
     isTaskBranchName(branchOfRef(name), options?.taskBranchPrefix);
-  const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
+  const safeHint =
+    hint !== undefined && !isTaskBranchRefName(hint) ? hint : undefined;
   const candidates = [
     defaults.get((remote ?? "origin") + "/HEAD"),
     ...defaults.values(),
@@ -660,8 +661,12 @@ export function selectAutomaticComparisonTarget(
     ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/.test(name)),
     ...(safeHint ? expand(safeHint) : []),
   ];
-  const chosen = candidates.find((name): name is string =>
-    Boolean(name && refs.has(name) && !isTaskBranchRefName(name)),
+  const chosen = candidates.find(
+    (name): name is string =>
+      name !== undefined &&
+      name !== "" &&
+      refs.has(name) &&
+      !isTaskBranchRefName(name),
   );
   if (chosen) return chosen;
   const nonTask = [...refs.keys()].filter((name) => !isTaskBranchRefName(name));

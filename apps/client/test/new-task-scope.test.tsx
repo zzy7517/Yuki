@@ -29,7 +29,7 @@ test("a task can narrow the group to its second directory without offering other
   await app.waitUntil(() => created(app) !== "");
   const args = JSON.parse(created(app).slice("Calls: tasks.create ".length));
   expect(args.directoryIds).toEqual(["sdk"]);
-  expect(args.tasks[0].branchSlug).toBeUndefined();
+  expect(created(app)).not.toContain('"branchSlug"');
   expect(args.conversationId).toBe("grp-lin");
 });
 

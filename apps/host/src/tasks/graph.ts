@@ -415,7 +415,9 @@ export class TaskGraph {
       this.derivesStatus(target.id)
     )
       return { kind: "none" };
-    if (target.status === "done") return { kind: "head", task: target };
+    if (target.status === "done") {
+      return { kind: "head", task: target };
+    }
     const branch = branchKnown(target, where);
     return branch === null
       ? { kind: "none" }

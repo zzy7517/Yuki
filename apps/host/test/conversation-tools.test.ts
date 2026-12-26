@@ -1252,9 +1252,8 @@ describe("the tools of a chat session", () => {
           ? { assignee: who.agentId }
           : { parentId: parentTask.id, delegated: true }),
       });
-      expect((await propose({ branch_slug: "refs/heads/main" })).refused).toBe(
-        false,
-      );
+      const invalid = await propose({ branch_slug: "refs/heads/main" });
+      expect(invalid.refused).toBe(false);
       expect(written[1]?.data).not.toHaveProperty("branchSlug");
       expect(tools.find((one) => one.name === tool)?.inputSchema).toMatchObject(
         {

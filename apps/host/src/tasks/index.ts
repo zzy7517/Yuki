@@ -535,7 +535,7 @@ export class Tasks {
       settled: () => this.#runner.pump(),
       hasChildren: (taskId) => tasks.hasChildren(taskId),
       letGo: (taskId) => deps.sessions.letGoTask(taskId),
-      clearWorktree: (...args) => tasks.clearWorktree(...args),
+      clearWorktree: (...args): boolean => tasks.clearWorktree(...args),
       settings: deps.settings,
       store: deps.store,
       localRoot: deps.worktreesDir,
@@ -611,7 +611,7 @@ export class Tasks {
         ? undefined
         : attachSshBrowserNodes(deps.ssh, this.#browsers);
     this.#runner = new TaskRunner({
-      branchPrefix: () => branchPrefix(deps.settings),
+      branchPrefix: (): string => branchPrefix(deps.settings),
       reviews: this.#reviews,
       store: deps.store,
       dataDir: deps.dataDir,

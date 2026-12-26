@@ -414,11 +414,13 @@ function there(
         projectPath: wanted.projectPath,
         projectId: wanted.projectId,
         number: wanted.number,
-        ...(wanted.branchName ? { branchName: wanted.branchName } : {}),
+        ...(wanted.branchName !== undefined
+          ? { branchName: wanted.branchName }
+          : {}),
         ...(wanted.reservedBranches
           ? { reservedBranches: wanted.reservedBranches }
           : {}),
-        ...(wanted.baseTaskNumber
+        ...(wanted.baseTaskNumber !== undefined
           ? { baseTaskNumber: wanted.baseTaskNumber }
           : {}),
         // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.

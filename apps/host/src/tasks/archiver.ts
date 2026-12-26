@@ -406,8 +406,9 @@ export function saveBoardSettings(
     }
   }
   const prefix = input.branchPrefix;
-  if (prefix !== undefined && !isTaskBranchPrefix(prefix))
+  if (prefix !== undefined && !isTaskBranchPrefix(prefix)) {
     throw new Error("branchPrefix must be a valid task branch namespace");
+  }
   const days = input.archiveAfterDays;
   if (
     days !== undefined &&
@@ -478,7 +479,9 @@ export function saveBoardSettings(
       settings.set(DEFAULT_REVIEWER_SETTING, reviewer);
     if (writeReviewerByHost)
       settings.set(DEFAULT_REVIEWER_BY_HOST_SETTING, nextReviewerByHost);
-    if (prefix !== undefined) settings.set(BRANCH_PREFIX_SETTING, prefix);
+    if (prefix !== undefined) {
+      settings.set(BRANCH_PREFIX_SETTING, prefix);
+    }
     if (nextDispatchPrompt !== undefined)
       settings.set(DISPATCH_PROMPT_SETTING, nextDispatchPrompt);
     if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);

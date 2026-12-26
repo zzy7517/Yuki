@@ -8,8 +8,8 @@ export function isValidTaskBranchName(name: string): boolean {
     slash > 0 &&
     isTaskBranchPrefix(name.slice(0, slash)) &&
     name.length <= 128 &&
-    !/^task-\d/.test(slug) &&
-    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)
+    !/^task-\d/u.test(slug) &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(slug)
   );
 }
 
@@ -17,14 +17,14 @@ const MAX_CANDIDATES = 1000;
 
 /** Undo only suffixes that this allocator can produce. */
 function withoutSuffix(name: string): string {
-  return name.replace(/-([1-9]\d{0,3})$/, (part, digits: string) =>
+  return name.replace(/-([1-9]\d{0,3})$/u, (part, digits: string) =>
     Number(digits) >= 2 && Number(digits) <= MAX_CANDIDATES ? "" : part,
   );
 }
 
 function withoutNamespaceSuffix(name: string): string {
   const slash = name.indexOf("/");
-  return slash < 0
+  return slash === -1
     ? name
     : withoutSuffix(name.slice(0, slash)) + name.slice(slash);
 }
@@ -33,7 +33,7 @@ function withoutNamespaceSuffix(name: string): string {
 export function isTaskBranchName(name: string, prefix?: string): boolean {
   const matches = (branch: string): boolean =>
     branch.startsWith("yuki/") ||
-    (prefix !== undefined && prefix !== "" && branch.startsWith(prefix + "/"));
+    (prefix !== undefined && prefix !== "" && branch.startsWith(`${prefix}/`));
   return matches(name) || matches(withoutNamespaceSuffix(name));
 }
 
@@ -55,20 +55,21 @@ export function* taskBranchCandidates(
   name: string,
   occupied: readonly string[],
 ): Generator<string> {
-  const parentBlocked = occupied.some((ref) => name.startsWith(ref + "/"));
+  const parentBlocked = occupied.some((ref) => name.startsWith(`${ref}/`));
   const split = parentBlocked ? name.indexOf("/") : name.length;
   for (let i = 1; i <= MAX_CANDIDATES; i++) {
     const candidate =
-      i === 1 ? name : name.slice(0, split) + "-" + i + name.slice(split);
+      i === 1 ? name : `${name.slice(0, split)}-${i}${name.slice(split)}`;
     if (
       !occupied.some(
         (ref) =>
           ref === candidate ||
-          ref.startsWith(candidate + "/") ||
-          candidate.startsWith(ref + "/"),
+          ref.startsWith(`${candidate}/`) ||
+          candidate.startsWith(`${ref}/`),
       )
-    )
+    ) {
       yield candidate;
+    }
   }
 }
 

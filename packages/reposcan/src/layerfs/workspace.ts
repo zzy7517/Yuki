@@ -594,8 +594,9 @@ export async function layerDependency(
       record.source === input.projectPath &&
       record.directory === input.projectId &&
       (input.baseTaskNumber !== undefined || record.branch === base)
-    )
+    ) {
       return { path, record };
+    }
   }
   return undefined;
 }
@@ -606,7 +607,9 @@ async function fromTask<T>(
   use: (source: string) => Promise<T>,
 ): Promise<T> {
   const { path, record } = dependency;
-  if (!record.ready) throw new Error("The dependency is not ready");
+  if (!record.ready) {
+    throw new Error("The dependency is not ready");
+  }
   if ((await probeMount(path)) === "mounted") {
     await owned(path, record);
     return use(path);
@@ -1179,16 +1182,18 @@ export async function prepareLayer(
 ): Promise<Worktree | "occupied" | undefined> {
   return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
+    const hasKnownBranch = (input.known ?? "") !== "";
     // A saved layer outlives its mount. Check ownership before opening it, even
     // when a competing task registered it while our base was being resolved.
     if (
       layer &&
-      input.branchName &&
+      (input.branchName ?? "") !== "" &&
       (layer.directory !== input.projectId ||
         layer.source !== input.projectPath ||
-        (!input.known && input.place !== path))
-    )
+        (!hasKnownBranch && input.place !== path))
+    ) {
       return "occupied";
+    }
     if (!layer) {
       if (!branch) {
         await checkOrphan(path);
@@ -1196,9 +1201,13 @@ export async function prepareLayer(
       }
       const bin = await layerBinary(dirname(resolve(path)));
       const upstream =
-        base && !input.known ? await layerDependency(input, base) : undefined;
+        base !== undefined && base !== "" && !hasKnownBranch
+          ? await layerDependency(input, base)
+          : undefined;
       if (!bin) {
-        if (upstream) throw new Error("The dependency requires LayerFS");
+        if (upstream) {
+          throw new Error("The dependency requires LayerFS");
+        }
         return undefined;
       }
       const cli = new LayerCli(bin, rootOf(path));
@@ -1224,9 +1233,9 @@ export async function prepareLayer(
         }
       };
       const dependency =
-        base && upstream
-          ? await fromTask(upstream, cli, (source) =>
-              seed(
+        base !== undefined && upstream
+          ? await fromTask(upstream, cli, async (source) => {
+              const seeded = await seed(
                 runner,
                 cli,
                 input,
@@ -1234,8 +1243,9 @@ export async function prepareLayer(
                 `refs/heads/${base}`,
                 branch,
                 registerTaskRecord,
-              ),
-            )
+              );
+              return seeded;
+            })
           : undefined;
       if (dependency) baseGone = undefined;
       layer =
@@ -1671,24 +1681,25 @@ export async function takeLayer(
       )) === branchRef &&
       (await git(runner, path, "branch", "--show-current")) === layer.branch;
     // Never drop the only copy of a commit. Verify ancestry in the original project itself.
+    const projectPath = input.projectPath ?? "";
+    const named = input.base?.trim() ?? "";
     const base =
       input.deleteBranch &&
       onlyTask &&
       input.branch === layer.branch &&
-      input.projectPath
+      projectPath !== ""
         ? await cleanupBaseRef(
             runner,
-            input.projectPath,
-            input.base?.trim() || "HEAD",
+            projectPath,
+            named === "" ? "HEAD" : named,
           )
         : null;
     const landed =
-      base &&
-      input.projectPath &&
+      base !== null &&
       (
         await runner.ask(
           ["merge-base", "--is-ancestor", head, base],
-          input.projectPath,
+          projectPath,
           "checking the task branch",
         )
       ).ok;

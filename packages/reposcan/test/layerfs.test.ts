@@ -141,7 +141,7 @@ it.skipIf(process.platform === "win32")(
     );
     writeFileSync(join(second.path, "f"), "bravo");
     git(second.path, "commit", "-qam", "Only on bravo");
-    expect((await take(second.path)).result).toBe("removed");
+    expect(await take(second.path)).toMatchObject({ result: "removed" });
     expect(
       await takeAwayWorktree(runner, {
         path: first.path,
@@ -157,7 +157,7 @@ it.skipIf(process.platform === "win32")(
     expect(reopened.path).toBe(second.path);
     expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("bravo");
   },
-  30000,
+  30_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -174,7 +174,7 @@ it.skipIf(process.platform === "win32")(
     writeFileSync(join(first.path, "f"), "changed");
     git(first.path, "commit", "-qam", "upstream");
     const tip = git(first.path, "rev-parse", "HEAD");
-    expect((await take(first.path)).result).toBe("removed");
+    expect(await take(first.path)).toMatchObject({ result: "removed" });
     const child = await prepareWorktree(runner, {
       ...shared,
       number: 2,
@@ -194,7 +194,7 @@ it.skipIf(process.platform === "win32")(
     expect(reopened.path).toBe(first.path);
     expect(git(reopened.path, "rev-parse", "HEAD")).toBe(tip);
   },
-  30000,
+  30_000,
 );
 
 it.skipIf(process.platform === "win32")(

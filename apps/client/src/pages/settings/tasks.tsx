@@ -57,22 +57,24 @@ export function TaskSettings(
   const promptDraft = signal<string | undefined>(undefined);
   holdHostWhile(saving);
   const settings = () => host.section<TaskBoardSettings>("tasks", "settings");
-  const prefixDraft = signal<string | undefined>(undefined);
-  const prefix = () => prefixDraft() ?? settings()?.branchPrefix ?? "";
+  const prefixDraft = signal<string>();
+  const prefix = (): string => prefixDraft() ?? settings()?.branchPrefix ?? "";
   const prefixField = createFieldValidation(() =>
     isTaskBranchPrefix(prefix().trim())
       ? undefined
       : uiText("taskPrefixInvalid"),
   );
-  async function commitPrefix() {
+  async function commitPrefix(): Promise<void> {
     prefixField.reveal();
-    if (saving() || !prefixField.valid()) return;
+    if (saving() || !prefixField.valid()) {
+      return;
+    }
     const branchPrefix = prefix().trim();
     if (branchPrefix !== settings()?.branchPrefix) {
       saving.set(true);
-      await host.action(() =>
-        host.call("tasks", "setSettings", { branchPrefix }),
-      );
+      await host.action(async () => {
+        await host.call("tasks", "setSettings", { branchPrefix });
+      });
       saving.set(false);
     }
     prefixDraft.set(undefined);
@@ -296,9 +298,14 @@ export function TaskSettings(
                   label={uiText("taskBranchPrefix")}
                   value={prefix()}
                   readonly={saving()}
-                  invalid={!!prefixField.error()}
-                  style={settingFieldStyle(undefined, !!prefixField.error())}
-                  onChange={prefixDraft.set}
+                  invalid={prefixField.error() !== undefined}
+                  style={settingFieldStyle(
+                    undefined,
+                    prefixField.error() !== undefined,
+                  )}
+                  onChange={(text) => {
+                    prefixDraft.set(text);
+                  }}
                   onSubmit={() => void commitPrefix()}
                   onBlur={() => void commitPrefix()}
                 />

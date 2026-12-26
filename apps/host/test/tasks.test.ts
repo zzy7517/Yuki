@@ -1625,15 +1625,13 @@ describe("the task board", () => {
       );
       expect(settings(world)).toEqual(DEFAULTS);
 
-      expect(
-        (await set({ branchPrefix: "team/dev" })).settings.branchPrefix,
-      ).toBe("team/dev");
+      const custom = await set({ branchPrefix: "team/dev" });
+      expect(custom.settings.branchPrefix).toBe("team/dev");
       await expect(set({ branchPrefix: "../escape" })).rejects.toThrow(
-        /branchPrefix/,
+        /branchPrefix/u,
       );
-      expect((await set({ branchPrefix: "yuki" })).settings.branchPrefix).toBe(
-        "yuki",
-      );
+      const restored = await set({ branchPrefix: "yuki" });
+      expect(restored.settings.branchPrefix).toBe("yuki");
       for (const [input, message] of [
         [
           { archiveAfterDays: 5 },
@@ -2123,7 +2121,7 @@ describe("the task board", () => {
       ).tasks;
       expect(builds!.workspace).toEqual({
         ...worktree,
-        base: `#${inRepo!.number}`,
+        base: `#${inRepo?.number}`,
       });
       const [onMain] = (
         await make(world, {

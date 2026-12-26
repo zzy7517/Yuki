@@ -32,13 +32,16 @@ export async function cleanupBaseRef(
   cwd: string,
   base: string,
 ): Promise<string | null> {
-  if (base.startsWith("-")) return null;
+  if (base.startsWith("-")) {
+    return null;
+  }
   if (
     base === "HEAD" ||
     base.startsWith("refs/") ||
-    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(base)
-  )
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(base)
+  ) {
     return base;
+  }
   const answer = await runner.ask(
     [
       "-c",

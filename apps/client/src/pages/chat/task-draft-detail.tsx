@@ -87,14 +87,18 @@ export function TaskDraftDetail(props: {
       : props.message.text;
   const title = signal(initialTitle.trim());
   const branch = createBranchName(() => {
-    if (!host.can("tasks.confirmDraft")) return false;
+    if (!host.can("tasks.confirmDraft")) {
+      return false;
+    }
     const parent = host.tasks().find((one) => one.id === data().parentId);
     const chat = host.conversation(props.message.conversationId);
-    const id = data().projectId ?? parent?.projectId ?? chat?.projectId;
+    const projectId = data().projectId;
+    const id = projectId ?? parent?.projectId ?? chat?.projectId;
     const target = host.projects().find((project) => project.id === id);
-    const ids = data().projectId
-      ? undefined
-      : (parent?.directoryIds ?? chat?.directoryIds);
+    const ids =
+      projectId !== undefined && projectId !== ""
+        ? undefined
+        : (parent?.directoryIds ?? chat?.directoryIds);
     return gitTarget(target, ids);
   }, data().branchSlug);
   const status = signal<TaskDraftStatus>(draftStatus(data()));

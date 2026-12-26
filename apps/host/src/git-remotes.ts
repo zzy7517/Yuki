@@ -155,11 +155,10 @@ export async function inspectCheckout(
   const branch = branchRaw === "" || branchRaw === "HEAD" ? null : branchRaw;
   const symRaw = symRef.ok ? symRef.stdout.trim() : "";
   const prefix = `${primaryRemote}/`;
+  const fallback = branch !== null && !isTaskBranchName(branch) ? branch : null;
   const defaultBranch = symRaw.startsWith(prefix)
     ? symRaw.slice(prefix.length)
-    : branch !== null && !isTaskBranchName(branch)
-      ? branch
-      : null;
+    : fallback;
   const clean =
     cleanReply === undefined
       ? null

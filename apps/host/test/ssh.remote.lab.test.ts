@@ -1179,7 +1179,7 @@ describe.skipIf(LAB === undefined)(
           120_000,
         );
         expect(madeOf(second, task.id)).toEqual({
-          worktree_path: `/home/labnvm/.yuki-remote/worktrees/task-1-${project.primaryDirectoryId!.replaceAll("-", "").slice(0, 8)}`,
+          worktree_path: `/home/labnvm/.yuki-remote/worktrees/task-1-${project.primaryDirectoryId?.replaceAll("-", "").slice(0, 8)}`,
           worktree_branch: "yuki/long-task-2",
         });
         // The first's is in the repository as it was.

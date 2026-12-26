@@ -1581,8 +1581,8 @@ export function isTaskBranchSlug(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.length <= 64 &&
-    /^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}$/.test(value) &&
-    !/^(?:task-\d|sk-|gh[opusr]-|github-pat-|glpat-|xox[baprs]-)/.test(value)
+    /^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}$/u.test(value) &&
+    !/^(?:task-\d|sk-|gh[opusr]-|github-pat-|glpat-|xox[baprs]-)/u.test(value)
   );
 }
 
@@ -1591,8 +1591,8 @@ export function isTaskBranchPrefix(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.length <= 48 &&
-    /^[a-z0-9]+(?:[-/][a-z0-9]+)*$/.test(value) &&
-    !/(?:^|\/)task-\d/.test(value) &&
-    !/^(?:refs|head|main|master|dev|origin)(?:\/|$)/.test(value)
+    /^[a-z0-9]+(?:[-/][a-z0-9]+)*$/u.test(value) &&
+    !/(?:^|\/)task-\d/u.test(value) &&
+    !/^(?:refs|head|main|master|dev|origin)(?:\/|$)/u.test(value)
   );
 }

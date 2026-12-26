@@ -167,8 +167,8 @@ export function proposalStart(input: ToolInput) {
   const slug = branchSlug(input.branch_slug);
   return {
     status,
-    ...(base ? { base } : {}),
-    ...(slug ? { branchSlug: slug } : {}),
+    ...(base !== undefined && base !== "" ? { base } : {}),
+    ...(slug !== undefined ? { branchSlug: slug } : {}),
   };
 }
 

@@ -433,7 +433,7 @@ it("compares a #N dependency against the project default even after the task pre
   git(work, "fetch", "-q", "origin");
   db.close();
   panel = start({ baseBranch: "team/fix-login", baseTaskNumber: 42 });
-  expect((await status()).target).toBe("origin/main");
+  expect(await status()).toMatchObject({ target: "origin/main" });
 });
 
 it("aligns automatic comparison to project default remote branch even if recorded baseRef is a task branch", async () => {

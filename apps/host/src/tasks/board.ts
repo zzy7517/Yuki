@@ -471,13 +471,16 @@ export class TaskBoard {
       directoryId !== null &&
       directoryId === task.workspaces[0]?.directoryId
     ) {
-      if (task.baseTaskNumber !== undefined)
+      if (task.baseTaskNumber !== undefined) {
         return { base: task.baseBranch, baseTaskNumber: task.baseTaskNumber };
+      }
       if (task.baseBranch !== null) {
         // Legacy records stored a task reference as its old default branch.
         const number = taskNumberIn(task.baseBranch);
-        if (number === undefined) return { base: task.baseBranch };
-        const upstream = this.find(String(number));
+        if (number === undefined) {
+          return { base: task.baseBranch };
+        }
+        const upstream = this.find(`#${number}`);
         const branch =
           upstream && branchKnown(graphTaskOf(upstream), directoryId);
         return { base: branch ?? task.baseBranch, baseTaskNumber: number };
@@ -1573,7 +1576,9 @@ export class TaskBoard {
     const number = baseTaskNumber(trimmed, targetProjectId, (ref) =>
       this.find(ref),
     );
-    if (number !== undefined) return number;
+    if (number !== undefined) {
+      return number;
+    }
     if (trimmed.startsWith("-"))
       throw new Error(
         "a base is a branch, a commit or a task's number (#N), not an option of git",
@@ -1905,10 +1910,8 @@ export class TaskBoard {
     } = task;
     const graph = this.graph();
     const baseIn = (at?: string): TaskBaseBranch => {
-      const { base, baseTaskNumber } = this.baseFor(task, at);
-      return (
-        base ?? (baseTaskNumber === undefined ? null : "#" + baseTaskNumber)
-      );
+      const { base, baseTaskNumber: upstream } = this.baseFor(task, at);
+      return base ?? (upstream === undefined ? null : `#${upstream}`);
     };
     const executionConversationId = this.#deps.chats.id(task.id);
     const first = workspaces[0];

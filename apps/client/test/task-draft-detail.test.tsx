@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { test as asyncTest } from "./async-test";
 
 for (const width of [1440, 834, 390]) {
   test(`edit and confirm opens the draft without creating a task at ${width}px`, async () => {
@@ -323,7 +324,7 @@ test("a cross-project draft shows its target project, filters executors to that 
   expect(sent).not.toContain("branchSlug");
 });
 
-test("a Git draft keeps the suggested branch editable, including clearing it", async () => {
+asyncTest("a Git draft allows clearing the suggested branch", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
     urlScheme: "yuki://fixture/inherit-machine",
     locale: "en-US",

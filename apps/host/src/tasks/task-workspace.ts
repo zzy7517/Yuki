@@ -393,7 +393,7 @@ export class TaskWorkspace {
       ...(where.remoteName ? { remoteName: where.remoteName } : {}),
       defaultBranch: where.defaultBranch ?? null,
       ...(where.explicitBase ? { explicitBase: true } : {}),
-      ...(where.taskBranchPrefix
+      ...(where.taskBranchPrefix !== undefined
         ? { taskBranchPrefix: where.taskBranchPrefix }
         : {}),
       ...(typeof saved === "string" ? { savedComparison: saved } : {}),
@@ -911,7 +911,9 @@ export class TaskWorkspace {
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const prefix = this.#deps.settings && branchPrefix(this.#deps.settings);
     const where: BoundCheckout = {
-      ...(prefix && prefix !== "yuki" ? { taskBranchPrefix: prefix } : {}),
+      ...(prefix !== undefined && prefix !== "yuki"
+        ? { taskBranchPrefix: prefix }
+        : {}),
       ...(matchedRepo?.canonicalKey
         ? { canonicalKey: matchedRepo.canonicalKey }
         : {}),
