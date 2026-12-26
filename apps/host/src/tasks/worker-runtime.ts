@@ -18,7 +18,7 @@ import type { Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
 
 type Input = Readonly<Record<string, unknown>>;
-interface WorkerSelection {
+export interface WorkerSelection {
   id: string;
   modelOverride?: string | undefined;
   dispatch?: TaskDispatch;

@@ -47,6 +47,7 @@ import {
   useWindowBackdrop,
 } from "./src/ui/desktop-frame";
 import { WindowCaption } from "./src/ui/window-caption";
+import { DialogOverlay } from "./src/ui/dialog";
 import { NotificationHost } from "./src/components/notifications";
 import { settled } from "./src/components/pending";
 import { scrollbarTheme } from "./src/components/scrollbar";
@@ -439,4 +440,8 @@ function App() {
 
 // Before anything the app does: what a page opened over plain http at another address lacks.
 installRandomUUID();
-mount(App);
+mount(() => (
+  <DialogOverlay.Provider value={NotificationHost}>
+    <App />
+  </DialogOverlay.Provider>
+));

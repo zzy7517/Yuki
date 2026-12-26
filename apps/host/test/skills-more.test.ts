@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { checkUpdates } from "@yuki/machine-library/skills/more";
 import { describe, expect, it } from "vitest";
 import {
   agent,
@@ -108,6 +109,41 @@ function redescribe(repo: string, description: string, subPath = ""): void {
 }
 
 describe("looking for skills", () => {
+  it("probes visible folders but suggests only tracked folders when add fails", async () =>
+    on(async (w) => {
+      const pack = join(w.dir, "pack");
+      for (const dir of [
+        ".git",
+        ".hidden",
+        ".venv",
+        "venv",
+        "node_modules",
+        "src",
+      ]) {
+        skillFolder(join(pack, dir, "kit"), { name: "kit" });
+      }
+      const client = w.client();
+      const { candidates } = await client.call<Probe>("probe", { where: pack });
+      expect(candidates.map(({ key }) => key)).toEqual(["src/kit", "venv/kit"]);
+      const refusal = await refused(
+        client.call("add", { source: "folder", path: pack }),
+      );
+      expect(refusal.code).toBe("noSkill");
+      expect(refusal.detail).toContain(".hidden/kit, src/kit");
+      expect(refusal.detail).not.toMatch(/\.git|venv|node_modules/);
+    }));
+
+  it("keeps sibling skills selectable when a single folder exceeds the descent threshold", async () =>
+    on(async (w) => {
+      const pack = join(w.dir, "pack");
+      const names = Array.from({ length: 201 }, (_, i) => `skill-${i}`);
+      for (const name of names) skillFolder(join(pack, name), { name });
+      const { candidates } = await w
+        .client()
+        .call<Probe>("probe", { where: pack });
+      expect(candidates.map(({ key }) => key)).toEqual(names.sort());
+    }));
+
   it("lists every skill in a folder of this computer's, to a depth; those chosen are brought in, and one whose name is taken is said", async () =>
     on(async (w) => {
       const pack = join(w.dir, "pack");
@@ -475,6 +511,40 @@ describe("a new skill", () => {
 });
 
 describe("a skill's other files", () => {
+  it("copies and lists generated files without treating changes to them as edits", async () =>
+    on(async (w) => {
+      const generated = [
+        "node_modules/dep/index.js",
+        "venv/bin/python",
+        ".venv/bin/python",
+        "__pycache__/cache",
+        "script.pyc",
+        "package-lock.json",
+      ];
+      const source = skillFolder(join(w.dir, "kit"), { name: "kit" });
+      for (const path of [...generated, ".hidden/config", "sub/.git/HEAD"])
+        file(join(source, path));
+      const client = w.client();
+      const { skill } = await client.call<{ skill: Skill }>("add", {
+        source: "folder",
+        path: source,
+      });
+      const folder = w.library(skill.id);
+      expect(existsSync(join(folder, "sub/.git"))).toBe(false);
+      const { files } = await client.call<{ files: { path: string }[] }>(
+        "files",
+        { id: skill.id },
+      );
+      expect(files.map(({ path }) => path).sort()).toEqual(
+        ["SKILL.md", ".hidden/config", ...generated].sort(),
+      );
+      for (const path of generated)
+        writeFileSync(join(folder, path), "changed");
+      expect(now(w, skill).edited).toBe(false);
+      writeFileSync(join(folder, ".hidden/config"), "changed");
+      expect(now(w, skill).edited).toBe(true);
+    }));
+
   it("are listed, and one is read as text; never out of the folder, never through a link, never what is not text", async () =>
     on(async (w) => {
       const skill = await add(w, "kit");
@@ -539,6 +609,37 @@ describe("a skill's other files", () => {
 });
 
 describe("every repository at once", () => {
+  it("checks each Git skill once, keeps three checks in flight and continues after a failure", async () => {
+    const ids = ["a", "b", "c", "d", "e"];
+    const checked: string[] = [];
+    const warnings: string[] = [];
+    let active = 0;
+    let peak = 0;
+    let published = 0;
+    await checkUpdates(
+      {
+        gitRows: () => ids.map((id) => ({ id, name: id, update: null })),
+        look: async (id) => {
+          checked.push(id);
+          active += 1;
+          peak = Math.max(peak, active);
+          await Promise.resolve();
+          active -= 1;
+          if (id === "b") throw new Error("unavailable");
+        },
+        changed: () => {
+          published += 1;
+        },
+        views: () => [],
+      },
+      (message) => warnings.push(message),
+    );
+    expect(peak).toBe(3);
+    expect(checked.sort()).toEqual(ids);
+    expect(warnings).toEqual([expect.stringContaining("b: unavailable")]);
+    expect(published).toBe(1);
+  });
+
   it("is looked at, and every skill that waits for an update is updated; one changed here waits unless told to let go of what was changed", async () =>
     on(async (w) => {
       const one = repository(join(w.dir, "one"), "one");

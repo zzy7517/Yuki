@@ -10,6 +10,11 @@
  * how a reply a dead process left in flight ends.
  */
 import {
+  CONTEXT_CLEARED_SQL,
+  IN_FLIGHT_SQL,
+  MENTION_WAKE_SQL,
+} from "./message-queries";
+import {
   messageArtifactCitationsOf,
   type ChatNameSource,
   type MessageKind,
@@ -18,6 +23,7 @@ import {
   type MemberStatus,
   type MemberView,
 } from "@yuki/client-contracts";
+import { bindParticipantSession } from "./participant-session";
 import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
 import { type Row, type Store, newId } from "../store";
@@ -98,16 +104,6 @@ const LISTED_CHAT = "scope != 'task' AND deleted_at IS NULL";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
-
-/** Statuses a reply is in flight in. */
-export const IN_FLIGHT: readonly MessageStatus[] = [
-  "queued",
-  "working",
-  "waiting_for_input",
-  "stopping",
-];
-
-const IN_FLIGHT_SQL = `(${IN_FLIGHT.map((status) => `'${status}'`).join(", ")})`;
 
 function conversationOf(
   row: Row,
@@ -1066,18 +1062,18 @@ export class Conversations {
     return this.require(conversationId);
   }
 
-  /** The session that holds a member's side of the conversation. */
-  setSession(
+  /** Attaching an existing session must not replay messages the agent already saw. */
+  attachSession(
     conversationId: string,
     agentId: string,
-    sessionId: string | null,
+    sessionId: string,
   ): void {
-    this.#store.run(
-      "UPDATE participant SET session_id = ? WHERE conversation_id = ? AND agent_id = ?",
-      sessionId,
+    bindParticipantSession(this.#store, {
       conversationId,
       agentId,
-    );
+      sessionId,
+      lastSeq: "keep",
+    });
   }
 
   /** How far a member has been shown the timeline: what it is told at its next wake comes after. */
@@ -1597,7 +1593,7 @@ export class Timeline {
     return this.#store
       .all<Row>(
         `SELECT ${MESSAGE_COLUMNS} FROM message
-          WHERE conversation_id = ? AND kind = 'system' AND json_extract(data, '$.event') = 'context_cleared'
+          WHERE conversation_id = ? AND kind = 'system' AND ${CONTEXT_CLEARED_SQL}
           ORDER BY seq`,
         conversationId,
       )
@@ -1610,7 +1606,7 @@ export class Timeline {
   countWakes(conversationId: string, rootMessageId: string): number {
     return (
       this.#store.value<number>(
-        "SELECT COUNT(*) FROM message WHERE conversation_id = ? AND root_message_id = ? AND author = 'agent' AND json_extract(data, '$.wokeBy') = 'mention'",
+        `SELECT COUNT(*) FROM message WHERE conversation_id = ? AND root_message_id = ? AND author = 'agent' AND ${MENTION_WAKE_SQL}`,
         conversationId,
         rootMessageId,
       ) ?? 0

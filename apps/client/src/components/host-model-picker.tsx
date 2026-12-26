@@ -5,7 +5,7 @@ import { Select } from "nsh/base";
 import { uiText } from "../i18n";
 import { useModels } from "../services/models";
 import { Icon, Label } from "../ui/text";
-import { canHover, touchRow, touchScreen } from "./menu";
+import { canHover, touchRow, touchScreen } from "./pointer";
 import { screenInsets } from "./safe-area";
 import {
   colors,

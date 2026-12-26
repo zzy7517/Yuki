@@ -5,7 +5,7 @@ import { context, View } from "nsh";
 import { pickerTarget } from "../components/element-picker";
 import { colors, row } from "../components/theme";
 import { control, icon, sizes, space, weight } from "../components/tokens";
-import { StatusDot } from "./badge";
+import { StatusDot } from "../components/status-dot";
 import { BackButton } from "./button";
 import { WindowChrome } from "./desktop-frame";
 import { Label } from "./text";

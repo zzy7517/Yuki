@@ -8,7 +8,11 @@ import {
   type TaskActivityView,
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
-import { IN_FLIGHT, type MessageRecord } from "../conversations/store";
+import type { MessageRecord } from "../conversations/store";
+import {
+  IN_FLIGHT,
+  LAST_RUN_REPLY_SQL,
+} from "../conversations/message-queries";
 import type { Engine } from "../conversations/engine";
 import {
   effectiveDirectoriesOf,
@@ -124,7 +128,7 @@ export class TaskChats {
         taskId,
       );
       if (session && member)
-        this.engine.conversations.setSession(chat.id, member, session);
+        this.engine.conversations.attachSession(chat.id, member, session);
       return chat.id;
     });
   }
@@ -274,8 +278,7 @@ export class TaskChats {
    * queued while the executor is finishing. */
   #lastReply(conversationId: string, runId: string) {
     const id = this.store.value<string>(
-      `SELECT id FROM message WHERE conversation_id = ? AND author = 'agent'
-       AND json_extract(data, '$.taskRunId') = ? ORDER BY seq DESC LIMIT 1`,
+      `SELECT id ${LAST_RUN_REPLY_SQL}`,
       conversationId,
       runId,
     );

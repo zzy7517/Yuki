@@ -22,7 +22,7 @@ import {
 import { trackPopup } from "../ui/behaviors/dismissable";
 import { uiText } from "../i18n";
 import { Compact } from "./density";
-import { EmptyState } from "./empty-state";
+import { EmptyMenu } from "../ui/empty";
 import { menuMotion } from "./motion";
 import { screenInsets } from "./safe-area";
 import { SmoothScroll } from "./smooth-scroll";
@@ -258,7 +258,7 @@ export function MenuFrame(props: {
       >
         {props.children}
         <If when={props.empty}>
-          {(text) => <MenuEmpty text={text()} native={native} />}
+          {(text) => <NoMenuChoices text={text()} native={native} />}
         </If>
       </View>
       <If when={page()}>
@@ -451,14 +451,10 @@ function MenuBack(props: { title: string; onBack: () => void }) {
 
 /** A menu with nothing to choose: one muted line, no art, no button. In a menu the platform
  * draws, a disabled item holds it. */
-function MenuEmpty(props: { text: string; native: boolean }) {
+function NoMenuChoices(props: { text: string; native: boolean }) {
   const line = (
-    <EmptyState
-      size="menu"
-      status="empty"
-      loading={null}
-      error={null}
-      empty={{ title: props.text }}
+    <EmptyMenu
+      title={props.text}
       style={inSheet() ? { paddingHorizontal: space[16] } : undefined}
     />
   );

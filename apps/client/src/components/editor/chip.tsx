@@ -1,8 +1,8 @@
 import type { JSX } from "nsh";
 import type { IconName } from "../icons";
 import { Image, signal, Text, View } from "nsh";
-import { canHover } from "../menu";
-import { Icon } from "../text";
+import { canHover } from "../pointer";
+import { Icon } from "../../ui/text";
 import {
   colors,
   focusRing,

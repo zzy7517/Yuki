@@ -21,8 +21,6 @@ import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 import { hint } from "./tooltip";
 
-export { hint } from "./tooltip";
-
 export function Button(props: {
   testID?: string;
   label: string;

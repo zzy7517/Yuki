@@ -2,7 +2,7 @@ import type { GenerationRate } from "@yuki/client-contracts";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { colors, Label, row } from "../../components";
-import { hint } from "../../ui/button";
+import { hint } from "../../ui/tooltip";
 import type { EditorHandle } from "../../components/editor/editor";
 import { RollingNumber } from "../../components/rolling-number";
 import { space } from "../../components/tokens";

@@ -1,14 +1,18 @@
 import { trackPopup } from "./behaviors/dismissable";
 import type { JSX, ViewStyle } from "nsh";
 import type { DialogProps } from "nsh/base";
-import { cleanup, computed, Overlay, signal, View, windowSize } from "nsh";
+import {
+  cleanup,
+  computed,
+  context,
+  Overlay,
+  signal,
+  View,
+  windowSize,
+} from "nsh";
 import { Dialog } from "nsh/base";
 import { Regular } from "../components/density";
 import { fade, fadeIn, fadeOut, motion, passing } from "../components/motion";
-import {
-  NotificationDepth,
-  NotificationHost,
-} from "../components/notifications";
 import { screenInsets } from "../components/safe-area";
 import { colors, fill, row } from "../components/theme";
 import {
@@ -36,17 +40,20 @@ const grabberWidth = 36;
 /** The header bar: a phone sheet's (44 with no divider under it), a stepped dialog's. */
 const headerHeight = { sheet: 40, plainSheet: 44, step: 48 } as const;
 
-/**
- * Shared native `<Dialog>` primitive that mounts the unified `NotificationHost` inside its native
- * top-level layer so Toasts, Progress Notifications, and Host Error alerts stay above its backdrop.
- */
+/** An app can supply a surface for notices above the active native dialog or overlay. */
+export const DialogOverlay = context<
+  (props: { depth: number; active: boolean; phone?: boolean }) => JSX.Element
+>(() => null);
+const DialogDepth = context<() => number>(() => 0);
+
 export function NativeDialog(
   props: DialogProps & { leaving?: boolean; phone?: boolean },
 ) {
   trackPopup(() => props.open !== false);
-  const parentDepth = NotificationDepth();
+  const Notices = DialogOverlay();
+  const parentDepth = DialogDepth();
   const depth = () => parentDepth() + 1;
-  // Memoize children so sibling NotificationHost overlay updates never re-evaluate or remount the dialog body.
+  // Overlay updates must not remount the dialog body.
   const content = computed(() => props.children);
   return (
     <Dialog
@@ -80,10 +87,8 @@ export function NativeDialog(
       ios={props.ios}
       android={props.android}
     >
-      <NotificationDepth.Provider value={depth}>
-        {content()}
-      </NotificationDepth.Provider>
-      <NotificationHost
+      <DialogDepth.Provider value={depth}>{content()}</DialogDepth.Provider>
+      <Notices
         active={props.open !== false && !props.leaving}
         phone={props.phone}
         depth={depth()}
@@ -335,7 +340,8 @@ export function Modal(props: {
       {panel()}
     </View>
   );
-  const parentDepth = NotificationDepth();
+  const Notices = DialogOverlay();
+  const parentDepth = DialogDepth();
   const modalDepth = () => parentDepth() + 1;
   return (
     <Each of={[Boolean(props.overPhoneNavigation) || !props.phone]}>
@@ -343,11 +349,11 @@ export function Modal(props: {
         overlay() ? (
           <>
             <Overlay style={fill}>
-              <NotificationDepth.Provider value={modalDepth}>
+              <DialogDepth.Provider value={modalDepth}>
                 {dialog(true)}
-              </NotificationDepth.Provider>
+              </DialogDepth.Provider>
             </Overlay>
-            <NotificationHost
+            <Notices
               active={!leaving()}
               phone={props.phone}
               depth={modalDepth()}

@@ -1,12 +1,6 @@
-/*
- * The library's auxiliary calls:
- * - Finding skills in a local folder or repository (`probe`) and installing chosen ones (`install`).
- * - Reading the files of a skill's folder (`files`, `readFileOf`) for both catalog and native skills.
- * - Checking and applying git updates across all git-sourced skills (`checkUpdates`, `updateAll`).
- */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import type {
   SkillCandidateView,
   SkillFileView,
@@ -18,55 +12,28 @@ import { messageOf } from "@yuki/host-core/store";
 import { Refusal } from "@yuki/host-core/wire";
 import type { NewSkill, SkillRow } from "./catalog";
 import { identityOf } from "./frontmatter";
-import { skillFile, withHome } from "./files";
+import { probeFolders, skillFile, withHome } from "./files";
 import { said } from "./place";
 import type { Library } from "./index";
 
-/** How deep inside what was pointed at skills are looked for. */
-const DEPTH = 3;
+type RepositoryAccess = Pick<Library, "address" | "fetched">;
+type ProbeLibrary = RepositoryAccess & Pick<Library, "taken">;
+type InstallLibrary = RepositoryAccess &
+  Pick<Library, "takeIn" | "one" | "changed">;
+type UpdateRow = Pick<SkillRow, "id" | "name" | "update">;
+interface UpdateLibrary extends Pick<Library, "look" | "changed" | "views"> {
+  gitRows(): readonly UpdateRow[];
+}
 
-/** How many skills one look names. */
-const SHOWN = 200;
-
-/** How many files of a skill's folder are listed. */
-const FILES_SHOWN = 500;
-
-/** The largest file of a skill's folder that is read as text. */
-const FILE_MAX = 256 * 1024;
-
-/** How many repositories are asked at once when every one is looked at. */
-const AT_ONCE = 3;
+const MAX_LISTED_FILES = 500;
+const MAX_TEXT_BYTES = 256 * 1024;
+const UPDATE_CONCURRENCY = 3;
 
 const NO_SKILL =
   "has no SKILL.md, and no folder in it, to a depth of three, has one";
 
-/* ---------------------------------------------------------------- looking for skills */
-
-function skillsAll(folder: string): string[] {
-  const found: string[] = [];
-  const walk = (dir: string, under: string, depth: number): void => {
-    if (depth > DEPTH || found.length >= SHOWN) return;
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      const path = join(dir, entry.name);
-      const relative = under === "" ? entry.name : `${under}/${entry.name}`;
-      if (skillFile(path) !== undefined) found.push(relative);
-      else walk(path, relative, depth + 1);
-    }
-  };
-  walk(folder, "", 1);
-  return found.sort();
-}
-
 function candidates(
-  library: Library,
+  library: Pick<Library, "taken">,
   root: string,
   folders: readonly string[],
 ): SkillCandidateView[] {
@@ -92,15 +59,9 @@ function candidates(
   });
 }
 
-function rootOf(dir: string, subPath: string | null): string {
-  let root = dir;
-  for (const part of (subPath ?? "").split("/"))
-    if (part !== "") root = dirname(root);
-  return root;
-}
-
 export async function probe(
-  library: Library,
+  library: ProbeLibrary,
+  home: string,
   where: string,
 ): Promise<SkillLibraryResults["probe"]> {
   const shown = where.trim();
@@ -108,7 +69,7 @@ export async function probe(
     throw new Refusal("noSkill", "write where to look for skills", {
       detail: "a folder on this computer, or a repository's address",
     });
-  const path = resolve(withHome(shown, library.home()));
+  const path = resolve(withHome(shown, home));
   const isFolder = (): boolean => {
     try {
       return statSync(path).isDirectory();
@@ -117,7 +78,7 @@ export async function probe(
     }
   };
   if (isFolder()) {
-    const folders = skillFile(path) === undefined ? skillsAll(path) : [""];
+    const folders = skillFile(path) === undefined ? probeFolders(path) : [""];
     if (folders.length === 0)
       throw new Refusal("noSkill", `${shown} ${NO_SKILL}`, { path: shown });
     return {
@@ -137,7 +98,7 @@ export async function probe(
   return await library.fetched(address, async (got) => {
     const folders =
       address.subPath === null
-        ? skillsAll(got.dir)
+        ? probeFolders(got.dir)
         : skillFile(got.dir) === undefined
           ? []
           : [address.subPath];
@@ -145,11 +106,7 @@ export async function probe(
       throw new Refusal("noSkill", `${shown} ${NO_SKILL}`, { path: shown });
     return {
       from: { kind: "git", url: address.url, ref: address.ref },
-      candidates: candidates(
-        library,
-        rootOf(got.dir, address.subPath),
-        folders,
-      ),
+      candidates: candidates(library, got.root, folders),
     };
   });
 }
@@ -183,14 +140,13 @@ function fromOf(value: unknown, home: string): SkillFrom {
   throw new TypeError("skills.install: from is a folder or a repository");
 }
 
-/* ---------------------------------------------------------------- installing skills */
-
 export async function install(
-  library: Library,
+  library: InstallLibrary,
+  home: string,
   rawFrom: unknown,
   keys: readonly string[],
 ): Promise<SkillLibraryResults["install"]> {
-  const from = fromOf(rawFrom, library.home());
+  const from = fromOf(rawFrom, home);
   const asked = [...new Set(keys)];
   for (const key of asked) safeKey(key);
   if (asked.length === 0)
@@ -226,9 +182,8 @@ export async function install(
       from.ref === null ? {} : { ref: from.ref },
     );
     await library.fetched(address, async (got) => {
-      const root = rootOf(got.dir, address.subPath);
       for (const key of asked) {
-        const dir = key === "" ? root : join(root, ...key.split("/"));
+        const dir = key === "" ? got.root : join(got.root, ...key.split("/"));
         await take(
           key,
           dir,
@@ -247,21 +202,11 @@ export async function install(
   return { skills, failed };
 }
 
-/* ---------------------------------------------------------------- a skill's other files */
-
-function folderForRead(library: Library, id: string): string {
-  return library.readableFolderOf(id);
-}
-
-/** The files of a skill's folder, by their paths from it. A link is not listed: it is not the skill's own. */
-export async function files(
-  library: Library,
-  id: string,
-): Promise<SkillFileView[]> {
-  const folder = folderForRead(library, id);
+/** List ordinary files, including generated files, without following symlinks. */
+export async function files(folder: string): Promise<SkillFileView[]> {
   const out: SkillFileView[] = [];
   const walk = async (dir: string, under: string): Promise<void> => {
-    if (out.length >= FILES_SHOWN) return;
+    if (out.length >= MAX_LISTED_FILES) return;
     const entries = await readdir(dir, { withFileTypes: true });
     entries.sort(
       (a, b) =>
@@ -269,7 +214,7 @@ export async function files(
         a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
-      if (out.length >= FILES_SHOWN) return;
+      if (out.length >= MAX_LISTED_FILES) return;
       const path = join(dir, entry.name);
       const relative = under === "" ? entry.name : `${under}/${entry.name}`;
       if (entry.isSymbolicLink()) continue;
@@ -284,11 +229,9 @@ export async function files(
 
 /** A text file of a skill's folder, by its path from it: never through a link, never out of it. */
 export async function readFileOf(
-  library: Library,
-  id: string,
+  folder: string,
   path: string,
 ): Promise<SkillLibraryResults["readFile"]> {
-  const folder = folderForRead(library, id);
   const relative = path.replace(/\\/g, "/");
   safeKey(relative);
   if (relative === "")
@@ -303,7 +246,7 @@ export async function readFileOf(
     throw new Refusal("notAFile", `${path} is not a file of the skill`, {
       path,
     });
-  if (entry.size > FILE_MAX)
+  if (entry.size > MAX_TEXT_BYTES)
     throw new Refusal("tooLarge", `${path} is larger than a page shows`, {
       path,
     });
@@ -313,36 +256,29 @@ export async function readFileOf(
   return { path: relative, text };
 }
 
-/* ---------------------------------------------------------------- every repository at once */
-
-async function aFew<T>(
-  items: readonly T[],
-  work: (item: T) => Promise<void>,
+/** Workers share an iterator so each skill is processed once. */
+async function forGitSkills(
+  rows: readonly UpdateRow[],
+  work: (row: UpdateRow) => Promise<void>,
 ): Promise<void> {
-  let at = 0;
-  const lane = async (): Promise<void> => {
-    while (at < items.length) {
-      const item = items[at];
-      at += 1;
-      await work(item as T);
-    }
+  const pending = rows.values();
+  const worker = async (): Promise<void> => {
+    for (const row of pending) await work(row);
   };
   await Promise.all(
-    Array.from({ length: Math.min(AT_ONCE, items.length) }, lane),
+    Array.from({ length: Math.min(UPDATE_CONCURRENCY, rows.length) }, worker),
   );
 }
 
-export async function checkUpdates(library: Library): Promise<SkillView[]> {
-  const rows: SkillRow[] = library
-    .rows()
-    .filter((row) => row.sourceKind === "git");
-  await aFew(rows, async (row) => {
+export async function checkUpdates(
+  library: UpdateLibrary,
+  warn: (message: string) => void,
+): Promise<SkillView[]> {
+  await forGitSkills(library.gitRows(), async (row) => {
     try {
       await library.look(row.id);
     } catch (error) {
-      library.warn(
-        `[skills] could not look at ${row.name}: ${messageOf(error)}`,
-      );
+      warn(`[skills] could not look at ${row.name}: ${messageOf(error)}`);
     }
   });
   library.changed();
@@ -350,17 +286,16 @@ export async function checkUpdates(library: Library): Promise<SkillView[]> {
 }
 
 export async function updateAll(
-  library: Library,
+  library: UpdateLibrary & Pick<Library, "git" | "bring">,
   replaceEdited: boolean,
 ): Promise<SkillLibraryResults["updateAll"]> {
   const failed: { id: string; why: string }[] = [];
-  const rows = library.rows().filter((row) => row.sourceKind === "git");
-  await aFew(rows, async (row) => {
+  await forGitSkills(library.gitRows(), async (row) => {
     try {
       let waiting = row.update;
       if (waiting === null) {
         await library.look(row.id);
-        waiting = library.require(row.id).update;
+        waiting = library.git(row.id).update;
       }
       if (waiting?.state === "available")
         await library.bring(row.id, replaceEdited);

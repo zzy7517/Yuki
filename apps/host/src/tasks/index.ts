@@ -13,6 +13,7 @@
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
+import { TASK_RESULT_SQL } from "../conversations/message-queries";
 import { BugReviews, reviewTool } from "./bug-review";
 import { reviewResolver, workerRuntime } from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
@@ -213,6 +214,7 @@ export interface TasksDeps {
   projects: Pick<
     Projects,
     | "get"
+    | "require"
     | "list"
     | "directory"
     | "legacyDirectories"
@@ -654,16 +656,11 @@ export class Tasks {
         return deps.globalLeader?.()?.conversationId !== id;
       },
       alreadyDelivered: (conversationId, taskId) =>
-        Number(
-          deps.store.value<number>(
-            `SELECT COUNT(*) FROM message
-              WHERE conversation_id = ?
-                AND json_extract(data, '$.event') = 'task_result'
-                AND json_extract(data, '$.taskId') = ?`,
-            conversationId,
-            taskId,
-          ) ?? 0,
-        ) > 0,
+        deps.store.value(
+          `SELECT 1 FROM message WHERE conversation_id = ? AND ${TASK_RESULT_SQL} LIMIT 1`,
+          conversationId,
+          taskId,
+        ) !== undefined,
       post: deps.post,
       warn: deps.warn,
       reactToResults: () => boardSettings(deps.settings).reactToResults,
@@ -2276,8 +2273,7 @@ export class Tasks {
           }>(
             `SELECT id, text, data FROM message
               WHERE conversation_id = ?
-                AND json_extract(data, '$.event') = 'task_result'
-                AND json_extract(data, '$.taskId') = ?
+                AND ${TASK_RESULT_SQL}
               ORDER BY seq DESC LIMIT 1`,
             conversationId,
             taskId,

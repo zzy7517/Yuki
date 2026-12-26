@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
 import {
@@ -16,24 +16,19 @@ import {
   type InboxTaskFacts,
 } from "../src/tasks/inbox";
 
-const dirs: string[] = [];
-
-afterEach(() => {
-  for (const dir of dirs.splice(0))
-    rmSync(dir, { recursive: true, force: true });
-});
-
-function open(): TaskInbox {
-  const dir = mkdtempSync(join(tmpdir(), "yuki-inbox-"));
-  dirs.push(dir);
-  const db = openDatabase(join(dir, "yuki.sqlite"));
+function open(
+  onChange?: () => void,
+  clock = () => 1_700_000_000_000,
+): TaskInbox {
+  const db = openDatabase(":memory:");
+  onTestFinished(() => db.close());
   applyMigrations(
     db,
     loadMigrations(
       fileURLToPath(new URL("../src/migrations/", import.meta.url)),
     ),
   );
-  return new TaskInbox(new Store(db), () => 1_700_000_000_000);
+  return new TaskInbox(new Store(db), clock, onChange);
 }
 
 function activity(
@@ -734,9 +729,35 @@ describe("the inbox table", () => {
     ]);
   });
 
+  it("archives only matching rows once and clears snoozes without consulting the clock", () => {
+    const change = vi.fn();
+    const clock = vi.fn(() => now);
+    const inbox = open(change, clock);
+    inbox.sync(
+      task({ status: "backlog", activities: [backlogCreated("create", now)] }),
+      now,
+    );
+    inbox.snooze(["t1"], now + 5000, now);
+    change.mockClear();
+    clock.mockClear();
+
+    const ids = ["gone", "t1", "t1"];
+    expect(inbox.archive(ids)).toEqual(["t1"]);
+    expect(inbox.archive(ids)).toEqual([]);
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(clock).not.toHaveBeenCalled();
+    expect(inbox.unarchive(ids)).toEqual(["t1"]);
+    expect(inbox.unarchive(ids)).toEqual([]);
+    expect(change).toHaveBeenCalledTimes(2);
+    expect(inbox.get("t1")).toMatchObject({
+      archived: false,
+      snoozeUntil: null,
+    });
+  });
+
   it("is still there after the inbox is opened again", () => {
     const dir = mkdtempSync(join(tmpdir(), "yuki-inbox-"));
-    dirs.push(dir);
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const path = join(dir, "yuki.sqlite");
     const db = openDatabase(path);
     applyMigrations(
@@ -755,10 +776,10 @@ describe("the inbox table", () => {
     first.markRead(["t1"], false, now);
     db.close();
     const again = openDatabase(path);
+    onTestFinished(() => again.close());
     const second = new TaskInbox(new Store(again), () => now);
     expect(second.get("t1")?.unread).toBe(false);
     expect(second.list("open", undefined, now)).toHaveLength(1);
-    again.close();
   });
 
   it("follows the task's current title, number and status when no new event arrives", () => {

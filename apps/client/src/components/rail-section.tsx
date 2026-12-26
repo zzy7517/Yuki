@@ -1,7 +1,7 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { colors, focusRing, row } from "./theme";
-import { Icon, Label } from "./text";
+import { Icon, Label } from "../ui/text";
 import { icon, radius, space, weight } from "./tokens";
 
 /** The height of a section's name, and of a row that says one thing about what the page is of. */
