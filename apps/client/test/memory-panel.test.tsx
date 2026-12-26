@@ -217,12 +217,52 @@ test("SQLite raw log index shows project memory on direct chats, lists L0 cache 
   expect(app.shows("text:Could not load memory")).toBe(false);
 });
 
-test("SQLite panel hides L0 evidence button on older hosts without conversations.readMemoryEvents", async () => {
+test("SQLite panel hides L0 evidence and restore controls on older hosts without new capabilities", async () => {
   const app = await show("sqliteLegacy");
   await app.waitFor("label:Project memory");
   await app.press("label:Project memory");
   await app.waitFor("text:merge_policy: Use squash merge");
   expect(app.shows("label:Evidence")).toBe(false);
+  expect(app.shows("label:Inactive (1)")).toBe(false);
+  expect(app.shows("label:Restore")).toBe(false);
+});
+
+test("SQLite panel folds invalidated and superseded L0 entries and restores them in one click", async () => {
+  const app = await show("sqlite");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:merge_policy: Use squash merge");
+  await app.waitFor("text:2026-12-20");
+  expect(app.shows("text:merge_policy: Use merge commit")).toBe(false);
+  expect(app.shows("text:stale_ttl_note: Expired TTL cache entry")).toBe(false);
+  await app.waitFor("label:Inactive (1)");
+
+  // Invalidating active entry moves it into Inactive (2)
+  await app.press("label:Invalidate");
+  expect(app.shows("text:merge_policy: Use squash merge")).toBe(false);
+  await app.waitFor("label:Inactive (2)");
+
+  // Expand inactive entries and inspect both Invalidated and Superseded rows
+  await app.press("label:Inactive (2)");
+  await app.waitFor("text:merge_policy: Use squash merge");
+  await app.waitFor("text:Invalidated");
+  await app.waitFor("text:merge_policy: Use merge commit");
+  await app.waitFor("text:Superseded");
+
+  // Restore the first inactive entry (`Use squash merge`) back to active
+  await app.press("label:Restore >> nth=0");
+  await app.waitFor("label:Inactive (1)");
+  expect(app.shows("text:merge_policy: Use squash merge")).toBe(true);
+  expect(app.shows("text:Invalidated")).toBe(false);
+  expect(app.shows("text:Superseded")).toBe(true);
+
+  // Restoring the remaining superseded entry (`Use merge commit`) supersedes `Use squash merge`
+  await app.press("label:Restore");
+  await app.press("label:Inactive (1)");
+  await app.waitFor("text:merge_policy: Use merge commit");
+  expect(app.shows("label:Inactive (1)")).toBe(true);
+  expect(app.shows("text:merge_policy: Use squash merge")).toBe(false);
+  expect(app.shows("text:Superseded")).toBe(false);
 });
 
 test("dual-enabled Global Leader memory panel switches cleanly between long-term memory and SQLite raw logs", async () => {
