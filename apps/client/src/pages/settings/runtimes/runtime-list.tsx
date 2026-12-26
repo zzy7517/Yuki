@@ -1,8 +1,10 @@
 import type {
+  AgentRuntimeAccount,
   AgentRuntimeInfo,
   MachineView,
   ProviderUsage,
 } from "@yuki/client-contracts";
+import type { JSX } from "nsh";
 import type { RuntimeListing } from "./listing";
 import { computed, signal, View } from "nsh";
 import { Button, colors, Label, row, Selectable } from "../../../components";
