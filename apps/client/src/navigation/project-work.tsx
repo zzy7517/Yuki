@@ -63,6 +63,7 @@ import {
   nativeChildStatusTone,
 } from "../pages/chat/children";
 import { taskExecutorRuntime } from "../pages/tasks/facts";
+import { TaskPinMark } from "../pages/tasks/priority-badge";
 import { runStateText } from "../pages/tasks/run-state";
 import { statusName, TaskGlyph } from "../pages/tasks/status";
 import { followSession, useHost } from "../services/host";
@@ -734,20 +735,11 @@ function ProjectTask(props: {
                 </Label>
               </If>
             </View>
-            <If when={props.task.pinned === true}>
-              <View
-                testID={`task-pin-mark-${props.task.id}`}
-                accessibilityLabel={uiText("taskPriorityPinned")}
-                tooltip={hint(uiText("taskPriorityPinned"), c)}
-                style={{ flexShrink: 0 }}
-              >
-                <Icon
-                  name="pin"
-                  size={icon.sm}
-                  tone={selected() ? "mutedInk" : "muted"}
-                />
-              </View>
-            </If>
+            <TaskPinMark
+              pinned={props.task.pinned}
+              selected={selected()}
+              testID={`task-pin-mark-${props.task.id}`}
+            />
             <If when={count()}>
               <View
                 style={{ ...row, gap: space[4], flexShrink: 0 }}

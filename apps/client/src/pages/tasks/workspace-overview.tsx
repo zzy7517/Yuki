@@ -21,7 +21,6 @@ import {
   colors,
   focusRing,
   grow,
-  Icon,
   Label,
   row,
   type Layout,
@@ -64,6 +63,7 @@ import {
   type OverviewFilter,
   type Stage,
 } from "./overview-model";
+import { TaskPinMark } from "./priority-badge";
 import { statusName, TaskGlyph } from "./status";
 
 const columnWidth = 1080;
@@ -401,16 +401,10 @@ function OverviewRow(props: {
           >
             {task().title}
           </Label>
-          <If when={task().pinned === true}>
-            <View
-              testID={`overview-pin-mark-${task().id}`}
-              accessibilityLabel={uiText("taskPriorityPinned")}
-              tooltip={hint(uiText("taskPriorityPinned"), c)}
-              style={{ flexShrink: 0 }}
-            >
-              <Icon name="pin" size={icon.sm} tone="muted" />
-            </View>
-          </If>
+          <TaskPinMark
+            pinned={task().pinned}
+            testID={`overview-pin-mark-${task().id}`}
+          />
           <If when={!props.compact && impact()}>
             <Label variant="caption" tone="muted">
               {impact()}

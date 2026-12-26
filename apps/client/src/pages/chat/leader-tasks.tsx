@@ -1,6 +1,6 @@
 import type { Layout } from "../../components";
 import { cleanup, computed, signal, View } from "nsh";
-import { colors, Icon, Label, row } from "../../components";
+import { colors, Label, row } from "../../components";
 import { canHover } from "../../components/menu";
 import { hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
@@ -17,9 +17,10 @@ import {
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
-import { Disclosure, hint, Tooltip } from "../../ui";
+import { Disclosure, Tooltip } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { taskExecutorRuntime } from "../tasks/facts";
+import { TaskPinMark } from "../tasks/priority-badge";
 import {
   type ClassifiedLeaderTask,
   describeLeaderTaskState,
@@ -465,16 +466,10 @@ export function LeaderTasks(props: {
                         >
                           {task().title}
                         </Label>
-                        <If when={task().pinned === true}>
-                          <View
-                            testID={`leader-task-pin-mark-${task().id}`}
-                            accessibilityLabel={uiText("taskPriorityPinned")}
-                            tooltip={hint(uiText("taskPriorityPinned"), c)}
-                            style={{ flexShrink: 0 }}
-                          >
-                            <Icon name="pin" size={icon.sm} tone="muted" />
-                          </View>
-                        </If>
+                        <TaskPinMark
+                          pinned={task().pinned}
+                          testID={`leader-task-pin-mark-${task().id}`}
+                        />
                       </View>
                       <View
                         testID={`leader-task-time-${task().id}`}

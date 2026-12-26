@@ -217,6 +217,8 @@ export function TaskChatLayout(props: {
       item !== undefined && isTaskPinnable(item) && host.can("tasks.update")
     );
   };
+  const pinLabel = () =>
+    uiText(state.task()?.pinned ? "taskPriorityUnpin" : "taskPriorityPin");
   const togglePin = () => {
     const item = state.task();
     if (!item || !isTaskPinnable(item) || pinning()) return;
@@ -309,11 +311,7 @@ export function TaskChatLayout(props: {
               <If when={compact() && canPinTask()}>
                 <Button
                   testID="task-pin-popover-button"
-                  label={uiText(
-                    state.task()?.pinned
-                      ? "taskPriorityUnpin"
-                      : "taskPriorityPin",
-                  )}
+                  label={pinLabel()}
                   icon="pin"
                   tone="ghost"
                   selected={state.task()?.pinned === true}
@@ -372,21 +370,11 @@ export function TaskChatLayout(props: {
                     compact
                     align="end"
                   />
-                  <If
-                    when={
-                      !compact() &&
-                      isTaskPinnable(item()) &&
-                      host.can("tasks.update")
-                    }
-                  >
+                  <If when={!compact() && canPinTask()}>
                     <Button
                       testID="task-pin-button"
-                      label={uiText(
-                        item().pinned ? "taskPriorityUnpin" : "taskPriorityPin",
-                      )}
-                      tooltip={uiText(
-                        item().pinned ? "taskPriorityUnpin" : "taskPriorityPin",
-                      )}
+                      label={pinLabel()}
+                      tooltip={pinLabel()}
                       icon="pin"
                       iconOnly
                       tone="ghost"

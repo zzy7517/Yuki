@@ -1,8 +1,9 @@
 import type { TaskNextAction } from "@yuki/client-contracts";
 import { View } from "nsh";
-import { row } from "../../components";
-import { space } from "../../components/tokens";
+import { colors, Icon, row } from "../../components";
+import { icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { hint } from "../../ui";
 import { Badge } from "../../ui/badge";
 
 function nextActionLabel(action: TaskNextAction): string {
@@ -47,6 +48,34 @@ function nextActionTone(
     case "backlog":
       return "neutral";
   }
+}
+
+/**
+ * Restrained 12px linear pin mark shared across sidebar, overview, leader panel, and task lists.
+ * Only renders when the task itself is pinned (`pinned === true`).
+ */
+export function TaskPinMark(props: {
+  pinned?: boolean | undefined;
+  selected?: boolean | undefined;
+  testID?: string | undefined;
+}) {
+  const c = colors();
+  return (
+    <If when={props.pinned === true}>
+      <View
+        testID={props.testID}
+        accessibilityLabel={uiText("taskPriorityPinned")}
+        tooltip={hint(uiText("taskPriorityPinned"), c)}
+        style={{ flexShrink: 0 }}
+      >
+        <Icon
+          name="pin"
+          size={icon.sm}
+          tone={props.selected ? "mutedInk" : "muted"}
+        />
+      </View>
+    </If>
+  );
 }
 
 /**

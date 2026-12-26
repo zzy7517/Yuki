@@ -10,7 +10,6 @@ import {
   colors,
   focusRing,
   grow,
-  Icon,
   Label,
   row,
   SmoothScroll,
@@ -18,8 +17,9 @@ import {
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Disclosure, hint } from "../../ui";
+import { Disclosure } from "../../ui";
 import { TaskTableRow } from "./list";
+import { TaskPinMark } from "./priority-badge";
 import { progressColor, statusName, TaskGlyph } from "./status";
 import { UsageLine } from "./usage";
 
@@ -100,21 +100,17 @@ export function TaskWorkspaceList(props: {
         (!!task.subtasks?.total || children.has(task.id)) && atTop(task),
     );
     const groups = roots
-      .map((parent) => ({ parent, children: under(parent) }))
-      .sort((a, b) =>
-        compareTaskPinned(
-          {
-            pinned:
-              a.parent.pinned === true ||
-              a.children.some((one) => one.task.pinned === true),
-          },
-          {
-            pinned:
-              b.parent.pinned === true ||
-              b.children.some((one) => one.task.pinned === true),
-          },
-        ),
-      );
+      .map((parent) => {
+        const descendants = under(parent);
+        return {
+          parent,
+          children: descendants,
+          pinned:
+            parent.pinned === true ||
+            descendants.some((one) => one.task.pinned === true),
+        };
+      })
+      .sort(compareTaskPinned);
     const headed = new Set(groups.map((group) => group.parent.id));
     return {
       groups,
@@ -194,16 +190,10 @@ export function TaskWorkspaceList(props: {
                         >
                           {group().parent.title}
                         </Label>
-                        <If when={group().parent.pinned === true}>
-                          <View
-                            testID={`task-group-pin-mark-${group().parent.id}`}
-                            accessibilityLabel={uiText("taskPriorityPinned")}
-                            tooltip={hint(uiText("taskPriorityPinned"), c)}
-                            style={{ flexShrink: 0 }}
-                          >
-                            <Icon name="pin" size={icon.sm} tone="muted" />
-                          </View>
-                        </If>
+                        <TaskPinMark
+                          pinned={group().parent.pinned}
+                          testID={`task-group-pin-mark-${group().parent.id}`}
+                        />
                         <Label
                           variant="caption"
                           tone="muted"

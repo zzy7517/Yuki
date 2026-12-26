@@ -32,7 +32,7 @@ import {
 } from "./facts";
 import { tokens } from "../../usage";
 import { statusName, TaskGlyph, TaskRunLine } from "./status";
-import { TaskTriageBadges } from "./priority-badge";
+import { TaskPinMark, TaskTriageBadges } from "./priority-badge";
 import {
   cardUsage,
   UsageLine,
@@ -204,7 +204,18 @@ export function PhoneTaskList(props: {
                         />
                       </View>
                       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                        <Label lines={1}>{entry().title}</Label>
+                        <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+                          <Label
+                            lines={1}
+                            style={{ flexShrink: 1, minWidth: 0 }}
+                          >
+                            {entry().title}
+                          </Label>
+                          <TaskPinMark
+                            pinned={entry().pinned}
+                            testID={`phone-task-pin-mark-${entry().id}`}
+                          />
+                        </View>
                         {/* The owner gives way when the line is short; the state, the word that
                           matters, stays whole (it was cut to "Fo…" after a long owner). */}
                         <View style={{ ...row, minWidth: 0 }}>
@@ -459,9 +470,20 @@ export function TabletTaskList(props: {
           >
             <TaskGlyph status={task().status} size={icon.md} />
             <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-              <Label variant="small" lines={1}>
-                {task().title}
-              </Label>
+              <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+                <Label
+                  variant="small"
+                  lines={1}
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  {task().title}
+                </Label>
+                <TaskPinMark
+                  pinned={task().pinned}
+                  selected={task().id === props.selected}
+                  testID={`tablet-task-pin-mark-${task().id}`}
+                />
+              </View>
               <Label variant="caption" lines={1} tone={tone(task())}>
                 {meta(task())}
               </Label>
