@@ -1,7 +1,8 @@
 import type { MessageView, RunBlock } from "@yuki/client-contracts";
+import { control } from "../../components/tokens";
+import type { ReplyContent } from "./conversation-policy";
 
-// design-value: shared line box for process summaries, including the Stop action.
-export const processRowHeight = 34;
+export const processRowHeight = control.md;
 
 /** One thinking process of a reply: the steps since it began, or since the last insert or progress note. */
 export interface ProcessSegment {
@@ -91,6 +92,27 @@ export type RunFlowPiece =
   | { type: "insert"; message: MessageView }
   | { type: "progress"; message: MessageView };
 
+/** A merged log owns the fold positions of all runs it replaced. Text does not
+ * consume a position. This keeps a reader's open log on its side of an insert
+ * when an answer arrives or a saved row replaces the stream. */
+export function processFoldKeys(pieces: readonly RunFlowPiece[]): number[][] {
+  let ordinal = 0;
+  return pieces.map((piece) => {
+    const keys: number[] = [];
+    if (piece.type !== "segment" || piece.segment.note) return keys;
+    let start = true;
+    for (const step of piece.segment.steps) {
+      if (step.type === "text") start = true;
+      else if (start) {
+        keys.push(ordinal++);
+        start = false;
+      }
+    }
+    if (!keys.length) keys.push(ordinal++); // live, before the first step
+    return keys;
+  });
+}
+
 function isCommentTaskCall(step: RunBlock): boolean {
   if (step.type !== "tool" || step.status === "failed") return false;
   const bare = step.name.split("__").at(-1) ?? step.name;
@@ -110,11 +132,13 @@ function isCommentTaskCall(step: RunBlock): boolean {
  *   any progress note so active progress and Stop stay visible where work continues.
  */
 export function runFlowPieces(
-  steps: readonly RunBlock[],
+  reply: ReplyContent,
   inserts: readonly MessageView[],
   progress: readonly MessageView[],
   keepEmptyTail: boolean,
 ): RunFlowPiece[] {
+  const { steps, answer, reportStep } = reply;
+  const hasAnswer = Boolean(answer?.trim());
   const events: (
     | { type: "insert"; message: MessageView }
     | { type: "progress"; message: MessageView }
@@ -131,20 +155,50 @@ export function runFlowPieces(
   let segment: ProcessSegment = { id: "start", steps: [] };
   let eventAt = 0;
 
-  const flushSegment = () => {
-    if (segment.steps.length > 0) pieces.push({ type: "segment", segment });
+  // Keep the current progress visible until an answer starts. Moving a note
+  // into a different log on each new command would also move a reader's scroll
+  // position. Completed sections before an insert can already be summarized.
+  const flushSegment = (live = false) => {
+    const fold = hasAnswer || (keepEmptyTail && !live);
+    if (fold && segment.steps.some((step) => step.type === "tool")) {
+      pieces.push({ type: "segment", segment });
+      return;
+    }
+    // No tools, or no answer after an interruption: keep public notes in place.
+    let group: ProcessSegment = { id: segment.id, steps: [] };
+    for (const step of segment.steps) {
+      if (step.type !== "text") {
+        group.steps.push(step);
+        continue;
+      }
+      // A leading note does not change the log's key. A tool card already
+      // open in a live subagent tab then survives the first answer text.
+      if (group.steps.length) {
+        pieces.push({ type: "segment", segment: group });
+        group = { id: `after-note-${step.id}`, steps: [] };
+      }
+      pieces.push({
+        type: "segment",
+        segment: { id: `note-${step.id}`, note: step.text, steps: [] },
+      });
+    }
+    if (group.steps.length || live)
+      pieces.push({ type: "segment", segment: group });
   };
 
   for (const step of steps) {
     if (step.type === "text") {
       if (!step.text.trim()) continue;
-      flushSegment();
-      pieces.push({
-        type: "segment",
-        segment: { id: `note-${step.id}`, note: step.text, steps: [] },
-      });
-      segment = { id: `after-note-${step.id}`, steps: [] };
-      continue;
+      // A task report is public even if a different answer follows finish_task.
+      if (step === reportStep) {
+        flushSegment();
+        pieces.push({
+          type: "segment",
+          segment: { id: `note-${step.id}`, note: step.text, steps: [] },
+        });
+        segment = { id: `after-note-${step.id}`, steps: [] };
+        continue;
+      }
     }
     if (step.type === "steer") {
       // Never let a steer leap ahead of an earlier progress note (lower seq).
@@ -175,15 +229,15 @@ export function runFlowPieces(
   }
 
   if (eventAt >= events.length) {
-    if (segment.steps.length > 0 || keepEmptyTail)
-      pieces.push({ type: "segment", segment });
+    flushSegment(keepEmptyTail);
     return pieces;
   }
 
   const extra = events.slice(eventAt);
   const lastExtra = extra.at(-1);
   if (segment.steps.length > 0) {
-    pieces.push({ type: "segment", segment }, ...extra);
+    flushSegment(keepEmptyTail && lastExtra?.type !== "progress");
+    pieces.push(...extra);
     if (keepEmptyTail && lastExtra?.type === "progress") {
       pieces.push({
         type: "segment",

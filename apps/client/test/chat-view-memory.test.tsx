@@ -91,8 +91,8 @@ test("chat-view-memory remembers scroll anchors and process folds per host scope
   const scopeB = chatViewScope("https://host-b.invalid", "chat-1");
 
   setChatScrollMemory(scopeA, { atEnd: false, anchorId: "m12", offset: 48 });
-  setProcessFold(scopeA, "m12", 0, true);
-  setProcessFold(scopeA, "m12", 2, false);
+  setProcessFold(scopeA, "m12", [0], true);
+  setProcessFold(scopeA, "m12", [2], false);
 
   expect(getChatScrollMemory(scopeA)).toEqual({
     atEnd: false,

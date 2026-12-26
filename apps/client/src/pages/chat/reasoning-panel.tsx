@@ -66,8 +66,8 @@ export function ReasoningPanel(props: {
               when={props.live()}
               else={
                 <Label
-                  variant="caption"
-                  tone="muted"
+                  variant="small"
+                  tone="mutedInk"
                   lines={1}
                   style={{ flexShrink: 1 }}
                 >
@@ -76,6 +76,7 @@ export function ReasoningPanel(props: {
               }
             >
               <ThinkingShimmer
+                variant="small"
                 text={title()}
                 active={props.live()}
                 lines={1}

@@ -278,13 +278,11 @@ for (const phase of ["waiting", "done"]) {
       const selectors = [
         "text:等待依赖后评审",
         ...notes,
-        "text:开始核对入口。",
         `${segment} >> nth=0`,
         first,
-        "text:再检查设置。",
         `${segment} >> nth=1`,
         second,
-        ...(!live || streamed ? ["text:最后确认移除结果。"] : []),
+        ...(live && streamed ? ["text:最后确认移除结果。"] : []),
         ...(live
           ? ["id:process-window"]
           : [`${segment} >> nth=2`, "text:评审完成", "text:验收留言"]),

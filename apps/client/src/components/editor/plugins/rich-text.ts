@@ -133,11 +133,16 @@ function proseEditor(theme: TextTheme) {
 
 /** The text system sets the gaps between blocks and between list items. */
 function proseView(theme: TextTheme) {
-  const none = { marginBottom: 0 };
+  // The view already adds 12px between blocks. Only add space above each heading.
+  const section = {
+    fontSize: theme.face("subtitle").size,
+    lineHeight: theme.face("reading").prose,
+    marginBottom: 0,
+  };
   return {
-    heading1: none,
-    heading2: none,
-    heading3: none,
+    heading1: { ...section, marginTop: space[8] },
+    heading2: { ...section, marginTop: space[4] },
+    heading3: { ...section, marginTop: space[4], fontWeight: weight.medium },
     blockquote: { marginVertical: 0, gap: 0 },
     list: { marginVertical: 0, paddingLeft: 0 },
     listItem: { marginVertical: 0, gap: 0 },

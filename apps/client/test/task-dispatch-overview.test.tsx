@@ -40,9 +40,9 @@ test("changing chat width in Settings resizes an open task conversation", async 
   const messages = "id:task-chat >> id:conversation-messages";
   await app.waitFor(messages);
   for (const [choice, width] of [
-    ["窄", 640],
-    ["舒适", 848],
-    ["标准", 1120],
+    ["窄", 632],
+    ["舒适", 752],
+    ["标准", 992],
   ] as const) {
     await app.press("label:设置");
     await app.press("text:外观");
@@ -50,6 +50,8 @@ test("changing chat width in Settings resizes an open task conversation", async 
     await app.press(`label:${choice}`);
     await app.press("id:settings-page >> label:返回");
     await app.waitFor(messages);
+    // The preference is on, but this task has fewer than four prompts.
+    expect(app.count("id:task-chat >> id:conversation-outline")).toBe(0);
     expect(app.layout(messages)!.width).toBe(width);
   }
   app.dispose();

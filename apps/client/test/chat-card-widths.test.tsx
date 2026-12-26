@@ -25,6 +25,9 @@ function assertAligned(
 
   // Both cards draw a 1px border around their head button; outer edges match
   // the reply column's blocks (a reply's own row / reply prose) to the pixel.
+  const answer = app.layout("id:reply-answer >> nth=0")!;
+  expect(answer.x).toBe(meta.x);
+  expect(answer.width).toBe(meta.width);
   const draftLeft = draftHead.x - 1;
   const draftRight = draftHead.x + draftHead.width + 1;
   const cardLeft = cardHead.x - 1;
@@ -39,10 +42,9 @@ function assertAligned(
 }
 
 for (const [setting, expectedWidth] of [
-  ["extra-narrow", 600],
-  ["compact", 640],
-  ["comfortable", 800],
-  ["standard", 1120],
+  ["compact", 632],
+  ["comfortable", 752],
+  ["standard", 992],
   ["wide", undefined],
 ] as const) {
   test(`draft and task cards align with reply edges under ${setting} chat width`, async () => {
@@ -54,8 +56,10 @@ for (const [setting, expectedWidth] of [
     });
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
-    if (setting === "comfortable") {
-      expect(app.layout("id:reply-meta >> nth=0")!.width).toBe(768);
+    if (expectedWidth !== undefined) {
+      expect(app.layout("id:reply-meta >> nth=0")!.width).toBe(
+        expectedWidth - 32,
+      );
     }
     if (setting === "compact") {
       expect(
@@ -66,15 +70,15 @@ for (const [setting, expectedWidth] of [
     }
     if (setting === "wide") {
       expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(
-        1120,
+        992,
       );
     }
     if (setting === "standard") {
       await app.press("label:Collapse sidebar");
       await app.waitUntil(
-        () => app.layout("id:conversation-messages")?.width === 960,
+        () => app.layout("id:conversation-messages")?.width === 992,
       );
-      assertAligned(app, taskCardLabel, 960);
+      assertAligned(app, taskCardLabel, 992);
     }
     app.dispose();
   });
@@ -88,14 +92,13 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
     urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor("label:Task draft");
-  assertAligned(app, taskCardLabel, 1120);
+  assertAligned(app, taskCardLabel, 992);
 
   for (const [choice, expectedWidth] of [
     ["Full", undefined],
-    ["Extra narrow", 600],
-    ["Narrow", 640],
-    ["Comfortable", 800],
-    ["Standard", 1120],
+    ["Narrow", 632],
+    ["Comfortable", 752],
+    ["Standard", 992],
   ] as const) {
     await app.press("label:Settings");
     await app.waitFor("text:Appearance");
@@ -131,7 +134,7 @@ test("comfortable adds equal margins in a three-pane window even below the cap",
   expect(box.x + box.width - reply().x - reply().width).toBe(16);
   assertAligned(app, taskCardLabel);
   await app.press("label:Hide panel");
-  await app.waitUntil(() => reply().width === 768);
+  await app.waitUntil(() => reply().width === 720);
   await app.press("label:Show panel");
   await app.waitUntil(() => reply().width < 720);
   app.dispose();

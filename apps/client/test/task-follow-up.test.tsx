@@ -134,30 +134,30 @@ test("an idle task chat exposes its native subagent and its subsequent output", 
 
 for (const width of [1200, 390]) {
   for (const runtime of ["pi", "grok", "claude", "codex", "vibe"])
-    test(`${runtime} notes stay in order outside folded task details (${width})`, async () => {
+    test(`${runtime} notes stay in order inside the shared task log (${width})`, async () => {
       const app = await open(fixture, {
         width,
         height: 1300,
         urlScheme: `yuki://fixture/deferred-${runtime}-notes`,
       });
       await app.waitFor("text:" + report);
-      expect(app.count("text:Checking the configuration.")).toBe(1);
-      expect(app.count("text:The check ran.")).toBe(1);
-      const prose = app.spanStyle("text:Checking the configuration.");
-      expect([prose.fontSize, prose.lineHeight]).toEqual(
-        width === 390 ? [15, 26] : [14, 24],
-      );
-      expect(app.layout("text:Checking the configuration.")!.y).toBeLessThan(
-        app.layout("text:The check ran.")!.y,
-      );
-      expect(app.shows("label:Note")).toBe(false);
+      expect(app.count("text:Checking the configuration.")).toBe(0);
+      expect(app.count("text:The check ran.")).toBe(0);
+      expect(app.count("label:What this turn did")).toBe(1);
       expect(app.shows("text:Process requests: 0")).toBe(true);
-      expect(app.shows("text:Private task detail.")).toBe(false);
       expect(app.shows("text:Configuration verified.")).toBe(false);
       await app.press("text:inspect");
       await app.waitFor("text:Process requests: 1");
       expect(app.count("text:Checking the configuration.")).toBe(1);
       expect(app.count("text:The check ran.")).toBe(1);
+      const prose = app.spanStyle("text:Checking the configuration.");
+      expect([prose.fontSize, prose.lineHeight]).toEqual(
+        width === 390 ? [15, 26] : [15, 24],
+      );
+      expect(app.layout("text:Checking the configuration.")!.y).toBeLessThan(
+        app.layout("text:The check ran.")!.y,
+      );
+      expect(app.shows("label:Note")).toBe(false);
       expect(app.shows("text:Private task detail.")).toBe(false);
     });
 }
@@ -187,7 +187,7 @@ test("Grok keeps the final Markdown copyable after a short report, through strea
   await app.waitFor(summary);
   expect(app.count("id:reply-answer >> " + summary)).toBe(1);
   const checkAnswer = (view: App) => {
-    expect(view.count("text:Checking references.")).toBe(1);
+    expect(view.count("text:Checking references.")).toBe(0);
     expect(view.count(summary)).toBe(1);
     expect(view.texts().join(" ").split("Prepared the prompts.").length).toBe(
       2,

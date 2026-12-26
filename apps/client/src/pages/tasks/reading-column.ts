@@ -3,7 +3,6 @@ import type { Layout } from "../../components/theme";
 import { space } from "../../components/tokens";
 
 export const chatWidths = [
-  "extra-narrow",
   "compact",
   "comfortable",
   "standard",
@@ -12,82 +11,51 @@ export const chatWidths = [
 export type ChatWidth = (typeof chatWidths)[number];
 export const defaultChatWidth: ChatWidth = "comfortable";
 
-/** All conversations in this workspace, including a task and its temporary chats,
- * take their measurements from the same live appearance preferences. */
-export const ChatColumn = context<
-  () => {
-    width: ChatWidth;
-    sidebarCollapsed: boolean;
-    rail: boolean;
-  }
->(() => ({ width: defaultChatWidth, sidebarCollapsed: false, rail: false }));
-
-/** Allow 4% of the available middle pane on either side before applying the cap.
- * The list and composer also keep their own 16px gutters. */
+/** Widths describe the text itself, independent of side panels and the optional message index. */
+const readingWidths = {
+  compact: 600,
+  comfortable: 720,
+  standard: 960,
+} as const;
 const readingShare = "92%";
+export const chatGutter = space[16];
 
-export function useChatColumn(layout: () => Layout) {
+// Reserve space on both sides so the column remains centred. The ticks sit
+// against the pane edge and leave the text and input aligned at every width.
+function railInset(width: ChatWidth) {
+  return width === "comfortable" || width === "compact" ? space[32] : space[24];
+}
+
+export function chatColumnCap(
+  width: ChatWidth,
+  rail: boolean,
+): number | undefined {
+  if (width === "wide") return undefined;
+  return (
+    readingWidths[width] + 2 * (chatGutter + (rail ? railInset(width) : 0))
+  );
+}
+
+/** Tasks, temporary chats and subagent transcripts share the live appearance preferences. */
+export const ChatColumn = context<() => { width: ChatWidth; rail: boolean }>(
+  () => ({ width: defaultChatWidth, rail: true }),
+);
+
+export function useChatColumn(layout: () => Layout, hasOutline: () => boolean) {
   const column = ChatColumn();
   return computed(() => {
-    const { width, sidebarCollapsed, rail } = column();
-    const narrowStandard = width === "standard" && sidebarCollapsed;
-    // Preserve the order of the width choices even when a second panel takes space.
+    const { width } = column();
+    const rail = column().rail && layout() !== "phone" && hasOutline();
     const inset =
-      layout() !== "phone" && width !== "wide" && width !== "standard";
+      layout() !== "phone" && (width === "compact" || width === "comfortable");
     return {
       style: {
-        width: inset ? readingShare : "100%",
-        maxWidth: chatColumnCap(width, sidebarCollapsed, rail),
+        width: inset && !rail ? readingShare : "100%",
+        paddingHorizontal: rail ? railInset(width) : 0,
+        maxWidth: chatColumnCap(width, rail),
         alignSelf: "center",
       },
-      // The list supplies the gutters. Legacy narrow and standard columns also inset each message.
-      compact:
-        layout() === "tablet" ||
-        narrowStandard ||
-        width === "comfortable" ||
-        width === "wide",
-      alignComposer: narrowStandard,
       rail,
     } as const;
   });
-}
-
-/** The list gutters surround the reading area. The optional message rail sits in the right one. */
-export const chatGutters = {
-  left: space[16],
-  right: space[16],
-  rail: space[64],
-} as const;
-
-/** The chat column's widths, the steps Appearance offers. On the 4px grid. */
-const chatColumnCaps = {
-  extraNarrow: 600,
-  compact: 640,
-  comfortable: 768,
-  standardNarrow: 960,
-  standard: 1120,
-} as const;
-
-/**
- * The chat column's cap for a setting, or `undefined` when the setting is
- * "full" (no cap). `sidebarCollapsed` is the desktop icon rail, which draws
- * the standard width one step in.
- */
-export function chatColumnCap(
-  width: ChatWidth,
-  sidebarCollapsed: boolean,
-  messageRail = false,
-): number | undefined {
-  if (width === "wide") return undefined;
-  if (width === "extra-narrow") return chatColumnCaps.extraNarrow;
-  if (width === "compact") return chatColumnCaps.compact;
-  if (width === "comfortable")
-    return (
-      chatColumnCaps.comfortable +
-      chatGutters.left +
-      (messageRail ? chatGutters.rail : chatGutters.right)
-    );
-  if (width === "standard" && sidebarCollapsed)
-    return chatColumnCaps.standardNarrow;
-  return chatColumnCaps.standard;
 }

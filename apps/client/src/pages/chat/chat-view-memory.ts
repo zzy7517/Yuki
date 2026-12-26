@@ -80,15 +80,15 @@ export function getProcessFolds(
 export function setProcessFold(
   scope: string,
   messageId: string,
-  ordinal: number,
+  ordinals: readonly number[],
   open: boolean,
-): void {
+): Record<number, boolean> {
   const entry = ensureEntry(scope);
   const existing = getLru(entry.processFolds, messageId);
-  const next: Record<number, boolean> = existing
-    ? { ...existing, [ordinal]: open }
-    : { [ordinal]: open };
+  const next = { ...existing };
+  for (const ordinal of ordinals) next[ordinal] = open;
   setLru(entry.processFolds, messageId, next, MAX_PROCESS_FOLD_MESSAGES);
+  return next;
 }
 
 export function forgetChatViewMemory(scope: string): void {

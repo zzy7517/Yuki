@@ -61,7 +61,8 @@ import { rowFocus } from "../../services/inbox-trail";
 import { useLoadState } from "../../services/load-status";
 import { chatViewScope, setChatScrollMemory } from "./chat-view-memory";
 import { taskReplyStart } from "./insert-message";
-import { chatGutters } from "../tasks/reading-column";
+import type { createConversationOutline } from "./conversation-outline";
+import { chatGutter } from "../tasks/reading-column";
 import { Message, SenderIdentity } from "./message";
 import { messageTime } from "./message-time";
 import { questionRowIndex } from "./question-row";
@@ -158,14 +159,13 @@ export function ConversationTimeline(props: {
   noCachedMessages: boolean;
   hasMessages: boolean;
   phone: boolean;
-  compact?: boolean;
   /** Captain's own conversation: its replies need no name row. */
   captain?: boolean;
   /** Pure read-only snapshot (e.g. native subagent timeline). */
   readOnly?: boolean;
   /** Custom empty-state title for read-only snapshot timelines. */
   emptyTitle?: string;
-  rail?: boolean;
+  outline?: ReturnType<typeof createConversationOutline>;
   live?: boolean;
   history?: TimelineHistory;
   writable?: boolean;
@@ -470,6 +470,23 @@ export function ConversationTimeline(props: {
     } else if (!selected()) closeDraft();
   });
   const loaded = settled(() => props.loaded);
+  props.outline?.connect({
+    rows: () =>
+      loaded() && props.accessible && !props.noCachedMessages ? rows() : [],
+    reading: () => (sticking() && !detached() ? undefined : firstVisibleId()),
+    jump: (id) => {
+      const index = rows().findIndex((row) => row.id === id);
+      if (index < 0 || !transcriptList) return;
+      clearTapHold();
+      stopFollowingEnd();
+      transcriptList.scrollToIndex({
+        index,
+        viewPosition: 0,
+        viewOffset: listGap,
+        animated: animateFollow(reduceMotion()),
+      });
+    },
+  });
   const chatId = () =>
     props.target.startsWith("conversations.")
       ? props.target.slice("conversations.".length)
@@ -589,6 +606,7 @@ export function ConversationTimeline(props: {
     if (next === observedTarget) return;
     observedTarget = next;
     shownSending = undefined;
+    firstVisibleId.set(undefined);
     searchOpen.set(false);
     searchQuery.set("");
     searchHitIndex.set(-1);
@@ -890,14 +908,13 @@ export function ConversationTimeline(props: {
               runScrollAction(scroller.onScrollEnd());
             }}
             onViewableItemsChange={({ viewableItems }) => {
-              if (props.rail) firstVisibleId.set(viewableItems[0]?.item.id);
+              firstVisibleId.set(viewableItems[0]?.item.id);
               props.onVisibleRows?.(
                 new Set(viewableItems.map((token) => token.item.id)),
               );
             }}
             contentStyle={{
-              paddingLeft: chatGutters.left,
-              paddingRight: props.rail ? chatGutters.rail : chatGutters.right,
+              paddingHorizontal: chatGutter,
               // The header's slot stays, empty, with a gap after it: take that
               // gap back while there is nothing older to load.
               paddingTop: (phone() ? 16 : 12) - (hasOlder() ? 0 : 12),
@@ -938,13 +955,7 @@ export function ConversationTimeline(props: {
             footer={() => (
               <>
                 <If when={!detached() ? props.pendingTaskRun : undefined}>
-                  {(run) => (
-                    <PendingTaskRunRow
-                      run={run}
-                      phone={phone()}
-                      compact={props.compact}
-                    />
-                  )}
+                  {(run) => <PendingTaskRunRow run={run} phone={phone()} />}
                 </If>
                 <If when={detached()}>
                   <Button
@@ -1036,7 +1047,6 @@ export function ConversationTimeline(props: {
                     sameFailureAsNext={sameFailures().has(message().id)}
                     delivery={props.deliveries?.get(message().id)}
                     phone={phone()}
-                    compact={props.compact}
                     captain={props.captain}
                     readOnly={props.readOnly}
                     members={props.members}
@@ -1089,7 +1099,7 @@ export function ConversationTimeline(props: {
                 pointerEvents: "none",
                 bottom: 0,
                 left: 0,
-                right: props.rail ? chatGutters.rail : 0,
+                right: 0,
                 height: space[40],
                 backgroundImage: `linear-gradient(180deg, ${c().canvas}00 0%, ${c().canvas} 100%)`,
               }}
@@ -1102,7 +1112,7 @@ export function ConversationTimeline(props: {
               style={{
                 position: "absolute",
                 left: 0,
-                right: props.rail ? space[64] : 0,
+                right: 0,
                 bottom: space[12],
                 alignItems: "center",
                 pointerEvents: "box-none",
@@ -1167,56 +1177,6 @@ export function ConversationTimeline(props: {
               />
             )}
           </If>
-          <If when={props.rail && props.hasMessages}>
-            <View
-              style={{
-                position: "absolute",
-                top: space[8],
-                right: space[8],
-                flexDirection: "row",
-                gap: space[2],
-              }}
-            >
-              <Each of={["agent", "user"] as const}>
-                {(author) => {
-                  const entries = () =>
-                    rows()
-                      .map((message, index) => ({ message, index }))
-                      .filter((entry) => entry.message.author === author())
-                      .slice(-12);
-                  return (
-                    <View style={{ gap: space[2] }}>
-                      <Each of={entries()} key={(entry) => entry.message.id}>
-                        {(entry, index) => (
-                          <Button
-                            label={uiText(
-                              author() === "user"
-                                ? "timelineJumpPrompt"
-                                : "timelineJumpReply",
-                              { n: index() + 1 },
-                            )}
-                            size={control.sm}
-                            iconOnly
-                            selected={firstVisibleId() === entry().message.id}
-                            icon={author() === "user" ? "chat" : "info"}
-                            tone="ghost"
-                            onPress={() => {
-                              stopFollowingEnd();
-                              transcriptList?.scrollToIndex({
-                                index: entry().index,
-                                viewPosition: 0,
-                                animated: true,
-                              });
-                            }}
-                          />
-                        )}
-                      </Each>
-                    </View>
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
         </View>
       </TimelineSearchHighlight.Provider>
     </If>
@@ -1231,7 +1191,6 @@ export function ConversationTimeline(props: {
 function PendingTaskRunRow(props: {
   run: () => PendingTaskRun;
   phone: boolean;
-  compact?: boolean;
 }) {
   const host = useHost();
   const c = colors();
@@ -1273,8 +1232,7 @@ function PendingTaskRunRow(props: {
       style={{
         alignSelf: "stretch",
         gap: space[8],
-        paddingVertical: props.phone ? 0 : space[16],
-        paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+        paddingVertical: props.phone ? 0 : space[4],
       }}
     >
       <View

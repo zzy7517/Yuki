@@ -54,15 +54,61 @@ for (const [name, width, height] of sizes)
       }
     });
 
-test("the chat rail offers a jump for both the prompt and the agent reply", async () => {
+test("short conversations do not reserve an index for a single exchange", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
     urlScheme: "yuki://fixture/short",
   });
-  await app.press("label:Reply 1");
-  await app.press("label:Prompt 1");
+  expect(app.count("label:Reply 1")).toBe(0);
+  expect(app.count("label:Prompt 1")).toBe(0);
+  expect(app.count("id:conversation-outline")).toBe(0);
+  app.dispose();
 });
+
+test("a long outline keeps the active turn in view and scrolls separately", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 540,
+    platform: "macos",
+    urlScheme: "yuki://fixture/outline",
+  });
+  await app.waitFor("id:conversation-outline");
+  const rail = () => app.layout("id:conversation-outline")!;
+  const tick = (n: number) => app.layout(`label:Prompt ${n}`)!;
+  await app.waitUntil(
+    () => tick(40).y + tick(40).height <= rail().y + rail().height,
+  );
+  expect(rail().height).toBeLessThanOrEqual(270);
+  // The index lives in the pane margin. The 720px cap and the two inner
+  // gutters still describe the message list itself.
+  expect(app.layout(messages)!.width).toBe(752);
+  expect(app.layout(composer)!.x).toBe(app.layout(messages)!.x);
+  expect(app.layout(composer)!.width).toBe(app.layout(messages)!.width);
+  expect(tick(1).y).toBeLessThan(rail().y);
+  await app.scroll("id:conversation-outline", -400);
+  await app.waitUntil(() => tick(1).y === rail().y);
+  expect(app.layout("id:turn-tick-m79")!.width).toBe(24);
+  await app.press("label:Prompt 1");
+  await app.waitUntil(() => app.layout("id:turn-tick-m1")?.width === 24);
+  expect(app.shows("text:Message 1")).toBe(true);
+  app.dispose();
+});
+
+for (const [width, scenario] of [
+  [390, "outline"],
+  [1440, "no-outline"],
+] as const)
+  test(`hide the index on phones and when disabled (${width})`, async () => {
+    const app = await open(fixture, {
+      width,
+      height: 844,
+      urlScheme: `yuki://fixture/${scenario}`,
+    });
+    await app.waitFor("text:Message 80");
+    expect(app.count("id:conversation-outline")).toBe(0);
+    app.dispose();
+  });
 
 test("a phone that lost the host before any message shows the error in the message area", async () => {
   const app = await open(fixture, {
