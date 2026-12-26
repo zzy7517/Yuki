@@ -346,7 +346,7 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
       });
 
       h.setClock(Date.parse("2026-06-01T09:00:00.000Z"));
-      await h.schedules.tick();
+      h.schedules.tick();
       await h.schedules.waitForIdle();
       expect(h.inbox.list("open", "schedule")).toHaveLength(1);
 
@@ -776,7 +776,7 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
         createdAt: due,
         updatedAt: due,
       });
-      await h.schedules.tick(due);
+      h.schedules.tick(due);
       await h.schedules.waitForIdle();
       expect(captured).toHaveLength(1);
       expect(captured[0]!.mcpServers).toBeUndefined();
@@ -786,3 +786,69 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
     }
   });
 });
+
+it("counts a completed plan against the limit when an agent reactivates it", async () => {
+  const h = setup({ limits: { maxNonCompletedTotal: 1 } });
+  try {
+    const input = {
+      projectId: h.alpha.id,
+      cron: "0 9 * * *",
+      prompt: "Review the release",
+    };
+    const plan = await h.schedules.createSchedule({ ...input, maxRuns: 1 });
+    h.setClock(Date.parse("2026-06-01T09:00:00Z"));
+    h.schedules.tick();
+    await h.schedules.waitForIdle();
+    expect(h.schedules.getView(plan.id)?.status).toBe("completed");
+
+    await h.schedules.createSchedule({ ...input, initialStatus: "paused" });
+    const result = await call(h.toolsFor("alpha"), "manage_schedule", {
+      action: "update",
+      id: plan.id,
+      max_runs: 2,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("non-completed schedules");
+    expect(h.schedules.getView(plan.id)).toMatchObject({
+      status: "completed",
+      maxRuns: 1,
+    });
+  } finally {
+    h.close();
+  }
+});
+
+it.each(["duplicate", "quota"])(
+  "enforces the %s guard across concurrent schedule creators",
+  async (guard) => {
+    const h = setup({
+      limits: { maxActivePerProject: guard === "quota" ? 1 : 2 },
+    });
+    try {
+      const create = {
+        action: "create",
+        name: "Daily check",
+        prompt: "Inspect the build",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+      };
+      const attempts = await Promise.all([
+        call(h.toolsFor("alpha"), "manage_schedule", create),
+        call(h.toolsFor("leader"), "manage_schedule", {
+          ...create,
+          project: "Alpha",
+          ...(guard === "quota"
+            ? { name: "Other job", prompt: "Inspect the release" }
+            : {}),
+        }),
+      ]);
+      expect(attempts.filter((result) => !result.isError)).toHaveLength(1);
+      expect(attempts.find((result) => result.isError)?.text).toContain(
+        guard === "quota" ? "Active schedule limit reached" : "already exists",
+      );
+      expect(h.schedules.listViews()).toHaveLength(1);
+    } finally {
+      h.close();
+    }
+  },
+);

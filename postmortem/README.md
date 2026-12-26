@@ -92,3 +92,9 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                   | #457          |
 | 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                            | `c3622aa8`    |
 | 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                | 本地排查      |
+| 040  | 2026-12-26 | [定时任务创建工作树失败时会删除同名目录中的文件](040-schedule-worktree-collision.md)                          | `a79114fa`    |
+| 041  | 2026-12-26 | [计划 ID 被复用时，已完成的运行结果可能发给另一台主机](041-schedule-notification-owner.md)                    | `a79114fa`    |
+| 042  | 2026-12-26 | [定时任务停止后，SSH 连接变化会重新挂上监听](042-schedule-watch-after-stop.md)                                | `a79114fa`    |
+| 043  | 2026-12-26 | [创建或迁移计划时，刚归档的项目或已删除的智能体仍能被绑定](043-schedule-binding-changed.md)                   | `a79114fa`    |
+| 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                          | `a79114fa`    |
+| 045  | 2026-12-27 | [残缺的定时回执会打断整批同步](045-malformed-schedule-receipts.md)                                            | #409          |

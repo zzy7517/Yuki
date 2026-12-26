@@ -7,7 +7,8 @@
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/index.ts",
-    "./runtime-errors": "./src/runtime-errors.ts"
+    "./runtime-errors": "./src/runtime-errors.ts",
+    "./schedule-run": "./src/schedule-run.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",

@@ -345,6 +345,16 @@ describe("the daemon", { timeout: 90_000 }, () => {
       };
       await a.ask("schedules.upsert", { schedule });
       await a.refuse("schedules.sync", {}, ErrorCode.bad_request);
+      // A conflict anywhere rejects the entire snapshot, including the new ID.
+      await b.refuse(
+        "schedules.sync",
+        { schedules: [{ ...schedule, id: "other" }, schedule] },
+        ErrorCode.bad_request,
+      );
+      expect(await b.ask("schedules.pullRuns")).toEqual({
+        runs: [],
+        schedules: [],
+      });
       const { run } = await a.ask<{ run: { id: string } }>("schedules.runNow", {
         id: schedule.id,
       });
@@ -367,9 +377,23 @@ describe("the daemon", { timeout: 90_000 }, () => {
           schedules: [schedule],
         });
         await again.ask("schedules.delete", { id: schedule.id });
+        // A pending receipt still reserves this ID for A after deletion.
+        await b.ask("schedules.bind", { scope: "B", localIds: [schedule.id] });
+        await b.refuse("schedules.upsert", { schedule }, ErrorCode.bad_request);
+        expect(await b.ask("schedules.pullRuns", ack)).toEqual({
+          runs: [],
+          schedules: [],
+        });
+        expect(await again.ask("schedules.pullRuns")).toEqual({
+          runs: [run],
+          schedules: [],
+        });
         expect(await again.ask("schedules.pullRuns", ack)).toEqual({
           runs: [],
           schedules: [],
+        });
+        expect(await b.ask("schedules.upsert", { schedule })).toEqual({
+          synced: true,
         });
       } finally {
         again.end();
