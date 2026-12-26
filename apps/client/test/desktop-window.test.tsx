@@ -80,7 +80,22 @@ test("useStartupWindowBoundsGuard clamps an oversized initial window once and ne
   });
   // Before display state arrives, nothing is applied.
   expect(calls).toHaveLength(0);
-  // First normal state arrives overflowing the 13" MacBook work area -> clamped once.
+  // Pre-layout 0x0 or hidden/minimized states must not consume the one-shot startup guard.
+  state.set(
+    mockWindowState(
+      { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } },
+      smallDisplay,
+    ),
+  );
+  state.set({
+    ...mockWindowState(
+      { origin: { x: 0, y: 0 }, size: { width: 1480, height: 920 } },
+      smallDisplay,
+    ),
+    visible: false,
+  });
+  expect(calls).toHaveLength(0);
+  // First visible normal state arrives overflowing the 13" MacBook work area -> clamped once.
   state.set(
     mockWindowState(
       { origin: { x: -20, y: 0 }, size: { width: 1480, height: 920 } },
@@ -156,14 +171,20 @@ test("fitWindowBounds preserves fitting default and restored user bounds", () =>
       largeDisplay,
     ),
   ).toBeNull();
-  // User-restored custom bounds that fit on screen are untouched.
+  // User-restored custom bounds (including intentional multi-monitor placement) are untouched.
   expect(
     fitWindowBounds(
-      { origin: { x: 80, y: 60 }, size: { width: 1320, height: 800 } },
+      { origin: { x: 1600, y: 60 }, size: { width: 1320, height: 800 } },
       largeDisplay,
     ),
   ).toBeNull();
-  // Invalid/empty visible area never mutates bounds.
+  // Zero-sized pre-layout bounds or empty visible areas never mutate bounds.
+  expect(
+    fitWindowBounds(
+      { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } },
+      largeDisplay,
+    ),
+  ).toBeNull();
   expect(
     fitWindowBounds(
       { origin: { x: 0, y: 0 }, size: { width: 1480, height: 920 } },

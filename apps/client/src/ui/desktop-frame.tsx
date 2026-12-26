@@ -67,29 +67,35 @@ export const WindowChrome = context<() => WindowChromeState>(
 export type WindowBounds = WindowState["bounds"];
 
 /**
- * Fit a normal desktop window inside the active display's usable work area (`visibleBounds`).
- * Returns `null` when the window already fits, preserving restored user bounds and positions.
+ * Clamp any overflowing axis of a normal desktop window into the active display's usable work
+ * area (`visibleBounds`). Non-overflowing windows (including user-restored multi-monitor
+ * positions) return `null` so startup never overrides saved geometry.
  */
 export function fitWindowBounds(
   bounds: WindowBounds,
   visible: WindowBounds,
 ): WindowBounds | null {
-  if (visible.size.width <= 0 || visible.size.height <= 0) return null;
-  const width = Math.min(bounds.size.width, visible.size.width);
-  const height = Math.min(bounds.size.height, visible.size.height);
-  const maxX = visible.origin.x + visible.size.width - width;
-  const maxY = visible.origin.y + visible.size.height - height;
-  const x = Math.min(Math.max(bounds.origin.x, visible.origin.x), maxX);
-  const y = Math.min(Math.max(bounds.origin.y, visible.origin.y), maxY);
   if (
-    width === bounds.size.width &&
-    height === bounds.size.height &&
-    x === bounds.origin.x &&
-    y === bounds.origin.y
+    bounds.size.width <= 0 ||
+    bounds.size.height <= 0 ||
+    visible.size.width <= 0 ||
+    visible.size.height <= 0
   ) {
     return null;
   }
-  return { origin: { x, y }, size: { width, height } };
+  const overflowX = bounds.size.width > visible.size.width;
+  const overflowY = bounds.size.height > visible.size.height;
+  if (!overflowX && !overflowY) return null;
+  return {
+    origin: {
+      x: overflowX ? visible.origin.x : bounds.origin.x,
+      y: overflowY ? visible.origin.y : bounds.origin.y,
+    },
+    size: {
+      width: overflowX ? visible.size.width : bounds.size.width,
+      height: overflowY ? visible.size.height : bounds.size.height,
+    },
+  };
 }
 
 /**
@@ -105,7 +111,15 @@ export function useStartupWindowBoundsGuard(
   effect(() => {
     if (checked) return;
     const state = win.state();
-    if (!state?.display) return;
+    if (
+      !state?.display ||
+      !state.visible ||
+      state.minimized ||
+      state.bounds.size.width <= 0 ||
+      state.bounds.size.height <= 0
+    ) {
+      return;
+    }
     checked = true;
     if (state.mode !== "normal") return;
     const fitted = fitWindowBounds(state.bounds, state.display.visibleBounds);
