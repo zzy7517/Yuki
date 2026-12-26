@@ -456,11 +456,15 @@ const activityOf = (
  * The `task_activity` status entry is still written with `Date.now()` for timeline audit,
  * `completedAt`, inbox clearing, and `archiveStale` quiet-period tracking.
  */
-const QUIET_TRANSITION_STATUSES: readonly BoardTaskStatus[] = [
+const QUIET_TRANSITION_STATUSES = [
   "later",
   "done",
   "cancelled",
-];
+] as const satisfies readonly BoardTaskStatus[];
+
+const QUIET_TRANSITION_SQL = QUIET_TRANSITION_STATUSES.map(
+  (status) => `'${status}'`,
+).join(", ");
 
 /**
  * A task with its comment count and its executor's newest run's status, start and why it waits,
@@ -486,7 +490,7 @@ const SELECT_TASK = `
              AND NOT (
                a.kind = 'status'
                AND json_valid(a.data)
-               AND json_extract(a.data, '$.to') IN ('later', 'done', 'cancelled')
+               AND json_extract(a.data, '$.to') IN (${QUIET_TRANSITION_SQL})
              )) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
          (SELECT r.id FROM task_run r
@@ -743,7 +747,7 @@ export class TaskStore {
       entries[0]?.[0] === "status" &&
       !pinnedChanged &&
       next.status !== before.status &&
-      QUIET_TRANSITION_STATUSES.includes(next.status);
+      QUIET_TRANSITION_STATUSES.some((status) => status === next.status);
     this.#store.transaction(() => {
       this.#store.run(
         `UPDATE task
