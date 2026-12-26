@@ -53,6 +53,20 @@ test("a native task question uses its reply only and answers the runtime", async
   await app.waitUntil(() => !app.shows("id:ask-reply"));
 });
 
+test("a missing native answer capability leaves a readable reply without choices or shortcuts", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "yuki://fixture/no-answer-op",
+  });
+  await app.waitFor("text:Which branch should I cut?");
+  expect(app.shows("label:release/0.9")).toBe(false);
+  await app.keyboard.press("1");
+  expect(app.shows("text:Which branch should I cut?")).toBe(true);
+});
+
 test("task input does not advertise or load unsupported slash commands", async () => {
   const app = await open(fixture, {
     width: 1440,

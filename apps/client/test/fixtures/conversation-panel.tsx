@@ -281,6 +281,7 @@ function Fixture() {
       ...s,
       status: "open",
       ops: [
+        "inbox.answer",
         ...(global ? ["conversations.ensureGlobalLeader"] : []),
         ...(withInboxReview ? ["inbox.review"] : []),
         ...(withFiles
@@ -430,6 +431,7 @@ function Fixture() {
       answered.set(`${id} ${JSON.stringify(response)}`);
       inboxLeft = inboxLeft.filter((one) => one.id !== id);
       seed(inboxLeft, proposalsLeft);
+      return { answered: true } as T;
     }
     if (target === "captain" && op === "decideOperation") {
       const { operationId, decision } = input as {

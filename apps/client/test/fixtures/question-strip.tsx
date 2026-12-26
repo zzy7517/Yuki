@@ -109,6 +109,7 @@ function Fixture() {
     host.state.update((s) => ({
       ...s,
       status: "open",
+      ops: ["inbox.answer"],
       targets: {
         ...s.targets,
         agents: {
@@ -205,6 +206,7 @@ function Fixture() {
       const { id } = input as { id: string };
       answered.set(id);
       seed(questions.filter((item) => item.id !== id));
+      return { answered: true } as T;
     }
     if (target === "conversations" && op === "history") {
       const { beforeSeq, aroundMessageId, afterSeq } = input as {

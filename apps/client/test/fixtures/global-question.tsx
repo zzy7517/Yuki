@@ -60,19 +60,22 @@ function Fixture(props: { context?: string }) {
       }
     : { ...question, context: props.context };
   const sent = signal("");
+  const closed = signal(false);
   Object.assign(host, {
     call: async (target: string, method: string, args?: unknown) => {
       sent.set(`${target}.${method}:${JSON.stringify(args)}`);
-      return { answered: true };
+      return { answered: !scenario?.includes("stale") };
     },
   });
   host.state.update((state) => ({
     ...state,
-    status: "open",
+    status: scenario?.includes("offline") ? "reconnecting" : "open",
     ops:
-      scenario === "native-readonly"
-        ? ["inbox.answer"]
-        : ["inbox.answer", "conversations.answerAsk"],
+      scenario === "readonly"
+        ? []
+        : scenario === "native-readonly"
+          ? ["inbox.answer"]
+          : ["inbox.answer", "conversations.answerAsk"],
     targets: {
       ...state.targets,
       agents: {
@@ -91,13 +94,15 @@ function Fixture(props: { context?: string }) {
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <Text>{sent() || "Not sent"}</Text>
-        {scenario === "native-panel" ? (
+        <Text>{closed() ? "Closed" : "Still open"}</Text>
+        <Text>{host.error()}</Text>
+        {scenario?.endsWith("panel") ? (
           <Question item={item} keys />
         ) : (
           <QuestionDialog
             item={item}
             phone={windowSize().width < 600}
-            onClose={() => {}}
+            onClose={() => closed.set(true)}
           />
         )}
       </View>

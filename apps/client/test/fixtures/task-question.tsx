@@ -78,7 +78,8 @@ function Fixture() {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
   const panel = UrlScheme.url() === "yuki://fixture/panel";
-  const native = UrlScheme.url() === "yuki://fixture/native";
+  const unsupported = UrlScheme.url() === "yuki://fixture/no-answer-op";
+  const native = unsupported || UrlScheme.url() === "yuki://fixture/native";
   const readOnly = UrlScheme.url() === "yuki://fixture/readonly";
   const parked = UrlScheme.url() === "yuki://fixture/parked";
   const currentTask = parked ? { ...task, status: "later" } : task;
@@ -127,6 +128,9 @@ function Fixture() {
     host.state.update((state) => ({
       ...state,
       status: "open",
+      ops: unsupported
+        ? ["inbox.answer"]
+        : ["inbox.answer", "conversations.answerAsk"],
       targets: {
         ...state.targets,
         agents: {
@@ -205,6 +209,7 @@ function Fixture() {
     ) {
       sent.set(JSON.stringify(input));
       seed("answered");
+      return { answered: true } as T;
     }
     return undefined as T;
   };

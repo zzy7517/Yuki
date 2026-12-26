@@ -28,7 +28,7 @@ import { bindCardKeys, CardKeys } from "./card-keys";
  * `Session.answerQuestion`: the turn is still the runtime's, and it goes on
  * from here.
  */
-export function AskCard(props: {
+interface AskCardProps {
   ask: ChatAsk;
   inline?: boolean;
   /** The docked panel owns shortcuts while it is open. */
@@ -37,7 +37,25 @@ export function AskCard(props: {
   messageId: string;
   agentId: string | null;
   onDone?: () => void;
-}) {
+}
+
+export function AskCard(props: AskCardProps) {
+  const host = useHost();
+  return (
+    <If
+      when={host.can("conversations.answerAsk")}
+      else={
+        <Each of={props.ask.questions}>
+          {(question) => <Label>{question().question}</Label>}
+        </Each>
+      }
+    >
+      <AnswerCard {...props} />
+    </If>
+  );
+}
+
+function AnswerCard(props: AskCardProps) {
   const host = useHost();
   const type = textFaces();
   const picked = signal<Record<string, string[]>>({});
@@ -101,8 +119,7 @@ export function AskCard(props: {
         requestId: props.ask.requestId,
         answer: given,
       });
-      if (props.inline && !result.answered)
-        throw new Error(uiText("needsChanged"));
+      if (!result.answered) throw new Error(uiText("needsChanged"));
       return true;
     });
     if (ok) props.onDone?.();
