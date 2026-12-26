@@ -32,6 +32,138 @@ export const MAX_ARTIFACT_KV_VALUE_BYTES = 64 * 1024;
 /** Wire chunk size for Relay/chunked artifact reads (aligned with `readAttachmentOverWire`). */
 export const ARTIFACT_CHUNK_BYTES = 384 * 1024;
 
+export const ARTIFACT_TEMPLATES = [
+  "docs",
+  "slides",
+  "motion",
+  "design",
+  "sheets",
+  "data",
+  "whiteboard",
+  "3d",
+] as const;
+export type ArtifactTemplate = (typeof ARTIFACT_TEMPLATES)[number];
+export const ARTIFACT_CAPABILITIES = [
+  "db",
+  "user",
+  "artifact",
+  "self",
+  "assets",
+  "comments",
+] as const;
+export type ArtifactCapability = (typeof ARTIFACT_CAPABILITIES)[number];
+
+export interface ArtifactFile {
+  path: string;
+  contentType: string;
+  size: number;
+  sha256: string;
+}
+export interface ArtifactFileChange {
+  path: string;
+  content?: string;
+  contentBase64?: string;
+  delete?: boolean;
+}
+export interface ArtifactEdit {
+  path?: string;
+  old_str: string;
+  new_str: string;
+  replace_all?: boolean;
+}
+export interface ArtifactAsset {
+  id: string;
+  artifactId: string;
+  filename: string;
+  contentType: string;
+  size: number;
+  sha256: string;
+  createdAt: number;
+}
+export type ArtifactAssetRequest =
+  | { action: "list" }
+  | {
+      action: "put";
+      filename: string;
+      contentType: string;
+      contentBase64: string;
+    }
+  | { action: "read"; id: string; offset?: number }
+  | { action: "delete"; id: string };
+export interface ArtifactAssetResult {
+  assets?: ArtifactAsset[];
+  asset?: ArtifactAsset;
+  chunk?: ArtifactReadChunkResult;
+  deleted?: boolean;
+}
+
+export type ArtifactAnchor = {
+  selector: string;
+  tag: string;
+  excerpt: string;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+};
+export interface ArtifactComment {
+  id: string;
+  artifactId: string;
+  version: number;
+  anchor: ArtifactAnchor;
+  body: string;
+  createdAt: number;
+}
+export interface ArtifactDocument {
+  path: string;
+  data: Record<string, unknown>;
+  revision: number;
+}
+export interface ArtifactDbWrite {
+  action: "set" | "update" | "delete";
+  path: string;
+  data?: Record<string, unknown>;
+  merge?: boolean;
+}
+export interface ArtifactDbQuery {
+  path: string;
+  where?: { field: string; op: string; value: unknown }[];
+  orderBy?: { field: string; direction?: "asc" | "desc" }[];
+  limit?: number;
+  offset?: number;
+}
+export type ArtifactDbRequest =
+  | { action: "get"; path: string }
+  | ({ action: "query" } & ArtifactDbQuery)
+  | { action: "list"; limit?: number; offset?: number }
+  | ArtifactDbWrite
+  | { action: "batch"; writes: ArtifactDbWrite[]; expectedRevision?: number }
+  | { action: "watch"; revision: number }
+  | { action: "clear" | "stats" };
+export interface ArtifactDbResult {
+  revision: number;
+  documents?: ArtifactDocument[];
+  count?: number;
+  bytes?: number;
+}
+export interface ArtifactPublish {
+  content?: string;
+  files?: ArtifactFileChange[];
+  summary?: string;
+}
+export type ArtifactPageRequest =
+  | { capability: "db"; request: ArtifactDbRequest }
+  | { capability: "assets"; request: ArtifactAssetRequest }
+  | { capability: "comments" }
+  | { capability: "artifact"; request: ArtifactPublish };
+export interface ArtifactStorage {
+  kvBytes: number;
+  dbBytes: number;
+  assetBytes: number;
+  versionBytes: number;
+  documents: number;
+}
+
 export interface ArtifactActor {
   kind: "user" | "agent" | "system";
   agentId: string | null;
@@ -63,6 +195,9 @@ export interface ArtifactSummary {
 
 /** One immutable version snapshot of an artifact. */
 export interface ArtifactVersionView {
+  /** Companion files only. The entry is described by filename/size/sha256. */
+  files?: ArtifactFile[];
+  capabilities?: ArtifactCapability[];
   artifactId: string;
   version: number;
   filename: string;
@@ -151,6 +286,29 @@ export interface ArtifactExportToWorkspaceResult {
 }
 
 export interface ArtifactArgs {
+  createFromTemplate: {
+    type: ArtifactTemplate;
+    title?: string;
+    projectId?: string;
+  };
+  readSource: { artifactId: string; version: number; path: string };
+  resource: {
+    artifactId: string;
+    version: number;
+    path: string;
+    offset?: number;
+  };
+  runtime: { artifactId: string; version: number };
+  page: { artifactId: string; version: number; call: ArtifactPageRequest };
+  data: { artifactId: string; request: ArtifactDbRequest };
+  storage: { artifactId: string };
+  comments: {
+    artifactId: string;
+    version: number;
+    add?: { anchor: ArtifactAnchor; body: string };
+  };
+  openBrowser: { artifactId: string; version?: number };
+  lan: { artifactId: string; action: "status" | "start" | "stop" };
   list: {
     projectId?: string;
     taskId?: string;
@@ -226,6 +384,20 @@ export interface ArtifactArgs {
 }
 
 export interface ArtifactResults {
+  createFromTemplate: ArtifactResults["create"];
+  readSource: ArtifactReadTextResult;
+  resource: ArtifactReadChunkResult;
+  runtime: { script: string; capabilities: ArtifactCapability[] };
+  page:
+    | ArtifactDbResult
+    | ArtifactAssetResult
+    | { comments: ArtifactComment[] }
+    | { version: number };
+  data: ArtifactDbResult;
+  storage: ArtifactStorage;
+  comments: { comments: ArtifactComment[] };
+  openBrowser: { url: string };
+  lan: { url: string | null };
   list: { artifacts: ArtifactSummary[] };
   get: { artifact: ArtifactDetail };
   readText: ArtifactReadTextResult;
