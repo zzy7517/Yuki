@@ -11,7 +11,9 @@ import {
   type Runtime,
   type ProviderLoginInteraction,
   type ProviderLoginPrompt,
+  type SessionOptions,
 } from "@botiverse/oar";
+import { supportsIsolatedAccountUsage } from "./account-usage";
 import {
   AGENT_RUNTIMES,
   type AgentRuntimeAccount,
@@ -63,7 +65,7 @@ function providerAuthKind(runtimeId: string): ProviderAuthKind {
 
 type Request = RuntimeAdminRequest;
 type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;
-const duration = 600_000;
+const duration = 15 * 60_000;
 const failure = (reason: string): RuntimeAdminResult => ({
   kind: "failed",
   reason,
@@ -130,15 +132,41 @@ export function adminRequest(value: unknown): Request {
   }
 }
 
+export interface RuntimeAdminRunOptions {
+  /** Scopes account/login/logout locks and actions to one isolated profile. */
+  readonly profileId?: string;
+  /** Environment overlay for an isolated account profile. */
+  readonly env?: SessionOptions["env"];
+}
+
 async function account(
   runtime: Runtime,
   found?: AvailableInstallation,
+  options?: RuntimeAdminRunOptions,
 ): Promise<AgentRuntimeAccount> {
   const result: AgentRuntimeAccount = {};
   if (!found) return result;
+  const env = options?.env;
+  const isolated = options?.profileId !== undefined;
+  const usageReader =
+    runtime.accountUsage === undefined
+      ? undefined
+      : isolated && !supportsIsolatedAccountUsage(runtime, env)
+        ? Promise.resolve({
+            kind: "unsupported" as const,
+            reason: "capability_unavailable" as const,
+          })
+        : runtime.accountUsage(found, {
+            timeoutMs: 30_000,
+            limitResetDetails: false,
+            ...(env === undefined ? {} : { env }),
+          });
   await Promise.all([
     runtime
-      .authStatus?.(found, { timeoutMs: 30_000 })
+      .authStatus?.(found, {
+        timeoutMs: 30_000,
+        ...(env === undefined ? {} : { env }),
+      })
       .then((auth) => {
         if (auth.kind === "logged_in") {
           const { email, plan, method } = auth.account ?? {};
@@ -153,9 +181,8 @@ async function account(
       .catch(() => {
         result.auth = { kind: "unknown" };
       }),
-    runtime
-      .accountUsage?.(found, { timeoutMs: 30_000, limitResetDetails: false })
-      .then((usage) => {
+    usageReader
+      ?.then((usage) => {
         if (usage.kind === "available") {
           const { plan, email, rateLimited, windows, credits } = usage;
           const resetsAvailable = usage.limitResets?.available;
@@ -410,8 +437,10 @@ async function providers(
 export class RuntimeAdmin {
   readonly #logins = new Map<
     string,
-    { runtime: string; flow: SignIn; timer: NodeJS.Timeout }
+    { lockKey: string; flow: SignIn; timer: NodeJS.Timeout }
   >();
+  readonly #activeLogins = new Map<string, Promise<unknown>>();
+  readonly #revokedProfiles = new Set<string>();
   readonly #changing = new Set<string>();
   #remove(ticket: string) {
     const record = this.#logins.get(ticket);
@@ -424,22 +453,56 @@ export class RuntimeAdmin {
     for (const ticket of this.#logins.keys()) this.#remove(ticket);
   }
 
-  async run(runtime: Runtime, raw: unknown): Promise<RuntimeAdminResult> {
-    return this.runValidated(runtime, adminRequest(raw));
+  /**
+   * Revoke any in-flight or probing login associated with one isolated profile
+   * and wait (bounded) for the running login process to unwind before deletion
+   * runs native logout and wipes `<profileDir>/home`.
+   */
+  async cancelProfile(
+    runtimeId: string,
+    profileId: string,
+    graceMs = 5_000,
+  ): Promise<void> {
+    const target = `${runtimeId}\u0000${profileId}`;
+    this.#revokedProfiles.add(target);
+    for (const [ticket, record] of this.#logins.entries()) {
+      if (record.lockKey === target) this.#remove(ticket);
+    }
+    const inflight = this.#activeLogins.get(target);
+    if (inflight) {
+      await Promise.race([
+        inflight.catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, graceMs).unref()),
+      ]);
+    }
+  }
+
+  async run(
+    runtime: Runtime,
+    raw: unknown,
+    options?: RuntimeAdminRunOptions,
+  ): Promise<RuntimeAdminResult> {
+    return this.runValidated(runtime, adminRequest(raw), options);
   }
 
   /** Execute an already-validated `RuntimeAdminRequest` without running `adminRequest` a second time. */
   async runValidated(
     runtime: Runtime,
     req: RuntimeAdminRequest,
+    options?: RuntimeAdminRunOptions,
   ): Promise<RuntimeAdminResult> {
+    const isolated = options?.profileId !== undefined;
+    const lockKey = isolated
+      ? `${runtime.id}\u0000${options.profileId}`
+      : runtime.id;
+    const env = options?.env;
     if (
       req.action === "poll" ||
       req.action === "answer" ||
       req.action === "cancel"
     ) {
       const record = this.#logins.get(req.ticket!);
-      if (!record || record.runtime !== runtime.id) return failure("expired");
+      if (!record || record.lockKey !== lockKey) return failure("expired");
       const { flow } = record;
       if (req.action === "cancel") this.#remove(flow.ticket);
       if (req.action === "answer")
@@ -450,11 +513,17 @@ export class RuntimeAdmin {
     const changes = ["install", "upgrade", "login", "logout"].includes(
       req.action,
     );
-    if (changes && this.#changing.has(runtime.id)) return failure("busy");
-    if (changes) this.#changing.add(runtime.id);
+    if (isolated && this.#revokedProfiles.has(lockKey)) {
+      return req.action === "login" ? done("cancelled") : failure("expired");
+    }
+    if (changes && this.#changing.has(lockKey)) return failure("busy");
+    if (changes) this.#changing.add(lockKey);
     let deferred = false;
     try {
       const snapshot = await runtime.installation?.({ timeoutMs: 20_000 });
+      if (isolated && this.#revokedProfiles.has(lockKey)) {
+        return req.action === "login" ? done("cancelled") : failure("expired");
+      }
       const found = snapshot?.kind === "available" ? snapshot : undefined;
       const updatable =
         found ??
@@ -463,30 +532,51 @@ export class RuntimeAdmin {
           ? snapshot
           : undefined);
       if (req.action === "account") {
-        const view = await account(runtime, found);
+        const view = await account(runtime, found, options);
         const actions: NonNullable<AgentRuntimeAccount["actions"]> = [];
-        if (
-          snapshot?.kind === "not_found" &&
-          runtime.installPlan &&
-          runtime.install
-        ) {
-          actions.push("plan");
-          const lines = runtime.installLines?.map(({ line, description }) => ({
-            line,
-            description,
-          }));
-          if (lines !== undefined) view.lines = lines;
+        if (!isolated) {
+          if (
+            snapshot?.kind === "not_found" &&
+            runtime.installPlan &&
+            runtime.install
+          ) {
+            actions.push("plan");
+            const lines = runtime.installLines?.map(
+              ({ line, description }) => ({
+                line,
+                description,
+              }),
+            );
+            if (lines !== undefined) view.lines = lines;
+          }
+          if (updatable && runtime.checkUpdate) actions.push("check");
+          if (updatable && runtime.upgrade) actions.push("upgrade");
         }
-        if (updatable && runtime.checkUpdate) actions.push("check");
-        if (updatable && runtime.upgrade) actions.push("upgrade");
-        if (found && runtime.login) actions.push("login");
+        if (
+          found &&
+          runtime.login &&
+          !(process.platform === "win32" && runtime.id === "grok")
+        )
+          actions.push("login");
         if (found && runtime.logout) actions.push("logout");
         if (
+          !isolated &&
           found &&
           (runtime.providers || providerAuthKind(runtime.id) !== "none")
         )
           actions.push("providers");
         return { kind: "account", account: { ...view, actions } };
+      }
+      if (
+        isolated &&
+        (req.action === "plan" ||
+          req.action === "install" ||
+          req.action === "check" ||
+          req.action === "upgrade" ||
+          req.action === "providers" ||
+          req.provider !== undefined)
+      ) {
+        return unsupported();
       }
       if (req.action === "plan" || req.action === "install") {
         if (
@@ -543,24 +633,31 @@ export class RuntimeAdmin {
           () => this.#remove(flow.ticket),
           duration,
         ).unref();
-        this.#logins.set(flow.ticket, { flow, runtime: runtime.id, timer });
+        this.#logins.set(flow.ticket, { flow, lockKey, timer });
         deferred = true;
         const task = async () => {
           if (req.provider) return providers(runtime, found, req, flow);
           const result = await runtime.login!(found, flow.interaction, {
             openBrowser: false,
             timeoutMs: duration,
+            ...(env === undefined ? {} : { env }),
           });
           if (result.kind === "logged_in" || result.kind === "cancelled")
             return done(result.kind);
           return failure(result.reason);
         };
-        void task()
+        const running = task()
           .then(
             (value) => flow.finish(value),
             () => flow.finish(failure("login_failed")),
           )
-          .finally(() => this.#changing.delete(runtime.id));
+          .finally(() => {
+            if (this.#activeLogins.get(lockKey) === running) {
+              this.#activeLogins.delete(lockKey);
+            }
+            this.#changing.delete(lockKey);
+          });
+        this.#activeLogins.set(lockKey, running);
         return flow.result;
       }
       if (
@@ -569,7 +666,10 @@ export class RuntimeAdmin {
       )
         return await providers(runtime, found, req);
       if (req.action === "logout" && runtime.logout) {
-        const result = await runtime.logout(found, { timeoutMs: 30_000 });
+        const result = await runtime.logout(found, {
+          timeoutMs: 30_000,
+          ...(env === undefined ? {} : { env }),
+        });
         return result.kind === "logged_out"
           ? done(result.kind)
           : failure(result.reason);
@@ -579,7 +679,7 @@ export class RuntimeAdmin {
       // CLI errors and installer output can carry the user's credentials.
       return failure("runtime_error");
     } finally {
-      if (changes && !deferred) this.#changing.delete(runtime.id);
+      if (changes && !deferred) this.#changing.delete(lockKey);
     }
   }
 }

@@ -155,6 +155,11 @@ export interface RemoteScheduleSpec {
   runtimeId: string;
   model: string | null;
   thinkingLevel: string | null;
+  /** Optional isolated account profile reference for the scheduled runtime. */
+  profile?: {
+    readonly id: string;
+    readonly sharedHostAssets?: boolean;
+  } | null;
   cron: string;
   timezone: string;
   isolation: ScheduleIsolation;

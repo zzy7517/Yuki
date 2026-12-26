@@ -40,6 +40,7 @@ SSH 运行占位保存 `RemoteScheduleRun.definition`，包括当时的提示词
   - **范围与归属隔离**：项目聊天仅可管理当前绑定项目的定时任务；全局 Leader 与自由聊天必须指定活跃代码项目（拒绝 `agent_home` 与归档项目），执行者必须与目标项目目录同机；默认不暴露 `runNow` 避免单轮循环刷会话；
   - **来源透明**：智能体创建的定时任务写入 `created_by_kind = 'agent'`、`created_by_agent_id`、`created_by_conversation_id`，在左侧栏「定时任务」页带来源徽标立即可见、可编辑、可暂停或删除。
 - 重启恢复时，主机与远端都将持久化的 `running` 记录标为失败，不尝试接管旧进程。
+- 绑定独立账号 Profile 的定时任务在本机与 SSH 远端（`RemoteScheduleSpec.profile`）均按该 Profile 的隔离目录与环境运行；若 Profile 已被删除或远端守护进程缺少 `runtime.profilePrepare` 能力，则拒绝降级为默认账号并显式失败/跳过同步。
 - 客户端仅在主机通过 `hello.ops` 声明 `schedules.*` 时显示导航与操作入口。
 
 ## 现有验证命令

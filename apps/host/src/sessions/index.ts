@@ -54,10 +54,14 @@ import {
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
 import {
+  applyProfileEnvOverlay,
   bugReviewRuntimeOptions,
   leaderOptions,
   SessionWork,
+  type ProfileEnvOverlay,
 } from "@yuki/runtimes";
+import type { RemoteProfileRef } from "@yuki/remote/protocol";
+import type { RuntimeProfiles } from "../runtime-profiles";
 import { bridgeLocalMcpServers, bridgeLocalTools } from "../mcp/local-bridge";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type { LocalDaemon } from "../local-daemon";
@@ -809,6 +813,8 @@ interface LiveStart {
   directories?: readonly string[] | undefined;
   rustSignature?: string | undefined;
   rustActivation?: RustSessionActivation | undefined;
+  /** Isolated account profile bound when this live session was opened (null = host default). */
+  profileId?: string | null | undefined;
 }
 
 interface LiveOptions extends LiveStart {
@@ -872,6 +878,8 @@ export class Live {
   readonly rustSignature: string;
   /** Actual Rust acceleration status observed when this session process opened. */
   readonly rustActivation: RustSessionActivation;
+  /** Isolated account profile bound when this session process opened (null = host default). */
+  readonly profileId: string | null;
   readonly nativeChildren: NativeChildren;
   readonly #work: SessionWork;
 
@@ -1067,6 +1075,7 @@ export class Live {
     this.directories = [...(options.directories ?? [])];
     this.rustSignature = options.rustSignature ?? "off";
     this.rustActivation = options.rustActivation ?? { status: "off" };
+    this.profileId = options.profileId ?? null;
     this.#tools = options.tools;
     this.session = options.session;
     this.resumed = options.resumed;
@@ -2449,6 +2458,7 @@ export class Sessions {
   readonly #projectSettings:
     | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
     | undefined;
+  readonly #runtimeProfiles: RuntimeProfiles | undefined;
   readonly #rustActivations = new Map<string, RustSessionActivation>();
 
   constructor(
@@ -2495,6 +2505,8 @@ export class Sessions {
       projectSettings?:
         | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
         | undefined;
+      /** Isolated per-account runtime profiles (local and SSH). */
+      runtimeProfiles?: RuntimeProfiles | undefined;
     },
   ) {
     this.#store = store;
@@ -2511,6 +2523,7 @@ export class Sessions {
     this.#conversationTools = options.conversationTools;
     this.#browserTools = options.browserTools;
     this.#projectSettings = options.projectSettings;
+    this.#runtimeProfiles = options.runtimeProfiles;
   }
 
   /** Actual Rust acceleration status observed for `sessionId` when it last opened. */
@@ -3292,6 +3305,7 @@ export class Sessions {
         !open.gone &&
         (changedModel ||
           open.leader !== leader ||
+          open.profileId !== (agent.profileId ?? null) ||
           !sameDirectories(open.directories, turn?.additionalDirectories) ||
           open.rustSignature !== rust.signature ||
           (open.draining && !open.running && !open.hasWork))
@@ -3916,6 +3930,7 @@ export class Sessions {
       replayFromSeq: taken.replayFromSeq,
       directories: taken.additionalDirectories,
       rustSignature: taken.rustSignature,
+      profileId: taken.profileId ?? null,
       leader: this.isLeader(record),
       resumed: true,
       instructed: true,
@@ -4544,6 +4559,30 @@ export class Sessions {
     await Promise.all(
       [...this.#live.values()]
         .filter((one) => one.record.agentId === agentId && !keep.includes(one))
+        .map((one) => this.#letGo(one)),
+    );
+  }
+
+  /**
+   * Release idle live CLI processes matching `(machineId, runtime, profileId)`
+   * so re-login / logout takes effect on the next turn without interrupting
+   * an active turn in flight.
+   */
+  async releaseProfile(
+    machineId: string,
+    runtime: string,
+    profileId: string | null,
+  ): Promise<void> {
+    await Promise.all(
+      [...this.#live.values()]
+        .filter((one) => {
+          if (one.running || one.hasWork) return false;
+          if (one.record.runtime !== runtime) return false;
+          if (one.profileId !== profileId) return false;
+          const liveMachine =
+            this.#agentOf(one.record.agentId)?.machineId ?? this.#primary.id;
+          return liveMachine === machineId;
+        })
         .map((one) => this.#letGo(one)),
     );
   }
@@ -5365,6 +5404,52 @@ export class Sessions {
     }
     this.#keepLaunchModel(first, agent.model);
     const { rust, style } = settings;
+    const isSshTarget =
+      runtime instanceof ThinRuntime &&
+      runtime.runtimes.machineId !== this.#primary.id;
+    let localProfileEnv: ProfileEnvOverlay | undefined;
+    let remoteProfileRef: RemoteProfileRef | undefined;
+    if (agent.profileId !== null && agent.profileId !== undefined) {
+      const profiles = this.#runtimeProfiles;
+      if (profiles === undefined) {
+        await tools?.close().catch(() => undefined);
+        throw new Unavailable(
+          "Isolated account profiles are unavailable on this host.",
+        );
+      }
+      const targetMachineId = agent.machineId ?? this.#primary.id;
+      let profile;
+      try {
+        profile = profiles.requireFor(
+          agent.profileId,
+          targetMachineId,
+          first.runtime,
+        );
+      } catch (error) {
+        await tools?.close().catch(() => undefined);
+        throw new Unavailable(messageOf(error));
+      }
+      if (isSshTarget) {
+        remoteProfileRef = {
+          id: profile.id,
+          sharedHostAssets: profile.sharedHostAssets,
+        };
+      } else {
+        if (refused.env !== undefined) {
+          await tools?.close().catch(() => undefined);
+          throw new Unavailable(
+            `Runtime ${first.runtime} cannot isolate account profile environment (${refused.env}).`,
+          );
+        }
+        try {
+          const prepared = await profiles.prepareLocal(profile);
+          localProfileEnv = prepared.env;
+        } catch (error) {
+          await tools?.close().catch(() => undefined);
+          throw new Unavailable(messageOf(error));
+        }
+      }
+    }
     const options = this.#options(
       runtime,
       installation,
@@ -5379,6 +5464,7 @@ export class Sessions {
       directories,
       settings,
       request,
+      localProfileEnv,
     );
     let activeOptions = options;
     let record = first;
@@ -5398,6 +5484,8 @@ export class Sessions {
           askEffort,
           record,
           rust,
+          remoteProfileRef,
+          agent.profileId ?? undefined,
         );
       } catch (error) {
         if (record.nativeId === null || !isUnlistedResume(error))
@@ -5419,6 +5507,8 @@ export class Sessions {
           hostQuestions,
           directories,
           settings,
+          undefined,
+          localProfileEnv,
         );
         started = await this.#startSession(
           runtime,
@@ -5427,6 +5517,8 @@ export class Sessions {
           askEffort,
           record,
           rust,
+          remoteProfileRef,
+          agent.profileId ?? undefined,
         );
       }
     } catch (error) {
@@ -5457,6 +5549,7 @@ export class Sessions {
       directories,
       rustSignature: rust.signature,
       rustActivation: started.rustActivation,
+      profileId: agent.profileId ?? null,
       ...(onAsk === undefined ? {} : { onAsk }),
     });
     // What the runtime calls it is how the conversation is continued next time.
@@ -5576,6 +5669,7 @@ export class Sessions {
     directories: readonly string[],
     { rust, style }: ProjectSessionSettings,
     request?: TurnOpen,
+    localProfileEnv?: ProfileEnvOverlay,
   ): {
     build: (kept: Kept) => SessionOptions;
     instructed: boolean;
@@ -5681,7 +5775,10 @@ export class Sessions {
       images: declaredImages(runtime, installation),
       initialRustActivation,
       hasLocalRustEnv: localRustEnv !== undefined,
-      canDropOptionalEnv: localOptionalEnv !== undefined && !leader,
+      canDropOptionalEnv:
+        localOptionalEnv !== undefined &&
+        !leader &&
+        localProfileEnv === undefined,
       build: (kept) => {
         const model = modelForLaunch(record.model, agent.model);
         // Pending native `toApp` requests are tracked by the daemon and replayed on reattach.
@@ -5699,10 +5796,14 @@ export class Sessions {
           : leader
             ? leaderOptions(record.runtime, refused, asks)
             : undefined;
-        const env =
+        const baseEnv =
           kept.env && localOptionalEnv !== undefined
             ? { ...localOptionalEnv, ...(restrictions?.env ?? {}) }
             : restrictions?.env;
+        const env =
+          localProfileEnv === undefined
+            ? baseEnv
+            : applyProfileEnvOverlay(baseEnv, localProfileEnv);
         const systemParts = [
           ...(kept.appendSystemPrompt && instructed ? [instructions] : []),
           ...(kept.appendSystemPrompt && kept.env && localRustNote !== undefined
@@ -5780,6 +5881,8 @@ export class Sessions {
     effort: string | undefined,
     record: SessionRecord,
     rust: ProjectRustResolution,
+    remoteProfile?: RemoteProfileRef,
+    localProfileId?: string,
   ): Promise<{
     session: Session;
     instructed: boolean;
@@ -5805,6 +5908,12 @@ export class Sessions {
         ? (built: SessionOptions) =>
             runtime.runtimes.open(runtime, installation, built, record.id, {
               ...remoteRust,
+              ...(remoteProfile === undefined
+                ? {}
+                : { profile: remoteProfile }),
+              ...(remoteProfile === undefined && localProfileId !== undefined
+                ? { profileId: localProfileId }
+                : {}),
               rustSignature: rust.signature,
               runtimeLibrary:
                 isSsh &&
@@ -6230,9 +6339,26 @@ export class Sessions {
     const root = record.nativeId;
     if (record.runtime !== "codex" || !root) return;
     try {
+      const profileId = this.#agentOf(record.agentId)?.profileId ?? null;
+      const localCodexHome =
+        !remote && profileId && this.#runtimeProfiles
+          ? await this.#runtimeProfiles.existingLocalHome("codex", profileId)
+          : undefined;
       const requests = remote
-        ? await remote.rpc("session.nativeUsage", { sessionId: root }, 10_000)
-        : await nativeUsage(record.runtime, root, session);
+        ? await remote.rpc(
+            "session.nativeUsage",
+            {
+              sessionId: root,
+              ...(profileId === null ? {} : { profileId }),
+            },
+            10_000,
+          )
+        : await nativeUsage(
+            record.runtime,
+            root,
+            session,
+            ...(localCodexHome === undefined ? [] : [localCodexHome]),
+          );
       if (
         record.nativeId !== root ||
         !requests.length ||

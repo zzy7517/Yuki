@@ -281,6 +281,9 @@ export function DispatchTiers(props: {
                     runtime: picked.runtime,
                     model: picked.model,
                     thinkingLevel: picked.thinkingLevel,
+                    ...(picked.profileId
+                      ? { profileId: picked.profileId }
+                      : {}),
                   });
                   return;
                 }

@@ -48,10 +48,15 @@ import { createRemoteSchedules } from "./schedules";
 import { bridgeLocalMcpServers } from "../../../host/src/mcp/local-bridge";
 import { jsonRpcIdsOf } from "../../../host/src/mcp/jsonrpc-bridge";
 import {
+  applyProfileEnvOverlay,
+  isValidProfileId,
   nativeUsage,
   isLeaderLaunch,
+  ProfileRemovedError,
+  ProfileStorageError,
   SessionWork,
   YUKI_MCP_BRIDGE_NAME,
+  type ProfileEnvOverlay,
 } from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
@@ -73,9 +78,10 @@ import type {
   Session,
   SessionOptions,
 } from "@botiverse/oar";
-import type {
-  MachinePlaceOp,
-  RustSessionActivation,
+import {
+  isIsolatedProfileRuntime,
+  type MachinePlaceOp,
+  type RustSessionActivation,
 } from "@yuki/client-contracts";
 import { layerfsSessionEnv } from "@yuki/reposcan";
 import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
@@ -103,6 +109,7 @@ import {
   type JsonRpcRequest,
   type MethodName,
   type NotificationName,
+  type RemoteProfileRef,
   type SessionAlreadyExistsData,
   type WorktreeMethod,
 } from "../protocol";
@@ -131,6 +138,23 @@ import {
 import { leftOut, Ring, sweepJournals } from "./records";
 import { makeServices } from "./services";
 import { Writer } from "./writer";
+
+function parseRemoteProfileRef(raw: unknown): RemoteProfileRef | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw badRequest("Invalid profile reference");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !isValidProfileId(obj.id)) {
+    throw badRequest("Invalid profile id");
+  }
+  return {
+    id: obj.id,
+    ...(typeof obj.sharedHostAssets === "boolean"
+      ? { sharedHostAssets: obj.sharedHostAssets }
+      : {}),
+  };
+}
 
 /** How the daemon was told to run. */
 export interface DaemonOptions {
@@ -193,6 +217,7 @@ interface Entry {
   readonly work: SessionWork;
   readonly additionalDirectories: readonly string[];
   readonly rustSignature: string;
+  readonly profileId: string | null;
   readonly restricted: boolean;
   /** A missing record invalidates replies for this reader until its next attach. */
   readonly gaps: WeakMap<Client, RefusalShape>;
@@ -524,6 +549,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const remoteSchedules = createRemoteSchedules({
     root: at.root,
     registry: services.registry,
+    profiles: services.profiles,
     login,
     log: (event, data) => {
       void log("schedules", event, data);
@@ -1076,6 +1102,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           restricted: existing.restricted,
           runtimeId: existing.runtimeId,
           cwd: existing.cwd,
+          ...(existing.profileId === null
+            ? {}
+            : { profileId: existing.profileId }),
         } satisfies SessionAlreadyExistsData,
       );
     }
@@ -1250,6 +1279,37 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                 },
               }
             : uninjectedOptions;
+        let profileEnv: ProfileEnvOverlay | undefined;
+        const requestedProfile = parseRemoteProfileRef(params.profile);
+        if (requestedProfile !== undefined) {
+          if (!isIsolatedProfileRuntime(runtimeId)) {
+            throw badRequest(
+              `Runtime ${runtimeId} does not support isolated account profiles`,
+            );
+          }
+          if (refused.env !== undefined) {
+            throw new Refused(
+              ErrorCode.runtime_error,
+              `Runtime ${runtimeId} cannot isolate account profile environment (${refused.env})`,
+            );
+          }
+          try {
+            const prepared = await services.profiles.prepare(
+              runtimeId,
+              requestedProfile.id,
+              { sharedHostAssets: requestedProfile.sharedHostAssets === true },
+            );
+            profileEnv = prepared.env;
+          } catch (error) {
+            if (
+              error instanceof ProfileStorageError ||
+              error instanceof ProfileRemovedError
+            ) {
+              throw new Refused(ErrorCode.runtime_error, error.message);
+            }
+            throw error;
+          }
+        }
         const rustReq = rustAccelerationOf(params.rustAcceleration);
         let rustActivation: RustSessionActivation = { status: "off" };
         let options: SessionOptions = baseOptions;
@@ -1307,6 +1367,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             }
           }
         }
+        if (profileEnv !== undefined) {
+          options = {
+            ...options,
+            env: applyProfileEnvOverlay(options.env, profileEnv),
+          };
+        }
         // The bridges are the daemon's from here, before the CLI starts: its MCP server (this program)
         // may ask for its bridge while the session is still being opened, as one that is resumed waits
         // for the CLI's own readbacks, and a CLI that starts its servers first waits for theirs.
@@ -1336,6 +1402,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             );
           } catch (error) {
             if (
+              profileEnv === undefined &&
               (rustEnvInjected || overlayEnvInjected) &&
               uninjectedOptions.env === undefined &&
               error instanceof oar.UnsupportedOptionError &&
@@ -1450,6 +1517,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             typeof params.rustSignature === "string"
               ? params.rustSignature
               : "off",
+          profileId:
+            requestedProfile?.id ??
+            (typeof params.profileId === "string" &&
+            isValidProfileId(params.profileId)
+              ? params.profileId
+              : null),
           gaps: new WeakMap(),
           sessionId: session.id,
           hostId,
@@ -2272,7 +2345,31 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       respond(
         client,
         id,
-        await services.admin(text(params, "runtimeId"), params.request),
+        await services.admin(
+          text(params, "runtimeId"),
+          params.request,
+          parseRemoteProfileRef(params.profile),
+        ),
+      ),
+    "runtime.profilePrepare": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.profilePrepare(
+          text(params, "runtimeId"),
+          text(params, "profileId"),
+          params.sharedHostAssets === true,
+        ),
+      ),
+    "runtime.profileRemove": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.profileRemove(
+          text(params, "runtimeId"),
+          text(params, "profileId"),
+          params.force === true,
+        ),
       ),
     "runtime.magpieCards": async (client, id, params) =>
       respond(client, id, await services.magpieCards(params.enabled === true)),
@@ -2283,6 +2380,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         await services.accountUsage(
           text(params, "runtimeId"),
           params.timeoutMs,
+          parseRemoteProfileRef(params.profile),
         ),
       ),
     "runtime.authStatus": async (client, id, params) =>
@@ -2381,6 +2479,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : {}),
           additionalDirectories: entry.additionalDirectories,
           rustSignature: entry.rustSignature,
+          ...(entry.profileId === null ? {} : { profileId: entry.profileId }),
           fromSeq: afterSeq,
           toSeq,
           replayed,
@@ -2424,6 +2523,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "session.nativeUsage": async (client, id, params) => {
       const root = text(params, "sessionId");
       const entry = entries.get(root);
+      const profileId =
+        entry?.profileId ??
+        (typeof params.profileId === "string" &&
+        isValidProfileId(params.profileId)
+          ? params.profileId
+          : null);
+      const codexHome =
+        profileId !== null
+          ? await services.profiles.existingHome("codex", profileId)
+          : undefined;
       respond(
         client,
         id,
@@ -2431,7 +2540,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           entry?.runtimeId ?? "codex",
           root,
           entry?.session,
-          services.env.CODEX_HOME || undefined,
+          codexHome ?? (services.env.CODEX_HOME || undefined),
         ),
       );
     },

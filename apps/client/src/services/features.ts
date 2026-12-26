@@ -46,6 +46,8 @@ export interface Features {
   beta: () => boolean;
   /** On-demand machine and active-session resource monitoring (`machines.resources`). */
   machineResources: () => boolean;
+  /** Per-machine isolated account profiles for built-in runtimes (`runtimeProfiles.create`). */
+  runtimeProfiles: () => boolean;
 }
 
 export function useFeatures(): Features {
@@ -91,5 +93,7 @@ export function useFeatures(): Features {
     beta: () =>
       host.can("layerfs.status") || host.can("rustAcceleration.status"),
     machineResources: () => host.can("machines.resources"),
+    runtimeProfiles: () =>
+      has("runtimeProfiles") || host.can("runtimeProfiles.create"),
   };
 }

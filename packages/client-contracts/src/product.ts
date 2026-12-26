@@ -53,6 +53,8 @@ export interface AgentView {
   thinkingLevel: ThinkingLevel | null;
   /** The machine this agent is pinned to. Older records may omit the binding. */
   machineId: string | null;
+  /** Isolated account profile bound to this agent; null/absent uses the machine's native home. */
+  profileId?: string | null;
   /** The plugins it has enabled, by name. */
   plugins: string[];
   /** Those of them its sessions skip for now: they need configuring, or are gone. */
@@ -966,6 +968,7 @@ export type RuntimeAdminResult =
 export interface RuntimeAdminArgs {
   runtime: string;
   machineId?: string;
+  profileId?: string;
   request: RuntimeAdminRequest;
 }
 export interface AgentFields {
@@ -979,6 +982,8 @@ export interface AgentFields {
   thinkingLevel?: ThinkingLevel | null;
   /** The machine to run on. Null selects the primary. */
   machineId?: string | null;
+  /** Isolated account profile id on `machineId`; null uses the machine's native default directory. */
+  profileId?: string | null;
   /** The plugins it has enabled. Adding one that cannot be enabled is refused. */
   plugins?: string[];
 }
@@ -1016,7 +1021,10 @@ export interface AgentFields {
 /** Valid requests from a client. The server still validates untrusted JSON at runtime. */
 export interface AgentArgs {
   library: import("./operations").LibraryRequest;
-  resolveRuntime: Pick<AgentFields, "machineId" | "model" | "thinkingLevel"> & {
+  resolveRuntime: Pick<
+    AgentFields,
+    "machineId" | "model" | "thinkingLevel" | "profileId"
+  > & {
     runtime: AgentRuntime;
   };
   setDefault: { agentId: string | null };
@@ -1044,7 +1052,7 @@ export interface AgentArgs {
     ids?: boolean;
   };
   /** A built-in runtime's sign-in and plan usage on the primary or `machineId` (online). */
-  runtimeAccount: { runtime: string; machineId?: string };
+  runtimeAccount: { runtime: string; machineId?: string; profileId?: string };
   runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {

@@ -90,8 +90,10 @@ import {
   type Projects,
 } from "./projects";
 import type { RustAccelerationService } from "./rust-acceleration";
+import { RuntimeProfiles } from "./runtime-profiles";
 import {
   accountUsageOf,
+  applyProfileEnvOverlay,
   magpieCards,
   RUNTIME_UNNAMED,
   RuntimeAdmin,
@@ -246,6 +248,8 @@ interface ProductDeps {
   localDaemon?: LocalDaemon | undefined;
   /** Optional per-host Rust build acceleration (huacnlee/cargo). */
   rustAcceleration: RustAccelerationService;
+  /** Per-machine isolated runtime account profiles. */
+  runtimeProfiles?: RuntimeProfiles | undefined;
 }
 
 export interface Product {
@@ -293,6 +297,7 @@ function agentFields(args: Args, whole: boolean): Partial<AgentFields> {
   const model = args.nullableString("model");
   const level = args.nullableString("thinkingLevel");
   const machineId = args.nullableString("machineId");
+  const profileId = args.nullableString("profileId");
   const plugins = args.strings("plugins");
   if (level !== undefined && level !== null && !isThinkingLevel(level))
     throw new Refusal("unknown_level", `${level} is not a thinking level`, {
@@ -310,6 +315,7 @@ function agentFields(args: Args, whole: boolean): Partial<AgentFields> {
       ? {}
       : { thinkingLevel: level as ThinkingLevel | null }),
     ...(machineId === undefined ? {} : { machineId }),
+    ...(profileId === undefined ? {} : { profileId }),
     ...(plugins.length === 0 ? {} : { plugins }),
   };
 }
@@ -676,11 +682,25 @@ export function registerProduct(deps: ProductDeps): Product {
     const value = settings.get("leader.instructions");
     return typeof value === "string" ? value : "";
   };
+  const runtimeProfiles =
+    deps.runtimeProfiles ??
+    new RuntimeProfiles(store, {
+      primary,
+      dataDir: deps.dataDir,
+      runtimes,
+      ssh: {
+        isMachine: (machineId) => ssh.byMachine(machineId) !== undefined,
+        requireRuntimes: (machineId) => ssh.requireRuntimes(machineId),
+      },
+      hostHomeDir: deps.home,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    });
   const bindings = new RuntimeBindings(
     agents,
     settings,
     (id) => machineOf(id),
     listsMoved,
+    (profileId) => runtimeProfiles.get(profileId)?.label,
   );
   /**
    * What a project shares with its agents of each other's task reports (`ADR-0004`): told to a
@@ -1093,6 +1113,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ssh,
     primaryMachineId: primary.id,
     dataDir: deps.dataDir,
+    runtimeProfiles,
     runtimeOf: (runtimeId) => runtimes.seats.get(runtimeId)?.runtime,
     now: deps.now,
     timer: deps.timer,
@@ -1142,6 +1163,18 @@ export function registerProduct(deps: ProductDeps): Product {
   const subscription = new SubscriptionUsage(
     {
       machines: () => [primary.id, ...ssh.machineViews().map((one) => one.id)],
+      profiles: (machineId) =>
+        runtimeProfiles.list({ machineId }).flatMap((profile) =>
+          isSubscriptionSource(profile.runtime)
+            ? [
+                {
+                  id: profile.id,
+                  source: profile.runtime,
+                  label: profile.label,
+                },
+              ]
+            : [],
+        ),
       magpie: {
         enabled: (id) => settings.get(`subscription.magpie.${id}`) === true,
         set: (id, on) => settings.set(`subscription.magpie.${id}`, on),
@@ -1152,14 +1185,41 @@ export function registerProduct(deps: ProductDeps): Product {
                 .requireRuntimes(id)
                 .rpc("runtime.magpieCards", { enabled }, 3000),
       },
-      read: async (machineId, source, timeoutMs) => {
+      read: async (machineId, source, timeoutMs, profileId) => {
+        const profile =
+          profileId === undefined
+            ? undefined
+            : runtimeProfiles.requireFor(profileId, machineId, source);
         if (machineId !== primary.id) {
           try {
             const remote = ssh.requireRuntimes(machineId);
             if (!remote.get(source)) return { kind: "no_reader" };
+            if (
+              profile !== undefined &&
+              !remote.hasCapability("runtime.profilePrepare")
+            ) {
+              return {
+                kind: "snapshot",
+                snapshot: {
+                  kind: "unsupported",
+                  reason: "capability_unavailable",
+                },
+              };
+            }
             return await remote.rpc(
               "runtime.accountUsage",
-              { runtimeId: source, timeoutMs },
+              {
+                runtimeId: source,
+                timeoutMs,
+                ...(profile === undefined
+                  ? {}
+                  : {
+                      profile: {
+                        id: profile.id,
+                        sharedHostAssets: profile.sharedHostAssets,
+                      },
+                    }),
+              },
               timeoutMs + 5_000,
             );
           } catch {
@@ -1170,6 +1230,17 @@ export function registerProduct(deps: ProductDeps): Product {
         }
         const runtime = runtimes.seats.get(source)?.runtime;
         if (runtime === undefined) return { kind: "no_reader" };
+        if (profile !== undefined) {
+          const prepared = await runtimeProfiles.prepareLocal(profile, {
+            syncSharedAssets: false,
+            scrubProcessInjection: true,
+          });
+          return await accountUsageOf(runtime, {
+            timeoutMs,
+            env: prepared.env,
+            isolatedProfile: true,
+          });
+        }
         return await accountUsageOf(runtime, { timeoutMs });
       },
     },
@@ -1222,18 +1293,39 @@ export function registerProduct(deps: ProductDeps): Product {
     runtimeId: string,
     machineId: string | undefined,
     raw: unknown,
+    profileId?: string,
   ) => {
     const request = adminRequest(raw);
+    const targetMachineId = machineId ?? primary.id;
+    const profile =
+      profileId === undefined
+        ? undefined
+        : runtimeProfiles.requireFor(profileId, targetMachineId, runtimeId);
     const after = (
       result: import("@yuki/client-contracts").RuntimeAdminResult,
     ) => {
       if (
-        isSubscriptionSource(runtimeId) &&
         result.kind === "done" &&
         (result.status === "logged_in" || result.status === "logged_out")
       ) {
-        subscription.invalidate(machineId ?? primary.id, runtimeId);
-        wire.pushNow("subscription");
+        void sessions
+          .releaseProfile(targetMachineId, runtimeId, profile?.id ?? null)
+          .catch(() => undefined);
+        if (isSubscriptionSource(runtimeId)) {
+          subscription.invalidate(targetMachineId, runtimeId, profile?.id);
+          wire.pushNow("subscription");
+          if (result.status === "logged_in") {
+            void subscription
+              .refresh({
+                machineId: targetMachineId,
+                source: runtimeId,
+                ...(profile === undefined ? {} : { profileId: profile.id }),
+                force: true,
+              })
+              .then(() => wire.pushNow("subscription"))
+              .catch(() => undefined);
+          }
+        }
       }
       return result;
     };
@@ -1241,13 +1333,60 @@ export function registerProduct(deps: ProductDeps): Product {
       const remote = ssh.requireRuntimes(machineId);
       if (!remote.get(runtimeId))
         throw new Refusal("unknown_runtime", "Unknown machine runtime");
+      if (
+        profile !== undefined &&
+        !remote.hasCapability("runtime.profilePrepare")
+      ) {
+        throw new Refusal(
+          "remote_upgrade_required",
+          "Reconnect this SSH machine to upgrade the remote daemon before using isolated account profiles.",
+          { machineId },
+        );
+      }
       return after(
-        await remote.rpc("runtime.admin", { runtimeId, request }, 660_000),
+        await remote.rpc(
+          "runtime.admin",
+          {
+            runtimeId,
+            request,
+            ...(profile === undefined
+              ? {}
+              : {
+                  profile: {
+                    id: profile.id,
+                    sharedHostAssets: profile.sharedHostAssets,
+                  },
+                }),
+          },
+          660_000,
+        ),
       );
     }
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
     if (!runtime)
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
+    if (profile !== undefined) {
+      if (
+        request.action === "poll" ||
+        request.action === "answer" ||
+        request.action === "cancel"
+      ) {
+        return after(
+          await admin.runValidated(runtime, request, {
+            profileId: profile.id,
+          }),
+        );
+      }
+      const prepared = await runtimeProfiles.prepareLocal(profile, {
+        scrubProcessInjection: true,
+      });
+      return after(
+        await admin.runValidated(runtime, request, {
+          profileId: profile.id,
+          env: prepared.env,
+        }),
+      );
+    }
     return after(await admin.runValidated(runtime, request));
   };
   const machineResources = new MachineResourceService({
@@ -1269,6 +1408,123 @@ export function registerProduct(deps: ProductDeps): Product {
       "agents",
       { list: agentViews, deleted: () => agents.deleted() },
       { eager: true },
+    ),
+    publish(
+      wire,
+      "runtimeProfiles",
+      { list: () => runtimeProfiles.list({ includeDeleting: true }) },
+      { eager: true },
+    ),
+    op(
+      wire,
+      "runtimeProfiles",
+      "create",
+      async (args) => {
+        const profile = await runtimeProfiles.create({
+          machineId: args.nullableString("machineId") ?? primary.id,
+          runtime: args.string("runtime"),
+          label: args.string("label"),
+          sharedHostAssets: args.optionalBoolean("sharedHostAssets") === true,
+        });
+        wire.pushNow("runtimeProfiles");
+        if (isSubscriptionSource(profile.runtime)) {
+          wire.pushNow("subscription");
+        }
+        return { profile };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "runtimeProfiles",
+      "update",
+      async (args) => {
+        const label = args.optionalString("label");
+        const sharedHostAssets = args.optionalBoolean("sharedHostAssets");
+        const profile = await runtimeProfiles.update({
+          profileId: args.string("profileId"),
+          ...(label === undefined ? {} : { label }),
+          ...(sharedHostAssets === undefined ? {} : { sharedHostAssets }),
+        });
+        wire.pushNow("runtimeProfiles");
+        if (isSubscriptionSource(profile.runtime)) {
+          wire.pushNow("subscription");
+        }
+        if (
+          sharedHostAssets !== undefined &&
+          profile.machineId !== primary.id
+        ) {
+          void schedules.syncMachine(profile.machineId).catch(() => undefined);
+        }
+        return { profile };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "runtimeProfiles",
+      "delete",
+      async (args) => {
+        const profileId = args.string("profileId");
+        const force = args.optionalBoolean("force") === true;
+        const { record, credentialsCleared, cleanupStatus } =
+          await runtimeProfiles.delete(profileId, {
+            force,
+            isRuntimeOnlyAgent: (agentId) => bindings.has(agentId),
+            checkDefaultReferences: (agentIds) => {
+              const idSet = new Set(agentIds);
+              const door = globalLeader();
+              if (door && idSet.has(door.agentId)) {
+                return "This account is used by the global Leader. Switch the global Leader configuration first.";
+              }
+              const defAgent = defaultAgent();
+              const usedIn = [
+                typeof defAgent === "string" && idSet.has(defAgent)
+                  ? "default agent"
+                  : undefined,
+                namingSettings(settings).agentId &&
+                idSet.has(namingSettings(settings).agentId!)
+                  ? "chat naming"
+                  : undefined,
+                memory.view().agentId && idSet.has(memory.view().agentId!)
+                  ? "memory"
+                  : undefined,
+                projects
+                  .list()
+                  .some((p) =>
+                    p.machineConfigs.some(
+                      (c) => c.defaultAgentId && idSet.has(c.defaultAgentId),
+                    ),
+                  )
+                  ? "project defaults"
+                  : undefined,
+              ].filter((one): one is string => one !== undefined);
+              if (usedIn.length > 0) {
+                return `This account is used by ${usedIn.join(", ")}. Switch those settings first.`;
+              }
+              return undefined;
+            },
+            releaseBoundAgents: async (agentIds) => {
+              for (const id of agentIds) {
+                sessions.retireAgent(id);
+                await sessions.releaseAgent(id);
+              }
+            },
+            beforeLocalRemove: async (target) => {
+              await admin.cancelProfile(target.runtime, target.id);
+            },
+          });
+        if (isSubscriptionSource(record.runtime)) {
+          subscription.invalidate(record.machineId, record.runtime, record.id);
+          wire.pushNow("subscription");
+        }
+        if (record.machineId !== primary.id) {
+          void schedules.syncMachine(record.machineId).catch(() => undefined);
+        }
+        wire.pushNow("runtimeProfiles");
+        return { profileId: record.id, credentialsCleared, cleanupStatus };
+      },
+      { unordered: true },
     ),
     // This machine, and the SSH hosts: each online while the remote program runs on it.
     publish(
@@ -1517,6 +1773,7 @@ export function registerProduct(deps: ProductDeps): Product {
       // What changes how the agent answers waits for the answers under way.
       const answering =
         fields.runtime !== undefined ||
+        fields.profileId !== undefined ||
         fields.model !== undefined ||
         fields.thinkingLevel !== undefined ||
         fields.instructions !== undefined;
@@ -1543,8 +1800,13 @@ export function registerProduct(deps: ProductDeps): Product {
         (after.machineId ?? primary.id) !== (before.machineId ?? primary.id)
       )
         deps.placements.changed(agentId);
-      if (after.runtime !== before.runtime) sessions.retireAgent(agentId);
-      else if (
+      if (
+        after.runtime !== before.runtime ||
+        (after.profileId ?? null) !== (before.profileId ?? null)
+      ) {
+        sessions.retireAgent(agentId);
+        await sessions.releaseAgent(agentId);
+      } else if (
         after.instructions !== before.instructions &&
         after.model === before.model &&
         after.thinkingLevel === before.thinkingLevel
@@ -1619,6 +1881,7 @@ export function registerProduct(deps: ProductDeps): Product {
           args.string("runtime"),
           args.optionalString("machineId"),
           { action: "account" },
+          args.optionalString("profileId"),
         );
         if (result.kind !== "account")
           throw new Refusal(
@@ -1638,6 +1901,7 @@ export function registerProduct(deps: ProductDeps): Product {
           args.string("runtime"),
           args.optionalString("machineId"),
           args.raw("request"),
+          args.optionalString("profileId"),
         ),
       { unordered: true },
     ),
@@ -3254,15 +3518,64 @@ export function registerProduct(deps: ProductDeps): Product {
           const runtimeId = args.optionalString("runtime") ?? source.runtime;
           const runtime = await sessions.runtimeForSubagent(machine, runtimeId);
           if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+          let remoteProfile:
+            | { readonly id: string; readonly sharedHostAssets?: boolean }
+            | undefined;
+          let localProfileId: string | undefined;
+          let localProfileEnv:
+            | import("@yuki/runtimes").ProfileEnvOverlay
+            | undefined;
+          if (agent.profileId && runtimeId === source.runtime) {
+            const profile = runtimeProfiles.requireFor(
+              agent.profileId,
+              machine,
+              runtimeId,
+            );
+            const isSsh =
+              runtime instanceof ThinRuntime &&
+              runtime.runtimes.machineId !== primary.id;
+            if (isSsh) {
+              remoteProfile = {
+                id: profile.id,
+                sharedHostAssets: profile.sharedHostAssets,
+              };
+            } else {
+              const prepared = await runtimeProfiles.prepareLocal(profile);
+              localProfileId = profile.id;
+              localProfileEnv = prepared.env;
+            }
+          }
+          const withLocalEnv = <R extends typeof runtime>(base: R): R =>
+            localProfileEnv === undefined
+              ? base
+              : Object.assign(Object.create(base) as R, {
+                  session: async (
+                    installation: Parameters<R["session"]>[0],
+                    options: Parameters<R["session"]>[1],
+                  ) =>
+                    await base.session(installation, {
+                      ...options,
+                      env: applyProfileEnvOverlay(options.env, localProfileEnv),
+                    }),
+                });
           const id = await live.children.spawn(
-            runtime,
+            withLocalEnv(runtime),
             source.cwd,
             runtimeId === source.runtime ? source.model : null,
             task,
             runtime instanceof ThinRuntime
               ? {
                   forHostId: (childId) =>
-                    runtime.forHostId(`subagent:${source.id}:${childId}`),
+                    withLocalEnv(
+                      runtime.forHostId(
+                        `subagent:${source.id}:${childId}`,
+                        remoteProfile
+                          ? { profile: remoteProfile }
+                          : localProfileId
+                            ? { profileId: localProfileId }
+                            : undefined,
+                      ),
+                    ),
                 }
               : undefined,
           );

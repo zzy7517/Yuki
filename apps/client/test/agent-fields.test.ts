@@ -11,10 +11,14 @@ test("changedAgentFields computes an exhaustive diff across every AgentFields ke
     model: "claude:claude-sonnet-4-6",
     thinkingLevel: "medium",
     machineId: "m-local",
+    profileId: null,
     plugins: ["alpha", "beta"],
   };
   expect(
-    changedAgentFields({ ...saved, plugins: ["alpha", "beta"] }, saved),
+    changedAgentFields(
+      { ...saved, profileId: null, plugins: ["alpha", "beta"] },
+      { ...saved, profileId: undefined },
+    ),
   ).toEqual({});
 
   expect(

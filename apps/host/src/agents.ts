@@ -39,6 +39,7 @@ export interface AgentRecord {
   model: string | null;
   thinkingLevel: string | null;
   machineId: string | null;
+  profileId?: string | null;
   systemRole: "captain" | null;
   avatarSeed: string | null;
   avatarSeeds: string[];
@@ -58,10 +59,11 @@ interface AgentDraft {
   model: string | null;
   thinkingLevel: string | null;
   machineId: string;
+  profileId: string | null;
 }
 
 const COLUMNS =
-  "id, name, instructions, persona, runtime, model, thinking_level, machine_id, system_role, avatar_seed, avatar_seeds, created_at, updated_at";
+  "id, name, instructions, persona, runtime, model, thinking_level, machine_id, profile_id, system_role, avatar_seed, avatar_seeds, created_at, updated_at";
 
 /** A name a list can show in one line. */
 const MAX_NAME = 80;
@@ -77,6 +79,7 @@ function recordOf(row: Row): AgentRecord {
     model: (row.model as string | null) ?? null,
     thinkingLevel: (row.thinking_level as string | null) ?? null,
     machineId: (row.machine_id as string | null) ?? null,
+    profileId: (row.profile_id as string | null) ?? null,
     systemRole: (row.system_role as "captain" | null) ?? null,
     avatarSeed: (row.avatar_seed as string | null) ?? null,
     avatarSeeds: Array.isArray(seeds) ? (seeds as string[]) : [],
@@ -133,6 +136,11 @@ export class Agents {
       }
     | undefined;
   readonly #hasBrokerRuntime: (runtime: string) => boolean;
+  readonly #profileOf:
+    | ((
+        profileId: string,
+      ) => { readonly machineId: string; readonly runtime: string } | undefined)
+    | undefined;
   readonly #now: () => number;
 
   constructor(
@@ -163,6 +171,14 @@ export class Agents {
         | undefined;
       /** Whether a runtime is registered on the local SessionBroker (including custom/scripted runtimes). */
       hasBrokerRuntime?: ((runtime: string) => boolean) | undefined;
+      /** Look up an active isolated account profile to validate `AgentFields.profileId`. */
+      profileOf?:
+        | ((
+            profileId: string,
+          ) =>
+            | { readonly machineId: string; readonly runtime: string }
+            | undefined)
+        | undefined;
       now?: () => number;
     },
   ) {
@@ -174,6 +190,7 @@ export class Agents {
     this.#refused = deps.refused;
     this.#ssh = deps.ssh;
     this.#hasBrokerRuntime = deps.hasBrokerRuntime ?? (() => false);
+    this.#profileOf = deps.profileOf;
     this.#now = deps.now ?? Date.now;
   }
 
@@ -346,6 +363,7 @@ export class Agents {
       model: record.model,
       thinkingLevel: record.thinkingLevel as ThinkingLevel | null,
       machineId: record.machineId,
+      ...(record.profileId === null ? {} : { profileId: record.profileId }),
       // This host has no plugins: an agent runs the runtime's own tools.
       plugins: [],
       skippedPlugins: [],
@@ -395,6 +413,7 @@ export class Agents {
       model: draft.model,
       thinkingLevel: draft.thinkingLevel,
       machineId: draft.machineId,
+      profileId: draft.profileId,
       systemRole: null,
       avatarSeed: null,
       avatarSeeds: [],
@@ -432,7 +451,7 @@ export class Agents {
             ...current.avatarSeeds.filter((seed) => seed !== avatarSeed),
           ].slice(0, 8);
     this.#store.run(
-      "UPDATE agent SET name = ?, instructions = ?, persona = ?, runtime = ?, model = ?, thinking_level = ?, machine_id = ?, avatar_seed = ?, avatar_seeds = ?, updated_at = ? WHERE id = ?",
+      "UPDATE agent SET name = ?, instructions = ?, persona = ?, runtime = ?, model = ?, thinking_level = ?, machine_id = ?, profile_id = ?, avatar_seed = ?, avatar_seeds = ?, updated_at = ? WHERE id = ?",
       draft.name,
       draft.instructions,
       draft.persona,
@@ -440,6 +459,7 @@ export class Agents {
       draft.model,
       draft.thinkingLevel,
       draft.machineId,
+      draft.profileId,
       avatarSeed ?? current.avatarSeed,
       JSON.stringify(seeds),
       this.#now(),
@@ -653,6 +673,31 @@ export class Agents {
           level: thinkingLevel,
         },
       );
+    const askedProfile = had(
+      fields.profileId,
+      switching ? null : (current?.profileId ?? null),
+    );
+    const profileId =
+      askedProfile === null || askedProfile === "" ? null : askedProfile;
+    if (profileId !== null) {
+      const profile = this.#profileOf?.(profileId);
+      if (profile === undefined) {
+        throw new Refusal(
+          "unknown_profile",
+          `No account profile ${profileId}`,
+          {
+            profileId,
+          },
+        );
+      }
+      if (profile.machineId !== machineId || profile.runtime !== runtime) {
+        throw new Refusal(
+          "profile_mismatch",
+          "Account profile does not match this agent's machine and runtime.",
+          { profileId, machineId, runtime },
+        );
+      }
+    }
     return {
       name,
       instructions,
@@ -661,12 +706,13 @@ export class Agents {
       model,
       thinkingLevel,
       machineId,
+      profileId,
     };
   }
 
   #insert(record: AgentRecord): void {
     this.#store.run(
-      "INSERT INTO agent (id, name, instructions, persona, runtime, model, thinking_level, machine_id, system_role, avatar_seed, avatar_seeds, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO agent (id, name, instructions, persona, runtime, model, thinking_level, machine_id, profile_id, system_role, avatar_seed, avatar_seeds, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       record.id,
       record.name,
       record.instructions,
@@ -675,6 +721,7 @@ export class Agents {
       record.model,
       record.thinkingLevel,
       record.machineId,
+      record.profileId ?? null,
       record.systemRole,
       record.avatarSeed,
       JSON.stringify(record.avatarSeeds),

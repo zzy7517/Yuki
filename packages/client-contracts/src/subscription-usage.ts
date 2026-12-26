@@ -141,9 +141,13 @@ export function isSubscriptionUnavailable(
  */
 export type SubscriptionStatus = "idle" | "ok" | "unavailable" | "error";
 
-/** One source, on one machine. */
+/** One source, on one machine (native default home or an isolated account profile). */
 export interface SubscriptionReading {
   source: SubscriptionSource;
+  /** Present only for isolated account profile readings; absent for the machine's native default account. */
+  profileId?: string;
+  /** Display label of the isolated account profile when `profileId` is set. */
+  profileLabel?: string;
   viaMagpie?: boolean;
   status: SubscriptionStatus;
   /** The pools this reading holds, by the runtime's own groups. Kept on a transient error. */
@@ -172,6 +176,8 @@ export interface SubscriptionMachine {
   magpieUnread?: true;
   useMagpie?: boolean;
   readings: SubscriptionReading[];
+  /** Per-profile subscription readings for isolated accounts on this machine. Absent on older hosts. */
+  profileReadings?: SubscriptionReading[];
 }
 
 /* ------------------------------------------------------------------ ratios */

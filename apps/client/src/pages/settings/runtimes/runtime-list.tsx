@@ -12,21 +12,16 @@ import { EmptyState } from "../../../components/empty-state";
 import { ListSkeleton } from "../../../components/loading-skeleton";
 import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space, weight } from "../../../components/tokens";
-import { uiText, localizedText as tr } from "../../../i18n";
+import { uiText } from "../../../i18n";
+import { AccountParts, Part } from "./account-parts";
 import { RuntimeAdminPanel } from "./admin";
+import { RuntimeProfilesSection } from "./profiles";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
-import { localTime, percentText } from "../quota";
 import { SettingCell, SettingGroup } from "../../../ui";
 import { SettingsPageContainer } from "../layout";
-import {
-  emptyStyle,
-  EntityRow,
-  leadingBoxWidth,
-  LetterBox,
-  WarningLine,
-} from "../section";
+import { emptyStyle, EntityRow, leadingBoxWidth, LetterBox } from "../section";
 import { useMachineUsage } from "../machine-usage";
 import { addLocalDays, localDayKey } from "../../../usage";
 import { tokens } from "../setting-row";
@@ -35,7 +30,6 @@ import { runtimeLogo } from "../../../components/runtime-logos";
 import { RuntimeWords } from "./runtime-hints";
 import {
   isInstalledRuntime,
-  LOGIN_COMMANDS,
   reasonText,
   reasonTone,
   runtimeReason,
@@ -51,169 +45,6 @@ function versionOf(runtime: AgentRuntimeInfo) {
 }
 
 const custom = (runtime: AgentRuntimeInfo) => runtime.id.startsWith("acp.");
-
-/** A small heading inside an open row. */
-function Part(props: { title: string; children?: JSX.Element }) {
-  return (
-    <View style={{ gap: space[2] }}>
-      <Label variant="small" weight={weight.regular}>
-        {props.title}
-      </Label>
-      {props.children}
-    </View>
-  );
-}
-
-/** Who the runtime is signed in as, and how much of its plan is used: each only where it says. */
-function AccountParts(props: {
-  runtime: AgentRuntimeInfo;
-  machine: MachineView;
-  account: AgentRuntimeAccount;
-}) {
-  const auth = () => props.account.auth;
-  const usage = () => props.account.usage;
-  const command = () => LOGIN_COMMANDS[props.runtime.id];
-  return (
-    <>
-      <If when={auth()}>
-        {(value) => (
-          <Part title={uiText("runtimeSignInTitle")}>
-            <If
-              when={value().kind === "logged_in"}
-              else={
-                <WarningLine
-                  outline
-                  text={[
-                    value().kind === "logged_out"
-                      ? uiText("runtimeSignedOut")
-                      : uiText("runtimeAuthUnknown"),
-                    (value() as { detail?: string }).detail,
-                    command()
-                      ? uiText("runtimeHowToSignIn", {
-                          command: command()!,
-                          machine: props.machine.name,
-                        })
-                      : undefined,
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                />
-              }
-            >
-              <Selectable>
-                <Label variant="small" tone="muted">
-                  {[
-                    uiText("runtimeSignedIn"),
-                    ...(value().kind === "logged_in"
-                      ? [
-                          (value() as { email?: string }).email,
-                          (value() as { plan?: string }).plan,
-                          (value() as { method?: string }).method,
-                        ]
-                      : []),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Label>
-              </Selectable>
-            </If>
-          </Part>
-        )}
-      </If>
-      <If when={usage()}>
-        {(value) => (
-          <Part title={uiText("runtimePlanUsage")}>
-            <If
-              when={value().kind === "available" ? value() : undefined}
-              else={
-                <Selectable>
-                  <Label variant="small" tone="muted">
-                    {value().kind === "error"
-                      ? (value() as { detail: string }).detail
-                      : [
-                          uiText(
-                            value().kind === "reauth_required"
-                              ? "runtimeReauthRequired"
-                              : "runtimeUsageUnsupported",
-                          ),
-                          (value() as { reason?: string }).reason,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                  </Label>
-                </Selectable>
-              }
-            >
-              {(available) => {
-                const plan = available() as Extract<
-                  AgentRuntimeAccount["usage"],
-                  { kind: "available" }
-                >;
-                return (
-                  <>
-                    <If when={plan.plan || plan.email || plan.rateLimited}>
-                      <Label variant="small" tone="muted">
-                        {[
-                          plan.plan,
-                          plan.email,
-                          plan.rateLimited
-                            ? uiText("runtimeRateLimited")
-                            : undefined,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </Label>
-                    </If>
-                    <If when={plan.resetsAvailable !== undefined}>
-                      <Label variant="small" tone="muted">
-                        {tr("Limit resets available", "可用额度重置次数") +
-                          " · " +
-                          plan.resetsAvailable}
-                      </Label>
-                    </If>
-                    <If when={plan.credits?.available}>
-                      <Label variant="small" tone="muted">
-                        {tr("Credits", "剩余额度") +
-                          " · " +
-                          (plan.credits?.unlimited
-                            ? tr("Unlimited", "无限制")
-                            : (plan.credits?.balance ?? "—"))}
-                      </Label>
-                    </If>
-                    <Each of={plan.windows}>
-                      {(window) => (
-                        <Label variant="small" tone="muted">
-                          {[
-                            window().label,
-                            uiText("modelQuotaUsed", {
-                              percent: percentText(window().usedRatio * 100),
-                            }),
-                            tr("Remaining", "剩余") +
-                              " " +
-                              percentText(
-                                Math.max(0, 1 - window().usedRatio) * 100,
-                              ),
-                            window().resetsAt
-                              ? uiText("modelQuotaResetsAt", {
-                                  time: localTime(window().resetsAt),
-                                })
-                              : undefined,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </Label>
-                      )}
-                    </Each>
-                  </>
-                );
-              }}
-            </If>
-          </Part>
-        )}
-      </If>
-    </>
-  );
-}
 
 /** What opens under a runtime's row: its account where it has one, its models, its own words. */
 function RuntimeDetail(props: {
@@ -274,6 +105,14 @@ function RuntimeDetail(props: {
             account={(ready() as { account: AgentRuntimeAccount }).account}
           />
         )}
+      </If>
+      <If when={!custom(props.runtime)}>
+        <RuntimeProfilesSection
+          listing={props.listing}
+          machine={props.machine}
+          runtime={props.runtime}
+          phone={props.phone}
+        />
       </If>
       <If when={props.weekUsage}>
         {(summary) => (

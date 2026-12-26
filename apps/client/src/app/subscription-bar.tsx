@@ -70,8 +70,10 @@ import {
   nextCarouselMachineId,
   orderSubscriptionHosts,
   poolName,
+  readingKey,
   readingProblem,
   resolvePreferredSubscriptionMachine,
+  subscriptionDisplayName,
   subscriptionNames,
   windowName,
   windowUsedRatio,
@@ -145,6 +147,8 @@ function SegmentBody(props: {
   phone: boolean;
 }) {
   const data = (): SubscriptionSummary => props.data;
+  const caption = () =>
+    [data().reading.profileLabel, data().label].filter(Boolean).join(" · ");
   return (
     <>
       <Mark source={data().reading.source} />
@@ -155,14 +159,14 @@ function SegmentBody(props: {
           gap: props.phone ? 0 : space[8],
         }}
       >
-        <If when={data().label}>
+        <If when={caption()}>
           <Label
             variant="caption"
             lines={1}
             tone="mutedInk"
             style={{ maxWidth: props.phone ? resetWidth : resetWidth * 2 }}
           >
-            {data().label}
+            {caption()}
           </Label>
         </If>
         <If when={!props.compact}>
@@ -218,7 +222,7 @@ function Segment(props: {
   const data = (): SubscriptionSummary => props.data;
   const title = () =>
     [
-      subscriptionNames[data().reading.source],
+      subscriptionDisplayName(data().reading),
       data().label,
       percentage(data().peak),
       subscriptionIsStale(data().reading, props.now) ? uiText("subStale") : "",
@@ -305,12 +309,12 @@ function OverviewHostCard(props: {
         }
       >
         <View style={{ gap: space[4], paddingLeft: space[16] }}>
-          <Each of={entry().summaries} key={(item) => item.reading.source}>
+          <Each of={entry().summaries} key={(item) => item.key}>
             {(item) => (
               <View style={{ ...row, gap: space[8], minHeight: control.sm }}>
                 <Mark source={item().reading.source} />
                 <Label variant="caption" tone="mutedInk" lines={1} style={grow}>
-                  {[subscriptionNames[item().reading.source], item().label]
+                  {[subscriptionDisplayName(item().reading), item().label]
                     .filter(Boolean)
                     .join(" · ")}
                 </Label>
@@ -569,7 +573,7 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
       <View style={{ ...row, gap: space[8] }}>
         <Mark source={reading().source} />
         <Label weight={weight.strong} style={grow}>
-          {subscriptionNames[reading().source]}
+          {subscriptionDisplayName(reading())}
         </Label>
         <If when={reading().pools.length > 0}>
           <Label
@@ -633,6 +637,12 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
   );
 }
 
+type SubscriptionTarget = {
+  source: SubscriptionSource;
+  profileId?: string;
+  key: string;
+};
+
 export function SubscriptionBar(props: {
   taskId?: string | null | undefined;
   conversationId?: string | null | undefined;
@@ -659,9 +669,9 @@ export function SubscriptionBar(props: {
   const barHovered = signal(false);
   const overviewOpen = signal(false);
   const displayedMachineId = signal<string | undefined>(undefined);
-  const selected = signal<SubscriptionSource | null>(null);
-  const busy = signal<SubscriptionSource[]>([]);
-  const failed = signal<SubscriptionSource | null>(null);
+  const selected = signal<SubscriptionTarget | null>(null);
+  const busy = signal<string[]>([]);
+  const failed = signal<string | null>(null);
   const stripMotion = passing();
   const leavingMotion = passing();
   const leaving = signal<SubscriptionSummary[] | null>(null);
@@ -709,9 +719,12 @@ export function SubscriptionBar(props: {
   const machine = () => displayedEntry()?.machine;
   const online = () => displayedEntry()?.online ?? false;
   const visible = () => displayedEntry()?.summaries ?? [];
-  const detail = computed(
-    () => visible().find((item) => item.reading.source === selected())?.reading,
-  );
+  const detail = computed(() => {
+    const sel = selected();
+    return sel
+      ? visible().find((item) => item.key === sel.key)?.reading
+      : undefined;
+  });
 
   // Track per-machine generation counters so late forced-refresh errors never bleed across
   // host switches or post-login invalidations.
@@ -867,19 +880,27 @@ export function SubscriptionBar(props: {
     }
   }
 
-  async function refreshSource(source: SubscriptionSource): Promise<void> {
+  async function refreshSource(target: SubscriptionTarget): Promise<void> {
     const machineId = displayedMachineId();
-    if (!machineId || !online() || busy().includes(source)) return;
+    if (!machineId || !online() || busy().includes(target.key)) return;
     const request = generationOf(machineId);
-    const before = displayedEntry()?.subscription?.readings.find(
-      (r) => r.source === source,
-    );
-    busy.update((sources) => [...sources, source]);
+    const sub = displayedEntry()?.subscription;
+    const before = target.profileId
+      ? sub?.profileReadings?.find(
+          (r) => r.source === target.source && r.profileId === target.profileId,
+        )
+      : sub?.readings.find((r) => r.source === target.source);
+    busy.update((keys) => [...keys, target.key]);
     try {
       const result = await host.call(
         "subscription",
         "refresh",
-        { machineId, source, force: true },
+        {
+          machineId,
+          source: target.source,
+          ...(target.profileId ? { profileId: target.profileId } : {}),
+          force: true,
+        },
         { timeoutMs },
       );
       if (
@@ -888,13 +909,18 @@ export function SubscriptionBar(props: {
       ) {
         return;
       }
-      if (failed() === source) failed.set(null);
+      if (failed() === target.key) failed.set(null);
       now.set(Date.now());
+      const after = target.profileId
+        ? result.profileReadings?.find(
+            (r) =>
+              r.source === target.source && r.profileId === target.profileId,
+          )
+        : result.readings.find((r) => r.source === target.source);
       if (
-        selected() === source &&
+        selected()?.key === target.key &&
         before &&
-        result.readings.find((r) => r.source === source)?.readAt ===
-          before.readAt
+        after?.readAt === before.readAt
       ) {
         showToast({ title: uiText("subCached") });
       }
@@ -903,14 +929,14 @@ export function SubscriptionBar(props: {
         request === generationOf(machineId) &&
         untracked(displayedMachineId) === machineId
       ) {
-        failed.set(source);
+        failed.set(target.key);
       }
     } finally {
       if (
         request === generationOf(machineId) &&
         untracked(displayedMachineId) === machineId
       ) {
-        busy.update((sources) => sources.filter((s) => s !== source));
+        busy.update((keys) => keys.filter((k) => k !== target.key));
       }
     }
   }
@@ -968,12 +994,15 @@ export function SubscriptionBar(props: {
       const old = previousSubs.get(next.machineId);
       previousSubs.set(next.machineId, next);
       if (!old || !onlineTargets.has(next.machineId)) continue;
+      const allNext = [...next.readings, ...(next.profileReadings ?? [])];
+      const allOld = [...old.readings, ...(old.profileReadings ?? [])];
       if (
-        next.readings.some(
+        allNext.some(
           (r) =>
             r.status === "idle" &&
-            old.readings.some(
-              (prev) => prev.source === r.source && prev.status !== "idle",
+            allOld.some(
+              (prev) =>
+                readingKey(prev) === readingKey(r) && prev.status !== "idle",
             ),
         )
       ) {
@@ -1022,11 +1051,11 @@ export function SubscriptionBar(props: {
     overviewOpen.set(false);
   }
 
-  const status = (source: SubscriptionSource): string => {
+  const status = (targetKey: string): string => {
     if (!online()) {
       return uiText("subOffline");
     }
-    if (failed() === source) {
+    if (failed() === targetKey) {
       return uiText("subFailed");
     }
     return uiText("subUsed");
@@ -1157,7 +1186,7 @@ export function SubscriptionBar(props: {
                 >
                   <View style={{ position: "relative" }}>
                     <View style={{ ...row, ...stripMotion.style() }}>
-                      <Each of={visible()} key={(item) => item.reading.source}>
+                      <Each of={visible()} key={(item) => item.key}>
                         {(r) => (
                           <Segment
                             data={r()}
@@ -1166,7 +1195,13 @@ export function SubscriptionBar(props: {
                             now={now()}
                             open={() => {
                               overviewOpen.set(false);
-                              selected.set(r().reading.source);
+                              selected.set({
+                                source: r().reading.source,
+                                ...(r().reading.profileId
+                                  ? { profileId: r().reading.profileId }
+                                  : {}),
+                                key: r().key,
+                              });
                             }}
                           />
                         )}
@@ -1184,10 +1219,7 @@ export function SubscriptionBar(props: {
                             ...leavingMotion.style(),
                           }}
                         >
-                          <Each
-                            of={items()}
-                            key={(item) => item.reading.source}
-                          >
+                          <Each of={items()} key={(item) => item.key}>
                             {(r) => (
                               <SegmentGhost
                                 data={r()}
@@ -1214,11 +1246,11 @@ export function SubscriptionBar(props: {
         </View>
       </If>
       <If when={selected()}>
-        {(source) => (
+        {(target) => (
           <Modal
             phone={props.phone}
             title={uiText("subTitle")}
-            subtitle={[machine()?.name, status(source())].join(" · ")}
+            subtitle={[machine()?.name, status(target().key)].join(" · ")}
             headerActions={
               <Button
                 label={uiText("subRefresh")}
@@ -1228,10 +1260,10 @@ export function SubscriptionBar(props: {
                 tone="ghost"
                 labelTone="muted"
                 size={control.md}
-                busy={busy().includes(source())}
+                busy={busy().includes(target().key)}
                 spinIcon
                 disabled={!online()}
-                onPress={() => void refreshSource(source())}
+                onPress={() => void refreshSource(target())}
               />
             }
             modalFocus

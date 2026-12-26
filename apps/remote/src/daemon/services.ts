@@ -39,12 +39,16 @@ import {
  * so no CLI inherits that session's variables.
  */
 import type {
+  IsolatedProfileRuntime,
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
   RustHostProbe,
 } from "@yuki/client-contracts";
-import { isSubscriptionSource } from "@yuki/client-contracts";
+import {
+  isIsolatedProfileRuntime,
+  isSubscriptionSource,
+} from "@yuki/client-contracts";
 import { Places } from "@yuki/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -94,8 +98,12 @@ import {
 import { runProgram } from "../run";
 import {
   accountUsageOf,
+  AgentProfileStore,
+  isValidProfileId,
   magpieCards,
   offered,
+  ProfileRemovedError,
+  ProfileStorageError,
   RuntimeAdmin,
   type AccountRead,
   type Registry,
@@ -117,6 +125,7 @@ import {
   type ArtifactPullChunkRequest,
   type ArtifactWriteWorkspaceReply,
   type ArtifactWriteWorkspaceRequest,
+  type RemoteProfileRef,
 } from "../protocol";
 
 /** How long a git the host asks of has, and the most it may say. */
@@ -148,6 +157,7 @@ interface GitAnswer {
 export interface Services {
   readonly paths: Paths;
   readonly registry: Registry;
+  readonly profiles: AgentProfileStore;
   readonly login: LoginShellCapture;
   readonly env: Readonly<NodeJS.ProcessEnv>;
   places(
@@ -205,12 +215,34 @@ export interface Services {
     cwd: unknown,
   ): Promise<unknown>;
   models(runtimeId: string, installation: unknown): Promise<ListModelsResult>;
-  admin(runtimeId: string, request: unknown): Promise<unknown>;
+  admin(
+    runtimeId: string,
+    request: unknown,
+    profile?: RemoteProfileRef,
+  ): Promise<unknown>;
+  profilePrepare(
+    runtimeId: string,
+    profileId: string,
+    sharedHostAssets?: boolean,
+  ): Promise<{ readonly ready: true }>;
+  profileRemove(
+    runtimeId: string,
+    profileId: string,
+    force?: boolean,
+  ): Promise<{
+    readonly removed: boolean;
+    readonly credentialsCleared: boolean;
+    readonly cleanupStatus: "cleared" | "unverified" | "failed";
+  }>;
   closeAdmin(): void;
   evictKeptDeps(now?: number): Promise<void>;
   /** One runtime's plan allowance, read here where its sign-in is; nothing is written. */
   magpieCards: typeof magpieCards;
-  accountUsage(runtimeId: string, timeoutMs: unknown): Promise<AccountRead>;
+  accountUsage(
+    runtimeId: string,
+    timeoutMs: unknown,
+    profile?: RemoteProfileRef,
+  ): Promise<AccountRead>;
   authStatus(runtimeId: string, installation: unknown): Promise<unknown>;
   /** What the daemon has under way for `daemon.status`. */
   placesRunning(): string[];
@@ -295,6 +327,33 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   });
   const registry = offer.registry;
   const admin = new RuntimeAdmin();
+  const profiles = new AgentProfileStore(paths.agentProfiles, {
+    hostHomeDir: daemonEnv.HOME ?? homedir(),
+    inheritedEnv: () => daemonEnv,
+  });
+  const parseProfileTarget = (
+    runtimeId: string,
+    profileId: string,
+  ): IsolatedProfileRuntime => {
+    if (!isIsolatedProfileRuntime(runtimeId)) {
+      throw badRequest(
+        `Runtime ${runtimeId} does not support account profiles`,
+      );
+    }
+    if (!isValidProfileId(profileId)) {
+      throw badRequest("Invalid profileId");
+    }
+    return runtimeId;
+  };
+  const wrapProfileError = (error: unknown): never => {
+    if (
+      error instanceof ProfileStorageError ||
+      error instanceof ProfileRemovedError
+    ) {
+      throw new Refused(ErrorCode.runtime_error, error.message);
+    }
+    throw error;
+  };
   const depsTidy = new DepsTidy({ root: depsRoot(paths.worktrees), warn });
   const machine = new Places({
     home: daemonEnv.HOME ?? homedir(),
@@ -411,6 +470,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   return {
     paths,
     registry,
+    profiles,
     login,
     env: daemonEnv,
     async places(callId, op, hooks) {
@@ -739,18 +799,75 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         {},
       )) as ListModelsResult;
     },
-    admin: (runtimeId, request) => admin.run(runtimeOf(runtimeId), request),
+    admin: async (runtimeId, request, profile) => {
+      const runtime = runtimeOf(runtimeId);
+      if (profile === undefined) return admin.run(runtime, request);
+      const iso = parseProfileTarget(runtimeId, profile.id);
+      const action =
+        typeof request === "object" && request !== null && "action" in request
+          ? (request as { action?: unknown }).action
+          : undefined;
+      if (action === "poll" || action === "answer" || action === "cancel") {
+        return admin.run(runtime, request, { profileId: profile.id });
+      }
+      const prepared = await profiles
+        .prepare(iso, profile.id, {
+          sharedHostAssets: profile.sharedHostAssets === true,
+          scrubProcessInjection: true,
+        })
+        .catch(wrapProfileError);
+      return admin.run(runtime, request, {
+        profileId: profile.id,
+        env: prepared.env,
+      });
+    },
+    profilePrepare: async (runtimeId, profileId, sharedHostAssets) => {
+      const iso = parseProfileTarget(runtimeId, profileId);
+      await profiles
+        .prepare(iso, profileId, {
+          sharedHostAssets: sharedHostAssets === true,
+          syncSharedAssets: true,
+        })
+        .catch(wrapProfileError);
+      return { ready: true };
+    },
+    profileRemove: async (runtimeId, profileId, force) => {
+      const iso = parseProfileTarget(runtimeId, profileId);
+      await admin.cancelProfile(iso, profileId);
+      const runtimeImpl = registry.get(iso);
+      return await profiles
+        .remove(iso, profileId, {
+          ...(runtimeImpl === undefined ? {} : { runtimeImpl }),
+          ...(force === true ? { force: true } : {}),
+        })
+        .catch(wrapProfileError);
+    },
     closeAdmin: () => admin.dispose(),
     evictKeptDeps: (now) => depsTidy.evict(now),
     magpieCards,
-    accountUsage: async (runtimeId, timeoutMs) => {
+    accountUsage: async (runtimeId, timeoutMs, profile) => {
       if (!isSubscriptionSource(runtimeId))
         throw badRequest("Unknown subscription source");
+      const boundedTimeout =
+        typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+          ? Math.max(1, Math.min(30_000, timeoutMs))
+          : 30_000;
+      if (profile === undefined) {
+        return accountUsageOf(runtimeOf(runtimeId), {
+          timeoutMs: boundedTimeout,
+        });
+      }
+      const iso = parseProfileTarget(runtimeId, profile.id);
+      const prepared = await profiles
+        .prepare(iso, profile.id, {
+          syncSharedAssets: false,
+          scrubProcessInjection: true,
+        })
+        .catch(wrapProfileError);
       return accountUsageOf(runtimeOf(runtimeId), {
-        timeoutMs:
-          typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
-            ? Math.max(1, Math.min(30_000, timeoutMs))
-            : 30_000,
+        timeoutMs: boundedTimeout,
+        env: prepared.env,
+        isolatedProfile: true,
       });
     },
     async authStatus(runtimeId, installation) {

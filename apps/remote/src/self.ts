@@ -40,6 +40,8 @@ export interface Paths {
   readonly worktrees: string;
   /** Yuki-managed huacnlee/cargo binaries (`tools/cargo-fork`), isolated from ~/.cargo/bin. */
   readonly rustCargoFork: string;
+  /** Per-account isolated runtime config directories (`agent-profiles/<runtime>/<profileId>/`). */
+  readonly agentProfiles: string;
   readonly socket: string;
   readonly pidFile: string;
 }
@@ -55,6 +57,7 @@ export function paths(overrideRoot?: string): Paths {
     journal: join(root, "journal"),
     worktrees: join(root, "worktrees"),
     rustCargoFork: join(root, "tools", "cargo-fork"),
+    agentProfiles: join(root, "agent-profiles"),
     socket: join(root, "run", AGENT_SOCKET_NAME),
     pidFile: join(root, "run", AGENT_PID_NAME),
   };

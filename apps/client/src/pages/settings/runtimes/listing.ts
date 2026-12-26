@@ -3,8 +3,10 @@ import type {
   AgentRuntimeAccount,
   AgentRuntimeInfo,
   MachineView,
+  RuntimeProfileView,
 } from "@yuki/client-contracts";
 import { effect, signal } from "nsh";
+import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { askRuntimes, RUNTIMES_TIMEOUT_MS } from "./status";
@@ -40,7 +42,9 @@ const messageOf = (host: ReturnType<typeof useHost>, error: unknown) =>
  */
 export function createRuntimeListing() {
   const host = useHost();
+  const features = useFeatures();
   follow(() => "machines");
+  follow(() => (features.runtimeProfiles() ? "runtimeProfiles" : undefined));
   /** By machine: undefined while it answers, null when it could not be asked. */
   const lists = signal<Record<string, AgentRuntimeInfo[] | null>>({});
   const probing = signal<Record<string, boolean>>({});
@@ -88,15 +92,26 @@ export function createRuntimeListing() {
     set(probing, machine.id, false);
   }
 
-  const accountKey = (machine: MachineView, runtime: string) =>
-    `${machine.id}\n${runtime}`;
+  const accountKey = (
+    machine: MachineView,
+    runtime: string,
+    profileId?: string,
+  ) =>
+    profileId
+      ? `${machine.id}\n${runtime}\n${profileId}`
+      : `${machine.id}\n${runtime}`;
   /**
    * A built-in runtime's sign-in and plan usage, asked when its row opens. Only a host
    * that offers the action is asked (`hello.ops`).
    */
-  function loadAccount(machine: MachineView, runtime: string, fresh = false) {
+  function loadAccount(
+    machine: MachineView,
+    runtime: string,
+    fresh = false,
+    profileId?: string,
+  ) {
     if (!host.can("agents.runtimeAccount")) return;
-    const key = accountKey(machine, runtime);
+    const key = accountKey(machine, runtime, profileId);
     if (!fresh && pendingAccounts.has(key)) return;
     const token = Symbol();
     pendingAccounts.set(key, token);
@@ -112,7 +127,11 @@ export function createRuntimeListing() {
       .call<AgentResults["runtimeAccount"]>(
         "agents",
         "runtimeAccount",
-        machineId === undefined ? { runtime } : { runtime, machineId },
+        {
+          runtime,
+          ...(machineId === undefined ? {} : { machineId }),
+          ...(profileId === undefined ? {} : { profileId }),
+        },
         { timeoutMs: RUNTIMES_TIMEOUT_MS },
       )
       .then(
@@ -128,6 +147,14 @@ export function createRuntimeListing() {
           }),
       );
   }
+
+  const profiles = (machine: MachineView, runtime: string) =>
+    host
+      .list<RuntimeProfileView>("runtimeProfiles")
+      .filter(
+        (profile) =>
+          profile.machineId === machine.id && profile.runtime === runtime,
+      );
 
   /** How many runtimes the machines asked so far can run an agent on. */
   const available = (selected?: MachineView) =>
@@ -164,8 +191,9 @@ export function createRuntimeListing() {
     error: (machine: MachineView) => errors()[machine.id],
     refresh,
     loadAccount,
-    account: (machine: MachineView, runtime: string) =>
-      accounts()[accountKey(machine, runtime)],
+    account: (machine: MachineView, runtime: string, profileId?: string) =>
+      accounts()[accountKey(machine, runtime, profileId)],
+    profiles,
     available,
   };
 }

@@ -298,9 +298,34 @@ export interface Methods extends BrowserMethods {
     {
       readonly runtimeId: string;
       readonly request: import("@yuki/client-contracts").RuntimeAdminRequest;
+      readonly profile?: RemoteProfileRef;
+      /** Optional opaque profile identity tag for local broker sessions prepared by the host. */
+      readonly profileId?: string;
     },
     import("@yuki/client-contracts").RuntimeAdminResult,
-    typeof ErrorCode.unknown_runtime
+    typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
+  >;
+  readonly "runtime.profilePrepare": Method<
+    {
+      readonly runtimeId: string;
+      readonly profileId: string;
+      readonly sharedHostAssets?: boolean;
+    },
+    { readonly ready: true },
+    typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
+  >;
+  readonly "runtime.profileRemove": Method<
+    {
+      readonly runtimeId: string;
+      readonly profileId: string;
+      readonly force?: boolean;
+    },
+    {
+      readonly removed: boolean;
+      readonly credentialsCleared: boolean;
+      readonly cleanupStatus?: "cleared" | "unverified" | "failed";
+    },
+    typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
   >;
   /** Detect Magpie and optionally read only saved, redacted subscription windows. */
   readonly "runtime.magpieCards": Method<
@@ -316,9 +341,15 @@ export interface Methods extends BrowserMethods {
    * Nothing is written there, and no sign-in is renewed.
    */
   readonly "runtime.accountUsage": Method<
-    { readonly runtimeId: string; readonly timeoutMs?: number },
+    {
+      readonly runtimeId: string;
+      readonly timeoutMs?: number;
+      readonly profile?: RemoteProfileRef;
+      /** Optional opaque profile identity tag for local broker sessions prepared by the host. */
+      readonly profileId?: string;
+    },
     import("@yuki/runtimes").AccountRead,
-    typeof ErrorCode.unknown_runtime
+    typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
   >;
   readonly "runtime.authStatus": Method<
     {
@@ -360,7 +391,7 @@ export interface Methods extends BrowserMethods {
   >;
   /** The execution machine extracts accounting fields. No paths or raw logs cross SSH. */
   readonly "session.nativeUsage": Method<
-    { readonly sessionId: string },
+    { readonly sessionId: string; readonly profileId?: string },
     readonly import("@yuki/runtimes").NativeUsage[],
     typeof ErrorCode.unknown_session
   >;
@@ -965,6 +996,8 @@ export interface SessionAlreadyExistsData {
   readonly restricted?: boolean;
   readonly runtimeId?: string;
   readonly cwd?: string | null;
+  /** Isolated account profile id bound to the live session (null for host default). */
+  readonly profileId?: string | null;
 }
 
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
@@ -972,6 +1005,8 @@ export interface Attached {
   /** Preserve the launch settings used to decide whether the process can be reused. */
   readonly additionalDirectories?: readonly string[];
   readonly rustSignature?: string;
+  /** Isolated account profile id bound to the live session (absent for host default). */
+  readonly profileId?: string | null;
   /** Outstanding tasks that predate the retained stream. Never transcript or usage. */
   readonly nativeWorkPrefix?: readonly Extract<
     import("@botiverse/oar").Event,
@@ -1082,6 +1117,12 @@ export type Control = {
 /** A control narrowed to the op it names: what the host asks one answer by. */
 export type ControlCall<O extends ControlOp> = Control & { readonly op: O };
 
+/** Opaque isolated profile reference sent over remote daemon RPC (no paths or credentials). */
+export interface RemoteProfileRef {
+  readonly id: string;
+  readonly sharedHostAssets?: boolean;
+}
+
 /** What `session.start` takes: a session for one of the host's, on one of the machine's runtimes. */
 export type SessionOpening = {
   readonly rustSignature?: string;
@@ -1089,6 +1130,10 @@ export type SessionOpening = {
   readonly hostId: string;
   readonly runtimeId: string;
   readonly placement?: "auto" | "shared" | "isolated";
+  /** Isolated account profile to resolve on the execution machine. */
+  readonly profile?: RemoteProfileRef;
+  /** Optional opaque profile identity tag for local broker sessions prepared by the host. */
+  readonly profileId?: string;
   /** What the runtime is there, as `runtime.inventory` said of it. */
   readonly installation: unknown;
   readonly options?: SessionOptions;

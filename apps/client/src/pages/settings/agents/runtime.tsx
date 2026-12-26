@@ -2,6 +2,7 @@ import {
   AGENT_RUNTIMES,
   type AgentView,
   type MachineView,
+  type RuntimeProfileView,
   type TaskTierRuntimeCandidate,
 } from "@yuki/client-contracts";
 import {
@@ -33,7 +34,8 @@ import {
   space,
 } from "../../../components/tokens";
 import { localizedText, uiText, useText } from "../../../i18n";
-import { useHost } from "../../../services/host";
+import { useFeatures } from "../../../services/features";
+import { follow, useHost } from "../../../services/host";
 import { canLead } from "../../../services/leader";
 import { runtimeName } from "../../../services/machine-refusal";
 import { AgentEditor } from "./editor";
@@ -77,6 +79,20 @@ function pickerTitle(purpose: PickerProps["purpose"]) {
   }
 }
 
+function profileLabelOf(
+  agent: AgentView,
+  host: ReturnType<typeof useHost>,
+): string | undefined {
+  if (!agent.profileId) return undefined;
+  const found = host
+    .list<RuntimeProfileView>("runtimeProfiles")
+    .find((one) => one.id === agent.profileId);
+  if (!found || found.cleanupState) {
+    return localizedText("Removed account", "已删除账号");
+  }
+  return found.label;
+}
+
 function runtimeDetails(
   agent: AgentView,
   host: ReturnType<typeof useHost>,
@@ -85,6 +101,7 @@ function runtimeDetails(
   const machine = agent.machineId ?? host.primaryId();
   return [
     runtimeName(agent.runtime),
+    profileLabelOf(agent, host),
     shownRuntimeModel(model),
     agent.thinkingLevel,
     machine ? host.names.machine?.(machine) : undefined,
@@ -95,7 +112,9 @@ function runtimeDetails(
 
 export function RuntimeButton(props: PickerProps) {
   const host = useHost();
+  const features = useFeatures();
   const c = colors();
+  follow(() => (features.runtimeProfiles() ? "runtimeProfiles" : undefined));
   const open = signal(false);
   const current = () => host.agent(props.current);
   const marked = () => {
@@ -123,6 +142,7 @@ export function RuntimeButton(props: PickerProps) {
     return [
       props.purpose && !agent.runtimeOnly ? agent.name : undefined,
       marked() ? undefined : runtimeName(agent.runtime),
+      profileLabelOf(agent, host),
       shownRuntimeModel(props.modelOverride ?? agent.model),
       agent.thinkingLevel,
       machine ? host.names.machine?.(machine) : undefined,

@@ -25,6 +25,8 @@ export interface TaskTierRuntimeCandidate {
   readonly runtime: AgentRuntime;
   readonly model?: string | null;
   readonly thinkingLevel?: ThinkingLevel | null;
+  /** Optional isolated account profile id on the target machine; null/absent uses host default. */
+  readonly profileId?: string | null;
 }
 
 export interface TaskTierAgentCandidate {
@@ -59,6 +61,8 @@ export interface TaskDispatch {
   readonly runtime: AgentRuntime;
   readonly model: string | null;
   readonly thinkingLevel: ThinkingLevel | null;
+  /** Optional isolated account profile id selected at draw time. */
+  readonly profileId?: string | null;
   /** Present when the draw selected a named agent candidate. */
   readonly agentId?: string;
   /** Snapshot of the named agent's display name at draw time. */
@@ -84,8 +88,11 @@ function validRuntimeCandidate(
   if (!record(value)) {
     return false;
   }
-  const { runtime, model, thinkingLevel } = value;
+  const { runtime, model, thinkingLevel, profileId } = value;
   if (typeof runtime !== "string" || !isAgentRuntime(runtime)) {
+    return false;
+  }
+  if (profileId !== undefined && profileId !== null && !validId(profileId)) {
     return false;
   }
   if (model !== undefined && model !== null) {
@@ -116,7 +123,7 @@ export function isTaskTierRuntimeCandidate(
   return (
     validRuntimeCandidate(entry) &&
     Object.keys(entry).every((field) =>
-      ["runtime", "model", "thinkingLevel"].includes(field),
+      ["runtime", "model", "thinkingLevel", "profileId"].includes(field),
     )
   );
 }
@@ -162,6 +169,7 @@ export function isTaskDispatch(value: unknown): value is TaskDispatch {
       "runtime",
       "model",
       "thinkingLevel",
+      "profileId",
       "agentId",
       "agentName",
     ].includes(field),

@@ -68,6 +68,10 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 
 验证用 `pnpm exec vitest run apps/remote/test/library.test.ts apps/remote/test/daemon.test.ts apps/host/test/mcp.test.ts` 和 `pnpm test:client test/machine-library.test.tsx`。
 
+## 远端多账号 Profile 隔离
+
+远端守护程序在 `~/.yuki-remote/agent-profiles/<runtime>/<profileId>/`（`paths.agentProfiles`，强制 `0o700` 且拒绝符号链接）维护隔离账号目录，并在 `hello.capabilities` 中声明 `runtime.profilePrepare` 与 `runtime.profileRemove`（[services.ts](../../apps/remote/src/daemon/services.ts)）。主机仅传递不透明的 `profile` 引用（`{ id, sharedHostAssets }`）给 `session.start`、`runtime.admin` 和 `runtime.accountUsage`，不跨 SSH 传输凭证或路径；若远端是未声明 `runtime.profilePrepare` 的旧守护程序，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 与 [RuntimeProfiles](../../apps/host/src/runtime-profiles.ts) 立即失败关闭（`remote_upgrade_required`），绝不静默回落到远端宿主默认登录目录。验证见 [apps/remote/test/agent-profiles.test.ts](../../apps/remote/test/agent-profiles.test.ts)。
+
 ## 后台任务和版本切换
 
 [守护进程](../../apps/remote/src/daemon/daemon.ts) 按会话和智能体路径跟踪运行时报告的原生任务。即使主回复已经结束，未结束的子智能体和后台命令仍会阻止无人连接时的空闲回收与自动换版。部署只请求 `daemon.stop { ifIdle: true }`，守护进程在停止前再次核对在途请求、会话状态和未读结果。旧守护进程不认识该参数，有存活会话时会拒绝停止，主机保留它并暂存新版本。用户明确停止会话的操作仍然有效。

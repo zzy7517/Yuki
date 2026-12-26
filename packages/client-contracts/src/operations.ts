@@ -52,6 +52,10 @@ import type {
   RustAccelerationArgs,
   RustAccelerationResults,
 } from "./rust-acceleration";
+import type {
+  RuntimeProfileArgs,
+  RuntimeProfileResults,
+} from "./runtime-profiles";
 import type { ScheduleArgs, ScheduleResults } from "./schedules";
 import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
 import type { TaskWorkspaceArgs, TaskWorkspaceResults } from "./task-workspace";
@@ -280,6 +284,7 @@ export const OPERATION_ACTIONS = {
     "createPairingCode",
     "revokeDevice",
   ],
+  runtimeProfiles: ["create", "update", "delete"],
   rustAcceleration: [
     "status",
     "setEnabled",
@@ -481,6 +486,7 @@ export interface OperationResults extends UnknownResults {
     installChat: LayerChatResult;
   };
   relay: RelayResults;
+  runtimeProfiles: RuntimeProfileResults;
   rustAcceleration: RustAccelerationResults;
   schedules: ScheduleResults;
   sessions: {
@@ -594,6 +600,7 @@ export interface OperationArgs extends UnknownArgs {
     };
   };
   relay: RelayArgs;
+  runtimeProfiles: RuntimeProfileArgs;
   rustAcceleration: RustAccelerationArgs;
   schedules: ScheduleArgs;
   sessions: SessionArgs;
@@ -813,6 +820,7 @@ export interface SubscriptionArgs {
   refresh: {
     machineId: string;
     source?: SubscriptionSource;
+    profileId?: string;
     force?: boolean;
   };
 }

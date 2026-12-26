@@ -14,8 +14,9 @@ import { execFile } from "node:child_process";
 import { mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { Runtime } from "@botiverse/oar";
+import type { Runtime, SessionOptions } from "@botiverse/oar";
 import {
+  applyProfileEnvOverlay,
   runScheduledPrompt,
   type ActiveScheduleSession,
   type ScheduledPromptOutcome,
@@ -43,6 +44,7 @@ import type { Engine } from "../conversations/engine";
 import type { Wire } from "../pipe/wire-service";
 import { effectiveDirectoriesOf, type Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
+import type { RuntimeProfiles } from "../runtime-profiles";
 import type { SshHosts } from "../ssh/hosts";
 import { newId, type Store } from "../store";
 import type { TaskInbox } from "../tasks/inbox";
@@ -92,6 +94,7 @@ export interface HostSchedulesDeps {
   readonly ssh: SshHosts;
   readonly primaryMachineId: string;
   readonly dataDir: string;
+  readonly runtimeProfiles?: RuntimeProfiles | undefined;
   readonly runtimeOf: (runtimeId: string) => Runtime | undefined;
   readonly localRunner?: LocalScheduleRunner | undefined;
   readonly runTimeoutMs?: number | undefined;
@@ -1090,9 +1093,18 @@ export class HostSchedules {
       // 2. Push authoritative schedule definitions for this machine.
       const records = this.store.listByMachine(machineId);
       const specs: RemoteScheduleSpec[] = [];
+      const supportsProfiles = program.hello.capabilities.includes(
+        "runtime.profilePrepare",
+      );
       for (const record of records) {
         const spec = this.#toRemoteSpec(record);
         if (spec !== null) {
+          if (spec.profile && !supportsProfiles) {
+            this.#deps.warn(
+              `[schedules] skipping remote sync for ${record.id}: remote daemon lacks isolated account profile support`,
+            );
+            continue;
+          }
           specs.push(spec);
         }
       }
@@ -1453,17 +1465,56 @@ export class HostSchedules {
           model: schedule.model,
           thinkingLevel: schedule.thinkingLevel,
         };
-        const result = this.#deps.localRunner
-          ? await this.#deps.localRunner(request)
-          : await runScheduledPrompt({
+        let result: LocalScheduleRunOutcome | null;
+        if (this.#deps.localRunner) {
+          result = await this.#deps.localRunner(request);
+        } else {
+          let profileEnv: SessionOptions["env"];
+          let profileError: string | null = null;
+          const agent = schedule.agentId
+            ? this.#deps.agents.get(schedule.agentId)
+            : undefined;
+          if (agent?.profileId) {
+            if (!this.#deps.runtimeProfiles) {
+              profileError =
+                "Isolated account profiles are unavailable on this host.";
+            } else {
+              try {
+                const profile = this.#deps.runtimeProfiles.requireFor(
+                  agent.profileId,
+                  this.#deps.primaryMachineId,
+                  runtimeId,
+                );
+                const prepared =
+                  await this.#deps.runtimeProfiles.prepareLocal(profile);
+                profileEnv = applyProfileEnvOverlay(undefined, prepared.env);
+              } catch (error) {
+                profileError =
+                  error instanceof Error ? error.message : String(error);
+              }
+            }
+          }
+          if (!canStart()) {
+            result = null;
+          } else if (profileError !== null) {
+            result = {
+              output: null,
+              error: profileError,
+              nativeSessionId: null,
+            };
+          } else {
+            result = await runScheduledPrompt({
               ...request,
               prompt: schedule.prompt,
+              ...(profileEnv !== undefined ? { env: profileEnv } : {}),
               runtime: this.#deps.runtimeOf(runtimeId),
               runTimeoutMs: this.#deps.runTimeoutMs,
               activeSessions: this.#activeSessions,
               stopped: () => this.#stopped,
               canStart,
             });
+          }
+        }
         if (!result) {
           this.store.discardPendingRun(runId);
           this.#push();
@@ -1788,6 +1839,25 @@ export class HostSchedules {
     );
     const runtimeId = this.#resolveRuntimeId(schedule);
     if (!directory || !runtimeId) return null;
+    const agent = schedule.agentId
+      ? this.#deps.agents.get(schedule.agentId)
+      : undefined;
+    let profileRef: RemoteScheduleSpec["profile"];
+    if (agent?.profileId) {
+      if (!this.#deps.runtimeProfiles) return null;
+      const profile = this.#deps.runtimeProfiles.get(agent.profileId);
+      if (
+        !profile ||
+        profile.machineId !== schedule.machineId ||
+        profile.runtime !== runtimeId
+      ) {
+        return null;
+      }
+      profileRef = {
+        id: profile.id,
+        sharedHostAssets: profile.sharedHostAssets,
+      };
+    }
     return {
       owner: {
         projectId: schedule.projectId,
@@ -1801,6 +1871,7 @@ export class HostSchedules {
       runtimeId,
       model: schedule.model,
       thinkingLevel: schedule.thinkingLevel,
+      ...(profileRef === undefined ? {} : { profile: profileRef }),
       cron: schedule.cron,
       timezone: schedule.timezone,
       isolation: schedule.isolation,
@@ -1836,6 +1907,15 @@ export class HostSchedules {
       return;
     const spec = this.#toRemoteSpec(schedule);
     if (!spec) return;
+    if (
+      spec.profile &&
+      !program.hello.capabilities.includes("runtime.profilePrepare")
+    ) {
+      this.#deps.warn(
+        `[schedules] skipping remote sync for ${schedule.id}: remote daemon lacks isolated account profile support`,
+      );
+      return;
+    }
     try {
       await program.request("schedules.upsert", { schedule: spec });
       this.#ackRemoteSpec(schedule.machineId, spec, this.#now());
