@@ -49,7 +49,7 @@
 ```
 
 - `type` 支持 `docs`、`slides`、`motion`、`design`、`sheets`、`data`、`whiteboard`、`3d`。客户端「从模板新建」使用同一来源。模板可离线运行。
-- 单个 `.jsx` 或 `.tsx` 入口自动生成 `index.html`，保留源文件。可导出默认组件或定义 `App`。包装器加载本机 React 18、ReactDOM、Twind 的 Tailwind 兼容样式、Lucide、字体与 ErrorBoundary。`.ts` 可直接作为脚本。相对导入只解析当前版本的文件，CSS 用样式表链接。编译按内容哈希合并重复请求，同时最多两次编译，单脚本 2 MiB，输入合计 32 MiB，输出 8 MiB。
+- 单个 `.jsx` 或 `.tsx` 入口自动生成 `index.html`，保留源文件。可导出默认组件或定义 `App`。包装器加载本机 React 18、ReactDOM、Twind 的 Tailwind 兼容样式、Lucide、字体与 ErrorBoundary。`.ts` 可直接作为脚本。相对导入只解析当前版本的文件，CSS 用样式表链接。在 WebView 中，带相对导入的外部 `<script type="module" src="main.js">` 或 `.mjs` 入口复用同一编译器。普通脚本和 `fetch` 保留原始内容。编译按内容哈希合并重复请求，同时最多两次编译，单脚本 2 MiB，输入合计 32 MiB，输出 8 MiB。
 - 普通 HTML 用 `/artifacts/_libs/chart.js` 等路径，也可加载 `d3.js`、`mermaid.js`、`three.js`、`katex.js` 和 `katex.css`。完整清单在 [libs.ts](../apps/host/src/artifacts/libs.ts)。源码页签显示实际保存的文件，Agent 通过 `read_artifact({artifact_id, path})` 读取伴生文本。
 - `write_artifact` 返回的 `verify` 诊断不阻断 HTML 发布。静态检查覆盖标签、JSON 脚本块、文件与附件引用、外链和未声明的能力。`check_artifact` 默认执行 `verify`。传 `action: "preview"` 可在临时只读沙盒中检查控制台错误、未捕获异常、请求失败、破图与横向溢出。`widths` 默认 390 和 1280，最多四个视口。`screenshot: true` 返回 PNG。运行需有本机 Chromium，校验过程不使用外网。
 

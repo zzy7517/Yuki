@@ -36,6 +36,7 @@ export async function artifactResource(
   id: string,
   version: number,
   path: string,
+  moduleScript = false,
 ) {
   const view = artifacts.version(id, version, "html");
   const lib = libraryPath.exec(path);
@@ -43,10 +44,13 @@ export async function artifactResource(
   const blob = blobPath.exec(path);
   if (blob?.[1]) return artifacts.blob(id, blob[1]);
   const resource = await artifacts.readPart(id, version, path);
-  if (compiledScript.test(path)) {
+  if (compiledScript.test(path) || moduleScript) {
     const source = resource.bytes.toString("utf8");
+    const imports = usesCompanionScripts(source);
+    // Native modules without package imports can keep their original ESM semantics.
+    if (moduleScript && !imports && !compiledScript.test(path)) return resource;
     const companions = new Map<string, string>();
-    if (usesCompanionScripts(source)) {
+    if (imports) {
       for (const file of view.files ?? []) {
         if (file.path !== path && /\.(?:[cm]?[jt]sx?|json)$/i.test(file.path)) {
           const part = await artifacts.readPart(id, version, file.path);
@@ -68,6 +72,7 @@ export async function resourceChunk(
   version: number,
   path: string,
   offset: number,
+  module = false,
 ): Promise<ArtifactReadChunkResult> {
   if (!Number.isSafeInteger(offset) || offset < 0)
     throw new Refusal("bad_args", "Invalid resource offset");
@@ -81,13 +86,15 @@ export async function resourceChunk(
     });
     return chunk ?? missing();
   }
-  if (!libraryPath.test(path) && !compiledScript.test(path))
+  const moduleScript = module && /\.m?js$/i.test(path);
+  if (!libraryPath.test(path) && !compiledScript.test(path) && !moduleScript)
     return artifacts.readPartChunk(id, version, path, offset);
   const { bytes, contentType } = await artifactResource(
     artifacts,
     id,
     version,
     path,
+    moduleScript,
   );
   const size = bytes.length;
   const nextOffset = Math.min(size, offset + ARTIFACT_CHUNK_BYTES);

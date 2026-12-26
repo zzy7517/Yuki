@@ -67,6 +67,8 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     capabilities = ["db", "assets"],
   ) => {
     const page = await browser.newPage({ offline: true });
+    // Give Chrome a committed document before attaching a sandboxed child.
+    await page.goto("data:text/html,<!doctype html>");
     page.setDefaultTimeout(6500);
     page.on("pageerror", (e) => errors.push(e.message));
     page.on("console", (msg) => {
@@ -106,6 +108,7 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
             version,
             msg.path,
             msg.offset,
+            msg.module,
           ),
         });
       } else if (msg.kind === "page") {
@@ -238,6 +241,34 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   assert.deepEqual(result, [3, 5]);
   assert.deepEqual(errors, []);
   await libs.page.close();
+
+  const { artifact: scripts } = await artifacts.write({
+    actor,
+    title: "Package scripts",
+    kind: "html",
+    bytes: Buffer.from(
+      '<script src="classic.js"></script><script type="module" src="src/main.js"></script>',
+    ),
+    files: [
+      { path: "classic.js", content: "var initial = 7;" },
+      {
+        path: "src/main.js",
+        content:
+          'import { factor } from "../math.mjs"; window.result = initial * factor;',
+      },
+      { path: "math.mjs", content: "export const factor = 6;" },
+    ],
+  });
+  const modules = await render(1, scripts.id, []);
+  assert.deepEqual(errors, []);
+  assert.equal(await modules.frame.evaluate(() => window.result), 42);
+  assert.match(
+    await modules.frame.evaluate(async () =>
+      (await fetch("src/main.js")).text(),
+    ),
+    /^import /,
+  );
+  await modules.page.close();
 
   const { artifactTemplate } = await import(
     "../../host/src/artifacts/templates/index.ts"

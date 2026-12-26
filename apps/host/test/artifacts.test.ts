@@ -2290,6 +2290,43 @@ describe("Version-bound artifact page RPC", () => {
     bytes: Buffer.from("<main>v1</main>"),
     actor,
   } as const;
+  it("only bundles relative JavaScript imports when the viewer requests a module", async () => {
+    const h = pageHarness();
+    try {
+      const path = "main.js";
+      const content =
+        'import { value } from "./helper.mjs"; window.result = value;';
+      const { artifact } = await h.artifacts.write({
+        ...input,
+        files: [
+          { path, content },
+          {
+            path: "helper.mjs",
+            content: 'export const value = "helper value";',
+          },
+        ],
+      });
+      const target = { artifactId: artifact.id, version: 1, path };
+      const raw = await h.call("resource", target);
+      expect(raw).toMatchObject({
+        data: Buffer.from(content).toString("base64"),
+      });
+      const compiled = await h.call("resource", { ...target, module: true });
+      if (
+        !compiled ||
+        typeof compiled !== "object" ||
+        !("data" in compiled) ||
+        typeof compiled.data !== "string"
+      )
+        throw new Error("Missing compiled script");
+      expect(Buffer.from(compiled.data, "base64").toString()).toContain(
+        "helper value",
+      );
+    } finally {
+      h.off();
+    }
+  });
+
   it("rejects stale page KV writes and preserves legacy owner operations", async () => {
     const h = pageHarness();
     try {

@@ -633,6 +633,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
           args.integer("version"),
           args.string("path"),
           args.optionalInteger("offset") ?? 0,
+          args.optionalBoolean("module"),
         ),
       { unordered: true },
     ),

@@ -458,6 +458,7 @@ export function ArtifactWebViewFrame(props: {
             version,
             path: payload.path,
             offset: payload.offset,
+            ...(payload.module === true ? { module: true } : {}),
           }),
         });
       } else if (

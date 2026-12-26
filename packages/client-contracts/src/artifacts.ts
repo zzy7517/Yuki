@@ -329,6 +329,8 @@ export interface ArtifactArgs {
     version: number;
     path: string;
     offset?: number;
+    /** Resolve package imports for an external module script served as a blob URL. */
+    module?: boolean;
   };
   runtime: { artifactId: string; version: number };
   page: { artifactId: string; version: number; call: ArtifactPageRequest };

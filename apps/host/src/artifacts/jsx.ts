@@ -142,10 +142,10 @@ export async function compileArtifactScript(
   source: string,
   companions?: ReadonlyMap<string, string>,
 ): Promise<string> {
-  if (!/\.(?:jsx|tsx|ts)$/i.test(path) || /\.d\.ts$/i.test(path))
+  if (!/\.(?:m?js|jsx|tsx|ts)$/i.test(path) || /\.d\.ts$/i.test(path))
     throw new Refusal(
       "bad_path",
-      "Expected a JSX, TSX or TypeScript source file",
+      "Expected a JavaScript, JSX, TSX or TypeScript source file",
     );
   if ((companions?.size ?? 0) > 256)
     throw new Refusal("artifact_too_large", "Too many companion files");

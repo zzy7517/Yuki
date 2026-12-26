@@ -21,6 +21,8 @@ test("clicks and 12px drags select once without triggering the underlying page",
   });
   t.after(() => browser.close());
   const page = await browser.newPage({ offline: true });
+  // Give Chrome a committed document before attaching a sandboxed child.
+  await page.goto("data:text/html,<!doctype html>");
   const { artifactPickerScript: script } = await import(
     "../src/pages/chat/widgets/artifact-picker.ts"
   );

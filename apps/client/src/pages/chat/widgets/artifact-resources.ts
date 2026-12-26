@@ -20,11 +20,11 @@ export const artifactResources = String.raw`
       }
       try { return decodeURIComponent(url.pathname.slice(1)); } catch { return; }
     }
-    async function readBlob(path) {
+    async function readBlob(path, module) {
       const parts = [];
       let offset = 0;
       for (;;) {
-        const chunk = await rpc("resource",{path,offset});
+        const chunk = await rpc("resource",{path,offset,module});
         const raw = atob(chunk.data);
         const bytes = new Uint8Array(raw.length);
         for (let i=0;i<raw.length;i++) bytes[i] = raw.charCodeAt(i);
@@ -34,20 +34,21 @@ export const artifactResources = String.raw`
         offset = chunk.nextOffset;
       }
     }
-    async function localUrl(raw, base) {
+    async function localUrl(raw, base, module) {
       const path = localPath(raw,base);
       if (!path) return raw;
-      if (!resources.has(path)) {
+      const key = module ? "module:" + path : path;
+      if (!resources.has(key)) {
         const load = async () => {
-          let blob = await readBlob(path);
+          let blob = await readBlob(path, module);
           if (blob.type.startsWith("text/css")) {
             blob = new Blob([await localCss(await blob.text(),path)],{type:"text/css"});
           }
           return URL.createObjectURL(blob);
         };
-        resources.set(path, load().catch(error => { resources.delete(path); throw error; }));
+        resources.set(key, load().catch(error => { resources.delete(key); throw error; }));
       }
-      return resources.get(path);
+      return resources.get(key);
     }
     async function localCss(css,base) {
       const matches = [...css.matchAll(/url\(\s*["']?([^"'()\s]+)["']?\s*\)/gi)];
@@ -72,7 +73,8 @@ export const artifactResources = String.raw`
           const raw = node.getAttribute(name);
           if (!localPath(raw)) continue;
           try {
-            node.setAttribute(name,await localUrl(raw));
+            const module = node.tagName === "SCRIPT" && node.type.toLowerCase() === "module";
+            node.setAttribute(name,await localUrl(raw, "", module));
             node.removeAttribute("integrity");
           } catch {
             node.removeAttribute(name);
