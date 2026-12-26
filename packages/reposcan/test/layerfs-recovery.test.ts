@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -15,8 +16,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const brokenMounts = new Map<string, "EIO" | "ENOTCONN">();
-const lazyUnmounts: string[] = [];
-let lazyUnmountClears = true;
+let readdirOnly = false;
 let onRmdir: ((target: string) => Promise<void> | void) | undefined;
 
 function brokenErrorFor(target: unknown): NodeJS.ErrnoException | undefined {
@@ -37,6 +37,11 @@ function brokenErrorFor(target: unknown): NodeJS.ErrnoException | undefined {
           join(canonicalParent, resolved.slice(resolved.lastIndexOf("/") + 1)),
         ];
   for (const [mount, code] of brokenMounts) {
+    // The copy-based CLI empties the directory on a successful unmount.
+    if (!existsSync(mount.endsWith("/.git") ? mount : join(mount, ".git"))) {
+      brokenMounts.delete(mount);
+      continue;
+    }
     if (
       candidates.some(
         (candidate) => candidate === mount || candidate.startsWith(`${mount}/`),
@@ -61,7 +66,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       options?: Parameters<typeof actual.lstat>[1],
     ) => {
       const broken = brokenErrorFor(target);
-      if (broken) throw broken;
+      if (!readdirOnly && broken) throw broken;
       return actual.lstat(target, options);
     },
     stat: async (
@@ -96,58 +101,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
-  const { promisify } = await import("node:util");
-  const isLazyUnmount = (file: string): boolean =>
-    file === "fusermount3" || file === "fusermount" || file === "umount";
-  const handleLazy = (args: readonly string[] | null | undefined): boolean => {
-    const target = Array.isArray(args) ? args.at(-1) : undefined;
-    if (typeof target !== "string") return false;
-    lazyUnmounts.push(resolve(target));
-    if (lazyUnmountClears) brokenMounts.delete(resolve(target));
-    return true;
-  };
-  const wrappedExecFile = ((
-    file: string,
-    args?: readonly string[] | null,
-    options?: unknown,
-    callback?: (...cbArgs: unknown[]) => void,
-  ) => {
-    const cb =
-      typeof options === "function"
-        ? (options as (...cbArgs: unknown[]) => void)
-        : callback;
-    if (isLazyUnmount(file) && cb && handleLazy(args)) {
-      cb(null, "", "");
-      return {} as ReturnType<typeof actual.execFile>;
-    }
-    return actual.execFile(
-      file,
-      args as readonly string[],
-      options as Parameters<typeof actual.execFile>[2],
-      cb as Parameters<typeof actual.execFile>[3],
-    );
-  }) as typeof actual.execFile;
-  const actualPromisified = promisify(actual.execFile);
-  Object.defineProperty(wrappedExecFile, promisify.custom, {
-    value: async (
-      file: string,
-      args?: readonly string[] | null,
-      options?: Parameters<typeof actualPromisified>[2],
-    ) => {
-      if (isLazyUnmount(file) && handleLazy(args)) {
-        return { stdout: "", stderr: "" };
-      }
-      return actualPromisified(file, args ?? [], options);
-    },
-  });
-  return {
-    ...actual,
-    execFile: wrappedExecFile,
-  };
-});
-
 import {
   checkpointWorkspace,
   gitEnv,
@@ -158,10 +111,12 @@ import {
   pruneLayerProjects,
   removeDeadWorktree,
   takeAwayWorktree,
+  unmountLayer,
   type GitRunner,
 } from "../src";
 
 let dir = "";
+let native = false;
 const project = () => join(dir, "project");
 const bareOrigin = () => join(dir, "origin.git");
 const root = () => join(dir, "workspaces");
@@ -222,8 +177,7 @@ function installUnmountHook(cliPath: string): void {
 
 beforeEach(() => {
   brokenMounts.clear();
-  lazyUnmounts.length = 0;
-  lazyUnmountClears = true;
+  readdirOnly = false;
   onRmdir = undefined;
   dir = mkdtempSync(join(tmpdir(), "yuki-layer-test-"));
   const cli = join(dir, "layerfs");
@@ -243,13 +197,16 @@ afterEach(() => {
   brokenMounts.clear();
   onRmdir = undefined;
   vi.unstubAllEnvs();
-  rmSync(dir, { recursive: true, force: true });
+  if (native) {
+    native = false;
+    console.info("Retained native LayerFS test directory", dir);
+  } else rmSync(dir, { recursive: true, force: true });
 });
 
 describe.skipIf(process.platform === "win32")(
   "broken LayerFS FUSE mount (EIO / ENOTCONN) detection and recovery",
   () => {
-    it("detaches a poisoned EIO mount on reopen and restores the last saved checkpoint", async () => {
+    it("checkpoints the writable layer before detaching a poisoned EIO mount on reopen", async () => {
       const first = await make(1);
       writeFileSync(join(first.path, "f"), "saved-work");
       git(first.path, "add", "f");
@@ -259,22 +216,30 @@ describe.skipIf(process.platform === "win32")(
 
       // Simulate LayerFS v2.0.0 latching EIO while `workspace status` still reports ready.
       brokenMounts.set(resolve(first.path), "EIO");
-      // When the daemon's force unmount succeeds, the kernel mount disappears; simulate that by
-      // clearing the EIO fault on lazyUnmount if needed or via force unmount refusing first.
-      writeFileSync(join(home(), "fail-force-unmount"), "");
-
       const reopened = await make(1);
       expect(reopened.created).toBe(true);
-      expect(lazyUnmounts).toContain(resolve(first.path));
       const unmounts = readFileSync(join(home(), "unmounts.log"), "utf8")
         .trim()
         .split("\n")
         .map(
           (line) => JSON.parse(line) as { force: boolean; discard: boolean },
         );
-      expect(unmounts.some((u) => u.force && u.discard)).toBe(true);
-      expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("saved-work");
+      expect(unmounts).toEqual([
+        expect.objectContaining({ force: false, discard: false }),
+      ]);
+      expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe(
+        "unsaved-before-eio",
+      );
       expect(git(reopened.path, "branch", "--show-current")).toBe(first.branch);
+    }, 20000);
+
+    it("recovers when cached directory entries still work but Git metadata returns EIO", async () => {
+      const first = await make(1);
+      writeFileSync(join(first.path, "f"), "unsaved");
+      brokenMounts.set(join(first.path, ".git"), "EIO");
+      const reopened = await make(1);
+      expect(reopened.created).toBe(true);
+      expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("unsaved");
     }, 20000);
 
     it("reports broken EIO mounts as unreadable instead of missing, fails checkpoint clearly, and isolates other tasks", async () => {
@@ -316,7 +281,6 @@ describe.skipIf(process.platform === "win32")(
       expect(await checkpointWorkspace(first.path, root())).toBe(true);
 
       brokenMounts.set(resolve(first.path), "ENOTCONN");
-      writeFileSync(join(home(), "fail-force-unmount"), "");
 
       // Without discardChanges: must NOT return `{ result: "absent" }` or drop the mount silently.
       await expect(
@@ -348,7 +312,6 @@ describe.skipIf(process.platform === "win32")(
     it("detaches a broken EIO mount in removeDeadWorktree when the source project is gone", async () => {
       const first = await make(1);
       brokenMounts.set(resolve(first.path), "EIO");
-      writeFileSync(join(home(), "fail-force-unmount"), "");
 
       // While source still exists, ready:true workspace is still protected.
       await expect(removeDeadWorktree(root(), first.path)).rejects.toThrow(
@@ -360,20 +323,79 @@ describe.skipIf(process.platform === "win32")(
       await removeDeadWorktree(root(), first.path);
       expect(existsSync(first.path)).toBe(false);
       expect(existsSync(join(root(), ".layerfs", "task-1.json"))).toBe(false);
-      expect(lazyUnmounts).toContain(resolve(first.path));
     }, 20000);
 
-    it("surfaces a clear error when neither force unmount nor lazy unmount can clear EIO", async () => {
-      const first = await make(1);
-      brokenMounts.set(resolve(first.path), "EIO");
-      lazyUnmountClears = false;
+    it.each(["fail-save", "busy", "dirty-on-unmount", "retained"])(
+      "keeps the upper layer and avoids a second detach or mount on %s",
+      async (failure) => {
+        const first = await make(1);
+        writeFileSync(join(first.path, "f"), "only on the upper layer");
+        brokenMounts.set(resolve(first.path), "ENOTCONN");
+        writeFileSync(join(home(), failure), "");
+        await expect(make(1)).rejects.toMatchObject({
+          message: expect.stringMatching(/LayerFS.*recovery/i),
+          said: expect.stringMatching(
+            failure === "retained" ? /do not resend/ : /Busy|Dirty/,
+          ),
+        });
+        const log = join(home(), "unmounts.log");
+        if (failure === "fail-save") expect(existsSync(log)).toBe(false);
+        else {
+          const calls = readFileSync(log, "utf8").trim().split("\n");
+          expect(calls).toHaveLength(1);
+          expect(JSON.parse(calls[0] ?? "")).toMatchObject({
+            force: false,
+            discard: false,
+          });
+        }
+        expect(readFileSync(join(first.path, "f"), "utf8")).toBe(
+          "only on the upper layer",
+        );
+        expect(existsSync(join(root(), ".layerfs", "task-1.json"))).toBe(true);
+      },
+      20000,
+    );
 
+    it("refuses to act on another workspace's handle even with an EIO at the expected path", async () => {
+      const first = await make(1);
+      const second = await make(2);
+      const record = join(root(), ".layerfs", "task-1.json");
+      const other = readFileSync(join(root(), ".layerfs", "task-2.json"));
+      writeFileSync(record, other);
+      brokenMounts.set(resolve(first.path), "EIO");
       await expect(make(1)).rejects.toMatchObject({
-        said: expect.stringMatching(
-          /unresponsive \(I\/O error\) and could not be detached/,
-        ),
+        message: expect.stringMatching(/LayerFS.*recovery/i),
       });
-      expect(lazyUnmounts).toContain(resolve(first.path));
+      expect(existsSync(join(home(), "unmounts.log"))).toBe(false);
+      expect(readFileSync(join(second.path, "f"), "utf8")).toBe("base");
+    }, 20000);
+
+    it("identifies the previous lazy detach with a retained registration instead of masking Exists as Git failure", async () => {
+      const first = await make(1);
+      // An empty mount point with the handle still retained in LayerFS.
+      const upper = join(dir, "upper");
+      renameSync(first.path, upper);
+      mkdirSync(first.path);
+      writeFileSync(join(home(), "retained"), "");
+      await expect(
+        prepareWorktree(
+          { ...runner, build: "remote" },
+          {
+            projectPath: project(),
+            root: root(),
+            projectId: "alpha",
+            number: 1,
+            known: first.branch,
+            place: first.path,
+          },
+        ),
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(
+          /LayerFS.*recovery.*SSH host's Details/i,
+        ),
+        said: expect.stringMatching(/do not resend/),
+      });
+      expect(existsSync(join(home(), "unmounts.log"))).toBe(false);
     }, 20000);
 
     it("surfaces broken EIO LayerFS mounts in leftoverWorktrees instead of hiding them", async () => {
@@ -387,7 +409,7 @@ describe.skipIf(process.platform === "win32")(
       ]);
     }, 20000);
 
-    it("canonicalizes symlinked worktree roots before calling lazy unmount on a broken EIO mount", async () => {
+    it("recognizes a readdir-only fault through a symlinked root at save and reopen", async () => {
       const realRoot = join(dir, "real-worktrees");
       const linkRoot = join(dir, "linked-worktrees");
       mkdirSync(realRoot, { recursive: true });
@@ -403,13 +425,24 @@ describe.skipIf(process.platform === "win32")(
 
       // Poison the canonical mountpoint (just like Linux VFS when accessing through a symlinked parent).
       const canonicalPath = join(realpathSync(realRoot), "task-1");
+      writeFileSync(join(first.path, "f"), "rescue me");
       brokenMounts.set(canonicalPath, "EIO");
-      writeFileSync(
-        join(linkRoot, ".layerfs", "runtime", "fail-force-unmount"),
-        "",
+      readdirOnly = true;
+      await expect(
+        checkpointWorkspace(canonicalPath, linkRoot),
+      ).rejects.toThrow(/I\/O error.*checkpoint.*project export/i);
+      const { project: savedProject, id } = JSON.parse(
+        readFileSync(join(linkRoot, ".layerfs", "task-1.json"), "utf8"),
       );
-
-      const prevLen = lazyUnmounts.length;
+      expect(
+        readFileSync(
+          join(linkRoot, ".layerfs", "runtime", savedProject, id, "f"),
+          "utf8",
+        ),
+      ).toBe("rescue me");
+      expect(
+        existsSync(join(linkRoot, ".layerfs", "runtime", "unmounts.log")),
+      ).toBe(false);
       const reopened = await prepareWorktree(runner, {
         projectPath: project(),
         root: linkRoot,
@@ -417,9 +450,7 @@ describe.skipIf(process.platform === "win32")(
         number: 1,
       });
       expect(reopened.created).toBe(true);
-      const calledTargets = lazyUnmounts.slice(prevLen);
-      expect(calledTargets).toContain(canonicalPath);
-      expect(calledTargets).not.toContain(resolve(first.path));
+      expect(git(reopened.path, "branch", "--show-current")).toBe(first.branch);
     }, 20000);
 
     it("protects a fresh discardChanges snapshot from concurrent pruneLayerProjects between unmount and branch fork", async () => {
@@ -458,4 +489,26 @@ describe.skipIf(process.platform === "win32")(
       expect(existsSync(join(reopened.path, "dirty.txt"))).toBe(false);
     }, 20000);
   },
+);
+
+// Inject only the kernel probe failure. The registry, checkpoint and both mounts are real.
+it.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
+  "native LayerFS recovery preserves changes across a simulated EIO",
+  async () => {
+    native = true;
+    vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+    const first = await make(1);
+    expect(first.layerfs).toBe(true);
+    writeFileSync(join(first.path, "f"), "only in the overlay");
+    brokenMounts.set(resolve(first.path), "EIO");
+    const reopened = await make(1);
+    expect(reopened.created).toBe(true);
+    expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe(
+      "only in the overlay",
+    );
+    expect(await unmountLayer(first.path, root())).toEqual({
+      outcome: "unmounted",
+    });
+  },
+  120000,
 );

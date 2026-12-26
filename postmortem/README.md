@@ -73,6 +73,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                    | #384          |
 | 020  | 2026-12-26 | [在查询 PR 期间切换分支会留下旧分支的检查结果](020-stale-review-after-branch-switch.md)                       | #386          |
 | 021  | 2026-12-26 | [主线前进后，检查面板漏报冲突文件](021-stale-pr-base-hid-conflicts.md)                                        | #386          |
+| 022  | 2026-12-26 | [删除依赖后 LayerFS 工作区无法保存，重开又撞上同名挂载](022-layerfs-retained-mount.md)                        | #455          |
 | 023  | 2026-12-26 | [Worker 收到成功回执，重启后 Leader 没收到请示和汇报](023-leader-outbox-restart.md)                           | `8e7a8b0e`    |
 | 024  | 2026-12-26 | [同一 SSH 账号下空库主机清空另一台主机的定时计划](024-ssh-schedule-ownership.md)                              | `8e7a8b0e`    |
 | 025  | 2026-12-26 | [删除任务后，历史索引漏掉其他任务的工具输出和失败记录](025-reused-log-tail.md)                                | `8e7a8b0e`    |

@@ -59,13 +59,21 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
   );
   expect(app.shows("id:leader-tasks-group-queued >> text:5")).toBe(true);
 
-  // Grouped containers use single-layer canvas fill.
+  // Task groups stay on the quieter sidebar surface.
   const dark = palette("dark", "default");
   for (const id of ["attention", "running", "queued"] as const) {
     const boxStyle = app.viewStyle(`id:leader-tasks-box-${id}`);
-    expect(boxStyle?.backgroundColor).toBe(`${dark.canvas}ff`);
+    expect(boxStyle?.backgroundColor).toBe(`${dark.surface}ff`);
     expect(app.layout(`id:leader-tasks-box-${id}`)!.width).toBeGreaterThan(200);
   }
+  expect(
+    app.spanStyle(
+      "text:精简 Yuki Leader 右侧任务栏，优先展示待处理任务并折叠历史",
+    ).color,
+  ).toBe(`${dark.mutedInk}ff`);
+  expect(
+    app.spanStyle("text:在 dev 远端主机执行冷启动缓存命中基准测试").color,
+  ).toBe(`${dark.muted}ff`);
 
   // Group vertical ordering: attention -> running -> queued.
   const runHeadY = app.layout("id:leader-tasks-group-running")!.y;
@@ -139,6 +147,9 @@ test("slims topbar, unifies live status strip, groups tasks into inset container
   );
   await app.press("id:leader-tasks-footer >> label:已完成 2 · 已归档 1");
   await app.waitFor("id:leader-task-row-t-194");
+  expect(app.viewStyle("id:leader-tasks-box-history")?.backgroundColor).toBe(
+    `${dark.surface}ff`,
+  );
   expect(app.shows("id:leader-task-row-t-184")).toBe(true);
   expect(app.shows("id:leader-task-row-t-170")).toBe(true);
   expect(app.shows("id:leader-task-status-t-194 >> text:已完成")).toBe(true);

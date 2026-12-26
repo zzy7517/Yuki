@@ -163,8 +163,8 @@ test("switching themes preserves settings navigation, the chat draft and card wi
   expect(app.layout("id:editor")).toEqual(editor);
   await app.press("label:Settings");
   await app.press("text:Appearance");
-  await app.waitFor("label:Mono");
-  await app.press("label:Mono");
+  await app.waitFor("label:Light / Dark");
+  await app.press("label:Light / Dark");
   expect(app.storage()["yuki.appearance.palette"]).toBe("default");
   await app.waitUntil(() => app.count("id:window-caption") === 0);
   await app.press("id:settings-page >> label:Back");
@@ -185,7 +185,7 @@ test("macOS keeps system controls when switching to a local theme and back", asy
   await app.waitFor("label:Settings");
   await app.press("label:Settings");
   await app.press("text:Appearance");
-  for (const skin of ["Harbor", "Mono"]) {
+  for (const skin of ["Harbor", "Light / Dark"]) {
     await app.waitFor(`label:${skin}`);
     await app.press(`label:${skin}`);
     await app.waitUntil(() => app.count("id:window-caption") === 0);

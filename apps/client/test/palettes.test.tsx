@@ -6,10 +6,11 @@ import { palette, textSmoothing } from "../src/components/theme";
 
 const modes = ["light", "dark"] as const;
 
-test("Appearance offers Pure Neutral default and optional Tone Sand", () => {
-  expect([...paletteIds]).toEqual(["default", "sand"]);
+test("Appearance offers one built-in palette and resolves legacy IDs on read", () => {
+  expect([...paletteIds]).toEqual(["default"]);
   for (const id of paletteIds) expect(storedPalette(id)).toBe(id);
   for (const retired of [
+    "sand",
     "win98",
     "xp",
     "mono",
@@ -23,50 +24,52 @@ test("Appearance offers Pure Neutral default and optional Tone Sand", () => {
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
 
-test("default uses Pure Architectural Neutral surfaces and ink, and Tone Sand stays warm-neutral", () => {
-  const channels = (hex: string) =>
-    [1, 3, 5].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
-  const neutrals = [
-    "canvas",
-    "surface",
-    "selected",
-    "ink",
-    "muted",
-    "mutedInk",
-    "faint",
-    "border",
-    "strong",
-    "button",
-    "buttonInk",
-    "brand",
-    "ring",
-  ] as const;
-  for (const mode of modes) {
-    const c = palette(mode, "default");
-    for (const role of neutrals) {
-      const [r, g, b] = channels(c[role]);
+test("the built-in pair keeps warm light surfaces and softens dark reading contrast", () => {
+  const day = palette("light");
+  const night = palette("dark");
+  expect([day.canvas, day.surface, day.ink]).toEqual([
+    "#fdfdfc",
+    "#f6f5f2",
+    "#1c1b18",
+  ]);
+  expect([night.canvas, night.surface, night.ink]).toEqual([
+    "#131416",
+    "#191a1d",
+    "#e4e5e7",
+  ]);
+  expect(day.chrome).toBe(day.surface);
+  expect(night.chrome).toMatch(/^#[0-9a-f]{8}$/i);
+  expect(luminance(night.canvas)).toBeLessThan(luminance(night.surface));
+  for (const c of [day, night]) {
+    for (const role of [
+      "canvas",
+      "surface",
+      "selected",
+      "ink",
+      "muted",
+      "mutedInk",
+      "faint",
+      "border",
+      "strong",
+      "button",
+      "buttonInk",
+      "brand",
+      "ring",
+    ] as const) {
+      const [r, g, b] = [1, 3, 5].map((i) =>
+        Number.parseInt(c[role].slice(i, i + 2), 16),
+      );
       const spread = Math.max(r, g, b) - Math.min(r, g, b);
-      expect([mode, role, spread <= 10]).toEqual([mode, role, true]);
+      expect(spread).toBeLessThanOrEqual(c === day ? 12 : 10);
+      expect(c === day ? r >= b : b >= r).toBe(true);
     }
-    const sand = palette(mode, "sand");
-    for (const role of neutrals) {
-      const [r, g, b] = channels(sand[role]);
-      const spread = Math.max(r, g, b) - Math.min(r, g, b);
-      expect([
-        "sand",
-        mode,
-        role,
-        mode === "light" ? spread <= 12 && r >= b : spread <= 12,
-      ]).toEqual(["sand", mode, role, true]);
-    }
+    const prose = contrast(c.ink, c.canvas);
+    expect(prose).toBeLessThan(c === day ? 17 : 15);
+    const sidebar = contrast(c.mutedInk, c.surface);
+    expect(sidebar).toBeGreaterThanOrEqual(7);
+    expect(sidebar).toBeLessThan(prose);
+    expect(contrast(c.muted, c.surface)).toBeLessThan(sidebar);
   }
-  const lightPalette = palette("light", "default");
-  expect(lightPalette.chrome).toBe(lightPalette.surface);
-  const darkPalette = palette("dark", "default");
-  expect(luminance(darkPalette.canvas)).toBeLessThan(
-    luminance(darkPalette.surface),
-  );
-  expect(darkPalette.chrome).toMatch(/^#[0-9a-f]{8}$/i);
 });
 
 test("textSmoothing uses antialiased in dark mode and auto in light mode", () => {
@@ -158,7 +161,7 @@ test("every palette reads, in both modes: its text, its four states and its bran
   expect(failing).toEqual([]);
 });
 
-test("Mono follows both color modes", () => {
+test("The built-in pair follows both color modes", () => {
   expect(onlyMode("default")).toBe(undefined);
   for (const role of ["canvas", "surface", "ink"] as const)
     expect(palette("light")[role]).not.toBe(palette("dark")[role]);

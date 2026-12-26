@@ -195,12 +195,12 @@ export function Appearance(
   const fixedMode = () => onlyMode(props.paletteId);
   const modeNote = (mode: "light" | "dark" | undefined) =>
     mode && text(mode === "light" ? "themeLightOnly" : "themeDarkOnly");
+  const builtInName = () => `${text("light")} / ${text("dark")}`;
   /** Only export color sets the theme actually provides. */
   const chosenFile = (): LocalTheme =>
     localTheme(props.paletteId) ?? {
       id: "local-export",
-      name:
-        props.paletteId === "sand" ? text("paletteSand") : text("paletteMono"),
+      name: builtInName(),
       light: rolesOf(palette("light", props.paletteId)),
       dark: rolesOf(palette("dark", props.paletteId)),
     };
@@ -236,25 +236,31 @@ export function Appearance(
     });
   }
   const mode = () => (props.theme === "system" ? colorScheme() : props.theme);
+  const hasLocalThemes = () => localThemes().length > 0;
   const tiles = () => {
-    const built = [
+    // With only the built-in pair, the previews directly choose a mode.
+    if (!hasLocalThemes()) {
+      return (["light", "dark"] as const).map((choice) => (
+        <ThemeTile
+          label={text(choice)}
+          id="default"
+          mode={choice}
+          selected={mode() === choice}
+          phone={phone}
+          onPress={() => props.onTheme(choice)}
+        />
+      ));
+    }
+    const built = (
       <ThemeTile
-        label={text("paletteMono")}
+        label={builtInName()}
         id="default"
         mode={mode()}
         selected={props.paletteId === "default"}
         phone={phone}
         onPress={() => props.onPalette("default")}
-      />,
-      <ThemeTile
-        label={text("paletteSand")}
-        id="sand"
-        mode={mode()}
-        selected={props.paletteId === "sand"}
-        phone={phone}
-        onPress={() => props.onPalette("sand")}
-      />,
-    ];
+      />
+    );
     const own = localThemes().map((theme) => (
       <ThemeTile
         label={theme.name}
@@ -267,36 +273,49 @@ export function Appearance(
         onRemove={() => removeTheme(theme)}
       />
     ));
-    return [...built, ...own];
+    return [built, ...own];
   };
   return (
     <SmoothScroll style={grow} scrollbar={false}>
       <SettingsPageContainer phone={phone}>
         {props.header}
         <SettingGroup>
-          <SettingRow name={text("colorMode")} wide>
-            <If
-              when={!fixedMode()}
-              else={
-                <Label variant="small" tone="muted">
-                  {modeNote(fixedMode())}
-                </Label>
-              }
-            >
-              <Segmented
-                subtle
-                boldActive
-                height={phone ? control.lg : control.md}
-                value={props.theme}
-                onChange={props.onTheme}
-                options={[
-                  { value: "system", label: text("system") },
-                  { value: "light", label: text("light") },
-                  { value: "dark", label: text("dark") },
-                ]}
+          <If
+            when={hasLocalThemes()}
+            else={
+              <ToggleRow
+                title={text("system")}
+                checked={props.theme === "system"}
+                set={(follow) =>
+                  props.onTheme(follow ? "system" : colorScheme())
+                }
               />
-            </If>
-          </SettingRow>
+            }
+          >
+            <SettingRow name={text("colorMode")} wide>
+              <If
+                when={!fixedMode()}
+                else={
+                  <Label variant="small" tone="muted">
+                    {modeNote(fixedMode())}
+                  </Label>
+                }
+              >
+                <Segmented
+                  subtle
+                  boldActive
+                  height={phone ? control.lg : control.md}
+                  value={props.theme}
+                  onChange={props.onTheme}
+                  options={[
+                    { value: "system", label: text("system") },
+                    { value: "light", label: text("light") },
+                    { value: "dark", label: text("dark") },
+                  ]}
+                />
+              </If>
+            </SettingRow>
+          </If>
         </SettingGroup>
         <SettingTitle
           title={text("theme")}

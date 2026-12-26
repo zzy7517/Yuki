@@ -48,7 +48,7 @@ test("desktop settings fill the window and keep the section on resize", async ()
   expect(mediumBox.width).toBe(wideBox.width);
   expect(mediumBox.clipped).toBe(false);
   await app.press("label:Appearance");
-  await app.waitFor("label:Mono");
+  await app.waitFor("label:Light");
   expect(app.count("text:This device")).toBe(2);
   expect(app.shows("text:Agents and tools")).toBe(true);
   expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
@@ -58,7 +58,7 @@ test("desktop settings fill the window and keep the section on resize", async ()
   expect(app.accessibility("label:Appearance")?.selected).toBe(true);
   await app.scroll(`${page} >> label:Agents`, 600);
   expect(app.layout("label:Appearance")!.clipped).toBe(false);
-  await app.scroll("label:Mono", 900);
+  await app.scroll("label:Light", 900);
   expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
   await app.press(back);
   await app.waitFor("label:Task draft");
@@ -94,7 +94,7 @@ test("theme previews keep a compact window shape when settings resize", async ()
   });
   await app.waitFor("label:Task draft");
   await app.press("label:Settings");
-  const preview = "label:Mono >> id:theme-preview";
+  const preview = "label:Light >> id:theme-preview";
   for (const width of [1440, 1920, 820, 640]) {
     await app.setViewport(width, 900);
     await app.press("label:Appearance");

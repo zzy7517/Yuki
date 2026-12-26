@@ -19,6 +19,7 @@ import {
 import {
   baseName,
   changeCaption,
+  changeCategory,
   changeFullPath,
   changeLetter,
   changeTone,
@@ -26,6 +27,7 @@ import {
   filterFiles,
   flattenVisibleTree,
   type FolderNode,
+  groupChanges,
   isFolder,
   treeOf,
   type TreeNode,
@@ -53,6 +55,65 @@ const folder = (node: unknown): FolderNode => node as FolderNode;
 /** What each node of one level is called: a folder by its name, a file by its path. */
 const names = (nodes: readonly TreeNode[]): string[] =>
   nodes.map((one) => (isFolder(one) ? one.name : one.path));
+
+test("change categories use whole path segments and common test and document names", () => {
+  for (const path of [
+    "apps/client/test/fixtures/view.tsx",
+    "TESTS\\data\\README.md",
+    "lib/__tests__/setup.ts",
+    "src/button.spec.tsx",
+    "docs/example.test.js",
+    "math/sum_test.go",
+    "test_login.py",
+    "LoginTests.swift",
+    "login_spec.rb",
+    "e2e/checkout.ts",
+  ])
+    expect(changeCategory(path)).toBe("tests");
+  for (const path of [
+    "packages/a/docs/diagram.png",
+    "doc\\guide.html",
+    "README",
+    "CHANGELOG.md",
+    "docs/spec.md",
+    "docs/test_plan.md",
+    "api.test.mdx",
+    "guide.MDX",
+    "api.rst",
+  ])
+    expect(changeCategory(path)).toBe("docs");
+  for (const path of [
+    "src/contest.ts",
+    "docsify/config.ts",
+    "latest.go",
+    "src/license.ts",
+    "src/readme.js",
+    "package.json",
+  ])
+    expect(changeCategory(path)).toBe("code");
+});
+
+test("category counts preserve Git order and use the new path while search includes the repository name", () => {
+  const renamed = change("src/ui.ts", {
+    from: "docs/ui.md",
+    change: "renamed",
+  });
+  const files = [
+    change("ui.md"),
+    renamed,
+    change("src/ui.test.ts"),
+    change("src/other.ts"),
+  ];
+  const groups = groupChanges(files, " UI ", "tests");
+  expect(groups.all).toEqual(files.slice(0, 3));
+  expect(groups.code).toEqual([renamed]);
+  expect(groups.docs).toEqual([files[0]]);
+  expect(groups.tests).toEqual([files[2]]);
+  expect(groupChanges(files, "TESTS/src", "tests").code).toEqual([
+    renamed,
+    files[3],
+  ]);
+});
 
 test("file tree icons match names before compound and simple extensions", () => {
   const file = (path: string) => workspaceIconSource("file", path);

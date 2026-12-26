@@ -201,7 +201,7 @@ function Fixture(props: { scenario: string }) {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["taskWorkspace.save"],
+    ops: ["taskWorkspace.diff", "taskWorkspace.save"],
     targets: {
       ...state.targets,
       projects: {

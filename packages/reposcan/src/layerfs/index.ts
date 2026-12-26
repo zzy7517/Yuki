@@ -6,6 +6,7 @@ export {
   isBrokenMountError,
   layerfsSessionEnv,
   layerPaths,
+  LayerRecoveryError,
   prepareLayer,
   pruneLayerProjects,
   type LayerUnmountResult,

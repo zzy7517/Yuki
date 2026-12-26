@@ -2,8 +2,8 @@ import type { ThemeColors } from "@yuki/client-contracts/themes";
 import type { light } from "./theme";
 import { localTheme } from "./local-themes";
 
-/** Appearance lists Pure Neutral default and optional Tone Sand, then local themes. */
-export const paletteIds = ["default", "sand"] as const;
+/** One built-in light/dark pair, followed by themes imported on this device. */
+export const paletteIds = ["default"] as const;
 type BuiltInPaletteId = (typeof paletteIds)[number];
 /** A theme of the user's own (`./local-themes`), as Appearance names it. */
 type LocalPaletteId = `local:${string}`;

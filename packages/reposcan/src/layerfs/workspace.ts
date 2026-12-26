@@ -1,7 +1,6 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { promisify } from "node:util";
 import {
   lstat,
   mkdir,
@@ -75,8 +74,6 @@ function protectInFlightProject(
   };
 }
 
-const run = promisify(execFile);
-
 const hash = (...parts: string[]): string =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 const rootOf = (path: string): string =>
@@ -124,61 +121,84 @@ export async function isBrokenMount(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Resolve symlinks on the parent directory while preserving the mountpoint basename so
- * `fusermount3 -uz` / `umount -f` receive the canonical mount table path even when the leaf
- * itself returns `EIO` (making `realpath(path)` fail).
- */
-async function canonicalMountPath(path: string): Promise<string> {
-  const resolved = resolve(path);
-  const parent = await realpath(dirname(resolved)).catch(() =>
-    dirname(resolved),
-  );
-  return join(parent, basename(resolved));
-}
-
-async function lazyUnmount(path: string): Promise<void> {
-  const target = await canonicalMountPath(path);
-  if (process.platform === "darwin") {
-    await run("umount", ["-f", target], { timeout: 15_000 });
-    return;
-  }
-  if (process.platform === "linux") {
-    try {
-      await run("fusermount3", ["-uz", target], { timeout: 15_000 });
-    } catch (error) {
-      if (missing(error)) {
-        await run("fusermount", ["-uz", target], { timeout: 15_000 });
-        return;
-      }
-      throw error;
-    }
+/** Keep CLI details in the host log and a path-free recovery instruction on the task. */
+export class LayerRecoveryError extends Error {
+  constructor(layer: RecordOfLayer, cause: unknown, checkpoint?: string) {
+    const detail = parseLayerCliError(cause)?.message ?? String(cause);
+    const recovery = checkpoint
+      ? `Saved checkpoint ${checkpoint}. Recover with layerfs project export ${layer.project} <new-directory> --branch ${layer.id} --at ${checkpoint}.`
+      : `Checkpoint not confirmed. Keep the overlay and inspect layerfs workspace doctor host:${layer.id}.`;
+    super(`LayerFS mount unresponsive (I/O error). ${recovery} ${detail}`, {
+      cause,
+    });
   }
 }
 
 /**
- * Detach a poisoned LayerFS FUSE mount (`EIO` / `ENOTCONN`) so the workspace can be remounted
- * from its last committed snapshot or safely retired. Falls back to kernel lazy unmount when
- * the LayerFS CLI cannot detach an unresponsive mount on the first attempt.
+ * A dead mount cannot attest to its identity via .git. Check the independent
+ * host registry before using the daemon to checkpoint without traversing FUSE.
  */
+async function saveBrokenMount(
+  cli: LayerCli,
+  path: string,
+  layer: RecordOfLayer,
+): Promise<string> {
+  try {
+    const target = join(await realpath(dirname(resolve(path))), basename(path));
+    const handle = "host:" + layer.id;
+    const { items, next_cursor, not_listed } = await cli.call(
+      "workspace",
+      "list",
+      "--sandbox",
+      "host",
+      "--limit",
+      "1000",
+      "--detail",
+    );
+    if (
+      !Array.isArray(items) ||
+      next_cursor != null ||
+      (not_listed != null &&
+        (!Array.isArray(not_listed) || not_listed.length !== 0))
+    )
+      throw new Error("Missing LayerFS registry");
+    const matches = items.filter(
+      (item: unknown): item is Record<string, unknown> =>
+        typeof item === "object" &&
+        item !== null &&
+        (("workspace" in item && item.workspace === handle) ||
+          ("path" in item && item.path === target)),
+    );
+    const [entry] = matches;
+    if (
+      !entry ||
+      matches.length !== 1 ||
+      entry.workspace !== handle ||
+      entry.path !== target ||
+      entry.project !== layer.project ||
+      entry.branch !== layer.id ||
+      entry.caller !== "yuki"
+    )
+      throw new Error("Cannot verify the LayerFS workspace registration");
+    return await commitWorkspace(cli, layer);
+  } catch (error) {
+    throw new LayerRecoveryError(layer, error);
+  }
+}
+
+// A failed teardown can retain the handle even when the kernel directory looks empty.
 async function detachBrokenMount(
   cli: LayerCli,
   path: string,
   layer: RecordOfLayer,
 ): Promise<void> {
-  await cli
-    .call("workspace", "unmount", "host:" + layer.id, "--discard", "--force")
-    .catch(() => undefined);
-  if ((await probeMount(path)) === "broken") {
-    await lazyUnmount(path).catch(() => undefined);
-    await cli
-      .call("workspace", "unmount", "host:" + layer.id, "--discard", "--force")
-      .catch(() => undefined);
-  }
-  if ((await probeMount(path)) === "broken") {
-    throw new Error(
-      "The LayerFS workspace mount is unresponsive (I/O error) and could not be detached",
-    );
+  const checkpoint = await saveBrokenMount(cli, path, layer);
+  try {
+    const reply = await cli.call("workspace", "unmount", "host:" + layer.id);
+    if (reply.ok !== true || (await probeMount(path)) !== "unmounted")
+      throw new Error("LayerFS did not confirm a clean unmount");
+  } catch (error) {
+    throw new LayerRecoveryError(layer, error, checkpoint);
   }
 }
 
@@ -369,12 +389,27 @@ async function owned(path: string, layer: RecordOfLayer): Promise<void> {
       throw new Error("The workspace does not match its mount record");
   } catch (error) {
     if (isBrokenMountError(error)) {
-      throw new Error(
-        "The LayerFS workspace mount is unresponsive (I/O error)",
-      );
+      throw new LayerRecoveryError(layer, error);
     }
     throw error;
   }
+}
+
+async function probeWorkspace(
+  path: string,
+  layer: RecordOfLayer,
+): Promise<MountState> {
+  let mountState = await probeMount(path);
+  if (mountState === "mounted" && layer.ready) {
+    // Directory entries can still be cached when .git already returns EIO.
+    try {
+      await owned(path, layer);
+    } catch (error) {
+      if (!(error instanceof LayerRecoveryError)) throw error;
+      mountState = "broken";
+    }
+  }
+  return mountState;
 }
 
 async function save(
@@ -383,6 +418,13 @@ async function save(
   layer: RecordOfLayer,
 ): Promise<void> {
   await owned(path, layer);
+  await commitWorkspace(cli, layer);
+}
+
+async function commitWorkspace(
+  cli: LayerCli,
+  layer: RecordOfLayer,
+): Promise<string> {
   const saved = await cli.call(
     "workspace",
     "commit",
@@ -390,15 +432,24 @@ async function save(
     "-m",
     "Save task workspace",
   );
-  if (typeof saved.commit !== "string")
+  if (typeof saved.commit !== "string" || saved.commit === "")
     throw new Error("LayerFS did not confirm the checkpoint");
+  return saved.commit;
 }
 
 export async function checkpointWorkspace(
   path: string,
   root: string,
 ): Promise<boolean> {
-  if (dirname(resolve(path)) !== resolve(root)) return false;
+  const parent = dirname(resolve(path));
+  const resolvedRoot = resolve(root);
+  if (
+    parent !== resolvedRoot &&
+    parent !== (await realpath(resolvedRoot).catch(() => undefined))
+  )
+    return false;
+  // Use the configured root for the serialization key and the CLI's LAYERFS_ROOT.
+  path = join(resolvedRoot, basename(resolve(path)));
   return serializeLayer(fileOf(path), async () => {
     const layer = await read(path);
     if (!layer) {
@@ -406,7 +457,20 @@ export async function checkpointWorkspace(
       return false;
     }
     if (!layer.ready) throw new Error("The task workspace is not ready");
-    await save(await cliFor(path), path, layer);
+    // Checkpoints also run while a worker is active. Never detach under it.
+    const state = await probeWorkspace(path, layer);
+    if (state === "unmounted")
+      throw new Error("The LayerFS workspace is not mounted");
+    const cli = await cliFor(path);
+    if (state === "broken") {
+      const checkpoint = await saveBrokenMount(cli, path, layer);
+      throw new LayerRecoveryError(
+        layer,
+        "Reopen the task to restore access.",
+        checkpoint,
+      );
+    }
+    await commitWorkspace(cli, layer);
     return true;
   });
 }
@@ -504,11 +568,7 @@ export async function layerPaths(
         await owned(path, layer);
         paths.push(path);
       } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes("unresponsive (I/O error)")
-        )
-          continue;
+        if (error instanceof LayerRecoveryError) continue;
         throw error;
       }
     }
@@ -986,28 +1046,39 @@ async function openLayer(
   cli: LayerCli,
   path: string,
   layer: RecordOfLayer,
-): Promise<void> {
-  const mountState = await probeMount(path);
+): Promise<boolean> {
+  const mountState = await probeWorkspace(path, layer);
   if (mountState === "mounted") {
     // A directory left by a failed mount must not be mistaken for a live workspace.
     await cli.call("workspace", "status", "host:" + layer.id);
+    if (layer.ready) return false;
   } else {
     if (mountState === "broken") {
       await detachBrokenMount(cli, path, layer);
     }
     await mkdir(path, { recursive: true, mode: 0o700 });
     const actual = await realpath(path);
-    const mountedAt = await cli.call(
-      "workspace",
-      "mount",
-      layer.project,
-      layer.id,
-      "--host",
-      "--path",
-      actual,
-      "--name",
-      layer.id,
-    );
+    const mount = () =>
+      cli.call(
+        "workspace",
+        "mount",
+        layer.project,
+        layer.id,
+        "--host",
+        "--path",
+        actual,
+        "--name",
+        layer.id,
+      );
+    const mountedAt = await mount().catch(async (error: unknown) => {
+      if (parseLayerCliError(error)?.error !== "Exists") throw error;
+      if (mountState === "broken" || (await probeMount(path)) !== "unmounted")
+        throw new LayerRecoveryError(layer, error);
+      // Older Yuki versions could lazy-detach the kernel mount while LayerFS
+      // retained the workspace. Recover that registration at most once.
+      await detachBrokenMount(cli, path, layer);
+      return mount();
+    });
     if (mountedAt.workspace !== "host:" + layer.id || mountedAt.path !== actual)
       throw new Error("LayerFS mounted an unexpected workspace");
   }
@@ -1086,6 +1157,7 @@ async function openLayer(
     await rename(temp, fileOf(path));
   }
   await owned(path, layer);
+  return true;
 }
 
 export async function prepareLayer(
@@ -1100,8 +1172,6 @@ export async function prepareLayer(
 ): Promise<Worktree | undefined> {
   return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
-    const created =
-      !layer || !layer.ready || (await probeMount(path)) !== "mounted";
     if (!layer) {
       if (!branch) {
         await checkOrphan(path);
@@ -1171,7 +1241,7 @@ export async function prepareLayer(
       layer.directory !== input.projectId
     )
       throw new Error("The task directory belongs to a different project");
-    await openLayer(runner, await cliFor(path), path, layer);
+    const created = await openLayer(runner, await cliFor(path), path, layer);
     const on = await git(runner, path, "branch", "--show-current");
     return {
       path,
@@ -1563,7 +1633,7 @@ export async function takeLayer(
     if ((await probeMount(path)) === "broken") {
       if (!input.discardChanges) {
         throw new Error(
-          "The LayerFS workspace mount is unresponsive (I/O error); reopen or discard to recover from the last saved checkpoint",
+          "The LayerFS workspace mount is unresponsive (I/O error). Reopen the task to attempt recovery.",
         );
       }
       await detachBrokenMount(cli, path, layer);

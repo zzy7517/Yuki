@@ -70,7 +70,7 @@ function GroupSection(props: {
       <View
         testID={`leader-tasks-box-${props.id}`}
         style={{
-          backgroundColor: c().canvas,
+          backgroundColor: c().surface,
           borderWidth: border.hair,
           borderColor: props.emphasized ? c().strong : c().border,
           borderRadius: radius.md,
@@ -290,7 +290,7 @@ export function LeaderTasks(props: {
                 testID="leader-tasks-box-history"
                 style={{
                   marginTop: space[4],
-                  backgroundColor: c().canvas,
+                  backgroundColor: c().surface,
                   borderWidth: border.hair,
                   borderColor: c().border,
                   borderRadius: radius.md,
@@ -312,8 +312,7 @@ export function LeaderTasks(props: {
   }) {
     const isQuiet = () => propsRows.group === "queued";
     const isHistory = () => propsRows.group === "history";
-    const titleTone = () =>
-      isHistory() ? "muted" : isQuiet() ? "mutedInk" : "ink";
+    const titleTone = () => (isHistory() || isQuiet() ? "muted" : "mutedInk");
     const titleWeight = () =>
       isHistory() || isQuiet() ? weight.regular : weight.medium;
 

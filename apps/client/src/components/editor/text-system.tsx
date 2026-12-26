@@ -133,11 +133,17 @@ function styles(
   ].join("|");
   let look = byTheme.get(key);
   if (!look) {
+    const parts = viewLook(plugins, theme);
+    const reading = variant === "body";
     look = {
-      ...viewLook(plugins, theme),
-      // A column of blocks with nothing between them, as the editor's.
-      root: { ...baseText(theme, variant), gap: 0 },
+      ...parts,
+      // Block gaps leave soft line breaks and the first and last lines untouched.
+      root: {
+        ...baseText(theme, variant),
+        gap: reading ? theme.tokens.space[12] : 0,
+      },
       paragraph: { marginTop: 0, marginBottom: 0 },
+      list: { ...parts.list, gap: reading ? theme.tokens.space[2] : 0 },
     };
     byTheme.set(key, look);
   }

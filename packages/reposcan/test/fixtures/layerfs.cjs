@@ -152,6 +152,8 @@ switch (family + "." + op) {
       items: mounted.map((item) => ({
         workspace: item.workspace,
         branch: item.branch,
+        project: item.project,
+        path: item.path,
         caller: process.env.LAYERFS_CALLER,
       })),
     });
@@ -222,6 +224,11 @@ switch (family + "." + op) {
     load();
     answer({ changes: [] });
   case "workspace.commit":
+    if (
+      fs.existsSync(at("retained")) &&
+      !fs.existsSync(join(load().path, ".git"))
+    )
+      refuse("Failed", "teardown custody retained at Requests; do not resend");
     if (fs.existsSync(at("fail-save"))) refuse("Busy");
     save(load());
     answer({ commit });
@@ -233,10 +240,8 @@ switch (family + "." + op) {
       at("unmounts.log"),
       `${JSON.stringify({ name, force, discard })}\n`,
     );
-    if (force && fs.existsSync(at("fail-force-unmount"))) {
-      fs.unlinkSync(at("fail-force-unmount"));
-      refuse("Busy");
-    }
+    if (fs.existsSync(at("retained")))
+      refuse("Failed", "teardown custody retained at Requests; do not resend");
     if (!force && fs.existsSync(at("busy"))) refuse("Busy");
     if (!discard && fs.existsSync(at("dirty-on-unmount"))) refuse("Dirty");
     if (fs.existsSync(path)) {

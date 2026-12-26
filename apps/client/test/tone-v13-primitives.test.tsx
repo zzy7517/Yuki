@@ -4,8 +4,8 @@ const fixture = "./fixtures/tone-v13-primitives.tsx";
 
 test("Banner uses calm neutral surface without pastel fill and runs its action", async () => {
   const app = await open(fixture, { width: 800, height: 640 });
-  // Pure Neutral light surface (#fafafa), never warningFill pastel box.
-  expect(app.viewStyle("id:tone-banner")?.backgroundColor).toBe("#fafafaff");
+  // Default light surface, never warningFill pastel box.
+  expect(app.viewStyle("id:tone-banner")?.backgroundColor).toBe("#f6f5f2ff");
   expect(app.viewStyle("id:tone-danger-banner")?.borderColors?.[2]).toBe(
     "#ce2d32ff",
   );
