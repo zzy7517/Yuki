@@ -956,8 +956,7 @@ export class Tasks {
           .ofTask(item.taskId)
           .filter((run) => run.role === "executor");
         const index = executorRuns.findIndex((run) => run.id === item.runId);
-        if (index === -1)
-          return executorRuns.some((run) => run.startedAt !== null);
+        if (index === -1) return true;
         return executorRuns
           .slice(index + 1)
           .some((run) => run.startedAt !== null);

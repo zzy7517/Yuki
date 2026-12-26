@@ -553,6 +553,39 @@ describe("LeaderReportBatcher", () => {
     }
   });
 
+  it("reschedules cleanly if a new item arrives after a busy Leader became idle before notifySettled", () => {
+    let busy = true;
+    const delivered: string[][] = [];
+    const batcher = new LeaderReportBatcher({
+      isBusy: () => busy,
+      isStale: () => false,
+      deliver: (_target, _payload, items) => {
+        delivered.push(items.map((item) => item.taskId));
+        return { id: `m-${delivered.length}`, createdAt: Date.now() };
+      },
+    });
+
+    try {
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({ taskId: "t1", taskNumber: 1, runId: "r1" }),
+      );
+      vi.advanceTimersByTime(2_000);
+      expect(delivered).toHaveLength(0);
+
+      // Leader becomes idle without notifySettled having fired yet; next enqueue recovers cleanly.
+      busy = false;
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({ taskId: "t2", taskNumber: 2, runId: "r2" }),
+      );
+      vi.advanceTimersByTime(2_000);
+      expect(delivered).toEqual([["t1", "t2"]]);
+    } finally {
+      batcher.close();
+    }
+  });
+
   it("clears all pending timers on close() and unrefs timers so shutdown never leaks", () => {
     const deliver = vi.fn();
     const unrefSpy = vi.fn();

@@ -81,11 +81,10 @@ interface Batch {
   deliveries: number[];
   timer: ReturnType<typeof setTimeout> | undefined;
   delivering: boolean;
-  heldForBusy: boolean;
 }
 
 const normalizeText = (text: string): string =>
-  text.trim().replace(/\s+/g, " ");
+  text.trim().replaceAll(/\s+/gu, " ");
 
 /** Format one or more pending Worker updates into the payload passed to `Engine.deliver`. */
 export function formatBatchedLeaderPayload(
@@ -100,16 +99,18 @@ export function formatBatchedLeaderPayload(
   }
   const allReports = items.every((item) => item.event === "worker_report");
   const allQuestions = items.every((item) => item.event === "worker_question");
-  const event = allReports
-    ? "worker_report"
-    : allQuestions
-      ? "worker_question"
-      : "worker_batch";
-  const header = allReports
-    ? `[Batched Worker reports (${items.length}) — not a user instruction]`
-    : allQuestions
-      ? `[Batched Worker questions (${items.length}) — not a user instruction]`
-      : `[Batched Worker updates (${items.length}) — not a user instruction]`;
+  let event: "worker_report" | "worker_question" | "worker_batch";
+  let header: string;
+  if (allReports) {
+    event = "worker_report";
+    header = `[Batched Worker reports (${items.length}) — not a user instruction]`;
+  } else if (allQuestions) {
+    event = "worker_question";
+    header = `[Batched Worker questions (${items.length}) — not a user instruction]`;
+  } else {
+    event = "worker_batch";
+    header = `[Batched Worker updates (${items.length}) — not a user instruction]`;
+  }
   return {
     text: `${header}\n\n${items.map((item) => item.text).join("\n\n---\n\n")}`,
     data: {
@@ -170,12 +171,10 @@ export class LeaderReportBatcher {
   enqueue(target: LeaderDeliveryTarget, item: LeaderReportInput): void {
     if (this.#closed) return;
     const batch = this.#getOrCreateBatch(target);
+    const waitingForIdle = this.#isWaitingForIdle(batch);
     batch.target = target;
     this.#appendEntry(batch, item);
-    if (batch.heldForBusy) {
-      if (this.#isBusySafe(batch.target)) return;
-      batch.heldForBusy = false;
-    }
+    if (waitingForIdle && this.#isBusySafe(batch.target)) return;
     this.#schedule(target.conversationId, batch);
   }
 
@@ -186,14 +185,7 @@ export class LeaderReportBatcher {
   notifySettled(conversationId: string): void {
     if (this.#closed) return;
     const batch = this.#batches.get(conversationId);
-    if (
-      batch === undefined ||
-      batch.delivering ||
-      batch.pending.length === 0 ||
-      batch.timer !== undefined ||
-      !batch.heldForBusy
-    )
-      return;
+    if (batch === undefined || !this.#isWaitingForIdle(batch)) return;
     this.#flush(conversationId, batch);
   }
 
@@ -231,10 +223,16 @@ export class LeaderReportBatcher {
       deliveries: initialDeliveries ? [...initialDeliveries] : [],
       timer: undefined,
       delivering: false,
-      heldForBusy: false,
     };
     this.#batches.set(target.conversationId, created);
     return created;
+  }
+
+  /** True iff this batch's timer already fired while the target Leader was busy. */
+  #isWaitingForIdle(batch: Batch): boolean {
+    return (
+      batch.pending.length > 0 && batch.timer === undefined && !batch.delivering
+    );
   }
 
   #appendEntry(batch: Batch, item: LeaderReportInput): void {
@@ -294,7 +292,6 @@ export class LeaderReportBatcher {
       (entry) => !this.#isStaleSafe(entry.item),
     );
     if (batch.pending.length === 0) {
-      batch.heldForBusy = false;
       this.#pruneBatchIfEmpty(conversationId, batch);
       return;
     }
@@ -304,7 +301,6 @@ export class LeaderReportBatcher {
       : batch.target;
     if (resolved === null) {
       batch.pending = [];
-      batch.heldForBusy = false;
       this.#pruneBatchIfEmpty(conversationId, batch);
       return;
     }
@@ -314,11 +310,8 @@ export class LeaderReportBatcher {
     }
     batch.target = resolved;
 
-    if (this.#isBusySafe(resolved)) {
-      batch.heldForBusy = true;
-      return;
-    }
-    batch.heldForBusy = false;
+    // A busy Leader is never interrupted: leave items pending with no timer until `notifySettled`.
+    if (this.#isBusySafe(resolved)) return;
 
     const now = this.#now();
     this.#pruneDeliveries(batch, now);
@@ -362,17 +355,16 @@ export class LeaderReportBatcher {
     toTarget: LeaderDeliveryTarget,
   ): void {
     const moved = fromBatch.pending;
+    const inheritedDeliveries = fromBatch.deliveries;
     fromBatch.pending = [];
-    fromBatch.heldForBusy = false;
-    const toBatch = this.#getOrCreateBatch(toTarget, fromBatch.deliveries);
+    fromBatch.deliveries = [];
+    const toBatch = this.#getOrCreateBatch(toTarget, inheritedDeliveries);
+    const waitingForIdle = this.#isWaitingForIdle(toBatch);
     toBatch.target = toTarget;
     for (const entry of moved) this.#appendEntry(toBatch, entry.item);
     this.#pruneBatchIfEmpty(fromConversationId, fromBatch);
     if (toBatch.pending.length === 0) return;
-    if (toBatch.heldForBusy) {
-      if (this.#isBusySafe(toBatch.target)) return;
-      toBatch.heldForBusy = false;
-    }
+    if (waitingForIdle && this.#isBusySafe(toBatch.target)) return;
     this.#schedule(toTarget.conversationId, toBatch);
   }
 
@@ -423,8 +415,7 @@ export class LeaderReportBatcher {
     if (
       batch.pending.length === 0 &&
       batch.timer === undefined &&
-      !batch.delivering &&
-      !batch.heldForBusy
+      !batch.delivering
     ) {
       this.#pruneDeliveries(batch, this.#now());
       if (batch.deliveries.length === 0) this.#batches.delete(conversationId);
