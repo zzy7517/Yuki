@@ -32,6 +32,8 @@ import type {
   TaskActor,
   TaskArchivedFilter,
   TaskArgs,
+  TaskDispatchTier,
+  TaskDispatchTiersByHost,
   TaskDispatchTiersConfig,
   TaskDraftEdits,
   TaskFields,
@@ -50,8 +52,11 @@ import type {
 } from "@yuki/client-contracts";
 import {
   configuredTiers,
+  defaultBugReviewerForMachine,
+  dispatchTiersForMachine,
   isExecutingRunStatus,
   TASK_ARCHIVED_FILTERS,
+  TASK_DISPATCH_TIERS,
   TASK_OUTPUT_EVENT,
   taskMessageMeta,
 } from "@yuki/client-contracts";
@@ -121,8 +126,9 @@ import {
 import {
   boardSettings,
   createTasksDirectly,
-  defaultBugReviewer,
+  dispatchPrompt,
   dispatchTiers,
+  dispatchTiersByHost,
   saveBoardSettings,
   TaskArchiver,
 } from "./archiver";
@@ -595,6 +601,8 @@ export class Tasks {
   readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
   #dispatchTiers: TaskDispatchTiersConfig;
+  #dispatchTiersByHost: TaskDispatchTiersByHost;
+  #dispatchPrompt: string;
   readonly #refreshTools = new Set<() => void>();
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
@@ -630,6 +638,33 @@ export class Tasks {
   readonly #leaderReports: LeaderReportBatcher;
   readonly #offLeaderSettled: () => void;
 
+  #dispatchTiersFor(machineId?: string): TaskDispatchTiersConfig {
+    return dispatchTiersForMachine(
+      {
+        dispatchTiers: this.#dispatchTiers,
+        dispatchTiersByHost: this.#dispatchTiersByHost,
+      },
+      machineId,
+    );
+  }
+
+  #advertisedTiers(): TaskDispatchTier[] {
+    const machines = new Set<string>([this.#deps.primary.id]);
+    for (const host of this.#deps.ssh?.list() ?? []) {
+      machines.add(host.machineId);
+    }
+    for (const machineId of Object.keys(this.#dispatchTiersByHost)) {
+      machines.add(machineId);
+    }
+    const union = new Set<TaskDispatchTier>();
+    for (const machineId of machines) {
+      for (const tier of configuredTiers(this.#dispatchTiersFor(machineId))) {
+        union.add(tier);
+      }
+    }
+    return TASK_DISPATCH_TIERS.filter((tier) => union.has(tier));
+  }
+
   #workerRuntime() {
     return workerRuntime(
       this.#deps.bindings,
@@ -637,7 +672,7 @@ export class Tasks {
       this.#deps.projects,
       this.#deps.primary.id,
       {
-        read: () => this.#dispatchTiers,
+        read: (machineId) => this.#dispatchTiersFor(machineId),
         hostRuntimes: this.#deps.hostRuntimes,
       },
     );
@@ -646,6 +681,8 @@ export class Tasks {
   constructor(deps: TasksDeps) {
     this.#deps = deps;
     this.#dispatchTiers = dispatchTiers(deps.settings);
+    this.#dispatchTiersByHost = dispatchTiersByHost(deps.settings);
+    this.#dispatchPrompt = dispatchPrompt(deps.settings);
     this.#attachments = deps.attachments;
     this.#dedup = new MutationDedup(deps.store, {
       ...(deps.now === undefined ? {} : { now: deps.now }),
@@ -673,8 +710,21 @@ export class Tasks {
       deps.bindings,
       deps.agents,
       deps.primary.id,
-      { read: () => this.#dispatchTiers, hostRuntimes: deps.hostRuntimes },
-      () => defaultBugReviewer(deps.settings),
+      {
+        read: (machineId) => this.#dispatchTiersFor(machineId),
+        hostRuntimes: deps.hostRuntimes,
+      },
+      (machineId) =>
+        defaultBugReviewerForMachine(
+          boardSettings(deps.settings),
+          machineId,
+          (agentId) => {
+            const agent = deps.agents.get(agentId);
+            return agent && !agent.systemRole
+              ? (agent.machineId ?? deps.primary.id)
+              : undefined;
+          },
+        ),
     );
     this.board = new TaskBoard({
       reviews: this.#reviews,
@@ -763,7 +813,7 @@ export class Tasks {
         };
         if (
           !task ||
-          !this.#dispatchTiers.simple?.length ||
+          !this.#dispatchTiersFor(where.machineId).simple?.length ||
           !deps.sessions.oneshot
         )
           return context;
@@ -1964,11 +2014,15 @@ export class Tasks {
             isActive: isGlobalLeader,
           })
         : undefined;
-    const initial = this.#dispatchTiers;
-    const tiers = configuredTiers(initial);
-    const allTools = (enabled: typeof tiers): readonly HostTool[] => {
+    const tiers = this.#advertisedTiers();
+    const initialKey = tiers.join(",");
+    const initialPrompt = this.#dispatchPrompt;
+    const allTools = (
+      enabled: readonly TaskDispatchTier[],
+      prompt: string,
+    ): readonly HostTool[] => {
       const combined: HostTool[] = [
-        ...dispatchToolsFor(tools, enabled),
+        ...dispatchToolsFor(tools, enabled, prompt),
         ...pluginTools,
       ];
       return roundBudget === undefined
@@ -1983,14 +2037,16 @@ export class Tasks {
         : [DISPATCH_INSTRUCTIONS]),
       ...(tiers.length > 0 && builtInNames.has("draft_task")
         ? [
-            "When the current tool schema offers tier, choose by task difficulty for automatic Worker selection.",
+            initialPrompt
+              ? `When the current tool schema offers tier, choose by task difficulty for automatic Worker selection. Tier guidance: ${initialPrompt}`
+              : "When the current tool schema offers tier, choose by task difficulty for automatic Worker selection.",
           ]
         : []),
       ...(extra?.instructions ? [extra.instructions] : []),
     ];
     return serveMcpTools({
       name: TOOLS_SERVER,
-      tools: allTools(tiers),
+      tools: allTools(tiers, initialPrompt),
       ...(instructionsParts.length === 0
         ? {}
         : { instructions: instructionsParts.join("\n\n") }),
@@ -1999,10 +2055,15 @@ export class Tasks {
         return served;
       }
       const refresh = (): void => {
-        served.setTools(allTools(configuredTiers(this.#dispatchTiers)));
+        served.setTools(
+          allTools(this.#advertisedTiers(), this.#dispatchPrompt),
+        );
       };
       // Settings may have changed while the HTTP server was opening.
-      if (initial !== this.#dispatchTiers) {
+      if (
+        initialKey !== this.#advertisedTiers().join(",") ||
+        initialPrompt !== this.#dispatchPrompt
+      ) {
         refresh();
       }
       this.#refreshTools.add(refresh);
@@ -3349,25 +3410,38 @@ export class Tasks {
       ),
 
       op(wire, "tasks", "setSettings", (args): TaskResults["setSettings"] => {
+        const before = this.#advertisedTiers();
+        const beforePrompt = this.#dispatchPrompt;
         const settings = saveBoardSettings(
           this.#deps.settings,
           this.#deps.agents,
           {
             defaultBugReviewer: args.raw("defaultBugReviewer"),
+            defaultBugReviewerByHost: args.raw("defaultBugReviewerByHost"),
             archiveAfterDays: args.raw("archiveAfterDays"),
             reactToResults: args.raw("reactToResults"),
             autoAnswerAsks: args.raw("autoAnswerAsks"),
             createTasksDirectly: args.raw("createTasksDirectly"),
             draftTimeout: args.raw("draftTimeout"),
             dispatchTiers: args.raw("dispatchTiers"),
+            dispatchTiersByHost: args.raw("dispatchTiersByHost"),
+            dispatchPrompt: args.raw("dispatchPrompt"),
           },
+          this.#deps.primary.id,
         );
-        if (args.raw("dispatchTiers") !== undefined && settings.dispatchTiers) {
-          const before = configuredTiers(this.#dispatchTiers);
-          this.#dispatchTiers = settings.dispatchTiers;
-          // Candidate details never appear in the schema.
+        if (
+          args.raw("dispatchTiers") !== undefined ||
+          args.raw("dispatchTiersByHost") !== undefined ||
+          args.raw("dispatchPrompt") !== undefined
+        ) {
+          this.#dispatchTiers = settings.dispatchTiers ?? {};
+          this.#dispatchTiersByHost = settings.dispatchTiersByHost ?? {};
+          this.#dispatchPrompt = settings.dispatchPrompt ?? "";
+          const after = this.#advertisedTiers();
+          // Candidate details never appear in the schema; tier visibility and custom guidance do.
           if (
-            before.join(",") !== configuredTiers(this.#dispatchTiers).join(",")
+            before.join(",") !== after.join(",") ||
+            (after.length > 0 && beforePrompt !== this.#dispatchPrompt)
           ) {
             for (const refresh of this.#refreshTools) {
               refresh();

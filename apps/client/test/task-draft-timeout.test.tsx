@@ -91,10 +91,10 @@ test("is in Chinese too", async () => {
   expect(app.texts()).toContain("直接创建任务");
 });
 
-test("dispatch options round trip through task settings and can be edited and cleared", async () => {
+test("dispatch options support named agents and installed runtimes per host via reused pickers", async () => {
   const app = await open(fixture, {
     width: 1024,
-    height: 1450,
+    height: 1550,
     locale: "en-US",
     platform: "web",
   });
@@ -102,38 +102,67 @@ test("dispatch options round trip through task settings and can be edited and cl
   for (const tier of ["Simple", "Normal", "Complex", "Ultra"]) {
     expect(app.texts()).toContain(tier);
   }
+  // Local host (MacBook) is selected by default via the reused SettingsHostPicker.
+  expect(app.shows("id:task-host-scope")).toBe(true);
+  expect(app.texts().join(" ")).toContain("MacBook");
+
+  // 1. Add a named agent on MacBook: only MacBook's Ada is shown, not Dev Linux's Bob.
   await app.press("label:Add option to simple");
+  await app.waitFor("label:Search agents and runtimes");
+  expect(app.texts()).toContain("Ada");
+  expect(app.texts()).not.toContain("Bob");
+  await app.press("label:Ada");
+  await app.waitFor("text:Ada");
+  expect(app.texts().join(" ")).toContain(
+    'tasks.setSettings {"dispatchTiersByHost":{"m-local":{"simple":[{"agentId":"a-ada"}]}}}',
+  );
+
+  // 2. Add a bare runtime candidate on MacBook via the reused AgentEditor runtime mode.
+  await app.press("label:Add option to simple");
+  await app.waitFor("label:Choose runtime and model");
+  await app.press("label:Choose runtime and model");
+  await app.waitFor("label:Runtime");
   await app.press("label:Runtime");
   await app.press("label:Codex");
-  await app.type("label:Model", "tiny");
+  await app.press("label:Model");
+  await app.press("label:tiny");
   await app.press("label:Thinking level");
   await app.press("label:low");
-  await app.press("label:Save option");
+  await app.press("label:Apply");
   await app.waitFor("text:Codex · tiny · low");
   expect(app.texts().join(" ")).toContain(
-    'tasks.setSettings {"dispatchTiers":{"simple":[{"runtime":"codex","model":"tiny","thinkingLevel":"low"}]}}',
+    'tasks.setSettings {"dispatchTiersByHost":{"m-local":{"simple":[{"agentId":"a-ada"},{"runtime":"codex","model":"codex:tiny","thinkingLevel":"low"}]}}}',
   );
-  await app.press("label:Edit option");
-  await app.clear("label:Model");
-  await app.type("label:Model", "large");
-  await app.press("label:Save option");
-  await app.waitFor("text:Codex · large · low");
-  await app.press("label:Add option to simple");
-  await app.press("label:Save option");
-  await app.waitFor("text:Claude Code · Runtime default · Model default");
-  expect(app.texts()).toContain("Codex · large · low");
-  await app.press("label:Remove option >> nth=0");
-  await app.waitUntil(() => !app.texts().includes("Codex · large · low"));
-  await app.press("label:Remove option");
-  expect(app.texts().join(" ")).toContain(
-    'tasks.setSettings {"dispatchTiers":{"simple":[]}}',
-  );
+
+  // 3. Switch host to Dev Linux: MacBook's options do not bleed, and only Dev Linux's Bob is offered.
+  await app.press("label:Edit host");
+  await app.press("label:Dev Linux");
+  await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
   expect(
     app.texts().filter((text) => text === "Hidden until you add an option"),
   ).toHaveLength(4);
+  await app.press("label:Add option to complex");
+  await app.waitFor("label:Search agents and runtimes");
+  expect(app.texts()).toContain("Bob");
+  expect(app.texts()).not.toContain("Ada");
+  await app.press("label:Bob");
+  await app.waitFor("text:Bob");
+  expect(app.texts().join(" ")).toContain(
+    'tasks.setSettings {"dispatchTiersByHost":{"m-dev":{"complex":[{"agentId":"a-bob"}]}}}',
+  );
+
+  // 4. Switch back to MacBook: both MacBook candidates are intact and removable.
+  await app.press("label:Edit host");
+  await app.press("label:MacBook");
+  await app.waitFor("text:Codex · tiny · low");
+  expect(app.texts()).toContain("Ada");
+  await app.press("label:Remove option >> nth=0");
+  await app.waitUntil(() => !app.texts().includes("Ada"));
+  await app.press("label:Remove option");
+  await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
 });
 
-test("the reviewer preference only chooses a reviewer and can be reset", async () => {
+test("the reviewer preference is unified under the selected host and isolated across hosts", async () => {
   const app = await open(fixture, {
     width: 1024,
     height: 1550,
@@ -142,27 +171,90 @@ test("the reviewer preference only chooses a reviewer and can be reset", async (
   });
   await app.waitFor("label:Default reviewer");
   expect(app.texts()).toContain("Automatic");
+
+  // Add a complex tier candidate on MacBook and set MacBook's default reviewer to Complex.
   await app.press("label:Add option to complex");
-  await app.press("label:Save option");
-  await app.waitFor("text:Claude Code · Runtime default · Model default");
+  await app.waitFor("label:Ada");
+  await app.press("label:Ada");
+  await app.waitFor("text:Ada");
   await app.press("label:Default reviewer");
   await app.press("label:Complex");
   await app.waitUntil(() =>
     app
       .texts()
       .join(" ")
-      .includes('tasks.setSettings {"defaultBugReviewer":{"tier":"complex"}}'),
+      .includes(
+        'tasks.setSettings {"defaultBugReviewerByHost":{"m-local":{"tier":"complex"}}}',
+      ),
   );
+
+  // Switch to Dev Linux: its default reviewer is still Automatic and only Dev Linux's agents appear.
+  await app.press("label:Edit host");
+  await app.press("label:Dev Linux");
+  await app.waitFor("label:Default reviewer");
+  await app.press("label:Default reviewer");
+  await app.press("label:Choose an agent or runtime");
+  await app.waitFor("label:Search agents and runtimes");
+  expect(app.texts()).toContain("Choose reviewer");
+  expect(app.texts()).toContain("Bob");
+  expect(app.texts()).not.toContain("Ada");
+  await app.press("label:Bob");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join(" ")
+      .includes(
+        'tasks.setSettings {"defaultBugReviewerByHost":{"m-dev":{"agentId":"a-bob"}}}',
+      ),
+  );
+
+  // Switch back to MacBook and reset MacBook's default reviewer to Automatic without affecting Dev Linux.
+  await app.press("label:Edit host");
+  await app.press("label:MacBook");
+  await app.waitFor("label:Default reviewer");
   await app.press("label:Default reviewer");
   await app.press("label:Automatic");
   await app.waitUntil(() =>
     app
       .texts()
       .join(" ")
-      .includes('tasks.setSettings {"defaultBugReviewer":null}'),
+      .includes(
+        'tasks.setSettings {"defaultBugReviewerByHost":{"m-local":null}}',
+      ),
   );
-  await app.press("label:Default reviewer");
-  await app.press("label:Choose an agent or runtime");
-  await app.waitFor("label:Search agents and runtimes");
-  expect(app.texts()).toContain("Choose reviewer");
+});
+
+test("custom tier selection prompt saves globally, survives host switches, and resets when cleared", async () => {
+  const app = await open(fixture, {
+    width: 1024,
+    height: 1650,
+    locale: "en-US",
+    platform: "web",
+  });
+  await app.waitFor("label:Tier selection prompt");
+  await app.type(
+    "label:Tier selection prompt",
+    "Use simple for tests, ultra for concurrency.",
+  );
+  // Switching hosts preserves the unsaved prompt draft.
+  await app.press("label:Edit host");
+  await app.press("label:Dev Linux");
+  await app.waitFor("label:Tier selection prompt");
+  expect(app.value("label:Tier selection prompt")).toBe(
+    "Use simple for tests, ultra for concurrency.",
+  );
+  await app.press("label:Save");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join(" ")
+      .includes(
+        'tasks.setSettings {"dispatchPrompt":"Use simple for tests, ultra for concurrency."}',
+      ),
+  );
+  await app.clear("label:Tier selection prompt");
+  await app.press("label:Save");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes('tasks.setSettings {"dispatchPrompt":""}'),
+  );
 });

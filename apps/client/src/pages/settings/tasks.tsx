@@ -1,12 +1,14 @@
 import type {
+  MachineView,
   TaskBoardSettings,
   TaskDraftTimeout,
 } from "@yuki/client-contracts";
 import {
+  defaultBugReviewerForMachine,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
 } from "@yuki/client-contracts";
-import { signal, View, type JSX } from "nsh";
+import { computed, signal, View, type JSX } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -18,7 +20,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { space } from "../../components/tokens";
+import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
@@ -31,20 +33,65 @@ import {
 } from "../../ui";
 import { ReviewerMenu } from "../tasks/reviewer-menu";
 import { DispatchTiers } from "./dispatch-tiers";
+import { SettingsHostPicker } from "./host-picker";
+import { holdHostWhile } from "./host-switch";
 import { SettingsPageContainer } from "./layout";
+import type { useSettingsOverview } from "./overview";
 import { emptyStyle } from "./section";
 
 /** The draft timeout's minutes field. */
 const minutesWidth = 72;
 
 export function TaskSettings(
-  props: { phone?: boolean; header?: JSX.Element } = {},
+  props: {
+    scope?: ReturnType<typeof useSettingsOverview>["scope"];
+    phone?: boolean;
+    header?: JSX.Element;
+  } = {},
 ) {
   const host = useHost();
   const layout = Screen();
   const saving = signal(false);
-  const reviewer = () =>
-    host.section<TaskBoardSettings>("tasks", "settings")?.defaultBugReviewer;
+  const promptDraft = signal<string | undefined>(undefined);
+  holdHostWhile(saving);
+  const settings = () => host.section<TaskBoardSettings>("tasks", "settings");
+  const machines = () =>
+    props.scope?.choices() ??
+    host
+      .list<MachineView>("machines")
+      .filter((machine) => machine.status !== "pending");
+  const selectedMachine = computed(
+    () =>
+      props.scope?.target() ??
+      machines().find((machine) => machine.kind === "primary") ??
+      machines()[0],
+  );
+  const taskHostScope = props.scope
+    ? { ...props.scope, target: selectedMachine }
+    : undefined;
+  const perHost = () =>
+    settings()?.dispatchTiersByHost !== undefined ||
+    settings()?.defaultBugReviewerByHost !== undefined;
+  const activeMachineId = () =>
+    perHost() ? (selectedMachine()?.id ?? host.primaryId()) : undefined;
+  const hasDispatch = () =>
+    settings()?.dispatchTiers !== undefined ||
+    settings()?.dispatchTiersByHost !== undefined;
+  const hasReviewerSetting = () =>
+    settings()?.defaultBugReviewer !== undefined ||
+    settings()?.defaultBugReviewerByHost !== undefined;
+  const reviewer = () => {
+    const current = settings();
+    if (!current || !hasReviewerSetting()) return undefined;
+    return defaultBugReviewerForMachine(
+      current,
+      activeMachineId(),
+      (agentId) => {
+        const agent = host.agent(agentId);
+        return agent ? (agent.machineId ?? host.primaryId()) : undefined;
+      },
+    );
+  };
   const reviewerAgent = () => {
     const choice = reviewer();
     return choice && "agentId" in choice ? choice.agentId : undefined;
@@ -53,9 +100,7 @@ export function TaskSettings(
     const choice = reviewer();
     return choice && "tier" in choice ? choice.tier : undefined;
   };
-  const reacting = () =>
-    host.section<TaskBoardSettings>("tasks", "settings")?.reactToResults ===
-    true;
+  const reacting = () => settings()?.reactToResults === true;
   async function setReacting(value: boolean) {
     if (saving()) return;
     saving.set(true);
@@ -66,9 +111,7 @@ export function TaskSettings(
   }
   // Whether an agent's proposal becomes a task at once: the user's standing yes to what a draft
   // would otherwise ask them (`tasks.createTasksDirectly`).
-  const creatingDirectly = () =>
-    host.section<TaskBoardSettings>("tasks", "settings")
-      ?.createTasksDirectly === true;
+  const creatingDirectly = () => settings()?.createTasksDirectly === true;
   async function setCreatingDirectly(value: boolean) {
     if (saving()) return;
     saving.set(true);
@@ -77,9 +120,7 @@ export function TaskSettings(
     );
     saving.set(false);
   }
-  const autoAnswer = () =>
-    host.section<TaskBoardSettings>("tasks", "settings")?.autoAnswerAsks ??
-    false;
+  const autoAnswer = () => settings()?.autoAnswerAsks ?? false;
   async function setAutoAnswer(value: boolean) {
     if (saving()) return;
     saving.set(true);
@@ -89,7 +130,7 @@ export function TaskSettings(
     saving.set(false);
   }
   const timeout = (): TaskDraftTimeout =>
-    host.section<TaskBoardSettings>("tasks", "settings")?.draftTimeout ?? {
+    settings()?.draftTimeout ?? {
       enabled: false,
       minutes: TASK_DRAFT_TIMEOUT_MINUTES.default,
       action: "discard",
@@ -255,34 +296,100 @@ export function TaskSettings(
               </ActionMenu>
             </SettingRow>
           </SettingGroup>
-          <DispatchTiers />
           <If
-            when={reviewer() !== undefined && host.can("tasks.skipBugReview")}
+            when={
+              perHost() &&
+              (hasDispatch() ||
+                (hasReviewerSetting() && host.can("tasks.skipBugReview"))) &&
+              taskHostScope &&
+              taskHostScope.choices().length > 1
+                ? taskHostScope
+                : undefined
+            }
           >
-            <SettingGroup title={uiText("bugReview")}>
-              <SettingRow
-                wide
-                name={uiText("bugReviewDefault")}
-                hint={uiText("bugReviewHint")}
+            {(hostScope) => (
+              <View
+                testID="task-host-scope"
+                style={{
+                  ...row,
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: space[12],
+                  flexWrap: "wrap",
+                  paddingHorizontal: space[16],
+                  paddingTop: space[12],
+                  paddingBottom: space[4],
+                }}
               >
-                <ReviewerMenu
-                  settings
-                  agentId={reviewerAgent()}
-                  tier={reviewerTier()}
-                  disabled={saving()}
-                  phone={phone()}
-                  onChange={async (defaultBugReviewer) => {
-                    if (saving()) return;
-                    saving.set(true);
-                    await host.action(() =>
-                      host.call("tasks", "setSettings", { defaultBugReviewer }),
-                    );
-                    saving.set(false);
-                  }}
-                />
-              </SettingRow>
-            </SettingGroup>
+                <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                  <Label
+                    variant="small"
+                    tone="mutedInk"
+                    weight={weight.medium}
+                    lines={1}
+                  >
+                    {uiText("taskHostRouting")}
+                  </Label>
+                  <Label variant="caption" tone="muted">
+                    {uiText("taskHostRoutingHint")}
+                  </Label>
+                </View>
+                <SettingsHostPicker scope={hostScope()} edit phone={phone()} />
+              </View>
+            )}
           </If>
+          <Each of={[activeMachineId() ?? ""]} key={(id) => id}>
+            {(machine) => (
+              <>
+                <DispatchTiers
+                  machineId={machine() || undefined}
+                  phone={phone()}
+                  promptDraft={promptDraft}
+                />
+                <If
+                  when={
+                    reviewer() !== undefined && host.can("tasks.skipBugReview")
+                  }
+                >
+                  <SettingGroup title={uiText("bugReview")}>
+                    <SettingRow
+                      wide
+                      name={uiText("bugReviewDefault")}
+                      hint={uiText("bugReviewHint")}
+                    >
+                      <ReviewerMenu
+                        settings
+                        machineId={machine() || undefined}
+                        agentId={reviewerAgent()}
+                        tier={reviewerTier()}
+                        disabled={saving()}
+                        phone={phone()}
+                        onChange={async (defaultBugReviewer) => {
+                          if (saving()) return;
+                          saving.set(true);
+                          const machineId = machine() || undefined;
+                          await host.action(() =>
+                            host.call(
+                              "tasks",
+                              "setSettings",
+                              perHost() && machineId
+                                ? {
+                                    defaultBugReviewerByHost: {
+                                      [machineId]: defaultBugReviewer,
+                                    },
+                                  }
+                                : { defaultBugReviewer },
+                            ),
+                          );
+                          saving.set(false);
+                        }}
+                      />
+                    </SettingRow>
+                  </SettingGroup>
+                </If>
+              </>
+            )}
+          </Each>
         </If>
       </SettingsPageContainer>
     </SmoothScroll>

@@ -16,8 +16,10 @@
  */
 import type {
   DefaultBugReviewer,
+  DefaultBugReviewerByHost,
   TaskBoardSettings,
   TaskDraftTimeout,
+  TaskDispatchTiersByHost,
   TaskDispatchTiersConfig,
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
@@ -27,9 +29,15 @@ import type { TaskBoard } from "./board";
 import type { TaskQuestions } from "./questions";
 import {
   DEFAULT_TASK_ARCHIVE_DAYS,
+  defaultBugReviewerForMachine,
+  dispatchTiersForMachine,
+  isDefaultBugReviewer,
+  isDefaultBugReviewerByHost,
+  isTaskDispatchPrompt,
   isTaskDispatchTiers,
-  TASK_DISPATCH_TIERS,
+  isTaskDispatchTiersByHost,
   TASK_ARCHIVE_DAYS,
+  TASK_DISPATCH_PROMPT_MAX_LENGTH,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
 } from "@yuki/client-contracts";
@@ -50,6 +58,8 @@ const CREATE_TASKS_DIRECTLY_SETTING = "tasks.createTasksDirectly";
 const DRAFT_TIMEOUT_SETTING = "tasks.draftTimeout";
 
 const DISPATCH_TIERS_SETTING = "tasks.dispatchTiers";
+const DISPATCH_TIERS_BY_HOST_SETTING = "tasks.dispatchTiersByHost";
+const DISPATCH_PROMPT_SETTING = "tasks.dispatchPrompt";
 
 export function dispatchTiers(
   settings: Pick<Settings, "get">,
@@ -58,23 +68,73 @@ export function dispatchTiers(
   return isTaskDispatchTiers(stored) ? stored : {};
 }
 
-const DEFAULT_REVIEWER_SETTING = "tasks.defaultBugReviewer";
-
-function isReviewer(value: unknown): value is DefaultBugReviewer {
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 1)
-    return false;
-  if ("agentId" in value)
-    return typeof value.agentId === "string" && !!value.agentId.trim();
-  return (
-    "tier" in value && TASK_DISPATCH_TIERS.some((tier) => tier === value.tier)
-  );
+export function dispatchTiersByHost(
+  settings: Pick<Settings, "get">,
+): TaskDispatchTiersByHost {
+  const stored = settings.get(DISPATCH_TIERS_BY_HOST_SETTING);
+  return isTaskDispatchTiersByHost(stored) ? stored : {};
 }
+
+export function dispatchPrompt(settings: Pick<Settings, "get">): string {
+  const stored = settings.get(DISPATCH_PROMPT_SETTING);
+  return isTaskDispatchPrompt(stored) ? stored.trim() : "";
+}
+
+const DEFAULT_REVIEWER_SETTING = "tasks.defaultBugReviewer";
+const DEFAULT_REVIEWER_BY_HOST_SETTING = "tasks.defaultBugReviewerByHost";
 
 export function defaultBugReviewer(
   settings: Pick<Settings, "get">,
 ): DefaultBugReviewer | null {
   const value = settings.get(DEFAULT_REVIEWER_SETTING);
-  return isReviewer(value) ? value : null;
+  return isDefaultBugReviewer(value) ? value : null;
+}
+
+export function defaultBugReviewerByHost(
+  settings: Pick<Settings, "get">,
+): DefaultBugReviewerByHost {
+  const value = settings.get(DEFAULT_REVIEWER_BY_HOST_SETTING);
+  return isDefaultBugReviewerByHost(value) ? value : {};
+}
+
+function tierAgentIds(config: TaskDispatchTiersConfig): Set<string> {
+  const ids = new Set<string>();
+  for (const entries of Object.values(config)) {
+    for (const candidate of entries ?? []) {
+      if ("agentId" in candidate) {
+        ids.add(candidate.agentId);
+      }
+    }
+  }
+  return ids;
+}
+
+function requireOrdinaryMachineAgent(
+  agents: Pick<Agents, "require">,
+  agentId: string,
+  machineId: string | undefined,
+  primaryMachineId: string | undefined,
+  kind: "dispatch" | "reviewer",
+): void {
+  const agent = agents.require(agentId);
+  if (agent.systemRole) {
+    throw new Error(
+      kind === "reviewer"
+        ? "Choose an ordinary reviewer"
+        : "Choose an ordinary agent for dispatch tiers",
+    );
+  }
+  if (
+    machineId !== undefined &&
+    primaryMachineId !== undefined &&
+    (agent.machineId ?? primaryMachineId) !== machineId
+  ) {
+    throw new Error(
+      kind === "reviewer"
+        ? "Choose an ordinary reviewer on the selected machine"
+        : "Choose an agent on the selected machine",
+    );
+  }
 }
 
 const HOUR = 60 * 60 * 1000;
@@ -160,7 +220,10 @@ export function boardSettings(
     autoAnswerAsks,
     createTasksDirectly,
     dispatchTiers: dispatchTiers(settings),
+    dispatchTiersByHost: dispatchTiersByHost(settings),
+    dispatchPrompt: dispatchPrompt(settings),
     defaultBugReviewer: defaultBugReviewer(settings),
+    defaultBugReviewerByHost: defaultBugReviewerByHost(settings),
     draftTimeout,
   };
 }
@@ -180,7 +243,7 @@ export function createTasksDirectly(settings: Pick<Settings, "get">): boolean {
  */
 export function saveBoardSettings(
   settings: Pick<Settings, "get" | "set" | "transaction">,
-  agents: Pick<Agents, "require">,
+  agents: Pick<Agents, "get" | "require">,
   input: {
     archiveAfterDays?: unknown;
     reactToResults?: unknown;
@@ -188,8 +251,12 @@ export function saveBoardSettings(
     createTasksDirectly?: unknown;
     draftTimeout?: unknown;
     dispatchTiers?: unknown;
+    dispatchTiersByHost?: unknown;
+    dispatchPrompt?: unknown;
     defaultBugReviewer?: unknown;
+    defaultBugReviewerByHost?: unknown;
   },
+  primaryMachineId?: string,
 ): TaskBoardSettings {
   // Everything is checked before anything is kept, so a refused call changes nothing.
   const draftTimeout =
@@ -220,23 +287,119 @@ export function saveBoardSettings(
     throw new Error(
       `createTasksDirectly is true or false, not ${JSON.stringify(input.createTasksDirectly)}`,
     );
+  const currentGlobalTiers = dispatchTiers(settings);
+  const currentByHostTiers = dispatchTiersByHost(settings);
   const tiers = input.dispatchTiers;
-  if (tiers !== undefined && !isTaskDispatchTiers(tiers)) {
-    throw new Error(
-      "dispatchTiers must map task tiers to lists of valid runtime, model and thinkingLevel choices",
-    );
+  if (tiers !== undefined) {
+    if (!isTaskDispatchTiers(tiers)) {
+      throw new Error(
+        "dispatchTiers must map task tiers to lists of valid runtime, model, thinkingLevel or agentId choices",
+      );
+    }
+    const kept = tierAgentIds(currentGlobalTiers);
+    for (const id of tierAgentIds(tiers)) {
+      if (kept.has(id)) continue;
+      requireOrdinaryMachineAgent(
+        agents,
+        id,
+        undefined,
+        primaryMachineId,
+        "dispatch",
+      );
+    }
   }
+  const tiersByHost = input.dispatchTiersByHost;
+  if (tiersByHost !== undefined) {
+    if (!isTaskDispatchTiersByHost(tiersByHost)) {
+      throw new Error(
+        "dispatchTiersByHost must map machine IDs to valid dispatch tier tables",
+      );
+    }
+    for (const [machineId, hostTiers] of Object.entries(tiersByHost)) {
+      const kept = tierAgentIds(
+        dispatchTiersForMachine(
+          {
+            dispatchTiers: currentGlobalTiers,
+            dispatchTiersByHost: currentByHostTiers,
+          },
+          machineId,
+        ),
+      );
+      for (const id of tierAgentIds(hostTiers)) {
+        if (kept.has(id)) continue;
+        requireOrdinaryMachineAgent(
+          agents,
+          id,
+          machineId,
+          primaryMachineId,
+          "dispatch",
+        );
+      }
+    }
+  }
+  const nextGlobalTiers = tiers ?? currentGlobalTiers;
+  const nextByHostTiers: TaskDispatchTiersByHost =
+    tiersByHost !== undefined
+      ? { ...currentByHostTiers, ...tiersByHost }
+      : currentByHostTiers;
   const reviewer = input.defaultBugReviewer;
   if (reviewer != null) {
-    if (!isReviewer(reviewer))
+    if (!isDefaultBugReviewer(reviewer))
       throw new Error("Choose one default bug reviewer");
-    if ("agentId" in reviewer && agents.require(reviewer.agentId).systemRole)
-      throw new Error("Choose an ordinary reviewer");
-    if (
-      "tier" in reviewer &&
-      !(tiers ?? dispatchTiers(settings))[reviewer.tier]?.length
-    )
+    if ("agentId" in reviewer) {
+      requireOrdinaryMachineAgent(
+        agents,
+        reviewer.agentId,
+        undefined,
+        primaryMachineId,
+        "reviewer",
+      );
+    }
+    if ("tier" in reviewer && !nextGlobalTiers[reviewer.tier]?.length)
       throw new Error("Choose a configured review tier");
+  }
+  const reviewerByHost = input.defaultBugReviewerByHost;
+  if (reviewerByHost !== undefined) {
+    if (!isDefaultBugReviewerByHost(reviewerByHost)) {
+      throw new Error(
+        "defaultBugReviewerByHost must map machine IDs to one default bug reviewer or null",
+      );
+    }
+    for (const [machineId, hostReviewer] of Object.entries(reviewerByHost)) {
+      if (hostReviewer === null) continue;
+      if ("agentId" in hostReviewer) {
+        requireOrdinaryMachineAgent(
+          agents,
+          hostReviewer.agentId,
+          machineId,
+          primaryMachineId,
+          "reviewer",
+        );
+      } else {
+        const effective = dispatchTiersForMachine(
+          {
+            dispatchTiers: nextGlobalTiers,
+            dispatchTiersByHost: nextByHostTiers,
+          },
+          machineId,
+        );
+        if (!effective[hostReviewer.tier]?.length) {
+          throw new Error("Choose a configured review tier");
+        }
+      }
+    }
+  }
+  let nextDispatchPrompt: string | undefined;
+  if (input.dispatchPrompt !== undefined) {
+    if (input.dispatchPrompt === null) {
+      nextDispatchPrompt = "";
+    } else if (isTaskDispatchPrompt(input.dispatchPrompt)) {
+      nextDispatchPrompt = input.dispatchPrompt.trim();
+    } else {
+      throw new Error(
+        `dispatchPrompt must be a string up to ${TASK_DISPATCH_PROMPT_MAX_LENGTH} characters`,
+      );
+    }
   }
   const days = input.archiveAfterDays;
   if (
@@ -247,15 +410,69 @@ export function saveBoardSettings(
     throw new Error(
       `archiveAfterDays is one of ${TASK_ARCHIVE_DAYS.join(", ")} or null, not ${JSON.stringify(days)}`,
     );
+  const agentMachineOf = (agentId: string): string | undefined => {
+    const agent = agents.get(agentId);
+    if (!agent || agent.systemRole) return undefined;
+    return agent.machineId ?? primaryMachineId;
+  };
   return settings.transaction(() => {
+    const currentReviewerByHost = defaultBugReviewerByHost(settings);
+    const nextReviewerByHost: DefaultBugReviewerByHost = {
+      ...currentReviewerByHost,
+      ...(reviewerByHost ?? {}),
+    };
+    let writeReviewerByHost = reviewerByHost !== undefined;
     if (tiers !== undefined) {
       settings.set(DISPATCH_TIERS_SETTING, tiers);
       const previous = defaultBugReviewer(settings);
       if (previous && "tier" in previous && !tiers[previous.tier]?.length)
         settings.set(DEFAULT_REVIEWER_SETTING, null);
+      for (const [machineId, hostReviewer] of Object.entries(
+        nextReviewerByHost,
+      )) {
+        if (
+          !Object.hasOwn(nextByHostTiers, machineId) &&
+          hostReviewer &&
+          "tier" in hostReviewer &&
+          !tiers[hostReviewer.tier]?.length
+        ) {
+          nextReviewerByHost[machineId] = null;
+          writeReviewerByHost = true;
+        }
+      }
+    }
+    if (tiersByHost !== undefined) {
+      settings.set(DISPATCH_TIERS_BY_HOST_SETTING, nextByHostTiers);
+      for (const [machineId, hostTiers] of Object.entries(tiersByHost)) {
+        if (reviewerByHost && Object.hasOwn(reviewerByHost, machineId)) {
+          continue;
+        }
+        const previous = defaultBugReviewerForMachine(
+          {
+            dispatchTiers: currentGlobalTiers,
+            dispatchTiersByHost: currentByHostTiers,
+            defaultBugReviewer: defaultBugReviewer(settings),
+            defaultBugReviewerByHost: currentReviewerByHost,
+          },
+          machineId,
+          agentMachineOf,
+        );
+        if (
+          previous &&
+          "tier" in previous &&
+          !hostTiers[previous.tier]?.length
+        ) {
+          nextReviewerByHost[machineId] = null;
+          writeReviewerByHost = true;
+        }
+      }
     }
     if (reviewer !== undefined)
       settings.set(DEFAULT_REVIEWER_SETTING, reviewer);
+    if (writeReviewerByHost)
+      settings.set(DEFAULT_REVIEWER_BY_HOST_SETTING, nextReviewerByHost);
+    if (nextDispatchPrompt !== undefined)
+      settings.set(DISPATCH_PROMPT_SETTING, nextDispatchPrompt);
     if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);
     if (input.reactToResults !== undefined)
       settings.set(REACT_TO_RESULTS_SETTING, input.reactToResults);

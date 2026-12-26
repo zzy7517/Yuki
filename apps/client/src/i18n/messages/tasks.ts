@@ -5,8 +5,8 @@ export const tasksMessages = {
   bugReviewCustom: ["Choose an agent or runtime", "指定智能体或运行配置"],
   bugReviewAuto: ["Automatic", "自动选择"],
   bugReviewHint: [
-    "The Leader or creator opts in per task. Agents and runtimes apply only on their machine.",
-    "Leader 或创建者按需开启评审。指定的智能体或运行配置仅用于所在机器。",
+    "The Leader or creator opts in per task. Applies to tasks running on this machine.",
+    "Leader 或创建者按需开启评审，应用于当前机器执行的任务。",
   ],
   bugReviewIdle: ["Bug Review · Waiting", "Bug 评审 · 等待提交"],
   bugReviewRepair: ["Bug Review · Fixing bugs", "Bug 评审 · 正在修复…"],

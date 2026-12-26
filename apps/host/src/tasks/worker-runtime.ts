@@ -70,14 +70,20 @@ export const workerProperties = {
 export function dispatchToolsFor(
   tools: readonly HostTool[],
   tiers: readonly TaskDispatchTier[],
+  customPrompt?: string,
 ): readonly HostTool[] {
   if (tiers.length === 0) {
     return tools;
   }
+  const trimmed = customPrompt?.trim() ?? "";
+  const guidance =
+    trimmed.length > 0
+      ? trimmed
+      : tiers.map((key) => `${key}: ${tierHelp[key]}`).join(". ");
   const tier = {
     type: "string",
     enum: tiers,
-    description: `Choose by task difficulty. Omit assignee, runtime, model and thinkingLevel. ${tiers.map((key) => `${key}: ${tierHelp[key]}`).join(". ")}`,
+    description: `Choose by task difficulty. Omit assignee, runtime, model and thinkingLevel. ${guidance}`,
   };
   return tools.map((tool) => {
     if (tool.name !== "draft_task" && tool.name !== "create_subtask") {
@@ -106,7 +112,10 @@ export function dispatchToolsFor(
 }
 
 export function dispatchText(dispatch: TaskDispatch): string {
-  return `tier=${dispatch.tier} → runtime=${dispatch.runtime}, model=${dispatch.model ?? "default"}, thinkingLevel=${dispatch.thinkingLevel ?? "default"}`;
+  const runtime = `runtime=${dispatch.runtime}, model=${dispatch.model ?? "default"}, thinkingLevel=${dispatch.thinkingLevel ?? "default"}`;
+  return dispatch.agentName
+    ? `tier=${dispatch.tier} → agent=${dispatch.agentName} (${runtime})`
+    : `tier=${dispatch.tier} → ${runtime}`;
 }
 
 export function withSkills(description: string, input: Input): string {
@@ -131,10 +140,7 @@ function invalidTier(config: TaskDispatchTiersConfig): Error {
   );
 }
 
-function requestedTier(
-  input: Input,
-  config: TaskDispatchTiersConfig,
-): TaskDispatchTier {
+function assertExclusiveTier(input: Input): void {
   if (
     ["assignee", "runtime", "model", "thinkingLevel"].some(
       (key) => input[key] !== undefined,
@@ -144,6 +150,13 @@ function requestedTier(
       "Choose only one of tier, assignee, or explicit runtime/model/thinkingLevel.",
     );
   }
+}
+
+function requestedTier(
+  input: Input,
+  config: TaskDispatchTiersConfig,
+): TaskDispatchTier {
+  assertExclusiveTier(input);
   const tier = configuredTiers(config).find((key) => key === input.tier);
   if (!tier) {
     throw invalidTier(config);
@@ -162,20 +175,31 @@ function modelId(
 }
 
 interface Routing {
-  read: () => TaskDispatchTiersConfig;
+  read: (machineId?: string) => TaskDispatchTiersConfig;
   hostRuntimes: HostRuntimesReader;
   random?: () => number;
 }
 
+interface ResolvedTierChoice {
+  readonly runtime: TaskDispatch["runtime"];
+  readonly model: string | null;
+  readonly thinkingLevel: TaskDispatch["thinkingLevel"];
+  readonly agentId?: string;
+  readonly agentName?: string;
+}
+
 async function drawTier(
   routing: Routing,
+  agents: Pick<Agents, "get">,
+  bindings: Pick<RuntimeBindings, "has">,
+  primaryMachineId: string | undefined,
   targetMachineId: string,
   tier: TaskDispatchTier,
-  main?: Pick<AgentSnapshot, "runtime" | "model">,
+  main?: Pick<AgentSnapshot, "id" | "runtime" | "model">,
 ): Promise<TaskDispatch> {
   const rows = await routing.hostRuntimes(targetMachineId);
   // Discovery may wait on SSH. Draw from the choices at the time of selection.
-  const current = routing.read();
+  const current = routing.read(targetMachineId);
   const candidates = current[tier];
   if (!candidates || candidates.length === 0) {
     throw invalidTier(current);
@@ -183,15 +207,51 @@ async function drawTier(
   const available = new Set(
     rows.filter((row) => row.status === "available").map((row) => row.id),
   );
-  const availableChoices = candidates.filter((candidate) =>
-    available.has(candidate.runtime),
-  );
+  const availableChoices: ResolvedTierChoice[] = [];
+  const configuredDescriptions = new Set<string>();
+  for (const candidate of candidates) {
+    if ("agentId" in candidate) {
+      const agent = agents.get(candidate.agentId);
+      if (!agent) {
+        configuredDescriptions.add(`agent:${candidate.agentId}(deleted)`);
+        continue;
+      }
+      configuredDescriptions.add(`${agent.name}(${agent.runtime})`);
+      const agentMachine = agent.machineId ?? primaryMachineId ?? null;
+      if (
+        agent.systemRole ||
+        (agentMachine !== null && agentMachine !== targetMachineId) ||
+        !isAgentRuntime(agent.runtime) ||
+        !available.has(agent.runtime)
+      ) {
+        continue;
+      }
+      const isNamed = !bindings.has(agent.id);
+      availableChoices.push({
+        runtime: agent.runtime,
+        model: agent.model,
+        thinkingLevel:
+          agent.thinkingLevel !== null && isThinkingLevel(agent.thinkingLevel)
+            ? agent.thinkingLevel
+            : null,
+        ...(isNamed ? { agentId: agent.id, agentName: agent.name } : {}),
+      });
+    } else {
+      configuredDescriptions.add(candidate.runtime);
+      if (!available.has(candidate.runtime)) continue;
+      availableChoices.push({
+        runtime: candidate.runtime,
+        model: modelId(candidate.runtime, candidate.model),
+        thinkingLevel: candidate.thinkingLevel ?? null,
+      });
+    }
+  }
   const usable = main
     ? heterogeneousCandidates(availableChoices, main)
     : availableChoices;
   if (usable.length === 0) {
     throw new Error(
-      `No usable Worker for tier ${tier} on machine ${targetMachineId}. Configured runtimes: ${[...new Set(candidates.map((candidate) => candidate.runtime))].join(", ")}. Available: ${[...available].join(", ") || "none"}.`,
+      `No usable Worker for tier ${tier} on machine ${targetMachineId}. Configured runtimes: ${[...configuredDescriptions].join(", ")}. Available: ${[...available].join(", ") || "none"}.`,
     );
   }
   const picked =
@@ -199,12 +259,13 @@ async function drawTier(
   if (!picked) {
     throw new Error("Could not select a Worker.");
   }
-  const { runtime, model, thinkingLevel } = picked;
   return {
     tier,
-    runtime,
-    model: modelId(runtime, model),
-    thinkingLevel: thinkingLevel ?? null,
+    runtime: picked.runtime,
+    model: picked.model,
+    thinkingLevel: picked.thinkingLevel,
+    ...(picked.agentId ? { agentId: picked.agentId } : {}),
+    ...(picked.agentName ? { agentName: picked.agentName } : {}),
   };
 }
 
@@ -233,10 +294,10 @@ export function workerRuntime(
     leaderRole,
     parentMachineId,
   ): Promise<WorkerSelection | undefined> => {
-    const tier =
-      input.tier === undefined
-        ? undefined
-        : requestedTier(input, routing?.read() ?? {});
+    const hasTier = input.tier !== undefined;
+    if (hasTier) {
+      assertExclusiveTier(input);
+    }
     if (typeof input.assignee === "string" && input.assignee.trim()) {
       if (input.runtime !== undefined || input.thinkingLevel !== undefined)
         throw new Error("Use either a runtime configuration or an assignee.");
@@ -282,7 +343,7 @@ export function workerRuntime(
     // Without a runtime override or runtime-binding proposer, a same-machine dispatch uses the
     // proposing agent (or machine default) directly; cross-machine dispatch requires an explicit
     // runtime or assignee.
-    if (!tier && !override && !bindings.has(base)) {
+    if (!hasTier && !override && !bindings.has(base)) {
       const defaults = agents.get(base);
       const defaultMachine = defaults ? machineOf(defaults) : null;
       if (
@@ -304,19 +365,34 @@ export function workerRuntime(
         );
       return leaderRole ? { id: base } : undefined;
     }
-    if (!project || project.kind !== "project" || project.archived)
+    if (!project || project.kind !== "project" || project.archived) {
+      if (hasTier) requestedTier(input, routing?.read() ?? {});
       throw new Error("Choose an active project for the Worker.");
-    if (targetMachineId === null)
+    }
+    if (targetMachineId === null) {
+      if (hasTier) requestedTier(input, routing?.read() ?? {});
       throw new Error(
         `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
       );
-    if (tier && routing) {
-      const dispatch = await drawTier(routing, targetMachineId, tier);
-      const agent = await bindDispatch(bindings, dispatch, targetMachineId);
+    }
+    if (hasTier) {
+      const tier = requestedTier(input, routing?.read(targetMachineId) ?? {});
+      if (!routing) throw invalidTier({});
+      const dispatch = await drawTier(
+        routing,
+        agents,
+        bindings,
+        primaryMachineId,
+        targetMachineId,
+        tier,
+      );
+      const agentId = dispatch.agentId
+        ? dispatch.agentId
+        : (await bindDispatch(bindings, dispatch, targetMachineId)).id;
       const latest = projects.get(project.id);
       if (!latest || latest.archived)
         throw new Error("Project changed. Retry the task.");
-      return { id: agent.id, dispatch };
+      return { id: agentId, dispatch };
     }
     const defaults = agents.require(base);
     const defaultMachine = machineOf(defaults);
@@ -451,17 +527,22 @@ export type ResolveReview = (
 
 /** Dispatch tiers supply already available, same-machine candidates. */
 export function heterogeneousCandidates<
-  T extends { runtime: string; model?: string | null },
+  T extends { runtime: string; model?: string | null; agentId?: string },
 >(
   usable: readonly T[],
-  main: { runtime: string; model?: string | null },
+  main: { id?: string; runtime: string; model?: string | null },
 ): readonly T[] {
   const runtimes = usable.filter((c) => c.runtime !== main.runtime);
   if (runtimes.length) return runtimes;
   const models = usable.filter(
     (c) => modelId(c.runtime, c.model) !== modelId(main.runtime, main.model),
   );
-  return models.length ? models : usable;
+  if (models.length) return models;
+  if (main.id) {
+    const others = usable.filter((c) => c.agentId !== main.id);
+    if (others.length) return others;
+  }
+  return usable;
 }
 
 export function usesDefaultReviewer(spec: TaskBugReviewSpec): boolean {
@@ -473,7 +554,7 @@ export function reviewResolver(
   agents: Agents,
   primary: string,
   routing: Routing,
-  readDefault: () => DefaultBugReviewer | null,
+  readDefault: (machineId: string) => DefaultBugReviewer | null,
 ): ResolveReview {
   return async (
     spec,
@@ -485,7 +566,7 @@ export function reviewResolver(
     const target = main.machineId ?? primary;
     // A preference cannot enable a review. Explicit assignments and existing drafts win.
     if (!keepChoice && usesDefaultReviewer(spec)) {
-      const saved = readDefault();
+      const saved = readDefault(target);
       const agent =
         saved && "agentId" in saved ? agents.get(saved.agentId) : undefined;
       if (
@@ -503,7 +584,9 @@ export function reviewResolver(
           : { ...spec, assignee: agent.id };
       } else {
         const tier = saved && "tier" in saved ? saved.tier : taskTier;
-        if (tier) spec = { ...spec, tier };
+        if (tier && routing.read(target)[tier]?.length) {
+          spec = { ...spec, tier };
+        }
       }
     }
     const named = resolveAssignee(spec.assignee, agents);
@@ -515,8 +598,11 @@ export function reviewResolver(
         ? frozen
         : await drawTier(
             routing,
+            agents,
+            bindings,
+            primary,
             target,
-            requestedTier({ ...spec }, routing.read()),
+            requestedTier({ ...spec }, routing.read(target)),
             defaults,
           )
       : undefined;
@@ -528,10 +614,20 @@ export function reviewResolver(
       : usesDefaultReviewer(spec) && !isAgentRuntime(main.runtime)
         ? main
         : undefined;
+    const pickedAgent =
+      dispatch?.agentId !== undefined
+        ? agents.get(dispatch.agentId)
+        : undefined;
+    const reusablePicked =
+      pickedAgent &&
+      !pickedAgent.systemRole &&
+      (pickedAgent.machineId ?? primary) === target
+        ? pickedAgent
+        : undefined;
     const reviewer =
       registered ??
       (dispatch
-        ? await bindDispatch(bindings, dispatch, target)
+        ? (reusablePicked ?? (await bindDispatch(bindings, dispatch, target)))
         : await resolveExecutorSpec(
             bindings,
             { ...spec },

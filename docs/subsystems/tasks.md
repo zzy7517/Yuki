@@ -15,11 +15,11 @@
 
 ### 按难度派单
 
-[任务设置](../../apps/client/src/pages/settings/dispatch-tiers.tsx)通过 `tasks.setSettings` 整体替换 [`tasks.dispatchTiers`](../../apps/host/src/tasks/archiver.ts)，省略该字段保留原值。按 [契约](../../packages/client-contracts/src/dispatch-tiers.ts) 从易到难依次是 `simple`、`normal`、`complex`、`ultra`。每档可添加多个候选，运行方式必填，模型和思考档留空时使用运行方式的默认值。旧主机没有该设置时客户端隐藏这组控件。
+[任务设置](../../apps/client/src/pages/settings/tasks.tsx)复用[设置页 Host 切换器](../../apps/client/src/pages/settings/host-picker.tsx)与[执行者选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)，在所选 Host 维度下统一管理[按难度派单](../../apps/client/src/pages/settings/dispatch-tiers.tsx)与下方「Bug 评审 · 默认评审者」。写入 `tasks.setSettings` 时按 `machineId` 合并持久化 [`tasks.dispatchTiersByHost`](../../apps/host/src/tasks/archiver.ts) 与 `tasks.defaultBugReviewerByHost`，并透明兼容升级前的旧全局 `tasks.dispatchTiers` / `tasks.defaultBugReviewer`（对尚未单独配置过该 Host 的机器自动回退读取旧配置，显式保存该 Host 后互不串味）；旧主机未提供新字段时客户端自动回退兼容路径。按[契约](../../packages/client-contracts/src/dispatch-tiers.ts) 从易到难依次是 `simple`、`normal`、`complex`、`ultra`，每档候选同时支持**该机具名智能体**（`{ agentId }`）与**该机已安装裸运行时**（`{ runtime, model?, thinkingLevel? }`），模型和思考档留空时使用运行方式默认值。另支持全局可选的统一**派单提示词**（`tasks.dispatchPrompt`，上限 2000 字），留空沿用内置 4 档说明，填写后直接写入 `draft_task` / `create_subtask` 的 `tier` 参数描述与 MCP `instructions`。
 
-[工具服务](../../apps/host/src/tasks/index.ts)只列出有候选的档位，全部为空时省去 `tier` 和对应提示。可见档位变化时，对已打开的派单工具调用 OAR 的 `setTools`，通过 `notifications/tools/list_changed` 通知客户端重读列表。运行方式是否立即重读由各客户端决定。只修改同档候选时，工具列表不变。派单时先校验档位，目标机器返回运行方式后再按最新候选抽取。期间被清空的档位会被拒绝，错误只列出当前可选项。
+[工具服务](../../apps/host/src/tasks/index.ts)汇总所有已知机器的有效档位并集暴露 `tier`（全为空时省去 `tier` 与提示）。可见档位或自定义派单提示词变化时，对已打开的派单工具调用 OAR 的 `setTools`，通过 `notifications/tools/list_changed` 通知客户端重读列表。只修改同档候选时工具列表不变。派单时先确定目标机器再校验该机器的有效档位，目标机器返回运行方式后再按该机最新候选抽取；期间被清空的档位会被拒绝，错误只列出当前可选项。
 
-[解析器](../../apps/host/src/tasks/worker-runtime.ts)先查目标机器，只保留运行方式为 `available` 的候选，再逐项等概率抽取并交给 [RuntimeBindings.resolve](../../apps/host/src/runtime-bindings.ts)。全不可用时拒绝派单并列出配置和可用的运行方式。选择不考虑用量和失败历史。工具回执、草稿和任务记录派单时的档位、运行方式、模型和思考档。确认、续聊及设置变化都不会重新抽取。用户仍能手动更换执行者，历史记录保留原选择。验证见[派单测试](../../apps/host/test/dispatch-tiers.test.ts)和[设置页测试](../../apps/client/test/task-draft-timeout.test.tsx)。
+[解析器](../../apps/host/src/tasks/worker-runtime.ts)先查目标机器，只保留本机有效且运行方式为 `available` 的候选（自动安全跳过已删除、跨机或系统角色智能体），再逐项等概率抽取：命中具名智能体时直接保留其身份与专属指令，命中裸运行时则交给 [RuntimeBindings.resolve](../../apps/host/src/runtime-bindings.ts)。全不可用时拒绝派单并列出配置与可用运行方式。选择不考虑用量和失败历史。工具回执、草稿和任务记录派单时的档位、可选具名智能体快照（`agentId` / `agentName`）、运行方式、模型和思考档。确认、续聊及设置变化都不会重新抽取。用户仍能手动更换执行者，历史记录保留原选择。验证见[派单测试](../../apps/host/test/dispatch-tiers.test.ts)和[设置页测试](../../apps/client/test/task-draft-timeout.test.tsx)。
 
 ## 跨项目与跨 Host Worker 协同
 
@@ -71,7 +71,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [派单指引](../../apps/host/src/tasks/conversation-tools.ts)让 Leader 在创建任务时根据风险决定是否开启评审，用户的明确要求优先。可在 `draft_task`、`create_subtask`、新建任务或确认草稿时开启。省略配置不会启动评审。同一父任务下最多给一个子任务指定评审。若多个子任务共同交付，Leader 应指定负责整合的执行者先汇集改动，再从该工作区送验一次。父子关系和任务依赖都不会自动合并工作树。纯计划仍从子任务派生状态。
 
-[设置中的默认评审者](../../apps/client/src/pages/settings/tasks.tsx)只影响已选择开启评审的任务。旧主机未提供 `defaultBugReviewer` 时隐藏设置项。[主机设置](../../apps/host/src/tasks/archiver.ts)支持自动选择（`null`）、已配置的难度档位或指定智能体和运行配置的 ID。删除档位最后一个候选时重置该档的评审偏好。已删除或位于其他机器的默认智能体和运行配置不适用，回到自动选择。
+[设置中的默认评审者](../../apps/client/src/pages/settings/tasks.tsx)与「按难度派单」共用同一 Host 维度，只影响已选择开启评审且在对应机器上执行的任务。旧主机未提供 `defaultBugReviewer` / `defaultBugReviewerByHost` 时隐藏设置项。[主机设置](../../apps/host/src/tasks/archiver.ts)按 `machineId` 持久化 `defaultBugReviewerByHost`（兼容旧全局 `defaultBugReviewer` 回退），支持自动选择（`null`）、该机已配置的难度档位或该机上的具名智能体 / 运行配置 ID。删除某机器某档位最后一个候选时仅重置该机器对应档位的评审偏好，不影响其他机器。已删除或位于其他机器的默认智能体和运行配置不适用，安全回到自动选择。
 
 [执行者解析](../../apps/host/src/tasks/worker-runtime.ts)优先使用本次指定的同机智能体、显式运行配置或[难度档位](#按难度派单)。只传 `bug_review: { enabled: true }` 时使用默认评审者。自动选择沿用主任务的档位，无档位时沿用其运行配置。同机同档的可用候选中优先选择不同运行时，再选不同模型，最后允许原模型。修改偏好不改变已有任务和已生成草稿的评审选择。确认草稿时可以改选或关闭评审。
 

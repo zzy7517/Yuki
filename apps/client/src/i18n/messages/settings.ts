@@ -354,10 +354,29 @@ export const settingsMessages = {
     "A finished task wakes the agent that made it to review the result.",
     "任务完成后叫醒创建它的负责人去验收结果。",
   ],
+  taskHostRouting: ["Dispatch and review by host", "按机器派单与评审"],
+  taskHostRoutingHint: [
+    "Difficulty tiers and default reviewer are saved per machine.",
+    "按难度派单和默认评审者按所选机器分别保存。",
+  ],
   dispatchTiers: ["Worker selection by difficulty", "按难度派单"],
   dispatchHint: [
-    "Dispatch picks one available option at random on the target machine. Empty tiers stay hidden",
-    "派单时从目标机器可用的候选中随机选取一个。空档位会隐藏",
+    "Dispatch picks one available named agent or runtime at random on this machine. Empty tiers stay hidden.",
+    "派单时从当前机器可用的具名智能体或运行配置中随机选取一个。空档位会隐藏。",
+  ],
+  dispatchDeletedAgent: ["Deleted agent", "已删除的智能体"],
+  dispatchDeletedAgentHint: [
+    "Skipped at dispatch. You can remove this option.",
+    "派单时会自动跳过，可移除此项。",
+  ],
+  dispatchPrompt: ["Tier selection prompt", "派单提示词"],
+  dispatchPromptPlaceholder: [
+    "e.g. Use simple for small edits and tests, complex for refactors, ultra for concurrency or architecture.",
+    "例如：日常小改和写测试走 simple，跨模块重构走 complex，核心并发或架构走 ultra。",
+  ],
+  dispatchPromptHint: [
+    "Guides the dispatcher when picking a tier across all hosts. Leave blank to use defaults.",
+    "用于指引派单人按难度选档（所有机器共用），留空则使用默认规则。",
   ],
   dispatchHidden: ["Hidden until you add an option", "添加候选后显示"],
   dispatchSimple: ["Simple", "简单（simple）"],

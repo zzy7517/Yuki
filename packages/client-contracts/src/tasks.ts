@@ -22,8 +22,11 @@
  * `TaskStatus` already mean the session's todo items.
  */
 import type {
+  DefaultBugReviewer,
+  DefaultBugReviewerByHost,
   TaskDispatch,
   TaskDispatchTier,
+  TaskDispatchTiersByHost,
   TaskDispatchTiersConfig,
 } from "./dispatch-tiers";
 import type { ThinkingLevel, TaskStatus } from "./data";
@@ -454,10 +457,16 @@ export interface TaskBoardSettings {
   createTasksDirectly?: boolean | undefined;
   /** What happens to a draft nobody confirmed or discarded in time. Absent from a host that predates it. */
   draftTimeout?: TaskDraftTimeout | undefined;
-  /** Absent on older hosts. A write replaces the whole routing table. */
+  /** Absent on older hosts. Legacy global routing table (fallback when a host has no override). */
   dispatchTiers?: TaskDispatchTiersConfig;
-  /** Applied only on opt-in. null uses automatic selection, absent on older hosts. */
+  /** Per-machine dispatch routing tables keyed by machineId. Absent on older hosts. */
+  dispatchTiersByHost?: TaskDispatchTiersByHost;
+  /** Optional custom guidance telling dispatchers how to pick a difficulty tier. Empty string uses defaults. Absent on older hosts. */
+  dispatchPrompt?: string;
+  /** Applied only on opt-in. Legacy global default reviewer (fallback when a host has no override). */
   defaultBugReviewer?: DefaultBugReviewer | null;
+  /** Per-machine default bug reviewer keyed by machineId. Absent on older hosts. */
+  defaultBugReviewerByHost?: DefaultBugReviewerByHost;
 }
 
 /** The newest version of an artifact published for a task. */
@@ -575,10 +584,7 @@ export interface BugReviewFinding {
   suggestion?: string;
 }
 
-/** A saved agent or immutable runtime binding on its machine, or a host-wide dispatch tier. */
-export type DefaultBugReviewer =
-  | { agentId: string }
-  | { tier: TaskDispatchTier };
+export type { DefaultBugReviewer } from "./dispatch-tiers";
 
 export interface TaskBugReviewSpec {
   enabled: true;
