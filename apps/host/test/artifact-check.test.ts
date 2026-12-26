@@ -265,6 +265,16 @@ it("does not let new tools read or mutate out-of-scope pages", async () => {
   const artifact_id = artifact.id;
   for (const result of [
     await call("list_artifacts", { artifact_id }),
+    await call("artifact_data", {
+      artifact_id,
+      action: "get",
+      path: "posts/a",
+    }),
+    await call("artifact_data", {
+      artifact_id,
+      action: "delete",
+      path: "posts/a",
+    }),
     await call("read_artifact", { artifact_id, path: "index.html" }),
     await call("check_artifact", { artifact_id, action: "preview" }),
     await write({
@@ -363,3 +373,36 @@ it.skipIf(!chrome.executablePath)(
     }
   },
 );
+
+it("gates artifact_data on a live db declaration and keeps the owner's clear operation out of agent tools", async () => {
+  const { write, call, id, artifacts } = fixture();
+  await write({ title: "DB", kind: "html", content: "<main>DB</main>" });
+  const data = (args: Record<string, unknown>) =>
+    call("artifact_data", { artifact_id: id(), ...args });
+  expect(text(await data({ action: "list" }))).toContain("not enabled");
+  await write({
+    artifact_id: id(),
+    content: "<main>DB</main>",
+    capabilities: ["db"],
+  });
+  expect(
+    text(
+      await data({
+        action: "set",
+        path: "items/1",
+        data: { label: "untrusted" },
+      }),
+    ),
+  ).toContain('"count":1');
+  expect(text(await data({ action: "query", path: "items" }))).toContain(
+    '"label":"untrusted"',
+  );
+  expect(text(await data({ action: "clear" }))).toContain("Unknown");
+  expect(text(await data({ action: "stats" }))).toContain('"count":1');
+  artifacts.softDelete(id());
+  expect(
+    text(
+      await call("artifact_data", { artifact_id: "missing", action: "list" }),
+    ),
+  ).toContain("No such artifact");
+});

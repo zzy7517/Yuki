@@ -4462,6 +4462,7 @@ describe("the host's tools", () => {
       const path = join(world.dataDir, "worktrees", "task-1");
 
       expect(listed).toEqual([
+        "artifact_data",
         "ask_leader",
         "ask_user",
         "check_artifact",
@@ -4594,6 +4595,7 @@ describe("the host's tools", () => {
       expect(chatListed).toEqual([
         "answer_request",
         "archive_inbox",
+        "artifact_data",
         "cancel_request",
         "check_artifact",
         "comment_task",

@@ -52,7 +52,12 @@ import { dirname, join } from "node:path";
 import { fileSize, storedName } from "../attachments";
 import { newId, type Row, type Store } from "../store";
 import { Refusal } from "../wire";
-import { artifactAssetMime, decodeArtifactBase64, handleAsset } from "./assets";
+import {
+  artifactAssetMime,
+  decodeArtifactBase64,
+  handleAsset,
+  readAssetBytes,
+} from "./assets";
 import { wrapArtifactComponent } from "./jsx";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -513,6 +518,10 @@ export class Artifacts {
       );
     }
     return id;
+  }
+
+  get directory(): string {
+    return this.#dir;
   }
 
   artifactDir(artifactId: string): string {
@@ -1052,6 +1061,28 @@ export class Artifacts {
       "SELECT b.artifact_id FROM artifact_asset b JOIN artifact a ON b.artifact_id = a.id WHERE b.id = ? AND a.deleted_at IS NULL",
       assetId,
     );
+  }
+
+  async blob(artifactId: string, assetId: string, headOnly = false) {
+    const id = this.#validateId(artifactId);
+    return this.#withLock(`write:${id}`, async () => {
+      if (this.assetOwner(assetId) !== id)
+        throw new Refusal("not_found", "no such asset");
+      const { asset, bytes } = await readAssetBytes(
+        this.#store,
+        this.artifactDir(id),
+        id,
+        assetId,
+        0,
+        headOnly ? 0 : MAX_BINARY_ARTIFACT_BYTES,
+      );
+      return {
+        bytes,
+        size: asset.size,
+        name: asset.filename,
+        contentType: asset.contentType,
+      };
+    });
   }
 
   async asset(

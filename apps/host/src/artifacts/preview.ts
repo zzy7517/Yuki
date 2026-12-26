@@ -26,32 +26,6 @@ export function artifactVersion(
   return { detail, view };
 }
 
-export async function artifactBlob(
-  artifacts: Pick<Artifacts, "asset">,
-  id: string,
-  assetId: string,
-) {
-  const parts: Buffer[] = [];
-  let offset = 0;
-  for (;;) {
-    const { asset, chunk } = await artifacts.asset(id, {
-      action: "read",
-      id: assetId,
-      offset,
-    });
-    if (!asset || !chunk) return missing();
-    parts.push(Buffer.from(chunk.data, "base64"));
-    if (chunk.done)
-      return {
-        bytes: Buffer.concat(parts),
-        contentType: asset.contentType,
-        name: asset.filename,
-      };
-    if (chunk.nextOffset <= offset) return missing();
-    offset = chunk.nextOffset;
-  }
-}
-
 /** Paths here have no authority or leading slash. Only the library and blob prefixes are virtual. */
 export async function artifactResource(
   artifacts: Artifacts,
@@ -63,7 +37,7 @@ export async function artifactResource(
   const lib = /^(?:(?:artifacts|a)\/)?_libs\/([\w.-]+)$/.exec(path);
   if (lib?.[1]) return (await artifactLibrary(lib[1])) ?? missing();
   const blob = /^(?:artifacts\/)?_blob\/([\w-]+)$/.exec(path);
-  if (blob?.[1]) return artifactBlob(artifacts, id, blob[1]);
+  if (blob?.[1]) return artifacts.blob(id, blob[1]);
   const resource = await artifacts.readPart(id, version, path);
   if (/\.(?:jsx|tsx|ts)$/i.test(path)) {
     const source = resource.bytes.toString("utf8");

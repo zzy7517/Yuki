@@ -24,7 +24,6 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import type { Artifacts } from "./artifacts";
 import { artifactLibrary } from "./artifacts/libs";
-import { artifactBlob } from "./artifacts/preview";
 import { Refusal } from "./wire";
 
 const TYPES: Readonly<Record<string, string>> = {
@@ -118,7 +117,7 @@ interface SiteAttachments {
 
 /** Persistent versioned artifacts served under `/artifacts/<id>/v<N>/<name>`. */
 export interface SiteArtifacts
-  extends Partial<Pick<Artifacts, "asset" | "assetOwner">> {
+  extends Partial<Pick<Artifacts, "blob" | "assetOwner">> {
   readFile(
     artifactId: string,
     version?: number,
@@ -311,14 +310,14 @@ export function createSite(options: {
       );
     }
     const blob = /^\/artifacts\/_blob\/([a-f0-9]{32})$/.exec(url.pathname)?.[1];
-    if (blob && options.artifacts?.asset && options.artifacts.assetOwner) {
+    if (blob && options.artifacts?.blob && options.artifacts.assetOwner) {
       const owner = options.artifacts.assetOwner(blob);
       if (!owner) return new Response("not found", { status: 404 });
       try {
-        const asset = await artifactBlob(
-          { asset: options.artifacts.asset.bind(options.artifacts) },
+        const asset = await options.artifacts.blob(
           owner,
           blob,
+          request.method === "HEAD",
         );
         const inline =
           INLINE_ARTIFACT_IMAGE_TYPES.has(asset.contentType) ||
@@ -333,7 +332,7 @@ export function createSite(options: {
               ...(!inline
                 ? { "content-disposition": disposition(asset.name) }
                 : {}),
-              "content-length": String(asset.bytes.length),
+              "content-length": String(asset.size),
               "content-security-policy": "default-src 'none'; sandbox",
               "x-content-type-options": "nosniff",
               "cross-origin-resource-policy": "same-origin",

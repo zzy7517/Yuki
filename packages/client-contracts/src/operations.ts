@@ -121,6 +121,13 @@ export const OPERATION_ACTIONS = {
     "createFromTemplate",
     "readSource",
     "resource",
+    "runtime",
+    "page",
+    "data",
+    "storage",
+    "comments",
+    "openBrowser",
+    "lan",
   ],
   attachments: ["readChunk"],
   channels: [

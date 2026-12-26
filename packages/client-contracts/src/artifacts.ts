@@ -106,6 +106,38 @@ export type ArtifactAnchor = {
   width?: number;
   height?: number;
 };
+/** Coordinates are fractions of the element box. Only retain fields safe to quote in a review. */
+export function parseArtifactAnchor(raw: unknown): ArtifactAnchor | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const { selector, tag, excerpt, x, y, width, height } = raw as Record<
+    string,
+    unknown
+  >;
+  const unit = (v: unknown): v is number =>
+    typeof v === "number" && v >= 0 && v <= 1;
+  if (
+    typeof selector !== "string" ||
+    !selector.trim() ||
+    selector.length > 1024 ||
+    /[<\x60]/.test(selector) ||
+    typeof tag !== "string" ||
+    !/^[a-z][a-z0-9-]{0,63}$/.test(tag) ||
+    typeof excerpt !== "string" ||
+    excerpt.length > 512 ||
+    /[\u0000-\u001f\u007f-\u009f\u200b\u2028-\u202e\u2066-\u2069\ufeff]/.test(
+      selector + excerpt,
+    ) ||
+    !unit(x) ||
+    !unit(y)
+  )
+    return undefined;
+  const anchor = { selector, tag, excerpt, x, y };
+  if (width === undefined && height === undefined) return anchor;
+  if (!unit(width) || !unit(height) || width === 0 || height === 0)
+    return undefined;
+  return { ...anchor, width, height };
+}
+
 export interface ArtifactComment {
   id: string;
   artifactId: string;

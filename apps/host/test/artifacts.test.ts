@@ -2124,7 +2124,12 @@ describe("Interactive HTML integration", () => {
     expect(answer?.headers.get("content-security-policy")).toContain("sandbox");
     expect(answer?.headers.get("content-disposition")).toContain("attachment");
     expect(await answer?.text()).toBe("hello");
-    expect(await (await get(path, "HEAD"))?.text()).toBe("");
+    const meta = await get(path, "HEAD");
+    expect(meta?.headers.get("content-length")).toBe("5");
+    expect(await meta?.text()).toBe("");
+    expect(
+      (await h.artifacts.blob(artifact.id, asset!.id, true)).bytes.length,
+    ).toBe(0);
     h.artifacts.softDelete(artifact.id);
     expect((await get(path))?.status).toBe(404);
   });
@@ -2251,4 +2256,192 @@ it("scopes the one-use inspection URL to one immutable file set, without parent 
   } finally {
     await inspection.close();
   }
+});
+
+describe("Version-bound artifact page RPC", () => {
+  function pageHarness() {
+    const h = createHarness();
+    const off = registerArtifactsWire({
+      wire: h.wire,
+      store: h.store,
+      artifacts: h.artifacts,
+      projects: new Projects(h.store),
+      timeline: h.timeline,
+      conversations: h.conversations,
+      workspaceWhere: async () => {
+        throw new Error("no checkout");
+      },
+    });
+    const call = async (action: string, args: Record<string, unknown>) =>
+      (
+        await h.wire.dispatch(
+          { op: "call", target: "artifacts", action, args },
+          { reply: () => undefined },
+        )
+      )?.result;
+    return { ...h, call, off };
+  }
+  const actor = { kind: "user", agentId: null } as const;
+  const input = {
+    title: "Notes",
+    kind: "html",
+    filename: "index.html",
+    bytes: Buffer.from("<main>v1</main>"),
+    actor,
+  } as const;
+  it("binds capabilities to both the loaded and latest version, not to untrusted call fields", async () => {
+    const h = pageHarness();
+    try {
+      const {
+        artifact: { id },
+      } = await h.artifacts.write({
+        ...input,
+        capabilities: ["db", "comments", "assets"],
+      });
+      const { artifact: other } = await h.artifacts.write(input);
+      const target = { artifactId: id, version: 1 };
+      const data = {
+        action: "set",
+        path: "notes/a",
+        data: { subject: "tomorrow" },
+      };
+      const page = (capability: string, request: object) =>
+        h.call("page", {
+          ...target,
+          call: { capability, request, artifactId: other.id, version: 999 },
+        });
+      await expect(
+        page("artifact", { content: "bad", capabilities: ["artifact"] }),
+      ).rejects.toMatchObject({ problem: { code: "not_granted" } });
+      await expect(page("mcp", {})).rejects.toMatchObject({
+        problem: { code: "not_granted" },
+      });
+      expect(await page("db", data)).toMatchObject({ count: 1 });
+      await expect(page("db", { action: "clear" })).rejects.toMatchObject({
+        problem: { code: "not_granted" },
+      });
+      expect(
+        await h.call("data", {
+          artifactId: other.id,
+          request: { action: "list" },
+        }),
+      ).toMatchObject({ documents: [] });
+      const uploaded = await page("assets", {
+        action: "put",
+        filename: "a.txt",
+        contentType: "text/plain",
+        contentBase64: "eA==",
+      });
+      expect(uploaded).toMatchObject({ asset: { artifactId: id, size: 1 } });
+      await h.artifacts.kvSet(id, "counter", 1);
+      expect(await h.call("storage", { artifactId: id })).toMatchObject({
+        documents: 1,
+        assetBytes: 1,
+        versionBytes: input.bytes.length,
+        kvBytes: expect.any(Number),
+      });
+      const add = {
+        anchor: {
+          selector: "#hero",
+          tag: "main",
+          excerpt: "notes",
+          x: 0.2,
+          y: 0.6,
+        },
+        body: "adjust width",
+      };
+      await h.call("comments", { ...target, add });
+      expect(await page("comments", { add })).toMatchObject({
+        comments: [add],
+      });
+      await h.artifacts.write({
+        ...input,
+        artifactId: id,
+        capabilities: ["artifact", "comments"],
+      });
+      expect(await h.call("runtime", target)).toMatchObject({
+        capabilities: ["comments"],
+      });
+      await expect(page("db", data)).rejects.toMatchObject({
+        problem: { code: "not_granted" },
+      });
+      await expect(page("artifact", { content: "bad" })).rejects.toMatchObject({
+        problem: { code: "not_granted" },
+      });
+      expect(await h.call("comments", { ...target, version: 2 })).toEqual({
+        comments: [],
+      });
+      expect(
+        await h.call("data", {
+          artifactId: id,
+          request: { action: "get", path: data.path },
+        }),
+      ).toMatchObject({ documents: [{ data: data.data }] });
+    } finally {
+      h.off();
+    }
+  });
+  it("publishes a new page or companion with the same grants and refuses stale saves even if only a companion changed", async () => {
+    const h = pageHarness();
+    try {
+      const {
+        artifact: { id },
+      } = await h.artifacts.write({
+        ...input,
+        capabilities: ["self"],
+        files: [{ path: "note.txt", content: "initial" }],
+      });
+      const save = (version: number, request: object) =>
+        h.call("page", {
+          artifactId: id,
+          version,
+          call: { capability: "artifact", request },
+        });
+      const v2 = "<main>new</main>";
+      expect(
+        await save(1, {
+          content: v2,
+          capabilities: ["db"],
+          actor: { kind: "user" },
+        }),
+      ).toEqual({ version: 2 });
+      expect(h.artifacts.get(id)?.versions[0]).toMatchObject({
+        capabilities: ["self"],
+        createdBy: { kind: "system" },
+      });
+      const files = [{ path: "note.txt", content: "page edit" }];
+      const results = await Promise.allSettled([
+        save(2, { files }),
+        h.artifacts.write({
+          actor: { kind: "agent", agentId: "a-worker" },
+          artifactId: id,
+          expectedVersion: 2,
+          files: [{ path: "note.txt", content: "worker edit" }],
+        }),
+      ]);
+      expect(results.map((result) => result.status).sort()).toEqual([
+        "fulfilled",
+        "rejected",
+      ]);
+      expect(h.artifacts.get(id)?.currentVersion).toBe(3);
+      expect((await h.artifacts.readText(id, 3)).text).toBe(v2);
+      expect((await h.artifacts.readSource(id, 2, "note.txt")).text).toBe(
+        "initial",
+      );
+      await expect(save(2, { files })).rejects.toMatchObject({
+        problem: { code: "version_conflict" },
+      });
+      await expect(
+        save(3, { files: [{ path: "../state.json", content: "bad" }] }),
+      ).rejects.toThrow();
+      expect(
+        await save(3, { files: [{ path: "next.txt", content: "new" }] }),
+      ).toEqual({ version: 4 });
+      expect((await h.artifacts.readSource(id, 4, "next.txt")).text).toBe(
+        "new",
+      );
+    } finally {
+      h.off();
+    }
+  });
 });
