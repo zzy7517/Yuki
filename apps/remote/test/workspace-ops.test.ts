@@ -519,6 +519,7 @@ describe("daemon workspace RPC capabilities", () => {
           "workspace.diff",
           "workspace.reviewTree",
           "workspace.hostedReview",
+          "workspace.pullRequest",
           "workspace.diffBatch",
         ]),
       );
