@@ -1,18 +1,18 @@
-import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
+import type { MachineView } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, untracked, View } from "nsh";
 import { Button, grow, Header, Label, type Layout } from "../../../components";
 import { ListSkeleton } from "../../../components/loading-skeleton";
+import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { Host, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { LibraryOnline } from "./controller";
 import { holdHostWhile, HostSwitchLocks } from "../host-switch";
-import { SettingsHostPicker } from "../host-picker";
+import { SettingsHostTabs } from "../host-picker";
 import { McpSettings } from "../mcp/server-list";
 import { SkillSettings } from "../skills/skill-list";
 import type { useSettingsOverview } from "../overview";
 import type { RuntimeListing } from "../runtimes/listing";
-import { isInstalledRuntime } from "../runtimes/status";
 
 interface Props {
   scope: ReturnType<typeof useSettingsOverview>["scope"];
@@ -48,40 +48,36 @@ export function MachineLibrary(props: Props) {
   );
 }
 
-function LibraryPicker(props: Props) {
+function libraryTabs(props: Props) {
+  if (props.scope.choices().length < 2) return undefined;
   return (
-    <If when={props.scope.choices().length > 1}>
-      <SettingsHostPicker
-        scope={props.scope}
-        edit
-        phone={props.layout === "phone"}
-      />
-    </If>
+    <SettingsHostTabs
+      scope={props.scope}
+      edit
+      style={{ marginBottom: space[8] }}
+      phone={props.layout === "phone"}
+    />
   );
 }
 
 function LibraryHeader(props: Props & { title: string }) {
   return (
-    <Header
-      title={props.title}
-      layout={props.layout}
-      onBack={props.layout === "phone" ? props.onBack : undefined}
-    >
-      <LibraryPicker {...props} />
-    </Header>
+    <>
+      <Header
+        title={props.title}
+        layout={props.layout}
+        onBack={props.layout === "phone" ? props.onBack : undefined}
+      />
+      {libraryTabs(props)}
+    </>
   );
 }
 
 function Pages(props: Props & { machine?: MachineView }) {
   const host = useHost();
-  const picker = () =>
-    props.machine ? <LibraryPicker {...props} /> : undefined;
-  const runtimes = (): readonly AgentRuntimeInfo[] | undefined => {
-    const machine = props.machine;
-    if (!machine) return undefined;
-    const list = props.listing.runtimes(machine);
-    return list ? list.filter(isInstalledRuntime) : undefined;
-  };
+  const picker = () => props.machine && libraryTabs(props);
+  const runtimes = () =>
+    props.machine && (props.listing.installed(props.machine) ?? undefined);
   const targets = computed(() => {
     const machine = props.machine;
     if (!machine) return undefined;

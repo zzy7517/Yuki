@@ -346,6 +346,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     viewId,
     viewed,
     editId,
+    // Edit pages can remount the tabs along with the selected machine.
+    editTabFocus: { restore: false },
     target,
     machineState,
     online,
