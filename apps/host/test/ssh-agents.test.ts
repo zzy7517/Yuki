@@ -114,7 +114,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
     }
   });
 
-  it("passes the project reply style to the CLI on the SSH machine", async () => {
+  it("passes the global reply style to the CLI on the SSH machine", async () => {
     const lab = await yard({}, usual);
     const { world } = lab;
     try {
@@ -128,12 +128,9 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         "create",
         { name: "Remote", runtime: "claude", machineId: host.machineId },
       );
-      const log = join(lab.dir, "project-style.log");
+      const log = join(lab.dir, "reply-style.log");
       longTurns(join(lab.home, "repo"), 1, { LOG: log });
-      await world.call("projects", "update", {
-        projectId: project.id,
-        adhdMode: true,
-      });
+      await world.call("conversations", "setSettings", { adhdMode: true });
       const chat = await world.workerChat(project.id, agent.id);
       const sent = await world.send({ conversationId: chat.id, text: "Hello" });
       assert.isDefined(sent.replies[0]);

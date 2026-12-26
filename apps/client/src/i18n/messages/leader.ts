@@ -243,12 +243,6 @@ export const leaderMessages = {
   ],
 
   /* ---------------------------------------------------------- reports and asks */
-  projectReplyStyle: ["Reply style", "回复风格"],
-  adhdMode: ["ADHD mode", "ADHD 模式"],
-  adhdModeHint: [
-    "New sessions in this project use i-have-adhd. Answer first, no preamble, short numbered steps and up to 5 items per list. Ask for details to get more",
-    "本项目新会话默认用 i-have-adhd 风格。结论先行，省去开场白和赘述，步骤用短句编号，每组最多 5 条。要求详解时仍会展开",
-  ],
   shareReports: ["Share recent task reports", "共享最近任务汇报"],
   shareReportsHint: [
     "Agents see unread project reports at the start of their next turn. Sharing won’t wake them up.",

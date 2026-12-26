@@ -273,6 +273,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
       },
     );
     const chat = await world.workerChat(project.id, agent.id);
+    await world.call("conversations", "setSettings", { adhdMode: true });
 
     await world.call("conversations", "send", {
       conversationId: chat.id,
@@ -320,6 +321,8 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
     expect(kinds).toContain("instructions");
     expect(kinds).toContain("briefing");
 
+    // Changing the preference must not rewrite an observed launch snapshot.
+    await world.call("conversations", "setSettings", { adhdMode: false });
     // After idle release (dormant), liveFacts becomes null but hostSources remain available.
     await world.host.product.sessions.letGo(sessionId!);
     await until(
@@ -345,9 +348,10 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
       cached: false,
     });
     expect(dormantReport.hostSources?.basis).toBe("observed");
-    expect(dormantReport.hostSources?.sources.map((s) => s.kind)).toContain(
-      "instructions",
-    );
+    expect(
+      dormantReport.hostSources?.sources.find((s) => s.kind === "instructions")
+        ?.items,
+    ).toEqual([{ name: "Reply style (ADHD)" }]);
   });
 
   it("supports live Claude breakdown, skips OAR when includeRuntime=false, caches snapshots across idle release, and surfaces live errors without dropping cache", async () => {
@@ -500,6 +504,7 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
       project.path,
     );
 
+    await world.call("conversations", "setSettings", { adhdMode: true });
     // Baseline read on never-opened session returns configured host sources.
     const baseline = await world.call<SessionBreakdownResult>(
       "sessions",
@@ -507,9 +512,10 @@ describe("Host context sources, liveFacts.contextBreakdown and breakdown snapsho
       { session: record.id },
     );
     expect(baseline.hostSources?.basis).toBe("configured");
-    expect(baseline.hostSources?.sources.map((s) => s.kind)).toContain(
-      "instructions",
-    );
+    expect(
+      baseline.hostSources?.sources.find((s) => s.kind === "instructions")
+        ?.items,
+    ).toEqual([{ name: "Reply style (ADHD)" }]);
     expect(baseline.runtimeBreakdown).toMatchObject({
       status: "unsupported",
       live: false,

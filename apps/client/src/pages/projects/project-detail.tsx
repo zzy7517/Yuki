@@ -88,19 +88,13 @@ const propertyHeight = 32;
 const activityOf = (project: ProjectView) =>
   project.lastActivityAt ?? project.updatedAt;
 
-function ProjectToggle(props: {
-  project: ProjectView;
-  field: "shareReports" | "adhdMode";
-  testID: string;
-  label: string;
-  hint: string;
-}) {
+function ShareReportsToggle(props: { project: ProjectView }) {
   const host = useHost();
   const saving = signal(false);
   async function save(checked: boolean) {
     if (saving() || props.project.archived) return;
     const projectId = props.project.id;
-    const patch = { [props.field]: checked };
+    const patch = { shareReports: checked };
     saving.set(true);
     try {
       await host.optimistic(projectId, patch, () =>
@@ -119,7 +113,7 @@ function ProjectToggle(props: {
   return (
     <View style={{ paddingTop: space[4], gap: space[8] }}>
       <View
-        testID={props.testID}
+        testID="project-share-reports"
         style={{
           ...row,
           alignItems: "center",
@@ -128,17 +122,17 @@ function ProjectToggle(props: {
         }}
       >
         <Label variant="small" lines={1} style={{ flex: 1 }}>
-          {props.label}
+          {uiText("shareReports")}
         </Label>
         <ToggleSwitch
-          label={props.label}
-          checked={props.project[props.field] === true}
+          label={uiText("shareReports")}
+          checked={props.project.shareReports === true}
           disabled={saving() || props.project.archived}
           onChange={save}
         />
       </View>
       <Label variant="caption" tone="muted">
-        {props.hint}
+        {uiText("shareReportsHint")}
       </Label>
     </View>
   );
@@ -600,40 +594,13 @@ export function ProjectDetail(props: {
             onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
           />
         </If>
-        <If
-          when={
-            host.can("projects.update") &&
-            project().kind === "project" &&
-            project().adhdMode !== undefined
-          }
-        >
-          <RailSection
-            label={uiText("projectReplyStyle")}
-            folded={isFolded("replyStyle")}
-            onToggle={() => fold("replyStyle")}
-          >
-            <ProjectToggle
-              project={project()}
-              field="adhdMode"
-              testID="project-adhd-mode"
-              label={uiText("adhdMode")}
-              hint={uiText("adhdModeHint")}
-            />
-          </RailSection>
-        </If>
         <If when={host.can("projects.update")}>
           <RailSection
             label={uiText("projectReportsSection")}
             folded={isFolded("reports")}
             onToggle={() => fold("reports")}
           >
-            <ProjectToggle
-              project={project()}
-              field="shareReports"
-              testID="project-share-reports"
-              label={uiText("shareReports")}
-              hint={uiText("shareReportsHint")}
-            />
+            <ShareReportsToggle project={project()} />
           </RailSection>
         </If>
         <If

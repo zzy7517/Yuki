@@ -9,7 +9,7 @@ import { chatArchiveSettings } from "./conversations/archive";
 import { type Engine } from "./conversations/engine";
 import { type AgentCollaboration } from "./collab";
 import { registerCollaborationWire } from "./collab/wire";
-import { namingSettings } from "./conversations/title";
+import { chatSettings, namingSettings } from "./conversations/title";
 import { type Views } from "./conversations/views";
 import { MachineResourceService } from "./machine-resources";
 import { type MachineRecord } from "./machines";
@@ -385,9 +385,8 @@ export function registerProductTargets({
         list: () => views.summaries(),
         archiveCounts: () => engine.conversations.archiveCounts(),
         archiveSettings: () => chatArchiveSettings(settings),
-        // How chats are named after what is said in them: the settings are the host's own, and
-        // every client reads the same ones whatever machine it is on.
-        settings: () => namingSettings(settings),
+        // All clients share the host's title and reply style preferences.
+        settings: () => chatSettings(settings),
         leaderInstructions,
         memory: () => memory.view(),
         globalLeader,

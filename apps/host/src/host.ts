@@ -31,7 +31,6 @@ import { Machines } from "./machines";
 import { createWire } from "./pipe/wire-service";
 import { servePipe } from "./pipe/serve";
 import { Projects } from "./projects";
-import { ADHD_STYLE } from "./project-style";
 import {
   RustAccelerationService,
   type LocalRustOptions,
@@ -448,10 +447,6 @@ async function assembleHost(
       const agentMachine = agents.get(record.agentId)?.machineId ?? primary.id;
       return {
         rust: await rustAcceleration.resolveForProject(project, agentMachine),
-        style:
-          project?.kind === "project" && project.adhdMode === true
-            ? ADHD_STYLE
-            : "",
       };
     },
   });

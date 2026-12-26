@@ -370,10 +370,7 @@ it("delivers the style once under each built-in runtime's declared prompt suppor
   const world = await World.start({ runtimes: registryOf(...runtimes) });
   try {
     const { project } = await world.project();
-    await world.call("projects", "update", {
-      projectId: project.id,
-      adhdMode: true,
-    });
+    await world.call("conversations", "setSettings", { adhdMode: true });
     for (const id of AGENT_RUNTIMES) {
       const agent = await world.agent(id, id);
       const conversation = await world.workerChat(project.id, agent.id);
@@ -393,11 +390,9 @@ it("keeps commands verbatim and gives the first ordinary turn the style when the
   const world = await World.start({ runtimes: registryOf(runtime) });
   try {
     const { conversation } = await chat(world, "claude");
-    await world.call("projects", "update", {
-      projectId: conversation.projectId,
-      adhdMode: true,
-    });
+    await world.call("conversations", "setSettings", { adhdMode: true });
     await said(world, conversation.id, "/review the diff");
+    await world.call("conversations", "setSettings", { adhdMode: false });
     expect(into.inputs[0]).toBe("/review the diff");
     await said(world, conversation.id, "hello");
     expect(into.inputs[1]).toContain(INSTRUCTIONS);

@@ -143,7 +143,7 @@ describe("one agent as global Leader and task executor", () => {
     await world?.stop();
   });
 
-  it("applies ADHD mode to new project chats, workers and workspace chats only", async () => {
+  it("applies global ADHD mode to new Leader, free, project, worker and workspace sessions", async () => {
     const prompts: string[] = [];
     const runtime = runtimeOf("claude", async (turn) => {
       prompts.push(turn.options.appendSystemPrompt ?? "");
@@ -172,8 +172,13 @@ describe("one agent as global Leader and task executor", () => {
       expect(prompt).toContain("Keep my preset");
       expect(prompt?.match(/i-have-adhd/g) ?? []).toHaveLength(enabled ? 1 : 0);
     };
+    // A legacy project value must never override the global choice.
+    world.host.store.run(
+      "UPDATE project SET adhd_mode = 1 WHERE id = ?",
+      projectId,
+    );
     for (const adhdMode of [true, false]) {
-      await world.call("projects", "update", { projectId, adhdMode });
+      await world.call("conversations", "setSettings", { adhdMode });
       const chat = await world.workerChat(projectId, agent.id);
       expect(await askIn(world, chat.id, "RAW")).not.toContain("i-have-adhd");
       check(adhdMode);
@@ -211,7 +216,7 @@ describe("one agent as global Leader and task executor", () => {
       const other = await world.project();
       const unrelated = await world.workerChat(other.project.id, agent.id);
       await askIn(world, unrelated.id, "other project");
-      check(false);
+      check(true);
       const { conversation } = await world.call<ConversationResults["create"]>(
         "conversations",
         "create",
@@ -228,13 +233,13 @@ describe("one agent as global Leader and task executor", () => {
       >("conversations", "ensureGlobalLeader", { agentId: agent.id });
       await world.follow("conversations." + globalLeader.conversationId);
       await askIn(world, globalLeader.conversationId, "home");
-      check(false);
+      check(true);
       const { conversation: free } = await world.call<
         ConversationResults["create"]
       >("conversations", "create", { agentIds: [agent.id] });
       await world.follow("conversations." + free.id);
       await askIn(world, free.id, "outside");
-      check(false);
+      check(true);
     }
   });
 

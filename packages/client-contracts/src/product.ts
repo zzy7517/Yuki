@@ -291,8 +291,6 @@ export interface ProjectView {
    * reports they have not seen. Off by default. Absent from an older host.
    */
   shareReports?: boolean;
-  /** Use the built-in i-have-adhd style for project sessions. Off by default, absent on older hosts. */
-  adhdMode?: boolean;
   /**
    * Project-level Rust build acceleration override (`inherit` follows its host,
    * `enabled` forces it on when installed, `disabled` forces stock Cargo).
@@ -356,10 +354,12 @@ export interface ChatArchiveSettings {
 }
 
 /**
- * How a chat is named after what is said in it, on `conversations`. A chat that was renamed by
- * hand keeps that name whatever this says.
+ * Global reply style and title preferences on `conversations`. A chat renamed by hand keeps
+ * that name regardless of the title settings.
  */
 export interface ChatNamingSettings {
+  /** Global i-have-adhd reply style for new sessions. Off by default, absent on older hosts. */
+  adhdMode?: boolean;
   /**
    * `off` keeps the original name. `derived` uses the first message. The default
    * `session` uses that fallback until the runtime supplies a title. `refined`
@@ -1688,7 +1688,6 @@ export interface ProjectArgs {
     archived?: boolean;
     /** Whether the project's agents are told of task reports they have not seen. */
     shareReports?: boolean;
-    adhdMode?: boolean;
     /** Project-level Rust build acceleration mode: inherit host setting, enable, or disable. */
     rustAcceleration?: RustAccelerationMode;
   };
@@ -2101,9 +2100,10 @@ export interface ConversationArgs {
     answer: ChatAnswer;
   };
   /**
-   * Change how single-member chats are named. Omitted fields keep their existing values.
+   * Change reply style or how single-member chats are named. Omitted fields keep their existing values.
    */
   setSettings: {
+    adhdMode?: boolean;
     mode?: ChatNamingMode;
     agentId?: string | null;
     model?: string | null;
