@@ -1,5 +1,6 @@
 import { type JSX, cleanup, computed, effect, signal, View } from "nsh";
 import {
+  Button,
   colors,
   Icon,
   Label,
@@ -9,17 +10,26 @@ import {
 } from "../../components";
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
-import { showToast } from "../../components/toast";
-import { border, icon, radius, space, weight } from "../../components/tokens";
+import { showToast, undoMs } from "../../components/toast";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import { follow, useHost } from "../../services/host";
 import { rowFocus } from "../../services/inbox-trail";
-import { Disclosure } from "../../ui";
+import { Disclosure, Tooltip } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { NeedsYouDrawer } from "./needs-you-drawer";
 import {
   NeedHeroCard,
   type NeedMessageKey,
+  type NeedResolvedMeta,
   NeedReportRow,
 } from "./needs-you-item";
 import { needsYou, type Need, type Needs } from "./needs-you-model";
@@ -31,12 +41,16 @@ import {
   resolveNeedSelection,
 } from "./needs-you-preview";
 
+const tooltipMaxWidth = 320;
+const HERO_COOLDOWN_MS = 350;
+
 interface Navigation {
   items: Needs;
   layout?: Layout;
   onTask: (id: string) => void;
   onConversation?: ((id: string) => void) | undefined;
   onChannels?: (() => void) | undefined;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
 }
 
 /** A single live projection feeds both the tab count and the panel, even while another tab is selected. */
@@ -68,6 +82,7 @@ export function useNeedsYou(enabled: () => boolean): () => Needs {
 }
 
 export function NeedsYou(props: Navigation): JSX.Element {
+  const host = useHost();
   const c = colors();
   const screen = Screen();
   const phone = (): boolean => (props.layout ?? screen()) === "phone";
@@ -86,6 +101,26 @@ export function NeedsYou(props: Navigation): JSX.Element {
   const feedbackById = signal<Record<string, string>>({});
   const returningById = signal<Record<string, boolean>>({});
   const reportsOpen = signal(props.items.actions.length === 0);
+  const markingAllRead = signal(false);
+
+  const heroCooling = signal(false);
+  let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(cooldownTimer));
+
+  function clearHeroCooldown(): void {
+    clearTimeout(cooldownTimer);
+    cooldownTimer = undefined;
+    if (heroCooling()) heroCooling.set(false);
+  }
+
+  function triggerHeroCooldown(): void {
+    clearTimeout(cooldownTimer);
+    heroCooling.set(true);
+    cooldownTimer = setTimeout(() => {
+      cooldownTimer = undefined;
+      heroCooling.set(false);
+    }, HERO_COOLDOWN_MS);
+  }
 
   const activeAction = computed(() =>
     resolveNeedSelection(
@@ -197,10 +232,15 @@ export function NeedsYou(props: Navigation): JSX.Element {
     scope: "actions" | "reports",
     item: Need,
     index: number,
+    options?: { returning?: boolean },
   ): void {
+    clearHeroCooldown();
     if (scope === "actions") {
       selectedActionId.set(item.id);
       lastActionIndex.set(index);
+    }
+    if (options?.returning) {
+      returningById.update((prev) => ({ ...prev, [item.id]: true }));
     }
     drawerScope.set(scope);
     drawerId.set(item.id);
@@ -208,6 +248,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
   }
 
   function closeDrawer(): void {
+    clearHeroCooldown();
     const id = drawerId();
     if (id && returningById()[id] && !(feedbackById()[id] ?? "").trim()) {
       returningById.update((prev) => {
@@ -218,6 +259,16 @@ export function NeedsYou(props: Navigation): JSX.Element {
     }
     drawerScope.set(undefined);
     drawerId.set(undefined);
+  }
+
+  function stepAction(delta: -1 | 1): void {
+    const list = props.items.actions;
+    const nextIdx = activeAction().index + delta;
+    const next = list[nextIdx];
+    if (!next) return;
+    clearHeroCooldown();
+    selectedActionId.set(next.id);
+    lastActionIndex.set(nextIdx);
   }
 
   function stepDrawer(delta: -1 | 1): void {
@@ -233,7 +284,31 @@ export function NeedsYou(props: Navigation): JSX.Element {
     }
   }
 
-  function handleResolved(item: Need, toastKey: NeedMessageKey): void {
+  function showNeedToast(
+    title: string,
+    undo?: () => Promise<unknown>,
+  ): void {
+    if (undo) {
+      showToast({
+        title,
+        duration: undoMs,
+        action: {
+          label: uiText("undo"),
+          onPress: () => {
+            void host.action(undo);
+          },
+        },
+      });
+    } else {
+      showToast({ title });
+    }
+  }
+
+  function handleResolved(
+    item: Need,
+    toastKey: NeedMessageKey,
+    meta?: NeedResolvedMeta,
+  ): void {
     feedbackById.update((prev) => {
       if (!(item.id in prev)) return prev;
       const next = { ...prev };
@@ -246,8 +321,39 @@ export function NeedsYou(props: Navigation): JSX.Element {
       delete next[item.id];
       return next;
     });
-    if (drawerScope()) {
-      showToast({ title: uiText(toastKey) });
+    // Briefly guard hero-card mutating actions after a direct hero resolution advances to another item.
+    if (
+      !drawerScope() &&
+      item.kind !== "report" &&
+      props.items.actions.some((entry) => entry.id !== item.id)
+    ) {
+      triggerHeroCooldown();
+    }
+    showNeedToast(uiText(toastKey), meta?.undo);
+  }
+
+  async function markAllReportsRead(): Promise<void> {
+    if (
+      markingAllRead() ||
+      host.state().status !== "open" ||
+      !host.can("inbox.markRead")
+    ) {
+      return;
+    }
+    const ids = props.items.reports.map((entry) => entry.id);
+    if (ids.length === 0) return;
+    markingAllRead.set(true);
+    try {
+      const result = await host.action(() =>
+        host.call("inbox", "markRead", { ids, unread: false }),
+      );
+      if (result === undefined) return;
+      showNeedToast(
+        uiText("needsToastAllRead", { count: ids.length }),
+        () => host.call("inbox", "markRead", { ids, unread: true }),
+      );
+    } finally {
+      markingAllRead.set(false);
     }
   }
 
@@ -270,8 +376,20 @@ export function NeedsYou(props: Navigation): JSX.Element {
                 index={activeAction().index}
                 total={props.items.actions.length}
                 now={now()}
+                cooling={heroCooling()}
+                hasDraftFeedback={Boolean(
+                  entry().kind === "review" &&
+                    (feedbackById()[entry().id] ?? "").trim(),
+                )}
+                onPrev={() => stepAction(-1)}
+                onNext={() => stepAction(1)}
                 onOpenDrawer={() =>
                   openDrawer("actions", entry(), activeAction().index)
+                }
+                onOpenFeedback={() =>
+                  openDrawer("actions", entry(), activeAction().index, {
+                    returning: true,
+                  })
                 }
                 onResolved={handleResolved}
               />
@@ -314,10 +432,26 @@ export function NeedsYou(props: Navigation): JSX.Element {
             <Each of={props.items.actions} key={(entry) => entry.id}>
               {(entry, index) => {
                 const isSelected = () => activeAction().id === entry().id;
+                const info = () => describeNeed(entry());
                 const title = () => queueTitleFor(entry());
                 const time = () => formatNeedTime(entry(), now());
+                const tooltipTitle = () =>
+                  entry().kind === "permission" ? info().title : title();
+                const tooltipMeta = () =>
+                  [
+                    uiText(needKindLabel[entry().kind]),
+                    info().eyebrowOrigin,
+                    time().full,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
                 const a11yLabel = () =>
-                  [uiText(needKindLabel[entry().kind]), title(), time().full]
+                  [
+                    uiText(needKindLabel[entry().kind]),
+                    info().eyebrowOrigin,
+                    title(),
+                    time().full,
+                  ]
                     .filter(Boolean)
                     .join(" · ");
                 const press = createPressable({
@@ -330,6 +464,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
                     if (isSelected()) {
                       openDrawer("actions", entry(), index());
                     } else {
+                      clearHeroCooldown();
                       selectedActionId.set(entry().id);
                       lastActionIndex.set(index());
                     }
@@ -346,6 +481,23 @@ export function NeedsYou(props: Navigation): JSX.Element {
                     onPress={press.press}
                     hoverStyle={canHover ? press.hoverStyle() : undefined}
                     focusVisibleStyle={press.focusVisibleStyle()}
+                    tooltip={
+                      <Tooltip
+                        delay={300}
+                        placement="top"
+                        align="start"
+                        offset={space[4]}
+                        margin={space[8]}
+                        style={{ maxWidth: tooltipMaxWidth, gap: space[4] }}
+                      >
+                        <Label variant="small" weight={weight.medium}>
+                          {tooltipTitle()}
+                        </Label>
+                        <Label variant="caption" tone="muted">
+                          {tooltipMeta()}
+                        </Label>
+                      </Tooltip>
+                    }
                     style={{
                       ...row,
                       gap: space[8],
@@ -390,39 +542,69 @@ export function NeedsYou(props: Navigation): JSX.Element {
         </View>
       </If>
 
-      {/* Partition C: Collapsible FYI reports (collapsed by default; auto-opens when actions === 0) */}
+      {/* Partition C: Collapsible FYI reports (borderless section header, zero double borders) */}
       <If when={props.items.reports.length > 0}>
         <View testID="needs-reports-fold" style={{ gap: space[4] }}>
           <Disclosure.Root open={reportsOpen} onOpenChange={reportsOpen.set}>
-            <Disclosure.Trigger
-              label={uiText("needsReports", {
-                count: props.items.reports.length,
-              })}
+            <View
+              testID="needs-reports-header"
               style={{
-                paddingHorizontal: space[12],
-                paddingVertical: space[8],
-                borderRadius: radius.md,
-                borderWidth: border.hair,
-                borderColor: c().border,
-                backgroundColor: c().surface,
+                ...row,
+                justifyContent: "space-between",
+                gap: space[8],
+                minHeight: control.sm,
               }}
             >
-              <Label
-                variant="caption"
-                tone="faint"
-                lines={1}
-                style={{ flex: 1, minWidth: 0 }}
-              >
-                {uiText("needsReports", {
+              <Disclosure.Trigger
+                label={uiText("needsReports", {
                   count: props.items.reports.length,
                 })}
-              </Label>
-            </Disclosure.Trigger>
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  paddingHorizontal: space[4],
+                  paddingVertical: space[4],
+                  borderRadius: radius.sm,
+                }}
+              >
+                <Label
+                  variant="caption"
+                  tone="faint"
+                  weight={weight.medium}
+                  lines={1}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {uiText("needsReports", {
+                    count: props.items.reports.length,
+                  })}
+                </Label>
+              </Disclosure.Trigger>
+              <If when={reportsOpen() && props.items.reports.length > 1}>
+                <Button
+                  testID="needs-reports-mark-all-read"
+                  tone="ghost"
+                  labelTone="muted"
+                  hoverTone="ink"
+                  size={control.sm}
+                  labelVariant="caption"
+                  label={uiText("needsMarkAllReadShort")}
+                  accessibilityLabel={uiText("inboxMarkAllRead")}
+                  disabled={
+                    markingAllRead() || host.state().status !== "open"
+                  }
+                  busy={markingAllRead()}
+                  onPress={() => void markAllReportsRead()}
+                />
+              </If>
+            </View>
             <Disclosure.Content>
               <View
                 testID="needs-reports-box"
                 style={{
-                  marginTop: space[4],
                   backgroundColor: c().canvas,
                   borderWidth: border.hair,
                   borderColor: c().border,
@@ -471,6 +653,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
             onPrev={() => stepDrawer(-1)}
             onNext={() => stepDrawer(1)}
             onOpenSource={openSource}
+            onOpenArtifact={props.onOpenArtifact}
             onResolved={handleResolved}
             onClose={closeDrawer}
           />

@@ -39,6 +39,12 @@ export const inboxMessages = {
   needsExpiresMin: ["{{count}}m left", "剩 {{count}}m"],
   needsExpiresHour: ["{{count}}h left", "剩 {{count}}h"],
   needsMarkReadShort: ["Read", "已读"],
+  needsMarkAllReadShort: ["Mark all read", "全部已读"],
+  needsDraftFeedbackHint: [
+    "Unsent feedback draft · Continue",
+    "有未发打回草稿 · 继续编辑",
+  ],
+  needsRelatedArtifacts: ["Related artifacts", "关联产物"],
   needsDraftBacklogMeta: ["Starts in backlog", "创建后进入积压"],
   needsDraftStartMeta: ["Starts immediately", "创建后立即启动"],
   needsToastApproved: ["Delivery accepted", "已验收通过"],
@@ -50,6 +56,10 @@ export const inboxMessages = {
   needsToastDenied: ["Access denied", "已拒绝私聊"],
   needsToastAnswered: ["Answer sent", "已发送回答"],
   needsToastRead: ["Marked as read", "已标为已读"],
+  needsToastAllRead: [
+    "Marked {{count}} reports as read",
+    "已将 {{count}} 条汇报标为已读",
+  ],
   inboxMarkRead: ["Mark as read", "标为已读"],
   inboxMarkUnread: ["Mark as unread", "标为未读"],
   inboxArchive: ["Archive", "归档"],

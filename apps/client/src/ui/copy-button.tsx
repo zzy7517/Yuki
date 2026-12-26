@@ -7,6 +7,7 @@ import { Button } from "./button";
 const COPIED_RESET_MS = 2500;
 
 export function CopyButton(props: {
+  testID?: string;
   /** Text (or lazy getter) written to the clipboard when pressed. */
   value: string | (() => string);
   label: string;
@@ -42,6 +43,7 @@ export function CopyButton(props: {
 
   return (
     <Button
+      testID={props.testID}
       label={copied() ? (props.copiedLabel ?? uiText("copied")) : props.label}
       icon={copied() ? "check" : "copy"}
       iconOnly={props.iconOnly}

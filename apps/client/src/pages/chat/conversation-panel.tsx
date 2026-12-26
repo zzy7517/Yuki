@@ -357,6 +357,7 @@ export function ConversationPanel(props: {
                   onTask={props.onTask}
                   onConversation={props.onNeedConversation}
                   onChannels={props.onNeedChannels}
+                  onOpenArtifact={props.onOpenArtifact}
                 />
               </SmoothScroll>
             </View>
