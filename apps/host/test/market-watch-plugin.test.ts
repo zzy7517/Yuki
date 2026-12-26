@@ -1,5 +1,5 @@
 import { assert, expect, it, onTestFinished, vi } from "vitest";
-import { tickerReader } from "../src/plugins/market-watch/bitget";
+import { tickerEvent, tickerReader } from "../src/plugins/market-watch/bitget";
 import { MarketStream } from "../src/plugins/market-watch/stream";
 import { connect } from "./client";
 import { refused, registryOf, until, World } from "./world";
@@ -17,6 +17,20 @@ const btc = {
 function response(data: unknown): Response {
   return Response.json({ code: "00000", requestTime, data });
 }
+
+it("preserves the exchange send time separately from the contract observation", () => {
+  const event = tickerEvent(
+    JSON.stringify({
+      arg: { instType: "USDT-FUTURES", channel: "ticker", instId: btc.symbol },
+      data: [{ ...btc, ts: String(requestTime - 59_000) }],
+      ts: requestTime,
+    }),
+  );
+  expect(event).toMatchObject({
+    updatedAt: requestTime - 59_000,
+    sentAt: requestTime,
+  });
+});
 
 async function setup(startEnabled = true) {
   const sockets = fakeExchange();
@@ -367,34 +381,101 @@ it("shares one exchange feed but filters, replaces and releases watches per clie
   expect(sockets[1]?.readyState).toBe(3);
 });
 
-it("retries rejected subscriptions without reconnecting healthy symbols", () => {
+function heartbeatFeed(symbols: string[]) {
   vi.useFakeTimers();
-  onTestFinished(() => {
-    vi.useRealTimers();
-  });
   const sockets = fakeExchange();
   const stream = new MarketStream();
-  try {
-    const peer = { id: 1, emit: vi.fn(), onDrop: () => vi.fn() };
-    stream.watch(peer, ["BTCUSDT", "ETHUSDT"]);
-    const socket = sockets[0];
-    assert.isDefined(socket);
-    socket.open();
-    socket.quote("BTCUSDT");
-    socket.receive(JSON.stringify({ event: "error", op: "subscribe" }));
-    vi.advanceTimersByTime(25_000);
-    socket.receive("pong");
-    expect(socket.sent).toHaveLength(2);
-    vi.advanceTimersByTime(5000);
-    expect(socket.sent[2]).toContain("ETHUSDT");
-    expect(socket.sent[2]).not.toContain("BTCUSDT");
-    socket.quote("ETHUSDT");
-    vi.advanceTimersByTime(1000);
-    expect(peer.emit).toHaveBeenCalledTimes(2);
-    expect(sockets).toHaveLength(1);
-  } finally {
+  onTestFinished(() => {
     stream.stop();
-  }
+    vi.useRealTimers();
+  });
+  const peer = { id: 1, emit: vi.fn(), onDrop: () => vi.fn() };
+  stream.watch(peer, symbols);
+  const socket = sockets[0];
+  assert.isDefined(socket);
+  socket.open();
+  let elapsed = 0;
+  const advance = (seconds: number) => {
+    for (let i = 0; i < seconds; i++) {
+      vi.advanceTimersByTime(1000);
+      if (++elapsed % 25 === 0) socket.receive("pong");
+    }
+  };
+  const retries = () =>
+    socket.sent.slice(1).filter((frame) => frame !== "ping");
+  return { socket, sockets, peer, advance, retries };
+}
+
+const singleSubscribe = (instId: string) =>
+  JSON.stringify({
+    op: "subscribe",
+    args: [{ instType: "USDT-FUTURES", channel: "ticker", instId }],
+  });
+
+it("retries rejected subscriptions without reconnecting healthy symbols", () => {
+  const { socket, sockets, peer, advance, retries } = heartbeatFeed([
+    "BTCUSDT",
+    "ETHUSDT",
+  ]);
+  socket.quote("BTCUSDT");
+  socket.receive(JSON.stringify({ event: "error", op: "subscribe" }));
+  advance(25);
+  expect(socket.sent).toHaveLength(2);
+  advance(5);
+  expect(retries()).toEqual([singleSubscribe("ETHUSDT")]);
+  socket.quote("ETHUSDT");
+  advance(1);
+  expect(peer.emit).toHaveBeenCalledTimes(2);
+  expect(sockets).toHaveLength(1);
+});
+
+it("recovers a silent ticker while the heartbeat and other tickers keep flowing", () => {
+  const { socket, sockets, peer, advance, retries } = heartbeatFeed([
+    "BTCUSDT",
+    "ETHUSDT",
+  ]);
+  socket.quote("BTCUSDT");
+  socket.quote("ETHUSDT");
+  advance(29);
+  socket.quote("BTCUSDT", requestTime + 1);
+  socket.quote("ETHUSDT"); // Replaying the last timestamp does not restore the feed.
+  expect(retries()).toEqual([]);
+  advance(1);
+  expect(retries()).toEqual([singleSubscribe("ETHUSDT")]);
+  socket.quote("ETHUSDT", requestTime + 2);
+  advance(1);
+  expect(peer.emit).toHaveBeenCalledTimes(4);
+  expect(peer.emit).toHaveBeenLastCalledWith(
+    "quote",
+    expectedEvent("ETHUSDT", requestTime + 2).data,
+  );
+  expect(sockets).toHaveLength(1);
+});
+
+it("isolates a rejected batch so a delisted ticker cannot starve the next one", () => {
+  const { socket, sockets, peer, advance, retries } = heartbeatFeed([
+    "OLDUSDT",
+    "BTCUSDT",
+  ]);
+  const rejection = JSON.stringify({ event: "error", op: "subscribe" });
+  socket.receive(rejection);
+  advance(30);
+  expect(retries()).toEqual([singleSubscribe("OLDUSDT")]);
+  socket.receive(rejection);
+  advance(29);
+  expect(retries()).toHaveLength(1);
+  advance(1);
+  expect(retries()).toEqual([
+    singleSubscribe("OLDUSDT"),
+    singleSubscribe("BTCUSDT"),
+  ]);
+  socket.quote("BTCUSDT");
+  advance(1);
+  expect(peer.emit).toHaveBeenCalledWith(
+    "quote",
+    expectedEvent("BTCUSDT", requestTime).data,
+  );
+  expect(sockets).toHaveLength(1);
 });
 
 it("caps control traffic, detects missing pongs and backs off without reviving a stopped feed", () => {

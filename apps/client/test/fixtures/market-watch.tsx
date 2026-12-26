@@ -30,7 +30,7 @@ function quote(symbol: string, last: number): MarketQuote {
 
 function Market() {
   const page = signal(true);
-  const market = createMarketWatch(() => (page() ? "page" : "sidebar"));
+  const market = createMarketWatch(page);
   return (
     <MarketContext.Provider value={market}>
       <Button label="Switch view" onPress={() => page.set(!page())} />
@@ -62,11 +62,15 @@ function Fixture() {
       subscribers.delete(fn);
     };
   };
-  const push = () => {
+  const push = (offset: number, sentAt?: number) => {
     for (const listener of subscribers)
       listener({
         name: "quote",
-        data: { quote: quote("BTCUSDT", 107.75), updatedAt: timestamp + 1000 },
+        data: {
+          quote: quote("BTCUSDT", 107.75),
+          updatedAt: timestamp + offset,
+          sentAt,
+        },
       });
   };
   let release: () => void = () => {};
@@ -78,6 +82,7 @@ function Fixture() {
   const stops = signal(0);
   let failQuotes = variant.includes("error");
   let failCandles = failQuotes;
+  let failSymbols = failQuotes;
   host.call = (async (
     target: string,
     action: string,
@@ -90,7 +95,18 @@ function Fixture() {
         if (!args.symbols?.length) stops.update((count) => count + 1);
         return { ok: true };
       case "symbols":
-        return { symbols: Object.keys(prices) };
+        if (failSymbols) {
+          failSymbols = false;
+          throw new Error("Unavailable symbols");
+        }
+        return {
+          symbols: variant.includes("many")
+            ? [
+                ...Array.from({ length: 50 }, (_, i) => `A${i}USDT`),
+                ...Object.keys(prices),
+              ]
+            : Object.keys(prices),
+        };
       case "quotes":
         if (failQuotes) {
           failQuotes = false;
@@ -99,7 +115,7 @@ function Fixture() {
         if (variant.includes("hold")) await pending;
         return {
           quotes: args.symbols?.map((symbol) => ({
-            ...quote(symbol, prices[symbol]),
+            ...quote(symbol, prices[symbol] ?? 502),
             asOf: timestamp,
           })),
           // The HTTP envelope is newer than the streamed quote, but its price is older.
@@ -115,7 +131,8 @@ function Fixture() {
           throw new Error("Unavailable candles");
         }
         const start =
-          prices[args.symbol ?? ""] + (args.interval === "1H" ? 10 : 0);
+          (prices[args.symbol ?? ""] ?? 502) +
+          (args.interval === "1H" ? 10 : 0);
         const step = args.interval === "1H" ? 3_600_000 : 900_000;
         return {
           candles: Array.from({ length: 20 }, (_, i) => ({
@@ -137,7 +154,12 @@ function Fixture() {
       <Palette.Provider value={() => palette("light", "default")}>
         <View style={{ flex: 1 }}>
           <View style={{ flexDirection: "row" }}>
-            <Button label="Push quote" onPress={push} />
+            <Button label="Push quote" onPress={() => push(1000)} />
+            <Button
+              label="Late tick"
+              onPress={() => push(1000, timestamp + 60000)}
+            />
+            <Button label="Fresh tick" onPress={() => push(61000)} />
             <Button label="Release snapshot" onPress={release} />
             <Text>{`watch=${watched()}`}</Text>
             <Text>{`stops=${stops()}`}</Text>

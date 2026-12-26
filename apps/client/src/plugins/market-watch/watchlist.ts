@@ -64,6 +64,7 @@ export function watchlistFor(host: string) {
 
 export function matchingSymbols(symbols: string[], query: string): string[] {
   const term = query.trim().toUpperCase();
+  if (!term) return symbols;
   const exact = term.endsWith("USDT") ? term : `${term}USDT`;
   const rank = (symbol: string) =>
     symbol === exact ? 0 : symbol.startsWith(term) ? 1 : 2;

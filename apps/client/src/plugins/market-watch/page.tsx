@@ -27,6 +27,7 @@ import { MarketChart } from "./chart";
 import { useMarketWatch } from "./feed";
 import { changeTone, marketChange, marketPrice } from "./format";
 import { SymbolPicker } from "./picker";
+import { marketRead } from "./read";
 
 const listWidth = 312;
 const changeWidth = 80;
@@ -40,63 +41,36 @@ function useCandles() {
   const market = useMarketWatch();
   const host = useHost();
   const bars = signal<MarketCandle[]>([]);
-  const failed = signal(false);
-  const busy = signal(false);
+  const read = marketRead();
   const interval = computed(() => market.prefs().interval);
   const selected = computed(() =>
     market.ready() ? market.prefs().selected : "",
   );
   const available = computed(() => host.can("marketWatch.candles"));
-  let refresh = () => {};
   effect(() => {
     const symbol = selected();
     const period = interval();
     bars.set([]);
-    failed.set(false);
-    busy.set(false);
     if (!symbol || !market.online() || !available()) return;
-    let active = true;
-    let pending = false;
-    const load = async () => {
-      if (pending || !active) return;
-      pending = true;
-      busy.set(true);
-      try {
-        const result = await host.call("marketWatch", "candles", {
-          symbol,
-          interval: period,
-        });
-        if (!active) return;
-        failed.set(false);
-        bars.set(result.candles);
-      } catch {
-        if (active) failed.set(true);
-      } finally {
-        pending = false;
-        if (active) busy.set(false);
-      }
-    };
-    refresh = () => void load();
-    refresh();
-    const timer = setInterval(refresh, chartRefreshMs);
-    cleanup(() => {
-      active = false;
-      clearInterval(timer);
-      refresh = () => {};
-    });
+    read.start(
+      () => host.call("marketWatch", "candles", { symbol, interval: period }),
+      ({ candles }) => bars.set(candles),
+    );
+    const timer = setInterval(read.refresh, chartRefreshMs);
+    cleanup(() => clearInterval(timer));
   });
-  return { bars, failed, busy, refresh: () => refresh() };
+  return { bars, ...read };
 }
 
 function SymbolRow(props: {
   symbol: string;
   touch: boolean;
   onSelect: () => void;
-  onRemove: () => void;
+  onRemove?: (() => void) | undefined;
 }) {
   const c = colors();
   const market = useMarketWatch();
-  const quote = computed(() => market.reading(props.symbol)?.quote);
+  const quote = computed(() => market.reading(props.symbol));
   const selected = () => market.prefs().selected === props.symbol;
   const stale = () => market.stale(props.symbol);
   const press = createPressable({
@@ -161,18 +135,20 @@ function SymbolRow(props: {
           )}
         </If>
       </View>
-      <Button
-        testID={`market-remove-${props.symbol}`}
-        label={uiText("marketRemove", { symbol: props.symbol })}
-        tooltip={uiText("marketRemove", { symbol: props.symbol })}
-        icon="close"
-        iconOnly
-        iconSize={icon.sm}
-        labelTone="muted"
-        size={props.touch ? control.touch : control.md}
-        tone="ghost"
-        onPress={props.onRemove}
-      />
+      <If when={props.onRemove}>
+        <Button
+          testID={`market-remove-${props.symbol}`}
+          label={uiText("marketRemove", { symbol: props.symbol })}
+          tooltip={uiText("marketRemove", { symbol: props.symbol })}
+          icon="close"
+          iconOnly
+          iconSize={icon.sm}
+          labelTone="muted"
+          size={props.touch ? control.touch : control.md}
+          tone="ghost"
+          onPress={() => props.onRemove?.()}
+        />
+      </If>
     </View>
   );
 }
@@ -190,10 +166,10 @@ function QuoteHeader() {
       return uiText(
         market.refreshing() ? "marketLoading" : "marketUnavailable",
       );
-    const time = new Date(current.updatedAt);
+    const time = new Date(current.asOf);
     return uiText(current.streamed ? "marketUpdated" : "marketSnapshot", {
       time:
-        clock24(current.updatedAt) +
+        clock24(current.asOf) +
         ":" +
         String(time.getSeconds()).padStart(2, "0"),
     });
@@ -215,7 +191,7 @@ function QuoteHeader() {
           {status()}
         </Label>
       </View>
-      <If when={item()?.quote}>
+      <If when={item()}>
         {(q) => (
           <>
             <View style={{ ...row, gap: space[12], flexWrap: "wrap" }}>
@@ -278,6 +254,8 @@ export function MarketWatchPage(props: {
   const touch = () => props.layout !== "desktop";
   const prefs = market.prefs;
   const picker = signal(false);
+  const editable = () => host.can("marketWatch.symbols");
+  const full = () => prefs().symbols.length >= MARKET_WATCH_LIMIT;
   const width = signal(0);
   const split = () => width() >= splitWidth;
   const candles = useCandles();
@@ -286,7 +264,7 @@ export function MarketWatchPage(props: {
   function select(symbol: string) {
     const current = prefs();
     const existing = current.symbols.includes(symbol);
-    if (!existing && current.symbols.length >= MARKET_WATCH_LIMIT) return;
+    if (!existing && full()) return;
     market.save({
       ...current,
       selected: symbol,
@@ -330,13 +308,13 @@ export function MarketWatchPage(props: {
             candles.refresh();
           }}
         />
-        <If when={host.can("marketWatch.symbols")}>
+        <If when={editable()}>
           <Button
             label={uiText("marketAdd")}
             icon="plus"
             testID="market-add"
             tone="plain"
-            disabled={!market.ready() || !market.online()}
+            disabled={!market.ready() || !market.online() || full()}
             size={touch() ? control.touch : control.md}
             onPress={() => picker.set(true)}
           />
@@ -358,7 +336,13 @@ export function MarketWatchPage(props: {
             when={market.ready() && prefs().selected}
             else={
               <Empty
-                title={uiText(market.ready() ? "marketEmpty" : "marketLoading")}
+                title={uiText(
+                  !market.ready()
+                    ? "marketLoading"
+                    : editable()
+                      ? "marketEmpty"
+                      : "marketUnavailable",
+                )}
                 style={{ height: chartPlaceholder }}
               />
             }
@@ -420,7 +404,11 @@ export function MarketWatchPage(props: {
                   style={{
                     ...row,
                     paddingLeft: space[8],
-                    paddingRight: touch() ? control.touch : control.md,
+                    paddingRight: editable()
+                      ? touch()
+                        ? control.touch
+                        : control.md
+                      : 0,
                     paddingVertical: space[8],
                     borderBottomWidth: border.hair,
                     borderColor: c().border,
@@ -450,11 +438,11 @@ export function MarketWatchPage(props: {
                       symbol={symbol()}
                       touch={touch()}
                       onSelect={() => select(symbol())}
-                      onRemove={() => remove(symbol())}
+                      onRemove={editable() ? () => remove(symbol()) : undefined}
                     />
                   )}
                 </Each>
-                <If when={prefs().symbols.length >= MARKET_WATCH_LIMIT}>
+                <If when={editable() && full()}>
                   <Label variant="small" tone="muted">
                     {uiText("marketListLimit")}
                   </Label>
@@ -484,7 +472,7 @@ export function MarketWatchPage(props: {
           </View>
         </View>
       </SmoothScroll>
-      <If when={picker() && host.can("marketWatch.symbols")}>
+      <If when={picker() && editable()}>
         <SymbolPicker
           phone={phone()}
           onSelect={select}

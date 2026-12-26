@@ -119,18 +119,9 @@ function ticker(row: Record<string, unknown>): MarketQuote | undefined {
 }
 
 /** Ignore unrelated frames, acknowledgements, and malformed or mismatched updates. */
-export function tickerEvent(
-  text: string,
-): MarketQuoteEvent | "subscriptionError" | undefined {
+export function tickerEvent(text: string): MarketQuoteEvent | undefined {
   try {
     const message: unknown = JSON.parse(text);
-    if (
-      isRecord(message) &&
-      message.event === "error" &&
-      message.op !== "unsubscribe"
-    ) {
-      return "subscriptionError";
-    }
     if (
       !isRecord(message) ||
       !isRecord(message.arg) ||
@@ -148,7 +139,11 @@ export function tickerEvent(
     if (!quote || quote.symbol !== message.arg.instId) {
       return undefined;
     }
-    return { quote, updatedAt: timestamp(row.ts ?? message.ts) };
+    return {
+      quote,
+      updatedAt: timestamp(row.ts ?? message.ts),
+      ...(message.ts == null ? {} : { sentAt: timestamp(message.ts) }),
+    };
   } catch {
     return undefined;
   }

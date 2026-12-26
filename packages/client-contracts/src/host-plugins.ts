@@ -248,7 +248,10 @@ export interface MarketQuote {
 /** One connection-scoped marketWatch event named quote, with exchange time in Unix milliseconds. */
 export interface MarketQuoteEvent {
   quote: MarketQuote;
+  /** Time of the quote, used for ordering. */
   updatedAt: number;
+  /** Exchange push time, when provided separately from the quote time. */
+  sentAt?: number;
 }
 
 export interface MarketSnapshotQuote extends MarketQuote {

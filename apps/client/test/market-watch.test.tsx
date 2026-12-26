@@ -94,7 +94,76 @@ test("an old contract snapshot stays out of the Leader quote until a fresh tick 
   await app.waitFor("id:market-line >> text:Quotes delayed");
   expect(app.shows("id:market-line >> text:102")).toBe(false);
   await app.press("label:Push quote");
+  expect(app.shows("id:market-line >> text:Quotes delayed")).toBe(true);
+  await app.press("label:Fresh tick");
   await app.waitFor("id:market-line >> text:107.75");
+  app.dispose();
+});
+
+test("a late first tick stays delayed before a snapshot arrives", async () => {
+  const app = await open(fixture, {
+    ...viewport,
+    urlScheme: "yuki://fixture/hold",
+  });
+  await app.waitFor(all);
+  await app.press("label:Switch view");
+  await app.waitFor("text:watch=BTCUSDT");
+  await app.press("label:Late tick");
+  expect(app.shows("id:market-line >> text:107.75")).toBe(false);
+  await app.waitFor("id:market-line >> text:Quotes delayed");
+  await app.press("label:Fresh tick");
+  await app.waitFor("id:market-line >> text:107.75");
+  app.dispose();
+});
+
+test("an older snapshot price cannot replace the latest tick but its timestamp can mark it delayed", async () => {
+  const app = await open(fixture, {
+    ...viewport,
+    urlScheme: "yuki://fixture/hold-stale",
+  });
+  await app.waitFor(all);
+  await app.press("label:Push quote");
+  await app.waitFor("text:107.75");
+  await app.press("label:Release snapshot");
+  await app.waitFor("text:202");
+  expect(app.shows("text:107.75")).toBe(true);
+  await app.press("label:Switch view");
+  await app.waitFor("text:watch=BTCUSDT");
+  expect(app.shows("id:market-line >> text:Quotes delayed")).toBe(true);
+  app.dispose();
+});
+
+test("a full watchlist allows switching and enables adding again after one removal", async () => {
+  const symbols = [
+    "BTCUSDT",
+    "ETHUSDT",
+    ...Array.from({ length: 10 }, (_, i) => `A${i}USDT`),
+  ];
+  const app = await open(fixture, {
+    ...viewport,
+    storage: { [prefs]: JSON.stringify({ symbols }) },
+  });
+  await app.waitFor("text:O 102");
+  expect(app.enabled("id:market-add")).toBe(false);
+  await app.press("id:market-symbol-ETHUSDT");
+  await app.waitFor("text:O 202");
+  await app.press("id:market-remove-BTCUSDT");
+  await app.waitUntil(() => app.enabled("id:market-add"));
+  app.dispose();
+});
+
+test("a contract after the first 40 results can be added by scrolling", async () => {
+  const app = await open(fixture, {
+    ...viewport,
+    urlScheme: "yuki://fixture/many",
+  });
+  await app.waitFor(all);
+  await app.press("id:market-add");
+  await app.waitFor("id:market-result-A0USDT");
+  await app.scroll("id:market-result-A0USDT", 5000);
+  await app.waitFor("id:market-result-XRPUSDT");
+  await app.press("id:market-result-XRPUSDT");
+  await app.waitFor("text:O 402");
   app.dispose();
 });
 
@@ -119,7 +188,7 @@ test("an empty watchlist remains empty and can be repopulated from contract sear
   restored.dispose();
 });
 
-test("manual refresh recovers quotes and candles after independent failures", async () => {
+test("manual refresh and retry recover quotes, candles and contract search independently", async () => {
   const app = await open(fixture, {
     ...viewport,
     urlScheme: "yuki://fixture/error",
@@ -132,5 +201,10 @@ test("manual refresh recovers quotes and candles after independent failures", as
   await app.waitFor("text:+1.25%");
   expect(app.shows("text:Quotes delayed")).toBe(false);
   expect(app.shows("text:Couldn’t update the chart")).toBe(false);
+  await app.press("id:market-add");
+  await app.waitFor("text:Couldn’t load contracts");
+  await app.press("label:Retry");
+  await app.waitFor("id:market-result-XRPUSDT");
+  expect(app.shows("text:Couldn’t load contracts")).toBe(false);
   app.dispose();
 });

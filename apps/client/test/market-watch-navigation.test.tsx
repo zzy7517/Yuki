@@ -55,6 +55,7 @@ test("the Leader quote opens Markets over the conversation and follows live oper
   await app.waitFor(page);
   await app.waitFor("id:market-symbol-ETHUSDT");
   expect(app.shows("id:market-add")).toBe(false);
+  expect(app.shows("id:market-remove-ETHUSDT")).toBe(false);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows(page));
   await app.waitFor(summary);

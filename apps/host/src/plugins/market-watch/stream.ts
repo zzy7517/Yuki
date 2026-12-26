@@ -2,18 +2,43 @@ import type { MarketQuoteEvent } from "@yuki/client-contracts";
 import type { PluginWirePeer } from "../types";
 import { tickerEvent } from "./bitget";
 
+const retrySeconds = 30;
+
 interface Watcher {
   peer: PluginWirePeer;
   symbols: Set<string>;
   detach: () => void;
 }
 
+interface Subscription {
+  symbol: string;
+  /** Local socket seconds since open at the latest subscribe or fresh tick. */
+  activity: number;
+  updatedAt: number;
+  pending: MarketQuoteEvent | undefined;
+}
+
+function send(
+  socket: WebSocket,
+  op: "subscribe" | "unsubscribe",
+  symbols: string[],
+): void {
+  socket.send(
+    JSON.stringify({
+      op,
+      args: symbols.map((instId) => ({
+        instType: "USDT-FUTURES",
+        channel: "ticker",
+        instId,
+      })),
+    }),
+  );
+}
+
 /** One public Bitget socket per active plugin. Each client sees only its latest selection. */
 export class MarketStream {
   readonly #watchers = new Map<number, Watcher>();
-  readonly #subscribed = new Set<string>();
-  readonly #pending = new Map<string, MarketQuoteEvent>();
-  readonly #lastSent = new Map<string, number>();
+  readonly #subscriptions = new Map<string, Subscription>();
   #socket: WebSocket | undefined;
   #tick: NodeJS.Timeout | undefined;
   #retry: NodeJS.Timeout | undefined;
@@ -64,9 +89,7 @@ export class MarketStream {
     const socket = this.#socket;
     this.#socket = undefined;
     socket?.close();
-    this.#subscribed.clear();
-    this.#pending.clear();
-    this.#lastSent.clear();
+    this.#subscriptions.clear();
   }
 
   #connect(): void {
@@ -74,7 +97,6 @@ export class MarketStream {
     this.#socket = socket;
     let waitingForPong = false;
     let seconds = 0;
-    let retryUnconfirmedAt: number | undefined;
     const reconnect = (): void => {
       if (socket !== this.#socket) {
         return;
@@ -98,23 +120,12 @@ export class MarketStream {
         return;
       }
       const event = tickerEvent(data);
-      if (event === "subscriptionError") {
-        // The exchange may reject an entire batch without identifying a symbol.
-        retryUnconfirmedAt ??= seconds + 30;
-        return;
-      }
-      if (!event) {
-        return;
-      }
-      const { symbol } = event.quote;
-      if (!this.#subscribed.has(symbol)) {
-        return;
-      }
-      const latest =
-        this.#pending.get(symbol)?.updatedAt ?? this.#lastSent.get(symbol) ?? 0;
-      if (event.updatedAt > latest) {
-        this.#pending.set(symbol, event);
-      }
+      if (!event) return;
+      const sub = this.#subscriptions.get(event.quote.symbol);
+      if (!sub || event.updatedAt <= sub.updatedAt) return;
+      sub.activity = seconds;
+      sub.updatedAt = event.updatedAt;
+      sub.pending = event;
     });
     socket.addEventListener("open", () => {
       if (socket !== this.#socket) {
@@ -122,7 +133,7 @@ export class MarketStream {
       }
       seconds = 0;
       this.#needsSync = true;
-      this.#sync(socket);
+      this.#sync(socket, seconds);
     });
     // Coalesce rapid selection changes and quote bursts. A silent handshake or lost
     // heartbeat follows the same backoff as a network failure.
@@ -142,30 +153,32 @@ export class MarketStream {
         socket.send("ping");
         waitingForPong = true;
       }
-      if (retryUnconfirmedAt !== undefined && seconds >= retryUnconfirmedAt) {
-        retryUnconfirmedAt = undefined;
-        // Keep working subscriptions and other clients' connections intact.
-        for (const symbol of this.#subscribed) {
-          if (!this.#lastSent.has(symbol) && !this.#pending.has(symbol)) {
-            this.#subscribed.delete(symbol);
-            this.#needsSync = true;
-          }
-        }
+      this.#sync(socket, seconds);
+      if (!this.#needsSync && seconds % retrySeconds === 0) {
+        this.#retryQuiet(socket, seconds);
       }
-      this.#sync(socket);
-      for (const [symbol, update] of this.#pending) {
+      for (const sub of this.#subscriptions.values()) {
+        if (!sub.pending) continue;
         for (const { peer, symbols } of this.#watchers.values()) {
-          if (symbols.has(symbol)) {
-            peer.emit("quote", update);
-          }
+          if (symbols.has(sub.symbol)) peer.emit("quote", sub.pending);
         }
-        this.#lastSent.set(symbol, update.updatedAt);
+        sub.pending = undefined;
       }
-      this.#pending.clear();
     }, 1000);
   }
 
-  #sync(socket: WebSocket): void {
+  // A rejected batch can hide a delisted contract. Retry just the oldest
+  // quiet subscription, preferring those that have never produced a quote.
+  #retryQuiet(socket: WebSocket, seconds: number): void {
+    const oldest = [...this.#subscriptions.values()].sort(
+      (a, b) => a.activity - b.activity || a.updatedAt - b.updatedAt,
+    )[0];
+    if (!oldest || seconds - oldest.activity < retrySeconds) return;
+    send(socket, "subscribe", [oldest.symbol]);
+    oldest.activity = seconds;
+  }
+
+  #sync(socket: WebSocket, seconds: number): void {
     if (!this.#needsSync) {
       return;
     }
@@ -176,12 +189,14 @@ export class MarketStream {
         wanted.add(symbol);
       }
     }
-    // At most two messages each tick, each under Bitget's 4096-byte limit.
-    for (const op of ["unsubscribe", "subscribe"]) {
+    // At most two selection changes per tick, each under Bitget's 4096-byte limit.
+    for (const op of ["unsubscribe", "subscribe"] as const) {
       const diff =
         op === "subscribe"
-          ? [...wanted].filter((symbol) => !this.#subscribed.has(symbol))
-          : [...this.#subscribed].filter((symbol) => !wanted.has(symbol));
+          ? [...wanted].filter((symbol) => !this.#subscriptions.has(symbol))
+          : [...this.#subscriptions.keys()].filter(
+              (symbol) => !wanted.has(symbol),
+            );
       if (diff.length === 0) {
         continue;
       }
@@ -189,23 +204,17 @@ export class MarketStream {
       if (diff.length > batch.length) {
         this.#needsSync = true;
       }
-      socket.send(
-        JSON.stringify({
-          op,
-          args: batch.map((instId) => ({
-            instType: "USDT-FUTURES",
-            channel: "ticker",
-            instId,
-          })),
-        }),
-      );
+      send(socket, op, batch);
       for (const symbol of batch) {
         if (op === "subscribe") {
-          this.#subscribed.add(symbol);
+          this.#subscriptions.set(symbol, {
+            symbol,
+            activity: seconds,
+            updatedAt: 0,
+            pending: undefined,
+          });
         } else {
-          this.#subscribed.delete(symbol);
-          this.#pending.delete(symbol);
-          this.#lastSent.delete(symbol);
+          this.#subscriptions.delete(symbol);
         }
       }
     }

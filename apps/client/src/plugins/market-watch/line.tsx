@@ -2,15 +2,14 @@ import { View } from "nsh";
 import { Label, row } from "../../components";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { MarketContext } from "./feed";
+import { useMarketWatch } from "./feed";
 import { marketChange, marketPrice } from "./format";
 
 /** A quiet readout in the Leader panel, without motion or flashing prices. */
 export function MarketLine() {
-  const market = MarketContext();
-  if (!market) return null;
+  const market = useMarketWatch();
   const symbol = () => market.prefs().selected;
-  const quote = () => market.reading(symbol())?.quote;
+  const quote = () => market.reading(symbol());
   return (
     <If when={market.ready() && market.prefs().sidebar && symbol()}>
       <View

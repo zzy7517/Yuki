@@ -15,7 +15,7 @@ export function LeaderMarket(props: { layout: Layout }) {
   const c = colors();
   const open = signal(false);
   const phone = () => props.layout === "phone";
-  const market = createMarketWatch(() => (open() ? "page" : "sidebar"));
+  const market = createMarketWatch(open);
   const close = () => open.set(false);
   const entry = createPressable({
     label: () => uiText("marketWatch"),

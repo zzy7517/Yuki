@@ -1,15 +1,14 @@
-import { MARKET_WATCH_LIMIT } from "@yuki/client-contracts";
-import { cleanup, computed, signal, View } from "nsh";
-import { Button, grow, Label, Modal, SmoothScroll } from "../../components";
+import { computed, List, type ListRef, signal, View } from "nsh";
+import { Button, grow, Label, Modal } from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { SearchField } from "../../ui";
 import { useMarketWatch } from "./feed";
+import { marketRead } from "./read";
 import { matchingSymbols } from "./watchlist";
 
 const pickerHeight = 456;
-const resultLimit = 40;
 
 export function SymbolPicker(props: {
   phone: boolean;
@@ -19,34 +18,16 @@ export function SymbolPicker(props: {
   const host = useHost();
   const market = useMarketWatch();
   const contracts = signal<string[]>([]);
-  const loading = signal(false);
-  const failed = signal(false);
+  const read = marketRead();
   const query = signal("");
-  const full = () => market.prefs().symbols.length >= MARKET_WATCH_LIMIT;
-  let alive = true;
-  cleanup(() => {
-    alive = false;
-  });
-
-  async function load() {
-    if (loading() || !host.can("marketWatch.symbols")) return;
-    loading.set(true);
-    failed.set(false);
-    try {
-      const result = await host.call("marketWatch", "symbols", {});
-      if (alive) contracts.set(result.symbols);
-    } catch {
-      if (alive) failed.set(true);
-    } finally {
-      if (alive) loading.set(false);
-    }
-  }
-  void load();
-  const matches = computed(() =>
-    matchingSymbols(contracts(), query()).slice(0, resultLimit),
+  const rowHeight = () => (props.phone ? control.touch : control.lg);
+  let list: ListRef | undefined;
+  read.start(
+    () => host.call("marketWatch", "symbols", {}),
+    ({ symbols }) => contracts.set(symbols),
   );
+  const matches = computed(() => matchingSymbols(contracts(), query()));
   function select(symbol: string) {
-    if (full() || !contracts().includes(symbol)) return;
     props.onSelect(symbol);
     props.onClose();
   }
@@ -64,7 +45,10 @@ export function SymbolPicker(props: {
           placeholder={uiText("marketSearchExample")}
           autoFocus={!props.phone}
           value={query()}
-          onChange={query.set}
+          onChange={(text) => {
+            query.set(text);
+            list?.scrollToOffset({ offset: 0, animated: false });
+          }}
           onSubmit={() => {
             const term = query().trim().toUpperCase();
             const symbol = matches()[0];
@@ -72,40 +56,43 @@ export function SymbolPicker(props: {
               select(symbol);
           }}
         />
-        <If when={matches().length === 0 || full()}>
+        <If when={matches().length === 0}>
           <Label variant="small" tone="muted">
             {uiText(
-              full()
-                ? "marketListLimit"
-                : loading()
-                  ? "marketLoadingSymbols"
-                  : failed()
-                    ? "marketListError"
-                    : "marketNoMatch",
+              read.busy()
+                ? "marketLoadingSymbols"
+                : read.failed()
+                  ? "marketListError"
+                  : "marketNoMatch",
             )}
           </Label>
         </If>
-        <If when={failed()}>
-          <Button label={uiText("retry")} onPress={() => void load()} />
+        <If when={read.failed()}>
+          <Button label={uiText("retry")} onPress={read.refresh} />
         </If>
-        <SmoothScroll style={grow}>
-          <Each of={matches()} key={(symbol) => symbol}>
-            {(symbol) => (
-              <Button
-                testID={`market-result-${symbol()}`}
-                label={symbol()}
-                icon={
-                  market.prefs().symbols.includes(symbol()) ? "check" : "plus"
-                }
-                disabled={full()}
-                size={props.phone ? control.touch : control.lg}
-                tone="ghost"
-                style={{ justifyContent: "flex-start" }}
-                onPress={() => select(symbol())}
-              />
-            )}
-          </Each>
-        </SmoothScroll>
+        <List
+          style={grow}
+          each={matches()}
+          estimatedItemSize={rowHeight()}
+          keyExtractor={(symbol) => symbol}
+          ref={(node) => {
+            list = node;
+          }}
+        >
+          {(symbol) => (
+            <Button
+              testID={`market-result-${symbol()}`}
+              label={symbol()}
+              icon={
+                market.prefs().symbols.includes(symbol()) ? "check" : "plus"
+              }
+              size={rowHeight()}
+              tone="ghost"
+              style={{ justifyContent: "flex-start" }}
+              onPress={() => select(symbol())}
+            />
+          )}
+        </List>
       </View>
     </Modal>
   );
