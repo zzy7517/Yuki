@@ -234,6 +234,203 @@ export class HostSchedules {
         : DEFAULT_MAX_CONCURRENT_RUNS;
   }
 
+  register(): () => void {
+    const { wire } = this.#deps;
+    const offs: (() => void)[] = [
+      publish(
+        wire,
+        "schedules",
+        { list: () => this.listViews() },
+        { eager: true },
+      ),
+      op(
+        wire,
+        "schedules",
+        "create",
+        async (args) => {
+          const name = args.optionalString("name");
+          const directoryId = args.optionalString("directoryId");
+          const timezone = args.optionalString("timezone");
+          const archiveOnFinish = args.optionalBoolean("archiveOnFinish");
+          const schedule = await this.createSchedule({
+            ...(name === undefined ? {} : { name }),
+            prompt: args.string("prompt"),
+            projectId: args.string("projectId"),
+            ...(directoryId === undefined ? {} : { directoryId }),
+            agentId: args.nullableString("agentId") ?? null,
+            runtimeId: args.nullableString("runtimeId") ?? null,
+            model: args.nullableString("model") ?? null,
+            thinkingLevel: args.nullableString("thinkingLevel") ?? null,
+            cron: args.string("cron"),
+            ...(timezone === undefined ? {} : { timezone }),
+            isolation: parseIsolation(args.raw("isolation")),
+            ...(archiveOnFinish === undefined ? {} : { archiveOnFinish }),
+            maxRuns: parseMaxRuns(args.raw("maxRuns")),
+            createdByKind: "user",
+          });
+          return { schedule };
+        },
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "schedules",
+        "update",
+        async (args) => {
+          const patch: ScheduleUpdateInput = { id: args.string("id") };
+          if (args.raw("name") !== undefined) {
+            patch.name = args.optionalString("name") ?? "";
+          }
+          if (args.raw("prompt") !== undefined) {
+            patch.prompt = args.string("prompt");
+          }
+          if (args.raw("projectId") !== undefined) {
+            const nextProjectId = args.optionalString("projectId");
+            if (nextProjectId !== undefined) patch.projectId = nextProjectId;
+          }
+          if (args.raw("directoryId") !== undefined) {
+            const nextDirId = args.optionalString("directoryId");
+            if (nextDirId !== undefined) patch.directoryId = nextDirId;
+          }
+          if (args.raw("agentId") !== undefined) {
+            patch.agentId = args.nullableString("agentId") ?? null;
+          }
+          if (args.raw("runtimeId") !== undefined) {
+            patch.runtimeId = args.nullableString("runtimeId") ?? null;
+          }
+          if (args.raw("model") !== undefined) {
+            patch.model = args.nullableString("model") ?? null;
+          }
+          if (args.raw("thinkingLevel") !== undefined) {
+            patch.thinkingLevel = args.nullableString("thinkingLevel") ?? null;
+          }
+          if (args.raw("cron") !== undefined) {
+            patch.cron = args.string("cron");
+          }
+          if (args.raw("timezone") !== undefined) {
+            patch.timezone = args.string("timezone");
+          }
+          if (args.raw("isolation") !== undefined) {
+            patch.isolation = parseIsolation(args.raw("isolation"));
+          }
+          if (args.raw("archiveOnFinish") !== undefined) {
+            const nextArchive = args.optionalBoolean("archiveOnFinish");
+            if (nextArchive !== undefined) patch.archiveOnFinish = nextArchive;
+          }
+          if (args.raw("maxRuns") !== undefined) {
+            patch.maxRuns = parseMaxRuns(args.raw("maxRuns"));
+          }
+          const schedule = await this.updateSchedule(patch);
+          return { schedule };
+        },
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "schedules",
+        "pause",
+        async (args) => ({
+          schedule: await this.pauseSchedule(args.string("id")),
+        }),
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "schedules",
+        "resume",
+        async (args) => ({
+          schedule: await this.resumeSchedule(args.string("id")),
+        }),
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "schedules",
+        "delete",
+        async (args) => ({
+          deleted: await this.deleteSchedule(args.string("id")),
+        }),
+        { unordered: true },
+      ),
+      op(
+        wire,
+        "schedules",
+        "runNow",
+        async (args) => {
+          const id = args.string("id");
+          const current = this.store.get(id);
+          if (!current || this.#deps.projects.isDeleted(current.projectId))
+            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+          if (current.status === "completed")
+            throw new Refusal("bad_state", "Schedule is already completed");
+          if (current.machineId === this.#deps.primaryMachineId) {
+            if (this.#runningLocalIds.has(id))
+              throw new Refusal("busy", "Schedule is already running");
+            const run = await this.#executeLocalRun(
+              current,
+              "manual",
+              this.#now(),
+            );
+            return {
+              schedule: this.#viewOf(this.store.get(id) ?? current),
+              run,
+            };
+          }
+          const program = this.#deps.ssh.program(current.machineId);
+          if (!program)
+            throw new Refusal(
+              "machine_offline",
+              "Remote SSH machine is offline; connect it to trigger a manual run.",
+            );
+          if (!program.hello.capabilities.includes("schedules.runNow"))
+            throw new Refusal(
+              "remote_upgrade_required",
+              "Remote daemon needs reconnect/upgrade before running schedules.",
+            );
+          await this.#syncSingleRemote(current);
+          const reply = await program.request(
+            "schedules.runNow",
+            { id },
+            10 * 60_000,
+          );
+          const ingested = this.ingestRemoteRun(current.machineId, reply.run);
+          void program
+            .request("schedules.pullRuns", { ackRunIds: [reply.run.id] })
+            .catch(() => undefined);
+          return {
+            schedule: this.#viewOf(this.store.get(id) ?? current),
+            run: ingested,
+          };
+        },
+        { unordered: true },
+      ),
+      op(wire, "schedules", "runs", (args) => {
+        const rawLimit = args.raw("limit");
+        const limit =
+          typeof rawLimit === "number" && Number.isFinite(rawLimit)
+            ? rawLimit
+            : 50;
+        return { runs: this.listRuns(args.string("id"), limit) };
+      }),
+    ];
+
+    const offSsh = this.#deps.ssh.onChange((machineId) => {
+      this.#ensureMachineWatcher(machineId);
+      if (this.#deps.ssh.program(machineId) !== null) {
+        void this.syncMachine(machineId);
+      }
+    });
+    offs.push(offSsh);
+    for (const host of this.#deps.ssh.list()) {
+      this.#ensureMachineWatcher(host.machineId);
+    }
+
+    return () => {
+      this.stop();
+      for (const off of offs) off();
+    };
+  }
+
   getView(id: string): ScheduleView | undefined {
     const current = this.store.get(id);
     if (!current || this.#deps.projects.isDeleted(current.projectId)) {
@@ -592,203 +789,6 @@ export class HostSchedules {
       Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)),
     );
     return this.store.listRuns(id, clamped);
-  }
-
-  register(): () => void {
-    const { wire } = this.#deps;
-    const offs: (() => void)[] = [
-      publish(
-        wire,
-        "schedules",
-        { list: () => this.listViews() },
-        { eager: true },
-      ),
-      op(
-        wire,
-        "schedules",
-        "create",
-        async (args) => {
-          const name = args.optionalString("name");
-          const directoryId = args.optionalString("directoryId");
-          const timezone = args.optionalString("timezone");
-          const archiveOnFinish = args.optionalBoolean("archiveOnFinish");
-          const schedule = await this.createSchedule({
-            ...(name === undefined ? {} : { name }),
-            prompt: args.string("prompt"),
-            projectId: args.string("projectId"),
-            ...(directoryId === undefined ? {} : { directoryId }),
-            agentId: args.nullableString("agentId") ?? null,
-            runtimeId: args.nullableString("runtimeId") ?? null,
-            model: args.nullableString("model") ?? null,
-            thinkingLevel: args.nullableString("thinkingLevel") ?? null,
-            cron: args.string("cron"),
-            ...(timezone === undefined ? {} : { timezone }),
-            isolation: parseIsolation(args.raw("isolation")),
-            ...(archiveOnFinish === undefined ? {} : { archiveOnFinish }),
-            maxRuns: parseMaxRuns(args.raw("maxRuns")),
-            createdByKind: "user",
-          });
-          return { schedule };
-        },
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "schedules",
-        "update",
-        async (args) => {
-          const patch: ScheduleUpdateInput = { id: args.string("id") };
-          if (args.raw("name") !== undefined) {
-            patch.name = args.optionalString("name") ?? "";
-          }
-          if (args.raw("prompt") !== undefined) {
-            patch.prompt = args.string("prompt");
-          }
-          if (args.raw("projectId") !== undefined) {
-            const nextProjectId = args.optionalString("projectId");
-            if (nextProjectId !== undefined) patch.projectId = nextProjectId;
-          }
-          if (args.raw("directoryId") !== undefined) {
-            const nextDirId = args.optionalString("directoryId");
-            if (nextDirId !== undefined) patch.directoryId = nextDirId;
-          }
-          if (args.raw("agentId") !== undefined) {
-            patch.agentId = args.nullableString("agentId") ?? null;
-          }
-          if (args.raw("runtimeId") !== undefined) {
-            patch.runtimeId = args.nullableString("runtimeId") ?? null;
-          }
-          if (args.raw("model") !== undefined) {
-            patch.model = args.nullableString("model") ?? null;
-          }
-          if (args.raw("thinkingLevel") !== undefined) {
-            patch.thinkingLevel = args.nullableString("thinkingLevel") ?? null;
-          }
-          if (args.raw("cron") !== undefined) {
-            patch.cron = args.string("cron");
-          }
-          if (args.raw("timezone") !== undefined) {
-            patch.timezone = args.string("timezone");
-          }
-          if (args.raw("isolation") !== undefined) {
-            patch.isolation = parseIsolation(args.raw("isolation"));
-          }
-          if (args.raw("archiveOnFinish") !== undefined) {
-            const nextArchive = args.optionalBoolean("archiveOnFinish");
-            if (nextArchive !== undefined) patch.archiveOnFinish = nextArchive;
-          }
-          if (args.raw("maxRuns") !== undefined) {
-            patch.maxRuns = parseMaxRuns(args.raw("maxRuns"));
-          }
-          const schedule = await this.updateSchedule(patch);
-          return { schedule };
-        },
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "schedules",
-        "pause",
-        async (args) => ({
-          schedule: await this.pauseSchedule(args.string("id")),
-        }),
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "schedules",
-        "resume",
-        async (args) => ({
-          schedule: await this.resumeSchedule(args.string("id")),
-        }),
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "schedules",
-        "delete",
-        async (args) => ({
-          deleted: await this.deleteSchedule(args.string("id")),
-        }),
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "schedules",
-        "runNow",
-        async (args) => {
-          const id = args.string("id");
-          const current = this.store.get(id);
-          if (!current || this.#deps.projects.isDeleted(current.projectId))
-            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
-          if (current.status === "completed")
-            throw new Refusal("bad_state", "Schedule is already completed");
-          if (current.machineId === this.#deps.primaryMachineId) {
-            if (this.#runningLocalIds.has(id))
-              throw new Refusal("busy", "Schedule is already running");
-            const run = await this.#executeLocalRun(
-              current,
-              "manual",
-              this.#now(),
-            );
-            return {
-              schedule: this.#viewOf(this.store.get(id) ?? current),
-              run,
-            };
-          }
-          const program = this.#deps.ssh.program(current.machineId);
-          if (!program)
-            throw new Refusal(
-              "machine_offline",
-              "Remote SSH machine is offline; connect it to trigger a manual run.",
-            );
-          if (!program.hello.capabilities.includes("schedules.runNow"))
-            throw new Refusal(
-              "remote_upgrade_required",
-              "Remote daemon needs reconnect/upgrade before running schedules.",
-            );
-          await this.#syncSingleRemote(current);
-          const reply = await program.request(
-            "schedules.runNow",
-            { id },
-            10 * 60_000,
-          );
-          const ingested = this.ingestRemoteRun(current.machineId, reply.run);
-          void program
-            .request("schedules.pullRuns", { ackRunIds: [reply.run.id] })
-            .catch(() => undefined);
-          return {
-            schedule: this.#viewOf(this.store.get(id) ?? current),
-            run: ingested,
-          };
-        },
-        { unordered: true },
-      ),
-      op(wire, "schedules", "runs", (args) => {
-        const rawLimit = args.raw("limit");
-        const limit =
-          typeof rawLimit === "number" && Number.isFinite(rawLimit)
-            ? rawLimit
-            : 50;
-        return { runs: this.listRuns(args.string("id"), limit) };
-      }),
-    ];
-
-    const offSsh = this.#deps.ssh.onChange((machineId) => {
-      this.#ensureMachineWatcher(machineId);
-      if (this.#deps.ssh.program(machineId) !== null) {
-        void this.syncMachine(machineId);
-      }
-    });
-    offs.push(offSsh);
-    for (const host of this.#deps.ssh.list()) {
-      this.#ensureMachineWatcher(host.machineId);
-    }
-
-    return () => {
-      this.stop();
-      for (const off of offs) off();
-    };
   }
 
   recover(): void {
