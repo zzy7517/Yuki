@@ -26,6 +26,13 @@ interface Migration {
   sql: string;
 }
 
+/** Earlier PR builds shipped identical SQL under these exact names. */
+const previewMigrations = new Map([
+  ["0036-project-directories", "0035-project-directories"], // #94
+  ["0068-task-bug-review", "0066-task-bug-review"], // #343
+  ["0074-interactive-artifacts", "0073-interactive-artifacts"], // #383
+]);
+
 /** The migrations in a directory, in numeric order. A malformed name is an error, never skipped. */
 export function loadMigrations(dir: string): Migration[] {
   const migrations: Migration[] = [];
@@ -78,15 +85,11 @@ export function applyMigrations(
   const done: string[] = [];
   for (const migration of migrations) {
     const checksum = createHash("sha256").update(migration.sql).digest("hex");
-    // Earlier builds of PRs #94 and #343 ran the same SQL under a different number.
     // Require the same checksum before skipping an already-applied migration.
+    const preview = previewMigrations.get(migration.id);
     const known =
       applied.get(migration.id) ??
-      (migration.id === "0036-project-directories"
-        ? applied.get("0035-project-directories")
-        : migration.id === "0068-task-bug-review"
-          ? applied.get("0066-task-bug-review")
-          : undefined);
+      (preview === undefined ? undefined : applied.get(preview));
     if (known !== undefined) {
       if (known !== checksum)
         throw new Error(

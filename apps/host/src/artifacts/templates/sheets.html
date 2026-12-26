@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}}</title>
+<link rel="stylesheet" href="/artifacts/_libs/fonts.css">
+<style>
+:root{color-scheme:light dark;--bg:#fff;--surf:#f5f6f8;--fg:#18181b;--mute:#6b7280;--line:rgba(0,0,0,.11);--accent:#0a84ff}
+[data-theme="dark"]{--bg:#141519;--surf:#1c1e24;--fg:#f4f4f5;--mute:#a1a1aa;--line:rgba(255,255,255,.12)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.4 'Inter',-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--surf)}
+header strong{margin-right:auto;font-family:'Space Grotesk','Inter',sans-serif}
+button{font:inherit;padding:5px 10px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+.fxbar{display:flex;align-items:center;gap:8px;padding:6px 14px;border-bottom:1px solid var(--line)}
+.fxbar span{min-width:44px;font-weight:600;color:var(--accent)}
+.fxbar input{flex:1;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--fg);font:13px ui-monospace,SFMono-Regular,Menlo,monospace}
+.wrap{flex:1;overflow:auto}
+table{border-collapse:collapse;width:100%;table-layout:fixed}
+th,td{border:1px solid var(--line);padding:0;height:30px}
+th{background:var(--surf);font-weight:600;color:var(--mute);font-size:12px;width:140px}
+th.rn{width:42px}
+td input{width:100%;height:100%;border:0;padding:4px 8px;background:transparent;color:var(--fg);font:inherit;outline:none}
+td.sel{outline:2px solid var(--accent);outline-offset:-2px}
+td.num input{text-align:right;font-variant-numeric:tabular-nums}
+body > #root{display:contents}
+header{overflow:auto}header button{flex:none}
+</style>
+</head>
+<body>
+<header>
+  <strong>{{TITLE}}</strong>
+  <button id="addRow" type="button">+ Row</button>
+  <button id="addCol" type="button">+ Column</button>
+</header>
+<div class="fxbar">
+  <span id="addr">A1</span>
+  <input id="fx" placeholder="Value or formula (=SUM(C2:C5), =AVG(C2:C5), =C2*D2)">
+</div>
+<div class="wrap"><table id="tbl"></table></div>
+<script>
+let cols = 5, rows = 8;
+let cells = {
+  A1: "Item", B1: "Category", C1: "Qty", D1: "Unit Price", E1: "Total",
+  A2: "Cloud Compute", B2: "Infra", C2: "12", D2: "180", E2: "=C2*D2",
+  A3: "Design Tools", B3: "Software", C3: "5", D3: "45", E3: "=C3*D3",
+  A4: "Analytics", B4: "Data", C4: "1", D4: "420", E4: "=C4*D4",
+  A5: "Grand Total", B5: "", C5: "=SUM(C2:C4)", D5: "=AVG(D2:D4)", E5: "=SUM(E2:E4)"
+};
+let sel = "A1", db = null, saveT = 0;
+const tbl = document.getElementById("tbl"), addrEl = document.getElementById("addr"), fxEl = document.getElementById("fx");
+const colName = (i) => String.fromCharCode(65 + i);
+
+function expandRange(a, b) {
+  const c1 = a.charCodeAt(0) - 65, r1 = parseInt(a.slice(1), 10);
+  const c2 = b.charCodeAt(0) - 65, r2 = parseInt(b.slice(1), 10);
+  if (Math.max(r1,r2)>rows || Math.max(c1,c2)>=cols) throw Error("Range outside sheet");
+  const out = [];
+  for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++)
+    for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) out.push(colName(c) + r);
+  return out;
+}
+// Evaluate arithmetic without dynamic code execution.
+function arithmetic(expr) {
+  const text = expr.replace(/\s/g, "");
+  if (text.length > 1024) throw Error("Formula too long");
+  let i = 0;
+  function operand() {
+    if (text[i] === "-") { i++; return -operand(); }
+    if (text[i] === "+") { i++; return operand(); }
+    if (text[i] === "(") {
+      i++;
+      const nested = sum();
+      if (text[i++] !== ")") throw Error("Missing closing parenthesis");
+      return nested;
+    }
+    const digits = /^(?:\d+\.?\d*|\.\d+)/.exec(text.slice(i));
+    if (!digits) throw Error("Expected a number");
+    i += digits[0].length;
+    return Number(digits[0]);
+  }
+  function product() {
+    let value = operand();
+    while (text[i] === "*" || text[i] === "/") value = text[i++] === "*" ? value * operand() : value / operand();
+    return value;
+  }
+  function sum() {
+    let value = product();
+    while (text[i] === "+" || text[i] === "-") value = text[i++] === "+" ? value + product() : value - product();
+    return value;
+  }
+  const result = sum();
+  if (i !== text.length) throw Error("Unexpected token");
+  return result;
+}
+function evalCell(ref, seen = new Set(), cache = new Map()) {
+  if (cache.has(ref)) return cache.get(ref);
+  const raw = cells[ref] ?? "";
+  if (typeof raw !== "string" || !raw.startsWith("=")) return raw;
+  if (seen.has(ref)) return "#CYCLE";
+  seen.add(ref);
+  try {
+    let expr = raw.slice(1).trim().toUpperCase();
+    expr = expr.replace(/\b(SUM|AVG|MIN|MAX|COUNT)\(([A-Z]\d+):([A-Z]\d+)\)/g, (_, fn, a, b) => {
+      const vals = expandRange(a, b).map((k) => Number(evalCell(k, new Set(seen), cache))).filter((n) => Number.isFinite(n));
+      if (!vals.length) return "0";
+      if (fn === "SUM") return String(vals.reduce((x, y) => x + y, 0));
+      if (fn === "AVG") return String(vals.reduce((x, y) => x + y, 0) / vals.length);
+      if (fn === "MIN") return String(Math.min(...vals));
+      if (fn === "MAX") return String(Math.max(...vals));
+      return String(vals.length);
+    });
+    expr = expr.replace(/\b([A-Z]\d+)\b/g, (_, k) => {
+      const v = Number(evalCell(k, new Set(seen), cache));
+      return Number.isFinite(v) ? String(v) : "0";
+    });
+    if (!/^[0-9.+\-*/()\s]+$/.test(expr)) return "#ERR";
+    const val = arithmetic(expr);
+    const result = Number.isFinite(val) ? (Math.round(val * 10000) / 10000) : "#ERR";
+    cache.set(ref,result);
+    return result;
+  } catch { return "#ERR"; }
+}
+function save() {
+  clearTimeout(saveT);
+  saveT = setTimeout(() => { if (db) db.doc("sheet/main").set({ cols, rows, cells, updatedAt: Date.now() }).catch(console.error); }, 350);
+}
+function render() {
+  const cache = new Map();
+  tbl.textContent = "";
+  const thead = document.createElement("thead"), hr = document.createElement("tr");
+  const corner = document.createElement("th"); corner.className = "rn"; hr.appendChild(corner);
+  for (let c = 0; c < cols; c++) { const th = document.createElement("th"); th.textContent = colName(c); hr.appendChild(th); }
+  thead.appendChild(hr); tbl.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (let r = 1; r <= rows; r++) {
+    const tr = document.createElement("tr");
+    const rh = document.createElement("th"); rh.className = "rn"; rh.textContent = r; tr.appendChild(rh);
+    for (let c = 0; c < cols; c++) {
+      const ref = colName(c) + r;
+      const td = document.createElement("td");
+      const shown = evalCell(ref, new Set(), cache);
+      if (ref === sel) td.classList.add("sel");
+      if (shown !== "" && Number.isFinite(Number(shown))) td.classList.add("num");
+      const inp = document.createElement("input");
+      inp.value = ref === sel && document.activeElement === inp ? (cells[ref] ?? "") : String(shown);
+      inp.onfocus = () => { sel = ref; addrEl.textContent = ref; fxEl.value = cells[ref] ?? ""; inp.value = cells[ref] ?? ""; tbl.querySelectorAll("td.sel").forEach((x) => x.classList.remove("sel")); td.classList.add("sel"); };
+      inp.oninput = () => { cells[ref] = inp.value; fxEl.value = inp.value; save(); };
+      inp.dataset.ref = ref;
+      inp.onblur = () => {
+        const cache = new Map();
+        for (const input of tbl.querySelectorAll("input")) input.value = evalCell(input.dataset.ref, new Set(), cache);
+      };
+      td.appendChild(inp); tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  tbl.appendChild(tbody);
+  addrEl.textContent = sel;
+  fxEl.value = cells[sel] ?? "";
+}
+fxEl.oninput = () => { cells[sel] = fxEl.value; save(); };
+fxEl.onkeydown = (e) => { if (e.key === "Enter") { render(); } };
+document.getElementById("addRow").onclick = () => { if(rows<500){ rows++; render(); save(); } };
+document.getElementById("addCol").onclick = () => { if (cols < 26) { cols++; render(); save(); } };
+render();
+document.body.inert = true;
+(async () => {
+  db = await window.claude?.use("db");
+  if (!db) return;
+  const snap = await db.doc("sheet/main").get();
+  if (snap && snap.exists && snap.data().cells) { cols = Math.min(26, snap.data().cols || cols); rows = Math.min(500, snap.data().rows || rows); cells = snap.data().cells; render(); }
+})().catch(error => {
+  db = null;
+  console.error(error);
+}).finally(() => { document.body.inert = false; });
+</script>
+</body>
+</html>

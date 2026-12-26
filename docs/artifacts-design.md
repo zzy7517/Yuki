@@ -1,9 +1,83 @@
 # Yuki 原生现代 Artifact 产物系统架构与交互设计方案（V1 + V2，含 V3 MCP Apps 预留）
 
-> **状态**：设计提案（Task #305，本阶段聚焦架构与交互设计，不改动业务代码）\
+> **状态**　首节记录本地交互页面实现，编号章节保留原设计提案（Task #305）\
 > **上游调研**：Task #293 调研报告（`openartifactsai/open-artifacts` × 2026 高星开源 ADE × Setsuna/Yuki 代码基线）\
 > **适用范围**：`apps/host`、`apps/remote`、`packages/client-contracts`、`apps/client`（`nsh` Web / macOS / Android）\
 > **关联参考**：[子系统参考](subsystems/README.md)、[任务](subsystems/tasks.md)、[SSH 主机](subsystems/ssh-hosts.md)、[客户端能力](subsystems/client-capabilities.md)、[客户端设计文档](DESIGN.md)、[代码规范](code-standards.md)
+
+---
+
+## 当前实现 · 本地交互页面
+
+本节与[子系统参考](subsystems/artifacts.md)说明现行接口。后文保留 Task #305 的历史设计、原型与路线图，尤其第 5 节的外部 MCP Apps 方案仍属预留。此次扩展参考 Magpie `a64573873`，沿用 Yuki 的单用户 Host、SQLite 版本索引、四角色权限、SSH 采集和双层 WebView。所有新入口只在 `hello.ops` 声明对应操作时显示。
+
+### 发布一份可迭代的产物
+
+调用 `write_artifact` 时，整页可用 `content` 或 `source_path`，也可用 `type` 选择离线模板。创建 HTML 包可直接在 `files` 中提供入口。以下是一次完整调用的参数。
+
+```json
+{
+  "title": "项目清单",
+  "kind": "html",
+  "capabilities": ["db", "artifact", "assets"],
+  "files": [
+    {
+      "path": "index.html",
+      "content": "<h1>待办</h1><script src=\"main.ts\"></script>"
+    },
+    {
+      "path": "main.ts",
+      "content": "const total: number = 3; document.body.append(String(total));"
+    }
+  ]
+}
+```
+
+以后可只传变动文件，每项使用 `content`、`content_base64` 或 `delete: true` 之一。省略的文件继承自基准版本。入口不能删除。路径须为包内相对路径，拒绝越界、保留前缀、链接穿越和大小写冲突。每版的 `files` 只列伴生文件，入口仍由 `filename` 等字段描述。旧产物无需搬迁。
+
+对长文本可只发补丁。下例用上次读到的 ID 和版本替换一个标题及一处脚本。Host 按顺序做字面匹配，未找到或存在歧义时整组失败，多处替换须显式指定 `replace_all: true`。省略 `path` 指入口。每组最多 100 条，不能与其他内容输入混用。省略 `expected_version` 时，Host 将读取补丁基准时的版本作为提交条件。遇到 `version_conflict` 应重读后再改。
+
+```json
+{
+  "artifact_id": "<id>",
+  "expected_version": 1,
+  "edits": [
+    { "old_str": "<h1>待办</h1>", "new_str": "<h1>本周待办</h1>" },
+    { "path": "main.ts", "old_str": "number = 3", "new_str": "number = 5" }
+  ]
+}
+```
+
+- `type` 支持 `docs`、`slides`、`motion`、`design`、`sheets`、`data`、`whiteboard`、`3d`。客户端「从模板新建」使用同一来源。模板可离线运行。
+- 单个 `.jsx` 或 `.tsx` 入口自动生成 `index.html`，保留源文件。可导出默认组件或定义 `App`。包装器加载本机 React 18、ReactDOM、Twind 的 Tailwind 兼容样式、Lucide、字体与 ErrorBoundary。`.ts` 可直接作为脚本。相对导入只解析当前版本的文件，CSS 用样式表链接。在 WebView 中，带相对导入的外部 `<script type="module" src="main.js">` 或 `.mjs` 入口复用同一编译器。普通脚本和 `fetch` 保留原始内容。编译按内容哈希合并重复请求，同时最多两次编译，单脚本 2 MiB，输入合计 32 MiB，输出 8 MiB。
+- 普通 HTML 用 `/artifacts/_libs/chart.js` 等路径，也可加载 `d3.js`、`mermaid.js`、`three.js`、`katex.js` 和 `katex.css`。完整清单在 [libs.ts](../apps/host/src/artifacts/libs.ts)。源码页签显示实际保存的文件，Agent 通过 `read_artifact({artifact_id, path})` 读取伴生文本。
+- `write_artifact` 返回的 `verify` 诊断不阻断 HTML 发布。静态检查覆盖标签、JSON 脚本块、文件与附件引用、外链和未声明的能力。`check_artifact` 默认执行 `verify`。传 `action: "preview"` 可在临时只读沙盒中检查控制台错误、未捕获异常、请求失败、破图与横向溢出。`widths` 默认 390 和 1280，最多四个视口。`screenshot: true` 返回 PNG。运行需有本机 Chromium，校验过程不使用外网。
+
+### 在页面中保存数据或发布版本
+
+`window.yuki.theme`、`window.yuki.kv`、`window.yuki.sendPrompt` 和 `window.sendPrompt` 继续可用。可信点击可把提示放入草稿。新增的 `window.claude` 为冻结对象，`await window.claude.use(name)` 对未声明或未实现的能力返回 `null`。新建时按需声明，更新未指定时继承，传空数组撤销。Host 按已加载版本与当前版本的声明交集授权。页面不能借发布扩大权限。
+
+```js
+const db = await window.claude.use("db");
+if (db) {
+  const ref = db.doc("items/first");
+  await ref.set({ title: "整理文档", done: false, priority: 2 });
+  const pending = db
+    .collection("items")
+    .where("done", "==", false)
+    .orderBy("priority", "desc")
+    .limit(20);
+  const stop = pending.onSnapshot((snapshot) => render(snapshot.docs));
+  window.claude.hot.signal.addEventListener("abort", stop);
+}
+```
+
+- `db` 实现 Firestore 风格的本地子集。路径按集合和文档交替，允许子集合。支持 `get`、`set`、`update`、`delete`、`add`、条件过滤、排序、`offset` 分页、`writeBatch().commit()` 和 `runTransaction(fn)`。每次提交推进修订号，乐观事务冲突会重试，回调应避免额外副作用。`onSnapshot` 以修订号订阅，发生写入立即唤醒，单次等待最多 4 秒。
+- 每份产物使用独立的 `data.db`。每文档最多 256 KiB，合计 32 MiB 或 25000 份文档，每批最多 100 次写操作。查询默认取 100 条，最多 1000 条且结果正文合计不超过 2 MiB。Agent 的 `artifact_data` 用 `artifact_id`、`action` 和查询或写入字段，支持 `stats/get/list/query/set/update/delete/batch`。只有用户查看器提供文档库整库清空，需确认。数据与源码版本分离，恢复旧版不会回滚数据。
+- `user` 提供本机所有者的最小身份。`comments.list()` 只读对应版本的本地批注。`assets.upload(blob)` 返回稳定路径 `/_blob/<id>`，动态显示可用 `await assets.url(item)`。页面上传 Blob 上限 2 MiB。较大的附件用 `write_artifact({artifact_id, assets: {action: "put", source_path}})`，也支持 `content` 或 `content_base64`。用 `list_artifacts({artifact_id})` 列表、`read_artifact({artifact_id, asset_id, offset})` 分片读取、`assets: {action: "delete", id}` 删除。附件写入不创建新源码版本。
+- `artifact` 和 `self` 指向同一接口。`publish(html)` 发布整页，`publish({"main.ts": source})` 只改指定文件，`sync(fn)` 发布回调返回的内容。Host 将页面加载的版本用作乐观锁，过期页面不能覆盖 Agent 的修改。页面 RPC 请求包含编码开销，上限约 4 MiB。
+- 切版前可用 `window.claude.hot.snapshot(() => state)` 提交有界 JSON。新页面用 `hot.data` 或 `hot.ready(fn)` 接收，旧订阅随 `hot.signal` 取消。自动恢复滚动、焦点和选区，跳过密码、隐藏、文件与自动填充控件。不自动复制表单值。快照超时则正常重载。
+- 页面授权限上述范围。应用内视觉批注经用户确认发送。系统浏览器和 LAN 都仅能读取预览资源，页面没有本地数据、发布或会话接口。LAN 访客留言只在外壳内处理，物理隔离。具体授权、令牌、安装和撤销规则见[子系统参考](subsystems/artifacts.md)。
 
 ---
 
@@ -289,7 +363,7 @@ SSH 远端 Agent ──(MCP tools/call)──▶ apps/remote (mcp.write + 25s ho
 - **实现模块**：新增 `apps/host/src/artifacts/index.ts`（核心服务 `Artifacts`）、`apps/host/src/artifacts/store.ts`（SQLite 行操作）、`apps/host/src/artifacts/tools.ts`（共用 `HostTool` 定义），挂载到：
   - 任务执行工具集 [`apps/host/src/tasks/tools.ts`](../apps/host/src/tasks/tools.ts)（`runTools` 挂载全套，`reviewTools` 挂载只读工具 + 可选独立评审报告）；
   - 聊天/Leader 工具集 [`apps/host/src/tasks/conversation-tools.ts`](../apps/host/src/tasks/conversation-tools.ts)（Leader 与自由聊天智能体）。
-- **工具精简原则**（借鉴 `open-artifacts` 的低 Token 预算与 Yuki 渐进披露原则）：仅暴露 **3 个高频工具**，不扩散为十几个细碎工具，控制工具 Schema 总占用在 ~700 tokens 内。
+- 原设计的三个工具负责发布、读取和列举。交互页面另有 `check_artifact` 与 `artifact_data`，以 [Host 工具定义](../apps/host/src/artifacts/tools.ts) 为准。
 
 ### 3.2 MCP 工具 Schema 详细定义
 
@@ -344,7 +418,7 @@ SSH 远端 Agent ──(MCP tools/call)──▶ apps/remote (mcp.write + 25s ho
 
 **版本迭代与校验语义**：
 
-- `content` 与 `source_path` 必须**二选一**；`kind === "image"` 强制使用 `source_path`（避免模型输出损坏的 Base64）。
+- 整页正文选用 `content` 或 `source_path`。`kind === "image"` 使用 `source_path`。模板、目录包、补丁与附件见首节。
 - 首次创建时自动绑定调用上下文的 `project_id`、`task_id`、`conversation_id`、`message_id`、`run_id`、`source_machine_id`、`created_by_agent`。
 - 迭代更新时：
   - 若提供 `expected_version` 且与库中 `current_version` 不符，返回 `isError: true` 的 `version_conflict`（附当前最新版本号与最后修改者），提示 Agent 先调用 `read_artifact` 再合并发布；
