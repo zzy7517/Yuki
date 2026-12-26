@@ -2042,7 +2042,7 @@ export class Tasks {
           : []
         : [
             DISPATCH_INSTRUCTIONS,
-            ...(builtInNames.has("create_schedule")
+            ...(builtInNames.has("manage_schedule")
               ? [SCHEDULE_TOOLS_INSTRUCTIONS]
               : []),
           ]),

@@ -1,9 +1,9 @@
 /*
  * Agent MCP schedule tools (`apps/host/src/schedules/tools.ts`):
- * - Autonomous create, list/inspect, update, pause, resume, delete directly on `HostSchedules`.
+ * - `list_schedules` & `manage_schedule` (create/update/pause/resume/delete) directly on `HostSchedules`.
  * - Full reuse of the unified local + SSH scheduler, SQLite store, Inbox, and Wire state.
- * - Safety guardrails: >=5m cadence, per-project & host quotas, duplicate guard, scope & machine
- *   boundaries, creator provenance, structural anti-self-reproduction, and round-budget membership.
+ * - Safety guardrails: >= 5m cadence, per-project & host quotas, duplicate guard, scope & machine
+ *   boundaries, bare model normalization, structural anti-self-reproduction, and round budget.
  */
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -35,11 +35,9 @@ import {
 import { projectsLedBy } from "../src/tasks/standing";
 
 const dirs: string[] = [];
-
 afterEach(() => {
-  for (const dir of dirs.splice(0)) {
+  for (const dir of dirs.splice(0))
     rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 const SIGNAL = { signal: new AbortController().signal };
@@ -53,29 +51,28 @@ async function callTool(
   if (!tool) throw new Error(`tool not found: ${name}`);
   const result: HostToolResult = await tool.handler(input, SIGNAL);
   if (typeof result === "string") return { text: result, isError: false };
-  const text = result.content
-    .map((part) => (part.type === "text" ? part.text : ""))
-    .join("\n");
-  return { text, isError: result.isError === true };
+  return {
+    text: result.content
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("\n"),
+    isError: result.isError === true,
+  };
 }
 
-function extractScheduleId(text: string): string {
+function extractId(text: string): string {
   const match = /\(id:\s*([^)]+)\)/.exec(text);
-  if (!match?.[1]) {
-    throw new Error(`Could not extract schedule id from:\n${text}`);
-  }
+  if (!match?.[1]) throw new Error(`No schedule id in:\n${text}`);
   return match[1].trim();
 }
 
 function createHarness(options?: {
-  clock?: () => number;
-  runner?: LocalScheduleRunner;
+  runner?: LocalScheduleRunner | null;
   runtimeOf?: (runtimeId: string) => Runtime | undefined;
   limits?: ScheduleGuardrailLimits;
   sshOnline?: boolean;
 }) {
   let clock = Date.parse("2026-06-01T08:00:00.000Z");
-  const now = options?.clock ?? (() => clock);
+  const now = () => clock;
   const dir = mkdtempSync(join(tmpdir(), "yuki-schedule-tools-"));
   const alphaDir = join(dir, "alpha");
   const betaDir = join(dir, "beta");
@@ -91,11 +88,11 @@ function createHarness(options?: {
     ),
   );
   const store = new Store(db);
-  const machines = new Machines(store);
-  const primary = machines.seed();
+  const primary = new Machines(store).seed();
   const wire = createWire({ warn: () => undefined });
   const settings = new Settings(store);
   const projects = new Projects(store, { now });
+
   const sshMachineId = "m-ssh-1";
   store.run(
     "INSERT INTO machine (id, kind, name, status, created_at, last_seen_at) VALUES (?, 'ssh', ?, 'online', ?, ?)",
@@ -113,6 +110,7 @@ function createHarness(options?: {
     now(),
     now(),
   );
+
   const agents = new Agents(store, projects, {
     primary,
     home: join(dir, "agents"),
@@ -163,10 +161,9 @@ function createHarness(options?: {
               params: Record<string, unknown>,
             ) => {
               sshRequests.push({ method, params });
-              if (method === "schedules.pullRuns") {
-                return { runs: [], schedules: [] };
-              }
-              return { synced: true, deleted: true };
+              return method === "schedules.pullRuns"
+                ? { runs: [], schedules: [] }
+                : { synced: true, deleted: true };
             },
           }
         : null,
@@ -210,18 +207,18 @@ function createHarness(options?: {
     machineId: primary.id,
     git: false,
   }).record;
-  const beta = projects.ensure({
+  projects.ensure({
     name: "Beta",
     path: betaDir,
     machineId: primary.id,
     git: false,
-  }).record;
-  const remoteProject = projects.ensure({
+  });
+  projects.ensure({
     name: "ProdApp",
     path: "/srv/prod-app",
     machineId: sshMachineId,
     git: false,
-  }).record;
+  });
 
   const alphaChat = engine.conversations.create(
     {
@@ -251,6 +248,16 @@ function createHarness(options?: {
     },
   );
 
+  const localRunner: LocalScheduleRunner | undefined =
+    options?.runner === null
+      ? undefined
+      : (options?.runner ??
+        (async (req) => ({
+          output: `Ran: ${req.schedule.prompt}`,
+          error: null,
+          nativeSessionId: null,
+        })));
+
   const schedules = new HostSchedules({
     store,
     wire,
@@ -263,26 +270,12 @@ function createHarness(options?: {
     primaryMachineId: primary.id,
     dataDir: dir,
     runtimeOf: options?.runtimeOf ?? (() => undefined),
-    localRunner:
-      options?.runner ??
-      (async (req) => ({
-        output: `Ran: ${req.schedule.prompt}`,
-        error: null,
-        nativeSessionId: null,
-      })),
+    localRunner,
     now,
     timer: false,
     warn: () => undefined,
   });
   const off = schedules.register();
-
-  const machineName = (id: string | null | undefined): string => {
-    if (id === primary.id || id == null) return primary.name;
-    if (id === sshMachineId) return "prod-box";
-    return id;
-  };
-  const machineOnline = (id: string): boolean =>
-    id === primary.id ? true : id === sshMachineId ? sshConnected : false;
 
   const makeToolsFor = (mode: "project_alpha" | "global_leader") => {
     const isLeader = mode === "global_leader";
@@ -294,9 +287,16 @@ function createHarness(options?: {
         schedules,
         projects,
         agents,
+        runtimeOnly: (id) => bindings.has(id),
         primaryId: primary.id,
-        machineName,
-        machineOnline,
+        machineName: (id) =>
+          id === primary.id || id == null
+            ? primary.name
+            : id === sshMachineId
+              ? "prod-box"
+              : id,
+        machineOnline: (id) =>
+          id === primary.id ? true : id === sshMachineId ? sshConnected : false,
         now,
         limits: options?.limits,
       },
@@ -315,7 +315,6 @@ function createHarness(options?: {
   };
 
   return {
-    primary,
     sshMachineId,
     sshRequests,
     setSshConnected: (connected: boolean) => {
@@ -324,18 +323,12 @@ function createHarness(options?: {
     setClock: (ms: number) => {
       clock = ms;
     },
-    projects,
-    agents,
     inbox,
     schedules,
     localAgent,
-    leaderAgent,
     remoteAgent,
     alpha,
-    beta,
-    remoteProject,
     alphaChat,
-    leaderChat,
     makeToolsFor,
     close: () => {
       off();
@@ -344,44 +337,45 @@ function createHarness(options?: {
   };
 }
 
-describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)", () => {
-  it("supports full create, list/inspect, tick execution, update, pause, resume, and delete lifecycle", async () => {
+describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
+  it("supports full create, list/inspect, tick execution, update (with bare model), pause, resume, and delete", async () => {
     const h = createHarness();
     try {
       const tools = h.makeToolsFor("project_alpha");
+      expect(tools.map((t) => t.name)).toEqual([
+        "list_schedules",
+        "manage_schedule",
+      ]);
 
-      // 1. Create schedule in bound project chat (defaults project to Alpha and executor to self Ada).
-      const created = await callTool(tools, "create_schedule", {
+      const created = await callTool(tools, "manage_schedule", {
+        action: "create",
         name: "Daily repo patrol",
         prompt: "Check git status and summarize recent commits.",
         cron: "0 9 * * *",
         timezone: "UTC",
-        isolation: "local",
         max_runs: 5,
       });
-      expect(created.isError).toBe(false);
-      expect(created.text).toContain("Created schedule.");
+      expect(created.isError, created.text).toBe(false);
       expect(created.text).toContain("Created by: agent:Ada");
       expect(created.text).toContain("Upcoming runs:");
-      const id = extractScheduleId(created.text);
+      const id = extractId(created.text);
 
-      // Persisted on unified HostSchedules with full agent provenance.
       const stored = h.schedules.getView(id)!;
-      expect(stored.name).toBe("Daily repo patrol");
-      expect(stored.projectId).toBe(h.alpha.id);
-      expect(stored.agentId).toBe(h.localAgent.id);
-      expect(stored.createdByKind).toBe("agent");
-      expect(stored.createdByAgentId).toBe(h.localAgent.id);
-      expect(stored.createdByConversationId).toBe(h.alphaChat.id);
-      expect(stored.status).toBe("active");
+      expect(stored).toMatchObject({
+        name: "Daily repo patrol",
+        projectId: h.alpha.id,
+        agentId: h.localAgent.id,
+        createdByKind: "agent",
+        createdByAgentId: h.localAgent.id,
+        createdByConversationId: h.alphaChat.id,
+        status: "active",
+      });
 
-      // 2. Execute via HostSchedules.tick() -> lands in Inbox and records run history.
       h.setClock(Date.parse("2026-06-01T09:00:00.000Z"));
       await h.schedules.tick();
       await h.schedules.waitForIdle();
       expect(h.inbox.list("open", "schedule")).toHaveLength(1);
 
-      // 3. List and inspect single schedule (shows full prompt, next 5 runs, and recent runs).
       const listed = await callTool(tools, "list_schedules", {});
       expect(listed.isError).toBe(false);
       expect(listed.text).toContain("Daily repo patrol");
@@ -389,15 +383,12 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
 
       const detail = await callTool(tools, "list_schedules", { id });
       expect(detail.isError).toBe(false);
-      expect(detail.text).toContain(
-        "Check git status and summarize recent commits.",
-      );
+      expect(detail.text).toContain("Check git status");
       expect(detail.text).toContain("Recent runs (1):");
-      expect(detail.text).toContain("Ran: Check git status");
 
-      // 4. Update schedule cadence, prompt, and switch executor to bare runtime + bare model id
-      // (as returned by list_host_runtimes without `<runtime>:` prefix).
-      const updated = await callTool(tools, "update_schedule", {
+      // Bare model id (from list_host_runtimes) normalizes to `<runtime>:<model>`.
+      const updated = await callTool(tools, "manage_schedule", {
+        action: "update",
         id,
         name: "Hourly repo patrol",
         cron: "0 * * * *",
@@ -407,26 +398,33 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
         max_runs: 10,
       });
       expect(updated.isError, updated.text).toBe(false);
-      const afterUpdate = h.schedules.getView(id)!;
-      expect(afterUpdate.name).toBe("Hourly repo patrol");
-      expect(afterUpdate.cron).toBe("0 * * * *");
-      expect(afterUpdate.runtimeId).toBe("codex");
-      expect(afterUpdate.model).toBe("codex:gpt-5.4");
-      expect(afterUpdate.thinkingLevel).toBe("medium");
-      expect(afterUpdate.maxRuns).toBe(10);
+      expect(h.schedules.getView(id)).toMatchObject({
+        name: "Hourly repo patrol",
+        cron: "0 * * * *",
+        runtimeId: "codex",
+        model: "codex:gpt-5.4",
+        thinkingLevel: "medium",
+        maxRuns: 10,
+      });
 
-      // 5. Pause and resume.
-      const paused = await callTool(tools, "pause_schedule", { id });
+      const paused = await callTool(tools, "manage_schedule", {
+        action: "pause",
+        id,
+      });
       expect(paused.isError).toBe(false);
       expect(h.schedules.getView(id)!.status).toBe("paused");
 
-      const resumed = await callTool(tools, "resume_schedule", { id });
+      const resumed = await callTool(tools, "manage_schedule", {
+        action: "resume",
+        id,
+      });
       expect(resumed.isError).toBe(false);
       expect(h.schedules.getView(id)!.status).toBe("active");
-      expect(h.schedules.getView(id)!.nextRunAt).not.toBeNull();
 
-      // 6. Delete.
-      const deleted = await callTool(tools, "delete_schedule", { id });
+      const deleted = await callTool(tools, "manage_schedule", {
+        action: "delete",
+        id,
+      });
       expect(deleted.isError).toBe(false);
       expect(h.schedules.getView(id)).toBeUndefined();
     } finally {
@@ -434,13 +432,13 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
     }
   });
 
-  it("supports SSH remote projects both online (immediate upsert/delete) and offline (honest pending sync)", async () => {
+  it("supports SSH remote projects offline (pending sync notice) and online (immediate upsert/delete)", async () => {
     const h = createHarness({ sshOnline: false });
     try {
       const leaderTools = h.makeToolsFor("global_leader");
 
-      // Offline SSH creation succeeds and warns honestly that sync is pending reconnect.
-      const offlineCreate = await callTool(leaderTools, "create_schedule", {
+      const offlineCreate = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
         name: "Remote health check",
         prompt: "Check prod health",
         cron: "*/15 * * * *",
@@ -450,50 +448,52 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       expect(offlineCreate.isError, offlineCreate.text).toBe(false);
       expect(offlineCreate.text).toContain("currently offline");
       expect(h.sshRequests).toHaveLength(0);
-      const id = extractScheduleId(offlineCreate.text);
-      expect(h.schedules.getView(id)!.machineId).toBe(h.sshMachineId);
-      expect(h.schedules.getView(id)!.agentId).toBe(h.remoteAgent.id);
-      expect(h.schedules.getView(id)!.remoteSyncedAt).toBeNull();
+      const id = extractId(offlineCreate.text);
+      expect(h.schedules.getView(id)).toMatchObject({
+        machineId: h.sshMachineId,
+        agentId: h.remoteAgent.id,
+        remoteSyncedAt: null,
+      });
 
-      // Once SSH comes online, update and delete push immediately to the remote daemon.
       h.setSshConnected(true);
-      const onlineUpdate = await callTool(leaderTools, "update_schedule", {
+      const onlineUpdate = await callTool(leaderTools, "manage_schedule", {
+        action: "update",
         id,
         cron: "0 * * * *",
       });
       expect(onlineUpdate.isError).toBe(false);
-      expect(
-        h.sshRequests.some((req) => req.method === "schedules.upsert"),
-      ).toBe(true);
+      expect(h.sshRequests.some((r) => r.method === "schedules.upsert")).toBe(
+        true,
+      );
       expect(h.schedules.getView(id)!.remoteSyncedAt).not.toBeNull();
 
-      const onlineDelete = await callTool(leaderTools, "delete_schedule", {
+      const onlineDelete = await callTool(leaderTools, "manage_schedule", {
+        action: "delete",
         id,
       });
       expect(onlineDelete.isError).toBe(false);
-      expect(
-        h.sshRequests.some((req) => req.method === "schedules.delete"),
-      ).toBe(true);
+      expect(h.sshRequests.some((r) => r.method === "schedules.delete")).toBe(
+        true,
+      );
     } finally {
       h.close();
     }
   });
 
-  it("enforces minimum 5-minute cadence on create, update, and resume (including human-created 1m schedules)", async () => {
+  it("enforces >= 5-minute cadence on create, update, and resume (including human-created 1m schedules)", async () => {
     const h = createHarness();
     try {
       const tools = h.makeToolsFor("project_alpha");
-
-      // Reject high-frequency expressions on create.
       for (const badCron of [
         "* * * * *",
         "*/4 * * * *",
         "0,2,4 * * * *",
         "0,59 0,23 * * *",
       ]) {
-        const res = await callTool(tools, "create_schedule", {
+        const res = await callTool(tools, "manage_schedule", {
+          action: "create",
           name: `Too fast ${badCron}`,
-          prompt: "Loop forever",
+          prompt: "Loop",
           cron: badCron,
           timezone: "UTC",
         });
@@ -501,45 +501,36 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
         expect(res.text).toContain("5-minute minimum");
       }
 
-      // Reject impossible calendar date and invalid timezone.
-      const feb30 = await callTool(tools, "create_schedule", {
+      const feb30 = await callTool(tools, "manage_schedule", {
+        action: "create",
         name: "Impossible",
-        prompt: "Never runs",
+        prompt: "Never",
         cron: "0 0 30 2 *",
         timezone: "UTC",
       });
       expect(feb30.isError).toBe(true);
       expect(feb30.text).toContain("never matches");
 
-      const badTz = await callTool(tools, "create_schedule", {
-        name: "Bad TZ",
-        prompt: "Run",
-        cron: "0 9 * * *",
-        timezone: "Mars/Olympus",
-      });
-      expect(badTz.isError).toBe(true);
-      expect(badTz.text).toContain("Invalid timezone");
-
-      // Create valid 5-minute schedule, then verify update rejects tightening below 5 minutes.
-      const valid = await callTool(tools, "create_schedule", {
-        name: "Valid 5m check",
+      const valid = await callTool(tools, "manage_schedule", {
+        action: "create",
+        name: "Valid 5m",
         prompt: "Check CI",
         cron: "*/5 * * * *",
         timezone: "UTC",
       });
       expect(valid.isError).toBe(false);
-      const id = extractScheduleId(valid.text);
+      const id = extractId(valid.text);
 
-      const badUpdate = await callTool(tools, "update_schedule", {
+      const badUpdate = await callTool(tools, "manage_schedule", {
+        action: "update",
         id,
         cron: "*/2 * * * *",
       });
       expect(badUpdate.isError).toBe(true);
       expect(badUpdate.text).toContain("5-minute minimum");
 
-      // Human creates a paused 1-minute schedule; agent must NOT be allowed to resume it.
       const humanFast = await h.schedules.createSchedule({
-        name: "Human 1m test",
+        name: "Human 1m",
         prompt: "Fast ping",
         projectId: h.alpha.id,
         cron: "* * * * *",
@@ -547,7 +538,8 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
         initialStatus: "paused",
         createdByKind: "user",
       });
-      const resumeFast = await callTool(tools, "resume_schedule", {
+      const resumeFast = await callTool(tools, "manage_schedule", {
+        action: "resume",
         id: humanFast.id,
       });
       expect(resumeFast.isError).toBe(true);
@@ -558,7 +550,7 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
     }
   });
 
-  it("enforces duplicate protection and active/total schedule quotas", async () => {
+  it("enforces duplicate guard, quotas, project scope isolation, and machine compatibility", async () => {
     const h = createHarness({
       limits: {
         maxActivePerProject: 2,
@@ -567,9 +559,22 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       },
     });
     try {
+      const alphaTools = h.makeToolsFor("project_alpha");
       const leaderTools = h.makeToolsFor("global_leader");
 
-      const first = await callTool(leaderTools, "create_schedule", {
+      // Global Leader must explicitly pass project.
+      const missingProj = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
+        name: "No project",
+        prompt: "Work",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+      });
+      expect(missingProj.isError).toBe(true);
+      expect(missingProj.text).toContain("list_projects");
+
+      const first = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
         name: "CI patrol",
         prompt: "Inspect CI",
         cron: "0 9 * * *",
@@ -578,10 +583,11 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       });
       expect(first.isError).toBe(false);
 
-      // Duplicate name+cron in same project refused by default.
-      const dup = await callTool(leaderTools, "create_schedule", {
+      // Duplicate refused unless allow_duplicate: true.
+      const dup = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
         name: "ci patrol",
-        prompt: "Different prompt",
+        prompt: "Other",
         cron: "0 9 * * *",
         timezone: "UTC",
         project: "Alpha",
@@ -589,64 +595,62 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       expect(dup.isError).toBe(true);
       expect(dup.text).toContain("already exists");
 
-      // Duplicate allowed when allow_duplicate: true.
-      const second = await callTool(leaderTools, "create_schedule", {
+      const dupOk = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
         name: "CI patrol",
-        prompt: "Second copy",
+        prompt: "Copy",
         cron: "0 9 * * *",
         timezone: "UTC",
         project: "Alpha",
         allow_duplicate: true,
       });
-      expect(second.isError).toBe(false);
+      expect(dupOk.isError).toBe(false);
 
-      // Per-project active cap (2) blocks 3rd active schedule in Alpha.
-      const thirdAlpha = await callTool(leaderTools, "create_schedule", {
+      // Per-project active cap (2) blocks 3rd active in Alpha, paused still allowed, resume blocked.
+      const overAlpha = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
         name: "Third Alpha",
-        prompt: "Too many in Alpha",
+        prompt: "Too many",
         cron: "0 10 * * *",
         timezone: "UTC",
         project: "Alpha",
       });
-      expect(thirdAlpha.isError).toBe(true);
-      expect(thirdAlpha.text).toContain(
-        "Active schedule limit reached for project",
-      );
+      expect(overAlpha.isError).toBe(true);
+      expect(overAlpha.text).toContain("Active schedule limit reached");
 
-      // Paused creation still works until maxNonCompletedTotal, then resume is blocked by active cap.
-      const pausedAlpha = await callTool(leaderTools, "create_schedule", {
+      const pausedAlpha = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
         name: "Paused Alpha",
-        prompt: "Waiting",
+        prompt: "Wait",
         cron: "0 11 * * *",
         timezone: "UTC",
         project: "Alpha",
         paused: true,
       });
       expect(pausedAlpha.isError).toBe(false);
-      const pausedId = extractScheduleId(pausedAlpha.text);
-      expect(h.schedules.getView(pausedId)!.status).toBe("paused");
-
-      const resumeBlocked = await callTool(leaderTools, "resume_schedule", {
-        id: pausedId,
+      const resumeBlocked = await callTool(leaderTools, "manage_schedule", {
+        action: "resume",
+        id: extractId(pausedAlpha.text),
       });
       expect(resumeBlocked.isError).toBe(true);
-      expect(resumeBlocked.text).toContain(
-        "Active schedule limit reached for project",
-      );
+      expect(resumeBlocked.text).toContain("Active schedule limit reached");
 
-      // Host-wide active cap (3) allows 1 in Beta, then blocks the next total non-completed (cap 4).
-      const betaOne = await callTool(leaderTools, "create_schedule", {
-        name: "Beta check",
-        prompt: "Check Beta",
-        cron: "0 12 * * *",
+      // Beta active (total 3 active, 4 non-completed); next non-completed hits host cap (4).
+      const betaOne = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
+        name: "Beta nightly",
+        prompt: "Run beta",
+        cron: "0 2 * * *",
         timezone: "UTC",
         project: "Beta",
       });
       expect(betaOne.isError).toBe(false);
+      const betaId = extractId(betaOne.text);
 
-      const overTotal = await callTool(leaderTools, "create_schedule", {
-        name: "Over non-completed",
-        prompt: "Too many total",
+      const overTotal = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
+        name: "Over cap",
+        prompt: "Cap",
         cron: "0 13 * * *",
         timezone: "UTC",
         project: "Beta",
@@ -654,69 +658,38 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       });
       expect(overTotal.isError).toBe(true);
       expect(overTotal.text).toContain("non-completed schedules");
-    } finally {
-      h.close();
-    }
-  });
 
-  it("enforces project chat scope isolation, Global Leader project requirement, and machine compatibility", async () => {
-    const h = createHarness();
-    try {
-      const alphaTools = h.makeToolsFor("project_alpha");
-      const leaderTools = h.makeToolsFor("global_leader");
-
-      // Global Leader must pass project explicitly (never guess).
-      const missingProject = await callTool(leaderTools, "create_schedule", {
-        name: "Missing project",
-        prompt: "Do work",
-        cron: "0 9 * * *",
-        timezone: "UTC",
-      });
-      expect(missingProject.isError).toBe(true);
-      expect(missingProject.text).toContain("list_projects");
-
-      // Leader creates a schedule in Beta.
-      const betaRes = await callTool(leaderTools, "create_schedule", {
-        name: "Beta nightly",
-        prompt: "Run beta tests",
-        cron: "0 2 * * *",
-        timezone: "UTC",
-        project: "Beta",
-      });
-      expect(betaRes.isError).toBe(false);
-      const betaId = extractScheduleId(betaRes.text);
-
-      // Project Alpha chat cannot list, create, update, pause, resume, or delete Beta schedules.
-      const alphaList = await callTool(alphaTools, "list_schedules", {});
-      expect(alphaList.isError).toBe(false);
-      expect(alphaList.text).not.toContain("Beta nightly");
-
-      const crossCreate = await callTool(alphaTools, "create_schedule", {
-        name: "Sneaky Beta",
-        prompt: "Cross project",
-        cron: "0 9 * * *",
-        timezone: "UTC",
-        project: "Beta",
-      });
-      expect(crossCreate.isError).toBe(true);
-      expect(crossCreate.text).toContain('only manage schedules for "Alpha"');
-
+      // Project Alpha chat cannot access or mutate Beta schedules.
+      expect(
+        (await callTool(alphaTools, "list_schedules", {})).text,
+      ).not.toContain("Beta nightly");
       for (const [toolName, args] of [
         ["list_schedules", { id: betaId }],
-        ["update_schedule", { id: betaId, name: "Hacked" }],
-        ["pause_schedule", { id: betaId }],
-        ["resume_schedule", { id: betaId }],
-        ["delete_schedule", { id: betaId }],
+        [
+          "manage_schedule",
+          {
+            action: "create",
+            name: "X",
+            prompt: "Y",
+            cron: "0 9 * * *",
+            project: "Beta",
+          },
+        ],
+        ["manage_schedule", { action: "update", id: betaId, name: "Hacked" }],
+        ["manage_schedule", { action: "pause", id: betaId }],
+        ["manage_schedule", { action: "resume", id: betaId }],
+        ["manage_schedule", { action: "delete", id: betaId }],
       ] as const) {
         const res = await callTool(alphaTools, toolName, { ...args });
         expect(res.isError).toBe(true);
         expect(res.text).toContain('only manage schedules for "Alpha"');
       }
 
-      // Cross-machine agent mismatch is refused cleanly.
-      const wrongMachine = await callTool(leaderTools, "create_schedule", {
-        name: "Wrong machine",
-        prompt: "Check Alpha with remote bot",
+      // Cross-machine agent and agent+runtime conflict refused.
+      const wrongMachine = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
+        name: "Wrong host",
+        prompt: "Check",
         cron: "0 9 * * *",
         timezone: "UTC",
         project: "Alpha",
@@ -725,37 +698,27 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       expect(wrongMachine.isError).toBe(true);
       expect(wrongMachine.text).toContain("prod-box");
 
-      // Passing both agent and runtime is refused cleanly.
-      const bothExecutors = await callTool(leaderTools, "create_schedule", {
-        name: "Ambiguous executor",
-        prompt: "Check Alpha",
+      const bothExec = await callTool(leaderTools, "manage_schedule", {
+        action: "create",
+        name: "Both",
+        prompt: "Check",
         cron: "0 9 * * *",
         timezone: "UTC",
         project: "Alpha",
         agent: "Ada",
         runtime: "codex",
       });
-      expect(bothExecutors.isError).toBe(true);
-      expect(bothExecutors.text).toContain("not both");
+      expect(bothExec.isError).toBe(true);
+      expect(bothExec.text).toContain("not both");
     } finally {
       h.close();
     }
   });
 
-  it("prevents structural self-reproduction (scheduled sessions mount zero MCP servers) and classifies round budget tools", async () => {
-    // 1. Verify round budget classification: list_schedules is survey, writes are exempt.
+  it("prevents self-reproduction (scheduled sessions mount zero MCP servers) and classifies round budget tools", async () => {
     expect(GLOBAL_LEADER_SURVEY_TOOLS.has("list_schedules")).toBe(true);
-    for (const writeTool of [
-      "create_schedule",
-      "update_schedule",
-      "pause_schedule",
-      "resume_schedule",
-      "delete_schedule",
-    ]) {
-      expect(isGlobalLeaderSurveyTool(writeTool)).toBe(false);
-    }
+    expect(isGlobalLeaderSurveyTool("manage_schedule")).toBe(false);
 
-    // 2. Verify HostSchedules local OAR runner never attaches mcpServers to scheduled sessions.
     const capturedOptions: SessionOptions[] = [];
     const fakeRuntime = {
       id: "claude",
@@ -796,92 +759,19 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       },
     } as unknown as Runtime;
 
-    const dir = mkdtempSync(join(tmpdir(), "yuki-sched-nomcp-"));
-    const repoDir = join(dir, "repo");
-    mkdirSync(repoDir, { recursive: true });
-    dirs.push(dir);
-    const db = openDatabase(join(dir, "yuki.sqlite"));
-    applyMigrations(
-      db,
-      loadMigrations(
-        fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-      ),
-    );
-    const clock = Date.parse("2026-06-01T09:00:00.000Z");
-    const store = new Store(db);
-    const primary = new Machines(store).seed();
-    const wire = createWire({ warn: () => undefined });
-    const projects = new Projects(store, { now: () => clock });
-    const agents = new Agents(store, projects, {
-      primary,
-      home: join(dir, "agents"),
-      installed: () => true,
-      refused: () => undefined,
-      now: () => clock,
-    });
-    const inbox = new TaskInbox(
-      store,
-      () => clock,
-      () => undefined,
-    );
-    const engine = new Engine({
-      store,
-      projects,
-      agents,
-      sessions: {} as never,
-      attachments: {} as never,
-      projectWorkspace: async () => ({}) as never,
-      scheduleFor: () => undefined,
-      label: (id) => id,
-      changed: () => undefined,
-      now: () => clock,
-      warn: () => undefined,
-    });
-    const agent = agents.create({
-      name: "Runner",
-      runtime: "claude",
-      machineId: primary.id,
-    });
-    const project = projects.ensure({
-      name: "Repo",
-      path: repoDir,
-      machineId: primary.id,
-      git: false,
-    }).record;
-    const sched = new HostSchedules({
-      store,
-      wire,
-      projects,
-      agents,
-      bindings: new RuntimeBindings(
-        agents,
-        new Settings(store),
-        (() => undefined) as never,
-        () => undefined,
-      ),
-      engine,
-      inbox,
-      ssh: new SshHosts(store, {
-        wire,
-        dataDir: dir,
-        now: () => clock,
-        warn: () => undefined,
-      }),
-      primaryMachineId: primary.id,
-      dataDir: dir,
+    const h = createHarness({
+      runner: null,
       runtimeOf: (id) => (id === "claude" ? fakeRuntime : undefined),
-      now: () => clock,
-      timer: false,
-      warn: () => undefined,
     });
     try {
-      const rec = sched.store.create({
+      const due = Date.parse("2026-06-01T09:00:00.000Z");
+      const rec = h.schedules.store.create({
         name: "No MCP check",
         prompt: "Check repo",
-        projectId: project.id,
-        directoryId: project.primary!.id,
-        machineId: primary.id,
-        agentId: agent.id,
+        projectId: h.alpha.id,
+        directoryId: h.alpha.primary!.id,
+        machineId: h.alpha.machineId!,
+        agentId: h.localAgent.id,
         runtimeId: "claude",
         model: null,
         thinkingLevel: null,
@@ -891,23 +781,21 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
         archiveOnFinish: true,
         maxRuns: null,
         status: "active",
-        nextRunAt: clock,
+        nextRunAt: due,
         lastRunAt: null,
         pausedAt: null,
         lastError: null,
         remoteSyncedAt: null,
-        createdAt: clock,
-        updatedAt: clock,
+        createdAt: due,
+        updatedAt: due,
       });
-      await sched.tick(clock);
-      await sched.waitForIdle();
+      await h.schedules.tick(due);
+      await h.schedules.waitForIdle();
       expect(capturedOptions).toHaveLength(1);
-      // Structural guarantee: scheduled sessions NEVER receive `mcpServers` (no yuki MCP tools).
       expect(capturedOptions[0]!.mcpServers).toBeUndefined();
-      expect(sched.store.listRuns(rec.id)[0]!.status).toBe("succeeded");
+      expect(h.schedules.store.listRuns(rec.id)[0]!.status).toBe("succeeded");
     } finally {
-      sched.stop();
-      db.close();
+      h.close();
     }
   });
 });

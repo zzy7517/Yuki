@@ -35,13 +35,15 @@ afterEach(() => {
 function makeFakeRegistry(
   replyText: string,
   mode: "ok" | "ask" = "ok",
+  onPrompt?: (text: string) => Promise<void> | void,
 ): Registry {
+  let seq = 0;
   const runtime = {
     id: "claude",
     installation: async () => ({ kind: "available", version: "1.0.0" }),
     session: async () => {
       const observers = new Set<EventObserver>();
-      const sessionId = "remote-sess-1";
+      const sessionId = `remote-sess-${++seq}`;
       const session = {
         id: sessionId,
         events(observer: EventObserver) {
@@ -50,8 +52,8 @@ function makeFakeRegistry(
             observers.delete(observer);
           };
         },
-        async prompt() {
-          queueMicrotask(() => {
+        async prompt(text: string) {
+          void Promise.resolve(onPrompt?.(text)).then(() => {
             const emit = (event: Event) => {
               for (const fn of observers) fn(event);
             };
@@ -1407,67 +1409,20 @@ describe("remote independent schedules", () => {
     let clock = Date.parse("2026-06-01T09:00:00.000Z");
     const started: string[] = [];
     const resolvers = new Map<string, () => void>();
-    const waitFor = async (
-      predicate: () => boolean,
-      label: string,
-      timeoutMs = 3_000,
-    ): Promise<void> => {
-      const deadline = Date.now() + timeoutMs;
-      while (!predicate()) {
-        if (Date.now() > deadline) {
-          throw new Error(`Timed out waiting for: ${label}`);
-        }
+    const completedRuns: string[] = [];
+    const waitFor = async (pred: () => boolean, label: string) => {
+      const deadline = Date.now() + 3_000;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error(`Timed out: ${label}`);
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
     };
-    let nextSessionSeq = 0;
-    const registry = {
-      get: () => ({
-        id: "claude",
-        installation: async () => ({ kind: "available" as const }),
-        session: async () => {
-          const sid = `sess-${++nextSessionSeq}`;
-          const observers = new Set<(event: Event) => void>();
-          return {
-            id: sid,
-            events: (cb: (event: Event) => void) => {
-              observers.add(cb);
-              return () => observers.delete(cb);
-            },
-            prompt: async (text: string) => {
-              started.push(text);
-              void new Promise<void>((resolve) => {
-                resolvers.set(text, resolve);
-              }).then(() => {
-                for (const cb of observers) {
-                  cb({
-                    seq: 1,
-                    receivedAt: clock,
-                    sessionId: sid,
-                    agentPath: [],
-                    kind: "text_delta",
-                    text: `ok:${text}`,
-                  });
-                  cb({
-                    seq: 2,
-                    receivedAt: clock,
-                    sessionId: sid,
-                    agentPath: [],
-                    kind: "turn_ended",
-                    outcome: { kind: "completed" },
-                  });
-                }
-              });
-              return { kind: "accepted" as const };
-            },
-            abort: async () => undefined,
-            dispose: async () => undefined,
-          };
-        },
-      }),
-    } as unknown as Registry;
-
-    const completedRuns: string[] = [];
+    const registry = makeFakeRegistry("ok", "ok", (text) => {
+      started.push(text);
+      return new Promise<void>((resolve) => {
+        resolvers.set(text, resolve);
+      });
+    });
     const manager = createRemoteSchedules({
       root,
       registry,
@@ -1503,7 +1458,6 @@ describe("remote independent schedules", () => {
       runCount: 0,
       updatedAt: clock,
     });
-
     await manager.sync([
       makeSpec("s3", "third", clock),
       makeSpec("s1", "first", clock - 20_000),
@@ -1513,9 +1467,10 @@ describe("remote independent schedules", () => {
     await manager.tick(clock);
     await waitFor(() => started.length === 2, "two runs started");
     expect(started).toEqual(["first", "second"]);
-    // Third due schedule remains unclaimed while 2 runs occupy the cap.
-    const mid = await manager.pullRuns();
-    expect(mid.schedules.find((s) => s.id === "s3")?.nextRunAt).toBe(clock);
+    expect(
+      (await manager.pullRuns()).schedules.find((s) => s.id === "s3")
+        ?.nextRunAt,
+    ).toBe(clock);
 
     resolvers.get("first")!();
     await waitFor(() => completedRuns.includes("s1"), "first run finished");
@@ -1536,7 +1491,7 @@ describe("remote independent schedules", () => {
     dirs.push(root);
 
     const clock = Date.parse("2026-06-01T09:00:00.000Z");
-    let sessionCalls = 0;
+    let prompted = 0;
     let releaseStat!: () => void;
     let statEntered!: () => void;
     const entered = new Promise<void>((resolve) => {
@@ -1545,21 +1500,11 @@ describe("remote independent schedules", () => {
     const gate = new Promise<void>((resolve) => {
       releaseStat = resolve;
     });
-
-    const registry = {
-      get: () => ({
-        id: "claude",
-        installation: async () => ({ kind: "available" as const }),
-        session: async () => {
-          sessionCalls += 1;
-          throw new Error("should not spawn session after pause");
-        },
-      }),
-    } as unknown as Registry;
-
     const manager = createRemoteSchedules({
       root,
-      registry,
+      registry: makeFakeRegistry("ok", "ok", () => {
+        prompted += 1;
+      }),
       login: emptyLogin,
       now: () => clock,
       statCwd: async () => {
@@ -1593,8 +1538,6 @@ describe("remote independent schedules", () => {
     await manager.sync([spec]);
     await manager.tick(clock);
     await entered;
-
-    // Pause while statCwd is awaiting.
     await manager.upsert({
       ...spec,
       status: "paused",
@@ -1604,8 +1547,7 @@ describe("remote independent schedules", () => {
     releaseStat();
     await manager.stop();
 
-    expect(sessionCalls).toBe(0);
-    const pulled = await manager.pullRuns();
-    expect(pulled.runs).toEqual([]);
+    expect(prompted).toBe(0);
+    expect((await manager.pullRuns()).runs).toEqual([]);
   });
 });
