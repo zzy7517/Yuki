@@ -100,6 +100,7 @@ import { laneKey, messageOf, newId, type Store } from "../store";
 import { Refusal } from "../wire";
 import { briefing, type Briefing, filesOfRow } from "./briefing";
 import type { SharedReports } from "../tasks/shared-reports";
+import type { LeaderFactsDigest } from "../tasks/leader-facts-delta";
 import {
   contextHandoff,
   messageHandoff,
@@ -328,6 +329,19 @@ interface EngineDeps {
       }) => string | undefined)
     | undefined;
   /**
+   * Bounded incremental task facts delta (`tasks/leader-facts-delta.ts`) injected at the start of
+   * a Leader's user-triggered turn, with cursor advancement deferred until the runtime starts the
+   * turn (`commit()`).
+   */
+  factsDelta?:
+    | ((who: {
+        agentId: string;
+        conversationId: string;
+        projectId: string | null;
+        upToSeq: number;
+      }) => LeaderFactsDigest | undefined)
+    | undefined;
+  /**
    * The recent task reports a project shares with its agents (`tasks/shared-reports.ts`): what a
    * turn of an agent of the project is told, as reference, in front of its words.
    */
@@ -469,6 +483,7 @@ export class Engine {
   readonly #leaderInstructions: EngineDeps["leaderInstructions"];
   readonly #memoryNote: EngineDeps["memoryNote"];
   readonly #overview: EngineDeps["overview"];
+  readonly #factsDelta: EngineDeps["factsDelta"];
   readonly #reports: EngineDeps["reports"];
   readonly #pluginSlashNames: EngineDeps["pluginSlashNames"];
   readonly #answeringAsks = new Set<string>();
@@ -525,6 +540,7 @@ export class Engine {
     this.#leaderInstructions = deps.leaderInstructions;
     this.#memoryNote = deps.memoryNote;
     this.#overview = deps.overview;
+    this.#factsDelta = deps.factsDelta;
     this.#reports = deps.reports;
     this.#pluginSlashNames = deps.pluginSlashNames;
   }
@@ -747,6 +763,12 @@ export class Engine {
           row.agentId === agentId &&
           (row.status === "working" || row.status === "waiting_for_input"),
       )?.id;
+  }
+
+  /** Latest model response boundary in the active lane, if exposed by the runtime. */
+  lookupWaveSeq(conversationId: string, agentId: string): number | undefined {
+    const running = this.#running.get(laneKey(conversationId, agentId));
+    return running && this.#sessions.live(running.sessionId)?.lookupWaveSeq;
   }
 
   /** Whether an agent has a reply under way or accepted in this one chat. */
@@ -994,6 +1016,32 @@ export class Engine {
         `[conversations] where the tasks stand could not be read: ${messageOf(error)}`,
       );
       return "";
+    }
+  }
+
+  /**
+   * Bounded incremental task facts delta for a Leader turn (`tasks/leader-facts-delta.ts`).
+   * Fail-open: errors are logged and never block the turn.
+   */
+  #factsDeltaFor(
+    agent: AgentSnapshot,
+    conversationId: string,
+    project: ProjectRecord,
+    upToSeq: number,
+  ): LeaderFactsDigest | undefined {
+    if (this.#factsDelta === undefined) return undefined;
+    try {
+      return this.#factsDelta({
+        agentId: agent.id,
+        conversationId,
+        projectId: project.id,
+        upToSeq,
+      });
+    } catch (error) {
+      this.#warn(
+        `[conversations] leader facts delta could not be built: ${messageOf(error)}`,
+      );
+      return undefined;
     }
   }
 
@@ -3089,7 +3137,14 @@ export class Engine {
                 upTo: trigger.seq,
               });
         const leaderText = this.#leaderNote(agent, conversation.id, project);
-        const overviewChars = location.note.length + leaderText.length;
+        const factsDelta =
+          verbatim || trigger.author !== "user"
+            ? undefined
+            : this.#factsDeltaFor(agent, conversation.id, project, trigger.seq);
+        const overviewChars =
+          location.note.length +
+          leaderText.length +
+          (factsDelta?.text.length ?? 0);
         const triggerFiles = filesOfRow(trigger);
         const triggerArtifacts = messageArtifactCitationsOf(trigger.data);
         const attachmentItems = [
@@ -3153,16 +3208,24 @@ export class Engine {
         return {
           prompt: verbatim
             ? told.text
-            : `${location.note}${leaderText}${reports?.text ?? ""}${remembered}${told.text}`,
+            : `${location.note}${leaderText}${factsDelta?.text ?? ""}${reports?.text ?? ""}${remembered}${told.text}`,
           images: told.images,
           contextSources,
           verbatim,
           compact: verbatim && command !== undefined && bareCompact(command),
           // The runtime took the words: what they told of is not told again.
           accepted:
-            this.#reports === undefined || reports?.seen === undefined
+            (this.#reports === undefined || reports?.seen === undefined) &&
+            factsDelta === undefined
               ? undefined
-              : () => this.#reports!.told(project.id, agent.id, reports.seen!),
+              : () => {
+                  if (
+                    this.#reports !== undefined &&
+                    reports?.seen !== undefined
+                  )
+                    this.#reports.told(project.id, agent.id, reports.seen);
+                  factsDelta?.commit();
+                },
           // A chat told in full was told up to the message that woke it; its own reply to that
           // message is its own too, so the mark stands on that row, as a briefing leaves it.
           seen:

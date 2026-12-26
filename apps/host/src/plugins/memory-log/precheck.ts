@@ -62,6 +62,7 @@ export interface PrecheckClue {
   originalLength: number;
   truncated: boolean;
   matchedTerms: readonly string[];
+  focus?: string;
   score: number;
 }
 
@@ -681,12 +682,19 @@ function buildCjkSubTerms(chunk: string, chunkStart: number): ExtractedTerm[] {
  * Filters stopwords, slash commands, and noisy tokens while preserving character spans
  * so overlapping substrings never double-count toward the multi-term confidence gate.
  */
-export function extractPrecheckTerms(query: string): ExtractedTerm[] {
+export function extractPrecheckTerms(
+  query: string,
+  globalLeader = false,
+): ExtractedTerm[] {
   const trimmed = query.trim();
   if (!trimmed || trimmed.length < 2 || trimmed.startsWith("/")) {
     return [];
   }
-  const text = trimmed.slice(0, MAX_QUERY_SCAN_CHARS);
+  const scanned = trimmed.slice(0, MAX_QUERY_SCAN_CHARS);
+  // Match a link against a historical mention of its bare hostname.
+  const text = globalLeader
+    ? scanned.replaceAll(/https?:\/\/([a-z0-9.-]+)(?::\d+)?\/?/giu, "$1 ")
+    : scanned;
   const queryHasCjk = CJK_CHAR_PATTERN.test(text);
   const terms: ExtractedTerm[] = [];
   const seen = new Set<string>();
@@ -744,7 +752,7 @@ export function extractPrecheckTerms(query: string): ExtractedTerm[] {
 
   // 2. ASCII / code / identifier / issue-number tokens.
   const asciiPattern =
-    /(?:#[0-9a-zA-Z_-]{2,32}|[a-zA-Z0-9][a-zA-Z0-9_./:-]{1,63})/gu;
+    /(?:#[0-9a-zA-Z_-]{2,32}|#\d|[a-zA-Z0-9][a-zA-Z0-9_./:-]{1,63})/gu;
   for (const match of text.matchAll(asciiPattern)) {
     const rawMatched = match[0];
     const start = match.index;
@@ -764,7 +772,9 @@ export function extractPrecheckTerms(query: string): ExtractedTerm[] {
     if (ENGLISH_STOPWORDS.has(normalized)) {
       continue;
     }
-    const isEntity = classifyAsciiEntity(raw, start, text, queryHasCjk);
+    const isEntity =
+      (globalLeader && /^#\d$/u.test(raw)) ||
+      classifyAsciiEntity(raw, start, text, queryHasCjk);
     // Short 2-char lowercase ASCII words are too noisy unless they are structured entities.
     if (raw.length < 3 && !isEntity) {
       continue;
@@ -1115,12 +1125,30 @@ function formatUtcTimestamp(ts: number): string {
   return `${year}-${month}-${day} ${hour}:${minute}Z`;
 }
 
+// Keep punctuation literal and allow adjacent CJK prose, but do not match
+// "p1.cn2" or "#4500" for a query about "p1.cn" or "#450".
+function identifierIndex(lower: string, term: string): number {
+  let index = lower.indexOf(term);
+  while (index !== -1) {
+    if (
+      (term.startsWith("#") || !/[a-z0-9_.-]/u.test(lower.charAt(index - 1))) &&
+      !/^(?:[a-z0-9_-]|\.[a-z0-9-])/u.test(
+        lower.slice(index + term.length, index + term.length + 2),
+      )
+    )
+      return index;
+    index = lower.indexOf(term, index + 1);
+  }
+  return -1;
+}
+
 function buildSnippet(
   content: string,
   originalLength: number,
   hasFullText: boolean,
   matchedTerms: readonly string[],
   maxChars: number,
+  focus?: string,
 ): { snippet: string; truncated: boolean } {
   const clean = content.replaceAll(/\s+/gu, " ").trim();
   const cappedMax = Math.max(MIN_SNIPPET_CHARS, maxChars);
@@ -1128,14 +1156,17 @@ function buildSnippet(
     return { snippet: clean, truncated: false };
   }
   const lower = clean.toLowerCase();
-  let hitIdx = -1;
-  for (const term of matchedTerms) {
-    const idx = lower.indexOf(term.toLowerCase());
-    if (idx !== -1 && (hitIdx === -1 || idx < hitIdx)) {
-      hitIdx = idx;
+  let hitIdx = focus ? identifierIndex(lower, focus) : -1;
+  if (hitIdx === -1) {
+    for (const term of matchedTerms) {
+      const idx = lower.indexOf(term.toLowerCase());
+      if (idx !== -1 && (hitIdx === -1 || idx < hitIdx)) hitIdx = idx;
     }
   }
-  const lead = Math.floor(cappedMax / 3);
+  const lead = Math.min(
+    Math.floor(cappedMax / 3),
+    Math.max(0, cappedMax - (focus?.length ?? 0)),
+  );
   const start =
     hitIdx === -1
       ? 0
@@ -1206,12 +1237,14 @@ export function formatPrecheckClues(
       );
       let fitted = false;
       while (targetChars >= MIN_SNIPPET_CHARS) {
+        if (clue.focus && targetChars < clue.focus.length) break;
         const shortened = buildSnippet(
           clue.snippet.replaceAll(/^…|…$/gu, ""),
           clue.originalLength,
           true,
           clue.matchedTerms,
           targetChars,
+          clue.focus,
         );
         line = formatClueLine(clue, shortened.snippet, true);
         candidate = `${currentText}\n${line}`;
@@ -1268,7 +1301,9 @@ export function runPrecheck(
     }
 
     const recallCueDetected = hasRecallCue(query);
-    const extracted = extractPrecheckTerms(query);
+    // Only the global Leader searches personal and project history together.
+    const globalLeader = scopes.includes("personal");
+    const extracted = extractPrecheckTerms(query, globalLeader);
     if (extracted.length === 0) {
       return { ...EMPTY_RESULT, recallCueDetected };
     }
@@ -1347,9 +1382,19 @@ export function runPrecheck(
       return { ...EMPTY_RESULT, recallCueDetected };
     }
 
+    // A phrase like “以前的 p1.cn” describes a concrete target. Even a recall
+    // cue should not surface a row matching only a generic word such as “bot”.
+    // Accept explicit task references, dotted names and file paths. Times,
+    // version numbers and arbitrary punctuation are not mandatory matches.
+    const identifiers = globalLeader
+      ? extracted.filter(({ normalized }) =>
+          /^(?:#\d+|task-\d+|[a-z0-9_./-]+\.[a-z][a-z0-9]*)$/u.test(normalized),
+        )
+      : [];
     const qualified: {
       row: RawCandidateRow;
       matchedTerms: string[];
+      focus?: string;
       score: number;
     }[] = [];
     for (const { row, hits } of candidates.values()) {
@@ -1365,6 +1410,13 @@ export function runPrecheck(
         continue;
       }
 
+      // A frequent identifier cannot retrieve or score a row on its own,
+      // but it can still confirm a candidate found by another, rarer term.
+      const lower = identifiers.length > 0 ? row.content.toLowerCase() : "";
+      const focus = identifiers.find(
+        (term) => identifierIndex(lower, term.normalized) !== -1,
+      );
+      if (identifiers.length > 0 && !focus) continue;
       const matchedTerms = [
         ...new Set(
           hits
@@ -1388,7 +1440,12 @@ export function runPrecheck(
         score += 1;
       }
 
-      qualified.push({ row, matchedTerms, score });
+      qualified.push({
+        row,
+        matchedTerms,
+        score,
+        ...(focus ? { focus: focus.normalized } : {}),
+      });
     }
 
     if (qualified.length === 0) {
@@ -1403,7 +1460,7 @@ export function runPrecheck(
     );
     const top: PrecheckClue[] = sortedQualified
       .slice(0, maxClues)
-      .map(({ row, matchedTerms, score }) => {
+      .map(({ row, matchedTerms, score, focus }) => {
         let originalLength = row.content.length;
         if (row.has_full_text === 1) {
           const blobLen = readNumberColumn(
@@ -1420,6 +1477,7 @@ export function runPrecheck(
           row.has_full_text === 1,
           matchedTerms,
           MAX_SNIPPET_CHARS,
+          focus,
         );
         return {
           eventId: row.id,
@@ -1434,6 +1492,7 @@ export function runPrecheck(
           originalLength,
           truncated,
           matchedTerms,
+          ...(focus ? { focus } : {}),
           score,
         };
       });

@@ -694,6 +694,8 @@ export class TaskBoard {
       layerMachineId?: string;
       /** A Worker proposed a child of its own task. Never set from user-supplied edits. */
       delegated?: boolean | undefined;
+      /** Automated delegation chain depth when created directly by an agent proposal. */
+      chainDepth?: number | undefined;
     },
     actor: TaskActor,
   ): BoardTaskDetail[] {
@@ -826,6 +828,9 @@ export class TaskBoard {
           layerMachineId: input.layerMachineId,
           workspaceMode: workspace,
           baseBranch: entry.base,
+          ...(input.chainDepth !== undefined && input.chainDepth > 0
+            ? { origin: { chainDepth: input.chainDepth } }
+            : {}),
         }),
       );
       if (machineId !== undefined) {
