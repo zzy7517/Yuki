@@ -31,6 +31,13 @@ function turnEndedIn(
   off();
   return ended;
 }
+export interface ResumeOptions {
+  tools: SessionTools | undefined;
+  taskRunId: string | null | undefined;
+  observing: boolean;
+  browserServer: McpServer | undefined;
+}
+
 /** Resume a daemon-owned session without launching a second process. */
 export async function resumeStream(
   record: SessionRecord,
@@ -44,19 +51,7 @@ export async function resumeStream(
     reconcile: (session: Session) => Promise<void>;
     stopped: () => void;
   },
-  {
-    tools,
-    taskRunId,
-    observing,
-    yukiServer,
-    browserServer,
-  }: {
-    tools: SessionTools | undefined;
-    taskRunId: string | null | undefined;
-    observing: boolean;
-    yukiServer: McpServer | undefined;
-    browserServer: McpServer | undefined;
-  },
+  { tools, taskRunId, observing, browserServer }: ResumeOptions,
 ): Promise<
   { gone: true; why: string } | { closed: string | undefined; start: LiveStart }
 > {
@@ -73,7 +68,7 @@ export async function resumeStream(
     string,
     { url: string; headers: Readonly<Record<string, string>> }
   >();
-  const primaryServer = yukiServer ?? tools?.server;
+  const primaryServer = tools?.server;
   const yukiServed =
     primaryServer === undefined ? undefined : remote.servedOf(primaryServer);
   if (primaryServer !== undefined && yukiServed !== undefined)

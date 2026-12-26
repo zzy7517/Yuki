@@ -338,7 +338,7 @@ export function defaultRuntimeSupportsBreakdown(runtime: string): boolean {
 export function buildHostContextSources(input: {
   runtime: string;
   stored: StoredSessionContextSources | null;
-  baseline: BaselineLaunchSources;
+  baseline: () => BaselineLaunchSources;
   now: number;
 }): SessionHostContextSources {
   const sources: HostContextSourceItem[] = [];
@@ -348,112 +348,59 @@ export function buildHostContextSources(input: {
     launch !== undefined ? "observed" : "configured";
   const launchStatus = basis === "observed" ? "injected" : "configured";
 
-  // 1. Launch-level sources (observed when opened, or derived from session configuration when cold).
-  if (launch !== undefined) {
-    if (launch.instructions && launch.instructions.chars > 0) {
+  const configured = launch === undefined ? input.baseline() : undefined;
+  const chars =
+    launch?.instructions?.chars ?? configured?.instructionsChars ?? 0;
+  if (chars > 0) {
+    const hasProjectStyle =
+      launch?.instructions?.hasProjectStyle ?? configured?.hasProjectStyle;
+    sources.push({
+      kind: "instructions",
+      status: launchStatus,
+      chars,
+      ...(launch?.instructions ? { mode: launch.instructions.mode } : {}),
+      ...(hasProjectStyle ? { items: [{ name: "Project style (ADHD)" }] } : {}),
+    });
+  }
+  if (launch?.rustAcceleration && launch.rustAcceleration.chars > 0)
+    sources.push({
+      kind: "rust_acceleration",
+      status: "injected",
+      chars: launch.rustAcceleration.chars,
+    });
+
+  // Stored launch names are sanitized on read. Apply the same bounds to live configuration.
+  const mcp = launch?.mcpServers ?? sanitizeNames(configured?.mcpServers);
+  const dirs =
+    launch?.additionalDirectories ??
+    sanitizeNames(configured?.additionalDirectories);
+  for (const [kind, names] of [
+    ["mcp_servers", mcp],
+    ["additional_directories", dirs],
+  ] as const) {
+    if (names.length)
       sources.push({
-        kind: "instructions",
-        status: "injected",
-        chars: launch.instructions.chars,
-        mode: launch.instructions.mode,
-        ...(launch.instructions.hasProjectStyle
-          ? { items: [{ name: "Project style (ADHD)" }] }
-          : {}),
-      });
-    }
-    if (launch.rustAcceleration && launch.rustAcceleration.chars > 0) {
-      sources.push({
-        kind: "rust_acceleration",
-        status: "injected",
-        chars: launch.rustAcceleration.chars,
-      });
-    }
-    if (launch.mcpServers && launch.mcpServers.length > 0) {
-      sources.push({
-        kind: "mcp_servers",
-        status: "injected",
-        count: launch.mcpServers.length,
-        items: launch.mcpServers.map((name) => ({ name })),
-      });
-    }
-    if (
-      launch.additionalDirectories &&
-      launch.additionalDirectories.length > 0
-    ) {
-      sources.push({
-        kind: "additional_directories",
-        status: "injected",
-        count: launch.additionalDirectories.length,
-        items: launch.additionalDirectories.map((name) => ({ name })),
-      });
-    }
-    if (
-      (launch.disallowedTools && launch.disallowedTools.length > 0) ||
-      launch.restriction !== undefined
-    ) {
-      const tools = launch.disallowedTools ?? [];
-      sources.push({
-        kind: "disallowed_tools",
-        status: "injected",
-        ...(tools.length > 0
-          ? {
-              count: tools.length,
-              items: tools.map((name) => ({ name })),
-            }
-          : {}),
-        ...(launch.restriction === undefined
-          ? {}
-          : { mode: launch.restriction }),
-      });
-    }
-  } else {
-    if (input.baseline.instructionsChars > 0) {
-      sources.push({
-        kind: "instructions",
+        kind,
         status: launchStatus,
-        chars: input.baseline.instructionsChars,
-        ...(input.baseline.hasProjectStyle
-          ? { items: [{ name: "Project style (ADHD)" }] }
-          : {}),
+        count: names.length,
+        items: names.map((name) => ({ name })),
       });
-    }
-    const mcp = sanitizeNames(input.baseline.mcpServers);
-    if (mcp.length > 0) {
-      sources.push({
-        kind: "mcp_servers",
-        status: launchStatus,
-        count: mcp.length,
-        items: mcp.map((name) => ({ name })),
-      });
-    }
-    const dirs = sanitizeNames(input.baseline.additionalDirectories);
-    if (dirs.length > 0) {
-      sources.push({
-        kind: "additional_directories",
-        status: launchStatus,
-        count: dirs.length,
-        items: dirs.map((name) => ({ name })),
-      });
-    }
-    const disallowed = sanitizeNames(input.baseline.disallowedTools);
-    if (disallowed.length > 0 || input.baseline.restriction !== undefined) {
-      sources.push({
-        kind: "disallowed_tools",
-        status: launchStatus,
-        ...(disallowed.length > 0
-          ? {
-              count: disallowed.length,
-              items: disallowed.map((name) => ({ name })),
-            }
-          : {}),
-        ...(input.baseline.restriction === undefined
-          ? {}
-          : { mode: input.baseline.restriction }),
-      });
-    }
+  }
+  const tools =
+    launch?.disallowedTools ?? sanitizeNames(configured?.disallowedTools);
+  const restriction = launch?.restriction ?? configured?.restriction;
+  if (tools.length || restriction !== undefined) {
+    sources.push({
+      kind: "disallowed_tools",
+      status: launchStatus,
+      ...(tools.length
+        ? { count: tools.length, items: tools.map((name) => ({ name })) }
+        : {}),
+      ...(restriction === undefined ? {} : { mode: restriction }),
+    });
   }
 
-  // 2. Last-turn injected sources (memory, leader overview, shared reports, briefing, attachments).
+  // Last-turn injected sources (memory, leader overview, shared reports, briefing, attachments).
   if (lastTurn !== undefined) {
     if (lastTurn.memory && lastTurn.memory.chars > 0) {
       sources.push({

@@ -16,21 +16,15 @@ import { vibeTaskViews } from "@botiverse/oar/community";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
 import { section, until } from "./client";
+import { Live, type SessionRecord } from "../src/sessions";
+import { childStepsRevision, MAX_CHILD_STREAMS } from "../src/sessions/views";
+import { DEFAULT_STEP_LIMITS } from "../src/sessions/native-child-steps";
+import { NativeChildren } from "../src/sessions/native-children";
 import {
-  childStepsRevision,
-  Live,
-  MAX_CHILD_STREAMS,
-  type SessionRecord,
-} from "../src/sessions";
-import {
-  MAX_CHILD_STEPS,
-  MAX_CHILD_TOTAL_BYTES,
-  MAX_TOOL_OUTPUT_CHARS,
-  NativeChildren,
   loadNativeChildRecord,
   loadNativeChildViews,
   saveNativeChildRecord,
-} from "../src/sessions/native-children";
+} from "../src/sessions/native-child-store";
 import { puppet, registryOf, type Say, World } from "./world";
 import { fakeClaude, longTurns, standing } from "./ssh-agents-helpers";
 import { anotherBuild, usual, yard } from "./sshyard";
@@ -992,9 +986,9 @@ describe("native subagent routing across runtimes", () => {
       capped.truncationReasons.includes("size_limit") ||
         capped.truncationReasons.includes("step_limit"),
     ).toBe(true);
-    expect(MAX_CHILD_STEPS).toBe(200);
-    expect(MAX_TOOL_OUTPUT_CHARS).toBe(4000);
-    expect(MAX_CHILD_TOTAL_BYTES).toBe(128 * 1024);
+    expect(DEFAULT_STEP_LIMITS.maxSteps).toBe(200);
+    expect(DEFAULT_STEP_LIMITS.maxToolOutputChars).toBe(4000);
+    expect(DEFAULT_STEP_LIMITS.maxTotalBytes).toBe(128 * 1024);
   });
 
   it("keeps child-wide truncationReasons empty for per-step clipping until total byte or step limits are hit", () => {
