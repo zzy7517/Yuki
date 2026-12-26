@@ -977,6 +977,7 @@ export function registerProduct(deps: ProductDeps): Product {
     agents,
     attachments,
     artifacts,
+    schedules: () => schedules,
     pushArtifactToRemote,
     conversationChanged: (id) => moved([id]),
     projects,

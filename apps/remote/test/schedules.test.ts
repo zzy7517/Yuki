@@ -1397,4 +1397,194 @@ describe("remote independent schedules", () => {
     expect(afterB).toMatchObject({ status: "paused", nextRunAt: null });
     await manager.stop();
   });
+
+  it("bounds concurrent scheduled runs in tick() and drains remaining due schedules on subsequent ticks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-cap-"));
+    const cwd = join(root, "repo");
+    mkdirSync(cwd, { recursive: true });
+    dirs.push(root);
+
+    let clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const started: string[] = [];
+    const resolvers = new Map<string, () => void>();
+    const registry = {
+      get: () => ({
+        id: "claude",
+        installation: async () => ({ kind: "available" as const }),
+        session: async () => {
+          const observers = new Set<(event: Event) => void>();
+          return {
+            id: `sess-${started.length + 1}`,
+            events: (cb: (event: Event) => void) => {
+              observers.add(cb);
+              return () => observers.delete(cb);
+            },
+            prompt: async (text: string) => {
+              started.push(text);
+              void new Promise<void>((resolve) => {
+                resolvers.set(text, resolve);
+              }).then(() => {
+                for (const cb of observers) {
+                  cb({
+                    seq: 1,
+                    receivedAt: clock,
+                    sessionId: `sess-${started.indexOf(text) + 1}`,
+                    agentPath: [],
+                    kind: "text_delta",
+                    text: `ok:${text}`,
+                  });
+                  cb({
+                    seq: 2,
+                    receivedAt: clock,
+                    sessionId: `sess-${started.indexOf(text) + 1}`,
+                    agentPath: [],
+                    kind: "turn_ended",
+                    outcome: { kind: "completed" },
+                  });
+                }
+              });
+              return { kind: "accepted" as const };
+            },
+            abort: async () => undefined,
+            dispose: async () => undefined,
+          };
+        },
+      }),
+    } as unknown as Registry;
+
+    const manager = createRemoteSchedules({
+      root,
+      registry,
+      login: emptyLogin,
+      now: () => clock,
+      maxConcurrentRuns: 2,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+    });
+    await manager.init();
+
+    const makeSpec = (
+      id: string,
+      prompt: string,
+      nextRunAt: number,
+    ): RemoteScheduleSpec => ({
+      id,
+      name: prompt,
+      prompt,
+      cwd,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: true,
+      maxRuns: null,
+      status: "active",
+      nextRunAt,
+      runCount: 0,
+      updatedAt: clock,
+    });
+
+    await manager.sync([
+      makeSpec("s3", "third", clock),
+      makeSpec("s1", "first", clock - 20_000),
+      makeSpec("s2", "second", clock - 10_000),
+    ]);
+
+    await manager.tick(clock);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toEqual(["first", "second"]);
+
+    resolvers.get("first")!();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    clock += 1_000;
+    await manager.tick(clock);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toEqual(["first", "second", "third"]);
+
+    resolvers.get("second")!();
+    resolvers.get("third")!();
+    await manager.stop();
+  });
+
+  it("aborts run before spawning runtime session when paused during async statCwd", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-revoke-"));
+    const cwd = join(root, "repo");
+    mkdirSync(cwd, { recursive: true });
+    dirs.push(root);
+
+    const clock = Date.parse("2026-06-01T09:00:00.000Z");
+    let sessionCalls = 0;
+    let releaseStat!: () => void;
+    let statEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      statEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseStat = resolve;
+    });
+
+    const registry = {
+      get: () => ({
+        id: "claude",
+        installation: async () => ({ kind: "available" as const }),
+        session: async () => {
+          sessionCalls += 1;
+          throw new Error("should not spawn session after pause");
+        },
+      }),
+    } as unknown as Registry;
+
+    const manager = createRemoteSchedules({
+      root,
+      registry,
+      login: emptyLogin,
+      now: () => clock,
+      statCwd: async () => {
+        statEntered();
+        await gate;
+        return { isDirectory: () => true };
+      },
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+    });
+    await manager.init();
+
+    const spec: RemoteScheduleSpec = {
+      id: "sched-revoke",
+      name: "Revoked mid-setup",
+      prompt: "Check repo",
+      cwd,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: true,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 0,
+      updatedAt: clock,
+    };
+    await manager.sync([spec]);
+    await manager.tick(clock);
+    await entered;
+
+    // Pause while statCwd is awaiting.
+    await manager.upsert({
+      ...spec,
+      status: "paused",
+      nextRunAt: null,
+      updatedAt: clock + 1,
+    });
+    releaseStat();
+    await manager.stop();
+
+    expect(sessionCalls).toBe(0);
+    const pulled = await manager.pullRuns();
+    expect(pulled.runs).toEqual([]);
+  });
 });

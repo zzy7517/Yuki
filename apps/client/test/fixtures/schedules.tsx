@@ -212,6 +212,8 @@ const secondSchedule: ScheduleView = {
   id: "sched-2",
   name: "Fast schedule",
   prompt: "Fast check",
+  createdByKind: "agent",
+  createdByAgentId: "agent-1",
 };
 
 const fastRuns: ScheduleRunView[] = [

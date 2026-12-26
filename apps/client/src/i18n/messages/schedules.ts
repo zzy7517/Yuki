@@ -53,6 +53,8 @@ export const schedulesMessages = {
   schedulesNeverRun: ["Never run", "尚未运行"],
   schedulesRemoteSynced: ["Synced to SSH", "已同步到远端"],
   schedulesRemotePending: ["Syncs on SSH reconnect", "SSH 重连后同步"],
+  schedulesCreatedByAgent: ["Created by {{name}}", "由 {{name}} 创建"],
+  schedulesCreatedByAgentUnknown: ["Created by agent", "由智能体创建"],
   schedulesRunsTitle: ["Run history", "运行记录"],
   schedulesRunsEmpty: ["No runs yet", "暂无运行记录"],
   schedulesRunSucceeded: ["Succeeded", "成功"],

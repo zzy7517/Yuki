@@ -59,6 +59,10 @@ import {
   ARTIFACT_TOOLS_INSTRUCTIONS,
   sessionArtifactTools,
 } from "../artifacts/tools";
+import {
+  sessionScheduleTools,
+  type ScheduleToolsDeps,
+} from "../schedules/tools";
 import type {
   ConversationRecord,
   Conversations,
@@ -110,6 +114,8 @@ import { readingTool } from "./tools";
 export interface ConversationToolDeps {
   workerRuntime?: WorkerRuntime;
   artifacts?: Artifacts | undefined;
+  schedules?: ScheduleToolsDeps["schedules"] | undefined;
+  now?: (() => number) | undefined;
   timeline?:
     | Pick<Timeline, "get" | "setData" | "hasArtifactCitation">
     | undefined;
@@ -1415,6 +1421,26 @@ export function conversationTools(
       project: boundProject,
       replyMessageOf: deps.turnOf,
     }),
+    ...(deps.schedules === undefined
+      ? []
+      : sessionScheduleTools(
+          {
+            schedules: deps.schedules,
+            projects: deps.projects,
+            agents: deps.agents,
+            runtimeOnly: deps.runtimeOnly,
+            primaryId: deps.primary.id,
+            machineName: deps.machineName,
+            machineOnline: isMachineOnline,
+            now: deps.now,
+          },
+          {
+            agentId: who.agentId,
+            place,
+            isGeneralChat,
+            ledProjects,
+          },
+        )),
     ...(deps.collab === undefined ? [] : deps.collab(here)),
   ];
   // An in-flight call cannot borrow the new role before Sessions reopens.

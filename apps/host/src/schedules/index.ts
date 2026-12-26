@@ -24,9 +24,12 @@ import {
   validateScheduleTimezone,
   type RemoteScheduleRun,
   type RemoteScheduleSpec,
+  type ScheduleCreateInput,
+  type ScheduleCreatorKind,
   type ScheduleIsolation,
   type ScheduleRunTrigger,
   type ScheduleRunView,
+  type ScheduleUpdateInput,
   type ScheduleView,
 } from "@yuki/client-contracts";
 import { gitEnv } from "@yuki/reposcan";
@@ -50,8 +53,16 @@ const execFileAsync = promisify(execFile);
 const TICK_INTERVAL_MS = 1_000;
 const GIT_TIMEOUT_MS = 60_000;
 const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_MAX_CONCURRENT_RUNS = 2;
 const MAX_OUTPUT_CHARS = 64 * 1024;
 const MAX_DETAIL_CHARS = 240;
+
+export interface HostScheduleCreateInput extends ScheduleCreateInput {
+  readonly initialStatus?: "active" | "paused" | undefined;
+  readonly createdByKind?: ScheduleCreatorKind | undefined;
+  readonly createdByAgentId?: string | null | undefined;
+  readonly createdByConversationId?: string | null | undefined;
+}
 
 interface ActiveScheduleSession {
   readonly cancel: (reason: string) => void;
@@ -105,6 +116,7 @@ export interface HostSchedulesDeps {
   readonly runtimeOf: (runtimeId: string) => Runtime | undefined;
   readonly localRunner?: LocalScheduleRunner | undefined;
   readonly runTimeoutMs?: number | undefined;
+  readonly maxConcurrentRuns?: number | undefined;
   readonly now?: (() => number) | undefined;
   readonly timer?: boolean | undefined;
   readonly warn: (message: string) => void;
@@ -201,6 +213,7 @@ export class HostSchedules {
   readonly store: SchedulesStore;
   readonly #deps: HostSchedulesDeps;
   readonly #now: () => number;
+  readonly #maxConcurrentRuns: number;
   readonly #runningLocalIds = new Set<string>();
   readonly #activeSessions = new Set<ActiveScheduleSession>();
   readonly #inFlight = new Set<Promise<void>>();
@@ -214,6 +227,371 @@ export class HostSchedules {
     this.#deps = deps;
     this.store = new SchedulesStore(deps.store);
     this.#now = deps.now ?? Date.now;
+    const rawCap = deps.maxConcurrentRuns;
+    this.#maxConcurrentRuns =
+      rawCap !== undefined && Number.isFinite(rawCap) && rawCap >= 1
+        ? Math.floor(rawCap)
+        : DEFAULT_MAX_CONCURRENT_RUNS;
+  }
+
+  getView(id: string): ScheduleView | undefined {
+    const current = this.store.get(id);
+    if (!current || this.#deps.projects.isDeleted(current.projectId)) {
+      return undefined;
+    }
+    return this.#viewOf(current);
+  }
+
+  async createSchedule(input: HostScheduleCreateInput): Promise<ScheduleView> {
+    const prompt = input.prompt.trim();
+    if (prompt === "")
+      throw new Refusal("bad_args", "Schedule prompt is required");
+    const cron = input.cron.trim();
+    const cronError = validateCronExpression(cron);
+    if (cronError !== null) throw new Refusal("bad_args", cronError);
+    const timezone = (input.timezone ?? "UTC").trim();
+    const tzError = validateScheduleTimezone(timezone);
+    if (tzError !== null) throw new Refusal("bad_args", tzError);
+
+    const project = this.#deps.projects.require(input.projectId);
+    if (project.archived)
+      throw new Refusal("bad_args", "Choose an active project");
+    const projectDirs = effectiveDirectoriesOf(project);
+    const directory =
+      input.directoryId !== undefined
+        ? projectDirs.find((entry) => entry.id === input.directoryId)
+        : project.mode === "git"
+          ? projectDirs[0]
+          : this.#deps.projects.requirePrimary(project);
+    if (!directory)
+      throw new Refusal(
+        "bad_args",
+        project.mode === "git"
+          ? "Git project has no bound checkout directory yet"
+          : "Directory does not belong to the selected project",
+      );
+    const targetMachineId = directory.machineId;
+
+    const resolved = await this.#resolveExecutor(targetMachineId, {
+      agentId: input.agentId ?? null,
+      runtimeId: input.runtimeId ?? null,
+      model: input.model ?? null,
+      thinkingLevel: input.thinkingLevel ?? null,
+    });
+
+    const isolation = parseIsolation(input.isolation);
+    const archiveOnFinish = input.archiveOnFinish ?? true;
+    const maxRuns = parseMaxRuns(input.maxRuns);
+    const nowMs = this.#now();
+    const initialStatus =
+      input.initialStatus === "paused" ? "paused" : "active";
+    const nextRunAt = computeNextCronRunAt(cron, timezone, nowMs);
+    if (nextRunAt === null) {
+      throw new Refusal(
+        "bad_args",
+        `Cron expression '${cron}' never matches in timezone '${timezone}'`,
+      );
+    }
+
+    const record = this.store.create({
+      name: (input.name ?? "").trim(),
+      prompt,
+      projectId: project.id,
+      directoryId: directory.id,
+      machineId: targetMachineId,
+      agentId: resolved.agentId,
+      runtimeId: resolved.runtimeId,
+      model: resolved.model,
+      thinkingLevel: resolved.thinkingLevel,
+      cron,
+      timezone,
+      isolation,
+      archiveOnFinish,
+      maxRuns,
+      status: initialStatus,
+      nextRunAt: initialStatus === "active" ? nextRunAt : null,
+      lastRunAt: null,
+      pausedAt: initialStatus === "paused" ? nowMs : null,
+      lastError: null,
+      remoteSyncedAt: null,
+      createdByKind: input.createdByKind === "agent" ? "agent" : "user",
+      createdByAgentId: input.createdByAgentId ?? null,
+      createdByConversationId: input.createdByConversationId ?? null,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+    this.#push();
+    if (record.machineId !== this.#deps.primaryMachineId) {
+      await this.#syncSingleRemote(record);
+    }
+    return this.#viewOf(this.store.get(record.id) ?? record);
+  }
+
+  async updateSchedule(input: ScheduleUpdateInput): Promise<ScheduleView> {
+    const id = input.id;
+    const current = this.store.get(id);
+    if (!current || this.#deps.projects.isDeleted(current.projectId))
+      throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+
+    let projectId = current.projectId;
+    let directoryId = current.directoryId;
+    let machineId = current.machineId;
+
+    if (input.projectId !== undefined || input.directoryId !== undefined) {
+      const nextProjectId = input.projectId ?? current.projectId;
+      const project = this.#deps.projects.require(nextProjectId);
+      if (project.archived)
+        throw new Refusal("bad_args", "Choose an active project");
+      const projectDirs = effectiveDirectoriesOf(project);
+      const directory =
+        input.directoryId !== undefined
+          ? projectDirs.find((entry) => entry.id === input.directoryId)
+          : nextProjectId === current.projectId
+            ? (projectDirs.find((entry) => entry.id === current.directoryId) ??
+              (project.mode === "git"
+                ? projectDirs[0]
+                : this.#deps.projects.requirePrimary(project)))
+            : project.mode === "git"
+              ? projectDirs[0]
+              : this.#deps.projects.requirePrimary(project);
+      if (!directory)
+        throw new Refusal(
+          "bad_args",
+          project.mode === "git"
+            ? "Git project has no bound checkout directory yet"
+            : "Directory does not belong to the selected project",
+        );
+      projectId = project.id;
+      directoryId = directory.id;
+      machineId = directory.machineId;
+    }
+
+    const prompt =
+      input.prompt !== undefined ? input.prompt.trim() : current.prompt;
+    if (prompt === "")
+      throw new Refusal("bad_args", "Schedule prompt is required");
+
+    const cron = input.cron !== undefined ? input.cron.trim() : current.cron;
+    const timezone =
+      input.timezone !== undefined ? input.timezone.trim() : current.timezone;
+    const cronErr = validateCronExpression(cron);
+    if (cronErr !== null) throw new Refusal("bad_args", cronErr);
+    const tzErr = validateScheduleTimezone(timezone);
+    if (tzErr !== null) throw new Refusal("bad_args", tzErr);
+
+    const executorChanged =
+      input.agentId !== undefined ||
+      input.runtimeId !== undefined ||
+      input.model !== undefined ||
+      input.thinkingLevel !== undefined ||
+      machineId !== current.machineId;
+    let agentId = current.agentId;
+    let runtimeId = current.runtimeId;
+    let model = current.model;
+    let thinkingLevel = current.thinkingLevel;
+    if (executorChanged) {
+      this.#deps.projects.require(projectId);
+      const requestedAgentId =
+        input.agentId !== undefined ? (input.agentId ?? null) : current.agentId;
+      const requestedRuntimeId =
+        input.runtimeId !== undefined
+          ? (input.runtimeId ?? null)
+          : input.agentId !== undefined && requestedAgentId === null
+            ? null
+            : current.runtimeId;
+      const resolved = await this.#resolveExecutor(machineId, {
+        agentId: requestedAgentId,
+        runtimeId: requestedRuntimeId,
+        model:
+          input.model !== undefined ? (input.model ?? null) : current.model,
+        thinkingLevel:
+          input.thinkingLevel !== undefined
+            ? (input.thinkingLevel ?? null)
+            : current.thinkingLevel,
+      });
+      agentId = resolved.agentId;
+      runtimeId = resolved.runtimeId;
+      model = resolved.model;
+      thinkingLevel = resolved.thinkingLevel;
+    }
+
+    const latest = this.store.get(id);
+    if (!latest || this.#deps.projects.isDeleted(latest.projectId))
+      throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+
+    const isolation =
+      input.isolation !== undefined
+        ? parseIsolation(input.isolation)
+        : latest.isolation;
+    const archiveOnFinish =
+      input.archiveOnFinish !== undefined
+        ? input.archiveOnFinish
+        : latest.archiveOnFinish;
+    const maxRuns =
+      input.maxRuns !== undefined
+        ? parseMaxRuns(input.maxRuns)
+        : latest.maxRuns;
+    const name = input.name !== undefined ? input.name.trim() : latest.name;
+
+    const updateNowMs = this.#now();
+    const cadenceChanged = cron !== latest.cron || timezone !== latest.timezone;
+    const maxRunsChanged = maxRuns !== latest.maxRuns;
+    let status = latest.status;
+    let nextRunAt = latest.nextRunAt;
+    if (maxRunsChanged) {
+      const completed = this.store.countCompletedRuns(id);
+      if (status === "active" && maxRuns !== null && completed >= maxRuns) {
+        status = "completed";
+        nextRunAt = null;
+      } else if (
+        status === "completed" &&
+        (maxRuns === null || completed < maxRuns)
+      ) {
+        status = "active";
+        nextRunAt = null;
+      }
+    }
+    if (status === "active" && (cadenceChanged || nextRunAt === null)) {
+      nextRunAt = computeNextCronRunAt(cron, timezone, updateNowMs);
+      if (nextRunAt === null) {
+        throw new Refusal(
+          "bad_args",
+          `Cron expression '${cron}' never matches in timezone '${timezone}'`,
+        );
+      }
+    }
+
+    const updated = this.store.update(id, {
+      name,
+      prompt,
+      projectId,
+      directoryId,
+      machineId,
+      agentId,
+      runtimeId,
+      model,
+      thinkingLevel,
+      cron,
+      timezone,
+      isolation,
+      archiveOnFinish,
+      maxRuns,
+      status,
+      ...(status === "active" ? { pausedAt: null } : {}),
+      nextRunAt,
+      remoteSyncedAt: null,
+      updatedAt: updateNowMs,
+    });
+    if (!updated)
+      throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+    this.#push();
+
+    if (
+      latest.machineId !== this.#deps.primaryMachineId &&
+      latest.machineId !== updated.machineId
+    ) {
+      await this.#deleteSingleRemote(latest.machineId, id);
+    }
+    if (updated.machineId !== this.#deps.primaryMachineId) {
+      await this.#syncSingleRemote(updated);
+    }
+    return this.#viewOf(this.store.get(id) ?? updated);
+  }
+
+  async pauseSchedule(id: string): Promise<ScheduleView> {
+    const current = this.store.get(id);
+    if (!current || this.#deps.projects.isDeleted(current.projectId))
+      throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+    if (current.status === "completed")
+      throw new Refusal("bad_state", "Schedule is already completed");
+    if (current.status === "paused") {
+      return this.#viewOf(current);
+    }
+    const nowMs = this.#now();
+    const updated = this.store.update(id, {
+      status: "paused",
+      nextRunAt: null,
+      pausedAt: nowMs,
+      remoteSyncedAt: null,
+      updatedAt: nowMs,
+    })!;
+    this.#push();
+    if (updated.machineId !== this.#deps.primaryMachineId) {
+      await this.#syncSingleRemote(updated);
+    }
+    return this.#viewOf(this.store.get(id) ?? updated);
+  }
+
+  async resumeSchedule(id: string): Promise<ScheduleView> {
+    const current = this.store.get(id);
+    if (!current || this.#deps.projects.isDeleted(current.projectId))
+      throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+    if (current.status === "completed")
+      throw new Refusal("bad_state", "Schedule is already completed");
+    const project = this.#deps.projects.get(current.projectId);
+    if (!project || project.archived)
+      throw new Refusal(
+        "bad_state",
+        "Restore the project before resuming this schedule",
+      );
+    if (
+      current.agentId !== null &&
+      this.#deps.agents.get(current.agentId) === undefined
+    ) {
+      throw new Refusal(
+        "bad_state",
+        "Choose an active agent before resuming this schedule",
+      );
+    }
+    if (current.status === "active") {
+      return this.#viewOf(current);
+    }
+    const nowMs = this.#now();
+    const nextRunAt = computeNextCronRunAt(
+      current.cron,
+      current.timezone,
+      nowMs,
+    );
+    if (nextRunAt === null) {
+      throw new Refusal(
+        "bad_args",
+        `Cron expression '${current.cron}' never matches in timezone '${current.timezone}'`,
+      );
+    }
+    const updated = this.store.update(id, {
+      status: "active",
+      pausedAt: null,
+      nextRunAt,
+      remoteSyncedAt: null,
+      updatedAt: nowMs,
+    })!;
+    this.#push();
+    if (updated.machineId !== this.#deps.primaryMachineId) {
+      await this.#syncSingleRemote(updated);
+    }
+    return this.#viewOf(this.store.get(id) ?? updated);
+  }
+
+  async deleteSchedule(id: string): Promise<boolean> {
+    const current = this.store.get(id);
+    if (!current) return false;
+    const deleted = this.store.delete(id);
+    this.#push();
+    if (deleted && current.machineId !== this.#deps.primaryMachineId) {
+      await this.#deleteSingleRemote(current.machineId, id);
+    }
+    return deleted;
+  }
+
+  listRuns(id: string, limit = 50): ScheduleRunView[] {
+    const current = this.store.get(id);
+    if (!current || this.#deps.projects.isDeleted(current.projectId))
+      throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+    const clamped = Math.max(
+      1,
+      Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)),
+    );
+    return this.store.listRuns(id, clamped);
   }
 
   register(): () => void {
@@ -230,92 +608,27 @@ export class HostSchedules {
         "schedules",
         "create",
         async (args) => {
-          const prompt = args.string("prompt").trim();
-          if (prompt === "")
-            throw new Refusal("bad_args", "Schedule prompt is required");
-          const cron = args.string("cron").trim();
-          const cronError = validateCronExpression(cron);
-          if (cronError !== null) throw new Refusal("bad_args", cronError);
-          const timezone = (args.optionalString("timezone") ?? "UTC").trim();
-          const tzError = validateScheduleTimezone(timezone);
-          if (tzError !== null) throw new Refusal("bad_args", tzError);
-
-          const projectId = args.string("projectId");
-          const project = this.#deps.projects.require(projectId);
-          if (project.archived)
-            throw new Refusal("bad_args", "Choose an active project");
-          const requestedDirId = args.optionalString("directoryId");
-          const projectDirs = effectiveDirectoriesOf(project);
-          const directory =
-            requestedDirId !== undefined
-              ? projectDirs.find((entry) => entry.id === requestedDirId)
-              : project.mode === "git"
-                ? projectDirs[0]
-                : this.#deps.projects.requirePrimary(project);
-          if (!directory)
-            throw new Refusal(
-              "bad_args",
-              project.mode === "git"
-                ? "Git project has no bound checkout directory yet"
-                : "Directory does not belong to the selected project",
-            );
-          const targetMachineId = directory.machineId;
-
-          const rawAgentId = args.nullableString("agentId");
-          const rawRuntimeId = args.nullableString("runtimeId");
-          const rawModel = args.nullableString("model");
-          const rawThinking = args.nullableString("thinkingLevel");
-          const resolved = await this.#resolveExecutor(targetMachineId, {
-            agentId: rawAgentId ?? null,
-            runtimeId: rawRuntimeId ?? null,
-            model: rawModel ?? null,
-            thinkingLevel: rawThinking ?? null,
+          const name = args.optionalString("name");
+          const directoryId = args.optionalString("directoryId");
+          const timezone = args.optionalString("timezone");
+          const archiveOnFinish = args.optionalBoolean("archiveOnFinish");
+          const schedule = await this.createSchedule({
+            ...(name === undefined ? {} : { name }),
+            prompt: args.string("prompt"),
+            projectId: args.string("projectId"),
+            ...(directoryId === undefined ? {} : { directoryId }),
+            agentId: args.nullableString("agentId") ?? null,
+            runtimeId: args.nullableString("runtimeId") ?? null,
+            model: args.nullableString("model") ?? null,
+            thinkingLevel: args.nullableString("thinkingLevel") ?? null,
+            cron: args.string("cron"),
+            ...(timezone === undefined ? {} : { timezone }),
+            isolation: parseIsolation(args.raw("isolation")),
+            ...(archiveOnFinish === undefined ? {} : { archiveOnFinish }),
+            maxRuns: parseMaxRuns(args.raw("maxRuns")),
+            createdByKind: "user",
           });
-
-          const isolation = parseIsolation(args.raw("isolation"));
-          const archiveOnFinish =
-            args.optionalBoolean("archiveOnFinish") ?? true;
-          const maxRuns = parseMaxRuns(args.raw("maxRuns"));
-          const nowMs = this.#now();
-          const nextRunAt = computeNextCronRunAt(cron, timezone, nowMs);
-          if (nextRunAt === null) {
-            throw new Refusal(
-              "bad_args",
-              `Cron expression '${cron}' never matches in timezone '${timezone}'`,
-            );
-          }
-
-          const record = this.store.create({
-            name: (args.optionalString("name") ?? "").trim(),
-            prompt,
-            projectId: project.id,
-            directoryId: directory.id,
-            machineId: targetMachineId,
-            agentId: resolved.agentId,
-            runtimeId: resolved.runtimeId,
-            model: resolved.model,
-            thinkingLevel: resolved.thinkingLevel,
-            cron,
-            timezone,
-            isolation,
-            archiveOnFinish,
-            maxRuns,
-            status: "active",
-            nextRunAt,
-            lastRunAt: null,
-            pausedAt: null,
-            lastError: null,
-            remoteSyncedAt: null,
-            createdAt: nowMs,
-            updatedAt: nowMs,
-          });
-          this.#push();
-          if (record.machineId !== this.#deps.primaryMachineId) {
-            await this.#syncSingleRemote(record);
-          }
-          return {
-            schedule: this.#viewOf(this.store.get(record.id) ?? record),
-          };
+          return { schedule };
         },
         { unordered: true },
       ),
@@ -324,201 +637,51 @@ export class HostSchedules {
         "schedules",
         "update",
         async (args) => {
-          const id = args.string("id");
-          const current = this.store.get(id);
-          if (!current || this.#deps.projects.isDeleted(current.projectId))
-            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
-
-          let projectId = current.projectId;
-          let directoryId = current.directoryId;
-          let machineId = current.machineId;
-
-          if (
-            args.raw("projectId") !== undefined ||
-            args.raw("directoryId") !== undefined
-          ) {
-            const nextProjectId =
-              args.optionalString("projectId") ?? current.projectId;
-            const project = this.#deps.projects.require(nextProjectId);
-            if (project.archived)
-              throw new Refusal("bad_args", "Choose an active project");
-            const requestedDir = args.optionalString("directoryId");
-            const projectDirs = effectiveDirectoriesOf(project);
-            const directory =
-              requestedDir !== undefined
-                ? projectDirs.find((entry) => entry.id === requestedDir)
-                : nextProjectId === current.projectId
-                  ? (projectDirs.find(
-                      (entry) => entry.id === current.directoryId,
-                    ) ??
-                    (project.mode === "git"
-                      ? projectDirs[0]
-                      : this.#deps.projects.requirePrimary(project)))
-                  : project.mode === "git"
-                    ? projectDirs[0]
-                    : this.#deps.projects.requirePrimary(project);
-            if (!directory)
-              throw new Refusal(
-                "bad_args",
-                project.mode === "git"
-                  ? "Git project has no bound checkout directory yet"
-                  : "Directory does not belong to the selected project",
-              );
-            projectId = project.id;
-            directoryId = directory.id;
-            machineId = directory.machineId;
+          const patch: ScheduleUpdateInput = { id: args.string("id") };
+          if (args.raw("name") !== undefined) {
+            patch.name = args.optionalString("name") ?? "";
           }
-
-          const prompt =
-            args.raw("prompt") !== undefined
-              ? args.string("prompt").trim()
-              : current.prompt;
-          if (prompt === "")
-            throw new Refusal("bad_args", "Schedule prompt is required");
-
-          const cron =
-            args.raw("cron") !== undefined
-              ? args.string("cron").trim()
-              : current.cron;
-          const timezone =
-            args.raw("timezone") !== undefined
-              ? args.string("timezone").trim()
-              : current.timezone;
-          const cronErr = validateCronExpression(cron);
-          if (cronErr !== null) throw new Refusal("bad_args", cronErr);
-          const tzErr = validateScheduleTimezone(timezone);
-          if (tzErr !== null) throw new Refusal("bad_args", tzErr);
-
-          const executorChanged =
-            args.raw("agentId") !== undefined ||
-            args.raw("runtimeId") !== undefined ||
-            args.raw("model") !== undefined ||
-            args.raw("thinkingLevel") !== undefined ||
-            machineId !== current.machineId;
-          let agentId = current.agentId;
-          let runtimeId = current.runtimeId;
-          let model = current.model;
-          let thinkingLevel = current.thinkingLevel;
-          if (executorChanged) {
-            this.#deps.projects.require(projectId);
-            const requestedAgentId =
-              args.raw("agentId") !== undefined
-                ? (args.nullableString("agentId") ?? null)
-                : current.agentId;
-            const requestedRuntimeId =
-              args.raw("runtimeId") !== undefined
-                ? (args.nullableString("runtimeId") ?? null)
-                : args.raw("agentId") !== undefined && requestedAgentId === null
-                  ? null
-                  : current.runtimeId;
-            const resolved = await this.#resolveExecutor(machineId, {
-              agentId: requestedAgentId,
-              runtimeId: requestedRuntimeId,
-              model:
-                args.raw("model") !== undefined
-                  ? (args.nullableString("model") ?? null)
-                  : current.model,
-              thinkingLevel:
-                args.raw("thinkingLevel") !== undefined
-                  ? (args.nullableString("thinkingLevel") ?? null)
-                  : current.thinkingLevel,
-            });
-            agentId = resolved.agentId;
-            runtimeId = resolved.runtimeId;
-            model = resolved.model;
-            thinkingLevel = resolved.thinkingLevel;
+          if (args.raw("prompt") !== undefined) {
+            patch.prompt = args.string("prompt");
           }
-
-          const latest = this.store.get(id);
-          if (!latest || this.#deps.projects.isDeleted(latest.projectId))
-            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
-
-          const isolation =
-            args.raw("isolation") !== undefined
-              ? parseIsolation(args.raw("isolation"))
-              : latest.isolation;
-          const archiveOnFinish =
-            args.raw("archiveOnFinish") !== undefined
-              ? (args.optionalBoolean("archiveOnFinish") ??
-                latest.archiveOnFinish)
-              : latest.archiveOnFinish;
-          const maxRuns =
-            args.raw("maxRuns") !== undefined
-              ? parseMaxRuns(args.raw("maxRuns"))
-              : latest.maxRuns;
-          const name =
-            args.raw("name") !== undefined
-              ? (args.optionalString("name") ?? "").trim()
-              : latest.name;
-
-          const updateNowMs = this.#now();
-          const cadenceChanged =
-            cron !== latest.cron || timezone !== latest.timezone;
-          const maxRunsChanged = maxRuns !== latest.maxRuns;
-          let status = latest.status;
-          let nextRunAt = latest.nextRunAt;
-          if (maxRunsChanged) {
-            const completed = this.store.countCompletedRuns(id);
-            if (
-              status === "active" &&
-              maxRuns !== null &&
-              completed >= maxRuns
-            ) {
-              status = "completed";
-              nextRunAt = null;
-            } else if (
-              status === "completed" &&
-              (maxRuns === null || completed < maxRuns)
-            ) {
-              status = "active";
-              nextRunAt = null;
-            }
+          if (args.raw("projectId") !== undefined) {
+            const nextProjectId = args.optionalString("projectId");
+            if (nextProjectId !== undefined) patch.projectId = nextProjectId;
           }
-          if (status === "active" && (cadenceChanged || nextRunAt === null)) {
-            nextRunAt = computeNextCronRunAt(cron, timezone, updateNowMs);
-            if (nextRunAt === null) {
-              throw new Refusal(
-                "bad_args",
-                `Cron expression '${cron}' never matches in timezone '${timezone}'`,
-              );
-            }
+          if (args.raw("directoryId") !== undefined) {
+            const nextDirId = args.optionalString("directoryId");
+            if (nextDirId !== undefined) patch.directoryId = nextDirId;
           }
-
-          const updated = this.store.update(id, {
-            name,
-            prompt,
-            projectId,
-            directoryId,
-            machineId,
-            agentId,
-            runtimeId,
-            model,
-            thinkingLevel,
-            cron,
-            timezone,
-            isolation,
-            archiveOnFinish,
-            maxRuns,
-            status,
-            ...(status === "active" ? { pausedAt: null } : {}),
-            nextRunAt,
-            remoteSyncedAt: null,
-            updatedAt: updateNowMs,
-          });
-          if (!updated)
-            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
-          this.#push();
-
-          if (
-            latest.machineId !== this.#deps.primaryMachineId &&
-            latest.machineId !== updated.machineId
-          ) {
-            await this.#deleteSingleRemote(latest.machineId, id);
+          if (args.raw("agentId") !== undefined) {
+            patch.agentId = args.nullableString("agentId") ?? null;
           }
-          if (updated.machineId !== this.#deps.primaryMachineId) {
-            await this.#syncSingleRemote(updated);
+          if (args.raw("runtimeId") !== undefined) {
+            patch.runtimeId = args.nullableString("runtimeId") ?? null;
           }
-          return { schedule: this.#viewOf(this.store.get(id) ?? updated) };
+          if (args.raw("model") !== undefined) {
+            patch.model = args.nullableString("model") ?? null;
+          }
+          if (args.raw("thinkingLevel") !== undefined) {
+            patch.thinkingLevel = args.nullableString("thinkingLevel") ?? null;
+          }
+          if (args.raw("cron") !== undefined) {
+            patch.cron = args.string("cron");
+          }
+          if (args.raw("timezone") !== undefined) {
+            patch.timezone = args.string("timezone");
+          }
+          if (args.raw("isolation") !== undefined) {
+            patch.isolation = parseIsolation(args.raw("isolation"));
+          }
+          if (args.raw("archiveOnFinish") !== undefined) {
+            const nextArchive = args.optionalBoolean("archiveOnFinish");
+            if (nextArchive !== undefined) patch.archiveOnFinish = nextArchive;
+          }
+          if (args.raw("maxRuns") !== undefined) {
+            patch.maxRuns = parseMaxRuns(args.raw("maxRuns"));
+          }
+          const schedule = await this.updateSchedule(patch);
+          return { schedule };
         },
         { unordered: true },
       ),
@@ -526,103 +689,27 @@ export class HostSchedules {
         wire,
         "schedules",
         "pause",
-        async (args) => {
-          const id = args.string("id");
-          const current = this.store.get(id);
-          if (!current || this.#deps.projects.isDeleted(current.projectId))
-            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
-          if (current.status === "completed")
-            throw new Refusal("bad_state", "Schedule is already completed");
-          if (current.status === "paused") {
-            return { schedule: this.#viewOf(current) };
-          }
-          const nowMs = this.#now();
-          const updated = this.store.update(id, {
-            status: "paused",
-            nextRunAt: null,
-            pausedAt: nowMs,
-            remoteSyncedAt: null,
-            updatedAt: nowMs,
-          })!;
-          this.#push();
-          if (updated.machineId !== this.#deps.primaryMachineId) {
-            await this.#syncSingleRemote(updated);
-          }
-          return { schedule: this.#viewOf(this.store.get(id) ?? updated) };
-        },
+        async (args) => ({
+          schedule: await this.pauseSchedule(args.string("id")),
+        }),
         { unordered: true },
       ),
       op(
         wire,
         "schedules",
         "resume",
-        async (args) => {
-          const id = args.string("id");
-          const current = this.store.get(id);
-          if (!current || this.#deps.projects.isDeleted(current.projectId))
-            throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
-          if (current.status === "completed")
-            throw new Refusal("bad_state", "Schedule is already completed");
-          const project = this.#deps.projects.get(current.projectId);
-          if (!project || project.archived)
-            throw new Refusal(
-              "bad_state",
-              "Restore the project before resuming this schedule",
-            );
-          if (
-            current.agentId !== null &&
-            this.#deps.agents.get(current.agentId) === undefined
-          ) {
-            throw new Refusal(
-              "bad_state",
-              "Choose an active agent before resuming this schedule",
-            );
-          }
-          if (current.status === "active") {
-            return { schedule: this.#viewOf(current) };
-          }
-          const nowMs = this.#now();
-          const nextRunAt = computeNextCronRunAt(
-            current.cron,
-            current.timezone,
-            nowMs,
-          );
-          if (nextRunAt === null) {
-            throw new Refusal(
-              "bad_args",
-              `Cron expression '${current.cron}' never matches in timezone '${current.timezone}'`,
-            );
-          }
-          const updated = this.store.update(id, {
-            status: "active",
-            pausedAt: null,
-            nextRunAt,
-            remoteSyncedAt: null,
-            updatedAt: nowMs,
-          })!;
-          this.#push();
-          if (updated.machineId !== this.#deps.primaryMachineId) {
-            await this.#syncSingleRemote(updated);
-          }
-          return { schedule: this.#viewOf(this.store.get(id) ?? updated) };
-        },
+        async (args) => ({
+          schedule: await this.resumeSchedule(args.string("id")),
+        }),
         { unordered: true },
       ),
       op(
         wire,
         "schedules",
         "delete",
-        async (args) => {
-          const id = args.string("id");
-          const current = this.store.get(id);
-          if (!current) return { deleted: false };
-          const deleted = this.store.delete(id);
-          this.#push();
-          if (deleted && current.machineId !== this.#deps.primaryMachineId) {
-            await this.#deleteSingleRemote(current.machineId, id);
-          }
-          return { deleted };
-        },
+        async (args) => ({
+          deleted: await this.deleteSchedule(args.string("id")),
+        }),
         { unordered: true },
       ),
       op(
@@ -678,17 +765,12 @@ export class HostSchedules {
         { unordered: true },
       ),
       op(wire, "schedules", "runs", (args) => {
-        const id = args.string("id");
-        const current = this.store.get(id);
-        if (!current || this.#deps.projects.isDeleted(current.projectId))
-          throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
         const rawLimit = args.raw("limit");
         const limit =
           typeof rawLimit === "number" && Number.isFinite(rawLimit)
             ? rawLimit
             : 50;
-        const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-        return { runs: this.store.listRuns(id, clamped) };
+        return { runs: this.listRuns(args.string("id"), limit) };
       }),
     ];
 
@@ -910,7 +992,14 @@ export class HostSchedules {
 
   async tick(nowMs = this.#now()): Promise<void> {
     if (this.#stopped) return;
-    const active = this.store.listActiveByMachine(this.#deps.primaryMachineId);
+    const active = this.store
+      .listActiveByMachine(this.#deps.primaryMachineId)
+      .sort((a, b) => {
+        const aDue = a.nextRunAt ?? Number.POSITIVE_INFINITY;
+        const bDue = b.nextRunAt ?? Number.POSITIVE_INFINITY;
+        if (aDue !== bDue) return aDue - bDue;
+        return a.createdAt - b.createdAt;
+      });
     for (const schedule of active) {
       if (this.#runningLocalIds.has(schedule.id)) continue;
       const completed = this.store.countCompletedRuns(schedule.id);
@@ -924,6 +1013,10 @@ export class HostSchedules {
         continue;
       }
       if (schedule.nextRunAt === null || schedule.nextRunAt > nowMs) continue;
+      // Enforce bounded concurrency so simultaneous schedules (e.g. 09:00 daily)
+      // never stampede host resources; remaining due schedules are picked up on
+      // subsequent 1s ticks as soon as a slot frees.
+      if (this.#runningLocalIds.size >= this.#maxConcurrentRuns) break;
       const scheduledFor = schedule.nextRunAt;
       // Claim synchronously before spawning so concurrent ticks never double-fire.
       this.#runningLocalIds.add(schedule.id);
@@ -1258,13 +1351,25 @@ export class HostSchedules {
       }
 
       const runtimeId = this.#resolveRuntimeId(schedule);
-      if (!this.store.get(schedule.id)) {
+      // Pre-spawn revocation fence: re-read authoritative state after async directory/worktree
+      // setup so a schedule deleted or paused while setting up never spawns a stale LLM session.
+      const freshBeforeSpawn = this.store.get(schedule.id);
+      if (!freshBeforeSpawn) {
         return ephemeralRun({
           finishedAt: this.#now(),
           status: "failed",
           runtimeId,
           cwd: effectiveCwd,
           error: "Schedule was deleted before run started",
+        });
+      }
+      if (!manual && freshBeforeSpawn.status !== "active") {
+        return ephemeralRun({
+          finishedAt: this.#now(),
+          status: "failed",
+          runtimeId,
+          cwd: effectiveCwd,
+          error: "Schedule was paused before run started",
         });
       }
       this.store.insertRun({

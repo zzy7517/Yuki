@@ -23,6 +23,9 @@ export type ScheduleRunStatus = (typeof SCHEDULE_RUN_STATUSES)[number];
 export const SCHEDULE_RUN_TRIGGERS = ["schedule", "manual"] as const;
 export type ScheduleRunTrigger = (typeof SCHEDULE_RUN_TRIGGERS)[number];
 
+export const SCHEDULE_CREATOR_KINDS = ["user", "agent"] as const;
+export type ScheduleCreatorKind = (typeof SCHEDULE_CREATOR_KINDS)[number];
+
 export interface ScheduleCronPreset {
   readonly id: string;
   readonly cron: string;
@@ -61,6 +64,9 @@ export interface ScheduleView {
   pausedAt: number | null;
   lastError: string | null;
   remoteSyncedAt: number | null;
+  createdByKind?: ScheduleCreatorKind;
+  createdByAgentId?: string | null;
+  createdByConversationId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -508,4 +514,87 @@ export function advanceCronRunPast(
 ): number | null {
   if (currentNextRunAt > nowMs) return currentNextRunAt;
   return computeNextCronRunAt(expression, timezone, nowMs);
+}
+
+/**
+ * Computes up to `count` upcoming UTC epoch millisecond fire times strictly after `afterMs`.
+ */
+export function previewNextCronRuns(
+  expression: string,
+  timezone: string,
+  afterMs: number,
+  count = 5,
+): number[] {
+  const limit = Math.max(0, Math.min(20, Math.floor(count)));
+  const out: number[] = [];
+  let cursor = afterMs;
+  for (let i = 0; i < limit; i++) {
+    const next = computeNextCronRunAt(expression, timezone, cursor);
+    if (next === null) break;
+    out.push(next);
+    cursor = next;
+  }
+  return out;
+}
+
+const GREGORIAN_EPOCH_MS = Date.UTC(2000, 0, 1);
+
+/**
+ * Computes the exact minimum interval (in wall-clock minutes) between any two consecutive
+ * occurrences of a 5-field Cron expression across a full 400-year Gregorian cycle.
+ * Returns `null` if the expression never matches any calendar date (e.g. Feb 30).
+ */
+export function minCronIntervalMinutes(expression: string): number | null {
+  const cron = parseCronExpression(expression);
+  const minutesOfDay: number[] = [];
+  for (let hour = 0; hour < 24; hour++) {
+    if (!cron.hour.values.has(hour)) continue;
+    for (let minute = 0; minute < 60; minute++) {
+      if (cron.minute.values.has(minute)) {
+        minutesOfDay.push(hour * 60 + minute);
+      }
+    }
+  }
+  if (minutesOfDay.length === 0) return null;
+
+  const wildcardDay = cron.dayOfMonth.isWildcard || cron.dayOfWeek.isWildcard;
+  const matchesDate = (dayIndex: number): boolean => {
+    const date = new Date(GREGORIAN_EPOCH_MS + dayIndex * DAY_MS);
+    const month = date.getUTCMonth() + 1;
+    if (!cron.month.values.has(month)) return false;
+    const domMatch = cron.dayOfMonth.values.has(date.getUTCDate());
+    const dowMatch = cron.dayOfWeek.values.has(date.getUTCDay());
+    return wildcardDay ? domMatch && dowMatch : domMatch || dowMatch;
+  };
+
+  let firstMatchDay: number | null = null;
+  let prevMatchDay: number | null = null;
+  let minDayGap = Number.POSITIVE_INFINITY;
+  for (let day = 0; day < GREGORIAN_CYCLE_DAYS; day++) {
+    if (!matchesDate(day)) continue;
+    if (firstMatchDay === null) {
+      firstMatchDay = day;
+    } else if (prevMatchDay !== null) {
+      const gap = day - prevMatchDay;
+      if (gap < minDayGap) minDayGap = gap;
+      if (minDayGap === 1) break;
+    }
+    prevMatchDay = day;
+  }
+  if (firstMatchDay === null || prevMatchDay === null) return null;
+
+  const cycleWrapDays = GREGORIAN_CYCLE_DAYS - prevMatchDay + firstMatchDay;
+  if (cycleWrapDays < minDayGap) minDayGap = cycleWrapDays;
+
+  let minGap = Number.POSITIVE_INFINITY;
+  for (let i = 1; i < minutesOfDay.length; i++) {
+    const gap = minutesOfDay[i]! - minutesOfDay[i - 1]!;
+    if (gap < minGap) minGap = gap;
+  }
+  const crossDayGap =
+    minDayGap * 1440 -
+    minutesOfDay[minutesOfDay.length - 1]! +
+    minutesOfDay[0]!;
+  if (crossDayGap < minGap) minGap = crossDayGap;
+  return Number.isFinite(minGap) ? minGap : null;
 }

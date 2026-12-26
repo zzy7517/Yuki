@@ -33,6 +33,7 @@ const execFileAsync = promisify(execFile);
 const MAX_OUTPUT_CHARS = 64 * 1024;
 const GIT_TIMEOUT_MS = 60_000;
 const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_MAX_CONCURRENT_RUNS = 2;
 
 interface ActiveScheduleSession {
   readonly cancel: (reason: string) => void;
@@ -66,6 +67,7 @@ export interface RemoteSchedulesOptions {
   readonly login: LoginShellCapture;
   readonly now?: () => number;
   readonly runTimeoutMs?: number;
+  readonly maxConcurrentRuns?: number;
   readonly statCwd?: (path: string) => Promise<{ isDirectory(): boolean }>;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
   readonly onRunUpdated: (run: RemoteScheduleRun) => void;
@@ -790,6 +792,29 @@ export function createRemoteSchedules(
         }
       }
 
+      // Pre-spawn revocation fence: re-read authoritative schedule state after async
+      // stat/worktree setup so a schedule deleted or paused mid-setup never spawns a session.
+      const latestBeforeSpawn = schedules.get(scheduleId);
+      if (
+        !latestBeforeSpawn ||
+        (!manual && latestBeforeSpawn.status !== "active")
+      ) {
+        pendingRuns.delete(runId);
+        await persist();
+        return {
+          ...runningRun,
+          finishedAt: now(),
+          status: "failed",
+          cwd: effectiveCwd,
+          error: !latestBeforeSpawn
+            ? "Schedule was deleted before run started"
+            : "Schedule was paused before run started",
+          nextRunAt: latestBeforeSpawn?.nextRunAt ?? null,
+          scheduleStatus: latestBeforeSpawn?.status ?? "paused",
+          runCount: latestBeforeSpawn?.runCount ?? spec.runCount,
+        };
+      }
+
       const result = await runPrompt(spec, effectiveCwd);
       return await finalizeOutcome({
         effectiveCwd,
@@ -939,9 +964,21 @@ export function createRemoteSchedules(
 
     async tick(nowMs) {
       if (stopped) return;
-      for (const id of [...schedules.keys()]) {
+      const maxConcurrent =
+        options.maxConcurrentRuns !== undefined &&
+        Number.isFinite(options.maxConcurrentRuns) &&
+        options.maxConcurrentRuns >= 1
+          ? Math.floor(options.maxConcurrentRuns)
+          : DEFAULT_MAX_CONCURRENT_RUNS;
+      const ordered = [...schedules.values()].sort((a, b) => {
+        const aDue = a.nextRunAt ?? Number.POSITIVE_INFINITY;
+        const bDue = b.nextRunAt ?? Number.POSITIVE_INFINITY;
+        if (aDue !== bDue) return aDue - bDue;
+        return a.updatedAt - b.updatedAt;
+      });
+      for (const candidate of ordered) {
         if (stopped) return;
-        const spec = schedules.get(id);
+        const spec = schedules.get(candidate.id);
         if (!spec || spec.status !== "active" || spec.nextRunAt === null)
           continue;
         if (runningIds.has(spec.id)) continue;
@@ -956,6 +993,8 @@ export function createRemoteSchedules(
           continue;
         }
         if (spec.nextRunAt > nowMs) continue;
+        // Enforce bounded concurrency so simultaneous due schedules do not stampede the remote host.
+        if (runningIds.size >= maxConcurrent) break;
         const scheduledFor = spec.nextRunAt;
         const promise = executeRun(spec.id, "schedule", scheduledFor)
           .then(() => undefined)

@@ -2,6 +2,7 @@
  * SQLite persistence for user-configured schedules and their run history.
  */
 import type {
+  ScheduleCreatorKind,
   ScheduleIsolation,
   ScheduleRunStatus,
   ScheduleRunTrigger,
@@ -32,6 +33,9 @@ export interface ScheduleRecord {
   pausedAt: number | null;
   lastError: string | null;
   remoteSyncedAt: number | null;
+  createdByKind: ScheduleCreatorKind;
+  createdByAgentId: string | null;
+  createdByConversationId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -41,7 +45,7 @@ export interface ScheduleRunRecord extends ScheduleRunView {
 }
 
 const SCHEDULE_COLUMNS =
-  "id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model, thinking_level, cron, timezone, isolation, archive_on_finish, max_runs, status, next_run_at, last_run_at, paused_at, last_error, remote_synced_at, created_at, updated_at";
+  "id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model, thinking_level, cron, timezone, isolation, archive_on_finish, max_runs, status, next_run_at, last_run_at, paused_at, last_error, remote_synced_at, created_by_kind, created_by_agent_id, created_by_conversation_id, created_at, updated_at";
 
 const RUN_COLUMNS =
   "id, schedule_id, trigger, scheduled_for, started_at, finished_at, status, conversation_id, agent_id, runtime_id, cwd, output, error, synced_from_remote";
@@ -73,6 +77,13 @@ function scheduleOf(row: Row): ScheduleRecord {
     lastError: (row.last_error as string | null) ?? null,
     remoteSyncedAt:
       row.remote_synced_at === null ? null : Number(row.remote_synced_at),
+    createdByKind:
+      row.created_by_kind === "agent"
+        ? "agent"
+        : ("user" as ScheduleCreatorKind),
+    createdByAgentId: (row.created_by_agent_id as string | null) ?? null,
+    createdByConversationId:
+      (row.created_by_conversation_id as string | null) ?? null,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -144,15 +155,30 @@ export class SchedulesStore {
     return row === undefined ? undefined : scheduleOf(row);
   }
 
-  create(input: Omit<ScheduleRecord, "id"> & { id?: string }): ScheduleRecord {
+  create(
+    input: Omit<
+      ScheduleRecord,
+      "id" | "createdByKind" | "createdByAgentId" | "createdByConversationId"
+    > & {
+      id?: string;
+      createdByKind?: ScheduleCreatorKind;
+      createdByAgentId?: string | null;
+      createdByConversationId?: string | null;
+    },
+  ): ScheduleRecord {
     const id = input.id ?? newId();
+    const createdByKind: ScheduleCreatorKind =
+      input.createdByKind === "agent" ? "agent" : "user";
+    const createdByAgentId = input.createdByAgentId ?? null;
+    const createdByConversationId = input.createdByConversationId ?? null;
     this.#store.run(
       `INSERT INTO schedule (
         id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id,
         model, thinking_level, cron, timezone, isolation, archive_on_finish, max_runs,
         status, next_run_at, last_run_at, paused_at, last_error, remote_synced_at,
+        created_by_kind, created_by_agent_id, created_by_conversation_id,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.name,
       input.prompt,
@@ -174,6 +200,9 @@ export class SchedulesStore {
       input.pausedAt,
       input.lastError,
       input.remoteSyncedAt,
+      createdByKind,
+      createdByAgentId,
+      createdByConversationId,
       input.createdAt,
       input.updatedAt,
     );

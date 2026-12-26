@@ -79,6 +79,8 @@ import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Artifacts } from "../artifacts";
 import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
+import type { HostSchedules } from "../schedules";
+import { SCHEDULE_TOOLS_INSTRUCTIONS } from "../schedules/tools";
 import type { Engine } from "../conversations/engine";
 import { describeConversation } from "../conversations/scope";
 import type { ConversationDrafts } from "../conversations/drafts";
@@ -435,6 +437,8 @@ interface TasksDeps {
   attachments: Attachments;
   /** Persistent artifacts store, projected into `BoardTaskDetail.artifacts` and exposed via MCP tools. */
   artifacts?: Artifacts | undefined;
+  /** Unified host schedules service exposed to chat sessions via MCP schedule tools. */
+  schedules?: (() => HostSchedules | undefined) | undefined;
   /** Push binary/image artifact bytes to an SSH remote machine's cache directory. */
   pushArtifactToRemote?:
     | ((
@@ -1946,6 +1950,8 @@ export class Tasks {
       : conversationTools(
           {
             ...shared,
+            schedules: this.#deps.schedules?.(),
+            now: this.#deps.now,
             runner: this.#runner,
             sessionLocator: {
               machineHome: (machineId) =>
@@ -2034,7 +2040,12 @@ export class Tasks {
         ? this.#deps.artifacts !== undefined
           ? [ARTIFACT_TOOLS_INSTRUCTIONS]
           : []
-        : [DISPATCH_INSTRUCTIONS]),
+        : [
+            DISPATCH_INSTRUCTIONS,
+            ...(builtInNames.has("create_schedule")
+              ? [SCHEDULE_TOOLS_INSTRUCTIONS]
+              : []),
+          ]),
       ...(tiers.length > 0 && builtInNames.has("draft_task")
         ? [
             initialPrompt

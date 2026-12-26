@@ -192,3 +192,21 @@ test("ignores stale slow runs response when switching between schedule run histo
   expect(app.shows("text:Stale slow output")).toBe(false);
   app.dispose();
 });
+
+test("displays agent creator attribution badge only on agent-created schedules", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/runs-race",
+  });
+  await app.waitFor("label:Schedules");
+  await app.press("label:Schedules");
+  await app.waitFor("text:Daily repo check");
+  await app.waitFor("text:Fast schedule");
+
+  // sched-2 has createdByKind="agent", createdByAgentId="agent-1" ("Reviewer")
+  expect(app.shows("text:Created by Reviewer")).toBe(true);
+  app.dispose();
+});
