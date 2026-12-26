@@ -63,6 +63,7 @@ import {
   type OverviewFilter,
   type Stage,
 } from "./overview-model";
+import { TaskPinMark } from "./priority-badge";
 import { statusName, TaskGlyph } from "./status";
 
 const columnWidth = 1080;
@@ -400,6 +401,10 @@ function OverviewRow(props: {
           >
             {task().title}
           </Label>
+          <TaskPinMark
+            pinned={task().pinned}
+            testID={`overview-pin-mark-${task().id}`}
+          />
           <If when={!props.compact && impact()}>
             <Label variant="caption" tone="muted">
               {impact()}

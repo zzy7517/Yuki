@@ -3,7 +3,11 @@ import type {
   InboxItemView,
   InteractionView,
 } from "@yuki/client-contracts";
-import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
+import {
+  compareTaskPinned,
+  executorOf,
+  isExecutingRunStatus,
+} from "@yuki/client-contracts";
 import type { LinearStatusKind } from "../../components/status-dot";
 import { uiText } from "../../i18n";
 import { isWaiting } from "../tasks/facts";
@@ -256,6 +260,7 @@ function compareActiveEntries(
   b: ClassifiedLeaderTask,
 ): number {
   return (
+    compareTaskPinned(a.task, b.task) ||
     a.rank - b.rank ||
     b.task.number - a.task.number ||
     a.task.id.localeCompare(b.task.id)

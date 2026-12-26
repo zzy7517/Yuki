@@ -1,4 +1,8 @@
-import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
+import {
+  compareTaskPinned,
+  type BoardTaskStatus,
+  type BoardTaskView,
+} from "@yuki/client-contracts";
 import { projectsOf } from "../../services/bindings";
 import {
   classifyLeaderTask,
@@ -45,7 +49,7 @@ const order = { attention: 0, running: 1, queued: 2, history: 3 };
 function compare(a: ClassifiedLeaderTask, b: ClassifiedLeaderTask): number {
   return (
     order[a.group] - order[b.group] ||
-    Number(!!b.task.pinned) - Number(!!a.task.pinned) ||
+    compareTaskPinned(a.task, b.task) ||
     a.rank - b.rank ||
     (b.task.downstreamBlockCount ?? 0) - (a.task.downstreamBlockCount ?? 0) ||
     (b.task.completedAt ?? b.task.updatedAt) -

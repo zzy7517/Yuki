@@ -20,6 +20,7 @@ import { runtimeName } from "../../services/machine-refusal";
 import { Disclosure, Tooltip } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { taskExecutorRuntime } from "../tasks/facts";
+import { TaskPinMark } from "../tasks/priority-badge";
 import {
   type ClassifiedLeaderTask,
   describeLeaderTaskState,
@@ -449,6 +450,8 @@ export function LeaderTasks(props: {
                     <View style={{ ...row, gap: space[8], minWidth: 0 }}>
                       <View
                         style={{
+                          ...row,
+                          gap: space[4],
                           flex: 1,
                           minWidth: 0,
                           ...(showAction() ? { paddingRight: space[40] } : {}),
@@ -459,9 +462,14 @@ export function LeaderTasks(props: {
                           tone={titleTone()}
                           weight={titleWeight()}
                           lines={1}
+                          style={{ minWidth: 0, flexShrink: 1 }}
                         >
                           {task().title}
                         </Label>
+                        <TaskPinMark
+                          pinned={task().pinned}
+                          testID={`leader-task-pin-mark-${task().id}`}
+                        />
                       </View>
                       <View
                         testID={`leader-task-time-${task().id}`}

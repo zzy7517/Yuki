@@ -5,6 +5,7 @@ import {
   overviewOf,
   taskMatcher,
 } from "../src/pages/tasks/overview-model";
+import { partitionLeaderTasks } from "../src/pages/chat/leader-tasks-model";
 
 const day = new Date(2026, 11, 24).getTime();
 const midnight = new Date(2026, 11, 25).getTime();
@@ -136,4 +137,59 @@ test("later tasks stay out of attention even with questions/failures, and runnin
   expect(view.results("queued", "", names).map((r) => r.task.number)).toEqual([
     4, 1,
   ]);
+});
+
+test("pinned tasks rank first within each status group without breaking attention -> running -> queued -> history order", () => {
+  const leaderChatId = "leader-1";
+  const agentTask = (number: number, patch: Partial<BoardTaskView> = {}) =>
+    task(number, {
+      createdBy: { kind: "agent", agentId: "ada" },
+      originConversationId: leaderChatId,
+      conversationId: leaderChatId,
+      ...patch,
+    });
+  const tasks = [
+    agentTask(1, {
+      status: "in_progress",
+      runStatus: "running",
+      nextAction: "answer_question",
+    }),
+    agentTask(2, {
+      status: "in_progress",
+      runStatus: "failed",
+      pinned: true,
+    }),
+    agentTask(3, { status: "in_progress", runStatus: "running" }),
+    agentTask(4, {
+      status: "in_progress",
+      runStatus: "starting",
+      pinned: true,
+    }),
+    agentTask(5, { status: "in_progress", runStatus: "queued" }),
+    agentTask(6, { status: "backlog", pinned: true }),
+    agentTask(7, { status: "done", completedAt: day + 50 }),
+  ];
+
+  const overview = overviewOf(
+    tasks,
+    [],
+    { taskIds: new Set(), sessionIds: new Set() },
+    day,
+  );
+  // Group order stays attention (#2 pinned failed before #1 question) -> running (#4 pinned starting before #3 running) -> queued (#6 pinned backlog before #5 queued) -> history (#7)
+  expect(overview.results("all", "", names).map((r) => r.task.number)).toEqual([
+    2, 1, 4, 3, 6, 5, 7,
+  ]);
+
+  const parts = partitionLeaderTasks({
+    tasks,
+    archived: [],
+    conversationId: leaderChatId,
+    inboxItems: [],
+    pendingInteractions: [],
+  });
+  expect(parts.attention.map((r) => r.task.number)).toEqual([2, 1]);
+  expect(parts.running.map((r) => r.task.number)).toEqual([4, 3]);
+  expect(parts.queued.map((r) => r.task.number)).toEqual([6, 5]);
+  expect(parts.history.map((r) => r.task.number)).toEqual([7]);
 });

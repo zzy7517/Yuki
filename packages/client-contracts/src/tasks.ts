@@ -91,6 +91,30 @@ export function computeTaskPriorityScore(input: {
   return pinnedBonus + downstream;
 }
 
+/**
+ * Whether a task may be manually pinned. Archived, parked (`later`), completed, and cancelled
+ * tasks are never pinnable; both host normalization and client controls share this predicate.
+ */
+export function isTaskPinnable(task: {
+  status: BoardTaskStatus;
+  archivedAt?: number | null | undefined;
+}): boolean {
+  return (
+    task.archivedAt == null &&
+    task.status !== "later" &&
+    task.status !== "done" &&
+    task.status !== "cancelled"
+  );
+}
+
+/** Stable comparator placing pinned tasks ahead of unpinned tasks. */
+export function compareTaskPinned(
+  a: { pinned?: boolean | undefined },
+  b: { pinned?: boolean | undefined },
+): number {
+  return Number(b.pinned === true) - Number(a.pinned === true);
+}
+
 export const TASK_STATUSES = [
   "backlog",
   "todo",
