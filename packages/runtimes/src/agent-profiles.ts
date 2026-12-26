@@ -89,102 +89,68 @@ export function canonicalizeProfileHomePath(
 }
 
 /**
- * Claude Code OAuth, API key, provider-routing, and model-override variables
- * scrubbed when launching an isolated profile so ambient shell credentials never
- * shadow `CLAUDE_CONFIG_DIR`.
+ * Per-runtime isolation policy: target config-dir env var, prefix sweep for
+ * inherited ambient credentials/routing vars, binary locator vars to preserve,
+ * and core explicit keys to scrub even when absent from `process.env` (e.g.
+ * login-shell overlays).
  */
-const CLAUDE_AUTH_ROUTING_KEYS = [
-  "CLAUDE_CONFIG_DIR",
-  "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-  "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-  "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-  "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
-  "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-  "CLAUDE_CODE_OAUTH_CLIENT_ID",
-  "CLAUDE_CODE_OAUTH_SCOPES",
-  "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
-  "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
-  "CLAUDE_CODE_HOST_CREDS_FILE",
-  "CLAUDE_CODE_API_BASE_URL",
-  "CLAUDE_CODE_USE_GATEWAY",
-  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
-  "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
-  "CLAUDE_CODE_FEDERATION_CACHE_DIR",
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_CUSTOM_HEADERS",
-  "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_UNIX_SOCKET",
-  "ANTHROPIC_PROFILE",
-  "ANTHROPIC_IDENTITY_TOKEN",
-  "ANTHROPIC_IDENTITY_TOKEN_FILE",
-  "ANTHROPIC_ORGANIZATION_ID",
-  "ANTHROPIC_FEDERATION_RULE_ID",
-  "ANTHROPIC_WORKSPACE_ID",
-  "ANTHROPIC_BEDROCK_BASE_URL",
-  "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
-  "ANTHROPIC_AWS_BASE_URL",
-  "ANTHROPIC_AWS_API_KEY",
-  "ANTHROPIC_AWS_WORKSPACE_ID",
-  "ANTHROPIC_VERTEX_BASE_URL",
-  "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
-  "ANTHROPIC_VERTEX_PROJECT_ID",
-  "ANTHROPIC_GOOGLE_CLOUD_PROJECT",
-  "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID",
-  "ANTHROPIC_GOOGLE_CLOUD_LOCATION",
-  "ANTHROPIC_FOUNDRY_BASE_URL",
-  "ANTHROPIC_FOUNDRY_RESOURCE",
-  "ANTHROPIC_FOUNDRY_API_KEY",
-  "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX",
-  "CLAUDE_CODE_USE_FOUNDRY",
-  "CLAUDE_CODE_USE_MANTLE",
-  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
-  "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-  "CLAUDE_CODE_SKIP_VERTEX_AUTH",
-  "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
-  "CLAUDE_CODE_SKIP_MANTLE_AUTH",
-  "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
-  "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
-  "AWS_BEARER_TOKEN_BEDROCK",
-  "CLOUD_ML_REGION",
-  "ANTHROPIC_MODEL",
-  "ANTHROPIC_DEFAULT_OPUS_MODEL",
-  "ANTHROPIC_DEFAULT_SONNET_MODEL",
-  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-  "ANTHROPIC_SMALL_FAST_MODEL",
-  "CLAUDE_CODE_SUBAGENT_MODEL",
-] as const;
-
-const CODEX_AUTH_ROUTING_KEYS = [
-  "CODEX_HOME",
-  "CODEX_API_KEY",
-  "CODEX_ACCESS_TOKEN",
-  "CODEX_CONFIG",
-  "OPENAI_API_KEY",
-  "OPENAI_BASE_URL",
-  "OPENAI_ORG_ID",
-  "OPENAI_ORGANIZATION",
-  "OPENAI_PROJECT",
-  "MODEL_PROVIDER",
-  "DEFAULT_AUTH_REQUEST",
-] as const;
-
-const GROK_AUTH_ROUTING_KEYS = [
-  "GROK_HOME",
-  "XAI_API_KEY",
-  "XAI_BASE_URL",
-] as const;
-
-const CLAUDE_PRESERVED_LOCATORS = new Set(["CLAUDE_CODE_EXECUTABLE"]);
-const CODEX_PRESERVED_LOCATORS = new Set(["CODEX_PATH"]);
-const GROK_PRESERVED_LOCATORS = new Set([
-  "GROK_PATH",
-  "GROK_DISABLE_AUTOUPDATER",
-]);
+const PROFILE_ENV_POLICIES: Record<
+  IsolatedProfileRuntime,
+  {
+    readonly envVar: string;
+    readonly prefixPattern: RegExp;
+    readonly preservedLocators: ReadonlySet<string>;
+    readonly explicitScrubKeys: readonly string[];
+  }
+> = {
+  claude: {
+    envVar: "CLAUDE_CONFIG_DIR",
+    prefixPattern: /^(CLAUDE_|ANTHROPIC_)/i,
+    preservedLocators: new Set(["CLAUDE_CODE_EXECUTABLE"]),
+    explicitScrubKeys: [
+      "CLAUDE_CONFIG_DIR",
+      "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+      "CLAUDE_CODE_API_BASE_URL",
+      "CLAUDE_CODE_USE_BEDROCK",
+      "CLAUDE_CODE_USE_VERTEX",
+      "CLAUDE_CODE_USE_FOUNDRY",
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_CUSTOM_HEADERS",
+      "ANTHROPIC_PROFILE",
+      "ANTHROPIC_MODEL",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "CLOUD_ML_REGION",
+    ],
+  },
+  codex: {
+    envVar: "CODEX_HOME",
+    prefixPattern: /^(CODEX_|OPENAI_)/i,
+    preservedLocators: new Set(["CODEX_PATH"]),
+    explicitScrubKeys: [
+      "CODEX_HOME",
+      "CODEX_API_KEY",
+      "CODEX_ACCESS_TOKEN",
+      "CODEX_CONFIG",
+      "OPENAI_API_KEY",
+      "OPENAI_BASE_URL",
+      "OPENAI_ORG_ID",
+      "OPENAI_ORGANIZATION",
+      "OPENAI_PROJECT",
+      "MODEL_PROVIDER",
+      "DEFAULT_AUTH_REQUEST",
+    ],
+  },
+  grok: {
+    envVar: "GROK_HOME",
+    prefixPattern: /^(GROK_|XAI_)/i,
+    preservedLocators: new Set(["GROK_PATH", "GROK_DISABLE_AUTOUPDATER"]),
+    explicitScrubKeys: ["GROK_HOME", "XAI_API_KEY", "XAI_BASE_URL"],
+  },
+};
 
 /**
  * Build an OAR `SessionOptions.env` overlay that isolates the given runtime to
@@ -209,49 +175,18 @@ export function buildProfileEnvOverlay(
     }
   }
 
-  const canonical = canonicalizeProfileHomePath(home);
-
-  switch (runtime) {
-    case "claude": {
-      for (const key of CLAUDE_AUTH_ROUTING_KEYS) overlay[key] = null;
-      for (const key of Object.keys(inherited)) {
-        if (
-          /^(CLAUDE_|ANTHROPIC_)/i.test(key) &&
-          !CLAUDE_PRESERVED_LOCATORS.has(key.toUpperCase())
-        ) {
-          overlay[key] = null;
-        }
-      }
-      overlay.CLAUDE_CONFIG_DIR = canonical;
-      return overlay;
-    }
-    case "codex": {
-      for (const key of CODEX_AUTH_ROUTING_KEYS) overlay[key] = null;
-      for (const key of Object.keys(inherited)) {
-        if (
-          /^(CODEX_|OPENAI_)/i.test(key) &&
-          !CODEX_PRESERVED_LOCATORS.has(key.toUpperCase())
-        ) {
-          overlay[key] = null;
-        }
-      }
-      overlay.CODEX_HOME = canonical;
-      return overlay;
-    }
-    case "grok": {
-      for (const key of GROK_AUTH_ROUTING_KEYS) overlay[key] = null;
-      for (const key of Object.keys(inherited)) {
-        if (
-          /^(GROK_|XAI_)/i.test(key) &&
-          !GROK_PRESERVED_LOCATORS.has(key.toUpperCase())
-        ) {
-          overlay[key] = null;
-        }
-      }
-      overlay.GROK_HOME = canonical;
-      return overlay;
+  const policy = PROFILE_ENV_POLICIES[runtime];
+  for (const key of policy.explicitScrubKeys) overlay[key] = null;
+  for (const key of Object.keys(inherited)) {
+    if (
+      policy.prefixPattern.test(key) &&
+      !policy.preservedLocators.has(key.toUpperCase())
+    ) {
+      overlay[key] = null;
     }
   }
+  overlay[policy.envVar] = canonicalizeProfileHomePath(home);
+  return overlay;
 }
 
 /**
@@ -296,7 +231,8 @@ interface StoredProfileRecord {
   readonly credentialsRemoved?: boolean;
 }
 
-function errnoCode(error: unknown): string | undefined {
+/** @internal */
+export function errnoCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
@@ -328,18 +264,11 @@ async function ensurePrivateRoot(rootDir: string): Promise<string> {
     if (errnoCode(error) === "ENOENT") return undefined;
     throw error;
   });
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isDirectory()) {
-      throw new ProfileStorageError(
-        "Agent profile storage root cannot be a symbolic link",
-      );
-    }
-    await ensurePrivateDirMode(rootDir);
-    return canonicalizeProfileHomePath(await realpath(rootDir));
+  if (!existing) {
+    await mkdir(rootDir, { recursive: true, mode: 0o700 });
   }
-  await mkdir(rootDir, { recursive: true, mode: 0o700 });
-  const created = await lstat(rootDir);
-  if (created.isSymbolicLink() || !created.isDirectory()) {
+  const info = existing ?? (await lstat(rootDir));
+  if (info.isSymbolicLink() || !info.isDirectory()) {
     throw new ProfileStorageError(
       "Agent profile storage root cannot be a symbolic link",
     );
@@ -369,18 +298,18 @@ async function ensurePrivateChildDir(
   return resolved;
 }
 
-async function writeJsonAtomic(
-  directory: string,
-  fileName: string,
+/** @internal */
+export async function writeJsonAtomic(
+  filePath: string,
   payload: unknown,
 ): Promise<void> {
-  const temporary = path.join(directory, `${fileName}-${randomUUID()}.tmp`);
+  const temporary = `${filePath}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify(payload), {
       flag: "wx",
       mode: 0o600,
     });
-    await rename(temporary, path.join(directory, fileName));
+    await rename(temporary, filePath);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -451,10 +380,6 @@ export class AgentProfileStore {
     this.#inheritedEnv = options.inheritedEnv ?? (() => process.env);
   }
 
-  get root(): string {
-    return this.#root;
-  }
-
   async #profileDir(
     runtime: IsolatedProfileRuntime,
     profileId: string,
@@ -495,12 +420,8 @@ export class AgentProfileStore {
   ): Promise<PreparedAgentProfile> {
     return await this.#lock.exclusive(`${runtime}:${profileId}`, async () => {
       const profileDir = await this.#profileDir(runtime, profileId);
-      if (await pathExists(path.join(profileDir, "removing.json"))) {
-        throw new ProfileRemovedError();
-      }
-      const existing = await readProfileRecord(
-        path.join(profileDir, "profile.json"),
-      );
+      const recordPath = path.join(profileDir, "profile.json");
+      const existing = await readProfileRecord(recordPath);
       if (existing) {
         if (existing.runtime !== runtime || existing.profileId !== profileId) {
           throw new ProfileStorageError("Agent profile metadata mismatch");
@@ -509,7 +430,7 @@ export class AgentProfileStore {
           throw new ProfileRemovedError();
         }
       } else {
-        await writeJsonAtomic(profileDir, "profile.json", {
+        await writeJsonAtomic(recordPath, {
           version: 1,
           runtime,
           profileId,
@@ -578,21 +499,13 @@ export class AgentProfileStore {
         return { removed: true, credentialsCleared: true };
       }
       const profileDir = await this.#profileDir(runtime, profileId);
-      const existing = await readProfileRecord(
-        path.join(profileDir, "profile.json"),
-      );
+      const recordPath = path.join(profileDir, "profile.json");
+      const existing = await readProfileRecord(recordPath);
       if (existing?.credentialsRemoved === true) {
         return { removed: true, credentialsCleared: true };
       }
 
-      const tombstone = path.join(profileDir, "removing.json");
-      if (!(await pathExists(tombstone))) {
-        await writeJsonAtomic(profileDir, "removing.json", {
-          version: 1,
-          removing: true,
-        });
-      }
-      await writeJsonAtomic(profileDir, "profile.json", {
+      await writeJsonAtomic(recordPath, {
         version: 1,
         runtime,
         profileId,
@@ -633,8 +546,7 @@ export class AgentProfileStore {
         recursive: true,
         force: true,
       });
-      await rm(tombstone, { force: true });
-      await writeJsonAtomic(profileDir, "profile.json", {
+      await writeJsonAtomic(recordPath, {
         version: 1,
         runtime,
         profileId,

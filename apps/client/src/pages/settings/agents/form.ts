@@ -42,7 +42,7 @@ const AGENT_FIELD_EQUALS: {
   model: Object.is,
   thinkingLevel: Object.is,
   machineId: Object.is,
-  profileId: Object.is,
+  profileId: (a, b) => (a ?? null) === (b ?? null),
   plugins: (a, b) => JSON.stringify(a) === JSON.stringify(b),
 };
 

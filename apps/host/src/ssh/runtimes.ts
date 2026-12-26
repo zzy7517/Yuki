@@ -1374,10 +1374,7 @@ export class RemoteRuntimes {
         );
       }
       const expectedProfileId = extra?.profile?.id ?? null;
-      if (
-        (expectedProfileId !== null || already.profileId !== undefined) &&
-        (already.profileId ?? null) !== expectedProfileId
-      ) {
+      if ((already.profileId ?? null) !== expectedProfileId) {
         throw new Error(
           "Existing SSH process belongs to a different account profile. Close that session and retry.",
           { cause: error },

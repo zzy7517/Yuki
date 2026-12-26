@@ -1078,7 +1078,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           restricted: existing.restricted,
           runtimeId: existing.runtimeId,
           cwd: existing.cwd,
-          profileId: existing.profileId,
+          ...(existing.profileId === null
+            ? {}
+            : { profileId: existing.profileId }),
         } satisfies SessionAlreadyExistsData,
       );
     }

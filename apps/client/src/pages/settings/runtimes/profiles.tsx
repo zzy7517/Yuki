@@ -2,7 +2,6 @@ import {
   isIsolatedProfileRuntime,
   isMultiAccountRestrictedRuntime,
   RUNTIME_PROFILE_MAX_LABEL,
-  type AgentRuntimeAccount,
   type AgentRuntimeInfo,
   type MachineView,
   type RuntimeProfileResults,
@@ -34,6 +33,51 @@ import { RuntimeAdminPanel } from "./admin";
 import type { RuntimeListing } from "./listing";
 import { AccountParts } from "./runtime-list";
 
+function SharedAssetsRow(props: {
+  checked: boolean;
+  disabled: boolean;
+  borderTop?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  const c = colors();
+  const label = () =>
+    tr(
+      "Share host skills & instructions (read-only)",
+      "只读共享宿主技能与指令",
+    );
+  return (
+    <View
+      style={{
+        ...row,
+        gap: space[12],
+        ...(props.borderTop
+          ? {
+              paddingTop: space[8],
+              borderTopWidth: border.hair,
+              borderColor: c().border,
+            }
+          : {}),
+      }}
+    >
+      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+        <Label variant="small">{label()}</Label>
+        <Label variant="caption" tone="muted">
+          {tr(
+            "Links allowlisted skills and instruction files (CLAUDE.md / AGENTS.md) only. Never shares credentials, settings, or history.",
+            "仅链接白名单内的宿主 skills 与指令文件（CLAUDE.md / AGENTS.md），绝不共享凭证、设置或历史会话。",
+          )}
+        </Label>
+      </View>
+      <ToggleSwitch
+        label={label()}
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={props.onChange}
+      />
+    </View>
+  );
+}
+
 function ProfileItem(props: {
   listing: RuntimeListing;
   machine: MachineView;
@@ -54,6 +98,14 @@ function ProfileItem(props: {
 
   const account = () =>
     props.listing.account(props.machine, props.runtime.id, props.profile.id);
+  const readyAccount = () => {
+    const state = account();
+    return state?.state === "ready" ? state.account : undefined;
+  };
+  const accountError = () => {
+    const state = account();
+    return state?.state === "error" ? state.message : undefined;
+  };
   const canUpdate = () => host.can("runtimeProfiles.update");
   const canDelete = () => host.can("runtimeProfiles.delete");
 
@@ -65,9 +117,7 @@ function ProfileItem(props: {
       props.profile.id,
     );
 
-  if (props.initialOpen) {
-    ensureLoaded();
-  }
+  if (props.initialOpen) ensureLoaded();
 
   async function saveLabel() {
     const next = labelDraft().trim();
@@ -126,7 +176,6 @@ function ProfileItem(props: {
 
   return (
     <View
-      testID={`runtime-profile-${props.profile.id}`}
       style={{
         borderWidth: border.hair,
         borderColor: c().border,
@@ -137,7 +186,7 @@ function ProfileItem(props: {
     >
       <View
         role="button"
-        accessibilityLabel={`${props.profile.label}`}
+        accessibilityLabel={props.profile.label}
         accessibilityState={{ expanded: open() }}
         onPress={() => {
           const next = !open();
@@ -166,26 +215,17 @@ function ProfileItem(props: {
         <If when={props.profile.sharedHostAssets}>
           <Badge label={tr("Shared skills", "共享宿主技能")} />
         </If>
-        <If when={account()?.state === "ready" ? account() : undefined}>
-          {(ready) => {
-            const auth = () =>
-              (ready() as { state: "ready"; account: AgentRuntimeAccount })
-                .account.auth;
-            return (
-              <If when={auth()}>
-                {(value) => (
-                  <Label
-                    variant="caption"
-                    tone={value().kind === "logged_in" ? "green" : "warning"}
-                  >
-                    {value().kind === "logged_in"
-                      ? uiText("runtimeSignedIn")
-                      : uiText("runtimeSignedOut")}
-                  </Label>
-                )}
-              </If>
-            );
-          }}
+        <If when={readyAccount()?.auth}>
+          {(auth) => (
+            <Label
+              variant="caption"
+              tone={auth().kind === "logged_in" ? "green" : "warning"}
+            >
+              {auth().kind === "logged_in"
+                ? uiText("runtimeSignedIn")
+                : uiText("runtimeSignedOut")}
+            </Label>
+          )}
         </If>
       </View>
       <If when={open()}>
@@ -200,13 +240,11 @@ function ProfileItem(props: {
         >
           <If when={account()}>
             <If
-              when={account()?.state === "ready" ? account() : undefined}
+              when={readyAccount()}
               else={
                 <Selectable>
                   <Label variant="small" tone="muted">
-                    {account()?.state === "error"
-                      ? (account() as { message: string }).message
-                      : uiText("modelReadLoading")}
+                    {accountError() ?? uiText("modelReadLoading")}
                   </Label>
                 </Selectable>
               }
@@ -216,18 +254,14 @@ function ProfileItem(props: {
                   <AccountParts
                     runtime={props.runtime}
                     machine={props.machine}
-                    account={
-                      (ready() as { account: AgentRuntimeAccount }).account
-                    }
+                    account={ready()}
                     isolatedProfile
                   />
                   <RuntimeAdminPanel
                     listing={props.listing}
                     machine={props.machine}
                     runtime={props.runtime.id}
-                    account={
-                      (ready() as { account: AgentRuntimeAccount }).account
-                    }
+                    account={ready()}
                     profileId={props.profile.id}
                     profileLabel={props.profile.label}
                   />
@@ -236,39 +270,12 @@ function ProfileItem(props: {
             </If>
           </If>
           <If when={canUpdate()}>
-            <View
-              style={{
-                ...row,
-                gap: space[12],
-                paddingTop: space[8],
-                borderTopWidth: border.hair,
-                borderColor: c().border,
-              }}
-            >
-              <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                <Label variant="small">
-                  {tr(
-                    "Share host skills & instructions (read-only)",
-                    "只读共享宿主技能与指令",
-                  )}
-                </Label>
-                <Label variant="caption" tone="muted">
-                  {tr(
-                    "Links allowlisted skills and instruction files (CLAUDE.md / AGENTS.md) only. Never shares credentials, settings, or history.",
-                    "仅链接白名单内的宿主 skills 与指令文件（CLAUDE.md / AGENTS.md），绝不共享凭证、设置或历史会话。",
-                  )}
-                </Label>
-              </View>
-              <ToggleSwitch
-                label={tr(
-                  "Share host skills & instructions (read-only)",
-                  "只读共享宿主技能与指令",
-                )}
-                checked={props.profile.sharedHostAssets}
-                disabled={saving()}
-                onChange={(next) => void toggleSharedAssets(next)}
-              />
-            </View>
+            <SharedAssetsRow
+              checked={props.profile.sharedHostAssets}
+              disabled={saving()}
+              borderTop
+              onChange={(next) => void toggleSharedAssets(next)}
+            />
           </If>
           <If when={editing()}>
             <View style={{ ...row, gap: space[8] }}>
@@ -390,7 +397,8 @@ export function RuntimeProfilesSection(props: {
 
   async function createProfile() {
     const label = newLabel().trim();
-    if (!label || creating() || !supported()) return;
+    const runtimeId = props.runtime.id;
+    if (!label || creating() || !isIsolatedProfileRuntime(runtimeId)) return;
     creating.set(true);
     createError.set("");
     try {
@@ -399,7 +407,7 @@ export function RuntimeProfilesSection(props: {
         "create",
         {
           machineId: props.machine.id,
-          runtime: props.runtime.id as "claude" | "codex" | "grok",
+          runtime: runtimeId,
           label,
           sharedHostAssets: shareHostAssets(),
         },
@@ -419,10 +427,7 @@ export function RuntimeProfilesSection(props: {
   return (
     <>
       <If when={canCreate() && restricted()}>
-        <View
-          testID={`runtime-profiles-restricted-${props.runtime.id}`}
-          style={{ gap: space[2] }}
-        >
+        <View style={{ gap: space[2] }}>
           <Label variant="small" weight={weight.regular}>
             {tr("Isolated accounts", "独立账号")}
           </Label>
@@ -435,10 +440,7 @@ export function RuntimeProfilesSection(props: {
         </View>
       </If>
       <If when={canCreate() && supported()}>
-        <View
-          testID={`runtime-profiles-section-${props.runtime.id}`}
-          style={{ gap: space[8] }}
-        >
+        <View style={{ gap: space[8] }}>
           <View style={{ ...row, gap: space[8] }}>
             <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
               <Label variant="small" weight={weight.regular}>
@@ -453,7 +455,6 @@ export function RuntimeProfilesSection(props: {
             </View>
             <If when={!adding()}>
               <Button
-                testID={`runtime-profiles-add-${props.runtime.id}`}
                 label={tr("Add account", "新增账号")}
                 icon="plus"
                 tone="plain"
@@ -487,37 +488,11 @@ export function RuntimeProfilesSection(props: {
                 maxLength={RUNTIME_PROFILE_MAX_LABEL}
                 onSubmit={() => void createProfile()}
               />
-              <View style={{ ...row, gap: space[12] }}>
-                <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                  <Label variant="small">
-                    {tr(
-                      "Share host skills & instructions (read-only)",
-                      "只读共享宿主技能与指令",
-                    )}
-                  </Label>
-                  <Label variant="caption" tone="muted">
-                    {tr(
-                      "Optional. Links only allowlisted skills and CLAUDE.md / AGENTS.md.",
-                      "可选，默认关闭。仅链接白名单技能与 CLAUDE.md / AGENTS.md，不共享凭证或历史。",
-                    )}
-                  </Label>
-                </View>
-                <ToggleSwitch
-                  label={tr(
-                    "Share host skills & instructions (read-only)",
-                    "只读共享宿主技能与指令",
-                  )}
-                  checked={shareHostAssets()}
-                  disabled={creating()}
-                  onChange={shareHostAssets.set}
-                />
-              </View>
-              <Label variant="caption" tone="muted">
-                {tr(
-                  "Use isolated accounts to keep distinct accounts separate; do not share accounts or circumvent plan usage limits.",
-                  "独立账号仅用于在同一台机器上区分不同个人/工作账号，请勿用于共享账号或规避订阅额度限制。",
-                )}
-              </Label>
+              <SharedAssetsRow
+                checked={shareHostAssets()}
+                disabled={creating()}
+                onChange={shareHostAssets.set}
+              />
               <If when={createError()}>
                 <Selectable>
                   <Label variant="small" tone="warning">
@@ -541,7 +516,6 @@ export function RuntimeProfilesSection(props: {
                   }}
                 />
                 <Button
-                  testID={`runtime-profiles-create-submit-${props.runtime.id}`}
                   label={tr("Create account", "创建账号")}
                   tone="primary"
                   size={control.sm}

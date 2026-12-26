@@ -28,20 +28,10 @@ import type { Row, Store } from "./store";
 import { newId } from "./store";
 import { Refusal } from "./wire";
 
-export interface RuntimeProfileRecord {
-  id: string;
-  machineId: string;
-  runtime: IsolatedProfileRuntime;
-  label: string;
-  sharedHostAssets: boolean;
-  createdAt: number;
-  updatedAt: number;
-}
-
 const COLUMNS =
   "id, machine_id, runtime, label, shared_host_assets, created_at, updated_at";
 
-function recordOf(row: Row): RuntimeProfileRecord {
+function recordOf(row: Row): RuntimeProfileView {
   return {
     id: row.id as string,
     machineId: row.machine_id as string,
@@ -88,11 +78,7 @@ export class RuntimeProfiles {
     this.#now = deps.now ?? Date.now;
   }
 
-  get localStore(): AgentProfileStore {
-    return this.#local;
-  }
-
-  get(profileId: string): RuntimeProfileRecord | undefined {
+  get(profileId: string): RuntimeProfileView | undefined {
     const row = this.#store.get<Row>(
       `SELECT ${COLUMNS} FROM runtime_profile WHERE id = ? AND deleted_at IS NULL`,
       profileId,
@@ -100,7 +86,7 @@ export class RuntimeProfiles {
     return row === undefined ? undefined : recordOf(row);
   }
 
-  require(profileId: string): RuntimeProfileRecord {
+  require(profileId: string): RuntimeProfileView {
     const record = this.get(profileId);
     if (record !== undefined) return record;
     const deleted = this.#store.value<number>(
@@ -124,7 +110,7 @@ export class RuntimeProfiles {
     profileId: string,
     machineId: string,
     runtime: string,
-  ): RuntimeProfileRecord {
+  ): RuntimeProfileView {
     const record = this.require(profileId);
     if (record.machineId !== machineId || record.runtime !== runtime) {
       throw new Refusal(
@@ -155,24 +141,12 @@ export class RuntimeProfiles {
         `SELECT ${COLUMNS} FROM runtime_profile WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC`,
         ...params,
       )
-      .map((row) => this.view(recordOf(row)));
-  }
-
-  view(record: RuntimeProfileRecord): RuntimeProfileView {
-    return {
-      id: record.id,
-      machineId: record.machineId,
-      runtime: record.runtime,
-      label: record.label,
-      sharedHostAssets: record.sharedHostAssets,
-      createdAt: record.createdAt,
-      updatedAt: record.updatedAt,
-    };
+      .map(recordOf);
   }
 
   /** Prepare a primary-machine profile on disk and return its isolated env overlay. */
   async prepareLocal(
-    record: RuntimeProfileRecord,
+    record: RuntimeProfileView,
     options?: {
       readonly syncSharedAssets?: boolean;
       readonly scrubProcessInjection?: boolean;
@@ -323,7 +297,7 @@ export class RuntimeProfiles {
       now,
       now,
     );
-    return this.view(this.require(id));
+    return this.require(id);
   }
 
   async update(input: {
@@ -372,7 +346,7 @@ export class RuntimeProfiles {
       now,
       current.id,
     );
-    return this.view(this.require(current.id));
+    return this.require(current.id);
   }
 
   /**
@@ -388,10 +362,10 @@ export class RuntimeProfiles {
       readonly releaseBoundAgents?: (
         agentIds: readonly string[],
       ) => Promise<void>;
-      readonly beforeLocalRemove?: (record: RuntimeProfileRecord) => void;
+      readonly beforeLocalRemove?: (record: RuntimeProfileView) => void;
     },
   ): Promise<{
-    readonly record: RuntimeProfileRecord;
+    readonly record: RuntimeProfileView;
     readonly credentialsCleared: boolean;
   }> {
     const record = this.require(profileId);

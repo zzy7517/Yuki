@@ -1,5 +1,5 @@
 import type { Stats } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   copyFile,
   lstat,
@@ -8,16 +8,15 @@ import {
   readFile,
   readlink,
   realpath,
-  rename,
   rm,
   rmdir,
   stat,
   symlink,
-  writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { IsolatedProfileRuntime } from "@yuki/client-contracts";
+import { errnoCode, writeJsonAtomic } from "./agent-profiles";
 
 interface SharedAssetEntrySpec {
   readonly targetRelPath: string;
@@ -95,14 +94,6 @@ const SHARED_ASSET_RULES: Record<
   },
 };
 
-function errnoCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error
-    ? typeof (error as { code?: unknown }).code === "string"
-      ? (error as { code: string }).code
-      : undefined
-    : undefined;
-}
-
 async function ifPresent<T>(operation: Promise<T>): Promise<T | undefined> {
   try {
     return await operation;
@@ -163,19 +154,6 @@ function parseMarker(raw: unknown): SharedAssetMarker | undefined {
     };
   }
   return undefined;
-}
-
-async function writeMarkerFile(
-  filePath: string,
-  marker: SharedAssetMarker,
-): Promise<void> {
-  const temporary = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(marker), { mode: 0o600 });
-    await rename(temporary, filePath);
-  } finally {
-    await rm(temporary, { force: true });
-  }
 }
 
 async function readMarkerFile(
@@ -332,7 +310,7 @@ async function copyFileAndWriteMarker(
 ): Promise<void> {
   const sha256 = await sha256File(entry.sourcePath);
   await copyFile(entry.sourcePath, destination);
-  await writeMarkerFile(markerPath, {
+  await writeJsonAtomic(markerPath, {
     kind: "copy",
     targetRelPath: entry.targetRelPath,
     sourcePath: entry.sourcePath,
@@ -365,7 +343,7 @@ async function materializeEntry(options: {
     }
     const created = await ifPresent(lstat(destination));
     if (created?.isSymbolicLink()) {
-      await writeMarkerFile(markerPath, {
+      await writeJsonAtomic(markerPath, {
         kind: platform === "win32" ? "junction" : "symlink",
         targetRelPath: entry.targetRelPath,
         sourcePath: entry.sourcePath,
@@ -378,7 +356,7 @@ async function materializeEntry(options: {
     await symlinkImpl(entry.sourcePath, destination, "file");
     const created = await ifPresent(lstat(destination));
     if (created?.isSymbolicLink()) {
-      await writeMarkerFile(markerPath, {
+      await writeJsonAtomic(markerPath, {
         kind: "symlink",
         targetRelPath: entry.targetRelPath,
         sourcePath: entry.sourcePath,

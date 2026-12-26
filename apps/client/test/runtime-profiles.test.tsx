@@ -9,9 +9,9 @@ test("Settings › Runtimes hides isolated profiles on legacy hosts without runt
   });
   await app.press("label:Claude Code, Available");
   await app.waitUntil(() =>
-    app.texts().includes("default@example.invalid · pro"),
+    app.texts().join("\n").includes("default@example.invalid · pro"),
   );
-  expect(app.shows("testID:runtime-profiles-section-claude")).toBe(false);
+  expect(app.texts().join("\n")).not.toContain("Isolated accounts");
 });
 
 test("Settings › Runtimes shows ToS notice for restricted runtimes and supports creating/logging into isolated profiles with Copy sign-in link", async () => {
@@ -22,14 +22,11 @@ test("Settings › Runtimes shows ToS notice for restricted runtimes and support
   });
   await app.press("label:Antigravity, Available");
   await app.waitUntil(() =>
-    app.shows("testID:runtime-profiles-restricted-antigravity"),
+    app.texts().join("\n").includes("Terms of Service"),
   );
-  expect(app.texts().join("\n")).toContain("Terms of Service");
 
   await app.press("label:Claude Code, Available");
-  await app.waitUntil(() =>
-    app.shows("testID:runtime-profiles-section-claude"),
-  );
+  await app.waitUntil(() => app.shows("label:Add account"));
 
   // Expand existing Work profile and confirm isolated account & quota display.
   await app.press("label:Work");
@@ -41,12 +38,7 @@ test("Settings › Runtimes shows ToS notice for restricted runtimes and support
   // Start sign-in on Work profile and confirm Copy sign-in link action is rendered.
   await app.press("label:Sign in again");
   await app.press("label:Confirm");
-  await app.waitUntil(() =>
-    app.shows(
-      "testID:runtime-profile-copy-link-11111111-1111-4111-8111-111111111111",
-    ),
-  );
-  expect(app.texts().join("\n")).toContain("Copy sign-in link");
+  await app.waitUntil(() => app.shows("label:Copy sign-in link"));
 });
 
 test("AgentEditor offers isolated account profiles and passes profileId to agents.resolveRuntime", async () => {
@@ -76,7 +68,7 @@ test("SubscriptionBar renders per-profile readings with profile labels and sends
   });
   await app.waitUntil(() => app.texts().join("\n").includes("75%"));
   expect(app.texts().join("\n")).toContain("Work");
-  await app.press("label:Claude Code · Work · 5 hours · 75%");
+  await app.press("label:Claude Code · Work · 5h · 75%");
   await app.waitUntil(() =>
     app.texts().join("\n").includes("Claude Code · Work"),
   );

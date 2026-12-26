@@ -1187,20 +1187,17 @@ export function registerProduct(deps: ProductDeps): Product {
     {
       machines: () => [primary.id, ...ssh.machineViews().map((one) => one.id)],
       profiles: (machineId) =>
-        runtimeProfiles
-          .list({ machineId })
-          .filter(
-            (
-              profile,
-            ): profile is typeof profile & {
-              runtime: import("@yuki/client-contracts").SubscriptionSource;
-            } => isSubscriptionSource(profile.runtime),
-          )
-          .map((profile) => ({
-            id: profile.id,
-            source: profile.runtime,
-            label: profile.label,
-          })),
+        runtimeProfiles.list({ machineId }).flatMap((profile) =>
+          isSubscriptionSource(profile.runtime)
+            ? [
+                {
+                  id: profile.id,
+                  source: profile.runtime,
+                  label: profile.label,
+                },
+              ]
+            : [],
+        ),
       magpie: {
         enabled: (id) => settings.get(`subscription.magpie.${id}`) === true,
         set: (id, on) => settings.set(`subscription.magpie.${id}`, on),

@@ -314,18 +314,6 @@ export function RuntimeAdminPanel(props: {
               <Label variant="small">
                 {choice().label + " · " + subject()}
               </Label>
-              <If
-                when={
-                  profileId !== undefined && choice().request.action === "login"
-                }
-              >
-                <Label variant="caption" tone="muted">
-                  {tr(
-                    "The browser will not open automatically. Copy the sign-in link into a separate browser profile or private window.",
-                    "隔离账号不会自动弹出默认浏览器，可复制登录链接粘贴到独立浏览器配置文件或无痕窗口登录。",
-                  )}
-                </Label>
-              </If>
               <Each of={choice().details ?? []}>
                 {(detail) => (
                   <Label variant="caption" tone="muted">
@@ -368,11 +356,6 @@ export function RuntimeAdminPanel(props: {
                 {(url) => (
                   <View style={buttons}>
                     <CopyButton
-                      testID={
-                        profileId
-                          ? `runtime-profile-copy-link-${profileId}`
-                          : "runtime-copy-login-link"
-                      }
                       value={url()}
                       label={tr("Copy sign-in link", "复制登录链接")}
                       copiedLabel={tr("Link copied", "已复制链接")}
