@@ -27,12 +27,12 @@ test("an agent's file link opens the named project in the chat workspace", async
     "[Server source](/server/src/login.ts#L2)\n\n[Docs](https://example.org/guide)",
   );
   await app.waitFor("text:Server source");
-  expect(app.shows("id:workspace-panel")).toBe(false);
+  expect(app.shows("id:workspace-panel")).toBe(true);
   await app.press("text:Server source");
   await app.waitFor("id:workspace-file");
   expect(app.texts()).toContain("Server file");
   expect(app.texts()).toContain("/server/src/login.ts");
-  expect(app.shows("id:workspace-panel")).toBe(false);
+  expect(app.shows("id:workspace-panel")).toBe(true);
   await app.press("id:center-tab-main");
   expect(app.openedUrls()).toEqual([]);
   await app.press("text:Docs");

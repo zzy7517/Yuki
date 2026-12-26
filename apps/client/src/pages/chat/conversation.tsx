@@ -76,6 +76,7 @@ import {
 } from "./workspace-links";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
+import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
@@ -89,6 +90,7 @@ import { PhoneConversationInfo, PhoneSession } from "./conversation-info";
 import {
   ConversationPanel,
   panelAttention,
+  panelWaitingCount,
   waitingProposals,
 } from "./conversation-panel";
 import { ConversationTimeline } from "./conversation-timeline";
@@ -255,6 +257,7 @@ export function Conversation(props: {
   onManageProject?: ((projectId: string) => void) | undefined;
 }) {
   const host = useHost();
+  const features = useFeatures();
   const text = useText();
   const c = colors();
   const desktopPanel = useDesktopPanel();
@@ -541,12 +544,32 @@ export function Conversation(props: {
    * the window's keys, one card at most. */
   const firstAsk = () => questions().first;
   const firstProposal = () => waitingProposals(host, props.id)[0];
-  /** A desktop's panel, which draws the waiting cards itself; nowhere else has one. */
+  const hasArtifacts = () =>
+    !globalHome() && !props.captain && host.can("artifacts.list");
+  const panelWaiting = () =>
+    panelWaitingCount(host, props.id, {
+      global: globalHome(),
+      captain: props.captain,
+      pendingEnabled: features.pending(),
+    });
+  const hasPanel = () =>
+    capabilities().panel &&
+    (props.layout === "phone"
+      ? !props.captain
+      : globalHome() ||
+        Boolean(props.captain) ||
+        chatFiles() ||
+        hasArtifacts() ||
+        panelWaiting() > 0);
+  /** A desktop's panel, which draws the waiting cards itself when open and active. */
   const panelColumn = () =>
-    !browsing() && capabilities().panel && props.layout === "desktop";
+    !browsing() && hasPanel() && props.layout === "desktop";
   const panelOpen = () => panelColumn() && desktopPanel.open();
+  /** True only when the docked desktop panel actually renders `panel-waiting` for this chat. */
+  const panelHandlesWaiting = () =>
+    panelOpen() && !(globalHome() && host.can("inbox.review"));
   const collapsedChatArtifactCount = computed(() =>
-    !globalHome() && !panelOpen() && !drawer()
+    hasArtifacts() && !panelOpen() && !drawer()
       ? countScopedArtifacts(host, { conversationId: props.id })
       : 0,
   );
@@ -566,7 +589,7 @@ export function Conversation(props: {
   // then the panel's does.
   const keysTaker = (card: CardRef) =>
     !centerShowingOther() &&
-    !panelOpen() &&
+    !panelHandlesWaiting() &&
     (card.kind === "question"
       ? card.id === firstAsk()?.id
       : !firstAsk() && card.id === firstProposal()?.id);
@@ -987,7 +1010,7 @@ export function Conversation(props: {
       >
         <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
       </If>
-      <If when={capabilities().panel && (!phone() || !props.captain)}>
+      <If when={hasPanel()}>
         <View testID="panel-header-toggle">
           <If
             when={props.layout === "desktop"}
@@ -1273,9 +1296,9 @@ export function Conversation(props: {
               }}
             >
               {/* The strip's room stays while questions wait, so the transcript
-              does not move when the strip comes and goes with scrolling. Not with the
-              panel open: it lists what waits, with the question's options. */}
-              <If when={!phone() && asking().length && !panelOpen()}>
+              does not move when the strip comes and goes with scrolling. Not when the
+              open panel draws `panel-waiting` itself with the question's options. */}
+              <If when={!phone() && asking().length && !panelHandlesWaiting()}>
                 <View
                   style={{
                     height: pendingStripHeight + space[8],
@@ -1639,7 +1662,11 @@ export function Conversation(props: {
             <PaneHandle pane="panel" />
           </View>
         </If>
-        <If when={drawer() && !invite() && props.layout !== "desktop"}>
+        <If
+          when={
+            drawer() && !invite() && props.layout !== "desktop" && hasPanel()
+          }
+        >
           <Modal
             title={phone() ? uiText("conversationInfo") : uiText("panel")}
             width={dialogWidth.sm}

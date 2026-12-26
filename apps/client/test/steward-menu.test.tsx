@@ -181,11 +181,13 @@ test("no chat offers a way to invite: who works in one is the host's to settle",
   // composer's, and the panel keeps conversation-level settings alone. Neither a project's chat
   // nor an agent's own offers one, so nothing here can invite anyone.
   const project = await openChat({});
-  await project.waitFor("text:Nothing is waiting for you");
+  await project.waitFor("text:Website redesign");
   expect(project.shows("label:Invite")).toBe(false);
+  expect(project.shows("label:Context")).toBe(false);
   const home = await openChat({ home: "true" });
-  await home.waitFor("text:Nothing is waiting for you");
+  await home.waitFor("text:Website redesign");
   expect(home.shows("label:Invite")).toBe(false);
+  expect(home.shows("label:Context")).toBe(false);
   // The chat is Ada's alone: another agent of this machine is nobody it can call in.
   expect(home.texts()).toContain("Ada");
   expect(home.texts()).not.toContain("Ben");

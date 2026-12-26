@@ -2054,11 +2054,6 @@ export interface ConversationArgs {
     previousAgentId: string;
     agentId: string;
   };
-  /**
-   * The free chat that is the global Leader's door, or none. Only a live free chat can be it; the chat
-   * itself is not copied or moved.
-   */
-  setGlobalLeader: { conversationId: string | null };
   /** Slash names for a one-seat chat: the agent's commands, plus skills a person can run. A group gets none. */
   commands: { conversationId: string };
   dictation: {
@@ -2273,7 +2268,6 @@ export interface ConversationResults {
   switchTaskAgent: { taskId: string };
   switchProjectAgent: { conversation: ConversationSummary };
   switchGlobalLeader: { globalLeader: GlobalLeaderView };
-  setGlobalLeader: { globalLeader: GlobalLeaderView | null };
   answerAsk: { answered: boolean };
   recall: { conversationId: string; recalled: boolean };
   deliverNow: {

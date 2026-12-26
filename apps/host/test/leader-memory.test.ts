@@ -45,11 +45,14 @@ it.each(["claude", "codex"])(
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
-      const { agent, conversation } = await world.freeChat("Ada", runtimeId);
-      const id = conversation.id;
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: id,
+      const agent = await world.agent("Ada", runtimeId);
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      const id = globalLeader.conversationId;
+      await world.follow(`conversations.${id}`);
       expect(world.ops()).toContain("conversations.setMemory");
       const memory = world.host.product.memory;
       const ask = async (
@@ -639,18 +642,20 @@ it("does not return a delayed personal memory page after the Leader chat changes
     return response.promise;
   });
   try {
-    const { conversation } = await world.freeChat("A");
+    const a = await world.agent("A");
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", {
+      agentId: a.id,
+    });
     const other = await world.freeChat("B");
-    const setLeader = (conversationId: string) =>
-      world.call("conversations", "setGlobalLeader", { conversationId });
-    await setLeader(conversation.id);
     await world.call("conversations", "setMemory", {
       provider: "everos",
       enabled: false,
     });
     const read = () =>
       world.call("conversations", "readMemory", {
-        conversationId: conversation.id,
+        conversationId: globalLeader.conversationId,
       });
     await refused(read(), "memory_unavailable");
     expect(request).not.toHaveBeenCalled();
@@ -660,7 +665,10 @@ it("does not return a delayed personal memory page after the Leader chat changes
     });
     const pending = refused(read(), "memory_scope");
     await started.promise;
-    await setLeader(other.conversation.id);
+    world.host.store.run(
+      "UPDATE setting SET value = ? WHERE key = 'leader.globalChat'",
+      JSON.stringify(other.conversation.id),
+    );
     response.resolve(
       Response.json({
         data: {

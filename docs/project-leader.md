@@ -107,7 +107,7 @@
   主机在一个事务内新建独立的自由聊天并绑定，多个窗口同时打开也只建一条。打开首页不会发送消息或启动模型。
   界面上称为「Leader」。在输入框底部点击智能体名称，可切换至本机或在线 SSH 主机的普通智能体。菜单同时列出机器名称和离线状态。
   切换保留聊天 ID、历史和草稿。新智能体在自己的工作目录开启新运行时会话，下次发送消息时按自由聊天的规则接收历史。原有执行任务继续独立运行。
-  输入框里的切换操作只在聊天空闲时可用。用户仍可在自由聊天的信息面板中更换或取消绑定。取消后保留原聊天，下次进入首页需手动选择。绑定期间不能归档聊天。
+  输入框里的切换操作只在聊天空闲时可用。绑定期间不能归档聊天；不再支持把其他自由聊天指定为全局 Leader 入口（`conversations.setGlobalLeader` 已移除）。
 - Leader、Worker 是职责，不是新的智能体类型。同一个智能体可以同时是全局 Leader、任务的执行者，
   两种身份的上下文互不相通。
 
@@ -249,7 +249,6 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `conversations.send` 的 `mentions`                        | 智能体 **ID** 数组，按 ID 去重                                                                                           | 点名的对象不必是「成员」。给了 `mentions` 就只交给被点名的；无效 ID 整条拒绝，不回退到默认收件人                                                                                                                                                                                                                                           |
 | `conversations.ensureGlobalLeader`                        | `{ agentId?: string }`                                                                                                   | `{ globalLeader: { conversationId, agentId } }`。已有绑定时始终复用，即使请求指定了其他智能体。                                                                                                                                                                                                                                            |
 | `conversations.switchGlobalLeader`                        | `{ conversationId, previousAgentId, agentId }`                                                                           | 保留当前 Leader 聊天，返回 `{ globalLeader: { conversationId, agentId } }`。已有回复时拒绝 `leader_busy`，绑定已变化时拒绝 `leader_changed`。                                                                                                                                                                                              |
-| `conversations.setGlobalLeader`                           | `{ conversationId: string \| null }`                                                                                     | `{ globalLeader: { conversationId, agentId } \| null }`。仅接受未归档且属于普通智能体的自由聊天                                                                                                                                                                                                                                            |
 | `conversations.resetContext`                              | `{ conversationId, scope?: "project" }`                                                                                  | 共享上下文的项目聊天必须带 `scope: "project"`，否则拒绝 `shared_context_confirm` 并在 `params.conversations` 里列出会受影响的聊天 id（逗号分隔）                                                                                                                                                                                           |
 | `collaboration.list`                                      | `{ projectId?, conversationId?, taskId? }`                                                                               | `{ requests: AgentRequestView[] }`，新的在前，最多 200 条；按项目、聊天或任务筛，它发出或收到的都算                                                                                                                                                                                                                                        |
 | `collaboration.cancel`                                    | `{ requestId }`                                                                                                          | `{ request }`。人从项目页收回一条还没结束的请求（`queued` 或 `working`）：正在回答的那一轮被停掉，发起方被告知「已收回」。已经结束的拒绝 `request_finished`                                                                                                                                                                                |
@@ -279,7 +278,6 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `leader_is_project_wide`   | 老客户端对项目聊天 `setSteward`                                                                                                 | —                                                                                                 | 聊天各自有自己的智能体，换人走 `switchProjectAgent`                      |
 | `global_leader_required`   | 首页无法自动选择智能体、唯一/默认的那位不能当 Leader，或清空项目运行配置时没有全局 Leader                                       | `agentId`：被跳过的那位                                                                           | 选择或创建全局 Leader；首页说明原因                                      |
 | `global_leader_chat`       | 归档 Leader 会话、用 `setSteward` 替换或删除其智能体                                                                            | `conversationId`                                                                                  | 「请先在设置里更换 Leader」                                              |
-| `not_a_free_chat`          | `setGlobalLeader` 指向的不是「有一位智能体的自由聊天」                                                                          | `conversationId`                                                                                  | 「请选一条自由聊天」                                                     |
 | `agent_in_use`             | 删除的智能体仍存在活跃阻塞（系统内置角色、仍在设置或外部渠道中被选用、或正在处理聊天/任务/协作请求/待答提问）；历史引用不再阻塞 | `reason`（`busy` / `settings` / `channel` / `system`）、`agentId`，及可选 `settings` / `channels` | 按具体 `reason` 提示停止工作、在设置或渠道中更换，或说明系统角色不可删除 |
 | `agent_is_leader`          | 删除的智能体还是某些项目的运行配置                                                                                              | `projects`（逗号分隔）                                                                            | 「先给这些项目改配置」                                                   |
 | `shared_context`           | 对共享上下文的项目聊天做编辑重跑（`rewind`）                                                                                    | —                                                                                                 | 不给入口；提示「发一条新消息说明要改什么」                               |
@@ -597,7 +595,6 @@ A → B → A：A 的实例一直留着，回到 A 时续的还是原来那个�
   [`LeaderSelect`](../apps/client/src/components/leader-select.tsx)、[`RuntimePicker`](../apps/client/src/pages/settings/agents/runtime.tsx)（`purpose` 是 `leader`，或者输入框里换的正是全局 Leader 的配置），
   以及它们打开的运行配置表单（[`createAgentForm`](../apps/client/src/pages/settings/agents/form.ts) 的 `leader`：运行方式菜单里说一句，字段下面写全，没换成能当的就不能应用）。
   为 Leader 新建智能体的入口（首页的「选择 Leader」）打开的也是这份表单（[`Workspace`](../apps/client/src/app/workspace.tsx) 的 `createLeaderAgent`）：新建的智能体一建出来就当全局 Leader，所以不能让它建在不能当 Leader 的运行方式上。为别的用途新建智能体照旧。
-  把一条自由聊天设为 Leader 会话的按钮（[`SetLeaderButton`](../apps/client/src/pages/chat/global-leader-home.tsx)），在聊天的这位不能当时不可按，下面写明原因。
   指定 Worker、给普通聊天换人的选择不变；`canLead` 缺席的旧主机什么都不拿掉。
 - **项目还没有配置或目录**：历史话题所在项目还没有运行配置时，不点名的消息发不出去（主机拒绝 `leader_required`：「这个项目还没有配置智能体」），用 `@` 指定收件人即可；项目没有工作目录时聊天页上方显示目录横幅（内联在 `conversation.tsx`，testID `project-notice-folder`），可以写草稿，关联目录后才能发送。
 - **输入框**（`pages/chat/composer.tsx`、`composer-recipients.tsx`、`addressing.ts`）：历史话题的默认收件人是运行配置（`mentions: []`），新单聊的默认收件人就是创建时选的那位；
@@ -609,7 +606,7 @@ A → B → A：A 的实例一直留着，回到 A 时续的还是原来那个�
   手输的名字按最长完整匹配解析。管理已有目标的 `/goal` 命令只使用唯一目标的会话。没有对应会话时，输入框保留命令并提示重新选择。
   草稿和附件在失败时都保留。
 - **群聊座位**（`pages/chat/members.tsx` 的 `LeaderSeat`、`StewardMenu`）：历史话题（群聊）在没有人可选时显示占位座位，文案用「项目智能体」。换人统一走 `conversations.switchProjectAgent`，不再改运行配置；门聊天的换法（`agentPicker === "leader"`）只在全局 Leader 的门聊天出现。
-- **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。其他自由聊天仍可设为入口。当前入口不提供取消操作，更换配置保留聊天历史。
+- **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。不再提供从其他自由聊天设为全局 Leader 或取消绑定的入口，更换配置通过首页或设置页的 `switchGlobalLeader` 原地切换并保留聊天历史。
   首次打开时，本机默认或唯一的那位不能当 Leader，主机就不替人选：首页在选择器上方用单独一行说明原因（不放进菜单），选一位或新建一位都由人来，只问主机一次。
 - 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者不改归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另一个页签打开[文件](workspace/README.md)。待答问题与审批留在页签下方。
   指向具体聊天、项目或任务的链接优先。若用户在创建期间打开了其他页面，创建完成后保持当前页面。
@@ -738,7 +735,7 @@ A → B → A：A 的实例一直留着，回到 A 时续的还是原来那个�
 
 - 判定本身，以及运行方式那一行怎么说：`packages/runtimes/test/leader.test.ts`、`packages/runtimes/test/offer.test.ts`。
 - 智能体和运行方式两处的 `canLead`；同一个智能体做 Worker 照常回答，当 Leader 时在模型看到提示词之前被拒，回复里是运行方式自己的原因：`apps/host/test/leader-capability.test.ts`。
-- 选择器、运行配置表单、新建项目的字段、首页和项目的提示、设置页的说明，含 1024 和 390 两种宽度，以及「设为 Leader 会话」的按钮：`apps/client/test/leader-unsupported.test.tsx`。把 `canLead` 当作永远是 true、`unsupportedLeader` 当作永远没有（改动之前的行为），十条里九条变红；把表单的 `canLeadHere` 也这样改，剩下那一条变红；只去掉按钮的判断，只有它那一条变红。
+- 选择器、运行配置表单、新建项目的字段、首页和项目的提示、设置页的说明，含 1024 和 390 两种宽度：`apps/client/test/leader-unsupported.test.tsx`。
 - 为 Leader 新建智能体的三个入口（首页、项目的聊天、项目的设置）打开的是 Leader 的表单，别的入口照旧：`apps/client/test/leader-unsupported-creator.test.tsx`，在整个工作区上。把 `createLeaderAgent` 交给表单的 `leader` 去掉，三条变红，对照的那条照常绿。
 - 首次设置不替人挑不能当 Leader 的那一位：只有 Vibe、默认是 Vibe 而别人能当、默认的那位能当、清空过的入口、显式存下的 Vibe Leader 和重启之后，都在 `apps/host/test/leader-capability.test.ts`。去掉主机的这道判断，前一条变红；把它扩大成谁都拦，后一条和原有的四条变红；不带上被跳过的那一位，前一条变红。
 - 首页的说明，以及只问一次、不空白、不替人选，含 390 宽：`apps/client/test/leader-first-setup.test.tsx`。页面不显示原因，三条都变红；读不出主机说的那一位，这三条和 `leader.test.tsx` 里的一条变红。

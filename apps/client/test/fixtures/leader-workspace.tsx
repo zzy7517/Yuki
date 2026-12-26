@@ -739,7 +739,6 @@ const ops = [
   "conversations.update",
   "conversations.resetContext",
   "conversations.commands",
-  "conversations.setGlobalLeader",
   ...(legacy ? [] : ["conversations.openProjectChat"]),
   ...(address.includes("switchable")
     ? ["conversations.switchProjectAgent"]
@@ -972,7 +971,7 @@ function Fixture(props: { skin: PaletteId }) {
     conversationId: string;
     agentId: string;
   } | null>(
-    address.includes("global-home-bound")
+    address.includes("global-home-bound") || address.includes("leader-bound")
       ? { conversationId: "free-ada", agentId: "ada" }
       : null,
   );
@@ -1619,15 +1618,6 @@ function Fixture(props: { skin: PaletteId }) {
       globalLeader.set({ conversationId: id, agentId });
       sync();
       return { globalLeader: globalLeader() } as T;
-    }
-    if (target === "conversations" && action === "setGlobalLeader") {
-      const door =
-        args.conversationId == null
-          ? null
-          : { conversationId: String(args.conversationId), agentId: "ada" };
-      globalLeader.set(door);
-      sync();
-      return { globalLeader: door } as T;
     }
     if (target === "conversations" && action === "resetContext") {
       // Without the scope agreed to, the host names what the clear would reach.

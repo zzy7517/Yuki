@@ -7,7 +7,6 @@ import { mount, signal, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
 import { Button, Screen } from "../../src/components";
 import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";
-import { ConversationMembers } from "../../src/pages/chat/member-list";
 import { useSessionDetails } from "../../src/pages/chat/session-details";
 import { ComposerStatusBar } from "../../src/pages/chat/prompt-composer";
 import { createHost, Host } from "../../src/services/host";
@@ -204,23 +203,7 @@ function Fixture() {
             <Button label="Use Cy" onPress={() => activeAgent.set("cy")} />
           </View>
           <StatusBar />
-          <If
-            when={layout() === "phone"}
-            else={
-              <View style={{ width: 400, flex: 1 }}>
-                <ConversationMembers
-                  members={members}
-                  group
-                  info={info}
-                  leaderId={activeAgent()}
-                  expandedSession=""
-                  onToggleSteps={noop}
-                  onInvite={noop}
-                  onRemove={noop}
-                />
-              </View>
-            }
-          >
+          <If when={layout() === "phone"}>
             <PhoneConversationInfo
               id={info.id}
               name={info.name}

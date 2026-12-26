@@ -66,10 +66,14 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           REPLY: "<observations>\\n* Use Chinese\\n</observations>",
         }),
       );
-      const { conversation } = await world.freeChat();
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: conversation.id,
+      const local = await world.agent("Ada");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: local.id,
       });
+      const conversationId = globalLeader.conversationId;
+      await world.follow(`conversations.${conversationId}`);
       await world.call("conversations", "setMemory", {
         enabled: true,
         provider: "mastra",
@@ -78,12 +82,12 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
       const message = await world.send({
-        conversationId: conversation.id,
+        conversationId,
         text: "Use Chinese for reports",
       });
       const [reply] = message.replies;
       assert.isDefined(reply);
-      await world.settled(conversation.id, reply.id, "done");
+      await world.settled(conversationId, reply.id, "done");
       const memory = world.host.product.memory;
       await memory.flush();
       expect(memory.view()).toMatchObject({ pending: 1, status: "offline" });
@@ -294,13 +298,18 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await lab.standing(host.id, "disconnected");
       await refused(ensure(far.id), "machine_offline");
       const local = await world.agent("Here");
-      expect((await ensure()).globalLeader.agentId).toBe(local.id);
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: null,
-      });
+      const ensured = await ensure();
+      expect(ensured.globalLeader.agentId).toBe(local.id);
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
-      expect((await ensure(far.id)).globalLeader.agentId).toBe(far.id);
+      const switched = await world.call<
+        ConversationResults["switchGlobalLeader"]
+      >("conversations", "switchGlobalLeader", {
+        conversationId: ensured.globalLeader.conversationId,
+        previousAgentId: local.id,
+        agentId: far.id,
+      });
+      expect(switched.globalLeader.agentId).toBe(far.id);
     } finally {
       await close();
     }

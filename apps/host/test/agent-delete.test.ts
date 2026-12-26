@@ -1,5 +1,6 @@
 import type {
   AgentResults,
+  ConversationResults,
   DeletedAgentView,
   ProjectResults,
 } from "@yuki/client-contracts";
@@ -292,15 +293,20 @@ describe("deleting agents with historical references", () => {
     );
 
     // 1. Global Leader door blocks with global_leader_chat.
-    await world.call("conversations", "ensureGlobalLeader", {
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", {
       agentId: ada.id,
     });
     await refusalOf(
       world.call("agents", "delete", { agentId: ada.id }),
       "global_leader_chat",
     );
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: null,
+    const replacement = await world.agent("LeaderBackup", "claude");
+    await world.call("conversations", "switchGlobalLeader", {
+      conversationId: globalLeader.conversationId,
+      previousAgentId: ada.id,
+      agentId: replacement.id,
     });
 
     // 2. Active scheduled run blocks with agent_in_use (reason=busy).

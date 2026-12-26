@@ -116,6 +116,7 @@ test("the sidebar keeps the group's members without a second set of member contr
   expect(app.shows("label:Inspect")).toBe(false);
   expect(app.shows("label:Actions for Ada")).toBe(false);
   expect(app.shows("label:Remove member")).toBe(false);
-  // What the panel does hold: the conversation-level note, and nothing it has to ask.
-  expect(app.texts()).toContain("Nothing is waiting for you");
+  // Ordinary chat without files, artifacts, or waiting items hides the empty right panel.
+  expect(app.shows("label:Context")).toBe(false);
+  expect(app.shows("id:panel-header-toggle")).toBe(false);
 });

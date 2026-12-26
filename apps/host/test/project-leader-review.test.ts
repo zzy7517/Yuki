@@ -786,14 +786,17 @@ describe("what the entry points refuse", () => {
     await world?.stop();
   });
 
-  it("protects the global Leader chat from archival until explicitly unbound", async () => {
+  it("protects the global Leader chat from archival while bound", async () => {
     world = await World.start({
       runtimes: registryOf(brain().runtime),
     });
-    const { conversation } = await world.freeChat("Ada");
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: conversation.id,
+    const ada = await world.agent("Ada");
+    const { globalLeader } = await world.call<{
+      globalLeader: { conversationId: string; agentId: string };
+    }>("conversations", "ensureGlobalLeader", {
+      agentId: ada.id,
     });
+    const conversationId = globalLeader.conversationId;
     const door = () =>
       JSON.parse(
         world.host.store.value<string | null>(
@@ -803,23 +806,24 @@ describe("what the entry points refuse", () => {
     // An update refused leaves the door where it was.
     await expect(
       world.call("conversations", "update", {
-        conversationId: conversation.id,
+        conversationId,
         name: "   ",
       }),
     ).rejects.toMatchObject({ problem: { code: "name_required" } });
-    expect(door()).toContain(conversation.id);
+    expect(door()).toContain(conversationId);
     await expect(
       world.call("conversations", "update", {
-        conversationId: conversation.id,
+        conversationId,
         archived: true,
       }),
     ).rejects.toMatchObject({ problem: { code: "global_leader_chat" } });
-    expect(door()).toBe(conversation.id);
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: null,
-    });
+    expect(door()).toBe(conversationId);
+    // If storage is explicitly cleared, archival succeeds.
+    world.host.store.run(
+      "UPDATE setting SET value = 'null' WHERE key = 'leader.globalChat'",
+    );
     await world.call("conversations", "update", {
-      conversationId: conversation.id,
+      conversationId,
       archived: true,
     });
     expect(door()).toBeNull();

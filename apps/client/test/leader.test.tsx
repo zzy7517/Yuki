@@ -690,10 +690,6 @@ test("each is said in the person's words, with the names the lists have", () => 
   expect(leaderRefusalText(refused("global_leader_chat"), names)).toBe(
     "Change the Leader in Settings first.",
   );
-  // Asked of a chat before its facts arrived, or of a project's chat: not the host's sentence.
-  expect(leaderRefusalText(refused("not_a_free_chat"), names)).toBe(
-    "Choose a free chat with one agent for the Leader.",
-  );
   expect(
     leaderRefusalText(
       refused("agent_is_leader", { projects: "site,nowhere" }),
@@ -787,5 +783,4 @@ test("the Leader is the Leader in both languages, and every new line is said in 
   }
   // The word itself is kept, not translated into one of them.
   expect(leaderMessages.leader).toEqual(["Leader", "Leader"]);
-  expect(leaderMessages.globalLeaderSet[1]).toBe("设为 Leader 会话");
 });

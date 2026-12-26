@@ -34,8 +34,10 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
+    ops: ["artifacts.list"],
     targets: {
       ...state.targets,
+      artifacts: list([]),
       agents: list([]),
       projects: list([]),
       conversations: list([group]),

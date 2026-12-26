@@ -76,8 +76,8 @@ async function assertTree(
     ),
   ).toBe(true);
   if (panelOpen) {
-    expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
-    expect(app.shows("text:Nothing is waiting for you")).toBe(true);
+    expect(app.shows("label:Hide panel")).toBe(false);
+    expect(app.shows("label:Context")).toBe(false);
   }
 }
 

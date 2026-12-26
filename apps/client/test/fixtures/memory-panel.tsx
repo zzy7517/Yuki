@@ -11,6 +11,7 @@ import {
   ConversationPanel,
   type PanelTab,
 } from "../../src/pages/chat/conversation-panel";
+import { MemoryPanel, memoryScope } from "../../src/pages/chat/memory-panel";
 import { createHost, Host } from "../../src/services/host";
 
 function Fixture(props: { mode: string }) {
@@ -371,24 +372,48 @@ function Fixture(props: { mode: string }) {
         <If
           when={mode === "phone"}
           else={
-            <ConversationPanel
-              id={id()}
-              layout="desktop"
-              drawer={false}
-              tab={tab}
-              model={model}
-              info={info()}
-              members={[]}
-              group={false}
-              memberSteps=""
-              onToggleSteps={noop}
-              onInvite={noop}
-              onRemove={noop}
-              onTask={noop}
-              onRelatedTask={noop}
-              onCloseTask={noop}
-              onCloseDrawer={noop}
-            />
+            <If
+              when={mode === "dual"}
+              else={
+                <If
+                  when={memoryScope(host, id(), info())}
+                  else={<Label>No memory offered</Label>}
+                >
+                  {(scope) => (
+                    <MemoryPanel
+                      id={id()}
+                      scope={scope()}
+                      source={
+                        info().type === "project" && info().isMain !== true
+                          ? "log_index"
+                          : undefined
+                      }
+                      phone={false}
+                    />
+                  )}
+                </If>
+              }
+            >
+              <ConversationPanel
+                id={id()}
+                layout="desktop"
+                drawer={false}
+                global
+                tab={tab}
+                model={model}
+                info={info()}
+                members={[]}
+                group={false}
+                memberSteps=""
+                onToggleSteps={noop}
+                onInvite={noop}
+                onRemove={noop}
+                onTask={noop}
+                onRelatedTask={noop}
+                onCloseTask={noop}
+                onCloseDrawer={noop}
+              />
+            </If>
           }
         >
           <PhoneConversationInfo

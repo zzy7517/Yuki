@@ -15,7 +15,6 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { canSetLeader, SetLeaderButton } from "./global-leader-home";
 import { MemoryPanel, memoryScope } from "./memory-panel";
 
 const rowHeight = 52;
@@ -44,8 +43,6 @@ export function PhoneConversationInfo(props: {
   const host = useHost();
   const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
-  const free = () => props.info?.type === "free";
-  const showGlobalLeader = () => free() && canSetLeader(host, props.info);
   return (
     <View style={grow}>
       <View
@@ -92,14 +89,11 @@ export function PhoneConversationInfo(props: {
             />
           )}
         </If>
-        <If when={showGlobalLeader()}>
-          <SetLeaderButton info={props.info} phone />
-        </If>
         <PhoneSession
           members={props.members}
           leaderId={props.info?.directAgentId ?? props.leaderId}
           onInspect={props.onInspect}
-          showEmpty={!showGlobalLeader() && !memory()}
+          showEmpty={!memory()}
         />
       </SmoothScroll>
     </View>

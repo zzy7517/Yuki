@@ -1,7 +1,6 @@
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { mount, View } from "nsh";
 import { Compact } from "../../src/components";
-import { ConversationMembers } from "../../src/pages/chat/member-list";
 import { ContextTasks } from "../../src/pages/chat/panel-tasks";
 import { createHost, Host } from "../../src/services/host";
 
@@ -45,16 +44,6 @@ function Fixture() {
           </View>
           <View testID="context-tasks-no-open">
             <ContextTasks tasks={[doneTask]} onTask={noop} onViewAll={noop} />
-          </View>
-          <View testID="context-members-empty">
-            <ConversationMembers
-              members={[]}
-              group={false}
-              expandedSession=""
-              onToggleSteps={noop}
-              onInvite={noop}
-              onRemove={noop}
-            />
           </View>
         </View>
       </Compact>

@@ -845,12 +845,8 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       canFork: true,
     });
 
-    // Security gates on task-workspace free chat & its fork: refuse global Leader, channels, directory edit.
+    // Security gates on task-workspace free chat & its fork: refuse channels and directory edit.
     for (const id of [twId, twFork.conversationId]) {
-      await refused(
-        world.call("conversations", "setGlobalLeader", { conversationId: id }),
-        "not_a_free_chat",
-      );
       await refused(
         world.call<ChannelResults["add"]>("channels", "add", {
           platform: "telegram",

@@ -5,8 +5,7 @@ import { expect, open, test } from "nsh/test";
 // host of fixtures/leader-unsupported.tsx. Where the global Leader is chosen such an agent or
 // runtime is left out, saying why; one already chosen is said not to work, where it was chosen
 // and in the chat it would answer, and another is chosen from there. Nothing is switched for
-// the person, and a Worker's choice is as it was. A free chat is not offered as the Leader's
-// chat while its own agent cannot be a Leader. A project's runtime is not a Leader: everyone is
+// the person, and a Worker's choice is as it was. A project's runtime is not a Leader: everyone is
 // offered for it.
 
 const fixture = "./fixtures/leader-unsupported.tsx";
@@ -143,34 +142,5 @@ test("the home's Leader that cannot be one is said above its chat, and is change
   await app.waitUntil(() =>
     app.texts().every((text) => !text.includes("cannot be a Leader")),
   );
-  await app.dispose();
-});
-
-test("a free chat is not offered as the Leader's chat while its agent cannot be a Leader, and is while it can", async () => {
-  const app = await page("door");
-  const button = "label:Use this chat for Leader";
-  await app.waitFor(`${button} >> nth=1`);
-  // The chat with Vibe Worker: said under the button, which cannot be pressed.
-  expect(app.enabled(`${button} >> nth=0`)).toBe(false);
-  expect(app.texts().join("\n")).toContain(
-    "Vibe Worker cannot be a Leader: its tools cannot be limited",
-  );
-  // Nothing is asked of the host for it.
-  expect(
-    calls(app).some((call) => call.startsWith("call:conversations.")),
-  ).toBe(false);
-  // The chat with Ada is offered as it was, and the host is asked of it alone.
-  expect(app.enabled(`${button} >> nth=1`)).toBe(true);
-  await app.press(`${button} >> nth=1`);
-  await app.waitUntil(() =>
-    calls(app).includes(
-      'call:conversations.setGlobalLeader {"conversationId":"free-ada"}',
-    ),
-  );
-  expect(
-    calls(app).filter((call) =>
-      call.startsWith("call:conversations.setGlobalLeader"),
-    ),
-  ).toHaveLength(1);
   await app.dispose();
 });

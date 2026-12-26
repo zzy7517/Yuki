@@ -30,7 +30,7 @@ test("desktop with right sidebar closed shows agent switcher, speed, current-age
 
   // Toggle right sidebar open: no duplicate member usage card, composer stays aligned without overlap.
   await app.press("label:展开面板");
-  await app.waitFor("id:group-status");
+  await app.waitFor("id:artifact-list-panel");
   expect(app.shows("id:composer-status-bar")).toBe(true);
   expect(app.shows("id:participant-ada")).toBe(false);
   expect(app.texts()).not.toContain("聊天累计");
