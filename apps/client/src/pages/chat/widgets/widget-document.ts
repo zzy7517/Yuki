@@ -183,7 +183,26 @@ const widgetPage = `<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="${[...policy, "img-src data: blob:", "font-src data:"].join("; ")}">
 <style>${style}</style><div id="root" inert></div><script>${widgetRuntime}</script>`;
 
-export function widgetDocument(token: string) {
+export interface WidgetInitialPayload {
+  theme: {
+    mode: string;
+    colors: Record<string, string>;
+  };
+  content?: {
+    html: string;
+    final: boolean;
+  };
+}
+
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+export function widgetDocument(token: string, initial?: WidgetInitialPayload) {
   return `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -193,7 +212,8 @@ export function widgetDocument(token: string) {
 <iframe title="Interactive widget" sandbox="allow-scripts" referrerpolicy="no-referrer"
   allow="camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'"></iframe>
 <script>(() => {
-  const token = ${JSON.stringify(token)};
+  const token = ${safeInlineJson(token)};
+  const initial = ${initial ? safeInlineJson(initial) : "null"};
   const frame = document.querySelector("iframe");
   let port;
   addEventListener("message", (event) => {
@@ -203,6 +223,10 @@ export function widgetDocument(token: string) {
       port = channel.port1;
       port.onmessage = ({ data }) => window.nsh.postMessage(JSON.stringify({ ...data, token }));
       frame.contentWindow.postMessage("yuki-widget:connect", "*", [channel.port2]);
+      if (initial) {
+        if (initial.theme) port.postMessage({ kind: "theme", ...initial.theme });
+        if (initial.content) port.postMessage({ kind: "content", ...initial.content });
+      }
       return;
     }
     if (!port || typeof event.data !== "string") return;
@@ -210,6 +234,6 @@ export function widgetDocument(token: string) {
     try { envelope = JSON.parse(event.data); } catch { return; }
     if (envelope?.token === token) port.postMessage(envelope.message);
   });
-  frame.srcdoc = ${JSON.stringify(widgetPage).replaceAll("<", "\\u003c")};
+  frame.srcdoc = ${safeInlineJson(widgetPage)};
 })()</script>`;
 }

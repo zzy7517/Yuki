@@ -1,9 +1,15 @@
 import type {
   GenerativeUiDiffRefResult,
   WorkspaceDiffHunk,
+  WorkspaceDiffView,
 } from "@yuki/client-contracts";
 import { Refusal } from "../../wire";
-import type { HostPlugin, HostPluginContext } from "../types";
+import type {
+  HostPlugin,
+  HostPluginContext,
+  PluginWorkspaceService,
+  PluginWorkspaceSnapshot,
+} from "../types";
 import { GENERATIVE_UI_MANIFEST, GENERATIVE_UI_PLUGIN_ID } from "./manifest";
 import {
   buildGenerativeUiTools,
@@ -24,6 +30,59 @@ export {
 
 export const MAX_DIFF_REF_HUNKS = 8;
 export const MAX_DIFF_REF_LINES = 240;
+
+const DIFF_REF_CACHE_TTL_MS = 2_000;
+const SNAPSHOT_CACHE_MAX = 16;
+const FILE_DIFF_CACHE_MAX = 64;
+
+interface TimedCacheEntry<T> {
+  promise: Promise<T>;
+  expiresAt: number;
+}
+
+function getOrLoadCached<T>(
+  cache: Map<string, TimedCacheEntry<T>>,
+  key: string,
+  maxEntries: number,
+  ttlMs: number,
+  now: () => number,
+  load: () => Promise<T>,
+): Promise<T> {
+  const existing = cache.get(key);
+  if (existing !== undefined && now() < existing.expiresAt) {
+    // Refresh recency for bounded LRU eviction.
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing.promise;
+  }
+  let entry: TimedCacheEntry<T>;
+  const promise = load().then(
+    (value) => {
+      if (cache.get(key) === entry) {
+        entry.expiresAt = now() + ttlMs;
+      }
+      return value;
+    },
+    (error) => {
+      if (cache.get(key) === entry) {
+        cache.delete(key);
+      }
+      throw error;
+    },
+  );
+  entry = {
+    promise,
+    expiresAt: Number.POSITIVE_INFINITY,
+  };
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  return promise;
+}
 
 function hasControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -126,8 +185,23 @@ function selectAndCapHunks(
  */
 export class GenerativeUiPlugin implements HostPlugin {
   readonly manifest = GENERATIVE_UI_MANIFEST;
+  readonly #cacheTtlMs: number;
+  readonly #now: () => number;
+  readonly #snapshotCache = new Map<
+    string,
+    TimedCacheEntry<PluginWorkspaceSnapshot>
+  >();
+  readonly #fileDiffCache = new Map<
+    string,
+    TimedCacheEntry<WorkspaceDiffView>
+  >();
   #active = false;
   #ctx: HostPluginContext | undefined;
+
+  constructor(options?: { cacheTtlMs?: number; now?: () => number }) {
+    this.#cacheTtlMs = options?.cacheTtlMs ?? DIFF_REF_CACHE_TTL_MS;
+    this.#now = options?.now ?? Date.now;
+  }
 
   get id(): string {
     return GENERATIVE_UI_PLUGIN_ID;
@@ -135,6 +209,49 @@ export class GenerativeUiPlugin implements HostPlugin {
 
   get active(): boolean {
     return this.#active;
+  }
+
+  #readSnapshot(
+    workspace: PluginWorkspaceService,
+    taskId: string,
+    directoryId?: string,
+  ): Promise<PluginWorkspaceSnapshot> {
+    const key = `${taskId}\0${directoryId ?? ""}`;
+    return getOrLoadCached(
+      this.#snapshotCache,
+      key,
+      SNAPSHOT_CACHE_MAX,
+      this.#cacheTtlMs,
+      this.#now,
+      () =>
+        workspace.readSnapshot({
+          taskId,
+          ...(directoryId === undefined ? {} : { directoryId }),
+        }),
+    );
+  }
+
+  #readFileDiff(
+    snapshot: PluginWorkspaceSnapshot,
+    file: string,
+    from: string | null,
+  ): Promise<WorkspaceDiffView> {
+    const key = [
+      snapshot.taskId,
+      snapshot.directoryId,
+      snapshot.headSha,
+      snapshot.committedSnapshot ?? "",
+      file,
+      from ?? "",
+    ].join("\0");
+    return getOrLoadCached(
+      this.#fileDiffCache,
+      key,
+      FILE_DIFF_CACHE_MAX,
+      this.#cacheTtlMs,
+      this.#now,
+      () => snapshot.readDiff(file, from),
+    );
   }
 
   activate(ctx: HostPluginContext): void {
@@ -195,12 +312,17 @@ export class GenerativeUiPlugin implements HostPlugin {
           );
         }
 
-        const snapshot = await workspace.readSnapshot({
+        const snapshot = await this.#readSnapshot(
+          workspace,
           taskId,
-          ...(directoryId === undefined ? {} : { directoryId }),
-        });
+          directoryId,
+        );
         const match = snapshot.changes.find((c) => c.path === file);
-        const diff = await snapshot.readDiff(file, match?.from ?? null);
+        const diff = await this.#readFileDiff(
+          snapshot,
+          file,
+          match?.from ?? null,
+        );
         const { hunks, clipped } = selectAndCapHunks(diff.hunks, {
           ...(hunkIndex === undefined ? {} : { hunkIndex }),
           ...(fromLine === undefined ? {} : { fromLine }),
@@ -226,5 +348,7 @@ export class GenerativeUiPlugin implements HostPlugin {
   deactivate(): void {
     this.#active = false;
     this.#ctx = undefined;
+    this.#snapshotCache.clear();
+    this.#fileDiffCache.clear();
   }
 }

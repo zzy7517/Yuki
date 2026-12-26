@@ -1,6 +1,15 @@
 import { isShowWidgetTool, type RunBlock } from "@yuki/client-contracts";
 import type { WebViewRef } from "nsh";
-import { cleanup, colorScheme, effect, signal, View, WebView } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+  WebView,
+} from "nsh";
 import {
   Button,
   colors,
@@ -10,6 +19,7 @@ import {
   monoFontFamily,
   Revealed,
   row,
+  Screen as useScreen,
   SkeletonBar,
 } from "../../../components";
 import { space, control, icon } from "../../../components/tokens";
@@ -18,12 +28,71 @@ import { showToast } from "../../../components/toast";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import type { OpenArtifactInput } from "../../../services/artifacts";
-import { widgetDocument } from "./widget-document";
+import { TimelineRowVisibility } from "../timeline-visibility";
+import { widgetDocument, type WidgetInitialPayload } from "./widget-document";
 
 const MAX_CODE = 60_000;
 const MAX_HEIGHT = 1_200;
 const STREAM_INTERVAL = 120;
 const widgetMinHeight = 160;
+const MAX_ACTIVE_WIDGET_WEBVIEWS_DESKTOP = 4;
+const MAX_ACTIVE_WIDGET_WEBVIEWS_PHONE = 2;
+const MAX_REMEMBERED_HEIGHTS = 256;
+
+/** Bounded LRU tracking live timeline widget WebViews so offscreen widgets do not pile up OS processes. */
+const widgetLruOrder: string[] = [];
+const widgetLruVersion = signal(0);
+
+function touchWidgetLru(instanceId: string, cap: number) {
+  const index = widgetLruOrder.indexOf(instanceId);
+  if (index >= 0) widgetLruOrder.splice(index, 1);
+  widgetLruOrder.push(instanceId);
+  while (widgetLruOrder.length > cap) {
+    widgetLruOrder.shift();
+  }
+  widgetLruVersion.update((n) => n + 1);
+}
+
+function releaseWidgetLru(instanceId: string) {
+  const index = widgetLruOrder.indexOf(instanceId);
+  if (index >= 0) {
+    widgetLruOrder.splice(index, 1);
+    widgetLruVersion.update((n) => n + 1);
+  }
+}
+
+function isInWidgetLru(instanceId: string): boolean {
+  widgetLruVersion();
+  return widgetLruOrder.includes(instanceId);
+}
+
+/** Bounded LRU remembering measured final heights across conversation reopenings to avoid layout jumps. */
+const rememberedHeights = new Map<string, number>();
+
+function readRememberedHeight(key: string): number | undefined {
+  const cached = rememberedHeights.get(key);
+  if (cached === undefined) return undefined;
+  rememberedHeights.delete(key);
+  rememberedHeights.set(key, cached);
+  return cached;
+}
+
+function rememberWidgetHeight(key: string, value: number): void {
+  if (value <= 0) return;
+  rememberedHeights.delete(key);
+  rememberedHeights.set(key, value);
+  while (rememberedHeights.size > MAX_REMEMBERED_HEIGHTS) {
+    const oldest = rememberedHeights.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedHeights.delete(oldest);
+  }
+}
+
+function newBridgeToken(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
 
 export function widgetFrom(block: RunBlock) {
   if (
@@ -69,6 +138,17 @@ export function Widget(props: {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
+  const screen = useScreen();
+  const visibility = TimelineRowVisibility();
+  const instanceId = `widget:${props.value.id}:${crypto.randomUUID()}`;
+  const heightKey = () =>
+    `${props.value.id}\0${String(props.value.code.length)}`;
+  const placeholderHeight = () =>
+    Math.max(widgetMinHeight, readRememberedHeight(heightKey()) ?? 0);
+  const nearViewport = computed(() => {
+    if (props.value.streaming || !props.messageId) return true;
+    return visibility.isNearViewport(props.messageId);
+  });
   const savingArtifact = signal(false);
   const savedArtifact = signal<
     { artifactId: string; title: string; version: number } | undefined
@@ -126,10 +206,8 @@ export function Widget(props: {
       savingArtifact.set(false);
     }
   }
-  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  const html = widgetDocument(token);
+  let token = newBridgeToken();
+  let mountHtml = widgetDocument(token);
   const ready = signal(false);
   const height = signal(0);
   const problem = signal(false);
@@ -141,25 +219,117 @@ export function Widget(props: {
   let themeSent: string | undefined;
   let disposed = false;
 
+  function currentThemeSnapshot(): {
+    payload: WidgetInitialPayload["theme"];
+    key: string;
+  } {
+    const theme = c();
+    const mode = colorScheme();
+    // The frame receives family names, not the app's font files. It uses locally installed
+    // faces and the same system fallbacks as the app.
+    const sans = fontFamily(fonts().interface);
+    const mono = monoFontFamily(fonts());
+    return {
+      key: JSON.stringify([theme, sans, mono, mode]),
+      payload: {
+        mode,
+        colors: {
+          "--color-text-primary": theme.ink,
+          "--color-text-secondary": theme.muted,
+          "--color-background-primary": theme.canvas,
+          "--color-background-secondary": theme.selected,
+          "--color-border-primary": theme.strong,
+          "--color-border-tertiary": theme.border,
+          "--color-text-info": theme.blue,
+          "--color-text-success": theme.green,
+          "--color-text-warning": theme.warning,
+          "--color-text-danger": theme.red,
+          "--font-sans": sans,
+          "--font-mono": mono,
+        },
+      },
+    };
+  }
+
+  function prepareMountDocument() {
+    token = newBridgeToken();
+    const { payload: themePayload, key: themeKey } = untracked(() =>
+      currentThemeSnapshot(),
+    );
+    const value = untracked(() => props.value);
+    const inlineContent =
+      !value.streaming && value.code
+        ? { html: value.code, final: true }
+        : undefined;
+    mountHtml = widgetDocument(token, {
+      theme: themePayload,
+      ...(inlineContent ? { content: inlineContent } : {}),
+    });
+    themeSent = themeKey;
+    sent = inlineContent ? { code: value.code, final: true } : undefined;
+  }
+
   function armTimeout() {
     clearTimeout(startup);
     startup = setTimeout(() => {
-      if (!ready()) problem.set(true);
+      if (!ready() && mounted()) problem.set(true);
     }, 8_000);
   }
-  armTimeout();
+
+  // Keep visible timeline widgets in the bounded LRU (desktop: 4, phone: 2).
+  effect(() => {
+    const cap =
+      screen() === "phone"
+        ? MAX_ACTIVE_WIDGET_WEBVIEWS_PHONE
+        : MAX_ACTIVE_WIDGET_WEBVIEWS_DESKTOP;
+    if (nearViewport()) {
+      untracked(() => touchWidgetLru(instanceId, cap));
+    }
+  });
+
+  const mounted = () => nearViewport() || isInWidgetLru(instanceId);
+
   cleanup(() => {
     disposed = true;
     clearTimeout(startup);
     clearTimeout(timer);
+    releaseWidgetLru(instanceId);
+  });
+
+  let wasMounted = false;
+  effect(() => {
+    const now = mounted();
+    untracked(() => {
+      if (now && !wasMounted) {
+        wasMounted = true;
+        frame = undefined;
+        problem.set(false);
+        ready.set(false);
+        height.set(0);
+        prepareMountDocument();
+        attempt.update((n) => n + 1);
+        armTimeout();
+      } else if (!now && wasMounted) {
+        wasMounted = false;
+        clearTimeout(startup);
+        clearTimeout(timer);
+        timer = undefined;
+        frame = undefined;
+        ready.set(false);
+        sent = undefined;
+        themeSent = undefined;
+      }
+    });
   });
 
   function retryWidget() {
+    clearTimeout(timer);
+    timer = undefined;
+    frame = undefined;
     problem.set(false);
     ready.set(false);
     height.set(0);
-    sent = undefined;
-    themeSent = undefined;
+    prepareMountDocument();
     attempt.update((n) => n + 1);
     armTimeout();
   }
@@ -175,33 +345,11 @@ export function Widget(props: {
     post({ kind: "content", html: code, final });
   }
   effect(() => {
-    if (!ready()) return;
-    const theme = c();
-    // The frame receives family names, not the app's font files. It uses locally installed
-    // faces and the same system fallbacks as the app.
-    const sans = fontFamily(fonts().interface);
-    const mono = monoFontFamily(fonts());
-    const themeKey = JSON.stringify([theme, sans, mono]);
+    if (!ready() || !mounted()) return;
+    const { payload: themePayload, key: themeKey } = currentThemeSnapshot();
     if (themeKey !== themeSent) {
       themeSent = themeKey;
-      post({
-        kind: "theme",
-        mode: colorScheme(),
-        colors: {
-          "--color-text-primary": theme.ink,
-          "--color-text-secondary": theme.muted,
-          "--color-background-primary": theme.canvas,
-          "--color-background-secondary": theme.selected,
-          "--color-border-primary": theme.strong,
-          "--color-border-tertiary": theme.border,
-          "--color-text-info": theme.blue,
-          "--color-text-success": theme.green,
-          "--color-text-warning": theme.warning,
-          "--color-text-danger": theme.red,
-          "--font-sans": sans,
-          "--font-mono": mono,
-        },
-      });
+      post({ kind: "theme", ...themePayload });
     }
     const { code, streaming } = props.value;
     if (!code) return;
@@ -241,7 +389,14 @@ export function Widget(props: {
       typeof message.height === "number" &&
       Number.isFinite(message.height)
     ) {
-      height.set(Math.min(MAX_HEIGHT, Math.max(0, Math.ceil(message.height))));
+      const nextHeight = Math.min(
+        MAX_HEIGHT,
+        Math.max(0, Math.ceil(message.height)),
+      );
+      height.set(nextHeight);
+      if (nextHeight > 0 && !props.value.streaming) {
+        rememberWidgetHeight(heightKey(), nextHeight);
+      }
     } else if (
       message.kind === "draft" &&
       typeof message.text === "string" &&
@@ -341,27 +496,29 @@ export function Widget(props: {
           />
         </View>
       </If>
-      <If when={!problem() && !height()}>
-        <View style={{ minHeight: widgetMinHeight }}>
-          <Revealed>
-            <View
-              role="progressbar"
-              accessibilityLabel={uiText("drawing", {
-                title: props.value.title,
-              })}
-              accessibilityState={{ busy: true }}
-            >
-              <SkeletonBar width="100%" height={widgetMinHeight} />
-            </View>
-          </Revealed>
+      <If when={!problem() && (!mounted() || !height())}>
+        <View style={{ minHeight: placeholderHeight() }}>
+          <If when={mounted()}>
+            <Revealed>
+              <View
+                role="progressbar"
+                accessibilityLabel={uiText("drawing", {
+                  title: props.value.title,
+                })}
+                accessibilityState={{ busy: true }}
+              >
+                <SkeletonBar width="100%" height={placeholderHeight()} />
+              </View>
+            </Revealed>
+          </If>
         </View>
       </If>
-      <If when={!problem()}>
+      <If when={!problem() && mounted()}>
         <Each of={[attempt()]} key={(n) => String(n)}>
           {() => (
             <WebView
               accessibilityLabel={props.value.title}
-              html={html}
+              html={mountHtml}
               incognito
               style={{
                 alignSelf: "stretch",

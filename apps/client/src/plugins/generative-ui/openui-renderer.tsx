@@ -3,8 +3,6 @@ import {
   evaluateOpenUiProgram,
   isOpenUiAction,
   isOpenUiElement,
-  parseOpenUiLang,
-  type GenerativeUiDiffRefResult,
   type OpenUiAction,
   type OpenUiElement,
 } from "@yuki/client-contracts";
@@ -55,8 +53,10 @@ import {
   toneBorderColor,
 } from "./diff-view";
 import {
+  evaluateOpenUiCached,
   extractAnnotations,
   openUiToMarkdown,
+  parseOpenUiCached,
   parseUnifiedPatchHunks,
   type OpenUiBlock,
 } from "./model";
@@ -332,6 +332,7 @@ export function OpenUiView(props: {
   value: OpenUiBlock;
   conversationId?: string;
   messageId?: string;
+  nearViewport?: () => boolean;
   onDraft?: (text: string) => void;
   onOpenFile?: OpenReference;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
@@ -344,7 +345,6 @@ export function OpenUiView(props: {
   const sectionCollapsed = signal<Record<string, boolean>>({});
   const activeTabs = signal<Record<string, string>>({});
   const checklistState = signal<Record<string, Record<number, boolean>>>({});
-  const diffCache = new Map<string, GenerativeUiDiffRefResult>();
 
   const showSource = signal(false);
   const savingArtifact = signal(false);
@@ -384,28 +384,31 @@ export function OpenUiView(props: {
 
   const parsed = computed(() => {
     const snap = liveSnapshot();
-    return parseOpenUiLang(snap.code, { streaming: snap.streaming });
+    return parseOpenUiCached(snap.code, snap.streaming);
   });
-  const initialEval = computed(() =>
-    evaluateOpenUiProgram(parsed(), YUKI_OPENUI_LIBRARY, {
-      streaming: liveSnapshot().streaming,
-    }),
+  const hasStateDecls = computed(() =>
+    parsed().statements.some((stmt) => stmt.isState),
   );
-  const evaluated = computed(() =>
-    evaluateOpenUiProgram(parsed(), YUKI_OPENUI_LIBRARY, {
-      stateOverrides: stateOverrides(),
-      streaming: liveSnapshot().streaming,
-    }),
-  );
+  const evaluated = computed(() => {
+    const snap = liveSnapshot();
+    const overrides = stateOverrides();
+    if (!snap.streaming && Object.keys(overrides).length === 0) {
+      return evaluateOpenUiCached(snap.code, parsed());
+    }
+    return evaluateOpenUiProgram(parsed(), YUKI_OPENUI_LIBRARY, {
+      stateOverrides: overrides,
+      streaming: snap.streaming,
+    });
+  });
+  let renderRev = 0;
   const renderItems = computed(() => {
     const root = evaluated().root;
     if (!root) {
       return [];
     }
-    const snap = liveSnapshot();
     return [
       {
-        rev: JSON.stringify([snap.code, snap.streaming, stateOverrides()]),
+        rev: String(++renderRev),
         node: root,
       },
     ];
@@ -720,7 +723,7 @@ export function OpenUiView(props: {
             annotations={extractAnnotations(p.annotations)}
             conversationId={props.conversationId}
             streaming={liveSnapshot().streaming}
-            cache={diffCache}
+            nearViewport={props.nearViewport}
             onOpenFile={safeOpenFile}
           />
         );
@@ -1005,12 +1008,7 @@ export function OpenUiView(props: {
           gap: space[4],
         }}
       >
-        <If
-          when={
-            Object.keys(initialEval().state).length > 0 &&
-            Object.keys(stateOverrides()).length > 0
-          }
-        >
+        <If when={hasStateDecls() && Object.keys(stateOverrides()).length > 0}>
           <Button
             label={uiText("openUiResetState")}
             tone="ghost"

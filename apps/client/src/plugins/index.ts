@@ -23,9 +23,11 @@ export {
 export {
   diffInlineTokens,
   diffRowsOfHunk,
+  evaluateOpenUiCached,
   extractAnnotations,
   openUiFrom,
   openUiToMarkdown,
+  parseOpenUiCached,
   parseUnifiedPatchHunks,
   type OpenUiBlock,
   type OpenUiDiffAnnotation,

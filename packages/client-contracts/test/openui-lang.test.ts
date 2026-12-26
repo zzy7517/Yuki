@@ -170,4 +170,41 @@ describe("OpenUI Lang core", () => {
     expect(isGenerativeUiTool("show_widget")).toBe(true);
     expect(isGenerativeUiTool("write_artifact")).toBe(false);
   });
+
+  it("handles fast-path plain strings, escaped sequences, unicode escapes, and inline comments accurately", () => {
+    const code = [
+      'root = Walkthrough("Plain title", "Line 1\\nLine 2\\t\\"quoted\\" \\u0041 https://example.com/#frag", [t1, t2]) // trailing comment',
+      't1 = Text("No escapes here") # hash comment',
+      "t2 = Text('Single \\'quoted\\' \\\\ slash')",
+    ].join("\n");
+
+    const evaluated = evaluateOpenUiProgram(
+      parseOpenUiLang(code, { streaming: false }),
+      YUKI_OPENUI_LIBRARY,
+      { streaming: false },
+    );
+    expect(evaluated.diagnostics).toEqual([]);
+    expect(evaluated.root?.props.title).toBe("Plain title");
+    expect(evaluated.root?.props.summary).toBe(
+      'Line 1\nLine 2\t"quoted" A https://example.com/#frag',
+    );
+    const children = evaluated.root?.props.children as {
+      props: Record<string, unknown>;
+    }[];
+    expect(children[0]?.props.content).toBe("No escapes here");
+    expect(children[1]?.props.content).toBe("Single 'quoted' \\ slash");
+
+    // Fast path without any comment introducers returns identical source.
+    const noComments = 'root = Text("clean text")';
+    expect(extractOpenUiSource(noComments)).toBe(noComments);
+
+    // Unterminated streaming string with escapes parses cleanly.
+    const partial = 'root = Text("Hello\\nWorld';
+    const partialEval = evaluateOpenUiProgram(
+      parseOpenUiLang(partial, { streaming: true }),
+      YUKI_OPENUI_LIBRARY,
+      { streaming: true },
+    );
+    expect(partialEval.root?.props.content).toBe("Hello\nWorld");
+  });
 });

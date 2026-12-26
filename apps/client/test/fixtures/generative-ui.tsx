@@ -10,6 +10,8 @@ import {
 } from "nsh";
 import { Palette, palette, Screen, type Layout } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
+import { TimelineRowVisibility } from "../../src/pages/chat/timeline-visibility";
+import { Widget } from "../../src/pages/chat/widgets/widget";
 import { OpenUiView } from "../../src/plugins";
 import { createHost, Host } from "../../src/services/host";
 
@@ -26,10 +28,17 @@ const SAMPLE_CODE = [
   'actions = ActionBar([Button($showExtra ? "Hide extra note" : "Show extra note", @Toggle($showExtra), "ghost"), Button("Open store.ts", @OpenDiff("apps/host/src/artifacts/store.ts", 143), "default"), Button("Draft test request", @ToAssistant("Please add a concurrency test for store.ts"), "primary")])',
 ].join("\n");
 
+const OFFSCREEN_CODE = [
+  'root = Walkthrough("Offscreen Walkthrough", null, [h1])',
+  'h1 = DiffRef("apps/client/src/services/offscreen.ts", [], 0, "Deferred hunk")',
+].join("\n");
+
 function FixtureApp() {
   const events = signal<string[]>([]);
   const log = (entry: string) => events.update((prev) => [...prev, entry]);
   const c = () => palette(colorScheme());
+  const mountRev = signal(0);
+  const offscreenNear = signal(false);
 
   const diffReply: GenerativeUiDiffRefResult = {
     file: "apps/client/src/services/artifacts.ts",
@@ -69,6 +78,25 @@ function FixtureApp() {
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     log(`call:${target}.${action}:${JSON.stringify(args ?? {})}`);
     if (target === "generativeUi" && action === "resolveDiff") {
+      const file = (args as { file?: string } | undefined)?.file;
+      if (file === "apps/client/src/services/offscreen.ts") {
+        return {
+          ...diffReply,
+          file,
+          hunks: [
+            {
+              oldStart: 1,
+              oldLines: 1,
+              newStart: 1,
+              newLines: 2,
+              heading: "deferred()",
+              lines: [
+                { kind: "add", text: "export const deferredLoaded = 1;" },
+              ],
+            },
+          ],
+        } as T;
+      }
       return diffReply as T;
     }
     if (target === "artifacts" && action === "create") {
@@ -98,20 +126,66 @@ function FixtureApp() {
             }}
           >
             <View style={{ padding: 12, gap: 8 }}>
-              <OpenUiView
+              <View
+                role="button"
+                accessibilityLabel="Remount OpenUi"
+                onPress={() => mountRev.update((n) => n + 1)}
+              >
+                <Text>Remount OpenUi</Text>
+              </View>
+              <View
+                role="button"
+                accessibilityLabel="Reveal offscreen row"
+                onPress={() => offscreenNear.set(true)}
+              >
+                <Text>Reveal offscreen row</Text>
+              </View>
+              <Each of={[mountRev()]} key={(n) => String(n)}>
+                {() => (
+                  <OpenUiView
+                    value={{
+                      id: "block-openui-1",
+                      title: "Fix concurrent publish race",
+                      code: SAMPLE_CODE,
+                      streaming: false,
+                    }}
+                    conversationId="conv-1"
+                    messageId="msg-1"
+                    onDraft={(text) => log(`draft:${text}`)}
+                    onOpenFile={(ref) =>
+                      log(`openFile:${ref.path}:${String(ref.line ?? 0)}`)
+                    }
+                  />
+                )}
+              </Each>
+              <TimelineRowVisibility.Provider
                 value={{
-                  id: "block-openui-1",
-                  title: "Fix concurrent publish race",
-                  code: SAMPLE_CODE,
-                  streaming: false,
+                  isNearViewport: (id) =>
+                    id === "msg-offscreen" ? offscreenNear() : true,
                 }}
-                conversationId="conv-1"
-                messageId="msg-1"
-                onDraft={(text) => log(`draft:${text}`)}
-                onOpenFile={(ref) =>
-                  log(`openFile:${ref.path}:${String(ref.line ?? 0)}`)
-                }
-              />
+              >
+                <OpenUiView
+                  value={{
+                    id: "block-openui-offscreen",
+                    title: "Offscreen Walkthrough",
+                    code: OFFSCREEN_CODE,
+                    streaming: false,
+                  }}
+                  conversationId="conv-1"
+                  messageId="msg-offscreen"
+                  nearViewport={() => offscreenNear()}
+                />
+                <Widget
+                  value={{
+                    id: "widget-offscreen",
+                    title: "Deferred Chart",
+                    code: "<div>Deferred</div>",
+                    streaming: false,
+                  }}
+                  conversationId="conv-1"
+                  messageId="msg-offscreen"
+                />
+              </TimelineRowVisibility.Provider>
               <Text testID="fixture-events">{events().join("\n")}</Text>
               <NotificationHost />
             </View>
