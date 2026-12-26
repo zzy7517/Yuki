@@ -3,6 +3,7 @@
  * auto-upgrade draft protection for `ArtifactViewer`.
  */
 import type {
+  ArtifactAnchor,
   ArtifactDetail,
   ArtifactReadTextResult,
   ArtifactVersionView,
@@ -42,6 +43,7 @@ import type { WorkspacePlaceKind } from "./workspace-state";
 export type ViewMode = "preview" | "source" | "diff";
 
 export interface ArtifactAnnotationDraft {
+  anchor?: ArtifactAnchor | undefined;
   annotatedVersion: number;
   startLine: number;
   endLine: number;
@@ -137,6 +139,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
 
   // Annotation state
   const annotation = signal<ArtifactAnnotationDraft | undefined>(undefined);
+  const annotating = signal(false);
   const delivery = signal<"steer" | "queue">("steer");
   const sending = signal(false);
   const sendError = signal("");
@@ -385,6 +388,39 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     }),
   );
 
+  const canPickAnchor = () =>
+    kind() === "html" &&
+    mode() === "preview" &&
+    host.can("artifacts.comments") &&
+    host.can("conversations.send") &&
+    annotationAccess().writable &&
+    !sending();
+
+  effect(() => {
+    if (!canPickAnchor() || textData()?.version !== activeVersion())
+      annotating.set(false);
+  });
+
+  function pickAnchor(anchor: ArtifactAnchor | null) {
+    const allowed =
+      annotating() &&
+      canPickAnchor() &&
+      textData()?.version === activeVersion();
+    annotating.set(false);
+    if (!allowed || !anchor) return;
+    const version = activeVersion();
+    pinnedVersion.set(version);
+    annotation.set({
+      annotatedVersion: version,
+      anchor,
+      startLine: 0,
+      endLine: 0,
+      snippet: anchor.excerpt,
+      feedback: annotation()?.feedback ?? "",
+    });
+    sendError.set("");
+  }
+
   function openRangeAnnotation(
     startLine: number,
     endLine: number,
@@ -412,6 +448,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     if (
       current &&
       current.annotatedVersion === activeVersion() &&
+      current.anchor === undefined &&
       current.diffSelection === undefined &&
       current.startLine === current.endLine &&
       current.startLine !== lineNumber
@@ -478,6 +515,10 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     if (!draft || !draft.feedback.trim() || !access.writable || sending()) {
       return;
     }
+    if (draft.anchor && draft.feedback.trim().length > 4096) {
+      sendError.set(uiText("artifactCommentLimit"));
+      return;
+    }
     sending.set(true);
     sendError.set("");
     try {
@@ -488,6 +529,7 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
         kind: kind(),
         startLine: draft.startLine,
         endLine: draft.endLine,
+        anchor: draft.anchor,
         snippet: draft.snippet,
         feedback: draft.feedback,
       });
@@ -499,6 +541,23 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
       });
       annotation.set(undefined);
       diffAnchor.set(undefined);
+      // Delivery is authoritative. A failed pin must never prompt a duplicate user turn.
+      if (draft.anchor && host.can("artifacts.comments")) {
+        try {
+          await host.call("artifacts", "comments", {
+            artifactId: props.artifactId,
+            version: draft.annotatedVersion,
+            add: { anchor: draft.anchor, body: draft.feedback.trim() },
+          });
+        } catch (error) {
+          showToast({
+            title: uiText("artifactCommentNotSaved"),
+            body: problemText(error),
+            tone: "red",
+          });
+          return;
+        }
+      }
       showToast({ title: uiText("artifactAnnotateSent") });
     } catch (error) {
       sendError.set(problemText(error));
@@ -700,6 +759,9 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     sourceLines,
     markdownBlocks,
     annotation,
+    annotating,
+    canPickAnchor,
+    pickAnchor,
     annotationAccess,
     staleAnnotation,
     delivery,

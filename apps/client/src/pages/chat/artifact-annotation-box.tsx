@@ -23,8 +23,17 @@ export function ArtifactAnnotationBox(props: {
     <If when={s.annotation()}>
       {(draft) => {
         const access = () => s.annotationAccess();
-        const rangeLabel = () =>
-          draft().startLine === draft().endLine
+        const rangeLabel = () => {
+          const anchor = draft().anchor;
+          if (anchor) {
+            return anchor.width !== undefined && anchor.height !== undefined
+              ? uiText("artifactAnnotateArea", {
+                  width: Math.round(100 * anchor.width),
+                  height: Math.round(100 * anchor.height),
+                })
+              : uiText("artifactAnnotateElement", { tag: anchor.tag });
+          }
+          return draft().startLine === draft().endLine
             ? uiText("artifactAnnotateSingleLine", {
                 line: draft().startLine,
               })
@@ -32,6 +41,7 @@ export function ArtifactAnnotationBox(props: {
                 start: draft().startLine,
                 end: draft().endLine,
               });
+        };
         const annotationHeader = () =>
           `${s.title()} · ${uiText("artifactVersionTag", { version: draft().annotatedVersion })} · ${rangeLabel()}`;
         return (
@@ -70,6 +80,14 @@ export function ArtifactAnnotationBox(props: {
                 </Label>
               </If>
             </View>
+
+            <If when={draft().anchor}>
+              {(anchor) => (
+                <Label variant="caption" tone="muted" lines={2}>
+                  {anchor().excerpt || anchor().selector}
+                </Label>
+              )}
+            </If>
 
             <If when={s.staleAnnotation()}>
               <View role="alert" testID="artifact-annotation-stale">
