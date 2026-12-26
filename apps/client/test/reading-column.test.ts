@@ -9,7 +9,9 @@ test("the four widths account for gutters without taking the index out of the re
     ["standard", 960],
   ] as const) {
     expect(chatColumnCap(width, false)).toBe(text + 32);
-    expect(chatColumnCap(width, true)).toBe(text + 16 + 64);
+    expect(chatColumnCap(width, true)).toBe(
+      text + (width === "standard" ? 80 : 96),
+    );
   }
   expect(chatColumnCap("wide", false)).toBeUndefined();
   expect(chatColumnCap("wide", true)).toBeUndefined();

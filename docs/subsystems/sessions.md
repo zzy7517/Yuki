@@ -77,6 +77,12 @@
 
 [工具摘要](../../apps/client/src/pages/chat/run/tool-line.ts)显示当前操作或分类计数，失败项数单独标红。展开后按原顺序显示说明与工具，思考内容仍需单独展开。合并前手动打开过的记录保持展开，收起时一起收起。切换对话再回来时从[当前客户端的会话记忆](../../apps/client/src/pages/chat/chat-view-memory.ts)恢复。工具结果、子智能体输出和内部提示不会当作公开说明。排版见[字阶](../DESIGN.md#5-字阶行高字重)。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)、[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)和[子智能体标签页](../../apps/client/test/center-subagent-tabs.test.tsx)。
 
+## 从刻度跳到一轮问答
+
+[对话索引](../../apps/client/src/pages/chat/turn-index.ts)只读取[消息列表](../../apps/client/src/pages/chat/conversation-timeline.tsx)已加载、合并过插话的行。每条独立用户消息开始一轮，多条回复归入同一轮。开头单独出现的回复可以定位，但不计入四次提问的显示门槛。系统通知不单独生成刻度，预览只截取公开正文。加载更早消息时，按消息 ID 重新对应轮次，不另行请求主机历史。
+
+[左侧刻度](../../apps/client/src/pages/chat/conversation-outline.tsx)随可见首行标出当前轮，跟随最新消息时标出末轮。点击后按该刻度的消息 ID 解析最新列表下标，沿用手动导航的脱离跟随逻辑。新输出不会把读者带走。发送消息或回到最新时恢复跟随。见[长目录与短对话](../../apps/client/test/conversation-layout.test.tsx)、[定位后收到新输出](../../apps/client/test/timeline-follow.test.tsx)和[分轮规则](../../apps/client/test/turn-index.test.ts)。
+
 ## 草稿读取和历史编辑
 
 [草稿控制器](../../apps/client/src/pages/chat/composer-draft.ts)读取失败时保留原始数据，等用户重试成功后再允许写入。迁移先确认新键写入成功，再清除旧键。[历史编辑器](../../apps/client/src/pages/chat/composer-rewind.tsx)只编辑目标消息的正文，原稿和上传队列留在原会话。取消或提交成功后显示原稿，提交失败保留编辑内容。撤回排队消息、申请编辑锁或原位编辑与保存期间，暂停历史编辑入口，避免卸载持有锁和原稿的输入框。验证见[存储故障测试](../../apps/client/test/composer-storage.test.tsx)和[跨聊天交互测试](../../apps/client/test/chat-task-navigation.test.tsx)。

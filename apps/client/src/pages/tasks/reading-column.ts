@@ -18,11 +18,13 @@ const readingWidths = {
   standard: 960,
 } as const;
 const readingShare = "92%";
-export const chatGutters = {
-  left: space[16],
-  right: space[16],
-  rail: space[64],
-} as const;
+export const chatGutter = space[16];
+
+// Reserve space on both sides so the column remains centred. The ticks sit
+// against the pane edge and leave the text and input aligned at every width.
+function railInset(width: ChatWidth) {
+  return width === "comfortable" || width === "compact" ? space[32] : space[24];
+}
 
 export function chatColumnCap(
   width: ChatWidth,
@@ -30,26 +32,26 @@ export function chatColumnCap(
 ): number | undefined {
   if (width === "wide") return undefined;
   return (
-    readingWidths[width] +
-    chatGutters.left +
-    (rail ? chatGutters.rail : chatGutters.right)
+    readingWidths[width] + 2 * (chatGutter + (rail ? railInset(width) : 0))
   );
 }
 
 /** Tasks, temporary chats and subagent transcripts share the live appearance preferences. */
 export const ChatColumn = context<() => { width: ChatWidth; rail: boolean }>(
-  () => ({ width: defaultChatWidth, rail: false }),
+  () => ({ width: defaultChatWidth, rail: true }),
 );
 
-export function useChatColumn(layout: () => Layout) {
+export function useChatColumn(layout: () => Layout, hasOutline: () => boolean) {
   const column = ChatColumn();
   return computed(() => {
-    const { width, rail } = column();
+    const { width } = column();
+    const rail = column().rail && layout() !== "phone" && hasOutline();
     const inset =
       layout() !== "phone" && (width === "compact" || width === "comfortable");
     return {
       style: {
-        width: inset ? readingShare : "100%",
+        width: inset && !rail ? readingShare : "100%",
+        paddingHorizontal: rail ? railInset(width) : 0,
         maxWidth: chatColumnCap(width, rail),
         alignSelf: "center",
       },

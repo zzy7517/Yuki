@@ -43,6 +43,35 @@ async function page() {
   return app;
 }
 
+test("the outline jumps beyond the most recent twelve prompts without following new output", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+  });
+  await app.waitFor("text:Turn 40");
+  const rail = "id:conversation-outline";
+  expect(app.count(rail)).toBe(1);
+  expect(box(app, rail).x).toBeLessThan(box(app, messages).x);
+  expect(box(app, "id:turn-tick-m39").width).toBe(24);
+  expect(box(app, "id:turn-tick-m1").height).toBe(2);
+  await app.hover("label:Prompt 2");
+  await app.waitFor("id:turn-preview");
+  expect(app.texts().join(" ")).toContain("Turn 3 Turn line 1");
+  expect(app.texts().join(" ")).toContain("Turn 4 Turn line 1");
+  await app.press("label:Prompt 2");
+  await app.waitUntil(
+    () => app.shows("text:Turn 3") && inView(app, "text:Turn 3"),
+  );
+  await app.waitUntil(() => box(app, "id:turn-tick-m3").width === 24);
+  await app.press("label:Grow last");
+  expect(inView(app, "text:Turn 3")).toBe(true);
+  await app.press(back);
+  await app.waitFor("text:More 1");
+  await app.waitUntil(() => box(app, "id:turn-tick-m39").width === 24);
+  app.dispose();
+});
+
 test("the bottom fade appears above more content and clears on returning to the end", async () => {
   const app = await page();
   const fade = "id:timeline-bottom-fade";

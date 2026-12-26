@@ -31,7 +31,7 @@ import { useFeatures } from "../../services/features";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
-import { chatGutters } from "../tasks/reading-column";
+import { chatGutter } from "../tasks/reading-column";
 import { addressedIn, type Addressing } from "./addressing";
 import { ComposerActionBar } from "./composer-action-bar";
 import { drainOutbox, openComposerDraft } from "./composer-draft";
@@ -108,7 +108,6 @@ interface ComposerProps {
   missingDirectory?: boolean;
   onResolveBlock?: () => void;
   phone: boolean;
-  rail?: boolean;
   held: MessageView[];
   widgetDraft?: { conversationId: string; text: string } | undefined;
   /** Text the reader selected in a reply: it goes after the draft as a quote. */
@@ -817,12 +816,7 @@ function ComposerBody(
         // design-value: order inside the conversation, so the composer's popovers draw over the transcript
         zIndex: 2,
         paddingVertical: space[12],
-        paddingLeft: props.phone ? space[12] : chatGutters.left,
-        paddingRight: props.phone
-          ? space[12]
-          : props.rail
-            ? chatGutters.rail
-            : chatGutters.right,
+        paddingHorizontal: props.phone ? space[12] : chatGutter,
         paddingTop: space[8],
         gap: space[8],
         flexShrink: 0,

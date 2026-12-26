@@ -47,6 +47,10 @@ import {
   nativeChildStatusLabel,
   nativeChildStatusTone,
 } from "./children";
+import {
+  ConversationOutline,
+  createConversationOutline,
+} from "./conversation-outline";
 import { useChatColumn } from "../tasks/reading-column";
 import { ConversationTimeline } from "./conversation-timeline";
 import type { OpenReference } from "./workspace-links";
@@ -340,7 +344,8 @@ export function CenterSubagentTabView(props: {
   const host = useHost();
   const c = colors();
   const layout = Screen();
-  const column = useChatColumn(layout);
+  const outline = createConversationOutline();
+  const column = useChatColumn(layout, outline.visible);
   const phone = () => layout() === "phone";
   const loading = signal(true);
   const problem = signal("");
@@ -688,38 +693,43 @@ export function CenterSubagentTabView(props: {
                 />
               }
             >
-              <View
-                testID="center-subagent-timeline"
-                style={{ ...grow, minHeight: 0, ...column().style }}
-              >
-                <ConversationTimeline
-                  rail={column().rail}
-                  readOnly
-                  title={child()?.name ?? props.tab.name}
-                  accessible
-                  onAccessLost={() => {}}
-                  messages={{ rows: projectedMessages() }}
-                  members={[]}
-                  target={streamTarget() ?? `sessions.${props.tab.sessionId}`}
-                  loaded
-                  live={isLive()}
-                  noCachedMessages={false}
-                  hasMessages={projectedMessages().length > 0}
-                  phone={phone()}
-                  writable={false}
-                  onTask={() => {}}
-                  onWidgetDraft={() => {}}
-                  onQuote={() => {}}
-                  onOpenFile={
-                    props.onOpenFileInCenter?.() ?? props.onOpenFile?.()
-                  }
-                  onOpenFileInCenter={props.onOpenFileInCenter?.()}
-                  emptyTitle={uiText(
-                    child()?.status === "running"
-                      ? "centerSubagentWaiting"
-                      : "centerSubagentEmpty",
-                  )}
-                />
+              <View style={{ ...grow, minHeight: 0 }}>
+                <View
+                  testID="center-subagent-timeline"
+                  style={{ ...grow, minHeight: 0, ...column().style }}
+                >
+                  <ConversationTimeline
+                    outline={outline}
+                    readOnly
+                    title={child()?.name ?? props.tab.name}
+                    accessible
+                    onAccessLost={() => {}}
+                    messages={{ rows: projectedMessages() }}
+                    members={[]}
+                    target={streamTarget() ?? `sessions.${props.tab.sessionId}`}
+                    loaded
+                    live={isLive()}
+                    noCachedMessages={false}
+                    hasMessages={projectedMessages().length > 0}
+                    phone={phone()}
+                    writable={false}
+                    onTask={() => {}}
+                    onWidgetDraft={() => {}}
+                    onQuote={() => {}}
+                    onOpenFile={
+                      props.onOpenFileInCenter?.() ?? props.onOpenFile?.()
+                    }
+                    onOpenFileInCenter={props.onOpenFileInCenter?.()}
+                    emptyTitle={uiText(
+                      child()?.status === "running"
+                        ? "centerSubagentWaiting"
+                        : "centerSubagentEmpty",
+                    )}
+                  />
+                </View>
+                <If when={column().rail}>
+                  <ConversationOutline outline={outline} />
+                </If>
               </View>
             </If>
           </If>

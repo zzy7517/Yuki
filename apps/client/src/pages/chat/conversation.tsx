@@ -14,6 +14,10 @@ import type {
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
+import {
+  ConversationOutline,
+  createConversationOutline,
+} from "./conversation-outline";
 import { useChatColumn } from "../tasks/reading-column";
 import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { Layout } from "../../components";
@@ -692,7 +696,8 @@ export function Conversation(props: {
     return () => clearTimeout(timer);
   });
   const phone = () => props.layout === "phone";
-  const column = useChatColumn(() => props.layout);
+  const outline = createConversationOutline();
+  const column = useChatColumn(() => props.layout, outline.visible);
   const offline = () => phone() && host.disconnected();
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
@@ -1426,7 +1431,7 @@ export function Conversation(props: {
                   hasMessages={messages().length > 0}
                   phone={phone()}
                   captain={props.captain}
-                  rail={column().rail}
+                  outline={outline}
                   onPending={props.onPending}
                   writable={capabilities().writable}
                   insert={{
@@ -1598,7 +1603,6 @@ export function Conversation(props: {
                   writing={runningReplies()}
                   phone={phone()}
                   tablet={props.layout === "tablet"}
-                  rail={column().rail}
                   held={timeline()?.held ?? []}
                   kind={
                     info()?.kind ??
@@ -1627,6 +1631,9 @@ export function Conversation(props: {
                 />
               </If>
             </View>
+            <If when={column().rail}>
+              <ConversationOutline outline={outline} />
+            </If>
           </View>
         </View>
         <If when={browsing()}>

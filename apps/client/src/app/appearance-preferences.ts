@@ -26,7 +26,8 @@ export function storedPalette(stored: string | null): PaletteId {
 
 export function createAppearancePreferences() {
   const theme = signal<Theme>("system");
-  const chatRail = signal(false);
+  const chatRail = signal(true);
+  let railChosen = false;
   const paletteId = signal<PaletteId>("default");
   // Apply single-mode themes to native controls too, without replacing the saved preference.
   effect(() => setColorScheme(onlyMode(paletteId()) ?? theme()));
@@ -39,7 +40,9 @@ export function createAppearancePreferences() {
   }
   const fonts = signal({ interface: "", mono: "" });
   void readStored(chatRailKey)
-    .then((value) => chatRail.set(value === "true"))
+    .then((value) => {
+      if (!railChosen && value === "false") chatRail.set(false);
+    })
     .catch(() => {});
   void readStored(fontsKey)
     .then((value) => {
@@ -53,6 +56,7 @@ export function createAppearancePreferences() {
     })
     .catch(() => {});
   function changeChatRail(next: boolean) {
+    railChosen = true;
     chatRail.set(next);
     void Storage.setItem(chatRailKey, String(next)).catch(() => {});
   }

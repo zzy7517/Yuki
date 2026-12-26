@@ -121,8 +121,8 @@ const messages = {
   ],
   conversationRail: ["Conversation rail", "对话索引"],
   conversationRailHint: [
-    "Marks for recent messages at the chat's right edge; click one to jump.",
-    "聊天区右边给最近的消息做的记号，点了跳过去。",
+    "Jump between turns on the left after four prompts on larger screens.",
+    "电脑和平板上提问满四次后，点左侧刻度跳到对应轮次。",
   ],
   elementPicker: ["Element picker", "选取元素"],
   elementPickerHint: [
