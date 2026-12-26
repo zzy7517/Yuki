@@ -792,6 +792,8 @@ export interface ConversationListSections {
   list: ConversationSummary[];
   archiveCounts: { chat: number; group: number };
   archiveSettings?: ChatArchiveSettings;
+  /** Opt in to a separate, restricted model turn for the next user message. */
+  replySuggestions?: boolean;
   settings: ChatNamingSettings;
   /** The free chat that is the global Leader's door, or none. Absent from an older host. */
   globalLeader?: GlobalLeaderView | null;
@@ -2109,6 +2111,9 @@ export interface ConversationArgs {
     model?: string | null;
   };
   setArchiveSettings: ChatArchiveSettings;
+  setReplySuggestions: { enabled: boolean };
+  /** The latest finished answer. The host reads the exchange, never a local draft. */
+  suggestReply: { conversationId: string; messageId: string; revision: number };
   /** Hide only the selected chats that are still archived and idle. */
   deleteArchived: { conversationIds: string[] };
   /**
@@ -2245,6 +2250,8 @@ export interface ConversationResults {
   discardDraft: { discarded: boolean };
   setSettings: { settings: ChatNamingSettings };
   setArchiveSettings: { settings: ChatArchiveSettings };
+  setReplySuggestions: { enabled: boolean };
+  suggestReply: { text: string | null };
   deleteArchived: { deleted: string[] };
   regenerateName: { conversation: ConversationSummary };
   readMemory: {

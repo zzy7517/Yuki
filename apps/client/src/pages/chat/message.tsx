@@ -1017,7 +1017,7 @@ export function Message(props: {
   /** Pure read-only snapshot (e.g. native subagent timeline): hides interactive mutations & fork. */
   readOnly?: boolean;
   members: MemberView[];
-  onWidgetDraft: (text: string) => void;
+  onWidgetDraft?: (text: string) => void;
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   /** The reader selected part of the reply's text (`""`: nothing); `reply` is
    * the view around that text. */
@@ -1027,7 +1027,7 @@ export function Message(props: {
   ) => void;
   /** A mention's press: the member it names, by agent id. */
   onMember?: (agentId: string) => void;
-  onTask: (id: string) => void;
+  onTask?: (id: string) => void;
   onPending?: () => void;
   /** Re-run from the user message that triggered a failed reply. */
   onRetry?: () => void;
@@ -1377,7 +1377,7 @@ export function Message(props: {
       item().data.taskId == null
         ? tasks().find((entry) => entry.number === number)
         : task();
-    if (target) props.onTask(target.id);
+    if (target) props.onTask?.(target.id);
     else showToast({ title: uiText("taskUnavailable"), tone: "red" });
   }
   const draftDispatch = (): string | undefined => {
@@ -1881,7 +1881,7 @@ export function Message(props: {
                     : undefined
                 }
                 phone={props.phone}
-                onPress={() => props.onTask(value().id)}
+                onPress={() => props.onTask?.(value().id)}
               />
             )}
           </If>

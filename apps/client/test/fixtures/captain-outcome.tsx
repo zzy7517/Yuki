@@ -196,7 +196,6 @@ function Fixture() {
           target="conversations.captain-chat"
           loaded
           noCachedMessages={false}
-          hasMessages={rows().length > 0}
           phone={windowSize().width < 600}
           onAccessLost={noop}
           onTask={noop}

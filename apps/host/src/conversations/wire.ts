@@ -26,6 +26,7 @@ import {
   saveChatSettings,
 } from "../conversations/title";
 import { type Views } from "../conversations/views";
+import { registerReplySuggestions } from "./reply-suggestions";
 import { type MachineRecord } from "../machines";
 import {
   agentOtherMachine,
@@ -571,6 +572,9 @@ export function registerConversationWire({
     }),
   );
   offs.push(...registerMemory());
+  offs.push(
+    registerReplySuggestions({ wire, engine, agents, sessions, settings }),
+  );
   offs.push(
     op(wire, "conversations", "setSettings", (args) => {
       const updated = saveChatSettings(settings, {

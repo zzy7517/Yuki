@@ -6,6 +6,7 @@ import {
 import { type HostSchedules } from "./schedules";
 import { type Agents } from "./agents";
 import { chatArchiveSettings } from "./conversations/archive";
+import { replySuggestionsEnabled } from "./conversations/reply-suggestions";
 import { type Engine } from "./conversations/engine";
 import { type AgentCollaboration } from "./collab";
 import { registerCollaborationWire } from "./collab/wire";
@@ -385,6 +386,7 @@ export function registerProductTargets({
         list: () => views.summaries(),
         archiveCounts: () => engine.conversations.archiveCounts(),
         archiveSettings: () => chatArchiveSettings(settings),
+        replySuggestions: () => replySuggestionsEnabled(settings),
         // All clients share the host's title and reply style preferences.
         settings: () => chatSettings(settings),
         leaderInstructions,

@@ -89,3 +89,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 035  | 2026-12-26 | [任务中断测试在运行时收到任务说明前就检查输入次数](035-task-brief-test-race.md)                               | #397          |
 | 036  | 2026-12-26 | [手机重连时，旧连接的关闭通知可能清掉待确认凭据](036-stale-relay-credential.md)                               | #397          |
 | 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                   | #457          |
+| 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                            | `c3622aa8`    |

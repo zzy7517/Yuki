@@ -42,7 +42,6 @@ import { gitEnv } from "@yuki/reposcan";
 import {
   SCHEDULE_BIND_METHOD,
   SCHEDULE_RUN_UPDATED,
-  type ReplyOf,
   type ScheduleRunUpdated,
 } from "@yuki/remote-protocol";
 import type { Agents } from "../agents";
@@ -56,6 +55,7 @@ import type { RemoteProgram } from "../ssh/remote";
 import { newId, type Store } from "../store";
 import type { TaskInbox } from "../tasks/inbox";
 import { op, publish, Refusal } from "../wire";
+import { LegacyScheduleSnapshot, isLocalOwner } from "./legacy-snapshot";
 import {
   SchedulesStore,
   type ScheduleRecord,
@@ -209,7 +209,10 @@ export class HostSchedules {
   readonly #watchedMachines = new Set<string>();
   readonly #watchOffs: (() => void)[] = [];
   readonly #bindings = new WeakMap<RemoteProgram, Promise<void>>();
-  readonly #syncInFlight = new Map<string, Promise<void>>();
+  readonly #syncInFlight = new Map<
+    string,
+    { requested: boolean; done: Promise<void> }
+  >();
   #tickTimer: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
 
@@ -392,7 +395,9 @@ export class HostSchedules {
           const owner = reply.run.definition?.owner;
           if (
             reply.run.scheduleId !== id ||
-            (!scoped && owner && !this.#localOwner(current.machineId, owner))
+            (!scoped &&
+              owner &&
+              !isLocalOwner(this.#deps.projects, current.machineId, owner))
           )
             throw new Refusal(
               "bad_state",
@@ -944,48 +949,33 @@ export class HostSchedules {
       .map((record) => this.#viewOf(record, stats.get(record.id)));
   }
 
-  /** Pause active schedules and update remote daemons when a project is archived. */
-  onProjectArchived(projectId: string): void {
-    const nowMs = this.#now();
-    const remoteMachines = new Set<string>();
-    let changed = false;
-    for (const record of this.store.list()) {
-      if (record.projectId !== projectId) continue;
-      if (record.machineId !== this.#deps.primaryMachineId) {
-        remoteMachines.add(record.machineId);
-      }
-      if (record.status === "active") {
-        this.#pause(record.id, nowMs);
-        changed = true;
-      }
-    }
-    if (changed) this.#push();
-    for (const machineId of remoteMachines) {
-      void this.syncMachine(machineId);
-    }
+  onProjectArchived(projectId: string): Promise<void> {
+    return this.#pauseForProjects([projectId]);
   }
 
-  /** Pause active schedules, hide them from views, and remove them from SSH daemons on project soft-delete. */
-  onProjectDeleted(projectIds: readonly string[]): void {
-    if (projectIds.length === 0) return;
-    const deletedSet = new Set(projectIds);
+  onProjectDeleted(projectIds: readonly string[]): Promise<void> {
+    return this.#pauseForProjects(projectIds);
+  }
+
+  // A project can be deleted after an offline archive. Even a paused local
+  // schedule can still be active on the daemon.
+  #pauseForProjects(projectIds: readonly string[]): Promise<void> {
+    if (projectIds.length === 0) return Promise.resolve();
+    const projects = new Set(projectIds);
+    const remoteMachines = new Set<string>();
     const nowMs = this.#now();
-    const remoteDeletes: { machineId: string; id: string }[] = [];
-    let changed = false;
+    let affected = false;
     for (const record of this.store.list()) {
-      if (!deletedSet.has(record.projectId)) continue;
-      changed = true;
-      if (record.status === "active") {
-        this.#pause(record.id, nowMs);
-      }
-      if (record.machineId !== this.#deps.primaryMachineId) {
-        remoteDeletes.push({ machineId: record.machineId, id: record.id });
-      }
+      if (!projects.has(record.projectId)) continue;
+      affected = true;
+      if (record.status === "active") this.#pause(record.id, nowMs);
+      if (record.machineId !== this.#deps.primaryMachineId)
+        remoteMachines.add(record.machineId);
     }
-    if (changed) this.#push();
-    for (const item of remoteDeletes) {
-      void this.#deleteSingleRemote(item.machineId, item.id);
-    }
+    if (affected) this.#push();
+    return Promise.all(
+      [...remoteMachines].map((id) => this.syncMachine(id)),
+    ).then(() => undefined);
   }
 
   /** Pause active schedules pinned to an agent that was soft-deleted and sync SSH daemons. */
@@ -1083,18 +1073,28 @@ export class HostSchedules {
 
   async syncMachine(machineId: string): Promise<void> {
     if (machineId === this.#deps.primaryMachineId) return;
-    const inflight = this.#syncInFlight.get(machineId);
-    if (inflight) {
-      await inflight;
-      return;
+    const active = this.#syncInFlight.get(machineId);
+    if (active) {
+      active.requested = true;
+      return active.done;
     }
-    const work = this.#doSyncMachine(machineId).finally(() => {
-      if (this.#syncInFlight.get(machineId) === work) {
-        this.#syncInFlight.delete(machineId);
-      }
-    });
-    this.#syncInFlight.set(machineId, work);
-    await work;
+    // Changes after a snapshot was sent need a fresh pass. Requests during
+    // the same pass share the next one, even if the SSH connection changed.
+    const sync = {
+      requested: true,
+      done: Promise.resolve().then(async () => {
+        try {
+          while (sync.requested && !this.#stopped) {
+            sync.requested = false;
+            await this.#doSyncMachine(machineId);
+          }
+        } finally {
+          this.#syncInFlight.delete(machineId);
+        }
+      }),
+    };
+    this.#syncInFlight.set(machineId, sync);
+    return sync.done;
   }
 
   #scope(machineId: string): string {
@@ -1102,52 +1102,21 @@ export class HostSchedules {
     return `${this.#deps.primaryMachineId}:${machineId}`;
   }
 
-  #localOwner(machineId: string, owner: RemoteScheduleSpec["owner"]): boolean {
-    if (!owner || typeof owner.projectId !== "string") return false;
-    const project = this.#deps.projects.get(owner.projectId);
-    return (
-      !!project &&
-      effectiveDirectoriesOf(project).some(
-        (dir) => dir.machineId === machineId && dir.id === owner.directoryId,
-      )
-    );
-  }
-
-  /** Legacy daemons have no conditional writes. A matching id alone cannot
-   * authorize replacing an existing definition of unknown or foreign origin. */
-  #legacyConflicts(
-    machineId: string,
-    snapshot: ReplyOf<"schedules.pullRuns">,
-  ): Set<string> {
-    const blocked = new Set<string>();
-    const plans = new Map(snapshot.schedules.map((spec) => [spec.id, spec]));
-    for (const spec of snapshot.schedules) {
-      if (!this.#localOwner(machineId, spec.owner)) blocked.add(spec.id);
-    }
-    for (const run of snapshot.runs) {
-      const owner = run.definition?.owner ?? plans.get(run.scheduleId)?.owner;
-      if (!this.#localOwner(machineId, owner)) blocked.add(run.scheduleId);
-    }
-    return blocked;
-  }
-
   async #checkRemoteWrite(
     program: RemoteProgram,
     machineId: string,
     id: string,
-    blocked?: ReadonlySet<string>,
   ): Promise<void> {
     if (program.hello.capabilities.includes(SCHEDULE_BIND_METHOD))
       return this.#bindRemote(program, machineId, id);
     if (!program.hello.capabilities.includes("schedules.pullRuns"))
       throw new Error("Remote daemon cannot verify schedule ownership");
-    const conflicts =
-      blocked ??
-      this.#legacyConflicts(
-        machineId,
-        await program.request("schedules.pullRuns", {}),
-      );
-    if (conflicts.has(id))
+    const legacy = new LegacyScheduleSnapshot(
+      this.#deps.projects,
+      machineId,
+      await program.request("schedules.pullRuns", {}),
+    );
+    if (!legacy.canUpdate(id))
       throw new Error("Cannot verify legacy schedule ownership");
   }
 
@@ -1191,14 +1160,14 @@ export class HostSchedules {
       await this.#bindRemote(program, machineId);
       // 1. Pull any runs completed while host was offline and ingest them idempotently.
       const pulled = await program.request("schedules.pullRuns", {});
-      const blocked = scoped
+      const legacy = scoped
         ? undefined
-        : this.#legacyConflicts(machineId, pulled);
+        : new LegacyScheduleSnapshot(this.#deps.projects, machineId, pulled);
       const ackIds: string[] = [];
       for (const remoteRun of pulled.runs) {
         if (
           remoteRun.status === "running" ||
-          blocked?.has(remoteRun.scheduleId)
+          (legacy && !legacy.canUpdate(remoteRun.scheduleId))
         )
           continue;
         const ingested = this.ingestRemoteRun(machineId, remoteRun);
@@ -1211,27 +1180,15 @@ export class HostSchedules {
 
       // 2. Push authoritative schedule definitions for this machine.
       const records = this.store.listByMachine(machineId);
-      if (!scoped) {
-        // Legacy daemons expose all hosts in one snapshot. Never replace it.
+      if (legacy) {
         for (const record of records)
-          await this.#syncSingleRemote(record, program, blocked);
+          await this.#syncSingleRemote(record, program, legacy);
         return;
       }
       const specs: RemoteScheduleSpec[] = [];
-      const supportsProfiles = program.hello.capabilities.includes(
-        "runtime.profilePrepare",
-      );
       for (const record of records) {
-        const spec = this.#toRemoteSpec(record);
-        if (spec !== null) {
-          if (spec.profile && !supportsProfiles) {
-            this.#deps.warn(
-              `[schedules] skipping remote sync for ${record.id}: remote daemon lacks isolated account profile support`,
-            );
-            continue;
-          }
-          specs.push(spec);
-        }
+        const spec = this.#toRemoteSpec(record, program);
+        if (spec) specs.push(spec);
       }
       await program.request("schedules.sync", { schedules: specs });
       const syncedAt = this.#now();
@@ -1955,8 +1912,10 @@ export class HostSchedules {
     return null;
   }
 
-  #toRemoteSpec(schedule: ScheduleRecord): RemoteScheduleSpec | null {
-    if (this.#deps.projects.isDeleted(schedule.projectId)) return null;
+  #toRemoteSpec(
+    schedule: ScheduleRecord,
+    program: RemoteProgram,
+  ): RemoteScheduleSpec | null {
     const project = this.#deps.projects.get(schedule.projectId);
     if (!project || project.archived) return null;
     const directory = effectiveDirectoriesOf(project).find(
@@ -1969,6 +1928,12 @@ export class HostSchedules {
       : undefined;
     let profileRef: RemoteScheduleSpec["profile"];
     if (agent?.profileId) {
+      if (!program.hello.capabilities.includes("runtime.profilePrepare")) {
+        this.#deps.warn(
+          `[schedules] skipping remote sync for ${schedule.id}: remote daemon lacks isolated account profile support`,
+        );
+        return null;
+      }
       if (!this.#deps.runtimeProfiles) return null;
       const profile = this.#deps.runtimeProfiles.get(agent.profileId);
       if (
@@ -2026,47 +1991,37 @@ export class HostSchedules {
   async #syncSingleRemote(
     requested: ScheduleRecord,
     program = this.#deps.ssh.program(requested.machineId),
-    blocked?: ReadonlySet<string>,
+    legacy?: LegacyScheduleSnapshot,
   ): Promise<boolean> {
-    // Deleting the previous machine's copy may have yielded to a move or delete.
-    const schedule = this.store.get(requested.id);
-    if (!schedule || schedule.machineId !== requested.machineId) return false;
-    if (!program || !program.hello.capabilities.includes("schedules.upsert"))
-      return false;
+    const { id, machineId } = requested;
+    if (!program) return false;
+    const canUpsert = program.hello.capabilities.includes("schedules.upsert");
     try {
-      await this.#checkRemoteWrite(
-        program,
-        schedule.machineId,
-        requested.id,
-        blocked,
-      );
-    } catch (error) {
-      this.#deps.warn(
-        `[schedules] binding failed for ${schedule.id}: ${String(error)}`,
-      );
-      return false;
-    }
-    const current = this.store.get(requested.id);
-    if (current?.machineId !== requested.machineId) return false;
-    const spec = this.#toRemoteSpec(current);
-    if (!spec) return false;
-    if (
-      spec.profile &&
-      !program.hello.capabilities.includes("runtime.profilePrepare")
-    ) {
-      this.#deps.warn(
-        `[schedules] skipping remote sync for ${schedule.id}: remote daemon lacks isolated account profile support`,
-      );
-      return false;
-    }
-    try {
+      if (!legacy) {
+        if (!canUpsert || this.store.get(id)?.machineId !== machineId)
+          return false;
+        await this.#checkRemoteWrite(program, machineId, id);
+      }
+      // Binding or an earlier write may have yielded to a move or deletion.
+      const current = this.store.get(id);
+      if (current?.machineId !== machineId) return false;
+      const spec = this.#toRemoteSpec(current, program);
+      if (!spec) {
+        if (
+          legacy?.shouldRemove(current) &&
+          program.hello.capabilities.includes("schedules.delete")
+        )
+          await program.request("schedules.delete", { id });
+        return false;
+      }
+      if (!canUpsert || (legacy && !legacy.canUpdate(id))) return false;
       await program.request("schedules.upsert", { schedule: spec });
-      this.#ackRemoteSpec(schedule.machineId, spec, this.#now());
+      this.#ackRemoteSpec(machineId, spec, this.#now());
       this.#push();
       return true;
     } catch (error) {
       this.#deps.warn(
-        `[schedules] remote upsert failed for ${schedule.id}: ${error instanceof Error ? error.message : String(error)}`,
+        `[schedules] remote sync failed for ${id}: ${error instanceof Error ? error.message : String(error)}`,
       );
       return false;
     }
@@ -2108,7 +2063,10 @@ export class HostSchedules {
           params.scope !== this.#scope(machineId)
         )
           return;
-        if (!scoped && !this.#localOwner(machineId, run.definition?.owner))
+        if (
+          !scoped &&
+          !isLocalOwner(this.#deps.projects, machineId, run.definition?.owner)
+        )
           return;
         const ingested = this.ingestRemoteRun(machineId, run);
         if (ingested === null && !scoped) return;

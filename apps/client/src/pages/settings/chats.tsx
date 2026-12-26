@@ -8,7 +8,7 @@ import type {
   MachineView,
 } from "@yuki/client-contracts";
 import { CHAT_NAMING_MODES } from "@yuki/client-contracts";
-import { signal, View, type JSX } from "nsh";
+import { keymap, signal, View, type JSX } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -25,6 +25,7 @@ import { localizedText, uiText } from "../../i18n";
 import { machineOfAgent } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
+import { shortcuts } from "../../ui/behaviors";
 import { ToggleSwitch } from "../../ui/selection-controls";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
@@ -134,6 +135,35 @@ export function ChatSettings(
     <SmoothScroll style={grow} scrollbar={false}>
       <SettingsPageContainer phone={phone()}>
         {props.header}
+        <If
+          when={
+            host.can("conversations.suggestReply") &&
+            host.can("conversations.setReplySuggestions")
+          }
+        >
+          <SettingGroup>
+            <SettingRow
+              name={uiText("chatReplySuggestions")}
+              hint={uiText("chatReplySuggestionsHint", {
+                key: keymap.label(shortcuts.acceptSuggestion),
+              })}
+            >
+              <ToggleSwitch
+                label={uiText("chatReplySuggestions")}
+                checked={
+                  host.section("conversations", "replySuggestions") === true
+                }
+                onChange={(enabled) =>
+                  void host.action(() =>
+                    host.call("conversations", "setReplySuggestions", {
+                      enabled,
+                    }),
+                  )
+                }
+              />
+            </SettingRow>
+          </SettingGroup>
+        </If>
         <If when={!supported()}>
           <EmptyState
             size="page"

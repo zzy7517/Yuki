@@ -28,6 +28,14 @@ SSH 运行占位保存 `RemoteScheduleRun.definition`，包括当时的提示词
 2. 若目标项目在本机，`HostSchedules` 的 1 秒循环按 `nextRunAt` 最早到期优先顺序、受并发上限（默认同时 2 个）约束地原子占位并推进下次触发时间，按 `isolation`（`local` 或独立 Git worktree）准备目录；异步目录检查/worktree 创建完成后、拉起 `oar` 会话前再次核对数据库中的任务状态（若期间被暂停或删除则直接中止，绝不拉起过期会话）；以无人值守选项运行无 `yuki` MCP 工具的 `oar` 会话（遇交互提问 `app_request` 立即中止并记失败），落盘为 `ownContext: true` 且 `taskId: null` 的独立会话，按 `archiveOnFinish` 归档该会话，并写入一条未读的 `kind: "schedule"` 收件箱条目。
 3. 若目标项目在 SSH 主机，主机在每次 SSH 连上时绑定归属、拉取回执并同步计划，单条创建和修改走 `schedules.upsert`；远端守护进程持久化至 `~/.yuki-remote/schedules/state.json`，即便无主机连接也保持驻留并按时触发（同样受并发上限与拉起前暂停/删除围栏保护）。运行结束后若主机在线则经 `schedules.runUpdated` 实时推送，离线则保留在 `pendingRuns` 等待重连拉取，主机按 `run.id` 幂等生成独立会话与收件箱条目并确认回执。
 
+## 项目归档和删除
+
+[项目操作](../../apps/host/src/project-ops.ts)落库后，主机立即暂停该项目的活跃计划，并按机器异步同步。项目软删除会保留计划历史，即使本地已经暂停，主机仍会通知远端。同一机器的同步依次执行。同步途中收到的多次请求合并为下一轮，使用当时的连接和最新计划。
+
+已绑定的守护进程从本机快照中移除归档和删除项目的计划。[旧协议](../../apps/host/src/schedules/legacy-snapshot.ts)只能逐条删除。远端计划 ID、机器、项目及目录必须与本地记录一致，且回执不能指向其他目标。软删除后保留的计划可以用于核对删除目标，不能据此确认回执。
+
+SSH 断开期间远端仍可独立触发，重连时重新同步。项目操作返回成功只表示本机状态已经更新。见[复盘 038](../../postmortem/038-remote-schedule-after-archive.md)。
+
 ## 同一 SSH 账号下的计划归属
 
 一个远端账号可以被多台主机使用。每个连接在首次调度操作前以 `schedules.bind` 绑定本机数据库中持久化的主机 UUID 和目标 SSH 机器 UUID。重连复用这组标识，两个主机或同一主机的两个目标登记互不清空对方的计划。它们仍共享远端 Unix 账号的权限，标识仅用来区分数据归属。

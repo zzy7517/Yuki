@@ -91,6 +91,7 @@ export const STATE_TARGET_SECTIONS = {
     "list",
     "archiveCounts",
     "archiveSettings",
+    "replySuggestions",
     "settings",
     "leaderInstructions",
     "memory",
@@ -243,6 +244,7 @@ export interface StaticStateSectionPayloads {
     list: ConversationSummary[];
     archiveCounts: { chat: number; group: number };
     archiveSettings: ChatArchiveSettings;
+    replySuggestions: boolean;
     settings: ChatNamingSettings;
     leaderInstructions: string;
     memory: MemorySettings;

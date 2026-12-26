@@ -47,6 +47,7 @@ function Fixture() {
   const page = UrlScheme.url()?.split("/").at(-1) ?? "naming";
   const host = createHost();
   const calls = signal<string[]>([]);
+  const suggestions = signal(false);
   const naming = signal<ChatNamingSettings | undefined>(
     page === "empty"
       ? undefined
@@ -66,7 +67,16 @@ function Fixture() {
       ops:
         page === "old"
           ? ["conversations.update"]
-          : ["conversations.setSettings", "conversations.tryTitle"],
+          : [
+              "conversations.setSettings",
+              "conversations.tryTitle",
+              ...(page === "suggestions"
+                ? [
+                    "conversations.suggestReply",
+                    "conversations.setReplySuggestions",
+                  ]
+                : []),
+            ],
       targets: {
         ...state.targets,
         agents: { version: 1, revisions: {}, sections: { list: AGENTS } },
@@ -80,6 +90,7 @@ function Fixture() {
           revisions: {},
           sections: {
             list: [],
+            replySuggestions: suggestions(),
             ...(naming() === undefined ? {} : { settings: naming() }),
           },
         },
@@ -92,6 +103,15 @@ function Fixture() {
       ...log,
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
+    if (action === "setReplySuggestions") {
+      suggestions.set(
+        Boolean(
+          args && typeof args === "object" && "enabled" in args && args.enabled,
+        ),
+      );
+      draw();
+      return { enabled: suggestions() } as T;
+    }
     if (action === "setSettings") {
       naming.set({ ...(naming() ?? NAMING), ...(args as ChatNamingSettings) });
       draw();

@@ -20,7 +20,8 @@
 - 事件折进时间线：`apps/host/src/sessions/fold.ts`。
 - 失败时给人看的那句话：`apps/host/src/sessions/failure.ts`。
 - 禁掉运行时自带的、会把问题问到没人的地方的工具：`disallowedToolsFor`（[launch.ts](../../apps/host/src/sessions/launch.ts)）。
-- [Engine](../../apps/host/src/conversations/engine.ts) 串行执行每个聊天成员的回复。[运行时选择](../../apps/host/src/conversations/runtimes.ts) 让命令查询使用聊天所在机器和目录。[ConversationQuestions](../../apps/host/src/conversations/questions.ts) 让聊天和收件箱共用一份待答记录。回答结束时核对请求 ID，保留等待期间出现的追问。见[并发回归](../../apps/host/test/conversation-concurrency.test.ts)。
+- [Engine](../../apps/host/src/conversations/engine.ts) 分别为聊天和项目协作维护[回合队列](../../apps/host/src/conversations/turn-queue.ts)。同一范围内同一成员的回合依次执行，不同成员可并行。上一轮失败会通知调用方，后续回合仍会启动。只有队尾结束才通知该成员的回合已排空。见[队列测试](../../apps/host/test/turn-queue.test.ts)。
+- [运行时选择](../../apps/host/src/conversations/runtimes.ts) 让命令查询使用聊天所在机器和目录。[ConversationQuestions](../../apps/host/src/conversations/questions.ts) 让聊天和收件箱共用一份待答记录。回答结束时核对请求 ID，保留等待期间出现的追问。见[并发回归](../../apps/host/test/conversation-concurrency.test.ts)。
 
 ## 主机装配与恢复
 
@@ -43,6 +44,12 @@
 [Sessions](../../apps/host/src/sessions/index.ts) 按会话保存任务执行名称。续跑共享名称，重跑从空名称开始。任务详情的 `runs[].sessionTitle` 可缺省，界面只显示最近一次执行者的会话名。审阅会话不触发取名请求。验证见 `session-title.test.ts`、`chat-title.test.ts` 和 `task-runs.test.ts`。
 
 [任务临时会话](../workspace/README.md#任务临时会话何时保存)在首条消息被接受时保存，后续由聊天引擎在任务当前工作目录中独立运行。
+
+## 下一句建议
+
+开启[自动建议下一句](client-capabilities.md#自动建议下一句)后，[主机](../../apps/host/src/conversations/reply-suggestions.ts)按需读取当前会话末条已完成的答复及其对应的用户消息，截取正文，交给原智能体单独生成一条建议。仅支持能限制工具的 Codex 和 Claude Code。沿用 [Sessions.oneshot](../../apps/host/src/sessions/index.ts) 的 `naming` 用途和计费归属，启用 `restricted`，不挂载主机工具。额外调用的用量计入聊天，建议不会进入聊天时间线或原会话上下文。
+
+模型沿用当前聊天的选择。找不到对应的用户消息时跳过生成。请求不阻塞发送。主机最多缓存 64 个聊天的结果，原会话和模型不变时，同一条回复的同一版本共用一次调用。关闭开关会取消在途请求并清空缓存。超时、失败、没有合适的建议或回复过期时返回空结果。验证见[主机测试](../../apps/host/test/reply-suggestions.test.ts)。
 
 ## 原生会话路径持久化
 
@@ -84,6 +91,8 @@
 ## 聊天里的说明和答复
 
 [Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。对 Antigravity 通过 `call_mcp_tool({ ServerName, ToolName, Arguments })` 发起的懒加载 MCP 工具调用，[Fold](../../apps/host/src/sessions/fold.ts)在事件折叠边界将其归一化为 `mcp__<ServerName>__<ToolName>` 与解包后的参数（含延迟到达的 `tool_call_input`；缺少有效 `ServerName`/`ToolName` 或非 Antigravity 运行时保持原样），使 `render_ui`、`show_widget` 及其他 `yuki` / 外部 MCP 工具在实时流式、历史回放、任务折叠视图与产物保存链路中与 Claude/Codex 保持一致。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。
+
+[聊天时间线](../../apps/client/src/pages/chat/conversation-timeline.tsx)区分普通聊天和只读视图。普通聊天的写入权限随连接和会话状态变化。[子智能体](../../apps/client/src/pages/chat/center-subagent-tab.tsx)和[评审记录](../../apps/client/src/pages/tasks/bug-review.tsx)只读，仍可加载历史。子智能体视图保留提纲和文件跳转。只读入口不提供编辑、插入、重试或引用动作，缺少返回操作时也不显示返回按钮。
 
 普通聊天和任务聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[运行记录](../../apps/client/src/pages/chat/process-segments.ts)按插话、执行者进度汇报和任务提交的正式报告分段。等待答复时，当前段的普通说明随进度显示，停止和查看全部留在最新的执行段。早先被插话或汇报隔开的段落可以先收起。出现答复后，同段的普通说明与工具调用合为一条记录。没有工具的说明仍直接可见。中断或失败且没有答复时，保留说明。
 

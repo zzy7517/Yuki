@@ -319,7 +319,7 @@ export function registerProjectOps({
       settings,
       memory,
       projectMoved,
-      onArchived: (projectId) => schedules.onProjectArchived(projectId),
+      onArchived: (projectId) => void schedules.onProjectArchived(projectId),
       now: deps.now ?? Date.now,
     }),
   );
@@ -338,7 +338,7 @@ export function registerProjectOps({
         for (const id of removed) memory.discardProject(id);
         return removed;
       });
-      schedules.onProjectDeleted(deleted);
+      void schedules.onProjectDeleted(deleted);
       await Promise.all(
         deleted.flatMap((id) => {
           const record = beforeById.get(id);

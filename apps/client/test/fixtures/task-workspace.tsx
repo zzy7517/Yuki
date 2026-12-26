@@ -398,6 +398,24 @@ function Fixture(props: {
             : "";
   let syncedOnce = false;
   const sent = signal<string[]>([]);
+  const reviewMessage: MessageView = {
+    id: "check",
+    conversationId: "review",
+    seq: 2,
+    kind: "message",
+    author: "agent",
+    agentId: "ada",
+    text: "Inspecting the parser",
+    thinking: "",
+    status: "done",
+    revision: 1,
+    rootMessageId: null,
+    replyToId: null,
+    mentions: [],
+    createdAt: start,
+    updatedAt: start,
+    data: {},
+  };
   const messages: MessageView[] = props.reply
     ? [
         {
@@ -551,27 +569,8 @@ function Fixture(props: {
         revisions: {},
         sections: {
           timeline: {
-            messages: [
-              {
-                id: "check",
-                conversationId: "review",
-                seq: 1,
-                kind: "message",
-                author: "agent",
-                agentId: "ada",
-                text: "Inspecting the parser",
-                thinking: "",
-                status: "done",
-                revision: 1,
-                rootMessageId: null,
-                replyToId: null,
-                mentions: [],
-                createdAt: start,
-                updatedAt: start,
-                data: {},
-              },
-            ],
-            hasMore: false,
+            messages: [reviewMessage],
+            hasMore: true,
             held: [],
           },
         },
@@ -616,6 +615,7 @@ function Fixture(props: {
     const scope = args as {
       taskId?: string;
       conversationId?: string;
+      beforeSeq?: number;
       projectId?: string;
       directoryId?: string;
       text?: string;
@@ -635,6 +635,25 @@ function Fixture(props: {
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
     if (target === "tasks" && action === "skipBugReview") return { task };
+    if (
+      target === "conversations" &&
+      action === "history" &&
+      scope.conversationId === reviewMessage.conversationId &&
+      scope.beforeSeq === reviewMessage.seq
+    ) {
+      return {
+        conversationId: reviewMessage.conversationId,
+        messages: [
+          {
+            ...reviewMessage,
+            id: "earlier",
+            seq: 1,
+            text: "Reading the input contract",
+          },
+        ],
+        hasMore: false,
+      };
+    }
     if (target === "agents" && action === "resolveRuntime") {
       sent.set([...sent(), JSON.stringify(args)]);
       return { agent: { id: "fresh", runtimeOnly: true } };
