@@ -4,9 +4,10 @@
  * app can start a local host without pnpm or a separate install.
  *
  * Layout inside Yuki.app/Contents/Resources:
- *   nsh/yuki-bootstrap     launcher the client starts
- *   host/node/<arch>/      official Node 24.22.3 for that Mac architecture
- *   host/runtime/          deployed @yuki/host tree, run by that Node
+ *   nsh/yuki-bootstrap         launcher the client starts
+ *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
+ *   host/runtime/              deployed @yuki/host tree, run by that Node
+ *   host/apps/remote/dist/     prebuilt @yuki/remote bundle for SSH deploys
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -24,10 +25,11 @@ import {
   readFileSync,
   readSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const THIN_MACH_O_MAGICS = new Set([
   0xfeedface, // MH_MAGIC (32-bit BE)
@@ -53,12 +55,22 @@ export const DARWIN_NODE = {
   },
 };
 
+export const REMOTE_BUNDLE_FILES = {
+  meta: "yuki-remote.meta.json",
+  program: "yuki-remote.cjs",
+  relay: "yuki-remote-relay.cjs",
+};
+
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+
 export function hostLayout(resources) {
+  const host = join(resources, "host");
   return {
     launcher: join(resources, "nsh", "yuki-bootstrap"),
-    host: join(resources, "host"),
-    runtime: join(resources, "host", "runtime"),
-    node: (arch) => join(resources, "host", "node", arch, "bin", "node"),
+    host,
+    runtime: join(host, "runtime"),
+    remoteDist: join(host, "apps", "remote", "dist"),
+    node: (arch) => join(host, "node", arch, "bin", "node"),
   };
 }
 
@@ -316,6 +328,94 @@ export function deployHost(root, dest) {
   assertUniversalRuntime(dest);
 }
 
+/**
+ * Build fresh `@yuki/remote` SSH deployment artifacts directly into the
+ * packaged `host/apps/remote/dist` directory without modifying the checkout.
+ */
+export function buildEmbeddedRemote(root, dest) {
+  rmSync(dest, { recursive: true, force: true });
+  mkdirSync(dest, { recursive: true });
+  run(
+    process.execPath,
+    [
+      join(root, "scripts", "remote.mjs"),
+      "build",
+      "--out",
+      dest,
+      "--as",
+      "apps/remote/dist",
+    ],
+    root,
+  );
+}
+
+/**
+ * Verify that `host/apps/remote/dist` contains a complete, hash-verified
+ * `@yuki/remote` bundle that `bundleOf` can read directly on a read-only app.
+ */
+export function assertEmbeddedRemote(hostDir) {
+  const remoteDist = join(hostDir, "apps", "remote", "dist");
+  const metaPath = join(remoteDist, REMOTE_BUNDLE_FILES.meta);
+  if (!existsSync(metaPath)) {
+    throw new Error(`Packaged host is missing ${metaPath}`);
+  }
+  let meta;
+  try {
+    meta = JSON.parse(readFileSync(metaPath, "utf8"));
+  } catch (error) {
+    throw new Error(
+      `Packaged remote metadata ${metaPath} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const checks = [
+    {
+      label: "program",
+      file: meta?.file,
+      expectedSha256: meta?.sha256,
+      expectedPath: resolve(remoteDist, REMOTE_BUNDLE_FILES.program),
+    },
+    {
+      label: "relay",
+      file: meta?.relay?.file,
+      expectedSha256: meta?.relay?.sha256,
+      expectedPath: resolve(remoteDist, REMOTE_BUNDLE_FILES.relay),
+    },
+  ];
+  for (const { label, file, expectedSha256, expectedPath } of checks) {
+    if (typeof file !== "string" || file.length === 0 || isAbsolute(file)) {
+      throw new Error(
+        `Packaged remote metadata has invalid ${label} path: ${String(file)}`,
+      );
+    }
+    const resolvedFile = resolve(hostDir, file);
+    if (resolvedFile !== expectedPath) {
+      throw new Error(
+        `Packaged remote metadata ${label} path ${file} resolves to ${resolvedFile}, expected ${expectedPath}`,
+      );
+    }
+    if (
+      typeof expectedSha256 !== "string" ||
+      !SHA256_HEX.test(expectedSha256)
+    ) {
+      throw new Error(
+        `Packaged remote metadata has invalid ${label} sha256: ${String(expectedSha256)}`,
+      );
+    }
+    if (!existsSync(resolvedFile) || !statSync(resolvedFile).isFile()) {
+      throw new Error(`Packaged host is missing ${resolvedFile}`);
+    }
+    if (statSync(resolvedFile).size === 0) {
+      throw new Error(`Packaged remote ${label} is empty: ${resolvedFile}`);
+    }
+    const actualSha256 = sha256(resolvedFile);
+    if (actualSha256 !== expectedSha256) {
+      throw new Error(
+        `Packaged remote ${label} checksum ${actualSha256} does not match metadata ${expectedSha256}`,
+      );
+    }
+  }
+}
+
 export async function embedDesktopHost({ root, bundle, cacheDir }) {
   const resources = join(bundle, "Contents", "Resources");
   const layout = hostLayout(resources);
@@ -340,6 +440,7 @@ export async function embedDesktopHost({ root, bundle, cacheDir }) {
     chmodSync(layout.node(arch), 0o755);
   }
   deployHost(root, layout.runtime);
+  buildEmbeddedRemote(root, layout.remoteDist);
   writeFileSync(layout.launcher, launcherScript());
   chmodSync(layout.launcher, 0o755);
   return layout;
@@ -357,5 +458,6 @@ export function assertEmbedded(bundle) {
     if (!existsSync(path)) throw new Error(`Packaged host is missing ${path}`);
   }
   assertUniversalRuntime(layout.runtime);
+  assertEmbeddedRemote(layout.host);
   return layout;
 }

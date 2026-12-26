@@ -34,8 +34,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import {
+  createReadStream,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
 import type { SshConnectionStage, SshFailure } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
 import {
@@ -1015,6 +1021,24 @@ export class Deployer {
 }
 
 /**
+ * Resolve the root directory containing `apps/remote/dist` from the `@yuki/host` package root
+ * (`apps/host` in a source checkout, or `Contents/Resources/host/runtime` in a packaged app).
+ * Prefers the packaged sibling layout (`../apps/remote/dist`) when present, and falls back to
+ * the monorepo checkout root (`../..`).
+ */
+export function remoteBundleRootOf(hostDir: string): string {
+  const packaged = resolve(hostDir, "..");
+  if (
+    existsSync(
+      join(packaged, "apps", "remote", "dist", "yuki-remote.meta.json"),
+    )
+  ) {
+    return packaged;
+  }
+  return resolve(hostDir, "..", "..");
+}
+
+/**
  * Where the built program is: `apps/remote/dist`, built by `scripts/remote.mjs` when it is not or
  * when what it is made of is newer. Built once while it goes; a build that did not go is not kept,
  * and the next connection builds again.
@@ -1029,14 +1053,31 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
           const parsed = JSON.parse(
             readFileSync(join(dist, "yuki-remote.meta.json"), "utf8"),
           ) as {
-            file: string;
-            sha256: string;
-            relay: { file: string; sha256: string };
+            file?: unknown;
+            sha256?: unknown;
+            relay?: { file?: unknown; sha256?: unknown };
           };
-          // The build names its files from the checkout's root.
+          if (
+            typeof parsed.file !== "string" ||
+            parsed.file.length === 0 ||
+            typeof parsed.sha256 !== "string" ||
+            parsed.sha256.length === 0 ||
+            typeof parsed.relay?.file !== "string" ||
+            parsed.relay.file.length === 0 ||
+            typeof parsed.relay.sha256 !== "string" ||
+            parsed.relay.sha256.length === 0
+          ) {
+            return null;
+          }
+          // The build names its files from the checkout's root (or packaged `Resources/host`).
+          const program = join(root, parsed.file);
+          const relay = join(root, parsed.relay.file);
+          if (!statSync(program).isFile() || !statSync(relay).isFile()) {
+            return null;
+          }
           return {
-            program: join(root, parsed.file),
-            relay: join(root, parsed.relay.file),
+            program,
+            relay,
             sha256: parsed.sha256,
             relaySha256: parsed.relay.sha256,
           };

@@ -56,12 +56,14 @@ import {
   registerUpgrade,
   remoteStanding,
   supervisorFromEnv,
+  upgradeDirsOf,
   type UpgradeDirs,
   type UpgradeTimings,
   Upgrader,
 } from "./upgrade";
 import { PriceCatalog } from "./usage/pricing";
 import type { Timings } from "./ssh/connection";
+import { remoteBundleRootOf } from "./ssh/deploy";
 import { SshHosts, type RemoteHostOptions } from "./ssh/hosts";
 import { messageOf, Store } from "./store";
 
@@ -563,7 +565,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
       ? {}
       : { timings: options.upgrade.timings }),
     ...(options.upgrade?.dirs === undefined
-      ? {}
+      ? options.upgrade?.root === undefined
+        ? {
+            dirs: {
+              ...upgradeDirsOf(checkoutRoot()),
+              remote: join(
+                remoteBundleRootOf(
+                  resolve(dirname(fileURLToPath(import.meta.url)), ".."),
+                ),
+                "apps",
+                "remote",
+                "dist",
+              ),
+            },
+          }
+        : {}
       : { dirs: options.upgrade.dirs }),
     ...(options.upgrade?.env === undefined ? {} : { env: options.upgrade.env }),
     ...(options.upgrade?.webDir === undefined

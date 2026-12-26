@@ -101,7 +101,13 @@ import {
   sshConfigWorldOf,
 } from "./config-hosts";
 import { type Link, Links, MASTER, TIMINGS, type Timings } from "./connection";
-import { bundleOf, Deployer, type Machine, type RemoteBundle } from "./deploy";
+import {
+  bundleOf,
+  Deployer,
+  remoteBundleRootOf,
+  type Machine,
+  type RemoteBundle,
+} from "./deploy";
 import { SshRefused, UNREADABLE } from "./failure";
 import { KnownHosts } from "./knownhosts";
 import type { NodeOptions } from "./node-runtime";
@@ -311,7 +317,9 @@ export class SshHosts {
       bundle:
         remote.bundle ??
         bundleOf(
-          join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", ".."),
+          remoteBundleRootOf(
+            join(dirname(fileURLToPath(import.meta.url)), "..", ".."),
+          ),
         ),
       node: remote.node ?? { dir: join(options.dataDir, "node") },
       ...(remote.daemonArgs === undefined

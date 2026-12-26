@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -17,8 +19,11 @@ import { test } from "node:test";
 import {
   DARWIN_NODE,
   NODE_VERSION,
+  REMOTE_BUNDLE_FILES,
   assertEmbedded,
+  assertEmbeddedRemote,
   assertUniversalRuntime,
+  buildEmbeddedRemote,
   checkHostEntry,
   deployHostArgs,
   findMachOBinaries,
@@ -69,6 +74,10 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
     "/App/Contents/Resources/host/node/arm64/bin/node",
   );
   assert.equal(layout.runtime, "/App/Contents/Resources/host/runtime");
+  assert.equal(
+    layout.remoteDist,
+    "/App/Contents/Resources/host/apps/remote/dist",
+  );
 });
 
 test("the launcher starts the packaged host with the matching Node", () => {
@@ -173,7 +182,48 @@ test("assertUniversalRuntime rejects single-arch or empty native stores and acce
   assertUniversalRuntime(dir);
 });
 
-test("a bundle without the host payload or universal native packages is not a packaged desktop host", (t) => {
+function writeValidRemoteFixture(remoteDist) {
+  mkdirSync(remoteDist, { recursive: true });
+  const programBody = "module.exports = 'remote-program';\n";
+  const relayBody = "module.exports = 'remote-relay';\n";
+  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.program), programBody);
+  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.relay), relayBody);
+  const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+  writeFileSync(
+    join(remoteDist, REMOTE_BUNDLE_FILES.meta),
+    `${JSON.stringify(
+      {
+        file: `apps/remote/dist/${REMOTE_BUNDLE_FILES.program}`,
+        sha256: sha256(programBody),
+        relay: {
+          file: `apps/remote/dist/${REMOTE_BUNDLE_FILES.relay}`,
+          sha256: sha256(relayBody),
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+function setReadOnlyRecursive(rootDir, readOnly) {
+  const walk = (dir) => {
+    if (!readOnly) chmodSync(dir, 0o755);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else {
+        chmodSync(full, readOnly ? 0o444 : 0o644);
+      }
+    }
+    if (readOnly) chmodSync(dir, 0o555);
+  };
+  walk(rootDir);
+}
+
+test("a bundle without the host payload, universal native packages, or remote dist is not a packaged desktop host", (t) => {
   assert.throws(() => assertEmbedded("/missing/Yuki.app"), /missing/);
 
   const bundle = mkdtempSync(join(tmpdir(), "yuki-bundle-"));
@@ -196,7 +246,173 @@ test("a bundle without the host payload or universal native packages is not a pa
   assert.throws(() => assertEmbedded(bundle), /missing Darwin native/u);
 
   mkdirSync(join(pnpmDir, "@esbuild+darwin-x64@0.28.2"), { recursive: true });
+  assert.throws(
+    () => assertEmbedded(bundle),
+    /missing.*yuki-remote\.meta\.json/u,
+  );
+
+  writeValidRemoteFixture(layout.remoteDist);
   assert.equal(assertEmbedded(bundle).runtime, layout.runtime);
+});
+
+test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-mismatched remote artifacts", (t) => {
+  const hostDir = mkdtempSync(join(tmpdir(), "yuki-remote-assert-"));
+  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  const remoteDist = join(hostDir, "apps", "remote", "dist");
+
+  assert.throws(
+    () => assertEmbeddedRemote(hostDir),
+    /missing.*yuki-remote\.meta\.json/u,
+  );
+
+  mkdirSync(remoteDist, { recursive: true });
+  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.meta), "{not-json");
+  assert.throws(() => assertEmbeddedRemote(hostDir), /not valid JSON/u);
+
+  writeValidRemoteFixture(remoteDist);
+  assertEmbeddedRemote(hostDir);
+
+  // Tamper with relay bytes -> checksum mismatch
+  writeFileSync(
+    join(remoteDist, REMOTE_BUNDLE_FILES.relay),
+    "module.exports = 'tampered';\n",
+  );
+  assert.throws(() => assertEmbeddedRemote(hostDir), /relay checksum/u);
+
+  // Empty program file -> rejected
+  writeValidRemoteFixture(remoteDist);
+  writeFileSync(join(remoteDist, REMOTE_BUNDLE_FILES.program), "");
+  assert.throws(() => assertEmbeddedRemote(hostDir), /program is empty/u);
+
+  // Missing relay file -> rejected
+  writeValidRemoteFixture(remoteDist);
+  rmSync(join(remoteDist, REMOTE_BUNDLE_FILES.relay));
+  assert.throws(
+    () => assertEmbeddedRemote(hostDir),
+    /missing.*yuki-remote-relay\.cjs/u,
+  );
+
+  // Absolute path in meta -> rejected
+  writeValidRemoteFixture(remoteDist);
+  const metaPath = join(remoteDist, REMOTE_BUNDLE_FILES.meta);
+  const badMeta = JSON.parse(readFileSync(metaPath, "utf8"));
+  badMeta.file = join(remoteDist, REMOTE_BUNDLE_FILES.program);
+  writeFileSync(metaPath, `${JSON.stringify(badMeta, null, 2)}\n`);
+  assert.throws(() => assertEmbeddedRemote(hostDir), /invalid program path/u);
+});
+
+test("buildEmbeddedRemote builds fresh remote artifacts directly into Resources/host/apps/remote/dist and passes read-only verification", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-build-remote-"));
+  t.after(() => {
+    setReadOnlyRecursive(dir, false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
+  buildEmbeddedRemote(repoRoot, layout.remoteDist);
+  assertEmbeddedRemote(layout.host);
+
+  const meta = JSON.parse(
+    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
+  );
+  assert.equal(meta.file, "apps/remote/dist/yuki-remote.cjs");
+  assert.equal(meta.relay.file, "apps/remote/dist/yuki-remote-relay.cjs");
+
+  // Simulate read-only App Translocation mount and verify metadata + files stay readable.
+  setReadOnlyRecursive(layout.host, true);
+  assertEmbeddedRemote(layout.host);
+});
+
+test("relocated read-only Yuki.app host loads embedded remote bundle via bundleOf without scripts/", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
+  const home = mkdtempSync(join(tmpdir(), "yuki-packaged-home-"));
+  t.after(() => {
+    setReadOnlyRecursive(dir, false);
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const root = resolve(import.meta.dirname, "..");
+  const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
+
+  function stage(source, dest) {
+    const from = join(root, source);
+    cpSync(join(from, "src"), join(dest, "src"), { recursive: true });
+    const manifest = readFileSync(join(from, "package.json"), "utf8");
+    writeFileSync(join(dest, "package.json"), manifest);
+    for (const name of Object.keys(JSON.parse(manifest).dependencies)) {
+      const link = join(dest, "node_modules", name);
+      mkdirSync(dirname(link), { recursive: true });
+      if (name === "@yuki/remote" || name === "@yuki/places") {
+        const folder = name.split("/")[1];
+        const pkg = join(
+          dest,
+          "node_modules/.pnpm",
+          folder,
+          "node_modules",
+          name,
+        );
+        stage(folder === "remote" ? "apps/remote" : "packages/places", pkg);
+        symlinkSync(relative(dirname(link), pkg), link);
+      } else {
+        symlinkSync(join(from, "node_modules", name), link);
+      }
+    }
+  }
+
+  stage("apps/host", layout.runtime);
+  cpSync(
+    join(root, "apps/remote/library-migrations.json"),
+    join(layout.runtime, "node_modules/@yuki/remote/library-migrations.json"),
+  );
+  linkBrokerHostSource(layout.runtime);
+  buildEmbeddedRemote(root, layout.remoteDist);
+  assertEmbeddedRemote(layout.host);
+
+  const expectedMeta = JSON.parse(
+    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
+  );
+
+  // Lock the entire packaged app tree read-only (App Translocation simulation).
+  setReadOnlyRecursive(join(dir, "Yuki.app"), true);
+
+  const probe = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "--input-type=module",
+      "-e",
+      `
+      import { dirname, join } from "node:path";
+      import { fileURLToPath } from "node:url";
+      import { bundleOf, remoteBundleRootOf } from "./src/ssh/deploy.ts";
+      const hostsUrl = new URL("./src/ssh/hosts.ts", import.meta.url);
+      const hostDir = join(dirname(fileURLToPath(hostsUrl)), "..", "..");
+      const root = remoteBundleRootOf(hostDir);
+      const loaded = await bundleOf(root)();
+      process.stdout.write(JSON.stringify({ root, loaded }));
+      `,
+    ],
+    {
+      cwd: layout.runtime,
+      env: { HOME: home, PATH: "/usr/bin:/bin", YUKI_PACKAGED: "1" },
+      encoding: "utf8",
+      timeout: 60_000,
+    },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  const { root: resolvedRoot, loaded } = JSON.parse(probe.stdout);
+  assert.equal(resolvedRoot, layout.host);
+  assert.equal(
+    loaded.program,
+    join(layout.remoteDist, REMOTE_BUNDLE_FILES.program),
+  );
+  assert.equal(
+    loaded.relay,
+    join(layout.remoteDist, REMOTE_BUNDLE_FILES.relay),
+  );
+  assert.equal(loaded.sha256, expectedMeta.sha256);
+  assert.equal(loaded.relaySha256, expectedMeta.relay.sha256);
 });
 
 test("the relocated host loads its real entry and local broker outside the workspace", (t) => {
