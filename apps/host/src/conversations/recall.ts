@@ -58,3 +58,153 @@ export class HeldRecalls {
     }
   }
 }
+
+/** Default editing lease duration (5 minutes): prevents indefinite queue deadlock if a client leaves. */
+export const QUEUED_EDIT_LEASE_MS = 5 * 60 * 1000;
+
+export interface QueuedEditLease {
+  readonly editingStartedAt: number;
+  readonly expiresAt: number;
+}
+
+interface QueuedEditEntry {
+  conversationId: string;
+  messageId: string;
+  editingStartedAt: number;
+  expiresAt: number;
+  /** Queued replies withdrawn from native runtime holds or skipped by `#execute` while locked. */
+  pendingReplies: Set<string>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+export interface ReleasedQueuedEdit {
+  conversationId: string;
+  messageId: string;
+  repliesToReschedule: Set<string>;
+}
+
+/**
+ * In-memory timed lease registry for queued messages being edited in place.
+ *
+ * - A lease prevents the scheduler from starting that queued message until saved, unlocked, or
+ *   expired.
+ * - Renewals push `expiresAt` forward while keeping the original `editingStartedAt`.
+ * - Tracks replies withdrawn from native runtime queues or skipped by the host scheduler in a
+ *   single `pendingReplies` set so releasing or expiring the lease reschedules them cleanly.
+ */
+export class QueuedEditLocks {
+  readonly #entries = new Map<string, QueuedEditEntry>();
+  readonly #withdrawingReplies = new Set<string>();
+  readonly #now: () => number;
+  #leaseMs: number;
+
+  constructor(options?: { now?: () => number; leaseMs?: number }) {
+    this.#now = options?.now ?? Date.now;
+    this.#leaseMs = options?.leaseMs ?? QUEUED_EDIT_LEASE_MS;
+  }
+
+  setLeaseMs(ms: number): void {
+    this.#leaseMs = Math.max(1, ms);
+  }
+
+  /** Active lease metadata if the message is currently locked and unexpired. */
+  leaseOf(messageId: string): QueuedEditLease | undefined {
+    const entry = this.#entries.get(messageId);
+    if (entry === undefined) return undefined;
+    if (this.#now() >= entry.expiresAt) return undefined;
+    return {
+      editingStartedAt: entry.editingStartedAt,
+      expiresAt: entry.expiresAt,
+    };
+  }
+
+  isLocked(messageId: string): boolean {
+    return this.leaseOf(messageId) !== undefined;
+  }
+
+  /** True if the entry exists for this conversation (including renewals). */
+  belongsTo(conversationId: string, messageId: string): boolean {
+    return this.#entries.get(messageId)?.conversationId === conversationId;
+  }
+
+  /** Acquire a new lease or renew an existing one. */
+  lock(
+    conversationId: string,
+    messageId: string,
+    onExpire: (released: ReleasedQueuedEdit) => void,
+    initialPendingReplies?: readonly string[],
+  ): QueuedEditLease {
+    const now = this.#now();
+    const expiresAt = now + this.#leaseMs;
+    const existing = this.#entries.get(messageId);
+    const entry: QueuedEditEntry = existing ?? {
+      conversationId,
+      messageId,
+      editingStartedAt: now,
+      expiresAt,
+      pendingReplies: new Set(),
+      timer: undefined,
+    };
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    entry.expiresAt = expiresAt;
+    if (initialPendingReplies) {
+      for (const id of initialPendingReplies) entry.pendingReplies.add(id);
+    }
+    entry.timer = setTimeout(() => {
+      if (this.#entries.get(messageId) !== entry) return;
+      const released = this.release(messageId);
+      if (released) onExpire(released);
+    }, this.#leaseMs);
+    this.#entries.set(messageId, entry);
+    return {
+      editingStartedAt: entry.editingStartedAt,
+      expiresAt: entry.expiresAt,
+    };
+  }
+
+  /** Mark a reply as being withdrawn from native runtime queueing so `#scheduleHeld` preserves it. */
+  beginWithdrawal(replyId: string): void {
+    this.#withdrawingReplies.add(replyId);
+  }
+
+  /** Consume the withdrawal marker once inside `#scheduleHeld` (or rollback if withdrawal failed). */
+  consumeWithdrawal(replyId: string): boolean {
+    return this.#withdrawingReplies.delete(replyId);
+  }
+
+  /** Record a queued reply skipped by `#execute` while its message was locked for editing. */
+  markDeferred(messageId: string, replyId: string): void {
+    this.#entries.get(messageId)?.pendingReplies.add(replyId);
+  }
+
+  /** Release a lease and return all reply ids that need to be rescheduled. */
+  release(messageId: string): ReleasedQueuedEdit | undefined {
+    const entry = this.#entries.get(messageId);
+    if (entry === undefined) return undefined;
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    this.#entries.delete(messageId);
+    return {
+      conversationId: entry.conversationId,
+      messageId: entry.messageId,
+      repliesToReschedule: new Set(entry.pendingReplies),
+    };
+  }
+
+  /** Release every lease held inside `conversationId` (e.g. on stop or rewind). */
+  clearConversation(conversationId: string): void {
+    for (const [messageId, entry] of [...this.#entries]) {
+      if (entry.conversationId !== conversationId) continue;
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      this.#entries.delete(messageId);
+    }
+  }
+
+  /** Cancel all pending lease timers on host shutdown. */
+  dispose(): void {
+    for (const entry of this.#entries.values()) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+    }
+    this.#entries.clear();
+    this.#withdrawingReplies.clear();
+  }
+}

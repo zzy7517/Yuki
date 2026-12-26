@@ -12,6 +12,7 @@ import {
   createHeldQueueController,
   type HeldQueueController,
 } from "./composer-outbox-controller";
+import { isQueuedMessageEditing } from "./queued-message-edit";
 
 /** More names than this read as a list nobody reads: say "them" instead. */
 const MAX_NAMES = 3;
@@ -101,13 +102,22 @@ export function HeldMessages(props: {
             const id = message().id;
             const focused = signal(false);
             const mine = () => queue().busyKind(id);
+            const editing = () =>
+              isQueuedMessageEditing(message(), queue().editingId());
+            const inPlace = () => queue().supportsInPlaceEdit();
             const names = () => waitingNames(message(), nameOf);
             effect(() => {
               if (!focused()) return;
               return keymap.bind(
                 {
-                  e: () => void queue().take(message(), "pull"),
-                  delete: () => void queue().take(message(), "drop"),
+                  e: () => {
+                    if (editing()) queue().focusEditor();
+                    else if (inPlace()) void queue().startEdit(message());
+                    else void queue().take(message(), "pull");
+                  },
+                  delete: () => {
+                    if (!editing()) void queue().take(message(), "drop");
+                  },
                 },
                 { when: "always" },
               );
@@ -117,6 +127,7 @@ export function HeldMessages(props: {
                 ? uiText("queueWaitsFor", { names: names() })
                 : uiText("queueAfterPrevious");
             const head = () => {
+              if (editing()) return uiText("queueEditing");
               const kind = mine();
               const doing =
                 kind === "pull"
@@ -130,9 +141,11 @@ export function HeldMessages(props: {
             };
             return (
               <View
+                testID={editing() ? "queued-row-editing" : undefined}
                 focusable
                 onFocus={() => focused.set(true)}
                 onBlur={() => focused.set(false)}
+                onPress={editing() ? () => queue().focusEditor() : undefined}
                 accessibilityLabel={uiText("queueLabel", {
                   text: message().text,
                 })}
@@ -148,14 +161,20 @@ export function HeldMessages(props: {
                   paddingVertical: space[4],
                   borderWidth: 1,
                   borderRadius: radius.md,
-                  borderColor: c().border,
+                  borderColor: editing() ? c().strong : c().border,
                   backgroundColor: c().surface,
+                  opacity: editing() ? opacity.muted : 1,
+                  cursor: editing() ? "pointer" : "default",
                 }}
               >
-                <Icon name="routines" size={icon.sm} tone="muted" />
+                <Icon
+                  name={editing() ? "pencil" : "routines"}
+                  size={icon.sm}
+                  tone="muted"
+                />
                 <Label
                   variant="caption"
-                  tone="muted"
+                  tone={editing() ? "mutedInk" : "muted"}
                   lines={1}
                   style={{
                     flexShrink: 1,
@@ -188,7 +207,7 @@ export function HeldMessages(props: {
                     {message().text}
                   </Label>
                 </View>
-                <If when={props.messages.length > 1 && !mine()}>
+                <If when={props.messages.length > 1 && !mine() && !editing()}>
                   <Label
                     variant="caption"
                     tone="muted"
@@ -197,44 +216,53 @@ export function HeldMessages(props: {
                     {`${index() + 1} / ${props.messages.length}`}
                   </Label>
                 </If>
-                <View style={{ ...row, gap: space[2], flexShrink: 0 }}>
-                  <Button
-                    label={uiText("queuePullBack")}
-                    accessibilityLabel={uiText("queuePullBackLabel", {
-                      text: message().text,
-                    })}
-                    tooltip={uiText("queuePullBackShortcut")}
-                    icon="return"
-                    iconOnly
-                    iconSize={icon.sm}
-                    tone="ghost"
-                    labelTone="muted"
-                    hoverTone="ink"
-                    size={actionSize()}
-                    disabled={!!mine()}
-                    onPress={() => {
-                      if (!mine()) void queue().take(message(), "pull");
-                    }}
-                  />
-                  <Button
-                    label={uiText("queueDrop")}
-                    accessibilityLabel={uiText("queueDropLabel", {
-                      text: message().text,
-                    })}
-                    tooltip={uiText("queueDrop")}
-                    icon="close"
-                    iconOnly
-                    iconSize={icon.sm}
-                    tone="ghost"
-                    labelTone="muted"
-                    hoverTone="ink"
-                    size={actionSize()}
-                    disabled={!!mine()}
-                    onPress={() => {
-                      if (!mine()) void queue().take(message(), "drop");
-                    }}
-                  />
-                </View>
+                <If when={!editing()}>
+                  <View style={{ ...row, gap: space[2], flexShrink: 0 }}>
+                    <Button
+                      label={uiText(inPlace() ? "queueEdit" : "queuePullBack")}
+                      accessibilityLabel={uiText(
+                        inPlace() ? "queueEditLabel" : "queuePullBackLabel",
+                        {
+                          text: message().text,
+                        },
+                      )}
+                      tooltip={uiText(
+                        inPlace() ? "queueEdit" : "queuePullBackShortcut",
+                      )}
+                      icon={inPlace() ? "pencil" : "return"}
+                      iconOnly
+                      iconSize={icon.sm}
+                      tone="ghost"
+                      labelTone="muted"
+                      hoverTone="ink"
+                      size={actionSize()}
+                      disabled={!!mine()}
+                      onPress={() => {
+                        if (mine()) return;
+                        if (inPlace()) void queue().startEdit(message());
+                        else void queue().take(message(), "pull");
+                      }}
+                    />
+                    <Button
+                      label={uiText("queueDrop")}
+                      accessibilityLabel={uiText("queueDropLabel", {
+                        text: message().text,
+                      })}
+                      tooltip={uiText("queueDrop")}
+                      icon="close"
+                      iconOnly
+                      iconSize={icon.sm}
+                      tone="ghost"
+                      labelTone="muted"
+                      hoverTone="ink"
+                      size={actionSize()}
+                      disabled={!!mine()}
+                      onPress={() => {
+                        if (!mine()) void queue().take(message(), "drop");
+                      }}
+                    />
+                  </View>
+                </If>
               </View>
             );
           }}

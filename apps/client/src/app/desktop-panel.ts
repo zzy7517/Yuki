@@ -26,7 +26,12 @@ function preference(key: string, initial: boolean) {
 }
 
 const panel = preference("yuki.panel.open", true);
+const sidebarCollapsed = preference("yuki.sidebar.collapsed", false);
 
 export function useDesktopPanel() {
   return panel;
+}
+
+export function useDesktopSidebarCollapsed() {
+  return sidebarCollapsed;
 }

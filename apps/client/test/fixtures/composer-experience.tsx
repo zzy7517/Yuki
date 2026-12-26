@@ -40,6 +40,7 @@ function makeAgent(id: string, name: string): AgentView {
 function Fixture() {
   const url = UrlScheme.url() ?? "";
   const widthOverride = Number(/width=(\d+)/.exec(url)?.[1] ?? 0) || undefined;
+  const inPlace = url.includes("inPlace=1");
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
 
@@ -72,6 +73,13 @@ function Fixture() {
       "conversations.stop",
       "conversations.attach",
       "conversations.recall",
+      ...(inPlace
+        ? [
+            "conversations.editQueuedLock",
+            "conversations.editQueuedUnlock",
+            "conversations.editQueuedSave",
+          ]
+        : []),
       "conversations.dictation",
       "conversations.commands",
       "inbox.answer",
@@ -136,6 +144,53 @@ function Fixture() {
       const id = String(args?.messageId ?? "");
       held.update((list) => list.filter((item) => item.id !== id));
       return { recalled: true };
+    }
+    if (target === "conversations" && action === "editQueuedLock") {
+      const id = String(args?.messageId ?? "");
+      const exists = held().some((item) => item.id === id);
+      if (!exists) return { conversationId: "conv-exp", locked: false };
+      held.update((list) =>
+        list.map((item) =>
+          item.id === id
+            ? { ...item, data: { ...item.data, editing: true } }
+            : item,
+        ),
+      );
+      return {
+        conversationId: "conv-exp",
+        locked: true,
+        expiresAt: Date.now() + 300_000,
+      };
+    }
+    if (target === "conversations" && action === "editQueuedUnlock") {
+      const id = String(args?.messageId ?? "");
+      held.update((list) =>
+        list.map((item) =>
+          item.id === id
+            ? { ...item, data: { ...item.data, editing: false } }
+            : item,
+        ),
+      );
+      return { conversationId: "conv-exp", unlocked: true };
+    }
+    if (target === "conversations" && action === "editQueuedSave") {
+      const id = String(args?.messageId ?? "");
+      const text = String(args?.text ?? "");
+      let savedMessage: MessageView | undefined;
+      held.update((list) =>
+        list.map((item) => {
+          if (item.id !== id) return item;
+          savedMessage = {
+            ...item,
+            text,
+            data: { ...item.data, editing: false },
+          };
+          return savedMessage;
+        }),
+      );
+      return savedMessage
+        ? { conversationId: "conv-exp", saved: true, message: savedMessage }
+        : { conversationId: "conv-exp", saved: false };
     }
     if (target === "conversations" && action === "send") {
       return {
@@ -237,6 +292,14 @@ function Fixture() {
             >
               <View style={{ flexDirection: "row", gap: 4, padding: 4 }}>
                 <Button label="Queue two" onPress={addHeldMessages} />
+                <Button
+                  label="Deliver first held"
+                  onPress={() =>
+                    held.update((list) =>
+                      list.filter((item) => item.id !== "held-1"),
+                    )
+                  }
+                />
                 <Button label="Arrive question" onPress={arriveQuestion} />
                 <Button
                   label="Clear question"

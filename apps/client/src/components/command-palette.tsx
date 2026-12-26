@@ -1,6 +1,6 @@
 import type { IconName } from "./icons";
 import type { ViewRef } from "nsh";
-import { computed, effect, signal, View } from "nsh";
+import { computed, effect, keymap, signal, View } from "nsh";
 import { uiText } from "../i18n";
 import { formatUnread } from "../services/unread";
 import { Modal, dialogWidth } from "../ui/dialog";
@@ -15,6 +15,8 @@ export interface PaletteCommand {
   id: string;
   label: string;
   icon?: IconName;
+  /** Shortcut keystroke displayed in platform notation (e.g. `shortcuts.zen`). */
+  shortcut?: string;
   run: () => void;
 }
 
@@ -112,6 +114,7 @@ export function CommandPalette(props: {
         key: `c:${command.id}`,
         kind: "command",
         label: command.label,
+        detail: command.shortcut ? keymap.label(command.shortcut) : undefined,
         icon: command.icon,
         run: command.run,
       });

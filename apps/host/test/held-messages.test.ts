@@ -262,3 +262,219 @@ it("advances lastSeq after a natively queued turn settles so the next turn does 
     expect(inputs.at(-1)).not.toContain("queued-once-marker");
   });
 });
+
+it("skips a lease-locked queued message so later unlocked items run, then sends the saved replacement", async () => {
+  await withBusyChat(async (w, conversationId, inputs, release) => {
+    const a = await w.send({
+      conversationId,
+      text: "alpha-draft",
+      mode: "queue",
+    });
+    const b = await w.send({
+      conversationId,
+      text: "beta-unlocked",
+      mode: "queue",
+    });
+
+    // Both queued items appear in timeline.held before starting.
+    const beforeLock = w.host.product.views.timeline(conversationId).held;
+    expect(beforeLock.map((m) => m.id)).toEqual([a.message.id, b.message.id]);
+
+    // Lock `a` for in-place editing; timeline.held marks it as editing.
+    const locked = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(locked.locked).toBe(true);
+    expect(typeof locked.expiresAt).toBe("number");
+    const duringLock = w.host.product.views.timeline(conversationId).held;
+    expect(duringLock.find((m) => m.id === a.message.id)?.data.editing).toBe(
+      true,
+    );
+    expect(
+      duringLock.find((m) => m.id === b.message.id)?.data.editing,
+    ).toBeUndefined();
+
+    // Finish the first turn: scheduler skips locked `a` and delivers unlocked `b`.
+    release();
+    await w.settled(conversationId, replyId(b), "done");
+    expect(inputs.slice(1)).toEqual(["beta-unlocked"]);
+    expect(w.host.product.engine.timeline.get(replyId(a))?.status).toBe(
+      "queued",
+    );
+
+    // Save edited text for `a` in place -> releases lock and runs with the updated wording.
+    const saved = await w.call<ConversationResults["editQueuedSave"]>(
+      "conversations",
+      "editQueuedSave",
+      {
+        conversationId,
+        messageId: a.message.id,
+        text: "alpha-revised",
+      },
+    );
+    expect(saved.saved).toBe(true);
+    expect(saved.message?.text).toBe("alpha-revised");
+    await w.settled(conversationId, replyId(a), "done");
+    expect(inputs.slice(1)).toEqual([
+      "beta-unlocked",
+      expect.stringContaining("alpha-revised"),
+    ]);
+    expect(inputs[2]).not.toContain("alpha-draft");
+    expect(w.host.product.views.timeline(conversationId).held).toEqual([]);
+  });
+});
+
+it("unlocking a queued edit immediately releases the lock and runs the original message", async () => {
+  await withBusyChat(async (w, conversationId, inputs, release) => {
+    const a = await w.send({
+      conversationId,
+      text: "keep-original",
+      mode: "queue",
+    });
+    const locked = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(locked.locked).toBe(true);
+
+    release();
+    // Wait briefly for the first turn to finish while `a` stays locked and queued.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(w.host.product.engine.timeline.get(replyId(a))?.status).toBe(
+      "queued",
+    );
+    expect(inputs.slice(1)).toEqual([]);
+
+    const unlocked = await w.call<ConversationResults["editQueuedUnlock"]>(
+      "conversations",
+      "editQueuedUnlock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(unlocked.unlocked).toBe(true);
+    await w.settled(conversationId, replyId(a), "done");
+    expect(inputs.slice(1)).toEqual([expect.stringContaining("keep-original")]);
+  });
+});
+
+it("auto-releases an unattended queued-edit lease after expiry so the queue never deadlocks", async () => {
+  await withBusyChat(async (w, conversationId, inputs, release) => {
+    w.host.product.engine.setQueuedEditLeaseMs(120);
+    const a = await w.send({
+      conversationId,
+      text: "auto-expire-item",
+      mode: "queue",
+    });
+    const firstLock = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(firstLock.locked).toBe(true);
+
+    release();
+    // Renew once before expiry to verify lease renewal extends protection.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const renewed = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(renewed.locked).toBe(true);
+    expect(renewed.expiresAt ?? 0).toBeGreaterThanOrEqual(
+      firstLock.expiresAt ?? 0,
+    );
+    expect(w.host.product.engine.timeline.get(replyId(a))?.status).toBe(
+      "queued",
+    );
+
+    // Stop renewing: lease expires and host automatically delivers `a`.
+    await w.settled(conversationId, replyId(a), "done");
+    expect(inputs.slice(1)).toEqual([
+      expect.stringContaining("auto-expire-item"),
+    ]);
+  });
+});
+
+it("refuses editQueuedLock and editQueuedSave once a message has already started running", async () => {
+  await withBusyChat(async (w, conversationId, _inputs, release) => {
+    const a = await w.send({
+      conversationId,
+      text: "already-started",
+      mode: "queue",
+    });
+    release();
+    await w.settled(conversationId, replyId(a), "done");
+
+    const locked = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(locked.locked).toBe(false);
+
+    const saved = await w.call<ConversationResults["editQueuedSave"]>(
+      "conversations",
+      "editQueuedSave",
+      {
+        conversationId,
+        messageId: a.message.id,
+        text: "too-late-edit",
+      },
+    );
+    expect(saved.saved).toBe(false);
+    expect(w.host.product.engine.timeline.get(a.message.id)?.text).toBe(
+      "already-started",
+    );
+  });
+});
+
+it("handles repeated lock/unlock/re-lock/save cycles cleanly while Turn 1 is still busy", async () => {
+  await withBusyChat(async (w, conversationId, inputs, release) => {
+    const a = await w.send({
+      conversationId,
+      text: "first-version",
+      mode: "queue",
+    });
+
+    // Lock, cancel (unlock), then lock again and save before Turn 1 finishes.
+    const lock1 = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(lock1.locked).toBe(true);
+
+    const unlock1 = await w.call<ConversationResults["editQueuedUnlock"]>(
+      "conversations",
+      "editQueuedUnlock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(unlock1.unlocked).toBe(true);
+
+    const lock2 = await w.call<ConversationResults["editQueuedLock"]>(
+      "conversations",
+      "editQueuedLock",
+      { conversationId, messageId: a.message.id },
+    );
+    expect(lock2.locked).toBe(true);
+
+    const saved = await w.call<ConversationResults["editQueuedSave"]>(
+      "conversations",
+      "editQueuedSave",
+      {
+        conversationId,
+        messageId: a.message.id,
+        text: "final-version",
+      },
+    );
+    expect(saved.saved).toBe(true);
+
+    release();
+    await w.settled(conversationId, replyId(a), "done");
+    expect(inputs.slice(1)).toEqual([expect.stringContaining("final-version")]);
+    expect(inputs.slice(1)).toHaveLength(1);
+  });
+});

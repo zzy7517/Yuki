@@ -223,6 +223,11 @@ export function viewLook(
   };
   // The marker of a list's item is quieter than the item's text: it says where the item starts.
   styles.listMarker = { color: theme.colors.muted };
+  // Search match highlight reuses the Tone UI `highlight` semantic role (DESIGN §3).
+  styles.highlight = {
+    backgroundColor: theme.colors.highlight,
+    color: theme.colors.ink,
+  };
   if (codeBlock) {
     const { box, text } = splitText(codeBlock);
     styles.codeBlock = box;

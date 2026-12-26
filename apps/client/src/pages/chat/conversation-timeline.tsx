@@ -15,6 +15,7 @@ import {
   cleanup,
   computed,
   effect,
+  keymap,
   List,
   reduceMotion,
   signal,
@@ -72,6 +73,17 @@ import {
 } from "./stick-to-bottom";
 import { isSystemNotice, SystemNotice } from "./system-notice";
 import { TaskDraftDetail } from "./task-draft-detail";
+import { isCodeEditorFocused } from "../../ui/behaviors/code-editor-scope";
+import { overlayShowing } from "../../ui/behaviors/dismissable";
+import { shortcuts } from "../../ui/behaviors/shortcuts";
+import {
+  preserveActiveHitIndex,
+  searchTimelineRows,
+  stepSearchIndex,
+  TimelineSearchHighlight,
+  type TimelineSearchHit,
+} from "./timeline-search";
+import { TimelineSearchBar } from "./timeline-search-bar";
 
 const SCROLL_KEYS = new Set([
   "ArrowUp",
@@ -169,6 +181,8 @@ export function ConversationTimeline(props: {
   onMember?: (agentId: string) => void;
   /** Who answers a message that names nobody (`leaderId`); an older host leaves it out. */
   answering?: string | undefined;
+  /** Whether this timeline owns the `Cmd/Ctrl+F` in-conversation find shortcut. */
+  searchActive?: boolean;
 }) {
   const host = useHost();
   const load = useLoadState({
@@ -442,12 +456,112 @@ export function ConversationTimeline(props: {
       ),
     );
   });
+  const searchOpen = signal(false);
+  const searchQuery = signal("");
+  const searchHitIndex = signal(-1);
+  const searchFocusSignal = signal(0);
+  const searchResults = computed(() => {
+    if (!searchOpen()) return { query: "", hits: [] as TimelineSearchHit[] };
+    return searchTimelineRows(rows(), searchQuery(), {
+      additions: props.additions,
+      processInserts: props.processInserts,
+      processProgress: props.processProgress,
+    });
+  });
+  const activeSearchHit = computed((): TimelineSearchHit | undefined => {
+    const idx = searchHitIndex();
+    const hits = searchResults().hits;
+    return idx >= 0 && idx < hits.length ? hits[idx] : undefined;
+  });
+  let lastSearchHit:
+    | Pick<TimelineSearchHit, "messageId" | "occurrenceInRow">
+    | undefined;
+  let lastSearchQuery = "";
+  function scrollToSearchHit(hit: TimelineSearchHit | undefined) {
+    if (!hit) return;
+    stopFollowingEnd();
+    transcriptList?.scrollToIndex({
+      index: hit.rowIndex,
+      viewPosition: 0.35,
+      animated: !reduceMotion(),
+    });
+  }
+  effect(() => {
+    if (!searchOpen()) {
+      lastSearchHit = undefined;
+      lastSearchQuery = "";
+      return;
+    }
+    const result = searchResults();
+    const queryChanged = result.query !== lastSearchQuery;
+    lastSearchQuery = result.query;
+    const nextIdx = queryChanged
+      ? result.hits.length > 0
+        ? 0
+        : -1
+      : preserveActiveHitIndex(result.hits, lastSearchHit);
+    untracked(() => {
+      searchHitIndex.set(nextIdx);
+      const hit = nextIdx >= 0 ? result.hits[nextIdx] : undefined;
+      lastSearchHit = hit
+        ? { messageId: hit.messageId, occurrenceInRow: hit.occurrenceInRow }
+        : undefined;
+      if (queryChanged && hit) scrollToSearchHit(hit);
+    });
+  });
+  function stepSearch(delta: 1 | -1) {
+    const hits = searchResults().hits;
+    const nextIdx = stepSearchIndex(searchHitIndex(), hits.length, delta);
+    searchHitIndex.set(nextIdx);
+    const hit = nextIdx >= 0 ? hits[nextIdx] : undefined;
+    lastSearchHit = hit
+      ? { messageId: hit.messageId, occurrenceInRow: hit.occurrenceInRow }
+      : undefined;
+    scrollToSearchHit(hit);
+  }
+  function closeSearch() {
+    searchOpen.set(false);
+    searchQuery.set("");
+    searchHitIndex.set(-1);
+    lastSearchHit = undefined;
+    lastSearchQuery = "";
+    timelineFocus?.focus();
+  }
+  effect(() => {
+    if (props.searchActive === false) {
+      if (untracked(searchOpen)) {
+        searchOpen.set(false);
+        searchQuery.set("");
+        searchHitIndex.set(-1);
+        lastSearchHit = undefined;
+        lastSearchQuery = "";
+      }
+      return;
+    }
+    if (isCodeEditorFocused()) return;
+    return keymap.bind(
+      shortcuts.find,
+      () => {
+        if (overlayShowing() && !searchOpen()) return;
+        if (isCodeEditorFocused()) return;
+        if (!searchOpen()) searchOpen.set(true);
+        searchFocusSignal.update((count) => count + 1);
+      },
+      { when: "always" },
+    );
+  });
+
   let observedTarget = untracked(() => props.target);
   effect(() => {
     const next = props.target;
     if (next === observedTarget) return;
     observedTarget = next;
     shownSending = undefined;
+    searchOpen.set(false);
+    searchQuery.set("");
+    searchHitIndex.set(-1);
+    lastSearchHit = undefined;
+    lastSearchQuery = "";
     clearTapHold();
     locating = undefined;
     locatingSignal.set(undefined);
@@ -668,353 +782,380 @@ export function ConversationTimeline(props: {
         />
       }
     >
-      <View
-        role="region"
-        focusable
-        accessibilityLabel={props.title}
-        ref={(node) => {
-          timelineFocus = node;
+      <TimelineSearchHighlight.Provider
+        value={{
+          query: () => (searchOpen() ? searchQuery() : ""),
+          activeMessageId: () => activeSearchHit()?.messageId,
         }}
-        onFocusIn={() => holdsFocus.set(true)}
-        onFocusOut={() => holdsFocus.set(false)}
-        onTouchStartCapture={holdTapFollow}
-        onTouchEndCapture={holdTapFollow}
-        onKeyDown={handleKeyDown}
-        style={{ ...grow, position: "relative" }}
       >
-        <List
-          style={grow}
+        <View
+          role="region"
+          focusable
+          accessibilityLabel={props.title}
           ref={(node) => {
-            transcriptList = node;
+            timelineFocus = node;
           }}
-          each={rows()}
-          keyExtractor={(message) => message.id}
-          initialScrollAtEnd
-          maintainVisibleContentPosition={
-            tapHolding()
-              ? undefined
-              : sticking()
-                ? { autoscrollToBottomThreshold: BOTTOM_SLACK_PX }
-                : ANCHOR_PREPENDS
-          }
-          // design-value: a virtual list's first guess at a row's height, not a drawn size
-          estimatedItemSize={134}
-          scrollEventThrottle={onWindows ? 16 : undefined}
-          onLayout={({ bounds }) => {
-            runScrollAction(scroller.onLayout(bounds.size.height));
-          }}
-          onScroll={(event) => {
-            // The button was placed against the selection where it was.
-            quoteSelection.dismiss();
-            const { distance } = scroller.onScroll({
-              scrollTop: event.offset.y,
-              contentHeight: event.contentSize.height,
-              viewportHeight: event.size.height,
-            });
-            captureAnchor?.();
-            rememberPosition(distance <= BOTTOM_SLACK_PX);
-            pageNearEdge(event.offset.y, distance);
-            if (onWindows) glide.onScroll(event);
-          }}
-          onContentSizeChange={({ size }) => {
-            runScrollAction(scroller.onContentSizeChange(size.height));
-          }}
-          onScrollEnd={() => {
-            runScrollAction(scroller.onScrollEnd());
-          }}
-          onViewableItemsChange={({ viewableItems }) => {
-            if (props.rail) firstVisibleId.set(viewableItems[0]?.item.id);
-            props.onVisibleRows?.(
-              new Set(viewableItems.map((token) => token.item.id)),
-            );
-          }}
-          contentStyle={{
-            paddingLeft: space[16],
-            paddingRight: props.rail ? space[64] : space[16],
-            // The header's slot stays, empty, with a gap after it: take that
-            // gap back while there is nothing older to load.
-            paddingTop: (phone() ? 16 : 12) - (props.hasOlder ? 0 : 12),
-            paddingBottom: space[12],
-            gap: space[12],
-          }}
-          header={() => (
-            <If when={props.hasOlder}>
-              <View style={{ alignItems: "center" }}>
-                <View
-                  role="button"
-                  accessibilityLabel={uiText("loadEarlierMessages")}
-                  accessibilityState={{ busy: props.paging }}
-                  onPress={() => {
-                    void pageOlder();
-                  }}
-                  hoverStyle={
-                    props.paging ? undefined : { opacity: opacity.muted }
-                  }
-                  focusVisibleStyle={focusRing(c())}
-                  style={{
-                    ...row,
-                    gap: space[8],
-                    paddingVertical: space[4],
-                    cursor: props.paging ? "default" : "pointer",
-                  }}
-                >
-                  <If when={pagingShown()}>
-                    <Spinner size={icon.sm} tone="muted" />
-                  </If>
-                  <Label variant="small" tone="muted">
-                    {uiText("loadEarlierMessages")}
-                  </Label>
+          onFocusIn={() => holdsFocus.set(true)}
+          onFocusOut={() => holdsFocus.set(false)}
+          onTouchStartCapture={holdTapFollow}
+          onTouchEndCapture={holdTapFollow}
+          onKeyDown={handleKeyDown}
+          style={{ ...grow, position: "relative" }}
+        >
+          <If when={searchOpen()}>
+            <TimelineSearchBar
+              phone={phone()}
+              query={searchQuery()}
+              activeIndex={searchHitIndex()}
+              total={searchResults().hits.length}
+              focusSignal={searchFocusSignal()}
+              onChange={(value) => searchQuery.set(value)}
+              onNext={() => stepSearch(1)}
+              onPrev={() => stepSearch(-1)}
+              onClose={closeSearch}
+            />
+          </If>
+          <List
+            style={grow}
+            ref={(node) => {
+              transcriptList = node;
+            }}
+            each={rows()}
+            keyExtractor={(message) => message.id}
+            initialScrollAtEnd
+            maintainVisibleContentPosition={
+              tapHolding()
+                ? undefined
+                : sticking()
+                  ? { autoscrollToBottomThreshold: BOTTOM_SLACK_PX }
+                  : ANCHOR_PREPENDS
+            }
+            // design-value: a virtual list's first guess at a row's height, not a drawn size
+            estimatedItemSize={134}
+            scrollEventThrottle={onWindows ? 16 : undefined}
+            onLayout={({ bounds }) => {
+              runScrollAction(scroller.onLayout(bounds.size.height));
+            }}
+            onScroll={(event) => {
+              // The button was placed against the selection where it was.
+              quoteSelection.dismiss();
+              const { distance } = scroller.onScroll({
+                scrollTop: event.offset.y,
+                contentHeight: event.contentSize.height,
+                viewportHeight: event.size.height,
+              });
+              captureAnchor?.();
+              rememberPosition(distance <= BOTTOM_SLACK_PX);
+              pageNearEdge(event.offset.y, distance);
+              if (onWindows) glide.onScroll(event);
+            }}
+            onContentSizeChange={({ size }) => {
+              runScrollAction(scroller.onContentSizeChange(size.height));
+            }}
+            onScrollEnd={() => {
+              runScrollAction(scroller.onScrollEnd());
+            }}
+            onViewableItemsChange={({ viewableItems }) => {
+              if (props.rail) firstVisibleId.set(viewableItems[0]?.item.id);
+              props.onVisibleRows?.(
+                new Set(viewableItems.map((token) => token.item.id)),
+              );
+            }}
+            contentStyle={{
+              paddingLeft: space[16],
+              paddingRight: props.rail ? space[64] : space[16],
+              // The header's slot stays, empty, with a gap after it: take that
+              // gap back while there is nothing older to load.
+              paddingTop: (phone() ? 16 : 12) - (props.hasOlder ? 0 : 12),
+              paddingBottom: space[12],
+              gap: space[12],
+            }}
+            header={() => (
+              <If when={props.hasOlder}>
+                <View style={{ alignItems: "center" }}>
+                  <View
+                    role="button"
+                    accessibilityLabel={uiText("loadEarlierMessages")}
+                    accessibilityState={{ busy: props.paging }}
+                    onPress={() => {
+                      void pageOlder();
+                    }}
+                    hoverStyle={
+                      props.paging ? undefined : { opacity: opacity.muted }
+                    }
+                    focusVisibleStyle={focusRing(c())}
+                    style={{
+                      ...row,
+                      gap: space[8],
+                      paddingVertical: space[4],
+                      cursor: props.paging ? "default" : "pointer",
+                    }}
+                  >
+                    <If when={pagingShown()}>
+                      <Spinner size={icon.sm} tone="muted" />
+                    </If>
+                    <Label variant="small" tone="muted">
+                      {uiText("loadEarlierMessages")}
+                    </Label>
+                  </View>
                 </View>
-              </View>
-            </If>
-          )}
-          footer={() => (
-            <>
-              <If when={!props.detached ? props.pendingTaskRun : undefined}>
-                {(run) => (
-                  <PendingTaskRunRow
-                    run={run}
+              </If>
+            )}
+            footer={() => (
+              <>
+                <If when={!props.detached ? props.pendingTaskRun : undefined}>
+                  {(run) => (
+                    <PendingTaskRunRow
+                      run={run}
+                      phone={phone()}
+                      compact={props.compact}
+                    />
+                  )}
+                </If>
+                <If when={props.detached}>
+                  <Button
+                    label={uiText("loadNewerMessages")}
+                    tone="ghost"
+                    size={control.sm}
+                    disabled={props.paging}
+                    onPress={() => props.onPageNewer?.()}
+                  />
+                </If>
+              </>
+            )}
+            empty={() =>
+              props.readOnly ? (
+                <EmptyState
+                  size="page"
+                  width="wide"
+                  status="empty"
+                  loading={null}
+                  error={null}
+                  empty={{
+                    title: props.emptyTitle ?? uiText("noMessagesYet"),
+                  }}
+                />
+              ) : !props.captain && greetingOf() ? (
+                <ChatGreeting
+                  agentId={greetingOf()!}
+                  globalLeader={props.globalLeader}
+                  directory={props.directory}
+                />
+              ) : (
+                <EmptyState
+                  size="page"
+                  width="wide"
+                  status="empty"
+                  loading={null}
+                  error={null}
+                  empty={
+                    props.captain
+                      ? {
+                          title: uiText("noCaptainMessagesYet"),
+                          description: uiText("noCaptainMessagesYetHint"),
+                        }
+                      : {
+                          title: uiText("noMessagesYet"),
+                          description: uiText("noMessagesYetHint"),
+                        }
+                  }
+                />
+              )
+            }
+          >
+            {(message) => {
+              const row = (
+                <If
+                  when={!isSystemNotice(message())}
+                  else={<SystemNotice item={message()} phone={phone()} />}
+                >
+                  <Message
+                    item={message()}
+                    taskStartedAt={taskReplyStart(
+                      message(),
+                      props.taskRunStarts,
+                    )}
+                    onOpenFile={props.onOpenFile}
+                    onOpenFileInCenter={props.onOpenFileInCenter}
+                    onReadDraft={readDraft}
+                    registerAction={registerAction}
+                    additions={props.additions.get(message().id) ?? []}
+                    inserts={props.processInserts?.get(message().id) ?? []}
+                    progress={props.processProgress?.get(message().id) ?? []}
+                    taskContext={taskContext()}
+                    canInsert={
+                      host.status() === "open" &&
+                      props.writable !== false &&
+                      props.recipients.has(message().id)
+                    }
+                    onInsert={() => props.onInsert(message())}
+                    inserting={props.insertingId === message().id}
+                    onInsertClose={props.onInsertClose}
+                    insertPanel={props.insertPanel}
+                    sameFailureAsNext={sameFailures().has(message().id)}
+                    delivery={props.deliveries?.get(message().id)}
                     phone={phone()}
                     compact={props.compact}
+                    captain={props.captain}
+                    readOnly={props.readOnly}
+                    members={props.members}
+                    onTask={props.onTask}
+                    onPending={props.onPending}
+                    onWidgetDraft={(text) =>
+                      props.onWidgetDraft(message().conversationId, text)
+                    }
+                    onOpenArtifact={props.onOpenArtifact}
+                    onSelectionChange={(event, reply) =>
+                      !props.readOnly &&
+                      props.writable !== false &&
+                      quoteSelection.select(message(), event, reply)
+                    }
+                    onRetry={
+                      props.readOnly ? undefined : props.retryFor?.(message())
+                    }
+                    onEdit={
+                      !props.readOnly &&
+                      props.onEditMessage &&
+                      message().author === "user" &&
+                      message().kind === "message"
+                        ? () => props.onEditMessage?.(message())
+                        : undefined
+                    }
+                    onMember={props.onMember}
                   />
-                )}
-              </If>
-              <If when={props.detached}>
-                <Button
-                  label={uiText("loadNewerMessages")}
-                  tone="ghost"
-                  size={control.sm}
-                  disabled={props.paging}
-                  onPress={() => props.onPageNewer?.()}
-                />
-              </If>
-            </>
-          )}
-          empty={() =>
-            props.readOnly ? (
-              <EmptyState
-                size="page"
-                width="wide"
-                status="empty"
-                loading={null}
-                error={null}
-                empty={{
-                  title: props.emptyTitle ?? uiText("noMessagesYet"),
-                }}
-              />
-            ) : !props.captain && greetingOf() ? (
-              <ChatGreeting
-                agentId={greetingOf()!}
-                globalLeader={props.globalLeader}
-                directory={props.directory}
-              />
-            ) : (
-              <EmptyState
-                size="page"
-                width="wide"
-                status="empty"
-                loading={null}
-                error={null}
-                empty={
-                  props.captain
-                    ? {
-                        title: uiText("noCaptainMessagesYet"),
-                        description: uiText("noCaptainMessagesYetHint"),
-                      }
-                    : {
-                        title: uiText("noMessagesYet"),
-                        description: uiText("noMessagesYetHint"),
-                      }
-                }
-              />
-            )
-          }
-        >
-          {(message) => {
-            const row = (
-              <If
-                when={!isSystemNotice(message())}
-                else={<SystemNotice item={message()} phone={phone()} />}
-              >
-                <Message
-                  item={message()}
-                  taskStartedAt={taskReplyStart(message(), props.taskRunStarts)}
-                  onOpenFile={props.onOpenFile}
-                  onOpenFileInCenter={props.onOpenFileInCenter}
-                  onReadDraft={readDraft}
-                  registerAction={registerAction}
-                  additions={props.additions.get(message().id) ?? []}
-                  inserts={props.processInserts?.get(message().id) ?? []}
-                  progress={props.processProgress?.get(message().id) ?? []}
-                  taskContext={taskContext()}
-                  canInsert={
-                    host.status() === "open" &&
-                    props.writable !== false &&
-                    props.recipients.has(message().id)
-                  }
-                  onInsert={() => props.onInsert(message())}
-                  inserting={props.insertingId === message().id}
-                  onInsertClose={props.onInsertClose}
-                  insertPanel={props.insertPanel}
-                  sameFailureAsNext={sameFailures().has(message().id)}
-                  delivery={props.deliveries?.get(message().id)}
-                  phone={phone()}
-                  compact={props.compact}
-                  captain={props.captain}
-                  readOnly={props.readOnly}
-                  members={props.members}
-                  onTask={props.onTask}
-                  onPending={props.onPending}
-                  onWidgetDraft={(text) =>
-                    props.onWidgetDraft(message().conversationId, text)
-                  }
-                  onOpenArtifact={props.onOpenArtifact}
-                  onSelectionChange={(event, reply) =>
-                    !props.readOnly &&
-                    props.writable !== false &&
-                    quoteSelection.select(message(), event, reply)
-                  }
-                  onRetry={
-                    props.readOnly ? undefined : props.retryFor?.(message())
-                  }
-                  onEdit={
-                    !props.readOnly &&
-                    props.onEditMessage &&
-                    message().author === "user" &&
-                    message().kind === "message"
-                      ? () => props.onEditMessage?.(message())
-                      : undefined
-                  }
-                  onMember={props.onMember}
-                />
-              </If>
-            );
-            return onWindows ? <View onWheel={glide.onWheel}>{row}</View> : row;
-          }}
-        </List>
-        {/* Restrained Tone UI floating capsule above the composer when scrolled up past a
-            screen, detached in history, or receiving unseen streaming/new output while detached. */}
-        <If when={showBackToBottom()}>
-          <View
-            style={{
-              position: "absolute",
-              left: 0,
-              right: props.rail ? space[64] : 0,
-              bottom: space[12],
-              alignItems: "center",
-              pointerEvents: "box-none",
+                </If>
+              );
+              return onWindows ? (
+                <View onWheel={glide.onWheel}>{row}</View>
+              ) : (
+                row
+              );
             }}
-          >
+          </List>
+          {/* Restrained Tone UI floating capsule above the composer when scrolled up past a
+            screen, detached in history, or receiving unseen streaming/new output while detached. */}
+          <If when={showBackToBottom()}>
             <View
-              testID="back-to-bottom-pill"
-              role="button"
-              accessibilityLabel={uiText("backToLatest")}
-              hoverStyle={{
-                borderColor: c().strong,
-                backgroundColor: c().surface,
-              }}
-              focusVisibleStyle={focusRing(c())}
-              onPress={() => {
-                if (props.detached) {
-                  clearTapHold();
-                  scroller.requestStickToBottom({
-                    animated: false,
-                    deferToLayout: true,
-                  });
-                  props.onLatest?.();
-                  props.onAtEnd?.(true);
-                  rememberPosition(true);
-                } else {
-                  jumpToEnd(animateFollow(reduceMotion()));
-                }
-              }}
               style={{
-                ...row,
-                height: phone() ? control.touch : control.lg,
-                paddingHorizontal: space[12],
-                gap: space[8],
-                borderRadius: radius.pill,
-                borderWidth: border.hair,
-                borderColor: c().border,
-                backgroundColor: c().canvas,
-                boxShadow: shadow().float,
-                cursor: "pointer",
-                ...hoverFade(),
-                ...pillMotion.style(),
+                position: "absolute",
+                left: 0,
+                right: props.rail ? space[64] : 0,
+                bottom: space[12],
+                alignItems: "center",
+                pointerEvents: "box-none",
               }}
             >
-              <If when={unseenActivity()}>
-                <StatusDot color={c().blue} />
-              </If>
-              <Icon name="down" size={icon.sm} tone="mutedInk" />
-              <Label variant="small" weight={weight.medium} tone="ink">
-                {uiText("backToLatest")}
-              </Label>
+              <View
+                testID="back-to-bottom-pill"
+                role="button"
+                accessibilityLabel={uiText("backToLatest")}
+                hoverStyle={{
+                  borderColor: c().strong,
+                  backgroundColor: c().surface,
+                }}
+                focusVisibleStyle={focusRing(c())}
+                onPress={() => {
+                  if (props.detached) {
+                    clearTapHold();
+                    scroller.requestStickToBottom({
+                      animated: false,
+                      deferToLayout: true,
+                    });
+                    props.onLatest?.();
+                    props.onAtEnd?.(true);
+                    rememberPosition(true);
+                  } else {
+                    jumpToEnd(animateFollow(reduceMotion()));
+                  }
+                }}
+                style={{
+                  ...row,
+                  height: phone() ? control.touch : control.lg,
+                  paddingHorizontal: space[12],
+                  gap: space[8],
+                  borderRadius: radius.pill,
+                  borderWidth: border.hair,
+                  borderColor: c().border,
+                  backgroundColor: c().canvas,
+                  boxShadow: shadow().float,
+                  cursor: "pointer",
+                  ...hoverFade(),
+                  ...pillMotion.style(),
+                }}
+              >
+                <If when={unseenActivity()}>
+                  <StatusDot color={c().blue} />
+                </If>
+                <Icon name="down" size={icon.sm} tone="mutedInk" />
+                <Label variant="small" weight={weight.medium} tone="ink">
+                  {uiText("backToLatest")}
+                </Label>
+              </View>
             </View>
-          </View>
-        </If>
-        <QuoteSelectionOverlay controller={quoteSelection} />
-        <If when={selected()}>
-          {(message) => (
-            <TaskDraftDetail
-              message={message()}
-              projectNames={props.projectNames}
-              phone={phone()}
-              onClose={closeDraft}
-            />
-          )}
-        </If>
-        <If when={props.rail && props.hasMessages}>
-          <View
-            style={{
-              position: "absolute",
-              top: space[8],
-              right: space[8],
-              flexDirection: "row",
-              gap: space[2],
-            }}
-          >
-            <Each of={["agent", "user"] as const}>
-              {(author) => {
-                const entries = () =>
-                  rows()
-                    .map((message, index) => ({ message, index }))
-                    .filter((entry) => entry.message.author === author())
-                    .slice(-12);
-                return (
-                  <View style={{ gap: space[2] }}>
-                    <Each of={entries()} key={(entry) => entry.message.id}>
-                      {(entry, index) => (
-                        <Button
-                          label={uiText(
-                            author() === "user"
-                              ? "timelineJumpPrompt"
-                              : "timelineJumpReply",
-                            { n: index() + 1 },
-                          )}
-                          size={control.sm}
-                          iconOnly
-                          selected={firstVisibleId() === entry().message.id}
-                          icon={author() === "user" ? "chat" : "info"}
-                          tone="ghost"
-                          onPress={() => {
-                            stopFollowingEnd();
-                            transcriptList?.scrollToIndex({
-                              index: entry().index,
-                              viewPosition: 0,
-                              animated: true,
-                            });
-                          }}
-                        />
-                      )}
-                    </Each>
-                  </View>
-                );
+          </If>
+          <QuoteSelectionOverlay controller={quoteSelection} />
+          <If when={selected()}>
+            {(message) => (
+              <TaskDraftDetail
+                message={message()}
+                projectNames={props.projectNames}
+                phone={phone()}
+                onClose={closeDraft}
+              />
+            )}
+          </If>
+          <If when={props.rail && props.hasMessages}>
+            <View
+              style={{
+                position: "absolute",
+                top: space[8],
+                right: space[8],
+                flexDirection: "row",
+                gap: space[2],
               }}
-            </Each>
-          </View>
-        </If>
-      </View>
+            >
+              <Each of={["agent", "user"] as const}>
+                {(author) => {
+                  const entries = () =>
+                    rows()
+                      .map((message, index) => ({ message, index }))
+                      .filter((entry) => entry.message.author === author())
+                      .slice(-12);
+                  return (
+                    <View style={{ gap: space[2] }}>
+                      <Each of={entries()} key={(entry) => entry.message.id}>
+                        {(entry, index) => (
+                          <Button
+                            label={uiText(
+                              author() === "user"
+                                ? "timelineJumpPrompt"
+                                : "timelineJumpReply",
+                              { n: index() + 1 },
+                            )}
+                            size={control.sm}
+                            iconOnly
+                            selected={firstVisibleId() === entry().message.id}
+                            icon={author() === "user" ? "chat" : "info"}
+                            tone="ghost"
+                            onPress={() => {
+                              stopFollowingEnd();
+                              transcriptList?.scrollToIndex({
+                                index: entry().index,
+                                viewPosition: 0,
+                                animated: true,
+                              });
+                            }}
+                          />
+                        )}
+                      </Each>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </TimelineSearchHighlight.Provider>
     </If>
   );
 }

@@ -1914,6 +1914,20 @@ export interface ConversationArgs {
    */
   recall: { conversationId: string; messageId: string };
   /**
+   * Acquire or renew an in-place editing lease on a queued message so the host scheduler skips it
+   * while the user is editing. Returns `locked: false` once the message has already started.
+   */
+  editQueuedLock: { conversationId: string; messageId: string };
+  /** Release an in-place editing lease without modifying the queued message. */
+  editQueuedUnlock: { conversationId: string; messageId: string };
+  /** Replace a queued message's text in place and release its editing lease. */
+  editQueuedSave: {
+    conversationId: string;
+    messageId: string;
+    text: string;
+    blocks?: [number, number][];
+  };
+  /**
    * A one-seat chat: take this queued message back and deliver it now. A group answers
    * `rejected`. `queued` means it is still waiting for the turn under way.
    */
@@ -2270,6 +2284,17 @@ export interface ConversationResults {
   switchGlobalLeader: { globalLeader: GlobalLeaderView };
   answerAsk: { answered: boolean };
   recall: { conversationId: string; recalled: boolean };
+  editQueuedLock: {
+    conversationId: string;
+    locked: boolean;
+    expiresAt?: number;
+  };
+  editQueuedUnlock: { conversationId: string; unlocked: boolean };
+  editQueuedSave: {
+    conversationId: string;
+    saved: boolean;
+    message?: MessageView;
+  };
   deliverNow: {
     conversationId: string;
     delivered: boolean;
