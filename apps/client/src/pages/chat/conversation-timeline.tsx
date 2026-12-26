@@ -802,18 +802,19 @@ export function ConversationTimeline(props: {
           onKeyDown={handleKeyDown}
           style={{ ...grow, position: "relative" }}
         >
-          <TimelineSearchBar
-            open={searchOpen()}
-            phone={phone()}
-            query={searchQuery()}
-            activeIndex={searchHitIndex()}
-            total={searchResults().hits.length}
-            focusSignal={searchFocusSignal()}
-            onChange={(value) => searchQuery.set(value)}
-            onNext={() => stepSearch(1)}
-            onPrev={() => stepSearch(-1)}
-            onClose={closeSearch}
-          />
+          <If when={searchOpen()}>
+            <TimelineSearchBar
+              phone={phone()}
+              query={searchQuery()}
+              activeIndex={searchHitIndex()}
+              total={searchResults().hits.length}
+              focusSignal={searchFocusSignal()}
+              onChange={(value) => searchQuery.set(value)}
+              onNext={() => stepSearch(1)}
+              onPrev={() => stepSearch(-1)}
+              onClose={closeSearch}
+            />
+          </If>
           <List
             style={grow}
             ref={(node) => {
