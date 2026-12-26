@@ -14,4 +14,6 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 
 ## Setsuna 自己的事故
 
-还没有。Setsuna 自己的事故从这一节往下记。
+单次重要或复发事故的 40–80 行精炼复盘按同提交规程写入 [postmortem/](postmortem/README.md)（`postmortem/NNN-<slug>.md`）。本节按「见过天数」登记同类问题的复发台账；同一类问题在不同天出现 3 次，升进 [docs/code-standards.md](docs/code-standards.md) 并在本节改为指向那一条。
+
+还没有。Setsuna 自己的事故从这一节往下记，并链接到对应的 `postmortem/` 编号。
