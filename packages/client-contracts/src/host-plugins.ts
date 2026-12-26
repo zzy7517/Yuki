@@ -226,6 +226,67 @@ export interface HostPluginsResults {
   runSlash: PluginActionResult;
 }
 
+/* ---------------------------------------------------- yuki.market-watch */
+
+export const MARKET_WATCH_LIMIT = 12;
+export const MARKET_INTERVALS = ["1m", "5m", "15m", "1H", "4H", "1D"] as const;
+export type MarketInterval = (typeof MARKET_INTERVALS)[number];
+
+export function isMarketSymbol(symbol: string): boolean {
+  return /^[A-Z0-9]{1,20}USDT$/u.test(symbol);
+}
+
+export interface MarketQuote {
+  symbol: string;
+  last: number;
+  /** Rolling 24-hour return as a fraction, e.g. 0.02 for +2%. */
+  change24h: number;
+  high24h: number;
+  low24h: number;
+}
+
+/** One connection-scoped marketWatch event named quote, with exchange time in Unix milliseconds. */
+export interface MarketQuoteEvent {
+  quote: MarketQuote;
+  /** Time of the quote, used for ordering. */
+  updatedAt: number;
+  /** Exchange push time, when provided separately from the quote time. */
+  sentAt?: number;
+}
+
+export interface MarketSnapshotQuote extends MarketQuote {
+  /** Per-contract observation time in exchange milliseconds. */
+  asOf: number;
+}
+
+export interface MarketCandle {
+  /** Opening time in Unix milliseconds. */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  /** Volume in base units. */
+  volume: number;
+}
+
+export interface MarketWatchArgs {
+  /** Replaces the current connection's symbols. An empty list stops the stream. */
+  watch: { symbols: string[] };
+  symbols: Record<string, never>;
+  quotes: { symbols: string[] };
+  candles: { symbol: string; interval: MarketInterval };
+}
+
+export interface MarketWatchResults {
+  watch: { ok: true };
+  symbols: { symbols: string[] };
+  /** A REST response may include quotes older than the request. Both clocks are exchange milliseconds. */
+  quotes: { quotes: MarketSnapshotQuote[]; updatedAt: number };
+  /** At most 80 bars, oldest first. The last bar can still be forming. */
+  candles: { candles: MarketCandle[] };
+}
+
 /**
  * Match Yuki's `show_widget` tool whether reported bare (`show_widget`) or under Yuki's
  * MCP bridge (`mcp__yuki__show_widget` / `yuki__show_widget`), without accepting arbitrary

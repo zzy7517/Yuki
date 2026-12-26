@@ -246,6 +246,8 @@ export function Conversation(props: {
   onTask: (id: string) => void;
   /** Opens the global Tasks overview page from the Leader panel. */
   onOpenTasksOverview?: (() => void) | undefined;
+  /** The shell can keep the chat mounted behind Settings. */
+  covered?: boolean;
   /** A task linked in the transcript opens on the board, independently of the panel. */
   onTaskPage?: (id: string) => void;
   onRelatedTask: (id: string) => void;
@@ -883,6 +885,7 @@ export function Conversation(props: {
         taskId={props.taskId}
         drawer={props.layout !== "desktop" && drawer()}
         global={globalHome()}
+        covered={props.covered}
         chatFiles={chatFiles()}
         files={() =>
           globalHome() ? (

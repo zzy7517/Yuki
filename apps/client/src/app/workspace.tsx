@@ -1180,6 +1180,7 @@ export function Workspace(props: {
         {(id) => (
           <Conversation
             id={id()}
+            covered={!viewingChat()}
             focusComposer={
               props.layout === "desktop" &&
               selectedChat === id() &&
