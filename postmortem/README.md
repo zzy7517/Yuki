@@ -60,3 +60,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 006  | 2026-12-26 | [修改产物存储后，预览仍可把旧内容写回](006-artifact-viewer-stale-data.md)                                     | #383          |
 | 007  | 2026-12-26 | [完整 Chrome 无法读取沙盒子进程的验收结果](007-artifact-preview-frame-process.md)                             | #383          |
 | 008  | 2026-12-26 | [历史页面仍可改写新版产物的键值数据](008-artifact-stale-page-kv.md)                                           | #383          |
+| 009  | 2026-12-26 | [运行过早期产物版本的主机升级时重复添加数据库列](009-artifact-preview-migration-repeated.md)                  | #383          |
