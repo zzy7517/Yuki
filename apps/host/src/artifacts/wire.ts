@@ -4,6 +4,7 @@
  * - Operations: all actions declared in `OPERATION_ACTIONS.artifacts`.
  */
 import {
+  ARTIFACT_TEMPLATES,
   isArtifactKind,
   isShowWidgetTool,
   MAX_BINARY_ARTIFACT_BYTES,
@@ -11,6 +12,9 @@ import {
   messageArtifactsOf,
   type AgentMessage,
   type ArtifactActor,
+  type ArtifactArgs,
+  type ArtifactDbRequest,
+  type ArtifactPageRequest,
   type ArtifactKind,
   type ArtifactResults,
   type MessageArtifactRef,
@@ -30,6 +34,12 @@ import type { Store } from "../store";
 import type { BoundCheckout, Owner } from "../tasks/task-workspace";
 import { op, publish, Refusal } from "../wire";
 import type { Artifacts } from "./index";
+import { artifactData } from "./db";
+import { artifactComments } from "./comments";
+import { ArtifactSharing } from "./lan";
+import { artifactRuntime } from "./runtime";
+import { artifactVersion, resourceChunk } from "./preview";
+import { artifactTemplate } from "./templates";
 import { writeLocalArtifact } from "./workspace-io";
 
 const USER_ACTOR: ArtifactActor = { kind: "user", agentId: null };
@@ -290,6 +300,88 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
     kvWrites.set(artifactId, recent);
   };
 
+  const sharing = new ArtifactSharing(artifacts);
+  const pageAccess = (id: string, version: number) => {
+    const { detail, view } = artifactVersion(artifacts, id, version);
+    const granted = detail.versions[0]?.capabilities ?? [];
+    return {
+      capabilities: (view.capabilities ?? []).filter((cap) =>
+        granted.includes(cap),
+      ),
+      currentVersion: detail.currentVersion,
+    };
+  };
+
+  /** Bind the page to one version. Never forward a page-provided id, actor, grant or target. */
+  async function pageCall(
+    id: string,
+    version: number,
+    call: ArtifactPageRequest,
+  ): Promise<ArtifactResults["page"]> {
+    if (!isObject(call))
+      throw new Refusal("bad_args", "Expected a page request");
+    const { capabilities: caps, currentVersion } = pageAccess(id, version);
+    const cap = call.capability;
+    if (!caps.includes(cap) && !(cap === "artifact" && caps.includes("self")))
+      throw new Refusal("not_granted", "Capability unavailable");
+    if (cap === "comments")
+      return { comments: artifactComments(store, id, version) };
+    if (currentVersion !== version)
+      throw new Refusal(
+        "version_conflict",
+        "version_conflict: reload the newest version",
+      );
+    if (cap === "db") {
+      const action = call.request?.action;
+      if (["batch", "set", "delete", "update"].includes(action))
+        checkKvRate(id);
+      else if (!["get", "query", "watch", "stats"].includes(action))
+        throw new Refusal("not_granted", "Database operation unavailable");
+      return artifactData(artifacts, id, call.request);
+    }
+    if (cap === "assets") {
+      if (call.request?.action === "put" || call.request?.action === "delete")
+        checkKvRate(id);
+      return artifacts.asset(id, call.request, version);
+    }
+    if (cap !== "artifact" || !isObject(call.request))
+      throw new Refusal("bad_args", "Invalid page request");
+    checkKvRate(id);
+    const { content, files, summary } = call.request;
+    if (
+      (content === undefined) === (files === undefined) ||
+      (content !== undefined &&
+        (typeof content !== "string" || !content.trim())) ||
+      (files !== undefined && (!Array.isArray(files) || !files.length)) ||
+      (summary !== undefined &&
+        (typeof summary !== "string" || summary.length > 500))
+    ) {
+      throw new Refusal(
+        "bad_args",
+        "Publish one document or a set of file changes",
+      );
+    }
+    const actor: ArtifactActor = { kind: "system", agentId: null };
+    const written = await artifacts.write({
+      actor,
+      artifactId: id,
+      expectedVersion: version,
+      files,
+      bytes: content === undefined ? undefined : Buffer.from(content),
+      summary: summary ?? "Saved from page",
+    });
+    if (!written.unchanged && written.artifact.taskId !== null) {
+      deps.recordTaskArtifact?.(written.artifact.taskId, actor, {
+        artifactId: id,
+        title: written.artifact.title,
+        version: written.version.version,
+        kind: "html",
+        summary: written.version.summary,
+      });
+    }
+    return { version: written.version.version };
+  }
+
   /** Dynamic `artifacts.<id>` target registrations. */
   const shown = new Map<string, () => void>();
   const showArtifact = (id: string): void => {
@@ -350,7 +442,90 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       for (const off of shown.values()) off();
       shown.clear();
       kvWrites.clear();
+      void sharing.close();
     },
+
+    op(wire, "artifacts", "runtime", (args): ArtifactResults["runtime"] => ({
+      script: artifactRuntime,
+      capabilities: pageAccess(
+        args.string("artifactId"),
+        args.integer("version"),
+      ).capabilities,
+    })),
+    op(
+      wire,
+      "artifacts",
+      "page",
+      async (args) =>
+        pageCall(
+          args.string("artifactId"),
+          args.integer("version"),
+          args.raw("call") as ArtifactPageRequest,
+        ),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "artifacts",
+      "data",
+      async (args) => {
+        const id = args.string("artifactId");
+        if (artifacts.get(id)?.kind !== "html")
+          throw new Refusal("not_found", "Expected an HTML artifact");
+        return artifactData(
+          artifacts,
+          id,
+          args.raw("request") as ArtifactDbRequest,
+        );
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "artifacts",
+      "storage",
+      async (args): Promise<ArtifactResults["storage"]> => {
+        const id = args.string("artifactId");
+        const detail = artifacts.get(id);
+        if (detail?.kind !== "html")
+          throw new Refusal("not_found", "Expected an HTML artifact");
+        const stats = await artifactData(artifacts, id, { action: "stats" });
+        const assetBytes =
+          store.value<number>(
+            "SELECT coalesce(sum(size),0) FROM artifact_asset WHERE artifact_id=?",
+            id,
+          ) ?? 0;
+        const versionBytes = detail.versions.reduce(
+          (total, v) =>
+            total +
+            v.size +
+            (v.files ?? []).reduce((sum, f) => sum + f.size, 0),
+          0,
+        );
+        return {
+          kvBytes: detail.kvBytes,
+          dbBytes: stats.bytes ?? 0,
+          documents: stats.count ?? 0,
+          assetBytes,
+          versionBytes,
+        };
+      },
+    ),
+    op(wire, "artifacts", "comments", (args) => {
+      const id = args.string("artifactId");
+      const version = args.integer("version");
+      const add = args.raw("add") as ArtifactArgs["comments"]["add"];
+      return { comments: artifactComments(store, id, version, add) };
+    }),
+    op(wire, "artifacts", "openBrowser", async (args) =>
+      sharing.open(args.string("artifactId"), args.optionalInteger("version")),
+    ),
+    op(wire, "artifacts", "lan", async (args) => {
+      const action = args.string("action");
+      if (action !== "start" && action !== "stop" && action !== "status")
+        throw new Refusal("bad_args", "Unknown LAN action");
+      return sharing.lan(args.string("artifactId"), action);
+    }),
 
     op(wire, "artifacts", "list", (args): ArtifactResults["list"] => {
       const rawKind = args.optionalString("kind");
@@ -407,6 +582,58 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
           args.string("artifactId"),
           args.optionalInteger("version"),
           args.optionalInteger("offset") ?? 0,
+        ),
+      { unordered: true },
+    ),
+
+    op(
+      wire,
+      "artifacts",
+      "createFromTemplate",
+      async (args): Promise<ArtifactResults["createFromTemplate"]> => {
+        const type = ARTIFACT_TEMPLATES.find(
+          (item) => item === args.string("type"),
+        );
+        if (!type) throw new Refusal("bad_args", "Unknown artifact template");
+        const starter = await artifactTemplate(
+          type,
+          args.optionalString("title"),
+        );
+        return artifacts.write({
+          kind: "html",
+          filename: "index.html",
+          title: starter.title,
+          bytes: Buffer.from(starter.html),
+          capabilities: starter.capabilities,
+          actor: USER_ACTOR,
+          projectId: args.optionalString("projectId"),
+        });
+      },
+    ),
+    op(
+      wire,
+      "artifacts",
+      "readSource",
+      async (args) =>
+        artifacts.readSource(
+          args.string("artifactId"),
+          args.integer("version"),
+          args.string("path"),
+        ),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "artifacts",
+      "resource",
+      async (args) =>
+        resourceChunk(
+          artifacts,
+          args.string("artifactId"),
+          args.integer("version"),
+          args.string("path"),
+          args.optionalInteger("offset") ?? 0,
+          args.optionalBoolean("module"),
         ),
       { unordered: true },
     ),
@@ -839,6 +1066,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
           artifactId,
           args.string("key"),
           args.raw("value"),
+          args.optionalInteger("expectedVersion"),
         );
       },
     ),
@@ -850,7 +1078,11 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvDelete"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvDelete(artifactId, args.string("key"));
+        return await artifacts.kvDelete(
+          artifactId,
+          args.string("key"),
+          args.optionalInteger("expectedVersion"),
+        );
       },
     ),
 
@@ -861,7 +1093,10 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvClear"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvClear(artifactId);
+        return await artifacts.kvClear(
+          artifactId,
+          args.optionalInteger("expectedVersion"),
+        );
       },
     ),
 

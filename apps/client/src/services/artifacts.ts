@@ -341,9 +341,14 @@ export function canClearArtifactKv(host: Pick<ClientHost, "can">): boolean {
 export async function clearArtifactKv(
   host: Pick<ClientHost, "can" | "call">,
   artifactId: string,
+  expectedVersion?: number,
 ): Promise<void> {
+  const target =
+    expectedVersion === undefined
+      ? { artifactId }
+      : { artifactId, expectedVersion };
   if (host.can("artifacts.kvClear")) {
-    await host.call("artifacts", "kvClear", { artifactId });
+    await host.call("artifacts", "kvClear", target);
     return;
   }
   if (!host.can("artifacts.kvList") || !host.can("artifacts.kvDelete")) {
@@ -351,7 +356,7 @@ export async function clearArtifactKv(
   }
   const listed = await host.call("artifacts", "kvList", { artifactId });
   for (const key of Object.keys(listed.entries)) {
-    await host.call("artifacts", "kvDelete", { artifactId, key });
+    await host.call("artifacts", "kvDelete", { ...target, key });
   }
 }
 

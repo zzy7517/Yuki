@@ -1,6 +1,8 @@
 import type {
   AgentView,
+  ArtifactDbRequest,
   ArtifactDetail,
+  ArtifactDocument,
   ArtifactSummary,
   BoardTaskDetail,
   BoardTaskView,
@@ -618,6 +620,14 @@ const target = <T,>(sections: T, version = 1) => ({
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
   const legacy = variant.includes("legacy");
+  const interactive = variant.includes("interactive");
+  const kvEntries = new Map<string, unknown>([["color", "red"]]);
+  const note: ArtifactDocument = {
+    path: "notes/first",
+    revision: 1,
+    data: { name: "test" },
+  };
+  let lanUrl: string | null = null;
   const single = variant.includes("single");
   const staleHello = variant.includes("stale-hello");
   const taskMode = variant.includes("task-artifacts");
@@ -778,6 +788,20 @@ function Fixture() {
             "artifacts.kvDelete",
             "artifacts.kvClear",
             "artifacts.kvList",
+            ...(interactive
+              ? [
+                  "artifacts.createFromTemplate",
+                  "artifacts.openBrowser",
+                  "artifacts.lan",
+                  "artifacts.comments",
+                  "artifacts.readSource",
+                  "artifacts.storage",
+                  "artifacts.data",
+                  "artifacts.runtime",
+                  "artifacts.page",
+                  "artifacts.resource",
+                ]
+              : []),
           ],
       targets: {
         ...state.targets,
@@ -834,7 +858,12 @@ function Fixture() {
     cleanup(() => host.start(null));
   } else {
     syncHost();
-    host.address.set({ origin: "http://example.invalid" });
+    host.address.set({
+      origin:
+        interactive && !variant.includes("remote")
+          ? "http://127.0.0.1:8000"
+          : "http://example.invalid",
+    });
     host.everConnected.set(true);
   }
   inboxSectionFolded.set(false);
@@ -954,6 +983,78 @@ function Fixture() {
           diff,
         } as T;
       }
+      if (action === "createFromTemplate") {
+        const id = "art-starter";
+        const artifact = {
+          ...dashArtifact,
+          id,
+          title: String(payload.title),
+          versions: dashArtifact.versions.map((v) => ({
+            ...v,
+            artifactId: id,
+            files: [
+              {
+                path: "styles.css",
+                size: 9,
+                contentType: "text/css",
+                sha256: "abc",
+              },
+            ],
+          })),
+        };
+        detailsMap.update((prev) => new Map(prev).set(id, artifact));
+        syncHost();
+        return { artifact, version: artifact.versions[0] } as T;
+      }
+      if (action === "lan") {
+        if (payload.action === "start")
+          lanUrl = "http://192.168.1.5:8472/share/local-test";
+        if (payload.action === "stop") lanUrl = null;
+        return { url: lanUrl } as T;
+      }
+      if (action === "runtime") return { script: "", capabilities: [] } as T;
+      if (action === "comments") return { comments: [] } as T;
+      if (action === "readSource")
+        return {
+          artifactId: payload.artifactId,
+          version: 1,
+          filename: payload.path,
+          text: "body{margin:0}",
+          contentType: "text/css",
+          binary: false,
+          truncated: false,
+          size: 14,
+          sha256: "abc",
+        } as T;
+      if (action === "storage")
+        return {
+          kvBytes: 10,
+          dbBytes: 200,
+          assetBytes: 512,
+          versionBytes: 300,
+          documents: 1,
+        } as T;
+      if (action === "data") {
+        const request = payload.request as ArtifactDbRequest;
+        if (request.action === "batch") {
+          const write = request.writes[0];
+          if (
+            write?.action === "set" &&
+            write.path === note.path &&
+            write.data
+          ) {
+            note.data = write.data;
+            note.revision++;
+          }
+          return { revision: note.revision } as T;
+        }
+        return {
+          revision: note.revision,
+          documents: [note],
+          count: 1,
+          bytes: 200,
+        } as T;
+      }
       if (action === "createFromWidget") {
         const saved: ArtifactDetail = {
           id: "art-widget-1",
@@ -1053,7 +1154,17 @@ function Fixture() {
         syncHost();
         return { artifact: saved, version: saved.versions[0]! } as T;
       }
+      if (action === "kvList") {
+        return { entries: Object.fromEntries(kvEntries), kvBytes: 15 } as T;
+      }
+      if (action === "kvSet" || action === "kvDelete") {
+        const key = String(payload.key);
+        if (action === "kvSet") kvEntries.set(key, payload.value);
+        else kvEntries.delete(key);
+        return { ok: true, kvBytes: kvEntries.size ? 15 : 0 } as T;
+      }
       if (action === "kvClear") {
+        kvEntries.clear();
         return { ok: true, kvBytes: 0 } as T;
       }
       if (action === "updateMeta") {

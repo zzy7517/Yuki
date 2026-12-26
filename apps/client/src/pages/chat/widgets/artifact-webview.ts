@@ -12,6 +12,9 @@
  *   to Host `artifacts.kv*` endpoints.
  */
 
+import { artifactPickerScript } from "./artifact-picker";
+import { artifactResources } from "./artifact-resources";
+
 export type ArtifactWebViewMode = "html" | "svg";
 export type SvgBackgroundMode = "light" | "dark" | "checker";
 
@@ -19,10 +22,13 @@ const htmlPolicy = [
   "default-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
-  "style-src 'unsafe-inline'",
+  "style-src 'unsafe-inline' blob:",
   "img-src data: blob:",
-  "font-src data:",
-  "script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net/npm/",
+  "media-src data: blob:",
+  "font-src data: blob:",
+  "connect-src blob: data:",
+  "worker-src 'none'",
+  "script-src 'unsafe-inline' blob:",
 ].join("; ");
 
 const svgInnerPolicy = [
@@ -79,8 +85,39 @@ const htmlRuntime = `(() => {
     let draftTimer;
     let kvEnabled = false;
     let nextReqId = 1;
-    const pendingKv = new Map();
+    const pending = new Map();
     const themeState = { mode: "light", colors: {} };
+
+    let runtime;
+    const picker = (${artifactPickerScript})(anchor=>send({kind:"anchor",anchor}));
+    ${artifactResources}
+    function rpc(kind, params) {
+      if (pending.size >= 64) return Promise.reject(new Error("Too many pending requests"));
+      if (kind === "page" && new TextEncoder().encode(JSON.stringify(params)).length > 4 * 1024 * 1024 - 256)
+        return Promise.reject(new RangeError("Artifact request exceeds the 4 MiB bridge limit"));
+      const reqId = kind + "-" + nextReqId++;
+      return new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>{
+          pending.delete(reqId);
+          reject(new Error("Artifact request timed out"));
+        },15000);
+        pending.set(reqId,{resolve,reject,timer});
+        send({kind,reqId,...params});
+      });
+    }
+    function configure(data) {
+      kvEnabled = Boolean(data.kvEnabled);
+      resourcesEnabled = Boolean(data.resources);
+      if (finished || runtime || !data.script) return;
+      // The authenticated client supplies the runtime before page scripts are attached.
+      const installer = document.createElement("script");
+      installer.textContent = "window.__artifactInstall = (" + data.script + ")";
+      document.head.append(installer);
+      installer.remove();
+      const install = window.__artifactInstall;
+      delete window.__artifactInstall;
+      runtime = install(call => rpc("page",{call}),data.capabilities,data.hotState,localUrl);
+    }
 
     addEventListener("click", (event) => {
       if (!finished || !event.isTrusted) return;
@@ -97,15 +134,7 @@ const htmlRuntime = `(() => {
 
     function kvCall(op, key, value) {
       if (!kvEnabled) return Promise.reject(new Error("KV storage is unavailable"));
-      const reqId = "kv-" + (nextReqId++);
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingKv.delete(reqId);
-          reject(new Error("KV request timed out"));
-        }, 10000);
-        pendingKv.set(reqId, { resolve, reject, timer });
-        send({ kind: "kv", reqId, op, key, value });
-      });
+      return rpc("kv",{op,key,value});
     }
 
     const kvApi = Object.freeze({
@@ -172,15 +201,19 @@ const htmlRuntime = `(() => {
       }
     }
 
-    port.onmessage = ({ data }) => {
+    port.onmessage = async ({ data }) => {
       if (data.kind === "config") {
-        kvEnabled = Boolean(data.kvEnabled);
-      } else if (data.kind === "kv-result") {
-        const entry = pendingKv.get(data.reqId);
+        configure(data);
+      } else if(data.kind==="annotate") {
+        picker(data.enabled);
+      } else if(data.kind==="handoff") {
+        send({kind:"handoff",value:await runtime?.capture()});
+      } else if (data.kind === "kv-result" || data.kind === "rpc-result") {
+        const entry = pending.get(data.reqId);
         if (!entry) return;
         clearTimeout(entry.timer);
-        pendingKv.delete(data.reqId);
-        if (data.error) entry.reject(new Error(data.error));
+        pending.delete(data.reqId);
+        if (data.error) entry.reject(Object.assign(new Error(data.error),{code:data.code}));
         else entry.resolve(data.value);
       } else if (data.kind === "theme") {
         const element = document.documentElement;
@@ -196,8 +229,10 @@ const htmlRuntime = `(() => {
         const template = document.createElement("template");
         template.innerHTML = data.html;
         const content = template.content;
-        for (const entry of content.querySelectorAll("base, meta, frame, iframe, object, embed, link"))
+        for (const entry of content.querySelectorAll("base, meta, frame, iframe, object, embed, link")) {
+          if (data.final && resourcesEnabled && entry.matches('link[rel="stylesheet"]') && localPath(entry.getAttribute("href"))) continue;
           entry.remove();
+        }
         const scripts = [];
         for (const source of content.querySelectorAll("script")) {
           const placeholder = document.createComment("artifact script");
@@ -206,9 +241,11 @@ const htmlRuntime = `(() => {
         }
         if (data.final) {
           finished = true;
+          if (resourcesEnabled) await prepareResources(content,scripts);
           root.replaceChildren(content);
           root.inert = false;
-          void run(scripts);
+          await run(scripts);
+          runtime?.restore();
         } else {
           root.inert = true;
           for (const entry of content.querySelectorAll("*"))
@@ -223,23 +260,27 @@ const htmlRuntime = `(() => {
   parent.postMessage("yuki-artifact:ready", "*");
 })();`;
 
-const htmlInnerPage = `<!doctype html>
+const htmlInnerPage = (policy: string) => `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="${htmlPolicy}">
+<meta http-equiv="Content-Security-Policy" content="${policy}">
 <style>${artifactStyle}</style><div id="root" inert></div><script>${htmlRuntime}</script>`;
 
 /**
  * Outer shell for HTML interactive artifacts: dual-layer sandbox with per-instance token
  * verification and MessageChannel handoff.
  */
-export function artifactHtmlDocument(token: string): string {
+export function artifactHtmlDocument(token: string, offline = true): string {
+  const policy = offline
+    ? htmlPolicy
+    : htmlPolicy +
+      " https://cdnjs.cloudflare.com https://cdn.jsdelivr.net/npm/";
   return `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="${htmlPolicy}; frame-src about:">
+<meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
 <style>html,body,iframe{display:block;margin:0;border:0;width:100%;height:100%;background:transparent}html{overflow:hidden}</style>
 <iframe title="Interactive artifact" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer"
   allow="camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'"></iframe>
@@ -261,7 +302,7 @@ export function artifactHtmlDocument(token: string): string {
     try { envelope = JSON.parse(event.data); } catch { return; }
     if (envelope?.token === token) port.postMessage(envelope.message);
   });
-  frame.srcdoc = ${JSON.stringify(htmlInnerPage).replaceAll("<", "\\u003c")};
+  frame.srcdoc = ${JSON.stringify(htmlInnerPage(policy)).replaceAll("<", "\\u003c")};
 })()</script>`;
 }
 
