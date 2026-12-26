@@ -9,14 +9,13 @@ import {
   Fonts,
   Label,
   Modal,
-  NativeDialog,
   palette,
   Palette,
   row,
   SafeArea,
   Screen,
 } from "../../src/components";
-import { DialogOverlay } from "../../src/ui/dialog";
+import { DialogOverlay, NativeDialog } from "../../src/ui/dialog";
 import { NotificationHost } from "../../src/components/notifications";
 import { Lightbox } from "../../src/components/picture-viewer";
 import { startProgress } from "../../src/components/progress-notification";

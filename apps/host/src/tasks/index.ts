@@ -19,8 +19,6 @@ import { reviewResolver, workerRuntime } from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
-  InboxResponse,
-  InteractionView,
   MemberStatus,
   TaskDispatchTier,
   TaskDispatchTiersByHost,
@@ -187,11 +185,16 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
   return true;
 }
 
+interface TaskServices {
+  schedules: HostSchedules;
+  collaboration: NonNullable<ConversationToolDeps["collab"]>;
+  showChat(id: string): () => void;
+}
+
 export interface TasksDeps {
   bindings: RuntimeBindings;
   hostRuntimes: HostRuntimesReader;
   engine: Engine;
-  showChat: (id: string) => () => void;
   store: Store;
   wire: Wire;
   agents: Agents;
@@ -199,8 +202,6 @@ export interface TasksDeps {
   attachments: Attachments;
   /** Persistent artifacts store, projected into `BoardTaskDetail.artifacts` and exposed via MCP tools. */
   artifacts?: Artifacts | undefined;
-  /** Unified host schedules service exposed to chat sessions via MCP schedule tools. */
-  schedules?: (() => HostSchedules | undefined) | undefined;
   /** Push binary/image artifact bytes to an SSH remote machine's cache directory. */
   pushArtifactToRemote?:
     | ((
@@ -233,8 +234,6 @@ export interface TasksDeps {
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
     | undefined;
-  /** The tools for asking another agent and answering one (`collab/`), for a chat session. */
-  collaboration?: ConversationToolDeps["collab"];
   /** Optional host-plugin session tools (e.g. SQLite memory log plugin) merged into the session server. */
   sessionTools?: (context: {
     agentId: string;
@@ -260,19 +259,7 @@ export interface TasksDeps {
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
-  /** Questions a direct chat's runtime is waiting on, shown with a task's (`conversations/engine.ts`). */
-  chatQuestions?: (() => InteractionView[]) | undefined;
-  /**
-   * Answer one of those. Undefined when `id` is not one of them, and the task questions take it.
-   */
-  answerChat?:
-    | ((
-        id: string,
-        response: InboxResponse,
-      ) => Promise<
-        { interaction: InteractionView; answered: boolean } | undefined
-      >)
-    | undefined;
+  chatQuestions: Pick<Engine["questions"], "pending" | "answerListed">;
   settings: Settings;
   warn: (message: string) => void;
   /** The git program the board asks whether a directory is in a work tree. */
@@ -367,7 +354,7 @@ export class Tasks {
   readonly #offs: Array<() => void> = [];
   #disposed = false;
   #detaching?: Promise<void>;
-  #registered = false;
+  #services: TaskServices | undefined;
   readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
   #dispatchTiers: TaskDispatchTiersConfig;
@@ -1460,7 +1447,7 @@ export class Tasks {
       : conversationTools(
           {
             ...shared,
-            schedules: this.#deps.schedules?.(),
+            schedules: this.#requireServices().schedules,
             now: this.#deps.now,
             runner: this.#runner,
             sessionLocator: {
@@ -1504,9 +1491,7 @@ export class Tasks {
               ),
             onLeaderReadFullTask: (detail) =>
               this.#leaderReports.onRead(detail),
-            ...(this.#deps.collaboration === undefined
-              ? {}
-              : { collab: this.#deps.collaboration }),
+            collab: this.#requireServices().collaboration,
           },
           {
             agentId,
@@ -1850,7 +1835,7 @@ export class Tasks {
     chat.id = resumeId ?? `workspace-${chat.id}`;
     drafts.register({
       chat,
-      close: this.#deps.showChat(chat.id),
+      close: this.#requireServices().showChat(chat.id),
     });
     return { chat, draft: true };
   }
@@ -1918,6 +1903,7 @@ export class Tasks {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#services = undefined;
     const warn = (error: unknown) =>
       this.#deps.warn(
         `[tasks] failed to release resource: ${messageOf(error)}`,
@@ -1946,20 +1932,24 @@ export class Tasks {
     }
   }
 
-  register(): () => void {
-    if (this.#registered || this.#disposed)
+  #requireServices(): TaskServices {
+    if (!this.#services) throw new Error("Tasks not registered");
+    return this.#services;
+  }
+
+  register(services: TaskServices): void {
+    if (this.#services || this.#disposed)
       throw new Error("Tasks already registered or disposed");
-    this.#registered = true;
+    this.#services = services;
     try {
-      this.#register();
-      return () => this.dispose();
+      this.#register(services);
     } catch (error) {
       this.dispose();
       throw error;
     }
   }
 
-  #register(): void {
+  #register(services: TaskServices): void {
     const offs = this.#offs;
     const { wire } = this.#deps;
     const board = this.board;
@@ -2031,13 +2021,13 @@ export class Tasks {
     const showReview = (id: string) => {
       if (reviews.has(id)) return;
       const chat = this.#reviews.row(id)?.conversation_id;
-      if (chat) reviews.set(id, this.#deps.showChat(chat));
+      if (chat) reviews.set(id, services.showChat(chat));
     };
     const show = (id: string, mode: "new" | "restore"): void => {
       if (shown.has(id)) return;
       const chatId = this.#chats.ensure(id, mode);
       showReview(id);
-      const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
+      const closeChat = chatId ? services.showChat(chatId) : undefined;
       // A failure publishing the task must not keep its chat subscribed.
       let closeTask: (() => void) | undefined;
       shown.set(id, () => {

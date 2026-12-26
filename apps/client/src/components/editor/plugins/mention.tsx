@@ -21,7 +21,7 @@ import {
 } from "nsh/base";
 import { uiText } from "../../../i18n";
 import { EmptyMenu } from "../../../ui/empty";
-import { SmoothScroll } from "../../smooth-scroll";
+import { SmoothScroll } from "../../../ui/smooth-scroll";
 import { Caption, Label } from "../../../ui/text";
 import { colors, row } from "../../theme";
 import { control, opacity, shadow, space, weight } from "../../tokens";

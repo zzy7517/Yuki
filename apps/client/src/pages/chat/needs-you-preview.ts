@@ -1,4 +1,4 @@
-import type { IconName } from "../../components/icons";
+import type { IconName } from "../../ui/icons";
 import { uiText } from "../../i18n";
 import type { Need } from "./needs-you-model";
 

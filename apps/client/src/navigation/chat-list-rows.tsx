@@ -2,17 +2,9 @@ import type { ConversationSummary } from "@yuki/client-contracts";
 import type { JSX, PanEvent, Point, PressEvent, ViewRef } from "nsh";
 import type { Layout } from "../components";
 import { effect, View } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  Icon,
-  Label,
-  row,
-  RowChevron,
-} from "../components";
+import { Button, colors, focusRing, Icon, Label, row } from "../components";
 import { AgentFace } from "../components/agent-face";
-import { touchScreen } from "../components/menu";
+import { touchScreen } from "../ui/pointer";
 import { RuntimeMark } from "../components/runtime-mark";
 import { hoverFade } from "../components/motion";
 import {
@@ -31,7 +23,7 @@ import { formatUnread } from "../services/unread";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { activityOf } from "./group-sort";
 import { RunningChats } from "./project-folder";
-import { hint, UnreadPill } from "../ui";
+import { hint, RowChevron, UnreadPill } from "../ui";
 
 const groupRowHeight = { phone: 64, regular: space[32] } as const;
 /** A phone's group row: its members' faces, overlapped. */

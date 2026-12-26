@@ -1,5 +1,5 @@
 import { signal } from "nsh";
-import { foldNext } from "../../components/motion";
+import { foldNext } from "../motion";
 
 interface DisclosureOptions {
   open?: () => boolean;

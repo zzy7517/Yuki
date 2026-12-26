@@ -18,6 +18,7 @@ import {
 import type { RemoteProfileRef } from "@yuki/remote-protocol";
 import { mergeMcpServers } from "@yuki/machine-library/mcp/session";
 import type { RustSessionActivation } from "@yuki/client-contracts";
+import type { StoredLaunchContextSources } from "./context-sources";
 import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
 import { layerfsSessionEnv } from "@yuki/reposcan";
 import type { ProjectRustResolution } from "../rust-acceleration";
@@ -166,6 +167,14 @@ interface SessionLaunch {
   signal: AbortSignal;
 }
 
+interface LaunchResult {
+  session: Session;
+  instructed: boolean;
+  rustActivation: RustSessionActivation;
+  built: SessionOptions;
+  kept: Kept;
+}
+
 interface LaunchOptions {
   build: (kept: Kept) => SessionOptions;
   instructed: boolean;
@@ -204,6 +213,8 @@ export class SessionLauncher {
     return {
       options,
       start: () => this.#startSession(input, options),
+      sources: (started: LaunchResult) =>
+        launchSources(input, options, started),
     };
   }
 
@@ -417,13 +428,7 @@ export class SessionLauncher {
       agent: { profileId: localProfileId },
     }: SessionLaunch,
     options: LaunchOptions,
-  ): Promise<{
-    session: Session;
-    instructed: boolean;
-    rustActivation: RustSessionActivation;
-    built: SessionOptions;
-    kept: Kept;
-  }> {
+  ): Promise<LaunchResult> {
     // On a daemon-hosted machine (SSH or local SessionBroker) the session is opened by hostId.
     const isSsh =
       runtime instanceof ThinRuntime &&
@@ -611,4 +616,69 @@ export class SessionLauncher {
           : `${runtime.brand.name} cannot run there: ${found.reason}`,
     );
   }
+}
+
+function rustNoteLength(
+  record: SessionRecord,
+  started: LaunchResult,
+  options: LaunchOptions,
+): number {
+  if (!started.kept.appendSystemPrompt) return 0;
+  if (started.kept.env && options.localRustNoteChars > 0)
+    return options.localRustNoteChars;
+  const activation = started.rustActivation;
+  if (
+    activation.status !== "active" ||
+    record.purpose === "naming" ||
+    typeof activation.binaryPath !== "string" ||
+    !activation.binaryPath ||
+    !(activation.pathShadowed || record.runtime === "codex")
+  )
+    return 0;
+  return rustAccelerationPromptNote(
+    activation.binaryPath,
+    activation.pathShadowed === true,
+  ).length;
+}
+
+/** Record what the runtime actually accepted, including fallbacks after option retries. */
+function launchSources(
+  { record, leader }: SessionLaunch,
+  activeOptions: LaunchOptions,
+  started: LaunchResult,
+): Omit<StoredLaunchContextSources, "observedAt"> {
+  const rustNoteChars = rustNoteLength(record, started, activeOptions);
+  const wasResumed = record.nativeId !== null;
+  const launchInstructionsMode = started.instructed
+    ? ("appendSystemPrompt" as const)
+    : wasResumed && activeOptions.keepsInstructionsOnResume
+      ? ("keptOnResume" as const)
+      : ("firstTurn" as const);
+  const mcpNames = started.built.mcpServers?.map((srv) => srv.name) ?? [];
+  const extraDirs = started.built.additionalDirectories ?? [];
+  const disallowed = started.built.disallowedTools ?? [];
+  return {
+    runtime: record.runtime,
+    supportsBreakdown: started.session.contextBreakdown !== undefined,
+    ...(activeOptions.instructionsChars > 0
+      ? {
+          instructions: {
+            chars: activeOptions.instructionsChars,
+            mode: launchInstructionsMode,
+            ...(activeOptions.hasProjectStyle ? { hasProjectStyle: true } : {}),
+          },
+        }
+      : {}),
+    ...(rustNoteChars > 0
+      ? { rustAcceleration: { chars: rustNoteChars } }
+      : {}),
+    ...(mcpNames.length > 0 ? { mcpServers: mcpNames } : {}),
+    ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}),
+    ...(disallowed.length > 0 ? { disallowedTools: disallowed } : {}),
+    ...(activeOptions.bugReview
+      ? { restriction: "bug_review" as const }
+      : leader
+        ? { restriction: "leader" as const }
+        : {}),
+  };
 }

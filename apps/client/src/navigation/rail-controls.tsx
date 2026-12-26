@@ -1,5 +1,5 @@
 import type { JSX, Point, ViewRef, ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
+import type { IconName } from "../ui/icons";
 import { View } from "nsh";
 import { colors, focusRing, Icon } from "../components";
 import { hoverFade } from "../components/motion";

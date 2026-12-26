@@ -3,14 +3,14 @@ language: tsx
 severity: error
 message: A design value written as a number; use tokens, motion or touchSlop.
 note: |
-  0 and 1 (the hairline) and "100%" are fine. Anything else comes from src/components/tokens.ts,
+  0 and 1 (the hairline) and "100%" are fine. Anything else comes from src/ui/tokens.ts,
   or from a named constant in the component for what is not a token (a row's height, a column's
   or a dialog's width: `dialogWidth.md`, `const rowHeight = 52`; design-grid keeps those on the
   grid), or the line says why it is its own value: `// design-value: <reason>`. A JSX `width`,
   `height` or `…Size` / `…Width` / `…Height` prop counts as a style key.
 ignores:
-  - src/components/tokens.ts
-  - src/components/theme.ts
+  - src/ui/tokens.ts
+  - src/ui/theme.ts
   - src/components/palettes.ts
 rule:
   any:

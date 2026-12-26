@@ -1,10 +1,10 @@
 import type { ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
+import type { IconName } from "./icons";
 import { View } from "nsh";
 import { uiText } from "../i18n";
-import { touchSlop } from "../components/pointer";
-import { colors, row } from "../components/theme";
-import { icon, radius, space, weight } from "../components/tokens";
+import { touchSlop } from "./pointer";
+import { colors, row } from "./theme";
+import { icon, radius, space, weight } from "./tokens";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 

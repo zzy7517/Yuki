@@ -3,7 +3,7 @@ import type {
   AgentUsage,
   AgentView,
 } from "@yuki/client-contracts";
-import type { IconName } from "../../components/icons";
+import type { IconName } from "../../ui/icons";
 import type { RuntimeListing } from "./runtimes/listing";
 import { agentThinking, keptLevel } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
@@ -17,7 +17,7 @@ import {
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";

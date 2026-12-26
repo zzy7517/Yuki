@@ -1,6 +1,6 @@
 import { View } from "nsh";
-import { row, Screen } from "../components/theme";
-import { space } from "../components/tokens";
+import { row, Screen } from "./theme";
+import { space } from "./tokens";
 import { Selectable } from "./selectable";
 import { Label } from "./text";
 

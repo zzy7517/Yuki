@@ -21,8 +21,8 @@ import {
   textStyle,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { shownWhile } from "../../components/pending";
-import { Spinner } from "../../components/spinner";
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
 import {
   border,
   control,

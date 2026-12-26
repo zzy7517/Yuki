@@ -1,9 +1,9 @@
 import type { JSX, ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
-import type { light } from "../components/theme";
+import type { IconName } from "./icons";
+import type { light } from "./theme";
 import { View } from "nsh";
-import { colors, row } from "../components/theme";
-import { border, icon, layer, shadow, space } from "../components/tokens";
+import { colors, row } from "./theme";
+import { border, icon, layer, shadow, space } from "./tokens";
 import { Icon, Label } from "./text";
 
 export type BannerTone = "neutral" | "info" | "success" | "warning" | "danger";

@@ -1,5 +1,5 @@
 import type { Layout } from "../components";
-import type { IconName } from "../components/icons";
+import type { IconName } from "../ui/icons";
 import { View } from "nsh";
 import { colors, grow, Header, Icon, Label, row } from "../components";
 import { icon, space } from "../components/tokens";

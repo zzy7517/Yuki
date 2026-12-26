@@ -7,6 +7,13 @@ export const IN_FLIGHT: readonly MessageStatus[] = [
   "stopping",
 ];
 
+/** Statuses a reply has left for good. */
+export const ENDED: ReadonlySet<MessageStatus> = new Set([
+  "done",
+  "failed",
+  "stopped",
+]);
+
 export const IN_FLIGHT_SQL = `(${IN_FLIGHT.map((status) => `'${status}'`).join(", ")})`;
 
 // Keep message.data predicates here. A worker report and its delivery to the

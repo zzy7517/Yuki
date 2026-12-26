@@ -15,8 +15,8 @@ import {
   row,
   sizes,
 } from "../components";
-import { pickerTarget } from "../components/element-picker";
-import { MenuFrame } from "../components/menu";
+import { pickerTarget } from "../ui/element-picker";
+import { MenuFrame } from "../ui/menu-frame";
 import { hoverFade } from "../components/motion";
 import {
   border,
@@ -30,7 +30,7 @@ import {
 import { uiText, useText } from "../i18n";
 import { CornerMark } from "../components/corner-mark";
 import { PRODUCT } from "../product";
-import { RollingNumber } from "../components/rolling-number";
+import { RollingNumber } from "../ui/rolling-number";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import type { InboxItemView } from "@yuki/client-contracts";

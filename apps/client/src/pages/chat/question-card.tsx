@@ -1,10 +1,10 @@
 import type { JSX } from "nsh";
 import { reduceMotion, signal, View } from "nsh";
 import { colors, focusRing, Label, row } from "../../components";
-import { canHover, touchSlop } from "../../components/menu";
+import { canHover, touchSlop } from "../../ui/pointer";
 import { motion, curve } from "../../components/motion";
-import { shownWhile } from "../../components/pending";
-import { Spinner } from "../../components/spinner";
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
 import {
   control,
   icon,

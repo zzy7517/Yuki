@@ -9,7 +9,7 @@ import type { JSX, Point } from "nsh";
 import { signal, View } from "nsh";
 import { ActionItem, Button, Label, Modal, row } from "../components";
 import { FieldDialog } from "../ui/dialogs";
-import { MenuFrame } from "../components/menu";
+import { MenuFrame } from "../ui/menu-frame";
 import { colors } from "../components/theme";
 import { showToast, undoMs } from "../components/toast";
 import { control, shadow, space, weight } from "../components/tokens";

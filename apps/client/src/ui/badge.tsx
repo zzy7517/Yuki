@@ -1,12 +1,12 @@
 import type { JSX, ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
-import type { light } from "../components/theme";
+import type { IconName } from "./icons";
+import type { light } from "./theme";
 import { effect, reduceMotion, untracked, View } from "nsh";
-import { motion, passing } from "../components/motion";
-import { RollingNumber } from "../components/rolling-number";
-import { colors, row } from "../components/theme";
+import { motion, passing } from "./motion";
+import { RollingNumber } from "./rolling-number";
+import { colors, row } from "./theme";
 import { formatUnread, unreadCap } from "../services/unread";
-import { icon, radius, space } from "../components/tokens";
+import { icon, radius, space } from "./tokens";
 import { Icon, Label } from "./text";
 
 const badgeTones = {

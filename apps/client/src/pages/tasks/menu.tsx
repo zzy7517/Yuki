@@ -3,16 +3,8 @@ import type { JSX, ViewStyle } from "nsh";
 import { TASK_STATUSES } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Caption, colors, Icon, Label, row } from "../../components";
-import {
-  canHover,
-  inSheet,
-  MenuFrame,
-  MenuRow,
-  MenuRule,
-  touchRow,
-  touchSlop,
-  touchScreen,
-} from "../../components/menu";
+import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
+import { canHover, touchRow, touchSlop, touchScreen } from "../../ui/pointer";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { statusHint, statusName, TaskGlyph } from "./status";
 

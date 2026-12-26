@@ -1,9 +1,9 @@
 import type { JSX, ViewStyle } from "nsh";
 import { reduceMotion, View } from "nsh";
 import { Checkbox as BaseCheckbox, Switch as BaseSwitch } from "nsh/base";
-import { curve, motion } from "../components/motion";
-import { colors, focusRing, row } from "../components/theme";
-import { icon, opacity, radius, space } from "../components/tokens";
+import { curve, motion } from "./motion";
+import { colors, focusRing, row } from "./theme";
+import { icon, opacity, radius, space } from "./tokens";
 import { Icon } from "./text";
 
 const trackWidth = { compact: 28, regular: 36 } as const;

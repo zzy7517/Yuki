@@ -29,44 +29,29 @@ import {
   SessionUnavailableError,
   type AnswerQuestionOutcome,
   type CommandEntry,
-  type ContextBreakdown,
   type GoalSetOptions,
-  type GoalStatus,
   type InputImage,
   type InputOrigin,
-  type McpServer,
   type RefusedSessionOptions,
   type Runtime,
   type Session,
   type SessionOptions,
   type UserQuestionAnswer,
 } from "@botiverse/oar";
-import {
-  bugReviewRuntimeOptions,
-  leaderOptions,
-  type ProfileEnvOverlay,
-} from "@yuki/runtimes";
+import { leaderOptions, type ProfileEnvOverlay } from "@yuki/runtimes";
 import type { RemoteProfileRef } from "@yuki/remote-protocol";
 import type { RuntimeProfiles } from "../runtime-profiles";
-import { bridgeLocalMcpServers, bridgeLocalTools } from "@yuki/mcp-bridge";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 import type { LocalDaemon } from "../local-daemon";
 import type {
   AgentMessage,
   ChatAsk,
-  ContextReading,
-  MemberSpend,
   NativeChildDetail,
-  NativeChildStep,
-  NativeChildView,
   RustSessionActivation,
   SessionBreakdownResult,
-  ThinkingLevel,
   TranscriptSection,
   Usage,
-  ViewCore,
 } from "@yuki/client-contracts";
-import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
 import type { AgentSnapshot } from "../agents";
 import type { Wire } from "../pipe/wire-service";
 import {
@@ -77,29 +62,17 @@ import {
 } from "@yuki/runtimes";
 import { type RemoteRuntimes, ThinRuntime } from "../ssh/runtimes";
 import { messageOf, newId, type Store } from "../store";
-import { publish } from "../wire";
 import { PriceCatalog } from "../usage/pricing";
-import { ADHD_STYLE } from "../project-style";
-import {
-  buildHostContextSources,
-  defaultRuntimeSupportsBreakdown,
-  isValidContextBreakdown,
-  type BaselineLaunchSources,
-  type StoredTurnContextSources,
-} from "./context-sources";
+import { contextReport, baselineContextSources } from "./context-report";
+import type { StoredTurnContextSources } from "./context-sources";
 export type { StoredTurnContextSources };
+import { SessionViews } from "./views";
 import {
-  detailFromPersisted,
-  loadNativeChildRecord,
   loadNativeChildRecords,
-  loadNativeChildViews,
-  saveNativeChildRecord,
+  NativeChildWrites,
   settlePersistedNativeChildren,
-  splitNativeChildSteps,
-  type NativeChildChange,
-} from "./native-children";
+} from "./native-child-store";
 import { cleanSessionTitle } from "../conversations/naming";
-import { restored } from "./context";
 import { type UsageDelta, Fold, type RunEnd } from "./fold";
 import type { SessionTaskOutputSignal } from "../tasks/output";
 import {
@@ -116,7 +89,6 @@ import {
   type Turn,
   type TurnOptions,
   type TurnOpen,
-  type SessionTools,
   type LiveStart,
   type HeldLanding,
   type HeldTurn,
@@ -140,24 +112,15 @@ import {
   supportsStdioMcp,
   declaredImages,
   sessionImages,
-  disallowedToolsFor,
   unavailable,
   sessionInstructions,
 } from "./launch";
 export { disallowedToolsFor } from "./launch";
-import { resumeStream } from "./rejoin";
+import { resumeStream, type ResumeOptions } from "./rejoin";
+import { SessionToolServers, type ToolProviders } from "./tool-servers";
 import { SessionLifecycle } from "./lifecycle";
 import { modelIdOf, modelForLaunch } from "./model-id";
 export type { SessionPurpose, SessionRecord } from "./store";
-
-/** Maximum on-demand native subagent wire streams retained per host instance. */
-export const MAX_CHILD_STREAMS = 64;
-
-/** Revision token covering every step's `seq` so non-trailing updates are never missed. */
-export function childStepsRevision(steps: readonly NativeChildStep[]): string {
-  if (steps.length === 0) return "0";
-  return `${steps.length}:${steps.map((step) => step.seq).join(",")}`;
-}
 
 interface SessionTitles {
   afterTurn(record: SessionRecord, runId: string | null): Promise<void>;
@@ -165,12 +128,7 @@ interface SessionTitles {
   fromSession(record: SessionRecord, title: string): void;
 }
 
-/** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
-export interface TaskToolServer {
-  server: Extract<McpServer, { type: "http" }>;
-  close(): Promise<void>;
-}
-
+export type { TaskToolServer } from "./tool-servers";
 /** Whether a failed resume means the runtime no longer has the conversation to continue. */
 function isUnlistedResume(error: unknown): boolean {
   // Kept but held by another process is another matter, and not this one.
@@ -180,44 +138,8 @@ function isUnlistedResume(error: unknown): boolean {
   );
 }
 
-/**
- * Known goal statuses, plus any other non-empty native status. `GoalStatus` keeps those
- * other statuses visible; omission is only for a blank one.
- */
-function isGoalStatus(value: string): value is GoalStatus {
-  return (
-    value === "active" ||
-    value === "paused" ||
-    value === "blocked" ||
-    value === "usageLimited" ||
-    value === "budgetLimited" ||
-    value === "complete" ||
-    value !== ""
-  );
-}
-
-/** A project session reads the conversation and request of its current turn on demand. */
-interface SessionServices {
+interface SessionServices extends ToolProviders {
   onUsage: (record: SessionRecord) => void;
-  conversationTools: (
-    agentId: string,
-    conversationId: string | null,
-    scope?: {
-      /** The project whose chats share the session; a chat's own session has none. */
-      projectId?: string;
-      chat: () => string | null;
-      request: () => string | null;
-    },
-  ) => Promise<TaskToolServer | undefined>;
-  browserTools: (
-    agentId: string,
-    conversationId: string | null,
-    scope?: {
-      projectId?: string;
-      chat: () => string | null;
-      isLeader: () => boolean;
-    },
-  ) => Promise<TaskToolServer | undefined>;
 }
 
 /**
@@ -244,22 +166,8 @@ export class Sessions {
   readonly #taskOutputListeners = new Set<
     (signal: SessionTaskOutputSignal) => void
   >();
-  readonly #shown = new Map<string, () => void>();
-  /** The tasks of the sessions shown, by session: what `forgetTask` takes away. */
-  readonly #tasksOf = new Map<string, string>();
-  /** On-demand wire targets streaming one native subagent's public detail. */
-  readonly #childStreams = new Map<
-    string,
-    {
-      readonly sessionId: string;
-      readonly childKey: string;
-      readonly target: string;
-      readonly off: () => void;
-    }
-  >();
-  /** Debounced SQLite persistence timers for streaming native child deltas. */
-  readonly #childFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  readonly #childDirty = new Map<string, Set<string>>();
+  readonly #views: SessionViews;
+  readonly #childWrites: NativeChildWrites;
   /**
    * What a task's session is owed once the run working in it is over, by session: its agent's
    * model or runtime changed under the run (`remodel`, `retireAgent`).
@@ -270,16 +178,7 @@ export class Sessions {
    * briefing asks on every wake. A failure is not kept — the machine may be reachable next time.
    */
   readonly #imageCap = new Map<string, boolean>();
-  /**
-   * The chat each session's turn under way speaks in (`TurnOptions.chat`), from before the
-   * session is opened: what the tools served for it resolve everything by. Kept by what the
-   * session is a turn of (`#turnOf`): an instance of an agent's context in a project by
-   * `(project, agent)`, since it is one session to the tools whichever record the runtime's lost
-   * session was replaced by (`#replace`); any other session by its record.
-   */
-  readonly #chats = new Map<string, string>();
-  /** The request of another agent the turn under way in a session answers (`TurnOptions.request`), kept the same way. */
-  readonly #requests = new Map<string, string>();
+  readonly #tools: SessionToolServers;
   #services: Partial<SessionServices>;
   readonly #projectSettings:
     | ((record: SessionRecord) => Promise<ProjectSessionSettings>)
@@ -314,9 +213,9 @@ export class Sessions {
   ) {
     this.#store = store;
     this.#lifecycle = new SessionLifecycle({
-      changed: (id) => this.#changed(id),
-      pushChildren: (id) => this.#pushChildStreams(id),
-      flush: (live) => this.#flushNativeChildren(live),
+      changed: (id) => this.#views.push(id),
+      pushChildren: (id) => this.#views.pushChildStreams(id),
+      flush: (live) => this.#childWrites.flush(live),
       warn: options.warn,
       drain: () => this.#localDaemon?.triggerDrain(),
     });
@@ -324,10 +223,16 @@ export class Sessions {
     this.#runtimes = options.runtimes;
     this.#agentOf = options.agentOf;
     this.#primary = options.primary;
+    this.#tools = new SessionToolServers(
+      store,
+      () => this.#services,
+      (record) => this.isLeader(record),
+      options.warn,
+    );
     this.#launcher = new SessionLauncher({
       primaryId: options.primary.id,
       isLeader: (record) => this.isLeader(record),
-      bugReview: (record) => this.#bugReview(record),
+      bugReview: (record) => this.#tools.bugReview(record),
       followsSession: (record) => this.#titles?.followsSession(record) ?? false,
       warn: options.warn,
     });
@@ -341,6 +246,20 @@ export class Sessions {
       this.#now,
       options.pricing ?? new PriceCatalog(),
       (record) => this.#services.onUsage?.(record),
+    );
+    this.#views = new SessionViews(
+      options.wire,
+      store,
+      this.#records,
+      this.#live,
+      options.agentOf,
+      this.#now,
+    );
+    this.#childWrites = new NativeChildWrites(
+      store,
+      this.#records,
+      this.#live,
+      options.warn,
     );
     this.#projectSettings = options.projectSettings;
     this.#runtimeProfiles = options.runtimeProfiles;
@@ -393,14 +312,12 @@ export class Sessions {
     };
   }
 
-  #mcp: SessionMcp | undefined;
-
   /**
    * The catalog a session is opened with, beside the task tools. Set once the router is
    * listening; until then a session is opened with the task tools alone.
    */
   useMcp(mcp: SessionMcp): void {
-    this.#mcp = mcp;
+    this.#tools.mcp = mcp;
   }
 
   /**
@@ -574,7 +491,7 @@ export class Sessions {
    * unretired in the row (nobody was there to end it): it is retired here, and shown by nobody.
    */
   showAll(): void {
-    for (const record of this.#records.restore()) this.#show(record);
+    for (const record of this.#records.restore()) this.#views.show(record);
   }
 
   get(id: string): SessionRecord | undefined {
@@ -638,7 +555,7 @@ export class Sessions {
       for (const one of stale) {
         this.#records.retire(one.id);
         this.#hide(one.id);
-        this.#changed(one.id);
+        this.#views.push(one.id);
       }
       for (const one of [...this.#live.values()])
         if (stale.some((gone) => gone.id === one.record.id))
@@ -700,7 +617,7 @@ export class Sessions {
       current,
       input,
     );
-    if (there === undefined) this.#show(record);
+    if (there === undefined) this.#views.show(record);
     this.#warn(
       `[sessions] ${agent.name} in ${projectId}: ${there === undefined ? "a new context instance" : "another context instance"} for ${input.cwd}${current === undefined ? "" : ` (was ${current.cwd})`}`,
     );
@@ -753,7 +670,7 @@ export class Sessions {
     }
     const record = this.#newChat(agent, conversationId, cwd);
     this.#records.insertForMember(record);
-    this.#show(record);
+    this.#views.show(record);
     return record;
   }
 
@@ -814,12 +731,12 @@ export class Sessions {
       throw error;
     }
     record.retired = false;
-    this.#show(record);
+    this.#views.show(record);
     for (const id of old) {
       const live = this.#live.get(id);
       if (live) void this.#lifecycle.release(live);
       this.#hide(id);
-      this.#changed(id);
+      this.#views.push(id);
     }
   }
 
@@ -1088,7 +1005,7 @@ export class Sessions {
       if (open !== undefined) open.record.spokeIn = hooks.chat;
     }
     // Said before the session is opened too: its tools are served while it opens.
-    this.#speaksFor(record, hooks.chat, hooks.request);
+    this.#tools.setTurn(record, hooks.chat, hooks.request);
     let first = await this.open(record, agent, name, hooks);
     first.chat = hooks.chat ?? null;
     first.record.spokeIn = hooks.chat ?? null;
@@ -1190,32 +1107,6 @@ export class Sessions {
     }
   }
 
-  /**
-   * What the turn under way in a session speaks for — the chat (`TurnOptions.chat`), and the
-   * request of another agent it answers (`TurnOptions.request`) — is this turn's own and never
-   * the last turn's: a turn that names no chat and answers no request speaks for none. An
-   * instance of an agent's context answers from each of a project's chats, and for one request of
-   * another agent; a turn of it that is neither must not act for the chat or the request before.
-   */
-  #speaksFor(
-    record: SessionRecord,
-    chat: string | undefined,
-    request: string | undefined,
-  ): void {
-    const key = this.#turnOf(record);
-    if (chat === undefined) this.#chats.delete(key);
-    else this.#chats.set(key, chat);
-    if (request === undefined) this.#requests.delete(key);
-    else this.#requests.set(key, request);
-  }
-
-  /** What a session is a turn of, as its tools' readers are kept by it. */
-  #turnOf(record: SessionRecord): string {
-    return record.projectId === null || record.conversationId !== null
-      ? record.id
-      : `${record.projectId}\u0000${record.agentId}`;
-  }
-
   /** The sessions open now that are instances of an agent's context in a project. */
   openOf(projectId: string, agentId: string): string[] {
     return [...this.#live.values()]
@@ -1297,101 +1188,14 @@ export class Sessions {
     return await ask.call(live.session, requestId, answer);
   }
 
-  #bugReview(record: SessionRecord): boolean {
-    return (
-      record.conversationId !== null &&
-      record.taskId !== null &&
-      !!this.#store.value(
-        "SELECT 1 FROM conversation WHERE id=? AND bug_review_task_id IS NOT NULL",
-        record.conversationId,
-      )
-    );
-  }
-
-  #browserToolsFor(
-    record: SessionRecord,
-    leader: boolean,
-  ): Promise<TaskToolServer | undefined> | undefined {
-    // Leader sessions and naming turns are strictly barred from `yuki-browser`.
-    if (leader || this.#bugReview(record) || record.purpose !== "chat")
-      return undefined;
-    const isLeader = (): boolean => this.isLeader(record);
-    if (record.conversationId) {
-      const own = record.conversationId;
-      return this.#services.browserTools?.(record.agentId, own, {
-        chat: () => this.chatOf(record) ?? own,
-        isLeader,
-      });
-    }
-    if (record.projectId) {
-      return this.#services.browserTools?.(record.agentId, null, {
-        projectId: record.projectId,
-        chat: () => this.chatOf(record),
-        isLeader,
-      });
-    }
-    return undefined;
-  }
-
-  #toolsFor(record: SessionRecord) {
-    if (record.purpose !== "chat") return;
-    // What a turn of this session is about is read each time a tool asks, never taken from when
-    // the session was opened: the same session answers from each of a project's chats, and for
-    // one request of another agent.
-    const turn = {
-      chat: () => this.chatOf(record),
-      request: () => this.requestOf(record),
-    };
-    if (record.conversationId) {
-      // A chat's own session speaks in that chat whenever no turn says another: a task's run,
-      // which is served the task's tools by that chat, never names one.
-      const own = record.conversationId;
-      return this.#services.conversationTools?.(record.agentId, own, {
-        ...turn,
-        chat: () => this.chatOf(record) ?? own,
-      });
-    }
-    // An instance of an agent's context in a project: the tools are served once for it and
-    // read the chat of the turn under way each time they are asked, since the same session is
-    // used from each of the project's chats.
-    if (record.projectId)
-      return this.#services.conversationTools?.(record.agentId, null, {
-        projectId: record.projectId,
-        ...turn,
-      });
-    return;
-  }
-
-  /**
-   * The conversation the turn under way in this session speaks in, if one does. Null for a
-   * session nobody is speaking in: a tool of it then has no chat to act for.
-   */
   chatOf(record: SessionRecord): string | null {
-    return this.#chats.get(this.#turnOf(record)) ?? null;
+    return this.#tools.chatOf(record);
   }
 
-  /**
-   * The request of another agent the turn under way in this session answers, if one does: a tool
-   * of it then may answer it, and none other may.
-   */
   requestOf(record: SessionRecord): string | null {
-    return this.#requests.get(this.#turnOf(record)) ?? null;
+    return this.#tools.requestOf(record);
   }
 
-  /**
-   * Take up again a session of an SSH machine that a host starting again finds there: the agent's
-   * runtime session on the machine is attached from what the transcript stood at, and the turn
-   * under way there, if any, is a turn of this host's until it ends (`outcome`; null where none
-   * was). `tools` serves the host's tools to it again, as the ones it was opened with.
-   * `gone` when the machine no longer has it, with why, in the machine's or the host's words.
-   *
-   * A turn that went on there while nobody read it is this host's, and its end is read now:
-   * whether it is still going, or ended after the transcript stood (it used to be passed over,
-   * and the run went on from the turn before it). A session that is over there is taken up all
-   * the same where its turn so ended: what it said is kept on the machine until a host reads it
-   * (a session with nothing under way is let go there when no host is connected). Nothing runs in
-   * that session again: the next turn opens the conversation where it stood.
-   */
   /** Whether sessions on `machineId` are hosted by an out-of-process daemon that survives host restarts. */
   isDaemonHosted(machineId: string | null | undefined): boolean {
     return this.#daemonFor(machineId) !== null;
@@ -1487,38 +1291,21 @@ export class Sessions {
     },
   ) {
     return this.#lifecycle.rejoin(record, async (signal) => {
-      let tools: TaskToolServer | undefined;
-      let browser: TaskToolServer | undefined;
-      const close = async () => {
-        const acquired = [tools, browser];
-        tools = browser = undefined;
-        await Promise.allSettled(acquired.map((tool) => tool?.close()));
-      };
-      const cancel = () => void close();
-      signal.addEventListener("abort", cancel, { once: true });
+      const acquired = await this.#tools.acquire(record, signal);
       let attached = false;
       try {
-        tools = await this.#toolsFor(record);
         signal.throwIfAborted();
-        browser = await this.#browserToolsFor(record, this.isLeader(record));
-        signal.throwIfAborted();
-        const combined =
-          tools || browser ? { server: tools?.server, close } : undefined;
-        const taken = await this.#rejoin(
-          record,
-          agent,
-          signal,
-          combined,
-          options?.taskRunId,
-          options?.observe === true,
-          tools?.server,
-          browser?.server,
-        );
+        const taken = await this.#rejoin(record, agent, signal, {
+          tools: acquired.tools,
+          browserServer: acquired.browserServer,
+          taskRunId: options?.taskRunId,
+          observing: options?.observe === true,
+        });
         attached = !("gone" in taken);
         return taken;
       } finally {
-        signal.removeEventListener("abort", cancel);
-        if (!attached) await close();
+        acquired.detach();
+        if (!attached) await acquired.tools?.close();
       }
     });
   }
@@ -1527,11 +1314,7 @@ export class Sessions {
     record: SessionRecord,
     agent: AgentSnapshot,
     signal: AbortSignal,
-    tools?: SessionTools | undefined,
-    taskRunId?: string | null | undefined,
-    observing = false,
-    yukiServer?: McpServer | undefined,
-    browserServer?: McpServer | undefined,
+    options: ResumeOptions,
   ): Promise<
     | { live: Live; outcome: Promise<RunOutcome> | null }
     | { gone: true; why: string }
@@ -1558,15 +1341,15 @@ export class Sessions {
       remote,
       {
         records: this.#records,
-        mcp: this.#mcp,
+        mcp: this.#tools.mcp,
         closing: () => signal.aborted,
         isLeader: () => this.isLeader(record),
-        bugReview: () => this.#bugReview(record),
+        bugReview: () => this.#tools.bugReview(record),
         reconcile: (session) =>
-          this.reconcile(record, taskRunId ?? null, remote, session),
+          this.reconcile(record, options.taskRunId ?? null, remote, session),
         stopped: () => this.#settlePersisted(record.id, "stopped", "all"),
       },
-      { tools, taskRunId, observing, yukiServer, browserServer },
+      options,
     );
     if ("gone" in taken) return taken;
     // Shutdown or a replacement may have won while the usage ledger was reconciled.
@@ -1638,7 +1421,7 @@ export class Sessions {
       live.record.spokeIn = hooks.chat;
     }
     // The held turn speaks in the chat it is held for, and answers no request of another agent.
-    this.#speaksFor(
+    this.#tools.setTurn(
       live.record,
       hooks.chat ?? live.chat ?? undefined,
       undefined,
@@ -1667,238 +1450,23 @@ export class Sessions {
     return await live.stopTask(taskId);
   }
 
-  /** What fills an open session's context, asked once. Null when it cannot say. */
-  async breakdown(recordId: string): Promise<ContextBreakdown | null> {
-    const live = this.#live.get(recordId);
-    if (live === undefined) return null;
-    const result = await live.breakdown();
-    if (result !== null && isValidContextBreakdown(result)) {
-      this.#records.saveBreakdownSnapshot(recordId, result, this.#now());
-    }
-    return result;
-  }
-
-  /**
-   * Full context sources report for a session: always returns host-injected sources (even when
-   * dormant or on non-Claude runtimes), plus optional exact runtime `contextBreakdown()` and
-   * cached snapshot fallback.
-   */
   async breakdownReport(
     recordId: string,
     options?: { readonly includeRuntime?: boolean | undefined },
   ): Promise<SessionBreakdownResult> {
     const record = this.get(recordId);
-    if (record === undefined) return { breakdown: null };
-    const includeRuntime = options?.includeRuntime !== false;
-    const persisted = this.#records.readPersistedContext(recordId);
-    const hostSources = buildHostContextSources({
-      runtime: record.runtime,
-      stored: persisted.sources,
-      baseline:
-        persisted.sources?.launch === undefined
-          ? this.#baselineContextSources(record)
-          : {
-              instructionsChars: 0,
-              hasProjectStyle: false,
-              mcpServers: [],
-              additionalDirectories: [],
-              disallowedTools: [],
-            },
-      now: this.#now(),
+    if (!record) return { breakdown: null };
+    return contextReport(record, this.#live.get(recordId), this.#records, {
+      includeRuntime: options?.includeRuntime !== false,
+      now: this.#now,
+      baseline: () =>
+        baselineContextSources(
+          record,
+          this.#store,
+          this.#agentOf(record.agentId),
+          this.#tools,
+        ),
     });
-    const cachedBreakdown = persisted.breakdown;
-    const cachedAt = cachedBreakdown !== null ? persisted.breakdownAt : null;
-    const live = this.#live.get(recordId);
-    const liveSupports =
-      live !== undefined
-        ? live.session.contextBreakdown !== undefined
-        : undefined;
-    const knownSupports =
-      liveSupports ??
-      persisted.sources?.launch?.supportsBreakdown ??
-      (cachedBreakdown !== null
-        ? true
-        : defaultRuntimeSupportsBreakdown(record.runtime));
-
-    if (live !== undefined && liveSupports === true) {
-      if (!includeRuntime) {
-        return {
-          breakdown: cachedBreakdown,
-          hostSources,
-          runtimeBreakdown: {
-            status: cachedBreakdown !== null ? "cached" : "available",
-            live: true,
-            supported: true,
-            cached: cachedBreakdown !== null,
-            observedAt: cachedAt,
-          },
-        };
-      }
-      try {
-        const fresh = await live.breakdown();
-        if (fresh !== null && isValidContextBreakdown(fresh)) {
-          const observedAt = this.#now();
-          this.#records.saveBreakdownSnapshot(recordId, fresh, observedAt);
-          return {
-            breakdown: fresh,
-            hostSources,
-            runtimeBreakdown: {
-              status: "live",
-              live: true,
-              supported: true,
-              cached: false,
-              observedAt,
-            },
-          };
-        }
-        return {
-          breakdown: cachedBreakdown,
-          hostSources,
-          runtimeBreakdown: {
-            status: cachedBreakdown !== null ? "cached" : "unsupported",
-            live: true,
-            supported: cachedBreakdown !== null,
-            cached: cachedBreakdown !== null,
-            observedAt: cachedAt,
-          },
-        };
-      } catch (error) {
-        const errText = messageOf(error);
-        return {
-          breakdown: cachedBreakdown,
-          hostSources,
-          runtimeBreakdown: {
-            status: cachedBreakdown !== null ? "cached" : "failed",
-            live: true,
-            supported: true,
-            cached: cachedBreakdown !== null,
-            observedAt: cachedAt,
-            error: errText,
-          },
-        };
-      }
-    }
-
-    if (live !== undefined) {
-      return {
-        breakdown: null,
-        hostSources,
-        runtimeBreakdown: {
-          status: "unsupported",
-          live: true,
-          supported: false,
-          cached: false,
-          observedAt: null,
-        },
-      };
-    }
-
-    if (cachedBreakdown !== null) {
-      return {
-        breakdown: cachedBreakdown,
-        hostSources,
-        runtimeBreakdown: {
-          status: "cached",
-          live: false,
-          supported: true,
-          cached: true,
-          observedAt: cachedAt,
-        },
-      };
-    }
-
-    return {
-      breakdown: null,
-      hostSources,
-      runtimeBreakdown: {
-        status: knownSupports ? "dormant" : "unsupported",
-        live: false,
-        supported: knownSupports,
-        cached: false,
-        observedAt: null,
-      },
-    };
-  }
-
-  #baselineContextSources(record: SessionRecord): BaselineLaunchSources {
-    const agent = this.#agentOf(record.agentId);
-    const leader = this.isLeader(record);
-    const bugReview = this.#bugReview(record);
-    let projectId = record.projectId;
-    if (projectId === null && record.conversationId !== null) {
-      projectId =
-        this.#store.value<string | null>(
-          "SELECT project_id FROM conversation WHERE id = ?",
-          record.conversationId,
-        ) ?? null;
-    }
-    if (projectId === null && record.taskId !== null) {
-      projectId =
-        this.#store.value<string | null>(
-          "SELECT project_id FROM task WHERE id = ?",
-          record.taskId,
-        ) ?? null;
-    }
-    const adhdRow =
-      projectId !== null
-        ? this.#store.get<{ kind: string; adhd_mode: number | null }>(
-            "SELECT kind, adhd_mode FROM project WHERE id = ?",
-            projectId,
-          )
-        : undefined;
-    const hasProjectStyle =
-      adhdRow?.kind === "project" && Number(adhdRow.adhd_mode) === 1;
-    const style = hasProjectStyle ? ADHD_STYLE : "";
-    const instructions =
-      record.purpose === "naming" || agent === undefined
-        ? ""
-        : sessionInstructions(agent, style);
-
-    const mcpServers: string[] = [];
-    if (record.purpose === "chat") {
-      if (this.#services.conversationTools !== undefined)
-        mcpServers.push("yuki");
-      if (!leader && !bugReview && this.#services.browserTools !== undefined)
-        mcpServers.push("yuki-browser");
-      if (!leader && !bugReview && agent !== undefined) {
-        for (const srv of this.#mcp?.serversFor(agent.id, record.runtime) ??
-          []) {
-          mcpServers.push(srv.name);
-        }
-      }
-    }
-
-    const additionalDirectories: string[] = [];
-    if (projectId !== null) {
-      const dirs = this.#store.all<{ path: string }>(
-        "SELECT d.path FROM project_directory link JOIN directory d ON d.id = link.directory_id WHERE link.project_id = ? ORDER BY link.position ASC",
-        projectId,
-      );
-      for (const dir of dirs) {
-        if (dir.path !== record.cwd) additionalDirectories.push(dir.path);
-      }
-    }
-
-    const restrictions = bugReview
-      ? bugReviewRuntimeOptions(record.runtime)
-      : undefined;
-    const disallowedTools =
-      restrictions?.disallowedTools ??
-      disallowedToolsFor(record.runtime, {}, false) ??
-      [];
-
-    return {
-      instructionsChars: instructions.length,
-      hasProjectStyle,
-      mcpServers,
-      additionalDirectories,
-      disallowedTools,
-      ...(bugReview
-        ? { restriction: "bug_review" as const }
-        : leader
-          ? { restriction: "leader" as const }
-          : {}),
-    };
   }
 
   /** Words into the turn of this session, when one is under way and the runtime takes them. */
@@ -1943,11 +1511,8 @@ export class Sessions {
     const goal = this.#live.get(recordId)?.session.goal;
     const objective = options.objective.trim();
     if (goal === undefined || objective === "") return false;
-    const trimmed = options.status?.trim();
-    const status =
-      trimmed !== undefined && trimmed !== "" && isGoalStatus(trimmed)
-        ? trimmed
-        : undefined;
+    // Preserve unknown non-empty statuses returned by newer runtimes.
+    const status = options.status?.trim() || undefined;
     const budget = options.tokenBudget;
     const tokenBudget =
       typeof budget === "number" && Number.isInteger(budget) && budget > 0
@@ -2248,7 +1813,7 @@ export class Sessions {
       const live = this.#live.get(record.id);
       if (live) void this.#lifecycle.release(live);
       this.#hide(record.id);
-      this.#changed(record.id);
+      this.#views.push(record.id);
     }
     return records.map((record) => record.id);
   }
@@ -2275,7 +1840,7 @@ export class Sessions {
     const records = this.#records.clearContext(projectId, agentId);
     for (const record of records) {
       this.#hide(record.id);
-      this.#changed(record.id);
+      this.#views.push(record.id);
     }
     return records.map((record) => record.id);
   }
@@ -2300,7 +1865,7 @@ export class Sessions {
       working.map((one) => one.record.id),
     );
     for (const row of records) this.#hide(String(row.id));
-    for (const record of records) this.#changed(record.id);
+    for (const record of records) this.#views.push(record.id);
     for (const one of working)
       this.#owed.set(one.record.id, () => this.#retire(one));
   }
@@ -2356,15 +1921,14 @@ export class Sessions {
   }
 
   async closeAll(): Promise<void> {
-    this.#flushAllNativeChildren();
+    this.#childWrites.flushAll();
     for (const [sessionId, owed] of [...this.#owed]) {
       this.#owed.delete(sessionId);
       owed();
     }
     await this.#lifecycle.closeAll();
-    this.#flushAllNativeChildren();
-    for (const stream of [...this.#childStreams.values()]) stream.off();
-    this.#childStreams.clear();
+    this.#childWrites.flushAll();
+    this.#views.closeChildStreams();
   }
 
   /**
@@ -2374,8 +1938,7 @@ export class Sessions {
    */
   forgetTask(taskId: string): void {
     this.#lifecycle.cancelWhere((record) => record.taskId === taskId);
-    for (const [id, task] of [...this.#tasksOf])
-      if (task === taskId) this.#hide(id);
+    for (const id of this.#views.sessionsForTask(taskId)) this.#hide(id);
     for (const one of [...this.#live.values()])
       if (one.record.taskId === taskId) void this.#lifecycle.release(one);
   }
@@ -2490,8 +2053,8 @@ export class Sessions {
       { scope, at },
     );
     if (settled.length === 0) return;
-    this.#changed(sessionId);
-    this.#pushChildStreams(sessionId);
+    this.#views.push(sessionId);
+    this.#views.pushChildStreams(sessionId);
   }
 
   /**
@@ -2512,7 +2075,7 @@ export class Sessions {
   #retire(live: Live): void {
     this.#records.retireMember(live.record);
     this.#hide(live.record.id);
-    this.#changed(live.record.id);
+    this.#views.push(live.record.id);
     void this.#lifecycle.release(live);
   }
 
@@ -2527,18 +2090,8 @@ export class Sessions {
     const record = this.get(id);
     if (record === undefined || record.retired)
       throw new Error(`no session is ${id}`);
-    this.#show(record);
+    this.#views.show(record);
     return record;
-  }
-
-  core(record: SessionRecord): ViewCore {
-    return (
-      this.#live.get(record.id)?.core() ?? {
-        session: record.id,
-        cwd: record.cwd,
-        running: false,
-      }
-    );
   }
 
   /** The newest rows of the transcript, oldest first, and how many are before them. */
@@ -2569,56 +2122,8 @@ export class Sessions {
     return this.#records.usage(record);
   }
 
-  /** The model the session runs on, and the thinking level it was asked for. */
-  model(record: SessionRecord): {
-    id: string;
-    thinkingLevel: ThinkingLevel;
-    thinkingAsked: ThinkingLevel | null;
-  } {
-    const model = this.#live.get(record.id)?.model ?? record.model;
-    const asked = (this.#agentOf(record.agentId)?.thinkingLevel ??
-      null) as ThinkingLevel | null;
-    return {
-      id:
-        model === null || model === ""
-          ? `${record.runtime}:default`
-          : `${record.runtime}:${model}`,
-      thinkingLevel: asked ?? "off",
-      thinkingAsked: asked,
-    };
-  }
-
-  /** How full the model's context is (`context.ts`); between runs, and after a restart, the last reading. */
-  context(record: SessionRecord): ContextReading {
-    const live = this.#live.get(record.id);
-    if (live !== undefined) return live.context();
-    const saved = restored(
-      record.context,
-      `${record.runtime}:${record.model ?? "default"}`,
-      this.#now(),
-    );
-    return {
-      session: record.id,
-      source: "oar",
-      ...saved,
-      runId: null,
-      observation: "last-observed",
-    };
-  }
-
-  /**
-   * What the session's messages reported spending, summed: a counter no message reported is
-   * null (never a zero that was not one), and one some reported is marked partial.
-   */
-  spend(record: SessionRecord): MemberSpend {
-    return this.#records.spend(record);
-  }
-
-  /** Push updated usage sections for all shown sessions (e.g. after catalog refresh or custom price change). */
   pushAllUsage(): void {
-    for (const id of this.#shown.keys()) {
-      this.#wire.push(`sessions.${id}`);
-    }
+    this.#views.pushAllUsage();
   }
 
   /* ---------------------------------------------------------------- opening a runtime session */
@@ -2685,106 +2190,24 @@ export class Sessions {
         throw new Unavailable(messageOf(error));
       }
     }
-    const rawTools = await this.#toolsFor(first);
-    let tools: SessionTools | undefined = rawTools;
-    const closeTools = async () => {
-      const held = tools;
-      tools = undefined;
-      await held?.close().catch(() => undefined);
-    };
-    const cancel = () => void closeTools();
-    signal.addEventListener("abort", cancel, { once: true });
+    const { tools, catalogServers, detach } = await this.#tools.acquire(
+      first,
+      signal,
+      {
+        leader,
+        agentId: agent.id,
+        bridge:
+          machineId === null &&
+          remote === null &&
+          refused.mcpServers === undefined &&
+          refused.mcpServerCredentials !== undefined &&
+          supportsStdioMcp(runtime, installation),
+      },
+    );
     let opened: Session | undefined;
     let live: Live | undefined;
     let registered = false;
     try {
-      signal.throwIfAborted();
-      if (leader && first.purpose === "chat" && !rawTools)
-        throw new Unavailable("Leader sessions require the host tools.");
-      let rawBrowserTools: TaskToolServer | undefined;
-      if (!leader) {
-        try {
-          rawBrowserTools = await this.#browserToolsFor(first, leader);
-        } catch (error) {
-          throw unavailable(first, error);
-        }
-      }
-      if (signal.aborted) {
-        await rawBrowserTools?.close().catch(() => undefined);
-        signal.throwIfAborted();
-      }
-      tools =
-        rawTools === undefined && rawBrowserTools === undefined
-          ? undefined
-          : {
-              ...(rawTools === undefined ? {} : { server: rawTools.server }),
-              async close() {
-                await Promise.allSettled([
-                  ...(rawTools === undefined ? [] : [rawTools.close()]),
-                  ...(rawBrowserTools === undefined
-                    ? []
-                    : [rawBrowserTools.close()]),
-                ]);
-              },
-            };
-      let catalogServers: readonly McpServer[] =
-        leader || this.#bugReview(first)
-          ? []
-          : [
-              ...(rawBrowserTools === undefined
-                ? []
-                : [rawBrowserTools.server]),
-              ...(this.#mcp?.serversFor(agent.id, first.runtime) ?? []),
-            ];
-      if (
-        machineId === null &&
-        remote === null &&
-        refused.mcpServers === undefined &&
-        refused.mcpServerCredentials !== undefined &&
-        supportsStdioMcp(runtime, installation)
-      ) {
-        if (rawTools !== undefined) {
-          try {
-            const bridgedYuki = await bridgeLocalTools(rawTools, this.#warn);
-            const prevBrowserTools = rawBrowserTools;
-            tools = {
-              server: bridgedYuki.server,
-              async close() {
-                await Promise.allSettled([
-                  bridgedYuki.close(),
-                  ...(prevBrowserTools === undefined
-                    ? []
-                    : [prevBrowserTools.close()]),
-                ]);
-              },
-            };
-          } catch (error) {
-            throw unavailable(first, error);
-          }
-        }
-        signal.throwIfAborted();
-        if (catalogServers.length > 0) {
-          try {
-            const bridgedCatalog = await bridgeLocalMcpServers(
-              catalogServers,
-              this.#warn,
-            );
-            catalogServers = [...bridgedCatalog.servers];
-            const prevTools = tools;
-            tools = {
-              server: prevTools?.server,
-              async close() {
-                await Promise.allSettled([
-                  ...(prevTools === undefined ? [] : [prevTools.close()]),
-                  bridgedCatalog.close(),
-                ]);
-              },
-            };
-          } catch (error) {
-            throw unavailable(first, error);
-          }
-        }
-      }
       signal.throwIfAborted();
       this.#keepLaunchModel(first, agent.model);
       const { rust, style } = settings;
@@ -2885,66 +2308,16 @@ export class Sessions {
         profileId: agent.profileId ?? null,
         ...(onAsk === undefined ? {} : { onAsk }),
       });
-      const rustNoteChars =
-        started.kept.appendSystemPrompt &&
-        started.kept.env &&
-        activeOptions.localRustNoteChars > 0
-          ? activeOptions.localRustNoteChars
-          : started.rustActivation.status === "active" &&
-              record.purpose !== "naming" &&
-              started.kept.appendSystemPrompt &&
-              typeof started.rustActivation.binaryPath === "string" &&
-              started.rustActivation.binaryPath !== "" &&
-              (started.rustActivation.pathShadowed ||
-                record.runtime === "codex")
-            ? rustAccelerationPromptNote(
-                started.rustActivation.binaryPath,
-                started.rustActivation.pathShadowed === true,
-              ).length
-            : 0;
-      const launchInstructionsMode = started.instructed
-        ? ("appendSystemPrompt" as const)
-        : wasResumed && activeOptions.keepsInstructionsOnResume
-          ? ("keptOnResume" as const)
-          : ("firstTurn" as const);
-      const mcpNames = started.built.mcpServers?.map((srv) => srv.name) ?? [];
-      const extraDirs = started.built.additionalDirectories ?? [];
-      const disallowed = started.built.disallowedTools ?? [];
       this.#records.saveLaunch(
         record,
         session.id,
         remote === null ? null : (session.records().at(-1)?.seq ?? null),
-        {
-          runtime: record.runtime,
-          supportsBreakdown: session.contextBreakdown !== undefined,
-          ...(activeOptions.instructionsChars > 0
-            ? {
-                instructions: {
-                  chars: activeOptions.instructionsChars,
-                  mode: launchInstructionsMode,
-                  ...(activeOptions.hasProjectStyle
-                    ? { hasProjectStyle: true }
-                    : {}),
-                },
-              }
-            : {}),
-          ...(rustNoteChars > 0
-            ? { rustAcceleration: { chars: rustNoteChars } }
-            : {}),
-          ...(mcpNames.length > 0 ? { mcpServers: mcpNames } : {}),
-          ...(extraDirs.length > 0 ? { additionalDirectories: extraDirs } : {}),
-          ...(disallowed.length > 0 ? { disallowedTools: disallowed } : {}),
-          ...(activeOptions.bugReview
-            ? { restriction: "bug_review" as const }
-            : leader
-              ? { restriction: "leader" as const }
-              : {}),
-        },
+        attempt.sources(started),
       );
       this.#rustActivations.set(record.id, started.rustActivation);
       this.#lifecycle.register(live, signal);
       registered = true;
-      signal.removeEventListener("abort", cancel);
+      detach();
       void this.#captureNativeFile(live);
       if (live.resumed) await this.reconcile(record, null, remote, session);
       signal.throwIfAborted();
@@ -2963,7 +2336,7 @@ export class Sessions {
               this.#warn(`[sessions] launch cleanup failed: ${messageOf(e)}`),
             );
         } else {
-          await closeTools();
+          await tools?.close();
           // Preserve the daemon process across host shutdown and never
           // dispose a fork source returned by a broken runtime adapter.
           if (
@@ -2980,7 +2353,7 @@ export class Sessions {
       }
       throw error;
     } finally {
-      signal.removeEventListener("abort", cancel);
+      detach();
     }
   }
 
@@ -2996,7 +2369,7 @@ export class Sessions {
   #replace(record: SessionRecord): SessionRecord {
     const next = this.#records.replace(record);
     this.#hide(record.id);
-    this.#show(next);
+    this.#views.show(next);
     return next;
   }
 
@@ -3042,9 +2415,12 @@ export class Sessions {
       ...(draining ? { idleMs: 250 } : {}),
       warn: this.#warn,
       ...this.#accounting(record, remote),
-      onChange: (open) => this.#changed(open.record.id),
-      onNativeChildChange: (open, change) =>
-        this.#onNativeChildChange(open, change),
+      onChange: (open) => this.#views.push(open.record.id),
+      onNativeChildChange: (open, change) => {
+        if (change.detailChanged)
+          this.#views.pushChild(open.record.id, change.childKey);
+        this.#childWrites.changed(open, change);
+      },
       onTaskOutput: (signal) => {
         for (const listener of this.#taskOutputListeners) listener(signal);
       },
@@ -3146,7 +2522,7 @@ export class Sessions {
       )
         return;
       if (this.#records.reconcile(record, requests, runId))
-        this.#changed(record.id);
+        this.#views.push(record.id);
     } catch {
       // Old daemons and missing or rotated logs leave the live ledger usable.
       this.#warn("[sessions] native usage unavailable, keeping live counts");
@@ -3174,246 +2550,17 @@ export class Sessions {
     return this.#records.turnRows(sessionId, runFrom);
   }
 
-  #show(record: SessionRecord): void {
-    if (this.#shown.has(record.id)) return;
-    // The row is read again each time: what a run changed (the model the runtime named, the
-    // reading it kept) is in the row, not in the record this target was shown with.
-    const now = (): SessionRecord => this.get(record.id) ?? record;
-    if (record.taskId !== null) this.#tasksOf.set(record.id, record.taskId);
-    this.#shown.set(
-      record.id,
-      publish(this.#wire, `sessions.${record.id}`, {
-        core: () => this.core(now()),
-        transcript: () => this.transcript(now()),
-        usage: () => this.usage(now()),
-        model: () => this.model(now()),
-        context: () => this.context(now()),
-        spend: () => this.spend(now()),
-        // How fast the model writes, while a runtime session is open to be asked.
-        rate: () => this.#live.get(record.id)?.rate() ?? null,
-        tasks: () => this.#live.get(record.id)?.tasks() ?? [],
-        nativeChildren: () => this.nativeChildrenView(record.id),
-        subagents: () =>
-          this.#live.get(record.id)?.children.view() ??
-          this.#records.loadManualChildren(record.id),
-        nativeGoal: () => this.#live.get(record.id)?.nativeGoal() ?? null,
-        ledger: () => this.#live.get(record.id)?.ledger() ?? null,
-        liveFacts: () => {
-          const live = this.#live.get(record.id);
-          if (live === undefined) return null;
-          return {
-            effort: live.session.effort().value,
-            serviceTier: live.session.serviceTier().value,
-            goals: live.session.goal !== undefined,
-            attribution: live.session.capabilities.attribution,
-            contextBreakdown: live.session.contextBreakdown !== undefined,
-          };
-        },
-      }),
-    );
-  }
-
   #hide(sessionId: string): void {
-    this.#clearChildFlushTimer(sessionId);
-    this.#childDirty.delete(sessionId);
-    for (const [key, stream] of [...this.#childStreams]) {
-      if (stream.sessionId !== sessionId) continue;
-      stream.off();
-      this.#childStreams.delete(key);
-    }
-    this.#shown.get(sessionId)?.();
-    this.#shown.delete(sessionId);
-    this.#tasksOf.delete(sessionId);
+    this.#childWrites.forget(sessionId);
+    this.#views.hide(sessionId);
   }
 
-  /** Lightweight summary list for `sessions.<id>.nativeChildren`, live or persisted. */
-  nativeChildrenView(sessionId: string): NativeChildView[] {
-    const live = this.#live.get(sessionId);
-    if (live !== undefined) return live.nativeChildren.view();
-    return loadNativeChildViews(this.#store, sessionId);
-  }
-
-  /** On-demand public detail snapshot and stream target for one native subagent. */
   nativeChildDetail(
     sessionId: string,
     childKey: string,
     afterSeq?: number,
   ): NativeChildDetail | undefined {
-    const live = this.#live.get(sessionId);
-    if (live !== undefined && live.nativeChildren.has(childKey)) {
-      const target = this.#ensureChildStream(sessionId, childKey);
-      return live.nativeChildren.detail(
-        sessionId,
-        childKey,
-        target,
-        !live.gone && !live.detached,
-        afterSeq,
-      );
-    }
-    const persisted = loadNativeChildRecord(this.#store, sessionId, childKey);
-    if (persisted === undefined) return undefined;
-    const target = this.#ensureChildStream(sessionId, childKey);
-    return detailFromPersisted(sessionId, persisted, target, false, afterSeq);
-  }
-
-  #childStreamKey(sessionId: string, childKey: string): string {
-    return `${sessionId}\u0000${childKey}`;
-  }
-
-  #evictChildStreams(limit = MAX_CHILD_STREAMS): void {
-    if (this.#childStreams.size < limit) return;
-    for (const [key, stream] of [...this.#childStreams]) {
-      if (this.#childStreams.size < limit) break;
-      if (this.#wire.state.watcherCount(stream.target) > 0) continue;
-      stream.off();
-      this.#childStreams.delete(key);
-    }
-  }
-
-  #ensureChildStream(sessionId: string, childKey: string): string {
-    const key = this.#childStreamKey(sessionId, childKey);
-    const existing = this.#childStreams.get(key);
-    if (existing !== undefined) {
-      this.#childStreams.delete(key);
-      this.#childStreams.set(key, existing);
-      return existing.target;
-    }
-    this.#evictChildStreams(MAX_CHILD_STREAMS);
-    const target = `sessions.${sessionId}.nativeChild.${newId()}`;
-    const off = this.#wire.stateOf(target, {
-      project: () => {
-        const live = this.#live.get(sessionId);
-        const isLive = live !== undefined && !live.gone && !live.detached;
-        let detail: NativeChildDetail | undefined;
-        if (live !== undefined && live.nativeChildren.has(childKey)) {
-          detail = live.nativeChildren.detail(
-            sessionId,
-            childKey,
-            target,
-            isLive,
-          );
-        } else {
-          const persisted = loadNativeChildRecord(
-            this.#store,
-            sessionId,
-            childKey,
-          );
-          if (persisted !== undefined) {
-            detail = detailFromPersisted(sessionId, persisted, target, false);
-          }
-        }
-        if (detail === undefined) {
-          return { sections: {}, revisions: {} };
-        }
-        const meta = {
-          sessionId: detail.sessionId,
-          childKey: detail.childKey,
-          child: detail.child,
-          seq: detail.seq,
-          live: detail.live,
-          truncated: detail.truncated,
-          truncationReasons: detail.truncationReasons,
-        };
-        const { committed, tail } = splitNativeChildSteps(
-          detail.steps,
-          detail.live,
-          detail.child.status,
-        );
-        const committedRev = childStepsRevision(committed);
-        const tailRev = childStepsRevision(tail);
-        const metaRev = `${detail.seq}:${detail.live ? 1 : 0}:${detail.child.status}:${detail.truncated ? 1 : 0}:${detail.truncationReasons.join(",")}`;
-        return {
-          sections: { meta, committed, tail },
-          revisions: {
-            meta: metaRev,
-            committed: committedRev,
-            tail: tailRev,
-          },
-        };
-      },
-    });
-    this.#childStreams.set(key, { sessionId, childKey, target, off });
-    return target;
-  }
-
-  #pushChildStreams(sessionId: string): void {
-    for (const stream of this.#childStreams.values()) {
-      if (stream.sessionId === sessionId) this.#wire.push(stream.target);
-    }
-  }
-
-  #onNativeChildChange(live: Live, change: NativeChildChange): void {
-    const sessionId = live.record.id;
-    const key = this.#childStreamKey(sessionId, change.childKey);
-    const stream = this.#childStreams.get(key);
-    if (stream !== undefined && change.detailChanged) {
-      this.#wire.push(stream.target);
-    }
-    if (change.structural) {
-      this.#persistNativeChild(live, change.childKey);
-      this.#childDirty.get(sessionId)?.delete(change.childKey);
-      return;
-    }
-    let dirty = this.#childDirty.get(sessionId);
-    if (dirty === undefined) {
-      dirty = new Set();
-      this.#childDirty.set(sessionId, dirty);
-    }
-    dirty.add(change.childKey);
-    if (!this.#childFlushTimers.has(sessionId)) {
-      const timer = setTimeout(() => {
-        this.#childFlushTimers.delete(sessionId);
-        const current = this.#live.get(sessionId);
-        if (current !== undefined) this.#flushNativeChildren(current);
-        else this.#childDirty.delete(sessionId);
-      }, 250);
-      timer.unref();
-      this.#childFlushTimers.set(sessionId, timer);
-    }
-  }
-
-  #persistNativeChild(live: Live, childKey: string): void {
-    const persisted = live.nativeChildren.persisted(childKey);
-    if (persisted === undefined) return;
-    if (this.get(live.record.id) === undefined) return;
-    try {
-      saveNativeChildRecord(this.#store, live.record.id, persisted);
-    } catch (error) {
-      this.#warn(`[sessions] saving native child failed: ${messageOf(error)}`);
-    }
-  }
-
-  #clearChildFlushTimer(sessionId: string): void {
-    const timer = this.#childFlushTimers.get(sessionId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      this.#childFlushTimers.delete(sessionId);
-    }
-  }
-
-  #flushNativeChildren(live: Live): void {
-    const sessionId = live.record.id;
-    this.#clearChildFlushTimer(sessionId);
-    const dirty = this.#childDirty.get(sessionId);
-    this.#childDirty.delete(sessionId);
-    if (dirty === undefined || dirty.size === 0) return;
-    for (const childKey of dirty) {
-      this.#persistNativeChild(live, childKey);
-    }
-  }
-
-  #flushAllNativeChildren(): void {
-    for (const sessionId of [...this.#childFlushTimers.keys()]) {
-      this.#clearChildFlushTimer(sessionId);
-    }
-    for (const [sessionId, dirty] of [...this.#childDirty]) {
-      this.#childDirty.delete(sessionId);
-      const live = this.#live.get(sessionId);
-      if (live === undefined) continue;
-      for (const childKey of dirty) {
-        this.#persistNativeChild(live, childKey);
-      }
-    }
+    return this.#views.nativeChildDetail(sessionId, childKey, afterSeq);
   }
 
   // Task runs can share a session. Keep its name on that session, never on the task.
@@ -3466,10 +2613,6 @@ export class Sessions {
   ): void {
     const changes = this.#records.setTaskSessionTitle(record, title, source);
     if (changes) this.#wire.push(`tasks.${record.taskId}`);
-  }
-
-  #changed(sessionId: string): void {
-    this.#wire.push(`sessions.${sessionId}`);
   }
 }
 

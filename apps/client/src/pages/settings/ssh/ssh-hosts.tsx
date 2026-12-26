@@ -19,8 +19,9 @@ import {
   Selectable,
 } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
-import { MenuRule, canHover } from "../../../components/menu";
-import { shownWhile } from "../../../components/pending";
+import { MenuRule } from "../../../ui/menu-frame";
+import { canHover } from "../../../ui/pointer";
+import { shownWhile } from "../../../ui/pending";
 import { StatusDot } from "../../../components/status-dot";
 import { showToast } from "../../../components/toast";
 import { control, icon, space, weight } from "../../../components/tokens";

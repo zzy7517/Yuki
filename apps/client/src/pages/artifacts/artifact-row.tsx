@@ -5,7 +5,7 @@ import type { ArtifactSummary } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade } from "../../components/motion";
 import { border, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";

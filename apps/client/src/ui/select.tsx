@@ -8,8 +8,8 @@ import {
   MenuFrame,
   menuPresentation,
   MenuRow,
-} from "../components/menu";
-import { touchRow, touchScreen } from "../components/pointer";
+} from "./menu-frame";
+import { touchRow, touchScreen } from "./pointer";
 import {
   colors,
   focusRing,
@@ -20,15 +20,8 @@ import {
   row,
   Screen,
   textFaces,
-} from "../components/theme";
-import {
-  control,
-  icon,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../components/tokens";
+} from "./theme";
+import { control, icon, radius, shadow, space, weight } from "./tokens";
 import { uiText, useText } from "../i18n";
 import { bindListKeys, createRovingFocus, createTypeahead } from "./behaviors";
 import { Button } from "./button";

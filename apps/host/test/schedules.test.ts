@@ -29,6 +29,7 @@ import type {
 import { gitEnv } from "@yuki/reposcan";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Agents } from "../src/agents";
+import { Conversations, Timeline } from "../src/conversations/store";
 import { Engine } from "../src/conversations/engine";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Machines } from "../src/machines";
@@ -105,7 +106,8 @@ function createHarness(options: {
     sessions: {} as never,
     attachments: {} as never,
     projectWorkspace: async () => ({}) as never,
-    scheduleFor: () => undefined,
+    conversations: new Conversations(store, { now: options.clock }),
+    timeline: new Timeline(store, { now: options.clock }),
     label: (id) => id,
     changed: () => undefined,
     now: options.clock,

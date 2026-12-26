@@ -2,7 +2,7 @@ import type { TextViewDocument, TextViewSelectionEvent } from "nsh/base";
 import type { TextVariant } from "./theme";
 import { computed, Text } from "nsh";
 import { TextView } from "nsh/base";
-import { selectShown, takeShownCopies } from "./editor/shown-selection";
+import { selectShown, takeShownCopies } from "../ui/shown-selection";
 import {
   documentHasMermaid,
   hasMermaidFence,

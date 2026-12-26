@@ -13,7 +13,7 @@ import {
   Label,
   row,
 } from "../components";
-import { canHover, touchScreen } from "../components/menu";
+import { canHover, touchScreen } from "../ui/pointer";
 import { hoverFade } from "../components/motion";
 import { StatusDot } from "../components/status-dot";
 import {

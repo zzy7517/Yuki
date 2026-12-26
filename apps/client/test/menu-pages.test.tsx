@@ -1,11 +1,5 @@
 import { expect, open, test } from "nsh/test";
 
-// A submenu of an action menu (DESIGN §11): at the root its row reads as the answer and opens
-// its options as a page in place of the root's rows, under a back header; Back returns to the
-// root with the menu still open, choosing in the page closes the menu, and a checked row is a
-// check, never a fill. In a sheet (the phone layout) and in a popover (a tablet's on touch);
-// where NSH's `Menu` draws the menu the options open beside the row, and the rest is the same.
-
 const fixture = "./fixtures/menu-pages.tsx";
 // The phone layout's sheet on the web; a tablet's popup on a touch platform (where the app
 // draws it); a desktop's, where NSH's `Menu` draws it (as it does a tablet's on the web).
@@ -57,5 +51,13 @@ for (const [layout, width, platform, native] of layouts) {
     await app.waitFor("label:Sort");
     expect(app.texts()).toContain("Oldest");
     expect(app.shows("label:Rename")).toBe(true);
+    if (!native) {
+      await app.press("label:Scope");
+      await app.waitFor("label:Mine");
+      expect(app.texts()).toContain("Scope");
+      expect(app.shows("label:Oldest")).toBe(false);
+      await app.press("label:Mine");
+      await app.waitFor("text:Chose Mine");
+    }
   });
 }

@@ -4,7 +4,7 @@ import { SmoothScroll } from "../../../components";
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { LetterBox } from "../section";
 import { AgentFace } from "../../../components/agent-face";
-import { canHover, touchScreen } from "../../../components/menu";
+import { canHover, touchScreen } from "../../../ui/pointer";
 import { colors, focusRing, row } from "../../../components/theme";
 import {
   avatar,

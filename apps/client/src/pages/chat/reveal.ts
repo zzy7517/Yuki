@@ -1,6 +1,6 @@
 import type { ViewStyle } from "nsh";
 import { computed, signal } from "nsh";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 
 /**
  * Whether a thing that shows on hover is shown now. Where the pointer can rest over a view (a

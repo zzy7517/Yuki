@@ -2,9 +2,9 @@ import { trackPopup } from "./behaviors/dismissable";
 import type { JSX, ViewStyle } from "nsh";
 import { reduceMotion } from "nsh";
 import { Popover as BasePopover } from "nsh/base";
-import { menuMotion } from "../components/motion";
-import { colors } from "../components/theme";
-import { radius, shadow, space } from "../components/tokens";
+import { menuMotion } from "./motion";
+import { colors } from "./theme";
+import { radius, shadow, space } from "./tokens";
 
 /**
  * Anchored popover wrapping `nsh/base` `Popover` with the client's tokens and `menuMotion`

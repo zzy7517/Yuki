@@ -1,7 +1,7 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
-import { colors, row, textFaces, textStyle } from "../components/theme";
-import { control, space, weight } from "../components/tokens";
+import { colors, row, textFaces, textStyle } from "./theme";
+import { control, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Modal } from "./dialog";

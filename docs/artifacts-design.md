@@ -565,7 +565,7 @@ SSH 远端 Agent ──(MCP tools/call)──▶ apps/remote (mcp.write + 25s ho
 位置：[`apps/client/src/pages/chat/message.tsx`](../apps/client/src/pages/chat/message.tsx)（与 `Widget` 渲染位置并列，读取 `message.data.artifacts` 渲染）。
 
 - **视觉结构与 `DESIGN.md` / `lint:client` 硬约束**：
-  - 复用 `ui/surface.tsx` `Card`（注意避免 `Card` 嵌套 `Card`，对话气泡外独立成行渲染）、[`components/icons.ts`](../apps/client/src/components/icons.ts) 已内置的 `"artifact"` 线性图标、`ui/badge.tsx` `Badge`、`ui/button.tsx` `Button`（一律使用 `ghost` 或 `plain`，**绝不用 `primary`**，遵守每屏唯一主按钮规矩）、`ui/text.tsx` `Label`；
+  - 复用 `ui/surface.tsx` `Card`（注意避免 `Card` 嵌套 `Card`，对话气泡外独立成行渲染）、[`ui/icons.ts`](../apps/client/src/ui/icons.ts) 已内置的 `"artifact"` 线性图标、`ui/badge.tsx` `Badge`、`ui/button.tsx` `Button`（一律使用 `ghost` 或 `plain`，**绝不用 `primary`**，遵守每屏唯一主按钮规矩）、`ui/text.tsx` `Label`；
   - **严守 `tone-no-pastel-fill.yml`（ast-grep error）**：`blueFill` / `greenFill` / `warningFill` / `redFill` 禁止出现在 `theme.ts`、`palettes.ts`、`workspace-diff.tsx` 之外的任意组件。`ArtifactCard` 与版本徽标必须使用中性 `surface` / `canvas` + `border` + 语义线性图标；
   - 所有可见文案必须以 `[en, zh]` 元组写入 `apps/client/src/i18n/messages/`，且严禁出现中文/英文长破折号 `—`（`copy-em-dash.yml` 规则）。
   ```text

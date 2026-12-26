@@ -36,7 +36,7 @@ import {
   createElementPicker,
   ElementPickerOverlay,
   ElementPicking,
-} from "./src/components/element-picker";
+} from "./src/ui/element-picker";
 import { PRODUCT } from "./src/product";
 import {
   desktopTranslucent,
@@ -49,7 +49,7 @@ import {
 import { WindowCaption } from "./src/ui/window-caption";
 import { DialogOverlay } from "./src/ui/dialog";
 import { NotificationHost } from "./src/components/notifications";
-import { settled } from "./src/components/pending";
+import { settled } from "./src/ui/pending";
 import { scrollbarTheme } from "./src/components/scrollbar";
 import { icon, space } from "./src/components/tokens";
 import { createLanguagePreference, LanguageSettings, uiText } from "./src/i18n";

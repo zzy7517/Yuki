@@ -1,9 +1,9 @@
 import type { JSX, ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
-import type { light } from "../components/theme";
+import type { IconName } from "./icons";
+import type { light } from "./theme";
 import { View } from "nsh";
-import { colors, row } from "../components/theme";
-import { icon, radius, space, weight } from "../components/tokens";
+import { colors, row } from "./theme";
+import { icon, radius, space, weight } from "./tokens";
 import { Selectable } from "./selectable";
 import { Icon, Label } from "./text";
 

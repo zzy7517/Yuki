@@ -42,7 +42,7 @@ import {
 import { AgentFace } from "../../components/agent-face";
 import { Banner } from "../../ui/banner";
 import { hint } from "../../ui/tooltip";
-import { canHover } from "../../components/pointer";
+import { canHover } from "../../ui/pointer";
 import { hoverFade } from "../../components/motion";
 import { dotSize, StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";

@@ -19,7 +19,7 @@ import { createEditor as makeEditor, Editor as EditorView } from "./editor";
 import { baseText, partsOf, useTextTheme, viewLook } from "./look";
 import { docToStoredMarkdown, markdownToDoc } from "./markdown";
 import { selectedText } from "./selected-text";
-import { selectShown, takeShownCopies } from "./shown-selection";
+import { selectShown, takeShownCopies } from "../../ui/shown-selection";
 import {
   neededExtensions,
   readsDirectly,

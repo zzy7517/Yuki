@@ -1,0 +1,17 @@
+id: ui-no-components
+valid:
+  - 'import { Label } from "./text";'
+  - 'export { Button } from "../ui/button";'
+  - 'const path = "../components/menu";'
+  - 'open("../components/menu");'
+invalid:
+  - 'import { colors } from "../components";'
+  - 'import type { Layout } from "../../components/theme";'
+  - 'import "../components/toast";'
+  - 'export { Button } from "../components";'
+  - 'export * from "../../src/components/index";'
+  - 'const load = () => import("../components/toast");'
+  - "const load = () => import(`../../components/${name}`);"
+  - 'type Menu = typeof import("../components/menu");'
+  - 'const menu = require("../components/menu");'
+  - 'import menu = require("../components/menu");'

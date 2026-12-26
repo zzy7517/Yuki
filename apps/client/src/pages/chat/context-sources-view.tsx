@@ -20,7 +20,7 @@ import {
   row,
   Selectable,
 } from "../../components";
-import { touchScreen } from "../../components/menu";
+import { touchScreen } from "../../ui/pointer";
 import { StatusDot } from "../../components/status-dot";
 import { control, radius, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";

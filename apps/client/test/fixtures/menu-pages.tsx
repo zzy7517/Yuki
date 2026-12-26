@@ -1,15 +1,7 @@
-import type { Layout } from "../../src/components";
 import { mount, signal, Text, View, windowSize } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  ActionSub,
-  Screen,
-} from "../../src/components";
+import { ActionItem, ActionMenu, ActionSub } from "../../src/ui/menu";
+import { type Layout, Screen } from "../../src/ui/theme";
 
-// A menu with a submenu (DESIGN §11): at the root one row reads as the answer ("Sort  Newest ›"),
-// and opens its options as a page in place, under a back header, in a sheet and a popover; where
-// NSH's `Menu` draws the menu they open beside the row. "Chose" says what was chosen.
 function layoutOf(width: number): Layout {
   return width < 600 ? "phone" : width < 1200 ? "tablet" : "desktop";
 }
@@ -42,6 +34,9 @@ function Fixture() {
                   chosen.set("Oldest");
                 }}
               />
+            </ActionSub>
+            <ActionSub id="scope" label="Scope">
+              <ActionItem label="Mine" onSelect={() => chosen.set("Mine")} />
             </ActionSub>
             <ActionItem label="Delete" onSelect={() => chosen.set("Delete")} />
           </ActionMenu>

@@ -1,8 +1,8 @@
 import type { JSX, ViewStyle } from "nsh";
 import { View } from "nsh";
 import { Tooltip as BaseTooltip } from "nsh/base";
-import { colors } from "../components/theme";
-import { radius, shadow, space } from "../components/tokens";
+import { colors } from "./theme";
+import { radius, shadow, space } from "./tokens";
 import { Label } from "./text";
 
 /** A hover hint drawn as a small dark label (a bare string tooltip draws nothing on the web). */

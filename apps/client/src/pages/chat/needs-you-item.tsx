@@ -1,6 +1,6 @@
 import { type JSX, signal, View, type ViewStyle } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade, motion } from "../../components/motion";
 import {
   border,

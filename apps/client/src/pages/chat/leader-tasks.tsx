@@ -1,7 +1,7 @@
 import type { Layout } from "../../components";
 import { cleanup, computed, signal, View } from "nsh";
 import { colors, Label, row } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
 import {

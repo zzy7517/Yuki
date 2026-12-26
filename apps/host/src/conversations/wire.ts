@@ -1207,7 +1207,7 @@ export function registerConversationWire({
           "bad_answer",
           "an answer is a choice, some text, or a decline",
         );
-      return await engine.answerAsk({
+      return await engine.questions.answerReply({
         conversationId: args.string("conversationId"),
         messageId: args.string("messageId"),
         requestId: args.string("requestId"),

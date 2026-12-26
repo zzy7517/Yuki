@@ -17,7 +17,7 @@ import {
   View,
 } from "nsh";
 import { colors, Label, row } from "../../components";
-import { iconPaths, type IconName } from "../../components/icons";
+import { iconPaths, type IconName } from "../../ui/icons";
 import { motion } from "../../components/motion";
 import { border, radius, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";

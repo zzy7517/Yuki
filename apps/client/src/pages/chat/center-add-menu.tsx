@@ -6,16 +6,8 @@ import {
 } from "@yuki/client-contracts";
 import { cleanup, signal, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
-import {
-  canHover,
-  inSheet,
-  MenuFrame,
-  MenuRow,
-  MenuRule,
-  touchRow,
-  touchScreen,
-  touchSlop,
-} from "../../components/menu";
+import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
+import { canHover, touchRow, touchScreen, touchSlop } from "../../ui/pointer";
 import { control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { registerConversationDraft } from "../../services/conversation-drafts";

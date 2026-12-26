@@ -84,6 +84,8 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [时间轴旁的验收卡](../../apps/client/src/pages/tasks/workspace-timing.tsx)只在主机声明 `inbox.review` 且[收件箱](../../apps/client/src/pages/chat/needs-you-model.ts)有对应交付事件时提供操作。验收和退回都使用当前交付 ID，重新提交后由主机校验。「晚点」和撤销复用[待我处理](../../apps/client/src/pages/chat/needs-you-item.tsx)的 `tasks.update` 能力。缺少能力或事件时仍可查看已有的计时数据。验证见[主机插件清单](../../apps/host/test/host-plugins-suite.test.ts)、[插件设置](../../apps/client/test/plugins-settings.test.tsx)和[任务统计交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
+[订阅读取](../../apps/host/src/subscription/route.ts)按机器和账号配置选择数据源，远端不可用时只报告该机器的错误。[升级检查](../../apps/host/src/upgrade/busy.ts)汇总本机重启会打断的任务、聊天与定时计划。已经可以重接的守护进程会话不阻塞升级。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。
@@ -132,7 +134,7 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 - 生产代码里的能力来自 hello，不来自客户端常量。
 - 还没连上过时，个别入口可以先占着位置（`everConnected` 为假）。一旦连上，以主机这份名单为准。
-- 文案和设计值不在这一页。它们对齐 [docs/DESIGN.md](../DESIGN.md)，由 `pnpm lint:client` 扫。
+- 页面按主机能力决定展示哪些操作，再把数据和回调传给界面组件。[组件分层](../DESIGN.md#10-组件)、文案和设计值由 `pnpm lint:client` 检查。
 
 ## 现有验证命令
 

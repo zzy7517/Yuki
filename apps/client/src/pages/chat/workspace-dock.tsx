@@ -10,7 +10,7 @@ import {
   PaneHandle,
   row,
 } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { paneWidth } from "../../app/pane-width";
 import { agentAllowedOnMachine } from "../../services/agent-machine";

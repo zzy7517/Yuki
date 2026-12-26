@@ -1,6 +1,6 @@
 import type { KeyEvent, TextStyle, ViewRef, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { control, icon, space } from "../components/tokens";
+import { control, icon, space } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Field } from "./input";

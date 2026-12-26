@@ -1,11 +1,11 @@
 export { Button } from "../ui/button";
 export { Field } from "../ui/input";
-export { ActionItem, ActionMenu, ActionSub } from "../ui/menu";
+export { ActionItem, ActionMenu } from "../ui/menu";
 export { Selectable } from "../ui/selectable";
 export { Header } from "../ui/header";
-export { dialogWidth, Modal, NativeDialog } from "../ui/dialog";
-export { PaneHandle } from "../ui/split-pane";
-export { Compact } from "./density";
+export { dialogWidth, Modal } from "../ui/dialog";
+export { PaneHandle } from "./split-pane";
+export { Compact } from "../ui/density";
 export {
   CompactSkeleton,
   DetailSkeleton,
@@ -16,13 +16,13 @@ export {
   SkeletonReveal,
 } from "./loading-skeleton";
 export { RailSection } from "./rail-section";
-export { keyboardShown, SafeArea } from "./safe-area";
-export { SmoothScroll } from "./smooth-scroll";
-export { Caption, Icon, Label, RowChevron } from "../ui/text";
+export { keyboardShown, SafeArea } from "../ui/safe-area";
+export { SmoothScroll } from "../ui/smooth-scroll";
+export { Caption, Icon, Label } from "../ui/text";
 export { Markdown } from "./text";
-export type { Layout, TextVariant } from "./theme";
+export { chosenEdge, palette } from "./theme";
+export type { Layout, TextVariant } from "../ui/theme";
 export {
-  chosenEdge,
   colors,
   fill,
   focusRing,
@@ -31,11 +31,10 @@ export {
   grow,
   inCompact,
   monoFontFamily,
-  palette,
   Palette,
   row,
   Screen,
   textFaces,
   textStyle,
-} from "./theme";
-export { sizes } from "./tokens";
+} from "../ui/theme";
+export { sizes } from "../ui/tokens";

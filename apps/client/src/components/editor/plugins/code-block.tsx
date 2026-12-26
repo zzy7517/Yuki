@@ -14,7 +14,7 @@ import {
   setNodeAttribute,
 } from "nsh/base";
 import { uiText } from "../../../i18n";
-import { canHover } from "../../pointer";
+import { canHover } from "../../../ui/pointer";
 import { colors, row, textFaces } from "../../theme";
 import { showToast } from "../../toast";
 import { opacity, space } from "../../tokens";

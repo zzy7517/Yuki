@@ -1,5 +1,5 @@
 import type { JSX, ViewStyle } from "nsh";
-import type { IconName } from "./icons";
+import type { IconName } from "../ui/icons";
 import {
   cleanup,
   computed,

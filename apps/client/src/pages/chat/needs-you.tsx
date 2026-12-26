@@ -16,7 +16,7 @@ import {
   row,
   Screen,
 } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade } from "../../components/motion";
 import { showToast, undoMs } from "../../components/toast";
 import {

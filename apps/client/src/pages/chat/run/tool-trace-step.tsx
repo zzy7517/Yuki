@@ -3,8 +3,8 @@ import { computed, type JSX, View } from "nsh";
 import { Badge } from "../../../ui/badge";
 import { ToolPayload, ToolResult, toolIcon } from "./tool-result";
 import { colors, focusRing, Icon, Label, row } from "../../../components";
-import { canHover, touchScreen } from "../../../components/menu";
-import { Spinner } from "../../../components/spinner";
+import { canHover, touchScreen } from "../../../ui/pointer";
+import { Spinner } from "../../../ui/spinner";
 import {
   border,
   control,

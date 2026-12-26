@@ -1,0 +1,12 @@
+id: ui-no-components
+language: tsx
+severity: error
+message: UI primitives cannot depend on app components. Move the shared primitive into ui or pass the app behaviour in.
+files:
+  - src/ui/**/*
+rule:
+  any:
+    - kind: string
+    - kind: template_string
+  regex: ^["'`](\.\.?/)+(src/)?components(/|["'`])
+  matches: module-source

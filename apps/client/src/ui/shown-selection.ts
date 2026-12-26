@@ -15,14 +15,8 @@ let unbindCopy: (() => void) | undefined;
 /** A number for a selection made now, larger than every earlier one's. */
 export const selectionMade = () => ++made;
 
-/**
- * The text selected last in a shown text (a message, a reply, a description), while it stays
- * selected. An editor elsewhere in the window can keep the keyboard focus while the user selects
- * there (the chat's composer above all). On macOS, ⌘C then goes to that editor, which copies only
- * its own selection (nothing, with only a caret there). So the editor copies this one when it was
- * made after the editor's own (`copyAround` in ./editor). nsh's plain `Input` does this itself;
- * its `RichEditor` does not (#385).
- */
+/** On macOS a focused RichEditor receives ⌘C even after text is selected elsewhere.
+ * Its copy handler compares selection order to choose which text to copy (#385). */
 export const shownSelection = () => current();
 
 function syncCopyBinding() {

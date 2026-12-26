@@ -1,5 +1,5 @@
 import { mount, signal, Text, View } from "nsh";
-import { RollingNumber } from "../../src/components/rolling-number";
+import { RollingNumber } from "../../src/ui/rolling-number";
 
 // A rolling number with a button per value it can be set to; it starts at 38.
 const values = [3, 9, 10, 38, 39, 41, 98, 120];

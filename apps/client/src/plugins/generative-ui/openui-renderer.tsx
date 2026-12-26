@@ -22,7 +22,6 @@ import {
 import {
   Button,
   Label,
-  RowChevron,
   Selectable,
   SkeletonBar,
   colors,
@@ -47,6 +46,7 @@ import { Badge } from "../../ui/badge";
 import { CodeBlock } from "../../ui/code-block";
 import { CheckControl } from "../../ui/selection-controls";
 import { Segmented } from "../../ui/tabs";
+import { RowChevron } from "../../ui/text";
 import {
   AnnotationCard,
   InlineDiffBlock,

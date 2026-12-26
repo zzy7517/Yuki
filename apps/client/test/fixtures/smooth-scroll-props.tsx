@@ -1,6 +1,6 @@
 import type { ViewRef } from "nsh";
 import { mount, signal, Text, View } from "nsh";
-import { SmoothScroll } from "../../src/components/smooth-scroll";
+import { SmoothScroll } from "../../src/ui/smooth-scroll";
 
 // A SmoothScroll whose style reads signals, as the app's call sites do: a
 // menu's `maxHeight: room()` (undefined until the menu is placed), the

@@ -15,7 +15,7 @@ import type {
 } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import { colors, focusRing, Label, row } from "../../../components";
-import { canHover } from "../../../components/menu";
+import { canHover } from "../../../ui/pointer";
 import { hoverFade } from "../../../components/motion";
 import { StatusDot } from "../../../components/status-dot";
 import type { light } from "../../../components/theme";

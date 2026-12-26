@@ -1,7 +1,7 @@
 import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { colors, row } from "../components/theme";
-import { control, icon, space, weight } from "../components/tokens";
+import { colors, row } from "./theme";
+import { control, icon, space, weight } from "./tokens";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 

@@ -30,7 +30,7 @@ import {
   row,
   SmoothScroll,
 } from "../components";
-import { canHover, touchSlop } from "../components/menu";
+import { canHover, touchSlop } from "../ui/pointer";
 import { logoSource } from "../components/model-logos";
 import {
   curve,

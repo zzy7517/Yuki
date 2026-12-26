@@ -21,7 +21,7 @@ import {
 } from "../../plugins";
 import { useHost } from "../../services/host";
 import { Segmented } from "../../ui/tabs";
-import { mix } from "../../components/palettes";
+import { mix } from "../../ui/colors";
 import {
   diffDrawingOf,
   inlineParts,
@@ -59,7 +59,6 @@ import {
   signal,
   View,
 } from "nsh";
-import { onWindows } from "../../app/platform";
 import {
   Button,
   colors,
@@ -69,7 +68,7 @@ import {
   row,
   Selectable,
 } from "../../components";
-import { wheelScroll } from "../../components/scroll-follow";
+import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import {

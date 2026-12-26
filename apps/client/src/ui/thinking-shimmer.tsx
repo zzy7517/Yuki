@@ -1,6 +1,6 @@
 import type { TextStyle } from "nsh";
 import { createMotion, effect, reduceMotion, View } from "nsh";
-import type { TextVariant } from "../components/theme";
+import type { TextVariant } from "./theme";
 import { Label } from "./text";
 
 const shimmerDuration = 1400;

@@ -46,7 +46,9 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 主机重启接回会话或同一会话 ID 重新开流时，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 从守护进程保留的第一条记录回放，保留远端序号与转录进度对齐。守护进程 [Ring](../../apps/remote/src/daemon/records.ts) 默认使用热内存环形缓冲叠加磁盘分段 WAL 日志（`<root>/journal/`，默认 256 MiB），大幅降低离线高输出触发断号的概率，并在启动时清理遗留目录。若仍发生 `session.gap`，主机标记 `session_gap` 并通过 `Mirror.resync` 按 `earliestSeq` 降级重对齐继续流式接收，仅在重对齐失败时才终止会话。若主机在断连重连或重启后调用 `session.start` 命中远端同名存活会话，守护进程在 `ErrorCode.already_exists` 的错误载荷中返回 `SessionAlreadyExistsData`（`sessionId`、`restricted`、`runtimeId`、`cwd`）：Leader 启动仅在远端明确证实 `restricted === true` 且 `runtimeId` 与 `cwd` 一致时经 `RemoteRuntimes.resume` 安全接管（MCP 桥接仍经 `filterLeaderMcpServers` 严格过滤，且若本机残留已关闭/断号镜像会先重置再回放）；非受限进程、约束不匹配或旧版守护进程未返回 `restricted` 时继续拒绝接管；普通会话亦拒绝复用 `restricted === true` 的 Leader 进程。验证见 [ssh-replay.test.ts](../../apps/host/test/ssh-replay.test.ts)、[ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts) 与 [daemon.test.ts](../../apps/remote/test/daemon.test.ts)。
 
-主机短暂重启或断连期间，守护进程对 MCP 工具调用（`mcp.write`）启用有界等待窗口（默认 `mcpHoldMs = 25s`，且以断线时刻为统一起点、受 `unattendedMs` 约束，避免顺序调用叠加超时）；主机重连注册本地桥接后发送 `mcp.claim` 冲刷挂起请求，主机侧 [SqliteMcpIdempotency](../../apps/host/src/mcp/idempotency.ts)（[迁移 0060](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)）按 `(bridgeId, jsonRpcId)` 对 `tools/call` 去重，防止重启重放造成重复写入。超时仍未重连则以 `ErrorCode.bridge_disconnected`（`-32009`）拒绝。守护进程同时追踪未决 `toApp` 交互请求并随 `session.attach` 返回 `pendingRequests`。验证见 [resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
+[McpBridges](../../apps/remote/src/daemon/mcp-bridges.ts) 按会话管理每条 MCP 桥接的主机连接、CLI 侧的 stdio 进程和待答调用。守护进程在启动 CLI 前注册桥接，启动失败或会话结束时释放。主机断线后，未收到答复的调用和新到的调用共享从断线时刻算起的等待窗口（默认 25 秒，上限为 `unattendedMs`），超时返回 `ErrorCode.bridge_disconnected`（`-32009`）。
+
+[会话处理器](../../apps/remote/src/daemon/session-rpc.ts) 在 `session.attach` 时转移桥接归属，并通过 `pendingRequests` 返回尚未应答的 `toApp` 交互请求。声明 `claimBridges: true` 的主机注册好本地工具后发送 `mcp.claim`，桥接先转发积压通知，再重放挂起调用。旧主机省略该字段，守护进程安排好接管回复后即开始转发。主机侧 [SqliteMcpIdempotency](../../apps/host/src/mcp/idempotency.ts)（[迁移 0060](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)）按 `(bridgeId, jsonRpcId)` 对 `tools/call` 去重，防止重放导致重复写入。验证见 [daemon.test.ts](../../apps/remote/test/daemon.test.ts)、[resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
 
 ## 交互式终端
 
@@ -70,13 +72,13 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 ## MCP 和技能
 
-Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求等待应答时关闭，且没有新连接接管，[守护进程](../../apps/remote/src/daemon/daemon.ts) 会在发布会话前释放它。仅当释放完成并收到明确的 `leader_mcp_preload` 拒绝时，[RemoteRuntimes.open](../../apps/host/src/ssh/runtimes.ts) 才用新的桥接 ID 重试一次。正常结束的探测、普通断连和已经发出的消息不触发重试。
+Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求等待应答时关闭，且没有新连接接管，[守护进程](../../apps/remote/src/daemon/daemon.ts) 会根据 [McpBridges](../../apps/remote/src/daemon/mcp-bridges.ts) 记录的断开状态，在发布会话前释放它。仅当释放完成并收到明确的 `leader_mcp_preload` 拒绝时，[RemoteRuntimes.open](../../apps/host/src/ssh/runtimes.ts) 才用新的桥接 ID 重试一次。正常结束的探测、普通断连和已经发出的消息不触发重试。验证见 [leader-preload.test.ts](../../apps/remote/test/leader-preload.test.ts)。
 
 [设置页](../../apps/client/src/pages/settings/library/machine-library.tsx) 按机器 ID 创建独立视图。主机声明 `agents.library` 后，本机继续订阅原有的 `mcp` 和 `skills`。选 SSH 主机时，[主机](../../apps/host/src/product.ts) 通过 `runtime.library` 把操作交给对应的远端程序。断线或远端不支持时不会回退到本机。切换机器会卸载旧视图，远端返回的序号用于丢弃较晚到达的旧快照。
 
 [远端资源库](../../apps/remote/src/daemon/library.ts) 在远端根目录的 `library` 下保存自己的 SQLite 数据库和技能文件。发现、检查、登录、启动 MCP 和放置技能都使用该机器的环境。设置页的运行时选择在原有 `agents` 字段保存为 `runtime:<id>`。已有本机智能体分配保留原范围，取消对应运行时也会清掉旧分配。项目级技能仍由项目页管理。
 
-普通 SSH 会话启动时由[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端的 MCP（对拒绝明文凭据 `mcpServerCredentials` 的运行时自动经本地私有 socket 无凭据 stdio 桥接转发，与本机 [Sessions](../../apps/host/src/sessions/index.ts) 的 `bridgeLocalMcpServers` 对齐）。主机的任务工具仍走桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。
+普通 SSH 会话启动时，[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端资源库的 MCP 服务。[selectMcpServers](../../apps/remote/src/daemon/permissions.ts) 根据运行时能力选择接入方式。若运行时接受 stdio 服务但拒绝明文凭据（`mcpServerCredentials`），守护进程用本机私有 socket 转发，CLI 只收到无凭据的 stdio 命令。主机的任务工具仍走主机桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。验证见 [permissions.test.ts](../../apps/remote/test/permissions.test.ts) 与 [library.test.ts](../../apps/remote/test/library.test.ts)。
 
 验证用 `pnpm exec vitest run apps/remote/test/library.test.ts apps/remote/test/daemon.test.ts apps/host/test/mcp.test.ts` 和 `pnpm test:client test/machine-library.test.tsx`。
 

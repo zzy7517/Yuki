@@ -14,7 +14,7 @@ import {
   row,
   SmoothScroll,
 } from "../../../components";
-import { Spinner } from "../../../components/spinner";
+import { Spinner } from "../../../ui/spinner";
 import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";

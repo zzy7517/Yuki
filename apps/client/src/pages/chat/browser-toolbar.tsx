@@ -23,7 +23,8 @@ import {
   Label,
   row,
 } from "../../components";
-import { canHover, MenuFrame, MenuRow, MenuRule } from "../../components/menu";
+import { MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
+import { canHover } from "../../ui/pointer";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, opacity, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";

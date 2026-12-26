@@ -51,12 +51,7 @@ export function registerInboxOps(
   offs: (() => void)[],
   deps: Pick<
     TasksDeps,
-    | "wire"
-    | "drafts"
-    | "conversations"
-    | "chatQuestions"
-    | "answerChat"
-    | "projects"
+    "wire" | "drafts" | "conversations" | "chatQuestions" | "projects"
   >,
   board: Pick<TaskBoard, "list" | "find" | "update" | "returnForChanges">,
   inbox: TaskInbox,
@@ -72,7 +67,7 @@ export function registerInboxOps(
       "inbox",
       {
         list: (): InboxSections["list"] => [
-          ...(deps.chatQuestions?.() ?? []),
+          ...deps.chatQuestions.pending(),
           ...questions.list(),
         ],
         reviews: (): InboxSections["reviews"] => inbox.reviews(),
@@ -144,7 +139,7 @@ export function registerInboxOps(
       async (args): Promise<InboxResults["answer"]> => {
         const id = args.string("id");
         const response = responseOf(args.raw("response"));
-        const chat = await deps.answerChat?.(id, response);
+        const chat = await deps.chatQuestions.answerListed(id, response);
         if (chat !== undefined) return chat;
         return await questions.answer(id, response);
       },

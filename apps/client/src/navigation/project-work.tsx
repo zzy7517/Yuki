@@ -34,7 +34,8 @@ import {
   sizes,
 } from "../components";
 import { AgentFace } from "../components/agent-face";
-import { canHover, MenuFrame, touchScreen } from "../components/menu";
+import { MenuFrame } from "../ui/menu-frame";
+import { canHover, touchScreen } from "../ui/pointer";
 import { hoverFade, motion } from "../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
 import {

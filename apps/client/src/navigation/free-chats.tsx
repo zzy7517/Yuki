@@ -20,9 +20,9 @@ import {
   sizes,
   SmoothScroll,
 } from "../components";
-import { canHover, touchSlop } from "../components/menu";
+import { canHover, touchSlop } from "../ui/pointer";
 import { hoverFade } from "../components/motion";
-import { screenInsets } from "../components/safe-area";
+import { screenInsets } from "../ui/safe-area";
 import { dotSize, StatusDot } from "../components/status-dot";
 import {
   border,
@@ -65,7 +65,7 @@ import { chatFolderId, freeChats } from "./project-tree";
 const popupListMaxHeight = space[64] * 5;
 /** How much of the screen a phone's free-chat sheet may take. */
 const sheetMaxHeight = "80%";
-/** Grabber width atop the phone sheet, matching `ui/dialog.tsx` and `components/menu.tsx`. */
+/** Grabber width atop the phone sheet, matching `ui/dialog.tsx` and `ui/menu-frame.tsx`. */
 const grabberWidth = space[40] - space[4];
 
 export function FreeChatsControl(props: {

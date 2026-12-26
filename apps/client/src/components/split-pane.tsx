@@ -7,9 +7,9 @@ import {
   savePaneWidth,
   setPaneWidth,
 } from "../app/pane-width";
-import { colors, focusRing } from "../components/theme";
+import { colors, focusRing } from "./theme";
 import { useText } from "../i18n";
-import { createAdjustable } from "./behaviors";
+import { createAdjustable } from "../ui/behaviors";
 
 const gripWidth = 8;
 const labels = {

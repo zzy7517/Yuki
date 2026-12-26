@@ -3,11 +3,11 @@ import { expect, it, vi } from "vitest";
 import { offered } from "@yuki/runtimes";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { createWire } from "../src/pipe/wire-service";
-import { Sessions } from "../src/sessions";
+import { Sessions, type TaskToolServer } from "../src/sessions";
 import { Store } from "../src/store";
 import { puppet, registryOf } from "./world";
 
-function opening() {
+function opening(browserTools?: () => Promise<TaskToolServer>) {
   const db = openDatabase(":memory:");
   applyMigrations(
     db,
@@ -61,6 +61,7 @@ function opening() {
         },
       } as typeof runtime),
     }),
+    ...(browserTools ? { browserTools } : {}),
     conversationTools: async () => ({
       server: { name: "yuki", type: "http", url: "http://localhost" },
       close: tools,
@@ -145,3 +146,46 @@ it.each(["native_id", "context_sources_json"])(
     }
   },
 );
+
+it("releases both servers once if cancellation races browser startup", async () => {
+  const requested = Promise.withResolvers<void>();
+  const browser = Promise.withResolvers<TaskToolServer>();
+  const close = vi.fn(async () => {});
+  const f = opening(() => {
+    requested.resolve();
+    return browser.promise;
+  });
+  try {
+    await requested.promise;
+    await f.sessions.letGo(f.record.id);
+    expect(f.tools).toHaveBeenCalledOnce();
+    browser.resolve({
+      server: { name: "yuki-browser", type: "http", url: "http://localhost" },
+      close,
+    });
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(f.tools).toHaveBeenCalledOnce();
+    expect(f.sessions.live(f.record.id)).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+it("keeps host and browser tools until Live releases the registered session", async () => {
+  const close = vi.fn(async () => {});
+  const f = opening(async () => ({
+    server: { name: "yuki-browser", type: "http", url: "http://localhost" },
+    close,
+  }));
+  try {
+    f.ready();
+    expect(await f.result).toBe("opened");
+    expect(close).not.toHaveBeenCalled();
+    expect(f.tools).not.toHaveBeenCalled();
+    await f.sessions.letGo(f.record.id);
+    expect(close).toHaveBeenCalledOnce();
+    expect(f.tools).toHaveBeenCalledOnce();
+  } finally {
+    await f.close();
+  }
+});

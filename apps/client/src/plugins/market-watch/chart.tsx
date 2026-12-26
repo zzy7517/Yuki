@@ -1,11 +1,11 @@
 import type { MarketCandle, MarketInterval } from "@yuki/client-contracts";
 import { computed, Image, signal, View } from "nsh";
 import { colors, fill, focusRing, Label, row } from "../../components";
-import { canHover } from "../../components/pointer";
 import { border, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { clock24, shortMonthDay } from "../../services/time-format";
 import { createAdjustable } from "../../ui/behaviors";
+import { canHover } from "../../ui/pointer";
 import { marketPrice } from "./format";
 import { candleImage, candlePlot } from "./plot";
 

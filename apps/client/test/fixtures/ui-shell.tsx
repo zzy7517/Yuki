@@ -1,6 +1,7 @@
 import { mount, signal, Text, View } from "nsh";
 import { paneWidth } from "../../src/app/pane-width";
-import { Empty, Header, PaneHandle } from "../../src/ui";
+import { Empty, Header } from "../../src/ui";
+import { PaneHandle } from "../../src/components/split-pane";
 
 function App() {
   const backs = signal(0);

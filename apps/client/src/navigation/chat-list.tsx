@@ -27,7 +27,8 @@ import {
   SmoothScroll,
 } from "../components";
 import { EmptyState } from "../components/empty-state";
-import { canHover, MenuRule } from "../components/menu";
+import { MenuRule } from "../ui/menu-frame";
+import { canHover } from "../ui/pointer";
 import { border, control, icon, space } from "../components/tokens";
 import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { uiText, useText } from "../i18n";

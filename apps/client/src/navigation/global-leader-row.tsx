@@ -2,7 +2,7 @@ import type { ConversationSummary } from "@yuki/client-contracts";
 import type { Point } from "nsh";
 import { View } from "nsh";
 import { colors, focusRing, Label, row, sizes } from "../components";
-import { touchScreen } from "../components/menu";
+import { touchScreen } from "../ui/pointer";
 import { hoverFade } from "../components/motion";
 import { RuntimeMark } from "../components/runtime-mark";
 import { StatusDot } from "../components/status-dot";

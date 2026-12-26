@@ -24,16 +24,16 @@ import {
   Label,
   Modal,
   row,
-  RowChevron,
   SmoothScroll,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
-import { MenuFrame } from "../../components/menu";
+import { MenuFrame } from "../../ui/menu-frame";
 import { CloseButton } from "../../ui/button";
+import { RowChevron } from "../../ui/text";
 import { StatusDot } from "../../components/status-dot";
-import { RollingNumber } from "../../components/rolling-number";
+import { RollingNumber } from "../../ui/rolling-number";
 import { showToast, undoMs } from "../../components/toast";
 import {
   avatar,

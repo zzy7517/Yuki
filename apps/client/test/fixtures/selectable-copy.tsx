@@ -5,7 +5,7 @@ import {
   selectShown,
   shownSelection,
   takeShownCopies,
-} from "../../src/components/editor/shown-selection";
+} from "../../src/ui/shown-selection";
 import { SettingGroup } from "../../src/ui/setting";
 import { Selectable } from "../../src/ui/selectable";
 

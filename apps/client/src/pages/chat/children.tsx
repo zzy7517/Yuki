@@ -8,7 +8,7 @@ import {
   row,
   Selectable,
 } from "../../components";
-import { canHover, touchScreen } from "../../components/menu";
+import { canHover, touchScreen } from "../../ui/pointer";
 import {
   LinearStatusIcon,
   type LinearStatusKind,

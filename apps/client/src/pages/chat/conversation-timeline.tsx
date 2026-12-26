@@ -23,7 +23,6 @@ import {
   View,
 } from "nsh";
 import { useFocusArea } from "../../app/focus-areas";
-import { onWindows } from "../../app/platform";
 import {
   Button,
   colors,
@@ -39,9 +38,9 @@ import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { faceColor } from "../../components/face-color";
 import { fadeIn, hoverFade, motion, passing } from "../../components/motion";
-import { settled, shownWhile } from "../../components/pending";
-import { animateFollow, wheelScroll } from "../../components/scroll-follow";
-import { Spinner } from "../../components/spinner";
+import { settled, shownWhile } from "../../ui/pending";
+import { animateFollow, onWindows, wheelScroll } from "../../ui/scroll-follow";
+import { Spinner } from "../../ui/spinner";
 import { StatusDot } from "../../components/status-dot";
 import {
   avatar,

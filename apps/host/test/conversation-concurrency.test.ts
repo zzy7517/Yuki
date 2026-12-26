@@ -8,6 +8,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import type { ConversationResults } from "@yuki/client-contracts";
 import { assert, describe, expect, it, vi } from "vitest";
 import { Agents } from "../src/agents";
+import { Conversations, Timeline } from "../src/conversations/store";
 import { Engine } from "../src/conversations/engine";
 import { Machines } from "../src/machines";
 import { Projects } from "../src/projects";
@@ -399,7 +400,7 @@ describe("conversation engine concurrency invariants", () => {
         world.host.product.engine.timeline.get(replyId)?.data.ask,
       ).toMatchObject({ requestId: "q-1" });
 
-      const answeringQ1 = world.host.product.engine.answerAsk({
+      const answeringQ1 = world.call("conversations", "answerAsk", {
         conversationId,
         messageId: replyId,
         requestId: "q-1",
@@ -420,12 +421,11 @@ describe("conversation engine concurrency invariants", () => {
       answerFinishGate.resolve();
       expect(await answeringQ1).toEqual({ answered: true });
 
-      // Q2 MUST still be active and answerable!
       const afterQ1 = world.host.product.engine.timeline.get(replyId);
       expect(afterQ1?.status).toBe("waiting_for_input");
       expect(afterQ1?.data.ask).toMatchObject({ requestId: "q-2" });
 
-      const answeredQ2 = await world.host.product.engine.answerAsk({
+      const answeredQ2 = await world.call("conversations", "answerAsk", {
         conversationId,
         messageId: replyId,
         requestId: "q-2",
@@ -649,7 +649,8 @@ describe("conversation engine concurrency invariants", () => {
         agents,
         sessions: world.host.product.sessions,
         attachments: world.host.product.attachments,
-        scheduleFor: () => undefined,
+        conversations: new Conversations(store),
+        timeline: new Timeline(store),
         projectWorkspace: async (project) => {
           const primaryDir = projects.requirePrimary(project);
           return {

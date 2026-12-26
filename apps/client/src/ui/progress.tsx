@@ -1,7 +1,7 @@
 import type { ViewStyle } from "nsh";
 import { createMotion, effect, reduceMotion, View } from "nsh";
-import { colors } from "../components/theme";
-import { radius, space } from "../components/tokens";
+import { colors } from "./theme";
+import { radius, space } from "./tokens";
 import { uiText } from "../i18n";
 
 export type ProgressTone =

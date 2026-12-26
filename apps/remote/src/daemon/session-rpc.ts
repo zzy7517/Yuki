@@ -10,7 +10,8 @@ import {
   type ToldOutcome,
 } from "@yuki/remote-protocol";
 import { isValidProfileId, nativeUsage } from "@yuki/runtimes";
-import type { Bridge, Client, Entry } from "./daemon-state";
+import type { Client, Entry } from "./daemon-state";
+import type { McpBridges } from "./mcp-bridges";
 import { badRequest, Refused, remoteError } from "./errors";
 import { isRecord, rpcGroup, text, type Handling, type Transport } from "./rpc";
 import type { Services } from "./services";
@@ -19,7 +20,7 @@ type SessionMethod = Extract<MethodName, `session.${string}`>;
 
 interface SessionDeps {
   entries: ReadonlyMap<string, Entry>;
-  bridges: ReadonlyMap<string, Bridge>;
+  bridges: Pick<McpBridges, "attach">;
   services: Pick<Services, "profiles" | "env">;
   log: (
     scope: string,
@@ -34,7 +35,6 @@ interface SessionDeps {
     targetSeq: number;
     reply: () => ReplyOf<"session.start">;
   }>;
-  flushBridge: (bridge: Bridge) => void;
   markDead: (entry: Entry, reason: string) => void;
 }
 
@@ -186,15 +186,7 @@ export function sessionHandlers(
   transport: Transport,
   deps: SessionDeps,
 ): Record<SessionMethod, Handling> {
-  const {
-    entries,
-    bridges,
-    services,
-    log,
-    startSession,
-    flushBridge,
-    markDead,
-  } = deps;
+  const { entries, bridges, services, log, startSession, markDead } = deps;
   const requireEntry = (params: Record<string, unknown>): Entry => {
     const sessionId = text(params, "sessionId");
     const entry = entries.get(sessionId);
@@ -470,21 +462,11 @@ export function sessionHandlers(
           },
         );
       }
-      // The session's bridges speak over the newest connection that attached to it.
-      const claimBridges = params.claimBridges === true;
-      let tookOver = 0;
-      const ownedBridges: Bridge[] = [];
-      for (const bridge of bridges.values()) {
-        if (bridge.hostId !== entry.hostId) {
-          continue;
-        }
-        bridge.owner?.bridges.delete(bridge.bridgeId);
-        bridge.owner = client;
-        bridge.claimed = !claimBridges;
-        client.bridges.add(bridge.bridgeId);
-        ownedBridges.push(bridge);
-        tookOver += 1;
-      }
+      const attachment = bridges.attach(
+        client,
+        entry.hostId,
+        params.claimBridges === true,
+      );
       entry.gaps.delete(client);
       client.attached.set(sessionId, afterSeq);
       if (afterSeq > entry.readTo) {
@@ -500,7 +482,7 @@ export function sessionHandlers(
         replayed,
         dead: entry.dead,
         client: client.id,
-        bridgesTakenOver: tookOver,
+        bridgesTakenOver: attachment.bridges.length,
       });
       after(
         {
@@ -524,14 +506,7 @@ export function sessionHandlers(
           // Which of the optional members it has, as the start said: a host that takes the
           // session up again (after its own restart) derives its face from this.
           members: membersOf(entry),
-          // The host's tools the session was opened with, by bridge: a host that takes the
-          // session up again serves them from its new self, or the CLI's calls go unanswered.
-          bridges: [...bridges.values()]
-            .filter((bridge) => bridge.hostId === entry.hostId)
-            .map((bridge) => ({
-              bridgeId: bridge.bridgeId,
-              name: bridge.name,
-            })),
+          bridges: attachment.bridges,
           ...(entry.pendingRequests.size > 0
             ? { pendingRequests: [...entry.pendingRequests.values()] }
             : {}),
@@ -539,11 +514,7 @@ export function sessionHandlers(
         sessionId,
         toSeq,
       );
-      if (!claimBridges) {
-        for (const bridge of ownedBridges) {
-          flushBridge(bridge);
-        }
-      }
+      attachment.flush();
     },
     "session.control": async ({ client, params, reply, after }) => {
       const entry = requireEntry(params);

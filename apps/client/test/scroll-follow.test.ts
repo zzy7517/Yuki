@@ -5,7 +5,7 @@ import {
   wheelIsNotch,
   wheelScroll,
   wheelTarget,
-} from "../src/components/scroll-follow";
+} from "../src/ui/scroll-follow";
 
 test("reduced motion turns the animation off", () => {
   expect(animateFollow(false)).toBe(true);

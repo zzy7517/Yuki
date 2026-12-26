@@ -1,6 +1,6 @@
 import type { JSX, ViewStyle } from "nsh";
 import { cleanup, createMotion, effect, reduceMotion, signal, View } from "nsh";
-import { shownWhile } from "./pending";
+import { shownWhile } from "../ui/pending";
 import { colors, row } from "./theme";
 import { avatar, icon, opacity, space } from "./tokens";
 

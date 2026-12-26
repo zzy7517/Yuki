@@ -25,9 +25,9 @@ import {
   Screen,
   SmoothScroll,
 } from "../../components";
-import type { IconName } from "../../components/icons";
+import type { IconName } from "../../ui/icons";
 import { EmptyState } from "../../components/empty-state";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade } from "../../components/motion";
 import { showToast } from "../../components/toast";
 import { control, icon, radius, space, weight } from "../../components/tokens";

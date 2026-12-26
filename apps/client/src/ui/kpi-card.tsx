@@ -1,6 +1,6 @@
 import { View } from "nsh";
-import { row } from "../components/theme";
-import { icon, space, weight } from "../components/tokens";
+import { row } from "./theme";
+import { icon, space, weight } from "./tokens";
 import { Caption, Icon, Label } from "./text";
 import { HintBox } from "./hint-box";
 

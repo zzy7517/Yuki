@@ -3076,6 +3076,92 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.end();
   });
 
+  it.each([false, true])(
+    "replays offline notifications before requests exactly once (explicit claim %s)",
+    async (explicitClaim) => {
+      const one = await daemon({ mcpHoldMs: 30_000 });
+      const host = await Client.open(one.paths.socket);
+      const shim = await Client.open(one.paths.socket);
+      const back = await Client.open(one.paths.socket);
+      const bridgeId = "replay";
+      const { sessionId } = await host.ask<{ sessionId: string }>(
+        "session.start",
+        manualBridgeSession(one, "replay-task", bridgeId),
+      );
+      let seq = 0;
+      function send(
+        client: Client,
+        method: string,
+        params: Record<string, unknown>,
+      ): void {
+        client.socket.write(
+          encodeJson(
+            { jsonrpc: "2.0", method, params },
+            ++seq,
+            client.records.length,
+          ),
+        );
+      }
+      const writes = (client: Client) =>
+        client.notes
+          .filter((note) => note.method === "mcp.write")
+          .map((note) => note.params.data);
+      const request = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      });
+      const offline = JSON.stringify({
+        jsonrpc: "2.0",
+        id: "two",
+        method: "ping",
+      });
+      const note = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      });
+      try {
+        send(shim, "mcp.open", { bridgeId });
+        send(shim, "mcp.write", { bridgeId, data: request });
+        await until(() => writes(host).includes(request), "initial request");
+        host.drop();
+        await until(
+          () => shim.notes.some((n) => n.method === "mcp.hostLost"),
+          "host disconnect",
+        );
+        send(shim, "mcp.write", { bridgeId, data: offline });
+        send(shim, "mcp.write", { bridgeId, data: note });
+        // Read on the same socket to ensure the daemon has queued both lines.
+        expect(await shim.ask("daemon.status")).toMatchObject({
+          bridges: [{ bridgeId, held: 2, pending: 0 }],
+        });
+        await back.ask("session.attach", {
+          sessionId,
+          afterSeq: -1,
+          ...(explicitClaim ? { claimBridges: true } : {}),
+        });
+        if (explicitClaim) {
+          expect(await back.ask("daemon.status")).toMatchObject({
+            bridges: [{ bridgeId, held: 2, pending: 0 }],
+          });
+          expect(writes(back)).toEqual([]);
+          send(back, "mcp.claim", { sessionId });
+        }
+        expect(await back.ask("daemon.status")).toMatchObject({
+          bridges: [{ bridgeId, held: 0, pending: 2 }],
+        });
+        send(back, "mcp.claim", { sessionId });
+        await back.ask("ping");
+        expect(writes(back)).toEqual([note, request, offline]);
+      } finally {
+        await back.ask("session.control", { sessionId, op: "dispose" });
+        shim.end();
+        host.end();
+        back.end();
+      }
+    },
+  );
+
   it("transfers MCP bridge ownership cleanly on host mcp.write so closing the previous host never clobbers the new owner (V-48)", async () => {
     const one = await daemon();
     const host1 = await Client.open(one.paths.socket);

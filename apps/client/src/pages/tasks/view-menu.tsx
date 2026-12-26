@@ -8,7 +8,8 @@ import {
   Label,
   row,
 } from "../../components";
-import { canHover, inSheet, MenuFrame, MenuRow } from "../../components/menu";
+import { inSheet, MenuFrame, MenuRow } from "../../ui/menu-frame";
+import { canHover } from "../../ui/pointer";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { setUsageShown, usageShown } from "./usage";

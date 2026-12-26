@@ -4,7 +4,7 @@ import type { UpgradeStatusView } from "@yuki/client-contracts";
 import { effect, host as pageHost, platform, signal, View } from "nsh";
 import { Button, colors, grow, Label, row } from "../components";
 import { textFaces } from "../components/theme";
-import { Spinner } from "../components/spinner";
+import { Spinner } from "../ui/spinner";
 import { StatusDot } from "../components/status-dot";
 import { control, icon, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";

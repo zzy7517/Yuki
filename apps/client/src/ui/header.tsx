@@ -1,11 +1,11 @@
 import type { JSX } from "nsh";
-import type { IconName } from "../components/icons";
-import type { Layout, TextVariant } from "../components/theme";
+import type { IconName } from "./icons";
+import type { Layout, TextVariant } from "./theme";
 import { context, View } from "nsh";
-import { pickerTarget } from "../components/element-picker";
-import { colors, row } from "../components/theme";
-import { control, icon, sizes, space, weight } from "../components/tokens";
-import { StatusDot } from "../components/status-dot";
+import { pickerTarget } from "./element-picker";
+import { colors, row } from "./theme";
+import { control, icon, sizes, space, weight } from "./tokens";
+import { StatusDot } from "./status-dot";
 import { BackButton } from "./button";
 import { WindowChrome } from "./desktop-frame";
 import { Label } from "./text";

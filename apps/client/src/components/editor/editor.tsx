@@ -24,7 +24,7 @@ import { baseText, editorLook, useTextTheme } from "./look";
 import { asRich, markdownToDoc } from "./markdown";
 import { refusedFile, tooLarge } from "./file-input";
 import { LineRoom } from "./room";
-import { selectionMade, shownSelection } from "./shown-selection";
+import { selectionMade, shownSelection } from "../../ui/shown-selection";
 
 // The composer's editor: nsh's RichEditor (a ProseMirror state in Rust, edited natively — typing,
 // selection, input methods, undo) with the app's plugins on it. Each place that writes something

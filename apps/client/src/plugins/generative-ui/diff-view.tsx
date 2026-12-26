@@ -21,7 +21,7 @@ import {
   colors,
   row,
 } from "../../components";
-import { mix } from "../../components/palettes";
+import { mix } from "../../ui/colors";
 import {
   border,
   control,

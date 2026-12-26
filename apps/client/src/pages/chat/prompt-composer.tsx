@@ -4,7 +4,7 @@ import { View } from "nsh";
 import { colors, Label, row } from "../../components";
 import { hint } from "../../ui/tooltip";
 import type { EditorHandle } from "../../components/editor/editor";
-import { RollingNumber } from "../../components/rolling-number";
+import { RollingNumber } from "../../ui/rolling-number";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";

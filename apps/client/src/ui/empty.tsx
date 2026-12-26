@@ -1,8 +1,8 @@
 import type { JSX, ViewStyle } from "nsh";
 import { effect, reduceMotion, untracked, View } from "nsh";
-import { fadeIn, motion, passing } from "../components/motion";
-import { grow, Screen } from "../components/theme";
-import { space } from "../components/tokens";
+import { fadeIn, motion, passing } from "./motion";
+import { grow, Screen } from "./theme";
+import { space } from "./tokens";
 import { Label } from "./text";
 
 /** How wide an empty state's description runs: `narrow` by default (320), `wide` (448) in a main

@@ -1,7 +1,7 @@
 import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { row } from "../components/theme";
-import { icon, space } from "../components/tokens";
+import { row } from "./theme";
+import { icon, space } from "./tokens";
 import {
   createDisclosure,
   createPressable,

@@ -1,7 +1,7 @@
-import { radius } from "../components/tokens";
+import { radius } from "./tokens";
 import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { colors } from "../components/theme";
+import { colors } from "./theme";
 import { createPressable } from "./behaviors";
 
 export function Separator(props: {

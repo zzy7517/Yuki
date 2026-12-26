@@ -5,7 +5,7 @@ import type {
 import { View } from "nsh";
 import { colors, Icon, Label, row } from "../../components";
 import type { EditorHandle } from "../../components/editor/editor";
-import { canHover, touchSlop } from "../../components/menu";
+import { canHover, touchSlop } from "../../ui/pointer";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { createPressable } from "../../ui/behaviors";

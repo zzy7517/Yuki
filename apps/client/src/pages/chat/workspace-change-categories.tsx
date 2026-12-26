@@ -1,6 +1,6 @@
 import { type JSX, Scroll } from "nsh";
 import { EmptyState } from "../../components/empty-state";
-import { touchScreen } from "../../components/pointer";
+import { touchScreen } from "../../ui/pointer";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Segmented } from "../../ui/tabs";
