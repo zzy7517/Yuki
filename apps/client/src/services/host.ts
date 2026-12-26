@@ -1082,13 +1082,14 @@ export function createHost(options: HostOptions = {}) {
     ) => {
       if (statusSignal() !== "open" || !taskOutput.streaming(task))
         return false;
-      const liveSession = task.usage?.liveSessionId;
-      if (
-        liveSession &&
-        api.pending().some((item) => item.sessionId === liveSession)
-      )
-        return false;
-      return true;
+      const liveSession = task.usage?.liveSessionId ?? "";
+      return !api
+        .pending()
+        .some((item) =>
+          item.taskId !== undefined && item.taskId !== ""
+            ? item.taskId === task.id
+            : liveSession !== "" && item.sessionId === liveSession,
+        );
     },
     receiveTaskOutput: taskOutput.receive,
     action,

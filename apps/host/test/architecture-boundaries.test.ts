@@ -68,7 +68,9 @@ function clientSources(): string[] {
 
 test("apps/client/src does not invent hello.ops", () => {
   const root = path.resolve("apps/client/src");
-  const failures = clientSources().flatMap((name) =>
+  const sources = clientSources();
+  expect(sources.length).toBeGreaterThan(0);
+  const failures = sources.flatMap((name) =>
     fabricatedOps(readFileSync(path.join(root, name), "utf8"), name),
   );
   expect(failures).toEqual([]);
@@ -200,6 +202,7 @@ test("cross-app guard checks type imports, re-exports and lazy imports", () => {
 });
 
 test("applications do not import other applications' private sources", () => {
+  let scanned = 0;
   const violations: string[] = [];
   for (const root of ["apps", "packages"]) {
     for (const one of readdirSync(root)) {
@@ -210,10 +213,12 @@ test("applications do not import other applications' private sources", () => {
         encoding: "utf8",
       })) {
         if (!/\.[cm]?[jt]sx?$/u.test(name)) continue;
+        scanned += 1;
         const file = path.posix.join(src, name.replaceAll("\\", "/"));
         violations.push(...appImports(file, readFileSync(file, "utf8")));
       }
     }
   }
+  expect(scanned).toBeGreaterThan(0);
   expect(violations).toEqual([]);
 });

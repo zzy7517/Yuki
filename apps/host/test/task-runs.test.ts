@@ -450,7 +450,7 @@ interface Yard {
   project: ProjectView;
   conversation: ConversationSummary;
   /** A task for the agent in the project, in a worktree unless the call says otherwise. */
-  task(fields: Record<string, unknown>): Promise<BoardTaskDetail>;
+  task: (fields: Record<string, unknown>) => Promise<BoardTaskDetail>;
 }
 
 /** A host, an agent on `claude`, and a project for a directory of its own. */
@@ -8386,6 +8386,39 @@ const answer = (
   world.call<InboxResults["answer"]>("inbox", "answer", { id, response });
 
 describe("a task's question to the user", () => {
+  it("keeps two paused questions from the same source chat tied to their own tasks", async () => {
+    const ada = model(asks("First choice?"), asks("Second choice?"));
+    const { world, task, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      await world.follow("inbox");
+      const first = await task({ title: "First" });
+      await page(world, first.id);
+      await runIs(world, first.id, "completed");
+      const second = await task({ title: "Second" });
+      await page(world, second.id);
+      await runIs(world, second.id, "completed");
+      const waiting = inboxOf(world).filter(
+        (item) => item.status === "pending",
+      );
+      expect(waiting).toHaveLength(2);
+      for (const [id, prompt] of [
+        [first.id, "First choice?"],
+        [second.id, "Second choice?"],
+      ]) {
+        expect(waiting.find((item) => item.taskId === id)).toMatchObject({
+          prompt,
+          conversationId: conversation.id,
+          replyId: null,
+        });
+      }
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("answers a native question from the shared inbox without ending the task run", async () => {
     let ask: ReturnType<typeof hostQuestions>["ask"];
     let heard: UserQuestionAnswer | undefined;
@@ -8668,6 +8701,39 @@ describe("a task's question to the user", () => {
           actor: { kind: "user", agentId: null },
         }),
       );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("resumes a parked task once when the user skips a question after the run ended", async () => {
+    const ada = model(asks("Choose a name?"), finishes("Picked a name."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      await world.follow("inbox");
+      const made = await task({ title: "Choose name" });
+      await page(world, made.id);
+      const first = await runIs(world, made.id, "completed");
+      const { id } = pendingIn(world);
+      await world.call("tasks", "update", { taskId: made.id, status: "later" });
+      await taskIs(world, made.id, "later");
+      const skipped = await answer(world, id, { kind: "none" });
+      expect(skipped.answered).toBe(true);
+      expect(world.host.product.tasks.board.detail(made.id)?.status).not.toBe(
+        "later",
+      );
+      const duplicate = await answer(world, id, { kind: "none" });
+      expect(duplicate.answered).toBe(false);
+      expect(await runsAre(world, made.id, 2, "completed")).toMatchObject({
+        sessionId: first.sessionId,
+        continuesRunId: first.id,
+      });
+      expect(ada.told).toHaveLength(2);
+      expect(ada.told[1]?.input).toContain("The user did not answer");
+      await taskIs(world, made.id, "in_review");
     } finally {
       await world.stop();
     }
@@ -9105,6 +9171,11 @@ describe("a task's question to the user", () => {
           text: "hello.txt",
         },
       );
+      // This executor asks again on the next turn. The first answer precedes
+      // the new question, even if the injected question clock has not moved.
+      await runsAre(world, answered.id, 2, "completed");
+      const followUp = pendingIn(world);
+      expect(followUp.taskId).toBe(answered.id);
       const waiting = await task({ title: "Waiting" });
       await page(world, waiting.id);
       await runIs(world, waiting.id, "completed");
@@ -9117,7 +9188,9 @@ describe("a task's question to the user", () => {
         { archiveAfterDays: null },
       );
       expect(settings.settings.archiveAfterDays).toBe(null);
-      expect(questionsOf(world, answered.id)).toEqual([]);
+      expect(questionsOf(world, answered.id)).toEqual([
+        expect.objectContaining({ id: followUp.id, status: "pending" }),
+      ]);
       expect(questionsOf(world, waiting.id)).toEqual([
         expect.objectContaining({ status: "pending" }),
       ]);

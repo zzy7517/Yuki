@@ -109,6 +109,7 @@ function Fixture() {
     host.state.update((s) => ({
       ...s,
       status: "open",
+      ops: ["inbox.answer"],
       targets: {
         ...s.targets,
         agents: {
@@ -196,15 +197,16 @@ function Fixture() {
   }
   const request = signal("No history request");
   const answered = signal("");
-  host.call = async <T,>(
+  async function call(
     target: string,
     op: string,
     input?: unknown,
-  ): Promise<T> => {
+  ): Promise<unknown> {
     if (target === "inbox" && op === "answer") {
       const { id } = input as { id: string };
       answered.set(id);
       seed(questions.filter((item) => item.id !== id));
+      return { answered: true };
     }
     if (target === "conversations" && op === "history") {
       const { beforeSeq, aroundMessageId, afterSeq } = input as {
@@ -224,22 +226,19 @@ function Fixture() {
         messages = [...messages.slice(2), message(41), message(42)];
         seed(questions);
       }
-      if (scenario === "far" && afterSeq)
-        return {
-          conversationId: "group",
-          messages: Array.from({ length: 12 }, (_, i) => message(i + 11)),
-          hasMore: true,
-          hasNewer: true,
-        } satisfies HistoryResult as T;
+      const forward = scenario === "far" && (afterSeq ?? 0) !== 0;
       return {
         conversationId: "group",
-        messages: Array.from({ length: 10 }, (_, i) => message(i + 1)),
-        hasMore: false,
+        messages: Array.from({ length: forward ? 12 : 10 }, (_, i) =>
+          message(i + (forward ? 11 : 1)),
+        ),
+        hasMore: forward,
         hasNewer: scenario === "far",
-      } satisfies HistoryResult as T;
+      } satisfies HistoryResult;
     }
-    return undefined as T;
-  };
+    return undefined;
+  }
+  Object.assign(host, { call });
   const opened = signal("");
   const noop = () => {};
   return (

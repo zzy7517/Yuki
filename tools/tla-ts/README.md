@@ -6,6 +6,8 @@
 
 ## 怎么跑
 
+> `26b2403e` 复核时，`models` 在准备副本时因 `utf8Bytes` 移到 `native-child-steps.ts` 而停止。两个原生子智能体模型和 V2 重放还引用了已删除的 `allPersisted()`。下表保留初查基线，当前结果和临时适配见[验证清单第 9 节](../../docs/tla-ts-findings.md#9-复现与工具限制)。
+
 ```bash
 pnpm tla:ts list                          # 每个名字、查的是什么、基线上的结果
 pnpm tla:ts models --all                  # 全部模型，一个接一个

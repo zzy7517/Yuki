@@ -14,6 +14,6 @@ Setsuna 的代码由 agent 写、审、合。每条教训是一条规则，然�
 
 ## Setsuna 自己的事故
 
-单次重要或复发事故按[复盘模板](postmortem/README.md)写入 `postmortem/NNN-<slug>.md`，与修复一同提交。本节按「见过天数」登记同类问题的复发台账。同一类问题在不同天出现 3 次，升进 [docs/code-standards.md](docs/code-standards.md) 并在本节改为指向那一条。
+单次重要或复发事故按[复盘模板](postmortem/README.md)写入 `postmortem/NNN-<slug>.md`，与修复一同提交。本节按「见过天数」登记同类问题的复发台账。同一类问题在不同天出现 3 次，升进 [docs/code-standards.md](docs/code-standards.md) 并在本节改为指向那一条。防复发按「类型与状态机约束 > 自动化测试与静态守卫 > 文档规则」顺序前移，能靠前两层兜住就不往规范文档加字。
 
 - **Git 的显示设置可能隐藏未跟踪文件**（见过 1 天，2026-12-26，[复盘 039](postmortem/039-hidden-untracked-files-lost.md)）。清理和打包前，显式要求 Git 报告未跟踪文件。删除时的最终复查也要覆盖这些文件。

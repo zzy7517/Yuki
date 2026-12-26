@@ -9,6 +9,20 @@ export interface ActiveScheduleSession {
   readonly dispose: () => Promise<void>;
 }
 
+export async function stopScheduledSessions(
+  sessions: Set<ActiveScheduleSession>,
+): Promise<void> {
+  const active = [...sessions];
+  sessions.clear();
+  await Promise.allSettled(
+    active.map(async (session) => {
+      session.cancel("Scheduled session aborted on shutdown");
+      await session.abort();
+      await session.dispose();
+    }),
+  );
+}
+
 /** The model's own name out of an agent's `runtime:modelId`. */
 function modelIdOf(model: string | null): string | null {
   if (model === null) {

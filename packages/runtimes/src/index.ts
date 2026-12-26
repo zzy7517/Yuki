@@ -103,7 +103,15 @@ export {
 } from "./native-library";
 export { bugReviewRuntimeOptions } from "./bug-review";
 export {
+  nextRunAfterClaim,
+  scheduleAfterRun,
+  scheduleConcurrency,
+  scheduleOnStartup,
+  scheduleTick,
+} from "./schedule-progress";
+export {
   runScheduledPrompt,
+  stopScheduledSessions,
   type ActiveScheduleSession,
   type ScheduledPromptOutcome,
 } from "./scheduled-prompt";

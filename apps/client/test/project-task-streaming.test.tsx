@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 import { avatar, icon, space } from "../src/components/tokens";
 
 const fixture = "./fixtures/project-task-streaming.tsx";
@@ -60,6 +61,15 @@ test("executing tasks animate immediately across local, remote, and starting run
   await app.press("label:188 active stale");
   expect(app.shows(streaming("t188"))).toBe(false);
   expect(app.shows(glyph("t188"))).toBe(true);
+});
+
+test("a task question pauses its sidebar ring even before usage is available", async () => {
+  const app = await sidebar({ clock: {} });
+  await app.press("label:228 early question");
+  expect(app.shows(streaming("t228"))).toBe(false);
+  expect(app.shows(streaming("t219"))).toBe(true);
+  await app.press("label:219 answer question");
+  expect(app.shows(streaming("t228"))).toBe(true);
 });
 
 test("stays smoothly active across long quiet phases, pauses on explicit idle or user question, and isolates reruns", async () => {

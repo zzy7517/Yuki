@@ -1,11 +1,14 @@
-import type { BoardTaskView } from "@yuki/client-contracts";
+import type { BoardTaskView, InteractionView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   localDay,
   overviewOf,
   taskMatcher,
 } from "../src/pages/tasks/overview-model";
-import { partitionLeaderTasks } from "../src/pages/chat/leader-tasks-model";
+import {
+  buildQuestionIndex,
+  partitionLeaderTasks,
+} from "../src/pages/chat/leader-tasks-model";
 import { timingRows, timingStats } from "../src/pages/tasks/timing-model";
 
 const day = new Date(2026, 11, 24).getTime();
@@ -40,6 +43,36 @@ test("an exact number and words can match any associated project, without matchi
   expect(match(task(12, { projectIds: ["a", "b"] }))).toBe(true);
   expect(match(task(123, { title: "Deploy #12", projectId: "b" }))).toBe(false);
   expect(match(task(12, { projectId: "a" }))).toBe(false);
+});
+
+test("an early native question reaches the overview before task usage or the inbox row arrives", () => {
+  const pending: InteractionView = {
+    id: "ask:r:q",
+    questionId: "q",
+    replyId: "r",
+    sessionId: "s",
+    taskId: "t1",
+    conversationId: "c",
+    agentId: "a",
+    prompt: "Ship?",
+    options: [],
+    multi: false,
+    status: "pending",
+    answer: null,
+    revision: 1,
+    createdAt: day,
+    updatedAt: day,
+  };
+  const index = buildQuestionIndex(
+    [],
+    [pending, { ...pending, taskId: "t2", status: "answered" }],
+  );
+  const running = { status: "in_progress", runStatus: "running" } as const;
+  const view = overviewOf([task(1, running), task(2, running)], [], index, day);
+  expect(
+    view.results("attention", "", names).map((row) => row.task.id),
+  ).toEqual(["t1"]);
+  expect(index.sessionIds.has("s")).toBe(false);
 });
 
 test("pending replies precede runs, paused work and summary parents don't prompt for acceptance", () => {

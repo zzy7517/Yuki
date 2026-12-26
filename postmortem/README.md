@@ -47,6 +47,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 
 - `postmortem/` 保存单次事故的精炼现场与根因（同提交落盘）。
 - [LESSONS.md](../LESSONS.md) 追踪同类问题在不同天的复发次数；同一类根因出现 3 次后，升进 [docs/code-standards.md](../docs/code-standards.md) 成为正式规范或自动化守卫。
+- 防复发按「类型与状态机约束 > 自动化测试与静态守卫 > 文档规则」顺序前移，前两层能兜住就不往规范文档加字。
 
 ## 索引
 
@@ -91,7 +92,18 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                   | #457          |
 | 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                            | `c3622aa8`    |
 | 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                | 本地排查      |
-| 040  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](040-shared-worktree-task-number.md)                                  | —             |
-| 041  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](041-deleted-task-branch-reused.md)                                     | #408          |
-| 042  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](042-shared-layer-workspace-collision.md)                            | #408          |
-| 043  | 2026-12-27 | [同名标签让清理误判任务分支已合入](043-tag-shadowed-task-branch.md)                                           | #408          |
+| 040  | 2026-12-26 | [定时任务创建工作树失败时会删除同名目录中的文件](040-schedule-worktree-collision.md)                          | `a79114fa`    |
+| 041  | 2026-12-26 | [计划 ID 被复用时，已完成的运行结果可能发给另一台主机](041-schedule-notification-owner.md)                    | `a79114fa`    |
+| 042  | 2026-12-26 | [定时任务停止后，SSH 连接变化会重新挂上监听](042-schedule-watch-after-stop.md)                                | `a79114fa`    |
+| 043  | 2026-12-26 | [创建或迁移计划时，刚归档的项目或已删除的智能体仍能被绑定](043-schedule-binding-changed.md)                   | `a79114fa`    |
+| 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                          | `a79114fa`    |
+| 045  | 2026-12-27 | [残缺的定时回执会打断整批同步](045-malformed-schedule-receipts.md)                                            | #409          |
+| 046  | 2026-12-26 | [搁置任务选择「不回答」后没有继续](046-parked-question-skip-stalled.md)                                       | 本地排查      |
+| 047  | 2026-12-26 | [旧消息误消了刚发出的追问](047-previous-message-canceled-question.md)                                         | 本地排查      |
+| 048  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](048-native-question-flattened-in-panel.md)                                 | 本地排查      |
+| 049  | 2026-12-27 | [提问弹层收到失效回执仍按成功关闭](049-stale-question-acknowledgement.md)                                     | 本地排查      |
+| 050  | 2026-12-27 | [部分原生题号导致界面空白或漏答](050-literal-question-ids.md)                                                 | 本地排查      |
+| 051  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](051-shared-worktree-task-number.md)                                  | #408          |
+| 052  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](052-deleted-task-branch-reused.md)                                     | #408          |
+| 053  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](053-shared-layer-workspace-collision.md)                            | #408          |
+| 054  | 2026-12-27 | [同名标签让清理误判任务分支已合入](054-tag-shadowed-task-branch.md)                                           | #408          |

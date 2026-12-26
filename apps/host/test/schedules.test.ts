@@ -58,6 +58,7 @@ function createHarness(options: {
   runTimeoutMs?: number;
   maxConcurrentRuns?: number;
   sshOverride?: SshHosts;
+  configureSsh?: (hosts: SshHosts) => void;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "yuki-schedules-"));
   const repoDir = join(dir, "my-repo");
@@ -99,6 +100,7 @@ function createHarness(options: {
     now: options.clock,
     warn: () => undefined,
   });
+  options.configureSsh?.(ssh);
   const engine = new Engine({
     store,
     projects,
@@ -213,8 +215,9 @@ describe("host schedules", () => {
       });
 
       clock = Date.parse("2026-06-01T09:00:01.000Z");
-      // Concurrent ticks must only fire once.
-      await Promise.all([h.schedules.tick(clock), h.schedules.tick(clock)]);
+      // A second tick while the first run is still preparing must not fire twice.
+      h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       expect(calls).toBe(1);
@@ -518,7 +521,7 @@ describe("host schedules", () => {
       });
 
       clock = Date.parse("2026-06-01T09:00:05.000Z");
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       const updated = h.schedules.store.get(sched.id)!;
@@ -703,7 +706,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       expect(seenOptions).toHaveLength(1);
@@ -859,7 +862,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       expect(seenCwds).toHaveLength(1);
@@ -906,7 +909,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       const updated = h.schedules.store.get(sched.id)!;
@@ -992,7 +995,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h1.schedules.tick(clock);
+      h1.schedules.tick(clock);
       await h1.schedules.waitForIdle();
 
       const runs = h1.schedules.store.listRuns(sched.id);
@@ -1041,7 +1044,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h2.schedules.tick(clock);
+      h2.schedules.tick(clock);
       await startedPromise;
       h2.schedules.stop();
       await h2.schedules.waitForIdle();
@@ -1193,7 +1196,7 @@ describe("host schedules", () => {
         createdAt: clock,
         updatedAt: clock,
       });
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
       expect(pushedTargets).toContain("archivedConversations");
 
@@ -1223,7 +1226,7 @@ describe("host schedules", () => {
         createdAt: clock,
         updatedAt: clock,
       });
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
       expect(pushedTargets).not.toContain("archivedConversations");
     } finally {
@@ -1353,7 +1356,8 @@ describe("host schedules", () => {
     onSync?: () => Promise<void>,
   ) {
     const calls: { method: string; params: Record<string, unknown> }[] = [];
-    const runs: RemoteScheduleRun[] = [];
+    const runs: unknown[] = [];
+    let manual: RemoteScheduleRun | undefined = undefined;
     const machineId = "shared";
     let existing:
       | { id: string; owner?: { projectId: string; directoryId: string } }
@@ -1365,12 +1369,16 @@ describe("host schedules", () => {
           "schedules.pullRuns",
           "schedules.upsert",
           "schedules.delete",
+          "schedules.runNow",
           ...(kind === "bound" ? ["schedules.bind"] : []),
         ],
       },
       request: async (method: string, params: Record<string, unknown>) => {
         calls.push({ method, params });
         if (method === "schedules.bind") return { bound: true };
+        if (method === "schedules.runNow") {
+          return { run: manual };
+        }
         if (method === "schedules.pullRuns")
           return { runs, schedules: [existing] };
         if (method === "schedules.sync") await onSync?.();
@@ -1433,26 +1441,157 @@ describe("host schedules", () => {
               ? "other"
               : project.directories[0]!.id,
         };
+      manual = {
+        ...remoteReceipt("manual", id, 2),
+        trigger: "manual",
+        cwd: "/srv/shared",
+      };
+      const foreign = {
+        name: schedule.name,
+        prompt: schedule.prompt,
+        cron: schedule.cron,
+        timezone: schedule.timezone,
+        maxRuns: schedule.maxRuns,
+        archiveOnFinish: schedule.archiveOnFinish,
+        cwd: "/srv/gone",
+        owner: { projectId: "other", directoryId: "other", agentId: null },
+      };
       if (kind === "conflicting receipt") {
-        const run = remoteReceipt("foreign", id, 1);
-        run.definition = {
-          name: schedule.name,
-          prompt: schedule.prompt,
-          cron: schedule.cron,
-          timezone: schedule.timezone,
-          maxRuns: schedule.maxRuns,
-          archiveOnFinish: schedule.archiveOnFinish,
-          cwd: run.cwd,
-          owner: { projectId: "other", directoryId: "other", agentId: null },
-        };
-        runs.push(run);
+        runs.push({ ...remoteReceipt("foreign", id, 1), definition: foreign });
       }
-      return { h, machineId, project, id, schedule, calls, connection };
+      return {
+        h,
+        machineId,
+        project,
+        id,
+        schedule,
+        calls,
+        connection,
+        manual,
+        runs,
+        foreign,
+      };
     } catch (error) {
       h.close();
       throw error;
     }
   }
+
+  it.each(["bound", "known"] as const)(
+    "verifies and sends the paused plan before a manual SSH run (%s)",
+    async (kind) => {
+      const { h, id, calls, manual } = remoteSchedule(kind);
+      try {
+        h.schedules.store.update(id, {
+          status: "paused",
+          pausedAt: 2,
+          nextRunAt: null,
+        });
+        const result = await h.schedules.runNow(id);
+        expect(result).toMatchObject({
+          schedule: { id, status: "paused", nextRunAt: null, runCount: 0 },
+          run: { id: manual.id, trigger: "manual" },
+        });
+        expect(calls.map((call) => call.method)).toEqual([
+          kind === "bound" ? "schedules.bind" : "schedules.pullRuns",
+          "schedules.upsert",
+          "schedules.runNow",
+          "schedules.pullRuns",
+        ]);
+        expect(calls[1]?.params.schedule).toMatchObject({
+          id,
+          status: "paused",
+        });
+        expect(calls.at(-1)?.params).toEqual({ ackRunIds: [manual.id] });
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it.each(["bound", "known"] as const)(
+    "does not import or acknowledge a mismatched manual SSH receipt (%s)",
+    async (kind) => {
+      const { h, id, calls, manual, foreign } = remoteSchedule(kind);
+      try {
+        if (kind === "bound") {
+          manual.scheduleId = "another-plan";
+        } else {
+          manual.definition = foreign;
+        }
+        await expect(h.schedules.runNow(id)).rejects.toMatchObject({
+          problem: { code: "bad_state" },
+        });
+        expect(calls.at(-1)?.method).toBe("schedules.runNow");
+        expect(h.schedules.store.getRun(manual.id)).toBeUndefined();
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it("rejects an unfinished manual SSH response without acknowledging it", async () => {
+    const { h, id, manual, calls } = remoteSchedule("bound");
+    try {
+      manual.status = "running";
+      manual.finishedAt = null;
+      await expect(h.schedules.runNow(id)).rejects.toMatchObject({
+        problem: { code: "bad_state" },
+      });
+      expect(calls.at(-1)?.method).toBe("schedules.runNow");
+      expect(h.schedules.listRuns(id)).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("skips incomplete SSH receipts without losing the rest of the batch", async () => {
+    const { h, id, machineId, runs, calls } = remoteSchedule("bound");
+    try {
+      runs.push({ id: "invalid" }, remoteReceipt("valid", id, 20));
+      await h.schedules.syncMachine(machineId);
+      expect(h.schedules.listRuns(id)).toMatchObject([{ id: "valid" }]);
+      expect(calls).toContainEqual({
+        method: "schedules.pullRuns",
+        params: { ackRunIds: ["valid"] },
+      });
+    } finally {
+      h.close();
+    }
+  });
+
+  it("does not start watching SSH machines again after the scheduler stops", () => {
+    const listeners = new Set<(machineId: string) => void>();
+    const unwatch = vi.fn<() => void>();
+    const watch = vi.fn(() => unwatch);
+    const h = createHarness({
+      clock: () => 1,
+      configureSsh(ssh) {
+        vi.spyOn(ssh, "watch").mockImplementation(watch);
+        vi.spyOn(ssh, "onChange").mockImplementation((handler) => {
+          listeners.add(handler);
+          return () => {
+            listeners.delete(handler);
+          };
+        });
+        vi.spyOn(ssh, "program").mockReturnValue(null);
+      },
+    });
+    try {
+      const [notify] = listeners;
+      expect(notify).toBeDefined();
+      notify?.("shared");
+      notify?.("shared");
+      expect(watch).toHaveBeenCalledTimes(1);
+      h.schedules.stop();
+      expect(listeners.size).toBe(0);
+      notify?.("shared");
+      expect(watch).toHaveBeenCalledTimes(1);
+    } finally {
+      h.close();
+    }
+    expect(unwatch).toHaveBeenCalledTimes(1);
+  });
 
   it("resends the bound snapshot when a project is archived during sync", async () => {
     const sent = Promise.withResolvers<void>();
@@ -1670,6 +1809,12 @@ describe("host schedules", () => {
         clock,
       );
 
+      // A matching scope and ID alone are not enough to discard the daemon's copy.
+      watcher?.("schedules.runUpdated", {
+        run: { id: orphanRun.id },
+        scope: `${h.primary.id}:ssh-deleted-test`,
+      });
+      expect(ackCalls).toEqual([]);
       watcher?.("schedules.runUpdated", {
         run: orphanRun,
         scope: "another-host",
@@ -1894,6 +2039,117 @@ describe("host schedules", () => {
     }
   });
 
+  it("allows a paused local plan to run manually just once at a time", async () => {
+    const h = createHarness({
+      clock: () => Date.parse("2026-06-01T09:00:00Z"),
+      runner: async () => ({
+        output: "Checked",
+        error: null,
+        nativeSessionId: null,
+      }),
+    });
+    try {
+      const { id } = await h.schedules.createSchedule({
+        projectId: h.project.id,
+        agentId: h.agent.id,
+        prompt: "Check the repo",
+        cron: "0 9 * * *",
+        initialStatus: "paused",
+        maxRuns: 1,
+      });
+      const [first, duplicate] = await Promise.allSettled([
+        h.schedules.runNow(id),
+        h.schedules.runNow(id),
+      ]);
+      expect(first.status).toBe("fulfilled");
+      expect(duplicate).toMatchObject({
+        status: "rejected",
+        reason: { problem: { code: "busy" } },
+      });
+      expect(h.schedules.runningLocal()).toEqual([]);
+      expect(h.schedules.getView(id)).toMatchObject({
+        status: "paused",
+        nextRunAt: null,
+      });
+      expect(h.schedules.listRuns(id)).toMatchObject([
+        { trigger: "manual", status: "succeeded" },
+      ]);
+      expect(h.schedules.store.countCompletedRuns(id)).toBe(0);
+    } finally {
+      h.close();
+    }
+  });
+
+  it.each([
+    {
+      scenario: "missing directory",
+      status: "completed",
+      error: "Working directory no longer exists",
+    },
+    {
+      scenario: "failed worktree",
+      status: "active",
+      error: "Failed to create isolated git worktree",
+    },
+    { scenario: "pause before stat returns", status: "active", error: null },
+  ])(
+    "does not run in the original checkout on local setup failure ($scenario)",
+    async ({ scenario, status, error }) => {
+      let now = Date.parse("2026-06-01T09:00:00Z");
+      const runner = vi.fn(async () => ({
+        output: "unexpected",
+        error: null,
+        nativeSessionId: null,
+      }));
+      const h = createHarness({ clock: () => now, runner });
+      try {
+        const schedule = await h.schedules.createSchedule({
+          projectId: h.project.id,
+          agentId: h.agent.id,
+          prompt: "Check in isolation",
+          cron: "* * * * *",
+          isolation: "worktree",
+        });
+        if (scenario === "failed worktree") {
+          // A new repository has no HEAD to check out.
+          execFileSync("git", ["init", "-q"], {
+            cwd: h.repoDir,
+            env: gitEnv(process.env),
+          });
+        } else {
+          rmSync(h.repoDir, { recursive: true });
+        }
+        now += 60_000;
+        h.schedules.tick(now);
+        if (scenario === "pause before stat returns") {
+          await h.schedules.pauseSchedule(schedule.id);
+          await h.schedules.resumeSchedule(schedule.id);
+        }
+        await h.schedules.waitForIdle();
+        expect(runner).not.toHaveBeenCalled();
+        expect(h.schedules.runningLocal()).toEqual([]);
+        expect(h.schedules.getView(schedule.id)?.status).toBe(status);
+        const runs = h.schedules.listRuns(schedule.id);
+        if (error === null) {
+          expect(runs).toEqual([]);
+        } else {
+          expect(runs).toMatchObject([{ status: "failed" }]);
+          if (scenario === "failed worktree") {
+            expect(runs[0]?.error).toContain(error);
+          } else {
+            expect(runs[0]?.error).toBe(error);
+          }
+        }
+        expect(h.inbox.list("open")).toMatchObject(
+          error === null ? [] : [{ kind: "schedule", status: "failed" }],
+        );
+      } finally {
+        await h.schedules.waitForIdle();
+        h.close();
+      }
+    },
+  );
+
   it("caps concurrent local scheduled runs in tick() and drains remaining due schedules oldest-first", async () => {
     let clock = Date.parse("2026-06-01T09:00:00.000Z");
     const started: string[] = [];
@@ -1944,7 +2200,7 @@ describe("host schedules", () => {
       const sA = makeDue("A-oldest", clock - 20_000);
       const sB = makeDue("B-middle", clock - 10_000);
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await until(() => started.length === 2, "two schedules start");
       // Only 2 of the 3 due schedules start concurrently, ordered oldest-due first.
       expect(started).toEqual(["A-oldest", "B-middle"]);
@@ -1957,7 +2213,7 @@ describe("host schedules", () => {
         "one slot freed",
       );
       clock += 1_000;
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await until(() => started.length === 3, "third schedule starts");
       expect(started).toEqual(["A-oldest", "B-middle", "C-latest"]);
 
@@ -2046,7 +2302,7 @@ it.each(["installation", "session", "pause-resume"])(
         prompt: "Do not send after a pause",
       });
       now = schedule.nextRunAt!;
-      await h.schedules.tick(now);
+      h.schedules.tick(now);
       await entered.promise;
       await h.schedules.pauseSchedule(schedule.id);
       if (phase === "pause-resume")
@@ -2105,3 +2361,80 @@ it("merges only supplied schedule fields after resolving an executor", async () 
     h.close();
   }
 });
+
+it.each([
+  ["create", "target project is archived"],
+  ["move", "target project is archived"],
+  ["create", "selected agent is deleted"],
+  ["move", "selected agent is deleted"],
+] as const)(
+  "rejects %s if the %s while the runtime is resolving",
+  async (action, change) => {
+    const h = createHarness({
+      clock: () => Date.parse("2026-06-01T09:00:00Z"),
+    });
+    const resolving = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const origin =
+        action === "move"
+          ? await h.schedules.createSchedule({
+              projectId: h.project.id,
+              agentId: h.agent.id,
+              cron: "0 9 * * *",
+              prompt: "Keep original target",
+            })
+          : undefined;
+      const target = h.projects.ensure({
+        name: "Destination",
+        path: join(h.dir, "destination"),
+        machineId: h.primary.id,
+        git: false,
+      }).record;
+      h.bindings.resolve = async () => {
+        resolving.resolve();
+        await release.promise;
+        return h.agent;
+      };
+      const selected =
+        change === "selected agent is deleted"
+          ? h.agents.create({
+              name: "Destination reviewer",
+              runtime: "claude",
+              machineId: h.primary.id,
+            })
+          : undefined;
+      const executor = {
+        projectId: target.id,
+        agentId: selected?.id ?? null,
+        runtimeId: "claude",
+      };
+      const pending = origin
+        ? h.schedules.updateSchedule({ id: origin.id, ...executor })
+        : h.schedules.createSchedule({
+            ...executor,
+            cron: "0 9 * * *",
+            prompt: "Never start",
+          });
+      if (selected) {
+        // A named agent is resolved synchronously. Delete it before the
+        // awaiting caller resumes and commits the plan.
+        h.agents.delete(selected.id);
+        h.projects.clearDeletedAgent(selected.id);
+        h.schedules.onAgentDeleted(selected.id);
+      } else {
+        await resolving.promise;
+        h.projects.update(target.id, { archived: true });
+        await h.schedules.onProjectArchived(target.id);
+        release.resolve();
+      }
+      await expect(pending).rejects.toMatchObject({
+        problem: { code: "version_conflict" },
+      });
+      expect(h.schedules.listViews()).toEqual(origin ? [origin] : []);
+    } finally {
+      release.resolve();
+      h.close();
+    }
+  },
+);

@@ -1,97 +1,124 @@
 # TLA-ts 验证清单（任务 #354）
 
-任务 #354（2026-12-24）用 [TLA-ts](https://tla-ts.com) 对最新主线做了一轮只读的形式化验证。这里留下确认的违规、验证过没有问题的范围，以及还没验证的线索。每条写位置、违反的规则、触发步骤、证据和建议修法。修掉一条就删掉那一节和总表里那一行，提交说明里写编号。
+2026-12-26 在 `26b2403e` 上复核了 **23 个有界模型，14 个通过，9 个失败**。9 条不同的不变量失败，归为 **6 个问题**（V1–V3、V18–V20）。其中 V1 同时违反 4 条规则，V20 的同一条规则在两个模型中失败。两处聊天滚动问题都需要真机核对回调顺序。
 
-这一轮和[隐式状态机](state-machines.md)（任务 #314）的做法不同。那一轮是照代码手写 TLA+ 规格；这一轮把 TypeScript 源码直接交给 TLA-ts（npm 包 `tla` 0.0.24），由它转译成 TLA+ 后穷举。检查器加载不了的模块（依赖里有 Node 内置模块或第三方包）改用真实代码做 Node 重放。
+| 检查范围                            | 模型数 | 通过 | 失败 | 说明                                                                 |
+| ----------------------------------- | ------ | ---- | ---- | -------------------------------------------------------------------- |
+| [仓库模型](../tools/tla-ts/models/) | 19     | 14   | 5    | 两个原生子智能体模型在临时副本中适配了当前接口                       |
+| 补充模型                            | 4      | 0    | 4    | 双客户端投递、首次滚动顺序、卡片折叠、浏览器配置名。仅在临时目录运行 |
+| 浏览器重放                          | —      | —    | —    | V4–V16 在 Node 中重现，V17 只演示手动回收。单独计数                  |
 
-怎么读：
+[TLA-ts](https://tla-ts.com/llms.txt) 共生成 223,637 个状态，各模型内去重后合计 67,507 个，所有搜索队列均已清空。2,598 条反例路径包含同一失败的后续状态、模型之间重复的路径和调整断言顺序后的结果。检查只覆盖各模型调用的实现、输入范围和调度顺序，未覆盖整个 TypeScript 项目。
 
-- 「位置」里的行号对应基线 `af2ea95b`（origin/main，2026-12-24）。之后代码动过，行号可能对不上，按文件和函数名找。
-- 「证据」有三种。**穷举**：真实代码在检查器里跑遍了有界的状态空间，结论只覆盖写下的不变量和写下的范围。**重放**：真实代码在普通 Node 里按步骤驱动到了坏结果，说明代码对这种交错没有防护，不说明生产里多常发生。**读代码**：只读了源码，没有运行。
-- 「严重度」是验证时估的。中：用户看得见的错误行为，或写明的上限被突破。低：要特定的条件才触发，或影响小。
-- 「建议修法」只是建议。动一条之前先自己再看一眼代码。
-
-一共 17 条违规、2 处文档与代码不一致：穷举确认 3 条（V1–V3），重放确认 12 条（V4–V15），部分成立 2 条（V16–V17）。另有 9 组模块验证后没有发现违规（第 7 节）。
+初查基线为 `af2ea95b`（2026-12-24）。本次更新了第 3 节的步骤和第 7 节的结果。浏览器重放和历史走查沿用初查编号及行号，定位时以函数名为准。修复后从总表和正文移除对应条目，在提交说明中保留编号。
 
 ## 1. 总表
 
-| 编号 | 问题                                                                     | 位置                                                              | 证据                 | 严重度       |
-| ---- | ------------------------------------------------------------------------ | ----------------------------------------------------------------- | -------------------- | ------------ |
-| V1   | 订阅的 `filter` 不是字符串：半成功、不报错，之后该 target 的事件全部丢失 | `apps/host/src/pipe/connection.ts`                                | 穷举、重放           | 中           |
-| V2   | 原生子智能体的步骤预算被突破，而且不声明                                 | `apps/host/src/sessions/native-children.ts`                       | 穷举、重放           | 低           |
-| V3   | 聊天时间线把内容长高当成用户上滑，脱离贴底                               | `apps/client/src/pages/chat/stick-to-bottom.ts`                   | 穷举（条件未确认）   | 中（待确认） |
-| V4   | 接管被拒后，页签卡在「agent 控制」，不能被驱逐                           | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 中           |
-| V5   | 并发开页签绕过数量上限                                                   | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 低           |
-| V6   | 节点返回重复的页签 id 时，节点上的页签被遗留                             | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 低           |
-| V7   | 引擎：共享的浏览器上下文被释放两次，兄弟页签的上下文被销毁               | `packages/browser-engine/src/engine.ts`                           | 重放                 | 中           |
-| V8   | 引擎：页签已经关闭，`navigate` 仍然报成功                                | `packages/browser-engine/src/tab.ts`                              | 重放                 | 低           |
-| V9   | 引擎：空闲回收用旧的名单，关掉了刚有人看的页签                           | `packages/browser-engine/src/engine.ts`                           | 重放                 | 中           |
-| V10  | runner：清理旧引擎期间新开的页签脱离了跟踪                               | `packages/browser-engine/src/node-runner.ts`                      | 重放                 | 中           |
-| V11  | 引擎：弹窗的弹窗既不被收养，也不被关闭                                   | `packages/browser-engine/src/engine.ts`                           | 重放                 | 低           |
-| V12  | 引擎：旧文档的 load 事件让新的导航提前报成功                             | `packages/browser-engine/src/tab.ts`                              | 重放（条件未证实）   | 低           |
-| V13  | 引擎：导航之后冒出一个属于旧页面的下拉框                                 | `packages/browser-engine/src/tab.ts`                              | 重放                 | 低           |
-| V14  | SSH 主机改名，页签被当成「节点断开」关掉                                 | `apps/host/src/ssh/browsers.ts`                                   | 重放（时机是读代码） | 低           |
-| V15  | 桌面客户端的名字可以顶掉 SSH 别名                                        | `apps/host/src/tasks/browser-registry.ts`                         | 重放                 | 中           |
-| V16  | state 帧的修订键不含 title、loading、consoleErrorCount                   | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 低           |
-| V17  | `TaskBrowsers.sweepIdleTabs()` 在生产里没有调用者                        | `apps/host/src/tasks/browser.ts`                                  | 读代码               | 低（死代码） |
-| D1   | `AgentOccupancy.tla` 对应的 `busyElsewhere` 已经不拦任何东西             | `docs/state-machines.md`、`apps/host/src/conversations/engine.ts` | 读代码               | 文档         |
-| D2   | 事件 `at` 的「严格递增」在同一毫秒里不成立                               | `apps/host/src/pipe/wire-service.ts`                              | 读代码               | 文档         |
+严重度按潜在影响估计。标有「待确认」的条目只在模拟回调顺序下复现。D1、D2 为文档走查记录，单独列出。
+
+| 编号 | 问题                                                       | 位置                                                              | 证据                 | 严重度       |
+| ---- | ---------------------------------------------------------- | ----------------------------------------------------------------- | -------------------- | ------------ |
+| V1   | 非字符串过滤器中断其他客户端的事件投递                     | `apps/host/src/pipe/connection.ts`                                | 穷举、重放           | 高           |
+| V2   | 原生子智能体的步骤超过序列化字节上限                       | `apps/host/src/sessions/native-child-steps.ts`                    | 穷举、重放           | 中           |
+| V3   | 首次滚动前内容长高，时间线误判为用户上滑                   | `apps/client/src/pages/chat/stick-to-bottom.ts`                   | 穷举、重放           | 中（待确认） |
+| V4   | 接管被拒后，页签卡在「agent 控制」，不能被驱逐             | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 中           |
+| V5   | 并发开页签绕过数量上限                                     | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 低           |
+| V6   | 节点返回重复的页签 id 时，节点上的页签被遗留               | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 低           |
+| V7   | 引擎：共享的浏览器上下文被释放两次，兄弟页签的上下文被销毁 | `packages/browser-engine/src/engine.ts`                           | 重放                 | 中           |
+| V8   | 引擎：页签已经关闭，`navigate` 仍然报成功                  | `packages/browser-engine/src/tab.ts`                              | 重放                 | 低           |
+| V9   | 引擎：空闲回收用旧的名单，关掉了刚有人看的页签             | `packages/browser-engine/src/engine.ts`                           | 重放                 | 中           |
+| V10  | runner：清理旧引擎期间新开的页签脱离了跟踪                 | `packages/browser-engine/src/node-runner.ts`                      | 重放                 | 中           |
+| V11  | 引擎：弹窗的弹窗既不被收养，也不被关闭                     | `packages/browser-engine/src/engine.ts`                           | 重放                 | 低           |
+| V12  | 引擎：旧文档的 load 事件让新的导航提前报成功               | `packages/browser-engine/src/tab.ts`                              | 重放（条件未证实）   | 低           |
+| V13  | 引擎：导航之后冒出一个属于旧页面的下拉框                   | `packages/browser-engine/src/tab.ts`                              | 重放                 | 低           |
+| V14  | SSH 主机改名，页签被当成「节点断开」关掉                   | `apps/host/src/ssh/browsers.ts`                                   | 重放（时机是读代码） | 低           |
+| V15  | 桌面客户端的名字可以顶掉 SSH 别名                          | `apps/host/src/tasks/browser-registry.ts`                         | 重放                 | 中           |
+| V16  | state 帧的修订键不含 title、loading、consoleErrorCount     | `apps/host/src/tasks/browser.ts`                                  | 重放                 | 低           |
+| V17  | `TaskBrowsers.sweepIdleTabs()` 在生产里没有调用者          | `apps/host/src/tasks/browser.ts`                                  | 读代码               | 低（死代码） |
+| V18  | 加载折叠偏好时打开新卡片，旧卡片的选择丢失                 | `apps/client/src/pages/chat/card-folds.ts`                        | 穷举、重放           | 中           |
+| V19  | 记住新浏览器配置名时覆盖已保存的名称                       | `apps/client/src/pages/chat/browser-profiles.ts`                  | 穷举、重放           | 中           |
+| V20  | 视口扩大后上滑 40 点，时间线仍然贴底                       | `apps/client/src/pages/chat/stick-to-bottom.ts`                   | 穷举、重放           | 中（待确认） |
+| D1   | `AgentOccupancy.tla` 描述的跨聊天阻塞已移除                | `docs/state-machines.md`、`apps/host/src/conversations/engine.ts` | 历史走查             | 文档         |
+| D2   | 事件 `at` 的「严格递增」在同一毫秒里不成立                 | `packages/host-core/src/pipe/wire-service.ts`                     | 读代码               | 文档         |
 
 ## 2. 建议先做的
 
-按影响排，是验证时的判断。
+1. **V1、V7。** 一个错误订阅可能影响其他客户端。浏览器初始化和目标销毁分别释放同一份引用，可能连带关闭同一上下文的其他页签。
+2. **V2、V18、V19。** 先用序列化后的字节数和重新加载后的存储内容做回归断言，再修正写入逻辑。
+3. **V4、V9、V10、V15。** 分别检查接管失败后的状态、回收中的活动页签、引擎切换时的新页签和重名节点的选择。
+4. **V3、V20。** 先在真机记录尺寸变化、布局、滚动回调和跳转生效的先后，再决定如何判定用户上滑。
 
-1. **V7。** 第 3、4 步的先后是固定的，不依赖时序；一个弹窗自己关掉，就可能带走同一个上下文里的所有页签。
-2. **V4。** 接管超时一次，页签就不能再被驱逐；同一个 scope 到了上限，就开不了新页签。
-3. **V9、V10。** 用户正在看的页签被回收；活着的页签从账上消失，守护进程可能因此在一个页签还开着时通过 `ifIdle` 停止。
-4. **V15。** SSH 节点离线时，同名的选择符把页签静默地开到另一台机器上。
-5. **V1、V2。** 修法小，各补一个用例。
-6. **V3。** 先在真机确认列表的事件顺序，再决定改不改。
+## 3. 模型检查发现的六个问题
 
-## 3. 穷举确认的
+下表的状态数来自搜索到队列清空的结果。失败模型用 `-continue` 继续搜索。每条规则下面都给出一条触发路径和可用于回归测试的对照。
 
-### V1 订阅的 `filter` 不是字符串：半成功、不报错，之后该 target 的事件全部丢失
+| 编号 | 失败的不变量                                   | 模型                                                                                                                                                                     |    不同状态数 |
+| ---- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------: |
+| V1   | `oddFrameIsAnErrorFrame`、`handleNeverRejects` | [v1-pipe-filter-reply](../tools/tla-ts/models/v1-pipe-filter-reply.tla.ts)                                                                                               |            78 |
+| V1   | `eventsKeepFlowing`                            | [v1-pipe-filter-events](../tools/tla-ts/models/v1-pipe-filter-events.tla.ts)                                                                                             |           128 |
+| V1   | `validSubscriberGetsEvent`                     | `two-subscribers`（补充）                                                                                                                                                |            63 |
+| V2   | `payloadWithinBudget`                          | [v2-native-children-budget](../tools/tla-ts/models/v2-native-children-budget.tla.ts)                                                                                     |           899 |
+| V3   | `noUserDetachDuringGrowth`                     | `first-scroll-order`（补充）                                                                                                                                             |            34 |
+| V18  | `unrelatedCardChoiceSurvives`                  | `card`（补充）                                                                                                                                                           |             8 |
+| V19  | `existingProfileSurvives`                      | `profile-storage`（补充）                                                                                                                                                |            13 |
+| V20  | `bigUpwardMoveDetaches`                        | [stick-to-bottom-geometry](../tools/tla-ts/models/stick-to-bottom-geometry.tla.ts)、[stick-to-bottom-callbacks](../tools/tla-ts/models/stick-to-bottom-callbacks.tla.ts) | 11,948、7,324 |
 
-- 位置：[`apps/host/src/pipe/connection.ts`](../apps/host/src/pipe/connection.ts) 的 `:108-111`（`applyOne` 的 subscribe 分支，不校验，也不在 try/catch 里）；[`apps/host/src/pipe/ring.ts`](../apps/host/src/pipe/ring.ts) 的 `:42`（`tail`）和 `:61`（`matchesFilter`）；[`apps/host/src/pipe/wire-service.ts`](../apps/host/src/pipe/wire-service.ts) 的 `:235`（`event`）、`:241`（`eventTo`）、`:259-280`（`subscribe`）；[`apps/host/src/pipe/state-sender.ts`](../apps/host/src/pipe/state-sender.ts) 的 `:156-159`（把 filter 原样存下来）。
-- 违反的规则：`connection.ts:14`「A bad frame is an error frame, not a disconnect」。另外，一个订阅不该让别的订阅者断流。
-- 触发步骤（穷举，真实的连接处理接真实的 `createWire`）：
-  1. 客户端连上，收到 `hello`。
-  2. 客户端发 `{"op":"subscribe","target":"t","filter":[]}`。快照已经发出；接着 `tail(filter)` 里抛 `TypeError`，`handle()` 以 `TypeError` 结束。没有任何 error 帧，而订阅已经登记上了。
-  3. 宿主对该 target 发任何事件，`matchesFilter` 抛 `TypeError`，分发循环中断。
-  4. 该 target 的所有订阅者（filter 正常的也一样）收不到 `wire.event` 发的事件，直到这个 socket 断开或者退订。
-- 证据：穷举，17 个状态里找到；另一次 3 个状态的搜索确认坏帧没有换来 error 帧。重放（`filter` 为 `null`、`[]`、`5`、`{}`、`true`）：`null` 时 `handle()` 正常结束；其余四种以 `TypeError` 拒绝，但快照已经发出；之后 `wire.event` 抛错，同一个 target 上 filter 正常的第二个订阅者收不到事件。`eventTo` 不受影响。
-- 受影响的调用方：`tasks/browser.ts` 里 11 处 `wire.event`，`tasks/terminal.ts:301`、`:309`，`tasks/browser-nodes.ts:753`，`tasks/index.ts:2274`。
-- 条件：官方客户端从不发 `filter`（`packages/client-contracts/src/wire.ts:461`、`:510`），所以只有非官方客户端、脚本或开发面板会触发。
-- 建议修法：`applyOne` 的 subscribe 分支先校验 `filter`（只接受字符串或 `undefined`），不是就回 error 帧，并且不登记；`matchesFilter` 和 `tail` 把坏 filter 当作没有 filter，不抛错。
-- 修好后怎么验证：[`apps/host/test/pipe.test.ts`](../apps/host/test/pipe.test.ts) 的 `:167` 已经有「不是帧的帧 → error 帧」的用例，照它加一例 subscribe 带 `filter: []`；再断言之后 `wire.event` 不抛错，另一个订阅者照常收到事件。
+### V1 非字符串过滤器中断其他客户端的事件投递
 
-### V2 原生子智能体的步骤预算被突破，而且不声明
+1. 两个客户端收到 `hello`。让 socket 2 正常订阅目标 `t`。
+2. socket 1 发 `{"op":"subscribe","target":"t","filter":[]}`。[连接处理](../apps/host/src/pipe/connection.ts#L108)直接转交过滤器，[订阅逻辑](../packages/host-core/src/pipe/wire-service.ts#L259)先登记并发出快照，再回放事件。
+3. [事件环的 `tail`](../packages/host-core/src/pipe/ring.ts#L42) 调用 `trim()` 时抛出 `TypeError`。客户端没有收到错误帧，`handle()` 返回的 Promise 也被拒绝。只需 socket 1 就能触发这两条违规。
+4. 主机发出 `tool:start`。订阅仍然生效，[广播循环](../packages/host-core/src/pipe/wire-service.ts#L234)在匹配 socket 1 的过滤器时再次抛错，socket 2 漏收事件。
 
-- 位置：[`apps/host/src/sessions/native-children.ts`](../apps/host/src/sessions/native-children.ts) 的 `:1293-1337`（`#appendTextStep` 把文本合并进最后一条文本步骤的分支）；规则在同文件的 `:29-30`。
-- 违反的规则：`MAX_CHILD_TOTAL_BYTES` 的注释「Maximum serialized UTF-8 byte budget for a single native child's steps payload」。
-- 原因：准入按原始 UTF-8 字节算（`:1319-1325` 的 `Buffer.byteLength(slice, "utf8")`），记账按 JSON 序列化之后的字节算（`:1332-1333` 的 `utf8Bytes(last)`）。JSON 里一个 `"` 或 `\` 占 2 字节，一个控制字符占 6 字节。新建步骤的路径有 `#tryPushStep`（`:1242-1256`）复查，合并的路径没有。
-- 触发步骤（穷举，限额调小到预算 150 字节、每条文本步骤 24 个字符）：
-  1. 子智能体启动（`task_started`）。
-  2. 同一条消息里来了 10 个控制字符：新建一条文本步骤，载荷 112 字节。
-  3. 同一条消息里又来 10 个控制字符：合并。剩余 40 字节，不小于原始的 10 字节，放行；记账却加了 60。载荷 172，超过预算 150。
-  4. 子智能体没有标 `truncated`，也没有 `size_limit`。
-- 证据：穷举，44 个状态里找到。用文件自己的限额重放（仓库里的原文件）：8 段文本之后载荷 160,224 字节，预算 131,072，超出 29,152 字节（22%），仍然没有标 `truncated`。
-- 条件：同一条消息里流式追加、JSON 转义多的文本，比如代码（引号和反斜杠多），或者带控制字符的终端输出。超出量最多约一步的转义差（控制字符约 40KB）。丢的不是数据，是写明的上限。
-- 建议修法：合并路径的准入也按 JSON 字节算；或者记账之后复查预算，超了就裁掉多出来的部分，并记 `size_limit`。
-- 修好后怎么验证：[`apps/host/test/native-children.test.ts`](../apps/host/test/native-children.test.ts) 里按上面的步骤喂文本，断言 `Buffer.byteLength(JSON.stringify(rec.steps))` 不超过 `maxTotalBytes`。
+[订阅者按 socket ID 升序排列](../packages/host-core/src/pipe/state-sender.ts#L231)。交换两个 ID，正常订阅者就能在异常发生前收到事件。直接发给正常订阅者的 `eventTo` 也成功。`5`、`{}` 和 `true` 与数组的表现相同。`null` 在订阅时成功，广播时仍抛错。[官方客户端](../packages/client-contracts/src/wire.ts#L475)订阅时省略 `filter`。
 
-### V3 聊天时间线把内容长高当成用户上滑，脱离贴底
+回归检查可沿用[管道测试](../apps/host/test/pipe.test.ts#L167)，要求在登记前拒绝错误类型、发出错误帧，后续两种 ID 顺序都能正常投递。两个回复断言在同一状态失败，本次交换断言声明顺序复核了第二条，78 个状态只计一次。
 
-- 位置：[`apps/client/src/pages/chat/stick-to-bottom.ts`](../apps/client/src/pages/chat/stick-to-bottom.ts) 的 `:159-169`（`onScroll` 里「first scroll event」那个分支）；规则在同文件的 `:10-11`。
-- 违反的规则：文件头「Streaming height growth (`contentHeight` grows while `scrollTop` stays flat) never detaches」。
-- 触发步骤（穷举）：
-  1. 时间线刚启动，或者刚被 `reset()` 过（[`conversation-timeline.tsx`](../apps/client/src/pages/chat/conversation-timeline.tsx) 的 `:434`、`:470`）：贴着底，还没收到过 scroll 事件。
-  2. 内容长高 30px，滚动位置没动。
-  3. 列表送来第一个 scroll 事件（scrollTop 100、contentHeight 230、viewportHeight 100）。代码没有基线可比，把离底的距离 30 当成上滑量累加；它不小于 24，立即脱离：返回 `detachedByUser: true`，`onStickingChange(false)`。
-- 证据：穷举，7 个状态里找到。有了基线之后，同样的增长不会脱离（另一次穷举确认，见第 7 节）。
-- 条件：取决于列表是不是总在内容增长之前送来第一个 scroll 事件。这一点**没有在真机验证**；穷举只说明代码对「先长高、后送事件」这种顺序没有防护。列表用的是 `initialScrollAtEnd`（`conversation-timeline.tsx:664`）。如果条件成立，打开一个正在流式输出的会话时，时间线会停在「新消息」按钮上，不跟着走。
-- 建议修法：第一个 scroll 事件只建立基线，不把距离当成上滑量。先在真机确认，再决定改不改。
-- 修好后怎么验证：[`apps/client/test/stick-to-bottom.test.ts`](../apps/client/test/stick-to-bottom.test.ts) 加一例：`onScroll` 之前内容先长高 24px 以上，第一个 `onScroll` 的 `detachedByUser` 是 `false`。
+### V2 原生子智能体的步骤超过序列化字节上限
+
+1. 启动一个子智能体，设 `maxTotalBytes = 150`、`maxStepTextChars = 24`。
+2. 给消息 `m` 追加 10 个 `U+0001` 字符。序列化后的步骤数组占 112 字节。
+3. 再给 `m` 追加相同的 10 个字符。合并后占 172 字节，超过上限 22 字节，`truncated` 仍为假，也没有 `size_limit`。
+
+[NativeChildSteps.appendText](../apps/host/src/sessions/native-child-steps.ts#L143) 合并时按原始 UTF-8 字节判断能否追加，写入后才按 JSON 字节记账。这批字符原始长度为 10 字节，转义后占 60 字节。新建步骤时的 `#tryPushStep` 会复查序列化大小，合并时没有这一步。
+
+用[重放脚本](../tools/tla-ts/replay/v2-native-children-budget.mts)的 8 段输入和默认上限重放，步骤数组达到 **160,224 字节，超过 131,072 字节上限 29,152 字节**。可在[详情测试](../apps/host/test/native-children-detail.test.ts#L884)中直接断言 `Buffer.byteLength(JSON.stringify(record.steps), "utf8") <= maxTotalBytes`，并检查因总预算丢弃文本时是否声明截断。
+
+### V3 首次滚动前内容长高，时间线误判为用户上滑
+
+1. 列表初始贴底，内容高 200，视口高 100，偏移量 100。尚未收到滚动回调。
+2. 内容长高 24。先收到 [`onContentSizeChange`](../apps/client/src/pages/chat/conversation-timeline.tsx#L958)，页面请求 `scrollToEnd`。
+3. 在跳转生效前收到首次 `onScroll`，内容高 224，偏移量仍为 100。[首次滚动分支](../apps/client/src/pages/chat/stick-to-bottom.ts#L200)把离底距离 24 当作上滑量，返回 `detachedByUser: true`。
+
+[仓库原模型](../tools/tla-ts/models/v3-stick-to-bottom-first-event.tla.ts)先送滚动再送尺寸变化，本次通过。补充模型和 Node 重放都显示，先送尺寸变化时，增长 24、30、100 均能触发，增长 10 或先完成跳转则不会。真机需确认列表是否会送出这组回调，以及后续跳转是否恢复贴底。
+
+### V18 加载折叠偏好时打开新卡片，旧卡片的选择丢失
+
+1. 存储中已有 `{"A":1}`。渲染卡片 B，[`cardOpen`](../apps/client/src/pages/chat/card-folds.ts#L68) 发起首次读取。
+2. 读取尚未返回，用户打开 B。[`setCardOpen`](../apps/client/src/pages/chat/card-folds.ts#L75) 提交的写入只包含 `{"B":1}`。
+3. 读取返回，内存合并为 `{"A":1,"B":1}`。之前提交的写入完成，存储只剩 `{"B":1}`。重新加载后 A 恢复默认折叠。
+
+对照组先完成读取再打开 B，两项都保留。回归检查要在重新加载后核对两个卡片的选择，当前界面仍可能显示两张都已打开。
+
+### V19 记住新浏览器配置名时覆盖已保存的名称
+
+1. 存储中的配置名列表是 `["Work"]`。打开列表，[`hydrateBrowserProfiles`](../apps/client/src/pages/chat/browser-profiles.ts#L48) 发起读取。
+2. 读取尚未返回，[`rememberBrowserProfile("Personal")`](../apps/client/src/pages/chat/browser-profiles.ts#L71) 提交只包含 `Personal` 的列表。
+3. 读取返回，内存里能看到两个名称。写入完成后，存储只剩 `["Personal"]`。
+
+[打开具名页签](../apps/client/src/pages/chat/center-browser-tab.tsx#L150)也可能在首次读取开始前就记住新名称，这一顺序同样能覆盖旧列表。先读完再添加则两项都保留。模型只检查名称列表，未发现浏览器配置数据本身被删除的证据。
+
+V18、V19 都用一个已有条目、一次延迟读取和一次成功写入，远低于各自的容量上限。Node 重放使用真实的客户端逻辑，信号和设备存储由内存替身提供。验证修复时要同时检查新选择即时生效、旧条目仍在和重载后的结果。
+
+### V20 视口扩大后上滑 40 点，时间线仍然贴底
+
+1. 内容高 200，视口高 100，偏移量从 100 降到 60。第一次滚动建立基线。
+2. [`onLayout`](../apps/client/src/pages/chat/stick-to-bottom.ts#L325) 把视口高度更新为 140，偏移量仍为 60，此时离底距离为 0。
+3. 中间没有滚动回调。用户再上滑 40，偏移量降到 20，离底距离变为 40。超过 24 点阈值后，仍返回 `detachedByUser: false`，`sticking` 仍为真。
+
+[位移计算](../apps/client/src/pages/chat/stick-to-bottom.ts#L164)使用上次滚动时的视口高度。旧下沿为 `60 + 100 = 160`，新下沿为 `20 + 140 = 160`，计算出的有效上滑量为 0。[模型](../tools/tla-ts/models/stick-to-bottom-geometry.tla.ts#L115)按布局更新后的视口判断这次上滑。
+
+两个仓库模型都给出了 `scrolls(0) → viewportChanges(1) → scrolls(0)`。Node 重放中，在第 2 步后补一次偏移量为 60 的滚动回调，或保持视口高度不变，下一次上滑都会脱离贴底。真机需确认布局变化后是否会缺少这次回调，并保留[视口扩大时避免误判滚动位置被动调整的测试](../apps/client/test/stick-to-bottom.test.ts#L324)。
 
 ## 4. 重放确认的
 
@@ -260,35 +287,34 @@
 
 `packages/client-wire-proto/src/index.ts:165-168` 说 `at` 在同一个 target 内严格递增。`wire-service.ts:206-207` 在状态的注册被撤掉时删掉了 `lastAt`。同一毫秒里，撤掉之前和之后各发一个事件，两个 `at` 可以相等。客户端不读这个字段（读代码）。要么撤掉时保留 `lastAt`，要么把注释改成「不递减」。
 
-## 7. 验证后没有发现违规的范围
+## 7. 通过的 14 个仓库模型
 
-全部是真实代码在检查器里穷举到队列清空为止。通过只说明列出的不变量在列出的范围内成立。
+每行列出模型检查的行为和边界。第 3 节中的失败模型单独计数。
 
-| 模块                                                                  | 查了什么                                                                                 | 不变量 | 结果                                     |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------ | ---------------------------------------- |
-| `packages/browser-engine/src/ring-buffer.ts`                          | `RingBuffer` 的入队、按 filter 取尾部、计数                                              | 4      | 通过，43 个状态                          |
-| `apps/host/src/pipe/connection.ts`，接真实的 `createWire`             | 每条连接串行、按到达顺序开始、`hello` 先行、关闭后静默、至多一个回复、挂起的调用都有答复 | 8      | 通过，1200 个状态                        |
-| `apps/host/src/pipe/wire-service.ts`                                  | 5 个切面：限速、状态快照、socket 断开、状态被接管、`eventTo`                             | 12     | 通过，95、129、150、156、1135 个状态     |
-| `apps/host/src/conversations/execution.ts` 的 `Running`（steer 闸门） | 开轮前后的接受、停止、落定、送往哪个会话                                                 | 10     | 通过，947 个状态                         |
-| `packages/browser-engine/src/cdp.ts`、`cdp-session.ts`                | 命令队列、超时定时器、关闭之后的拒绝                                                     | 10     | 通过，6862 个状态                        |
-| `packages/browser-engine/src/screencast.ts`                           | 每个观看者一帧未确认、帧有序、超大帧不投递、没有观看者不编码                             | 9      | 通过，18,607 个状态                      |
-| `apps/host/src/plugins/manager.ts`                                    | 启用和停用、同一个插件的调用排队、激活失败回滚、停用之后不可见也不收事件、`stop`         | 10     | 通过，4688 个状态（至多 4 次调用）       |
-| `apps/host/src/sessions/native-children.ts`                           | 丢掉的文本有声明、`size_limit` 只在确实丢了文本时出现、步数上限                          | 3      | 通过，899 个状态                         |
-| `apps/client/src/pages/chat/stick-to-bottom.ts`                       | 有基线之后原地不脱离、上滑 24pt 立即脱离、视口缩小锁底、回调只在边界触发、回调不过期     | 5      | 通过，12,620 和 8,568 个状态（两次搜索） |
+| 模型                             | 检查范围                                                         | 不同状态数 |
+| -------------------------------- | ---------------------------------------------------------------- | ---------: |
+| `ring`                           | 2 个条目、3 字节的环形缓冲区，条目大小变化后的计数和淘汰         |         43 |
+| `pipe-connection`                | 同一连接最多 3 帧，调用顺序、回复和关闭                          |      1,200 |
+| `pipe-wire-pacing`               | 帧预算与定时器                                                   |         95 |
+| `pipe-wire-state`                | 状态快照与补丁                                                   |        129 |
+| `pipe-wire-drop`                 | 断开连接与取消订阅                                               |        150 |
+| `pipe-wire-taken`                | 撤下并重新注册目标状态                                           |        156 |
+| `pipe-wire-direct`               | 正常过滤器和定向事件投递                                         |      1,135 |
+| `steer-gate`                     | 一轮中至多两次 steer，运行时接受、停止和结束                     |        947 |
+| `cdp`                            | 至多 3 条命令，排队、超时、连接和会话释放                        |      6,862 |
+| `screencast`                     | 两名观看者，未确认帧、顺序、质量和离开后的投递                   |     18,607 |
+| `plugins`                        | 两个插件，至多 4 次调用，启停、激活失败回滚和资源释放            |      4,688 |
+| `bug-review-gate`                | 一个任务、两轮审查，工作区互斥、修复次数、工具范围、恢复和抢占   |        153 |
+| `native-children-rules`          | 一个子智能体、至多 4 段文本，检查截断声明和步数。字节上限另见 V2 |        899 |
+| `v3-stick-to-bottom-first-event` | 至多 6 步，内容长高时先送滚动回调。相反顺序见 V3                 |     11,948 |
 
-另外，`tools/tla/` 里 #314 的 16 台规格用 TLA-ts 自带的检查器重跑，全部通过，各台的不同状态数和[隐式状态机](state-machines.md)里记的一致。
+五个 `pipe-wire-*` 模型只模拟一个 socket 和一个目标，限制为至多 4 个计数操作，时钟最多前进到 400 毫秒。最终收到最新状态的检查假设时钟和定时器会得到调度。`screencast` 未覆盖输入停止后捕获清晰帧的 settle 回调，检查器在该回调中报错。
 
-其中四组做了变异检查：把被查的那一处保护删掉，对应的不变量立刻失败（管道连接、steer 闸门、CDP 连接、插件管理器各一次）。
-
-范围上的保留：
-
-- screencast 的 settle 那一步被排除了。检查器在那个回调里报它自己的 `TypeError`，同一路径在普通 Node 里正常，没有查清是工具的问题还是代码的问题。这一步**没有验证**。
-- 帧数、事件数、调用次数都限制在 3 到 6 次；数字参数只能是检查器给出的那些值。
-- 有三个模型加载的不是仓库里的原件，而是 `tools/tla-ts/run.mjs` 每次运行前从当前源码重建的副本：插件管理器（改了一行 import 路径）、原生子智能体（把 `Buffer.byteLength` 换成行为相同的本地函数，改了两条 import 路径）、stick-to-bottom（逐字节复制）。原因见第 9 节。
+[隐式状态机](state-machines.md)的 16 份手写 TLA+ 规格和[四次变异检查](../tools/tla-ts/README.md#变异检查)属于初查记录，未计入本次结果。
 
 ## 8. 没有验证的线索
 
-只读过代码，一条都没有运行过。不要当成结论；动之前先自己证实或者排除。行号同基线。
+只读过代码，一条都没有运行过。不要当成结论；动之前先自己证实或者排除。行号沿用初查基线 `af2ea95b`。原来列在这里的卡片折叠和浏览器配置名问题已复现，见 V18、V19。
 
 - [`apps/host/src/conversations/engine.ts`](../apps/host/src/conversations/engine.ts) 的 `:1119-1125`：对每个 target 的 `await this.trySteer(...)` 是顺序的。一个正在冷启动的 target 会拖住另一个 target 的 steer，直到它这一轮结束。steer 的先后取决于 `messageFor`（`:1429`）的解析顺序，不是发送顺序。
 - [`apps/host/src/tasks/runner.ts`](../apps/host/src/tasks/runner.ts) 的 `:568`、`:586-592`：`open` 列表在门控等待之前读出来，等待之后接着用。
@@ -299,21 +325,28 @@
 - [`apps/host/src/plugins/code-review/index.ts`](../apps/host/src/plugins/code-review/index.ts) 的 `:226-234`：同一份输入并发的两次 review 都会花掉一个 reviewer 会话，后写的覆盖先写的。插件停用时正在跑的 run 会继续，并写已经关闭的 store。
 - `apps/host/src/plugins/manager.ts` 的 `:295-297`：停用之后调用 `ctx.track`，disposer 永远不会跑。现有插件都只在 `activate` 里登记。
 - `apps/client/src/pages/chat/stick-to-bottom.ts` 的 `:140`：被抑制（`suppressed`）期间滚离底部，`sticking` 仍然是 `true`。
-- [`apps/client/src/pages/chat/browser-profiles.ts`](../apps/client/src/pages/chat/browser-profiles.ts) 的 `:71-84`：`rememberBrowserProfile` 在第一次读存储的应答回来之前被调用的话，会用新的列表覆盖已经保存的列表。
-- [`apps/client/src/pages/chat/card-folds.ts`](../apps/client/src/pages/chat/card-folds.ts) 的 `:75-92`：`setCardOpen` 在读存储的应答回来之前被调用的话，会把只有一项的表写进去。
 
 ## 9. 复现与工具限制
 
-复现：模型在 `tools/tla-ts/models/`，重放脚本在 `tools/tla-ts/replay/`，都用 `pnpm tla:ts` 跑，见 [`tools/tla-ts/README.md`](../tools/tla-ts/README.md)。名字以 `v<N>-` 开头的检查对应这里的 V<N>：修好之前失败，修好之后通过。模型文件本身的写法见 [TLA-ts 文档](https://tla-ts.com/docs/separate-models)。
+本次使用 Node 24.22.3 和 [`run.mjs`](../tools/tla-ts/run.mjs) 固定的 `tla` 0.0.24，按脚本校验了三个依赖包的大小和 SHA-512。模型和重放在临时工作树副本中离线跑，使用独立的数据目录。
 
-这一轮在验证机上遇到的限制，记下来省时间：
+**在 `26b2403e` 上，直接运行 `pnpm tla:ts models --all` 会在准备副本时停止。** `COPIES` 仍在 `native-children.ts` 中查找已移到 `native-child-steps.ts` 的 `utf8Bytes`。两个原生子智能体模型和 V2 重放还在调用已删除的 `allPersisted()`。这类启动失败不计作模型通过或违规。
 
-- 静态依赖里有任何 `node:` 内置模块的文件，检查器都加载不了。`apps/client/tsconfig.json` 继承了一个生成的 `.nsh/tsconfig.json`，检查器读不了，客户端的代码也就加载不了。绕法是副本，由 `tools/tla-ts/run.mjs` 生成在不进版本控制的 `.scratch/` 里。
-- `d408a94c`（#314 合入）之后改动的非测试 `.ts` 文件有 150 个，检查器能加载的只有 49 个。
-- `-workers` 必须是 1。两个 worker 会报检查器自己的错误。
-- `Intl` 相关的函数（`localeCompare`）和带延迟的 `setTimeout` 跑不了。0 延迟的可以；全局的 `setTimeout`、`Date.now` 可以在模型里替换。
-- Node 22 上会崩，要用仓库钉的 24.22.3。
-- 模型自己抛出的 `Error` 默认不算失败（要加 `-strictThrows`）。状态里有控制字符的时候打印不出 trace。这一轮的通过结论都不依赖这两点。
+本次在临时目录中做了以下适配，仓库中的模型、脚本和业务源码保持原样。
+
+- 原生子智能体沿用脚本的 UTF-8 长度替身，应用到拆分后的步骤模块。补全相对导入，用 Node 的 TypeScript 转换处理构造函数参数属性。通过 [`view()` 和 `persisted(id)`](../apps/host/src/sessions/native-children.ts#L448) 取得唯一子智能体的记录。检查器无法直接显示 `U+0001`，用模型动作参数核对输入，用 Node 原生 `Buffer.byteLength` 重放并实测字节数。
+- 插件管理器沿用[镜像](../tools/tla-ts/mirror/plugins-wire.ts)，对照 [`wire.ts`](../packages/host-core/src/wire.ts) 核对了两个类。聊天贴底模块逐字节复制，避开客户端生成的 tsconfig 依赖。
+- 四个补充模型只在本次验证中使用，未加入[模型目录](../tools/tla-ts/models/)。第 3 节给出输入、动作顺序、失败断言和对照，仓库的 `--all` 不包含这四项。
+
+在已安装依赖的临时副本中，可从仓库根目录直接检查不依赖生成副本的 V1 模型。令 `CLI` 指向固定版本的 `tla/dist/cli.js`。
+
+```sh
+node "$CLI" tools/tla-ts/models/v1-pipe-filter-reply.tla.ts -workers 1 -noTE -continue
+node "$CLI" tools/tla-ts/models/v1-pipe-filter-events.tla.ts -workers 1 -noTE -continue
+pnpm tla:ts replay v1-pipe-filter
+```
+
+五个 `pipe-wire-*` 模型还使用 `-lncheck final`。保留首次失败的轨迹后，用 `-continue` 跑到队列清空。退出码 12 表示有不变量失败。更多命令见[工具说明](../tools/tla-ts/README.md)。
 
 ## 10. 过滤掉的建模误报
 

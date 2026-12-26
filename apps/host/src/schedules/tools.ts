@@ -3,31 +3,32 @@
  * - `list_schedules`: read-only list in scope, or inspect one schedule (`id`) with full prompt,
  *   creator provenance, next 5 upcoming runs, and recent runs.
  * - `manage_schedule`: `action: "create" | "update" | "pause" | "resume" | "delete"` backed
- *   directly by `HostSchedules` (100% reusing local/SSH scheduling, SQLite store, Inbox, and UI).
+ *   by the same schedule operations as the client.
  */
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import {
-  minCronIntervalMinutes,
   previewNextCronRuns,
   SCHEDULE_ISOLATIONS,
   SCHEDULE_STATUSES,
-  validateCronExpression,
   validateScheduleTimezone,
-  type ScheduleIsolation,
-  type ScheduleStatus,
   type ScheduleUpdateInput,
   type ScheduleView,
 } from "@yuki/client-contracts";
-import type { Agents } from "../agents";
-import type { ConversationRecord } from "../conversations/store";
-import { effectiveDirectoriesOf, type ProjectRecord } from "../projects";
-import { resolveCodeProject } from "../tasks/discovery";
-import type { HostSchedules } from "./index";
+import type { HostScheduleCreateInput } from "./context";
+import { parseIsolation } from "./definition";
+import {
+  resolveDirectory,
+  ScheduleAccess,
+  type ScheduleToolsDeps,
+  type ScheduleToolContext,
+} from "./agent-access";
 
-export const AGENT_MIN_SCHEDULE_INTERVAL_MINUTES = 5;
-export const AGENT_MAX_ACTIVE_SCHEDULES_PER_PROJECT = 10;
-export const AGENT_MAX_ACTIVE_SCHEDULES_TOTAL = 30;
-export const AGENT_MAX_NON_COMPLETED_SCHEDULES_TOTAL = 50;
+export type { ScheduleToolsDeps, ScheduleToolContext } from "./agent-access";
+export type { ScheduleGuardrailLimits } from "./agent-policy";
+
+type ToolInput = Readonly<Record<string, unknown>>;
+
+export { AGENT_MIN_SCHEDULE_INTERVAL_MINUTES } from "./agent-policy";
 export const AGENT_MAX_SCHEDULE_NAME_CHARS = 120;
 export const AGENT_MAX_SCHEDULE_PROMPT_CHARS = 32_768;
 export const AGENT_MAX_SCHEDULE_MAX_RUNS = 10_000;
@@ -46,48 +47,6 @@ export const SCHEDULE_TOOLS_INSTRUCTIONS =
   "the user's Inbox. Only create, update, pause, resume, or delete schedules when asked; minimum " +
   "cadence is 5 minutes. Always report the name, id, project, cron, timezone, and next run time.";
 
-export interface ScheduleGuardrailLimits {
-  readonly minIntervalMinutes?: number | undefined;
-  readonly maxActivePerProject?: number | undefined;
-  readonly maxActiveTotal?: number | undefined;
-  readonly maxNonCompletedTotal?: number | undefined;
-}
-
-export interface ScheduleToolsDeps {
-  readonly schedules: Pick<
-    HostSchedules,
-    | "listViews"
-    | "getView"
-    | "createSchedule"
-    | "updateSchedule"
-    | "pauseSchedule"
-    | "resumeSchedule"
-    | "deleteSchedule"
-    | "listRuns"
-  >;
-  readonly projects: {
-    get(id: string): ProjectRecord | undefined;
-    list(): ProjectRecord[];
-  };
-  readonly agents: Pick<Agents, "get" | "list">;
-  readonly runtimeOnly?: ((id: string) => boolean) | undefined;
-  readonly primaryId: string;
-  readonly machineName: (machineId: string | null | undefined) => string;
-  readonly machineOnline?: ((machineId: string) => boolean) | undefined;
-  readonly now?: (() => number) | undefined;
-  readonly limits?: ScheduleGuardrailLimits | undefined;
-}
-
-export interface ScheduleToolContext {
-  readonly agentId: string;
-  readonly place: () => {
-    conversation: ConversationRecord | undefined;
-    project: ProjectRecord | undefined;
-  };
-  readonly isGeneralChat: () => boolean;
-  readonly ledProjects: () => ProjectRecord[] | undefined;
-}
-
 const failure = (error: unknown): HostToolResult => ({
   content: [
     {
@@ -98,7 +57,7 @@ const failure = (error: unknown): HostToolResult => ({
   isError: true,
 });
 
-const str = (input: Readonly<Record<string, unknown>>, key: string) => {
+const str = (input: ToolInput, key: string): string | undefined => {
   const v = input[key];
   if (v !== undefined && typeof v !== "string") {
     throw new Error(`${key} must be a string`);
@@ -106,15 +65,24 @@ const str = (input: Readonly<Record<string, unknown>>, key: string) => {
   return v;
 };
 
-const optNullStr = (input: Readonly<Record<string, unknown>>, key: string) => {
+/** Omitting the field preserves its binding. Null or blank explicitly clears it. */
+const binding = (input: ToolInput, key: string): string | null | undefined => {
   const v = input[key];
-  if (v !== undefined && v !== null && typeof v !== "string") {
-    throw new Error(`${key} must be a string or null`);
+  if (v === undefined || v === null) {
+    return v;
   }
-  return v;
+  if (typeof v !== "string") {
+    throw new TypeError(`${key} must be a string or null`);
+  }
+  const text = v.trim();
+  return text === "" ? null : text;
 };
 
-const optBool = (input: Readonly<Record<string, unknown>>, key: string) => {
+function hasText(value: string | null | undefined): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+const optBool = (input: ToolInput, key: string): boolean | undefined => {
   const v = input[key];
   if (v !== undefined && typeof v !== "boolean") {
     throw new Error(`${key} must be a boolean`);
@@ -124,7 +92,9 @@ const optBool = (input: Readonly<Record<string, unknown>>, key: string) => {
 
 function boundedText(raw: string, label: string, maxChars: number): string {
   const s = raw.trim();
-  if (s === "") throw new Error(`${label} is required`);
+  if (s === "") {
+    throw new Error(`${label} is required`);
+  }
   if (s.length > maxChars) {
     throw new Error(`${label} must be at most ${maxChars} characters`);
   }
@@ -135,7 +105,9 @@ function parseMaxRuns(
   input: Readonly<Record<string, unknown>>,
 ): number | null | undefined {
   const v = input.max_runs;
-  if (v === undefined || v === null) return v;
+  if (v === undefined || v === null) {
+    return v;
+  }
   if (
     typeof v !== "number" ||
     !Number.isInteger(v) ||
@@ -151,8 +123,10 @@ function parseMaxRuns(
 
 function hostTimezone(): string {
   try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz && validateScheduleTimezone(tz) === null) return tz;
+    const tz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && validateScheduleTimezone(tz) === null) {
+      return tz;
+    }
   } catch {
     // Fall back to UTC.
   }
@@ -160,7 +134,7 @@ function hostTimezone(): string {
 }
 
 function clip(text: string, max: number): string {
-  const one = text.replace(/\s+/g, " ").trim();
+  const one = text.replaceAll(/\s+/gu, " ").trim();
   return one.length <= max ? one : `${one.slice(0, max - 1)}…`;
 }
 
@@ -169,223 +143,28 @@ export function sessionScheduleTools(
   ctx: ScheduleToolContext,
 ): HostTool[] {
   const now = deps.now ?? Date.now;
-  const minInterval =
-    deps.limits?.minIntervalMinutes ?? AGENT_MIN_SCHEDULE_INTERVAL_MINUTES;
-  const maxActivePerProject =
-    deps.limits?.maxActivePerProject ?? AGENT_MAX_ACTIVE_SCHEDULES_PER_PROJECT;
-  const maxActiveTotal =
-    deps.limits?.maxActiveTotal ?? AGENT_MAX_ACTIVE_SCHEDULES_TOTAL;
-  const maxNonCompletedTotal =
-    deps.limits?.maxNonCompletedTotal ??
-    AGENT_MAX_NON_COMPLETED_SCHEDULES_TOTAL;
+  const access = new ScheduleAccess(deps, ctx);
 
-  const projectName = (id: string) => deps.projects.get(id)?.name ?? id;
+  const projectName = (id: string): string => deps.projects.get(id)?.name ?? id;
 
-  const executorLabel = (s: ScheduleView) => {
-    const agent = s.agentId ? deps.agents.get(s.agentId) : undefined;
-    if (!agent) return s.runtimeId ?? "default";
-    return deps.runtimeOnly?.(agent.id)
+  const executorLabel = (s: ScheduleView): string => {
+    const agent = hasText(s.agentId) ? deps.agents.get(s.agentId) : undefined;
+    if (!agent) {
+      return s.runtimeId ?? "default";
+    }
+    return deps.runtimeOnly?.(agent.id) === true
       ? `runtime ${s.runtimeId ?? agent.runtime}`
       : `${agent.name} (${agent.runtime})`;
   };
 
-  const creatorLabel = (s: ScheduleView) => {
-    if (s.createdByKind !== "agent") return "user";
-    const name = s.createdByAgentId
+  const creatorLabel = (s: ScheduleView): string => {
+    if (s.createdByKind !== "agent") {
+      return "user";
+    }
+    const name = hasText(s.createdByAgentId)
       ? deps.agents.get(s.createdByAgentId)?.name
       : undefined;
-    return name ? `agent:${name}` : "agent";
-  };
-
-  const getScope = () => {
-    const at = ctx.place();
-    const led = ctx.ledProjects();
-    if (!ctx.isGeneralChat()) {
-      const bound = at.project;
-      if (!bound || bound.kind === "agent_home") {
-        throw new Error(
-          "this chat is not bound to an active code project; pass a project from list_projects",
-        );
-      }
-      if (bound.archived) {
-        throw new Error(`project "${bound.name}" is archived`);
-      }
-      return { bound, led, conversation: at.conversation };
-    }
-    return { bound: undefined, led, conversation: at.conversation };
-  };
-
-  const inScope = (s: ScheduleView, scope: ReturnType<typeof getScope>) => {
-    const p = deps.projects.get(s.projectId);
-    if (!p || p.kind === "agent_home" || p.archived) return false;
-    if (scope.bound) return s.projectId === scope.bound.id;
-    return !scope.led || scope.led.some((one) => one.id === s.projectId);
-  };
-
-  const requireSchedule = (id: string): ScheduleView => {
-    const scope = getScope();
-    const trimmed = id.trim();
-    if (!trimmed) throw new Error("id is required");
-    const s = deps.schedules.getView(trimmed);
-    const p = s ? deps.projects.get(s.projectId) : undefined;
-    if (!s || !p || p.kind === "agent_home") {
-      throw new Error(`Schedule '${trimmed}' not found`);
-    }
-    if (p.archived) {
-      throw new Error(`Project "${p.name}" is archived`);
-    }
-    if (scope.bound && s.projectId !== scope.bound.id) {
-      throw new Error(
-        `In this project chat you can only manage schedules for "${scope.bound.name}", not "${p.name}".`,
-      );
-    }
-    if (scope.led && !scope.led.some((one) => one.id === s.projectId)) {
-      throw new Error(
-        "Outside the active code projects you manage in this turn",
-      );
-    }
-    return s;
-  };
-
-  const resolveProject = (
-    asked: string | undefined,
-    scope: ReturnType<typeof getScope>,
-  ): ProjectRecord => {
-    const wanted = asked?.trim() ?? "";
-    if (scope.bound) {
-      if (!wanted) return scope.bound;
-      const resolved = resolveCodeProject(
-        deps.projects,
-        wanted,
-        deps.machineName,
-      );
-      if (resolved.id !== scope.bound.id) {
-        throw new Error(
-          `In this project chat you can only manage schedules for "${scope.bound.name}", not "${resolved.name}".`,
-        );
-      }
-      return scope.bound;
-    }
-    if (!wanted) {
-      throw new Error(
-        "this chat is not bound to a project; call list_projects and pass `project`.",
-      );
-    }
-    const resolved = resolveCodeProject(
-      deps.projects,
-      wanted,
-      deps.machineName,
-    );
-    if (scope.led && !scope.led.some((one) => one.id === resolved.id)) {
-      throw new Error(
-        "Outside the active code projects you manage in this turn",
-      );
-    }
-    return resolved;
-  };
-
-  const resolveDirectory = (
-    project: ProjectRecord,
-    asked: string | undefined,
-  ) => {
-    const dirs = effectiveDirectoriesOf(project);
-    const wanted = asked?.trim() ?? "";
-    const dir = wanted
-      ? dirs.find((d) => d.id === wanted || d.path === wanted)
-      : project.mode === "git"
-        ? dirs[0]
-        : (project.primary ?? dirs[0]);
-    if (!dir) {
-      throw new Error(
-        wanted
-          ? `Directory "${wanted}" not in "${project.name}". Available: ${dirs.map((d) => d.path).join(", ")}`
-          : `Project "${project.name}" has no bound working directory`,
-      );
-    }
-    return dir;
-  };
-
-  const resolveAgent = (asked: string, targetMachineId: string): string => {
-    const wanted = asked.trim();
-    const regular = deps.agents.list().filter((a) => a.systemRole === null);
-    let found = regular.find((a) => a.id === wanted);
-    if (!found) {
-      const lower = wanted.toLowerCase();
-      const hits = regular.filter(
-        (a) => !deps.runtimeOnly?.(a.id) && a.name.toLowerCase() === lower,
-      );
-      if (hits.length > 1) {
-        throw new Error(
-          `Agent "${wanted}" is ambiguous; pass its id: ${hits.map((a) => a.id).join(", ")}`,
-        );
-      }
-      found = hits[0];
-    }
-    if (!found) {
-      throw new Error(
-        `No regular agent matches "${wanted}"; call list_agents.`,
-      );
-    }
-    const m = found.machineId ?? deps.primaryId;
-    if (m !== targetMachineId) {
-      throw new Error(
-        `Agent "${found.name}" runs on ${deps.machineName(m)}, not ${deps.machineName(targetMachineId)}.`,
-      );
-    }
-    return found.id;
-  };
-
-  const enforceCadence = (cron: string, timezone: string) => {
-    const expr = cron.trim();
-    const cronErr = validateCronExpression(expr);
-    if (cronErr) throw new Error(cronErr);
-    const tzErr = validateScheduleTimezone(timezone);
-    if (tzErr) throw new Error(tzErr);
-    const gap = minCronIntervalMinutes(expr);
-    if (gap === null) throw new Error(`Cron '${expr}' never matches any date`);
-    if (gap < minInterval) {
-      throw new Error(
-        `Cron '${expr}' fires every ${gap} min, below the ${minInterval}-minute minimum for agent-managed schedules.`,
-      );
-    }
-    if (previewNextCronRuns(expr, timezone, now(), 1).length === 0) {
-      throw new Error(`Cron '${expr}' has no upcoming runs in '${timezone}'`);
-    }
-  };
-
-  const enforceQuotas = (opts: {
-    projectId: string;
-    becomingActive: boolean;
-    creatingNew: boolean;
-    excludeId?: string;
-  }) => {
-    const others = deps.schedules
-      .listViews()
-      .filter((s) => s.id !== opts.excludeId);
-    if (
-      opts.creatingNew &&
-      others.filter((s) => s.status !== "completed").length >=
-        maxNonCompletedTotal
-    ) {
-      throw new Error(
-        `Schedule limit reached: max ${maxNonCompletedTotal} non-completed schedules on host.`,
-      );
-    }
-    if (!opts.becomingActive) return;
-    if (others.filter((s) => s.status === "active").length >= maxActiveTotal) {
-      throw new Error(
-        `Active schedule limit reached: max ${maxActiveTotal} active on host.`,
-      );
-    }
-    if (
-      others.filter(
-        (s) => s.status === "active" && s.projectId === opts.projectId,
-      ).length >= maxActivePerProject
-    ) {
-      throw new Error(
-        `Active schedule limit reached for "${projectName(opts.projectId)}" (max ${maxActivePerProject}).`,
-      );
-    }
+    return hasText(name) ? `agent:${name}` : "agent";
   };
 
   const formatSummary = (s: ScheduleView, previewCount = 3): string => {
@@ -396,7 +175,7 @@ export function sessionScheduleTools(
     const lines = [
       `Schedule: ${s.name || "(unnamed)"} (id: ${s.id}) [${s.status}]`,
       `Created by: ${creatorLabel(s)} | Project: ${projectName(s.projectId)} (${s.cwd}) on ${host}`,
-      `Executor: ${executorLabel(s)}${s.model ? ` | Model: ${s.model}` : ""}${s.thinkingLevel ? ` | Thinking: ${s.thinkingLevel}` : ""}`,
+      `Executor: ${executorLabel(s)}${hasText(s.model) ? ` | Model: ${s.model}` : ""}${hasText(s.thinkingLevel) ? ` | Thinking: ${s.thinkingLevel}` : ""}`,
       `Cadence: ${s.cron} (${s.timezone}) | Isolation: ${s.isolation} | Runs: ${s.runCount}/${s.maxRuns ?? "∞"}`,
     ];
     if (s.status === "active") {
@@ -407,11 +186,13 @@ export function sessionScheduleTools(
         );
       }
     }
-    if (s.lastError) lines.push(`Last error: ${s.lastError}`);
+    if (hasText(s.lastError)) {
+      lines.push(`Last error: ${s.lastError}`);
+    }
     if (
       isRemote &&
       s.remoteSyncedAt === null &&
-      !deps.machineOnline?.(s.machineId)
+      deps.machineOnline?.(s.machineId) !== true
     ) {
       lines.push(
         `Note: SSH host "${deps.machineName(s.machineId)}" is currently offline; saved locally and will sync on reconnect.`,
@@ -438,21 +219,18 @@ export function sessionScheduleTools(
     },
     handler(input) {
       try {
-        const id = str(input, "id")?.trim();
+        const id = (str(input, "id") ?? "").trim();
         if (id) {
-          const s = requireSchedule(id);
-          const rawLimit = input.runs_limit;
-          const limit =
-            rawLimit === undefined
-              ? 5
-              : typeof rawLimit === "number" &&
-                  Number.isInteger(rawLimit) &&
-                  rawLimit >= 1 &&
-                  rawLimit <= 20
-                ? rawLimit
-                : (() => {
-                    throw new Error("runs_limit must be 1..20");
-                  })();
+          const s = access.requireSchedule(id);
+          const limit = input.runs_limit === undefined ? 5 : input.runs_limit;
+          if (
+            typeof limit !== "number" ||
+            !Number.isInteger(limit) ||
+            limit < 1 ||
+            limit > 20
+          ) {
+            throw new Error("runs_limit must be 1..20");
+          }
           const runs = deps.schedules.listRuns(s.id, limit);
           const runsText =
             runs.length === 0
@@ -460,7 +238,7 @@ export function sessionScheduleTools(
               : `Recent runs (${runs.length}):\n${runs
                   .map(
                     (r) =>
-                      `  - [${r.status}, ${r.trigger}] ${new Date(r.startedAt).toISOString()} — ${r.error ? `error: ${clip(r.error, 120)}` : clip(r.output ?? "(no output)", 120)}`,
+                      `  - [${r.status}, ${r.trigger}] ${new Date(r.startedAt).toISOString()} — ${hasText(r.error) ? `error: ${clip(r.error, 120)}` : clip(r.output ?? "(no output)", 120)}`,
                   )
                   .join("\n")}`;
           return [formatSummary(s, 5), `Prompt:\n${s.prompt}`, runsText].join(
@@ -468,13 +246,12 @@ export function sessionScheduleTools(
           );
         }
 
-        const scope = getScope();
-        const filterProj = str(input, "project")?.trim()
-          ? resolveProject(str(input, "project"), scope)
+        const scope = access.getScope();
+        const project = (str(input, "project") ?? "").trim();
+        const filterProj = project
+          ? access.resolveProject(project, scope)
           : undefined;
-        const status = str(input, "status")?.trim() as
-          | ScheduleStatus
-          | undefined;
+        const status = (str(input, "status") ?? "").trim();
         const includeCompleted =
           optBool(input, "include_completed") === true ||
           status === "completed";
@@ -484,7 +261,7 @@ export function sessionScheduleTools(
           .listViews()
           .filter(
             (s) =>
-              inScope(s, scope) &&
+              access.inScope(s, scope) &&
               (!filterProj || s.projectId === filterProj.id) &&
               (includeCompleted || s.status !== "completed") &&
               (!status || s.status === status) &&
@@ -492,7 +269,9 @@ export function sessionScheduleTools(
                 s.name.toLowerCase().includes(query) ||
                 s.prompt.toLowerCase().includes(query)),
           );
-        if (rows.length === 0) return "No matching schedules found.";
+        if (rows.length === 0) {
+          return "No matching schedules found.";
+        }
         return `${rows.length} schedule${rows.length === 1 ? "" : "s"}:\n${rows
           .map(
             (s) =>
@@ -536,217 +315,43 @@ export function sessionScheduleTools(
     },
     async handler(input) {
       try {
-        const action = str(input, "action");
-        if (
-          !action ||
-          !(MANAGE_ACTIONS as readonly string[]).includes(action)
-        ) {
+        const requested = str(input, "action");
+        const action = MANAGE_ACTIONS.find((item) => item === requested);
+        if (action === undefined) {
           throw new Error(`action must be ${MANAGE_ACTIONS.join(", ")}`);
         }
 
         if (action === "pause") {
-          const cur = requireSchedule(str(input, "id") ?? "");
+          const cur = access.requireSchedule(str(input, "id") ?? "");
           return `Paused schedule.\n\n${formatSummary(await deps.schedules.pauseSchedule(cur.id))}`;
         }
         if (action === "resume") {
-          const cur = requireSchedule(str(input, "id") ?? "");
-          if (cur.status === "paused") {
-            enforceCadence(cur.cron, cur.timezone);
-            enforceQuotas({
-              projectId: cur.projectId,
-              becomingActive: true,
-              creatingNew: false,
-              excludeId: cur.id,
-            });
-          }
-          return `Resumed schedule.\n\n${formatSummary(await deps.schedules.resumeSchedule(cur.id))}`;
+          const cur = access.requireSchedule(str(input, "id") ?? "");
+          return `Resumed schedule.\n\n${formatSummary(await deps.schedules.resumeSchedule(cur.id, { limits: deps.limits }))}`;
         }
         if (action === "delete") {
-          const cur = requireSchedule(str(input, "id") ?? "");
+          const cur = access.requireSchedule(str(input, "id") ?? "");
           if (!(await deps.schedules.deleteSchedule(cur.id))) {
             throw new Error(`Schedule '${cur.id}' was already deleted.`);
           }
           return `Deleted schedule "${cur.name || cur.id}" (id: ${cur.id}).`;
         }
 
-        const rawAgent = optNullStr(input, "agent");
-        const rawRuntime = optNullStr(input, "runtime");
-        const hasAgent = typeof rawAgent === "string" && rawAgent.trim() !== "";
-        const hasRuntime =
-          typeof rawRuntime === "string" && rawRuntime.trim() !== "";
-        if (hasAgent && hasRuntime) {
-          throw new Error("Pass either `agent` or `runtime`, not both.");
-        }
-
         if (action === "create") {
-          const scope = getScope();
-          const name = boundedText(
-            str(input, "name") ?? "",
-            "name",
-            AGENT_MAX_SCHEDULE_NAME_CHARS,
+          const plan = await deps.schedules.createSchedule(
+            createInput(input, deps, ctx, access),
+            {
+              limits: deps.limits,
+              allowDuplicate: optBool(input, "allow_duplicate") === true,
+            },
           );
-          const prompt = boundedText(
-            str(input, "prompt") ?? "",
-            "prompt",
-            AGENT_MAX_SCHEDULE_PROMPT_CHARS,
-          );
-          const cron = (str(input, "cron") ?? "").trim();
-          const timezone = (
-            str(input, "timezone")?.trim() || hostTimezone()
-          ).trim();
-          enforceCadence(cron, timezone);
-
-          const project = resolveProject(str(input, "project"), scope);
-          const dir = resolveDirectory(project, str(input, "directory"));
-          const self = deps.agents.get(ctx.agentId);
-          const agentId = hasAgent
-            ? resolveAgent(rawAgent, dir.machineId)
-            : !hasRuntime &&
-                self?.systemRole === null &&
-                (self.machineId ?? deps.primaryId) === dir.machineId
-              ? self.id
-              : null;
-
-          const paused = optBool(input, "paused") === true;
-          enforceQuotas({
-            projectId: project.id,
-            becomingActive: !paused,
-            creatingNew: true,
-          });
-          if (optBool(input, "allow_duplicate") !== true) {
-            const normCron = cron.replace(/\s+/g, " ");
-            const hit = deps.schedules
-              .listViews()
-              .find(
-                (s) =>
-                  s.status !== "completed" &&
-                  s.projectId === project.id &&
-                  s.directoryId === dir.id &&
-                  s.cron.trim().replace(/\s+/g, " ") === normCron &&
-                  (s.name.trim().toLowerCase() === name.toLowerCase() ||
-                    s.prompt.trim() === prompt),
-              );
-            if (hit) {
-              throw new Error(
-                `A non-completed schedule already exists: "${hit.name || hit.id}" (id: ${hit.id}). Use action "update" or allow_duplicate: true.`,
-              );
-            }
-          }
-
-          const created = await deps.schedules.createSchedule({
-            name,
-            prompt,
-            projectId: project.id,
-            directoryId: dir.id,
-            agentId,
-            runtimeId: hasRuntime ? rawRuntime.trim() : null,
-            model: optNullStr(input, "model")?.trim() || null,
-            thinkingLevel: optNullStr(input, "thinking_level")?.trim() || null,
-            cron,
-            timezone,
-            isolation: (str(input, "isolation") ??
-              "local") as ScheduleIsolation,
-            archiveOnFinish: optBool(input, "archive_on_finish") ?? true,
-            maxRuns: parseMaxRuns(input) ?? null,
-            initialStatus: paused ? "paused" : "active",
-            createdByKind: "agent",
-            createdByAgentId: ctx.agentId,
-            createdByConversationId: scope.conversation?.id ?? null,
-          });
-          return `Created schedule.\n\n${formatSummary(created)}`;
+          return `Created schedule.\n\n${formatSummary(plan)}`;
         }
-
-        // action === "update"
-        const cur = requireSchedule(str(input, "id") ?? "");
-        const scope = getScope();
-        const patch: ScheduleUpdateInput = { id: cur.id };
-        const nextName = str(input, "name");
-        if (nextName !== undefined) {
-          patch.name = boundedText(
-            nextName,
-            "name",
-            AGENT_MAX_SCHEDULE_NAME_CHARS,
-          );
-        }
-        const nextPrompt = str(input, "prompt");
-        if (nextPrompt !== undefined) {
-          patch.prompt = boundedText(
-            nextPrompt,
-            "prompt",
-            AGENT_MAX_SCHEDULE_PROMPT_CHARS,
-          );
-        }
-        let targetProjectId = cur.projectId;
-        let targetMachineId = cur.machineId;
-        if (
-          str(input, "project") !== undefined ||
-          str(input, "directory") !== undefined
-        ) {
-          const project =
-            str(input, "project") !== undefined
-              ? resolveProject(str(input, "project"), scope)
-              : deps.projects.get(cur.projectId)!;
-          const dir = resolveDirectory(
-            project,
-            str(input, "directory") ??
-              (project.id === cur.projectId ? cur.directoryId : undefined),
-          );
-          patch.projectId = project.id;
-          patch.directoryId = dir.id;
-          targetProjectId = project.id;
-          targetMachineId = dir.machineId;
-        }
-        const effectiveCron = str(input, "cron")?.trim() ?? cur.cron;
-        const effectiveTz = str(input, "timezone")?.trim() ?? cur.timezone;
-        if (str(input, "cron") !== undefined) {
-          enforceCadence(effectiveCron, effectiveTz);
-          patch.cron = effectiveCron;
-        }
-        if (str(input, "timezone") !== undefined) patch.timezone = effectiveTz;
-        if (rawAgent !== undefined) {
-          patch.agentId = hasAgent
-            ? resolveAgent(rawAgent, targetMachineId)
-            : null;
-          if (hasAgent && rawRuntime === undefined) patch.runtimeId = null;
-        }
-        if (rawRuntime !== undefined) {
-          patch.runtimeId = hasRuntime ? rawRuntime.trim() : null;
-          if (hasRuntime && rawAgent === undefined) patch.agentId = null;
-        }
-        const rawModel = optNullStr(input, "model");
-        if (rawModel !== undefined) patch.model = rawModel?.trim() || null;
-        const rawThinking = optNullStr(input, "thinking_level");
-        if (rawThinking !== undefined) {
-          patch.thinkingLevel = rawThinking?.trim() || null;
-        }
-        const rawIsolation = str(input, "isolation");
-        if (rawIsolation !== undefined) {
-          patch.isolation = rawIsolation as ScheduleIsolation;
-        }
-        const rawArchive = optBool(input, "archive_on_finish");
-        if (rawArchive !== undefined) patch.archiveOnFinish = rawArchive;
-        const rawMaxRuns = parseMaxRuns(input);
-        const reactivating =
-          rawMaxRuns !== undefined &&
-          cur.status === "completed" &&
-          (rawMaxRuns === null || cur.runCount < rawMaxRuns);
-        if (rawMaxRuns !== undefined) patch.maxRuns = rawMaxRuns;
-        if (Object.keys(patch).length === 1) {
-          throw new Error("Pass at least one field to update.");
-        }
-        if (reactivating) enforceCadence(effectiveCron, effectiveTz);
-        if (
-          reactivating ||
-          (cur.status === "active" && targetProjectId !== cur.projectId)
-        ) {
-          enforceQuotas({
-            projectId: targetProjectId,
-            becomingActive: true,
-            creatingNew: false,
-            excludeId: cur.id,
-          });
-        }
-        return `Updated schedule.\n\n${formatSummary(await deps.schedules.updateSchedule(patch))}`;
+        const plan = await deps.schedules.updateSchedule(
+          updateInput(input, deps, access),
+          { limits: deps.limits },
+        );
+        return `Updated schedule.\n\n${formatSummary(plan)}`;
       } catch (error) {
         return failure(error);
       }
@@ -754,4 +359,160 @@ export function sessionScheduleTools(
   };
 
   return [listSchedulesTool, manageScheduleTool];
+}
+
+function executorFields(input: ToolInput): {
+  agent: string | null | undefined;
+  runtime: string | null | undefined;
+} {
+  const agent = binding(input, "agent");
+  const runtime = binding(input, "runtime");
+  if (hasText(agent) && hasText(runtime)) {
+    throw new Error("Pass either `agent` or `runtime`, not both.");
+  }
+  return { agent, runtime };
+}
+
+function createInput(
+  input: ToolInput,
+  deps: ScheduleToolsDeps,
+  ctx: ScheduleToolContext,
+  access: ScheduleAccess,
+): HostScheduleCreateInput {
+  const { agent, runtime } = executorFields(input);
+  const scope = access.getScope();
+  const name = boundedText(
+    str(input, "name") ?? "",
+    "name",
+    AGENT_MAX_SCHEDULE_NAME_CHARS,
+  );
+  const prompt = boundedText(
+    str(input, "prompt") ?? "",
+    "prompt",
+    AGENT_MAX_SCHEDULE_PROMPT_CHARS,
+  );
+  const cron = (str(input, "cron") ?? "").trim();
+  const timezone = (str(input, "timezone") ?? "").trim() || hostTimezone();
+
+  const project = access.resolveProject(str(input, "project"), scope);
+  const dir = resolveDirectory(project, str(input, "directory"));
+  const self = deps.agents.get(ctx.agentId);
+  let agentId: string | null = null;
+  if (typeof agent === "string") {
+    agentId = access.resolveAgent(agent, dir.machineId);
+  } else if (
+    typeof runtime !== "string" &&
+    self?.systemRole === null &&
+    (self.machineId ?? deps.primaryId) === dir.machineId
+  ) {
+    agentId = self.id;
+  }
+
+  const paused = optBool(input, "paused") === true;
+  return {
+    name,
+    prompt,
+    projectId: project.id,
+    directoryId: dir.id,
+    agentId,
+    runtimeId: runtime ?? null,
+    model: binding(input, "model") ?? null,
+    thinkingLevel: binding(input, "thinking_level") ?? null,
+    cron,
+    timezone,
+    isolation: parseIsolation(str(input, "isolation")),
+    archiveOnFinish: optBool(input, "archive_on_finish") ?? true,
+    maxRuns: parseMaxRuns(input) ?? null,
+    initialStatus: paused ? "paused" : "active",
+    createdByKind: "agent",
+    createdByAgentId: ctx.agentId,
+    createdByConversationId: scope.conversation?.id ?? null,
+  };
+}
+
+function updateInput(
+  input: ToolInput,
+  deps: ScheduleToolsDeps,
+  access: ScheduleAccess,
+): ScheduleUpdateInput {
+  const { agent, runtime } = executorFields(input);
+  const cur = access.requireSchedule(str(input, "id") ?? "");
+  const scope = access.getScope();
+  const patch: ScheduleUpdateInput = { id: cur.id };
+  const nextName = str(input, "name");
+  if (nextName !== undefined) {
+    patch.name = boundedText(nextName, "name", AGENT_MAX_SCHEDULE_NAME_CHARS);
+  }
+  const nextPrompt = str(input, "prompt");
+  if (nextPrompt !== undefined) {
+    patch.prompt = boundedText(
+      nextPrompt,
+      "prompt",
+      AGENT_MAX_SCHEDULE_PROMPT_CHARS,
+    );
+  }
+  let targetMachineId = cur.machineId;
+  const projectName = str(input, "project");
+  const directory = str(input, "directory");
+  if (projectName !== undefined || directory !== undefined) {
+    const project =
+      projectName !== undefined
+        ? access.resolveProject(projectName, scope)
+        : deps.projects.get(cur.projectId);
+    if (!project) {
+      throw new Error(`Project '${cur.projectId}' not found`);
+    }
+    const dir = resolveDirectory(
+      project,
+      directory ?? (project.id === cur.projectId ? cur.directoryId : undefined),
+    );
+    patch.projectId = project.id;
+    patch.directoryId = dir.id;
+    targetMachineId = dir.machineId;
+  }
+  const cron = str(input, "cron");
+  if (cron !== undefined) {
+    patch.cron = cron.trim();
+  }
+  const timezone = str(input, "timezone");
+  if (timezone !== undefined) {
+    patch.timezone = timezone.trim();
+  }
+  if (agent !== undefined) {
+    patch.agentId =
+      agent !== null ? access.resolveAgent(agent, targetMachineId) : null;
+    if (agent !== null && runtime === undefined) {
+      patch.runtimeId = null;
+    }
+  }
+  if (runtime !== undefined) {
+    patch.runtimeId = runtime;
+    if (runtime !== null && agent === undefined) {
+      patch.agentId = null;
+    }
+  }
+  const model = binding(input, "model");
+  if (model !== undefined) {
+    patch.model = model;
+  }
+  const thinkingLevel = binding(input, "thinking_level");
+  if (thinkingLevel !== undefined) {
+    patch.thinkingLevel = thinkingLevel;
+  }
+  const rawIsolation = str(input, "isolation");
+  if (rawIsolation !== undefined) {
+    patch.isolation = parseIsolation(rawIsolation);
+  }
+  const archiveOnFinish = optBool(input, "archive_on_finish");
+  if (archiveOnFinish !== undefined) {
+    patch.archiveOnFinish = archiveOnFinish;
+  }
+  const maxRuns = parseMaxRuns(input);
+  if (maxRuns !== undefined) {
+    patch.maxRuns = maxRuns;
+  }
+  if (Object.keys(patch).length === 1) {
+    throw new Error("Pass at least one field to update.");
+  }
+  return patch;
 }

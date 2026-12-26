@@ -28,6 +28,7 @@ export {
   worktreeDirName,
 } from "./branches";
 export { gitEnv, NON_INTERACTIVE_GIT_ENV } from "./git";
+export { createScheduleWorktree } from "./schedule-worktree";
 export {
   classifyRemoteGitFailure,
   classifyRemoteGitOutput,

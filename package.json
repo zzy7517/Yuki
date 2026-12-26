@@ -24,6 +24,7 @@
     "typecheck:client": "pnpm --filter @yuki/client client:check",
     "lint:client": "pnpm --filter @yuki/client client:lint",
     "lint": "oxlint --type-aware --deny-warnings --ignore-pattern \"**/node_modules/**\" --ignore-pattern \"**/dist/**\" --ignore-pattern \"**/.nsh/**\" --ignore-pattern \"**/*.gen.ts\" apps packages scripts test tools vitest.config.ts",
+    "lint:changed": "node scripts/lint-changed.mjs",
     "check": "pnpm typecheck:host && pnpm typecheck:packages && pnpm typecheck:client && pnpm format:check && pnpm lint:client && pnpm test && pnpm test:client",
     "test": "vitest run",
     "test:client": "pnpm --filter @yuki/client test",

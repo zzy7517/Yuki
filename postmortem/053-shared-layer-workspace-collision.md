@@ -1,10 +1,10 @@
-# 042 同号任务可能打开其他任务的 LayerFS 快照
+# 053 同号任务可能打开其他任务的 LayerFS 快照
 
 2026-12-27 · [PR #408](https://github.com/zzy7517/Yuki/pull/408)
 
 ## 发生了什么
 
-[复盘 040](040-shared-worktree-task-number.md) 覆盖了普通 Git 检出。用 LayerFS 测试夹具运行相同的双主机场景时，第二个任务可能因目录归属不同而失败；目录标识也相同时，可能直接打开已有挂载。
+[复盘 051](051-shared-worktree-task-number.md) 覆盖了普通 Git 检出。用 LayerFS 测试夹具运行相同的双主机场景时，第二个任务可能因目录归属不同而失败；目录标识也相同时，可能直接打开已有挂载。
 
 ## 根因
 

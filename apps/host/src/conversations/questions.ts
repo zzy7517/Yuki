@@ -232,18 +232,12 @@ function runtimeAnswer(ask: ChatAsk, answer: ChatAnswer): UserQuestionAnswer {
       ? { kind: "declined" }
       : { kind: "declined", reason: answer.reason };
   const ids = new Set(ask.questions.map((question) => question.id));
-  const answers: Record<
-    string,
-    { selected?: readonly string[]; text?: string }
-  > = {};
-  for (const [id, given] of Object.entries(answer.answers)) {
-    if (!ids.has(id)) continue;
-    answers[id] = {
-      ...(given.selected === undefined ? {} : { selected: given.selected }),
-      ...(given.text === undefined ? {} : { text: given.text }),
-    };
-  }
-  return { kind: "answered", answers };
+  return {
+    kind: "answered",
+    answers: Object.fromEntries(
+      Object.entries(answer.answers).filter(([id]) => ids.has(id)),
+    ),
+  };
 }
 
 /** What the inbox's card sends, as the one answer `Session.answerQuestion` takes. */
