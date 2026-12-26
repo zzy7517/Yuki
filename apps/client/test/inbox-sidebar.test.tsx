@@ -175,6 +175,30 @@ test("the inbox page keeps single-row archive and snooze with undo, without unar
   await app.waitUntil(() => where(app, firstRow) === "page");
 });
 
+test("a custom snooze explains invalid dates and clears the draft on cancel", async () => {
+  const app = await window();
+  await app.press("label:Collapse");
+  const pick = async () => {
+    await app.rightClick(firstRow);
+    await app.waitFor("label:Pick a time");
+    await app.press("label:Pick a time");
+    await app.waitFor("label:Time");
+  };
+  const error = "text:Enter a valid date and time in the future.";
+  await pick();
+  await app.type("label:Time", "2096-02-30 09:00");
+  await app.press("label:Snooze");
+  await app.waitFor(error);
+  expect(where(app, firstRow)).toBe("page");
+  await app.keyboard.press("escape");
+  await pick();
+  expect(app.shows(error)).toBe(false);
+  await app.type("label:Time", "2096-02-29 09:00");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => where(app, firstRow) === "gone");
+  await app.waitFor("id:toast >> label:Undo");
+});
+
 test("the collapsed sidebar bell keeps right-click Mark all as read", async () => {
   const app = await window();
   expect(app.shows("label:1 waiting for you")).toBe(true);

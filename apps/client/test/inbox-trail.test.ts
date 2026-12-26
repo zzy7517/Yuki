@@ -4,11 +4,33 @@ import {
   inboxOpenUnread,
   inboxTrail,
   openInboxRow,
+  parseSnoozeTime,
   rowFocus,
   snoozeUntil,
 } from "../src/services/inbox-trail";
 
 const night = new Date(2026, 11, 9, 23, 0, 0, 0).getTime();
+
+test("custom snooze rejects impossible local dates instead of rolling over", () => {
+  for (const value of [
+    "2027-02-29 12:00",
+    "2028-02-30 12:00",
+    "2028-04-31 12:00",
+    "2028-00-01 12:00",
+    "2028-13-01 12:00",
+    "2028-03-00 12:00",
+    "2028-01-01 24:00",
+    "2028-01-01 12:60",
+    "2026-12-09 23:00",
+    "2026-12-09 22:59",
+    "",
+    "tomorrow",
+  ])
+    expect(parseSnoozeTime(value, night)).toBeUndefined();
+  const leap = new Date(2028, 1, 29, 12, 0).getTime();
+  expect(parseSnoozeTime(" 2028-02-29 12:00 ", night)).toBe(leap);
+  expect(parseSnoozeTime("2028-02-29T12:00", night)).toBe(leap);
+});
 
 test("a day-long snooze that lands overnight comes back at 09:00", () => {
   const landed = new Date(snoozeUntil("1d", night));

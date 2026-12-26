@@ -30,6 +30,7 @@ import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
 import { MenuFrame } from "../../ui/menu-frame";
+import { createFieldValidation, FormField } from "../../ui/input";
 import { CloseButton } from "../../ui/button";
 import { RowChevron } from "../../ui/text";
 import { StatusDot } from "../../components/status-dot";
@@ -159,7 +160,6 @@ export function Pending(props: {
   const proposalId = signal("");
   const menu = signal<{ id: string; at: Point } | undefined>(undefined);
   const hovered = signal("");
-  const custom = signal("");
   const customFor = signal("");
   follow(() => "routines");
   const load = useLoadState({ targets: () => ["inbox", "tasks"] });
@@ -577,27 +577,14 @@ export function Pending(props: {
           sheet={phone()}
           onClose={() => customFor.set("")}
         >
-          <View style={{ padding: space[16], gap: space[12] }}>
-            <Field
-              label={uiText("inboxCustomTime")}
-              value={custom()}
-              placeholder={uiText("inboxCustomHint")}
-              onChange={custom.set}
-            />
-            <Button
-              label={uiText("inboxSnooze")}
-              tone="primary"
-              size={control.touch}
-              onPress={() => {
-                const at = parseSnoozeTime(custom());
-                const id = customFor();
-                if (at === undefined || id === "") return;
-                void snooze([id], at);
-                customFor.set("");
-                custom.set("");
-              }}
-            />
-          </View>
+          <CustomSnooze
+            onSubmit={(at) => {
+              const id = customFor();
+              if (!id) return;
+              void snooze([id], at);
+              customFor.set("");
+            }}
+          />
         </Modal>
       </If>
       <If when={chosen()}>
@@ -685,6 +672,41 @@ export function Pending(props: {
           </Modal>
         )}
       </If>
+    </View>
+  );
+}
+
+function CustomSnooze(props: { onSubmit: (at: number) => void }) {
+  const value = signal("");
+  const field = createFieldValidation(() =>
+    parseSnoozeTime(value()) === undefined
+      ? uiText("inboxCustomInvalid")
+      : undefined,
+  );
+  function submit() {
+    const at = parseSnoozeTime(value());
+    if (at === undefined) return field.reveal();
+    props.onSubmit(at);
+  }
+  return (
+    <View style={{ padding: space[16], gap: space[12] }}>
+      <FormField label={uiText("inboxCustomTime")} error={field.error()}>
+        <Field
+          label={uiText("inboxCustomTime")}
+          value={value()}
+          placeholder={uiText("inboxCustomHint")}
+          invalid={!!field.error()}
+          onChange={value.set}
+          onBlur={field.reveal}
+          onSubmit={submit}
+        />
+      </FormField>
+      <Button
+        label={uiText("inboxSnooze")}
+        tone="primary"
+        size={control.touch}
+        onPress={submit}
+      />
     </View>
   );
 }
