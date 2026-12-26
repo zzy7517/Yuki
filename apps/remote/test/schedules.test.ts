@@ -191,6 +191,48 @@ describe("remote independent schedules", () => {
     }
   });
 
+  it("preserves damaged receipts across restart without publishing or releasing their owner", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-damaged-"));
+    dirs.push(root);
+    const clock = Date.parse("2026-06-01T09:00:00Z");
+    const spec = hostSchedule(root, clock);
+    const receipt = { id: "broken", scheduleId: spec.id, status: "running" };
+    const state = join(root, "schedules", "state.json");
+    mkdirSync(join(root, "schedules"));
+    writeFileSync(
+      state,
+      JSON.stringify({
+        version: 2,
+        schedules: [],
+        owners: { [spec.id]: "hostA" },
+        pendingRuns: [receipt],
+      }),
+    );
+
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("unused"),
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: vi.fn(),
+    });
+    await manager.init();
+    try {
+      const { runs } = await manager.pullRuns(undefined, "hostA");
+      expect(runs).toEqual([]);
+      expect(manager.hasActiveWork()).toBe(false);
+      await manager.sync([], "hostA");
+      await expect(manager.upsert(spec, "hostB")).rejects.toThrow();
+      expect(JSON.parse(readFileSync(state, "utf8"))).toMatchObject({
+        owners: { [spec.id]: "hostA" },
+        pendingRuns: [receipt],
+      });
+    } finally {
+      await manager.stop();
+    }
+  });
+
   it("partitions snapshots and pending runs by host, including deletion and restart", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-schedule-owners-"));
     dirs.push(root);

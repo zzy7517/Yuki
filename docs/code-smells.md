@@ -16,7 +16,7 @@
 
 | 指标                       | `e66f0444` | `99c20f2f` | `359e4c6e` | 本轮 |
 | -------------------------- | ---------- | ---------- | ---------- | ---- |
-| 扫描的 TypeScript 文件     | 1058       | 1064       | 1077       | 1108 |
+| 扫描的 TypeScript 文件     | 1058       | 1064       | 1077       | 1110 |
 | 文件至少 1000 行           | 74         | 74         | 74         | 71   |
 | 函数跨度至少 300 行        | 154        | 154        | 154        | 148  |
 | 分支至少 40 个             | 22         | 22         | 22         | 21   |
@@ -253,5 +253,5 @@
 ### 2026-12-26 定时任务复核
 
 - 重复 78 的[调度规则](../packages/runtimes/src/schedule-progress.ts)、[会话关闭](../packages/runtimes/src/scheduled-prompt.ts)和[隔离工作树](../packages/reposcan/src/schedule-worktree.ts)已由两端共用。本机写 SQLite，守护进程保留自己的快照与回执。
-- 职责 29 的[主机入口](../apps/host/src/schedules/index.ts)从 2111 行降至 479 行。操作注册、本机执行、SSH 同步、结果入库的边界见[定时任务](subsystems/schedules.md)。本轮从可读性基线移除 7 项告警。
+- 职责 29 的[主机入口](../apps/host/src/schedules/index.ts)从 2111 行降至 508 行。操作注册、本机执行、SSH 同步、结果入库的边界见[定时任务](subsystems/schedules.md)。本轮从可读性基线移除 7 项告警。
 - [复盘 041](../postmortem/041-schedule-notification-owner.md)处理了完成通知的归属。缝隙 48 继续跟踪离线期间的运行状态。

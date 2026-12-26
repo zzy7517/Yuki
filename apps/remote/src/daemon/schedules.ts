@@ -10,7 +10,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { SessionOptions } from "@botiverse/oar";
 import {
   isIsolatedProfileRuntime,
   validateCronExpression,
@@ -32,18 +31,23 @@ import {
   stopScheduledSessions,
   type ActiveScheduleSession,
   type AgentProfileStore,
+  type ProfileEnvOverlay,
   type Registry,
   type ScheduledPromptOutcome,
 } from "@yuki/runtimes";
 import type { LoginShellCapture } from "../login-env";
 import { ErrorCode } from "@yuki/remote-protocol";
+import { isRemoteScheduleRun } from "@yuki/remote-protocol/schedule-run";
 import { badRequest, Refused } from "./errors";
+
+// Keep unrecognized records intact on disk, but only send valid receipts to a host.
+type StoredRun = RemoteScheduleRun | Record<string, unknown>;
 
 interface PersistedState {
   readonly version: 2;
   readonly owners: Readonly<Record<string, string>>;
   readonly schedules: RemoteScheduleSpec[];
-  readonly pendingRuns: RemoteScheduleRun[];
+  readonly pendingRuns: StoredRun[];
 }
 
 export interface RemoteSchedulesOptions {
@@ -93,7 +97,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function parseSpec(raw: unknown): RemoteScheduleSpec {
-  if (!isObject(raw)) throw badRequest("schedule must be an object");
+  if (!isObject(raw)) {
+    throw badRequest("schedule must be an object");
+  }
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   const prompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
   const cwd = typeof raw.cwd === "string" ? raw.cwd.trim() : "";
@@ -104,14 +110,26 @@ function parseSpec(raw: unknown): RemoteScheduleSpec {
     typeof raw.timezone === "string" && raw.timezone.trim() !== ""
       ? raw.timezone.trim()
       : "UTC";
-  if (id === "") throw badRequest("schedule id is required");
-  if (prompt === "") throw badRequest("schedule prompt is required");
-  if (cwd === "") throw badRequest("schedule cwd is required");
-  if (runtimeId === "") throw badRequest("schedule runtimeId is required");
+  if (id === "") {
+    throw badRequest("schedule id is required");
+  }
+  if (prompt === "") {
+    throw badRequest("schedule prompt is required");
+  }
+  if (cwd === "") {
+    throw badRequest("schedule cwd is required");
+  }
+  if (runtimeId === "") {
+    throw badRequest("schedule runtimeId is required");
+  }
   const cronErr = validateCronExpression(cron);
-  if (cronErr !== null) throw badRequest(cronErr);
+  if (cronErr !== null) {
+    throw badRequest(cronErr);
+  }
   const tzErr = validateScheduleTimezone(timezone);
-  if (tzErr !== null) throw badRequest(tzErr);
+  if (tzErr !== null) {
+    throw badRequest(tzErr);
+  }
 
   const isolation = raw.isolation === "worktree" ? "worktree" : "local";
   const status =
@@ -139,7 +157,7 @@ function parseSpec(raw: unknown): RemoteScheduleSpec {
       ? raw.updatedAt
       : Date.now();
 
-  let profile: RemoteScheduleSpec["profile"];
+  let profile: RemoteScheduleSpec["profile"] = undefined;
   if (raw.profile !== undefined && raw.profile !== null) {
     if (!isObject(raw.profile) || !isValidProfileId(raw.profile.id)) {
       throw badRequest("Invalid schedule profile reference");
@@ -204,7 +222,7 @@ class ScheduleStore {
   readonly #dir: string;
   readonly #stateFile: string;
   readonly #schedules = new Map<string, RemoteScheduleSpec>();
-  readonly #pendingRuns = new Map<string, RemoteScheduleRun>();
+  readonly #pendingRuns = new Map<string, StoredRun>();
   readonly #owners = new Map<string, string>();
   #saveChain: Promise<void> = Promise.resolve();
 
@@ -221,16 +239,21 @@ class ScheduleStore {
   }
 
   #liveIds(): Set<string> {
-    return new Set([
-      ...this.#schedules.keys(),
-      ...[...this.#pendingRuns.values()].map((run) => run.scheduleId),
-    ]);
+    const ids = new Set(this.#schedules.keys());
+    for (const { scheduleId } of this.#pendingRuns.values()) {
+      if (typeof scheduleId === "string") {
+        ids.add(scheduleId);
+      }
+    }
+    return ids;
   }
 
-  #persist(): Promise<void> {
+  async #persist(): Promise<void> {
     const active = this.#liveIds();
     for (const id of this.#owners.keys()) {
-      if (!active.has(id)) this.#owners.delete(id);
+      if (!active.has(id)) {
+        this.#owners.delete(id);
+      }
     }
     const snapshot: PersistedState = {
       version: 2,
@@ -238,26 +261,31 @@ class ScheduleStore {
       schedules: [...this.#schedules.values()],
       pendingRuns: [...this.#pendingRuns.values()],
     };
-    this.#saveChain = this.#saveChain
-      .catch(() => undefined)
-      .then(async () => {
-        await mkdir(this.#dir, { recursive: true });
-        const tmp = `${this.#stateFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-        await writeFile(tmp, JSON.stringify(snapshot, null, 2), {
-          mode: 0o600,
-        });
-        await rename(tmp, this.#stateFile);
-      });
-    return this.#saveChain;
+    this.#saveChain = this.#write(snapshot, this.#saveChain);
+    await this.#saveChain;
+  }
+
+  async #write(
+    snapshot: PersistedState,
+    previous: Promise<void>,
+  ): Promise<void> {
+    // Each caller observes its own write failure. Later saves can still succeed.
+    await previous.catch(() => null);
+    await mkdir(this.#dir, { recursive: true });
+    const tmp = `${this.#stateFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    await writeFile(tmp, JSON.stringify(snapshot, null, 2), {
+      mode: 0o600,
+    });
+    await rename(tmp, this.#stateFile);
   }
 
   async drain(): Promise<void> {
-    await this.#saveChain.catch(() => undefined);
+    await this.#saveChain.catch(() => null);
   }
 
   readonly init = async (): Promise<void> => {
     const currentNow = this.now();
-    let raw: string;
+    let raw = "";
     try {
       raw = await readFile(this.#stateFile, "utf8");
     } catch (error) {
@@ -265,19 +293,23 @@ class ScheduleStore {
         typeof error === "object" && error !== null && "code" in error
           ? error.code
           : undefined;
-      if (code === "ENOENT") return;
+      if (code === "ENOENT") {
+        return;
+      }
       this.options.log("schedules.load_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
       return;
     }
-    let parsed: unknown;
+    let parsed: unknown = null;
     try {
       parsed = JSON.parse(raw);
-      if (!isObject(parsed)) throw new Error("Invalid schedule state");
+      if (!isObject(parsed)) {
+        throw new Error("Invalid schedule state");
+      }
     } catch {
       const backup = `${this.#stateFile}.corrupt.${String(currentNow)}`;
-      await rename(this.#stateFile, backup).catch(() => undefined);
+      await rename(this.#stateFile, backup).catch(() => null);
       this.options.log("schedules.corrupt_state", {
         file: this.#stateFile,
         backup,
@@ -285,11 +317,13 @@ class ScheduleStore {
       return;
     }
     if (parsed.version === 2) {
-      if (!isObject(parsed.owners))
+      if (!isObject(parsed.owners)) {
         throw new Error("Missing schedule ownership");
+      }
       for (const [id, owner] of Object.entries(parsed.owners)) {
-        if (typeof owner !== "string" || !owner.trim())
+        if (typeof owner !== "string" || !owner.trim()) {
           throw new Error("Invalid schedule owner");
+        }
         this.#owners.set(id, owner);
       }
     } else if (parsed.version !== 1 && parsed.version !== undefined) {
@@ -302,7 +336,9 @@ class ScheduleStore {
         try {
           const spec = parseSpec(item);
           const progress = scheduleOnStartup(spec, spec.runCount, currentNow);
-          if (progress) dirty = true;
+          if (progress) {
+            dirty = true;
+          }
           this.#schedules.set(
             spec.id,
             progress ? { ...spec, ...progress } : spec,
@@ -314,10 +350,11 @@ class ScheduleStore {
     }
 
     if (Array.isArray(parsed.pendingRuns)) {
-      for (const item of parsed.pendingRuns) {
-        if (!isObject(item) || typeof item.id !== "string") continue;
-        const run = item as unknown as RemoteScheduleRun;
-        if (run.status === "running") {
+      for (const run of parsed.pendingRuns) {
+        if (!isObject(run) || typeof run.id !== "string") {
+          continue;
+        }
+        if (run.status === "running" && isRemoteScheduleRun(run)) {
           this.#pendingRuns.set(run.id, {
             ...run,
             status: "failed",
@@ -331,12 +368,16 @@ class ScheduleStore {
       }
     }
 
-    if (dirty) await this.#persist();
+    if (dirty) {
+      await this.#persist();
+    }
   };
 
   #mergeIncomingSpec(spec: RemoteScheduleSpec): RemoteScheduleSpec {
     const existing = this.#schedules.get(spec.id);
-    if (!existing) return spec;
+    if (!existing) {
+      return spec;
+    }
     const runCount = Math.max(existing.runCount, spec.runCount);
     const claim = this.claims.get(spec.id);
     if (spec.status !== "active") {
@@ -400,7 +441,9 @@ class ScheduleStore {
   }
 
   #apply(spec: RemoteScheduleSpec, scope: string | undefined): void {
-    if (scope !== undefined) this.#owners.set(spec.id, scope);
+    if (scope !== undefined) {
+      this.#owners.set(spec.id, scope);
+    }
     this.#schedules.set(spec.id, this.#mergeIncomingSpec(spec));
   }
 
@@ -420,7 +463,9 @@ class ScheduleStore {
         changed = true;
       }
     }
-    if (changed) await this.#persist();
+    if (changed) {
+      await this.#persist();
+    }
   };
 
   readonly sync: RemoteSchedules["sync"] = async (incoming, scope) => {
@@ -430,7 +475,9 @@ class ScheduleStore {
     const seen = new Set<string>();
     for (const spec of parsed) {
       this.#validateOwner(spec.id, scope, known);
-      if (seen.has(spec.id)) throw badRequest("Duplicate schedule id");
+      if (seen.has(spec.id)) {
+        throw badRequest("Duplicate schedule id");
+      }
       seen.add(spec.id);
     }
     for (const spec of parsed) {
@@ -455,10 +502,16 @@ class ScheduleStore {
 
   readonly remove: RemoteSchedules["remove"] = async (id, scope) => {
     const trimmed = id.trim();
-    if (trimmed === "") throw badRequest("schedule id is required");
-    if (this.#owners.get(trimmed) !== scope) return { deleted: false };
+    if (trimmed === "") {
+      throw badRequest("schedule id is required");
+    }
+    if (this.#owners.get(trimmed) !== scope) {
+      return { deleted: false };
+    }
     const deleted = this.#remove(trimmed);
-    if (deleted) await this.#persist();
+    if (deleted) {
+      await this.#persist();
+    }
     return { deleted };
   };
 
@@ -468,7 +521,7 @@ class ScheduleStore {
       for (const id of ackRunIds) {
         const existing = this.#pendingRuns.get(id);
         if (
-          existing &&
+          isRemoteScheduleRun(existing) &&
           this.#owners.get(existing.scheduleId) === scope &&
           existing.status !== "running"
         ) {
@@ -477,10 +530,13 @@ class ScheduleStore {
         }
       }
     }
-    if (dirty) await this.#persist();
+    if (dirty) {
+      await this.#persist();
+    }
     const runs = [...this.#pendingRuns.values()]
+      .filter((run) => isRemoteScheduleRun(run))
       .filter((run) => this.#owners.get(run.scheduleId) === scope)
-      .sort((left, right) => left.startedAt - right.startedAt);
+      .toSorted((left, right) => left.startedAt - right.startedAt);
     return {
       runs,
       schedules: [...this.#schedules.values()].filter(
@@ -491,16 +547,18 @@ class ScheduleStore {
 
   forManualRun(id: string, scope: string | undefined): RemoteScheduleSpec {
     const spec = this.#schedules.get(id);
-    if (!spec || this.#owners.get(id) !== scope)
+    if (!spec || this.#owners.get(id) !== scope) {
       throw new Refused(
         ErrorCode.bad_request,
         `Schedule '${id}' is not registered on this remote machine`,
       );
-    if (spec.status === "completed")
+    }
+    if (spec.status === "completed") {
       throw new Refused(
         ErrorCode.bad_request,
         `Schedule '${id}' is already completed`,
       );
+    }
     return spec;
   }
 
@@ -509,30 +567,38 @@ class ScheduleStore {
   }
 
   ordered(): RemoteScheduleSpec[] {
-    return [...this.#schedules.values()].sort((a, b) => {
+    return [...this.#schedules.values()].toSorted((a, b) => {
       const aDue = a.nextRunAt ?? Number.POSITIVE_INFINITY;
       const bDue = b.nextRunAt ?? Number.POSITIVE_INFINITY;
-      if (aDue !== bDue) return aDue - bDue;
+      if (aDue !== bDue) {
+        return aDue - bDue;
+      }
       return a.updatedAt - b.updatedAt;
     });
   }
 
   hasActiveWork(): boolean {
-    if (this.#pendingRuns.size > 0) return true;
+    for (const run of this.#pendingRuns.values()) {
+      if (isRemoteScheduleRun(run)) {
+        return true;
+      }
+    }
     for (const spec of this.#schedules.values()) {
-      if (spec.status === "active") return true;
+      if (spec.status === "active") {
+        return true;
+      }
     }
     return false;
   }
 
-  complete(spec: RemoteScheduleSpec, now: number): Promise<void> {
+  async complete(spec: RemoteScheduleSpec, now: number): Promise<void> {
     this.#schedules.set(spec.id, {
       ...spec,
       status: "completed",
       nextRunAt: null,
       updatedAt: now,
     });
-    return this.#persist();
+    await this.#persist();
   }
 
   // Persist both the reservation and its original definition before any setup work.
@@ -556,7 +622,9 @@ class ScheduleStore {
               startedAt,
             ),
           };
-    if (claimedSpec !== spec) this.#schedules.set(scheduleId, claimedSpec);
+    if (claimedSpec !== spec) {
+      this.#schedules.set(scheduleId, claimedSpec);
+    }
     const runningRun: RemoteScheduleRun = {
       definition: {
         ...(spec.owner ? { owner: spec.owner } : {}),
@@ -633,18 +701,21 @@ class ScheduleStore {
     const runCount =
       (latest?.runCount ?? spec.runCount) +
       (run.trigger === "schedule" ? 1 : 0);
-    const progress =
-      outcome.targetGone === true
-        ? { status: "completed" as const, nextRunAt: null }
-        : latest
-          ? scheduleAfterRun(latest, {
-              claimed: spec,
-              trigger: run.trigger,
-              completed: runCount,
-              finishedAt,
-              claimFloor: latest.nextRunAt ?? run.nextRunAt,
-            })
-          : { status: spec.status, nextRunAt: null };
+    let progress: Pick<RemoteScheduleSpec, "status" | "nextRunAt"> = {
+      status: spec.status,
+      nextRunAt: null,
+    };
+    if (outcome.targetGone === true) {
+      progress.status = "completed";
+    } else if (latest) {
+      progress = scheduleAfterRun(latest, {
+        claimed: spec,
+        trigger: run.trigger,
+        completed: runCount,
+        finishedAt,
+        claimFloor: latest.nextRunAt ?? run.nextRunAt,
+      });
+    }
     if (latest) {
       this.#schedules.set(spec.id, {
         ...latest,
@@ -680,8 +751,9 @@ export function createRemoteSchedules(
 
   const claims = new Map<string, AbortController>();
   const activeSessions = new Set<ActiveScheduleSession>();
-  const inFlightPromises = new Set<Promise<void>>();
+  const inFlightPromises = new Set<Promise<RemoteScheduleRun>>();
   let stopped = false;
+  const isStopped = (): boolean => stopped;
   const store = new ScheduleStore(options, now, claims);
 
   const executeRun = async (
@@ -705,46 +777,51 @@ export function createRemoteSchedules(
           (manual || (!claim.signal.aborted && latest.status === "active"))
         );
       };
-      const discardClaim = async (): Promise<RemoteScheduleRun> =>
-        store.discardRun(runningRun, effectiveCwd);
       const setupFailed = async (
         error: string,
         targetGone = false,
-      ): Promise<RemoteScheduleRun> =>
-        canStart()
-          ? store.finishRun(spec, runningRun, {
-              cwd: effectiveCwd,
-              error,
-              targetGone,
-              output: null,
-              nativeSessionId: null,
-            })
-          : discardClaim();
+      ): Promise<RemoteScheduleRun> => {
+        if (!canStart()) {
+          return store.discardRun(runningRun, effectiveCwd);
+        }
+        const receipt = await store.finishRun(spec, runningRun, {
+          cwd: effectiveCwd,
+          error,
+          targetGone,
+          output: null,
+          nativeSessionId: null,
+        });
+        return receipt;
+      };
 
       let directory = false;
       try {
         const entry = await statCwd(spec.cwd);
         directory = entry.isDirectory();
       } catch (error) {
-        if (isPermanentMissingDirectoryError(error))
+        if (isPermanentMissingDirectoryError(error)) {
           return await setupFailed(
             `Working directory no longer exists: ${spec.cwd}`,
             true,
           );
+        }
         // A transient error on a network mount only fails this run.
         const detail = error instanceof Error ? error.message : String(error);
         return await setupFailed(
           `Working directory could not be accessed (${spec.cwd}): ${detail}`,
         );
       }
-      if (!directory)
+      if (!directory) {
         return await setupFailed(
           `Working directory is not a directory: ${spec.cwd}`,
           true,
         );
-      if (!canStart()) return await discardClaim();
+      }
+      if (!canStart()) {
+        return await store.discardRun(runningRun, effectiveCwd);
+      }
 
-      let env: SessionOptions["env"] =
+      let env: ProfileEnvOverlay | undefined =
         Object.keys(options.login.overlay).length > 0
           ? options.login.overlay
           : undefined;
@@ -759,7 +836,9 @@ export function createRemoteSchedules(
           });
           effectiveCwd = tree.cwd;
           cleanup = tree.cleanup;
-          if (!canStart()) return await discardClaim();
+          if (!canStart()) {
+            return await store.discardRun(runningRun, effectiveCwd);
+          }
         }
         if (spec.profile) {
           if (!options.profiles || !isIsolatedProfileRuntime(spec.runtimeId)) {
@@ -772,7 +851,9 @@ export function createRemoteSchedules(
             spec.profile.id,
             { sharedHostAssets: spec.profile.sharedHostAssets === true },
           );
-          if (!canStart()) return await discardClaim();
+          if (!canStart()) {
+            return await store.discardRun(runningRun, effectiveCwd);
+          }
           env = applyProfileEnvOverlay(env, prepared.env);
         }
       } catch (error) {
@@ -788,19 +869,41 @@ export function createRemoteSchedules(
         runtime: options.registry.get(spec.runtimeId),
         activeSessions,
         runTimeoutMs: options.runTimeoutMs,
-        stopped: () => stopped,
+        stopped: isStopped,
         canStart,
       });
-      if (!result) return await discardClaim();
+      if (!result) {
+        return await store.discardRun(runningRun, effectiveCwd);
+      }
       return await store.finishRun(spec, runningRun, {
         ...result,
         cwd: effectiveCwd,
       });
     } finally {
       claims.delete(scheduleId);
-      if (cleanup) await cleanup();
+      if (cleanup) {
+        await cleanup();
+      }
     }
   };
+
+  async function runScheduled(
+    spec: RemoteScheduleSpec,
+    scheduledFor: number,
+  ): Promise<void> {
+    const run = executeRun(spec, "schedule", scheduledFor);
+    inFlightPromises.add(run);
+    try {
+      await run;
+    } catch (error) {
+      options.log("schedules.run_failed", {
+        scheduleId: spec.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      inFlightPromises.delete(run);
+    }
+  }
 
   return {
     init: store.init,
@@ -812,47 +915,47 @@ export function createRemoteSchedules(
 
     async runNow(id, scope) {
       const spec = store.forManualRun(id.trim(), scope);
-      if (claims.has(spec.id))
+      if (claims.has(spec.id)) {
         throw new Refused(
           ErrorCode.busy,
           `Schedule '${spec.id}' is already running`,
         );
+      }
       const run = await executeRun(spec, "manual", now());
       return { run };
     },
 
     async tick(nowMs) {
-      if (stopped) return;
+      if (isStopped()) {
+        return;
+      }
       const limit = scheduleConcurrency(options.maxConcurrentRuns);
       for (const candidate of store.ordered()) {
-        if (stopped) return;
+        if (isStopped()) {
+          return;
+        }
         // Completing a previous candidate yielded to concurrent edits.
         const spec = store.get(candidate.id);
-        if (!spec || spec.nextRunAt === null || claims.has(spec.id)) continue;
+        if (!spec || spec.nextRunAt === null || claims.has(spec.id)) {
+          continue;
+        }
         const decision = scheduleTick(spec, {
           now: nowMs,
           completed: spec.runCount,
           running: claims.size,
           limit,
         });
-        if (decision.action === "skip") continue;
-        if (decision.action === "full") break;
+        if (decision.action === "skip") {
+          continue;
+        }
+        if (decision.action === "full") {
+          break;
+        }
         if (decision.action === "complete") {
           await store.complete(spec, nowMs);
           continue;
         }
-        const promise = executeRun(spec, "schedule", decision.scheduledFor)
-          .then(() => undefined)
-          .catch((error) => {
-            options.log("schedules.run_failed", {
-              scheduleId: spec.id,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          })
-          .finally(() => {
-            inFlightPromises.delete(promise);
-          });
-        inFlightPromises.add(promise);
+        void runScheduled(spec, decision.scheduledFor);
       }
     },
 

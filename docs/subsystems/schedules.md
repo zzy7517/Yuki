@@ -26,7 +26,7 @@
 
 ### 占位、执行与停止
 
-两端按[相同规则](../../packages/runtimes/src/schedule-progress.ts)处理重启、到期、并发上限和运行结束。每秒优先处理最早到期的计划。自动运行先预留下次触发时间，再准备目录。仅已结束的自动运行计入 `maxRuns`。完成时使用当前计划的频率，未改变频率时保留预占的时间下限，避免夏令时回拨造成重复触发。
+两端按[相同规则](../../packages/runtimes/src/schedule-progress.ts)处理重启、到期、并发上限和运行结束。每秒优先处理最早到期的计划。本机 `tick` 同步占位并发起执行，调用方通过 `waitForIdle` 等待本机自动运行结束。自动运行先预留下次触发时间，再准备目录。仅已结束的自动运行计入 `maxRuns`。完成时使用当前计划的频率，未改变频率时保留预占的时间下限，避免夏令时回拨造成重复触发。
 
 使用 [Git 隔离工作树](../../packages/reposcan/src/schedule-worktree.ts)时，调度器先独占创建临时目录，再从 HEAD 创建分离检出。撞名时本次运行失败，保留已有目录。清理前重新检查目录身份，工作树的清理与会话是否归档无关。见[复盘 040](../../postmortem/040-schedule-worktree-collision.md)。
 
@@ -37,6 +37,8 @@
 ### 回执和会话
 
 SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执，再同步最新计划。单项编辑使用 `schedules.upsert`。远端持久化到 `~/.yuki-remote/schedules/state.json`，运行完成后用 `schedules.runUpdated` 通知在线主机。未确认的回执保留在 `pendingRuns`，重连拉取时主机按运行 ID 去重。主机跳过仍在运行的记录，断线期间无法仅凭本地历史判断远端是否正在执行。
+
+主机和守护进程共用[回执校验](../../packages/remote-protocol/src/schedule-run.ts)。主机跳过残缺回执，不确认、不入库。手动执行收到无效或未完成的回执时返回 `bad_state`。守护进程恢复时保留有运行 ID 的损坏记录，并在可识别计划 ID 时保留归属。这些记录不发送，也不单独阻止守护进程空闲退出。见[复盘 045](../../postmortem/045-malformed-schedule-receipts.md)。
 
 远端占位保存 `RemoteScheduleRun.definition`，包括执行时的提示词、归档设置、项目、目录、执行者及调度参数。主机按执行时的归属生成独立会话，按当前计划判断是否完成。无法核实原目录时保留运行记录。旧守护进程没有快照，无法确认原文时标注不可用。
 
@@ -74,7 +76,7 @@ SSH 断开期间远端仍可独立触发，重连时重新同步。项目操作�
 
 ## 现有验证命令
 
-共享的触发、重启和清理规则由 `pnpm exec vitest run packages/runtimes/test/schedule-progress.test.ts packages/reposcan/test/schedule-worktree.test.ts` 验证。
+共享的触发、重启和清理规则由 `pnpm exec vitest run packages/runtimes/test/schedule-progress.test.ts packages/reposcan/test/schedule-worktree.test.ts` 验证。旧版及异常回执由 `pnpm exec vitest run packages/remote-protocol/test/schedule-run.test.ts` 验证。
 
 - Cron、预览与最小间隔：`pnpm exec vitest run packages/client-contracts/test/schedules.test.ts`
 - 主机定时任务、并发上限、撤销围栏与收件箱：`pnpm exec vitest run apps/host/test/schedules.test.ts`

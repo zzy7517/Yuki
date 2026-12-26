@@ -1354,7 +1354,7 @@ describe("host schedules", () => {
     onSync?: () => Promise<void>,
   ) {
     const calls: { method: string; params: Record<string, unknown> }[] = [];
-    const runs: RemoteScheduleRun[] = [];
+    const runs: unknown[] = [];
     let manual: RemoteScheduleRun;
     const machineId = "shared";
     let existing:
@@ -1464,6 +1464,7 @@ describe("host schedules", () => {
         calls,
         connection,
         manual,
+        runs,
         foreign,
       };
     } catch (error) {
@@ -1521,6 +1522,36 @@ describe("host schedules", () => {
       }
     },
   );
+
+  it("rejects an unfinished manual SSH response without acknowledging it", async () => {
+    const { h, id, manual, calls } = remoteSchedule("bound");
+    try {
+      manual.status = "running";
+      manual.finishedAt = null;
+      await expect(h.schedules.runNow(id)).rejects.toMatchObject({
+        problem: { code: "bad_state" },
+      });
+      expect(calls.at(-1)?.method).toBe("schedules.runNow");
+      expect(h.schedules.listRuns(id)).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("skips incomplete SSH receipts without losing the rest of the batch", async () => {
+    const { h, id, machineId, runs, calls } = remoteSchedule("bound");
+    try {
+      runs.push({ id: "invalid" }, remoteReceipt("valid", id, 20));
+      await h.schedules.syncMachine(machineId);
+      expect(h.schedules.listRuns(id)).toMatchObject([{ id: "valid" }]);
+      expect(calls).toContainEqual({
+        method: "schedules.pullRuns",
+        params: { ackRunIds: ["valid"] },
+      });
+    } finally {
+      h.close();
+    }
+  });
 
   it("does not start watching SSH machines again after the scheduler stops", () => {
     let notify: ((machineId: string) => void) | undefined;
@@ -1768,6 +1799,12 @@ describe("host schedules", () => {
         clock,
       );
 
+      // A matching scope and ID alone are not enough to discard the daemon's copy.
+      watcher?.("schedules.runUpdated", {
+        run: { id: orphanRun.id },
+        scope: `${h.primary.id}:ssh-deleted-test`,
+      });
+      expect(ackCalls).toEqual([]);
       watcher?.("schedules.runUpdated", {
         run: orphanRun,
         scope: "another-host",
