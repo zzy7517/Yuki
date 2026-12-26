@@ -44,6 +44,38 @@ test("fences HTML anchor metadata as untrusted data, preserving feedback and the
   expect(extractArtifactCitations(result)).toEqual([]);
 });
 
+test("opening a task artifact directly from the library enables Worker annotations only on capable hosts", async () => {
+  for (const scenario of ["legacy", "readonly", "supported"]) {
+    const app = await open("./fixtures/artifact-annotation.tsx", {
+      platform: "web",
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      urlScheme: `yuki://fixture/library-worker-${scenario}`,
+    });
+    try {
+      const calls = () => app.texts().join("\n");
+      await app.waitFor("id:artifact-library-row-demo");
+      expect(calls()).not.toContain("subscribe tasks.task");
+      await app.press("id:artifact-library-row-demo >> label:Demo v2");
+      await app.waitFor("id:artifact-webview-html");
+      if (scenario !== "supported") {
+        expect(app.shows("label:Annotate")).toBe(false);
+        expect(calls()).not.toContain("subscribe tasks.task");
+        expect(calls()).not.toContain("subscribe conversations.");
+        continue;
+      }
+      await app.waitFor("label:Annotate");
+      await app.press("label:Annotate");
+      await app.waitFor("label:Cancel");
+      expect(calls()).not.toContain("subscribe conversations.chat");
+      expect(calls()).not.toContain("conversations.send");
+    } finally {
+      app.dispose();
+    }
+  }
+});
+
 for (const scenario of ["chat", "worker", "legacy"]) {
   test(`HTML feedback requires explicit delivery and honors the ${scenario} target`, async () => {
     const app = await open("./fixtures/artifact-annotation.tsx", {
@@ -68,6 +100,7 @@ for (const scenario of ["chat", "worker", "legacy"]) {
         scenario === "chat" ? "Element <button>" : "30%",
       );
       if (scenario === "chat") {
+        expect(calls()).not.toContain("subscribe tasks.");
         await app.press("label:Select source");
         expect(calls()).toContain(" · L1");
         await app.press("label:Select");

@@ -381,18 +381,41 @@ export function createArtifactViewerState(props: ArtifactViewerProps) {
     return opts;
   });
 
+  const annotationTaskId = () => props.taskId ?? detail()?.taskId;
+  const supportsAnchors = () =>
+    kind() === "html" &&
+    host.can("artifacts.comments") &&
+    host.can("conversations.send");
+
+  // Library viewers have no enclosing task chat to follow the Worker.
+  // Keep its delivery status current while picking or editing a visual annotation.
+  const taskTarget = computed(() => {
+    const id = annotationTaskId();
+    if (!id || isDeleted() || !supportsAnchors()) return undefined;
+    if (
+      !annotation()?.anchor &&
+      (mode() !== "preview" || props.active?.() === false)
+    )
+      return undefined;
+    return stateTargets.task(id);
+  });
+  follow(taskTarget);
+  follow(() => {
+    const target = taskTarget();
+    const id = target && host.section(target, "task")?.executionConversationId;
+    return id ? stateTargets.conversation(id) : undefined;
+  });
+
   const annotationAccess = computed(() =>
     resolveArtifactAnnotationAccess(host, {
-      taskId: props.taskId ?? detail()?.taskId,
+      taskId: annotationTaskId(),
       conversationId: props.conversationId ?? detail()?.conversationId,
     }),
   );
 
   const canPickAnchor = () =>
-    kind() === "html" &&
+    supportsAnchors() &&
     mode() === "preview" &&
-    host.can("artifacts.comments") &&
-    host.can("conversations.send") &&
     annotationAccess().writable &&
     !sending();
 
