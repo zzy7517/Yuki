@@ -55,3 +55,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 001  | 2026-12-26 | [聊天页发送消息后不自动下滑、反而弹出「回到最新」按钮](001-chat-send-scroll-follow-regression.md)             | #433          |
 | 002  | 2026-12-26 | [改名/迁移仓库的右侧工作区边栏不再显示 PR 状态标识](002-renamed-repo-pr-badge-dropped.md)                     | #444          |
 | 003  | 2026-12-26 | [打包版 Yuki.app 内置主机缺少远端产物导致所有 SSH 连接部署失败](003-packaged-mac-host-missing-remote-dist.md) | #451          |
+| 005  | 2026-12-26 | [更换产物模板时重新启用了已撤销的文档库权限](005-artifact-template-restored-grants.md)                        | #383          |

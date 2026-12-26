@@ -213,6 +213,22 @@ it("verifies HTML without treating raw script contents as tags or blocking publi
   }
 });
 
+it("uses template grants only on creation and preserves explicitly revoked capabilities", async () => {
+  const { write, id, artifacts } = fixture();
+  await write({ type: "docs" });
+  const artifact_id = id();
+  const grants = () => artifacts.get(artifact_id)?.versions[0]?.capabilities;
+  expect(grants()).toEqual(["db"]);
+  await write({ artifact_id, type: "docs", capabilities: [] });
+  expect(grants()).toEqual([]);
+  await write({ artifact_id, type: "slides" });
+  expect(grants()).toEqual([]);
+  await write({ artifact_id, type: "docs", capabilities: ["assets"] });
+  await write({ artifact_id, type: "3d" });
+  expect(grants()).toEqual(["assets"]);
+  expect(artifacts.get(artifact_id)?.currentVersion).toBe(5);
+});
+
 it("creates a template and manages assets independently of versions", async () => {
   const { write, id, call, artifacts } = fixture();
   expect(text(await write({ type: "docs", title: "Brief" }))).toContain(
