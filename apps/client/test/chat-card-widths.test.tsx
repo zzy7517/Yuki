@@ -41,7 +41,7 @@ function assertAligned(
 for (const [setting, expectedWidth] of [
   ["extra-narrow", 600],
   ["compact", 640],
-  ["standard", 1040],
+  ["standard", 1120],
   ["wide", undefined],
 ] as const) {
   test(`draft and task cards align with reply edges under ${setting} chat width`, async () => {
@@ -62,15 +62,15 @@ for (const [setting, expectedWidth] of [
     }
     if (setting === "wide") {
       expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(
-        1040,
+        1120,
       );
     }
     if (setting === "standard") {
       await app.press("label:Collapse sidebar");
       await app.waitUntil(
-        () => app.layout("id:conversation-messages")?.width === 720,
+        () => app.layout("id:conversation-messages")?.width === 960,
       );
-      assertAligned(app, taskCardLabel, 720);
+      assertAligned(app, taskCardLabel, 960);
     }
     app.dispose();
   });
@@ -84,13 +84,13 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
     urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor("label:Task draft");
-  assertAligned(app, taskCardLabel, 1040);
+  assertAligned(app, taskCardLabel, 1120);
 
   for (const [choice, expectedWidth] of [
     ["Full", undefined],
     ["Extra narrow", 600],
     ["Narrow", 640],
-    ["Standard", 1040],
+    ["Standard", 1120],
   ] as const) {
     await app.press("label:Settings");
     await app.waitFor("text:Appearance");

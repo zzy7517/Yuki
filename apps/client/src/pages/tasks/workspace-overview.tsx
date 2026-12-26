@@ -66,7 +66,7 @@ import {
 import { TaskPinMark } from "./priority-badge";
 import { statusName, TaskGlyph } from "./status";
 
-const columnWidth = 1080;
+const columnWidth = 1120;
 const compactRow = 60;
 const statusWidth = 124;
 const projectWidth = 144;

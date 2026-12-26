@@ -1,4 +1,4 @@
-import type { ResizeEdge, WindowRef } from "nsh/desktop";
+import type { ResizeEdge, WindowRef, WindowState } from "nsh/desktop";
 import type { ViewProps, ViewStyle } from "nsh";
 import type { light } from "../components/theme";
 import { colorScheme, context, effect, Image, platform, View } from "nsh";
@@ -63,6 +63,55 @@ export const noWindowChrome: WindowChromeState = {
 export const WindowChrome = context<() => WindowChromeState>(
   () => noWindowChrome,
 );
+
+export type WindowBounds = WindowState["bounds"];
+
+/**
+ * Fit a normal desktop window inside the active display's usable work area (`visibleBounds`).
+ * Returns `null` when the window already fits, preserving restored user bounds and positions.
+ */
+export function fitWindowBounds(
+  bounds: WindowBounds,
+  visible: WindowBounds,
+): WindowBounds | null {
+  if (visible.size.width <= 0 || visible.size.height <= 0) return null;
+  const width = Math.min(bounds.size.width, visible.size.width);
+  const height = Math.min(bounds.size.height, visible.size.height);
+  const maxX = visible.origin.x + visible.size.width - width;
+  const maxY = visible.origin.y + visible.size.height - height;
+  const x = Math.min(Math.max(bounds.origin.x, visible.origin.x), maxX);
+  const y = Math.min(Math.max(bounds.origin.y, visible.origin.y), maxY);
+  if (
+    width === bounds.size.width &&
+    height === bounds.size.height &&
+    x === bounds.origin.x &&
+    y === bounds.origin.y
+  ) {
+    return null;
+  }
+  return { origin: { x, y }, size: { width, height } };
+}
+
+/**
+ * Clamp the initial desktop window once on startup if it overflows the active display's work area
+ * (for example, a 1480×920 default window on a 13" laptop, or bounds restored from a detached
+ * larger monitor). Never overrides fitting restored bounds or maximized/full-screen modes.
+ */
+export function useStartupWindowBoundsGuard(
+  win: Pick<WindowRef, "state" | "setBounds"> | undefined,
+) {
+  if (!win) return;
+  let checked = false;
+  effect(() => {
+    if (checked) return;
+    const state = win.state();
+    if (!state?.display) return;
+    checked = true;
+    if (state.mode !== "normal") return;
+    const fitted = fitWindowBounds(state.bounds, state.display.visibleBounds);
+    if (fitted) win.setBounds(fitted);
+  });
+}
 
 // Restoring a removed frame at
 // runtime crashes AppKit. A hidden title bar keeps its traffic lights, native

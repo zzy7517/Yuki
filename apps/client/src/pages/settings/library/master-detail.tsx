@@ -20,7 +20,6 @@ import {
   icon,
   opacity,
   radius,
-  sizes,
   space,
   weight,
 } from "../../../components/tokens";
@@ -46,6 +45,7 @@ import {
 /** Left list column width share (~30%) and bounds in wide master-detail mode. */
 const masterShare = "30%";
 const masterMinWidth = 256;
+const masterMaxWidth = 400;
 /** Minimum container width that comfortably fits both list and detail columns. */
 const splitPaneMin = 560;
 /** Minimum initial window width assumed to be split before the first layout pass. */
@@ -139,7 +139,7 @@ export function LibraryMasterDetail(props: {
                 flexDirection: "column",
                 width: masterShare,
                 minWidth: masterMinWidth,
-                maxWidth: sizes.panel,
+                maxWidth: masterMaxWidth,
                 flexShrink: 0,
                 backgroundColor: c().surface,
                 borderRightWidth: border.hair,

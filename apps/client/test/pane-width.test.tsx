@@ -17,9 +17,9 @@ test("a width is rounded and held to the pane's range", () => {
 
 test("a width that is not a number is the pane's default", () => {
   expect(clampPaneWidth("sidebar", Number.NaN)).toBe(288);
-  expect(clampPaneWidth("panel", Number.POSITIVE_INFINITY)).toBe(400);
+  expect(clampPaneWidth("panel", Number.POSITIVE_INFINITY)).toBe(360);
   expect(paneLimits.sidebar.fallback).toBe(288);
-  expect(paneLimits.panel.fallback).toBe(400);
+  expect(paneLimits.panel.fallback).toBe(360);
 });
 
 test("a stored width is read back, held to the range, or ignored", () => {
@@ -36,9 +36,9 @@ test("dragging the sidebar's right edge right widens it, the panel's left edge l
   expect(draggedPaneWidth("sidebar", 288, 40)).toBe(328);
   expect(draggedPaneWidth("sidebar", 288, -500)).toBe(260);
   expect(draggedPaneWidth("sidebar", 288, 500)).toBe(420);
-  expect(draggedPaneWidth("panel", 400, -50)).toBe(450);
-  expect(draggedPaneWidth("panel", 400, 500)).toBe(320);
-  expect(draggedPaneWidth("panel", 400, -500)).toBe(720);
+  expect(draggedPaneWidth("panel", 360, -50)).toBe(410);
+  expect(draggedPaneWidth("panel", 360, 500)).toBe(320);
+  expect(draggedPaneWidth("panel", 360, -500)).toBe(720);
 });
 
 test("the task page's rail is held to 240–480, 320 by default (a project page's rail), and widens as its left edge is dragged left", () => {

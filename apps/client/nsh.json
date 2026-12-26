@@ -12,6 +12,18 @@
     "web": "assets/Yuki-Logo.png"
   },
   "schemes": ["yuki"],
+  "window": {
+    "defaultSize": {
+      "width": 1480,
+      "height": 920
+    },
+    "minSize": {
+      "width": 640,
+      "height": 480
+    },
+    "defaultPosition": "center",
+    "restoreBounds": true
+  },
   "web": {
     "base": "/",
     "host": "web-host.js"
