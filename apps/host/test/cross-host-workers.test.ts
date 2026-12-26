@@ -320,7 +320,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       if (
         input.includes("TARGET-P2-WORKER") ||
         input.includes("Need API contract from P2") ||
-        input.includes("Follow-up question 2")
+        input.includes("Human nudges P2 for pong")
       ) {
         p2Prompts.push(input);
         if (p2Prompts.length === 1) {
@@ -331,26 +331,37 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
           said.say("P2 turn 1 complete.");
           return;
         }
-        // Continuation turn woken by queued message from P1: reply back (ping-pong test).
+        if (input.includes("Need API contract from P2")) {
+          // Turn triggered directly by P1's message_worker: same-turn reverse message_worker back to P1 MUST be refused.
+          replies.reverseBlocked = await tools.call("message_worker", {
+            task: `#${p1TaskNumber}`,
+            body: "Immediate reverse pong from P2",
+          });
+          await tools.call("finish_task", {
+            summary: "P2 handled P1 message without reverse ping-pong.",
+          });
+          said.say("P2 handled P1 message.");
+          return;
+        }
+        // Human-triggered turn on P2: messaging P1 is allowed until the rolling 5-minute pair limit (4 exchanges).
         pingPongStep += 1;
         replies[`pong${pingPongStep}`] = await tools.call("message_worker", {
           task: `#${p1TaskNumber}`,
           body: `Pong ${pingPongStep} from P2`,
         });
         await tools.call("finish_task", {
-          summary: `P2 answered ping ${pingPongStep}.`,
+          summary: `P2 sent human-driven pong ${pingPongStep}.`,
         });
-        said.say(`P2 answered ping ${pingPongStep}.`);
+        said.say(`P2 sent pong ${pingPongStep}.`);
         return;
       }
 
       // Source Worker on Project P1: discovers everything, messages P2 while P2 is busy, checks refusals & ping-pong.
       if (
         input.includes("SOURCE-P1-WORKER") ||
-        input.includes("Pong 1 from P2") ||
-        input.includes("Pong 2 from P2")
+        input.includes("Human nudges P1 for ping")
       ) {
-        if (pingPongStep === 0) {
+        if (input.includes("SOURCE-P1-WORKER")) {
           replies.projects = await tools.call("list_projects", {});
           replies.hostRuntimes = await tools.call("list_host_runtimes", {});
           replies.agentsAll = await tools.call("list_agents", {});
@@ -414,8 +425,8 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
           said.say("P1 sent ping 1.");
           return;
         }
-        if (pingPongStep === 1) {
-          // 3rd exchange in pair (A->B, B->A, now A->B) succeeds.
+        if (input.includes("Human nudges P1 for ping 2")) {
+          // 3rd exchange in pair (A->B, human->B->A, human->A->B) succeeds.
           replies.ping2 = await tools.call("message_worker", {
             task: `#${p2TaskNumber}`,
             body: "Follow-up question 2",
@@ -424,7 +435,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
           said.say("P1 sent ping 2.");
           return;
         }
-        // 5th exchange in pair (A->B, B->A, A->B, B->A already done) -> MUST be refused!
+        // 5th exchange in pair (A->B, B->A, A->B, B->A already done within 5m) -> MUST be refused!
         replies.ping3Blocked = await tools.call("message_worker", {
           task: `#${p2TaskNumber}`,
           body: "Third ping should hit guardrail",
@@ -556,14 +567,47 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       expect(queuedData.delivery).toBe("queue");
       expect(queuedData.joined).toBeUndefined();
 
-      // Release P2's turn 1 -> P2 finishes turn 1, then automatically runs turn 2 with queued message.
+      // Release P2's turn 1 -> P2 finishes turn 1, then automatically runs turn 2 with queued message from P1.
+      // Same-turn reverse message_worker back to P1 is refused immediately.
       p2TurnHolding.open();
       await waitRun(world, p2Task.id, "completed", 0);
       await waitRun(world, p2Task.id, "completed", 1);
-      // P2's pong 1 wakes P1 turn 2 -> P1 sends ping 2 -> wakes P2 turn 3 -> P2 sends pong 2 -> wakes P1 turn 3 -> ping 3 blocked!
-      await waitRun(world, p1Task.id, "completed", 1);
+
+      // Human messages clear reverse-sender block; rolling 5-minute pair cap (4 exchanges) still blocks the 5th exchange.
+      const sendHumanToTask = async (taskId: string, text: string) => {
+        const chatId = taskDetail(world, taskId)!.executionConversationId!;
+        await world.send({ conversationId: chatId, text });
+      };
+      await world.call("tasks", "update", {
+        taskId: p2Task.id,
+        status: "in_progress",
+      });
+      await sendHumanToTask(p2Task.id, "Human nudges P2 for pong 1");
       await waitRun(world, p2Task.id, "completed", 2);
+      await waitRun(world, p1Task.id, "completed", 1);
+
+      await world.call("tasks", "update", {
+        taskId: p1Task.id,
+        status: "in_progress",
+      });
+      await sendHumanToTask(p1Task.id, "Human nudges P1 for ping 2");
       await waitRun(world, p1Task.id, "completed", 2);
+      await waitRun(world, p2Task.id, "completed", 3);
+
+      await world.call("tasks", "update", {
+        taskId: p2Task.id,
+        status: "in_progress",
+      });
+      await sendHumanToTask(p2Task.id, "Human nudges P2 for pong 2");
+      await waitRun(world, p2Task.id, "completed", 4);
+      await waitRun(world, p1Task.id, "completed", 3);
+
+      await world.call("tasks", "update", {
+        taskId: p1Task.id,
+        status: "in_progress",
+      });
+      await sendHumanToTask(p1Task.id, "Human nudges P1 for ping 3");
+      await waitRun(world, p1Task.id, "completed", 4);
 
       // 1. Discovery checks.
       expect(replies.projects?.refused).toBe(false);
@@ -626,6 +670,8 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       expect(replies.archivedProjectGet?.refused).toBe(true);
       expect(replies.dup?.refused).toBe(true);
       expect(replies.dup?.text).toMatch(/Duplicate message/);
+      expect(replies.reverseBlocked?.refused).toBe(true);
+      expect(replies.reverseBlocked?.text).toMatch(/Reverse message_worker/);
       expect(replies.pong1?.refused).toBe(false);
       expect(replies.ping2?.refused).toBe(false);
       expect(replies.pong2?.refused).toBe(false);

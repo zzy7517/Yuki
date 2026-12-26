@@ -166,7 +166,12 @@ import { TaskOutputTracker } from "./output";
 import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
-import { WorkerMessageGuard } from "./worker-messages";
+import {
+  resolveConversationTurnChainDepth,
+  resolveTaskTurnOrchestration,
+  WorkerMessageGuard,
+} from "./worker-messages";
+import type { LeaderFactsDelta } from "./leader-facts-delta";
 import {
   LeaderReportBatcher,
   type LeaderReportBatchConfig,
@@ -595,6 +600,8 @@ interface TasksDeps {
     | undefined;
   /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
   leaderReportBatch?: LeaderReportBatchConfig | undefined;
+  /** Optional Leader facts delta store so `get_task` advances read cursors on full reads. */
+  factsDelta?: Pick<LeaderFactsDelta, "markTaskRead"> | undefined;
 }
 
 export class Tasks {
@@ -1864,6 +1871,17 @@ export class Tasks {
             runner: this.#runner,
             questions: this.#questions,
             messageGuard: this.#messageGuard,
+            turnOrchestration: (id, runId) =>
+              resolveTaskTurnOrchestration(
+                {
+                  store: this.#deps.store,
+                  timeline: this.#deps.engine.timeline,
+                  runs: this.#runs,
+                  taskChatId: (tid) => this.#deps.conversations.taskChatId(tid),
+                },
+                id,
+                runId,
+              ),
             replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
             deliverToLeader: (input) => {
               const door = this.#deps.globalLeader?.();
@@ -1922,6 +1940,18 @@ export class Tasks {
             ...(this.#deps.turnOf === undefined
               ? {}
               : { turnOf: this.#deps.turnOf }),
+            turnChainDepth: (a, c) =>
+              resolveConversationTurnChainDepth(
+                {
+                  store: this.#deps.store,
+                  timeline: this.#deps.engine.timeline,
+                  turnOf: this.#deps.turnOf,
+                },
+                a,
+                c,
+              ),
+            onLeaderReadFullTask: (detail) =>
+              this.#onLeaderReadFullTask(detail),
             ...(this.#deps.collaboration === undefined
               ? {}
               : { collab: this.#deps.collaboration }),
@@ -4048,6 +4078,25 @@ export class Tasks {
             hasEarlierReport: selected.hasEarlierReport,
           },
     );
+  }
+
+  #onLeaderReadFullTask(detail: { id: string }): readonly string[] | undefined {
+    const door = this.#deps.globalLeader?.();
+    if (door === null || door === undefined) return undefined;
+    const consumed = this.#leaderReports.consumeReports(
+      door.conversationId,
+      detail.id,
+      (item) => {
+        const run = this.#runs.get(item.runId);
+        return run === undefined || run.reported || run.status === "completed";
+      },
+    );
+    this.#deps.factsDelta?.markTaskRead(door.conversationId, detail.id);
+    if (consumed.length === 0) return undefined;
+    return consumed.flatMap((item) => {
+      const text = item.report?.trim();
+      return text ? [text] : [];
+    });
   }
 }
 
