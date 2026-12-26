@@ -447,6 +447,10 @@ export function ConversationTimeline(props: {
     const next = props.target;
     if (next === observedTarget) return;
     observedTarget = next;
+    shownSending = undefined;
+    clearTapHold();
+    locating = undefined;
+    locatingSignal.set(undefined);
     unseenActivity.set(false);
     seenTail = untracked(tailSignature);
     scroller.reset(!untracked(() => props.restore));

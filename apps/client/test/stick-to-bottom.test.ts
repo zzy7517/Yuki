@@ -502,3 +502,39 @@ test("onScrollEnd snaps to bottom when real distanceFromEnd remains after animat
     animated: false,
   });
 });
+
+test("virtual-list scrollTop jitter on the send layout frame does not detach, while pure upward scroll still detaches", () => {
+  const scroller = createStickToBottom();
+  scroller.onLayout(600);
+  scroller.onContentSizeChange(5600);
+  scroller.onScroll({
+    scrollTop: 5000,
+    contentHeight: 5600,
+    viewportHeight: 600,
+  });
+
+  // User sends: pendingFollow is armed while newly appended rows and recycled cells lay out.
+  expect(scroller.requestStickToBottom({ animated: false })).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+
+  // Same frame: contentHeight mutates (5600 -> 5800) AND an estimated cell re-measurement shifts
+  // scrollTop down by 30px (5000 -> 4970). Must NOT falsely detach.
+  const jitter = scroller.onScroll({
+    scrollTop: 4970,
+    contentHeight: 5800,
+    viewportHeight: 600,
+  });
+  expect(jitter.detachedByUser).toBe(false);
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // A genuine pure user upward scroll (contentHeight unchanged) still detaches immediately.
+  const userScroll = scroller.onScroll({
+    scrollTop: 4940,
+    contentHeight: 5800,
+    viewportHeight: 600,
+  });
+  expect(userScroll.detachedByUser).toBe(true);
+  expect(scroller.snapshot().sticking).toBe(false);
+});

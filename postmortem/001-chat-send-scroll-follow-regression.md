@@ -27,7 +27,7 @@
 - **第一性原理几何上滑判据**（`stick-to-bottom.ts` `onScroll`）：记录上次滚动时的 `prevScrollContentHeight` 与 `prevScrollViewportHeight`，以 `effectiveDeltaUp = min(topUp, bottomUp)` 精确扣除内容收缩与视口扩展钳位；无基线 `prevScrollTop` 时仅在原已溢出且本次未增高时才允许脱离。
 - **消除 `pendingFollow` 早消与虚假距离清零**（`stick-to-bottom.ts`）：`onLayout` 与旧高度 `onScroll` 均不再消费 `pendingFollow`；移除 `distanceFromEnd = 0` 伪写，保留真实余距供 `onScrollEnd` 补滚；在 `sticking && upwardAccum === 0` 且已超出 `2px` 或尚无滚动基线时由 `onContentSizeChange` 补发 `scrollToEnd`。
 - **发送优先级与时序收口**（`conversation-timeline.tsx` / `conversation-state.ts`）：发送时立即清除 `tapHolding`、取消未完成的 `restore`/`locating`、将 `sendingId` effect 前置于 `tailSignature` 之前，并在 `detached` 时使用 `deferToLayout: true` 等 live tail 布局后滚底。
-- **回归守卫**：在 `apps/client/test/stick-to-bottom.test.ts` 新增 5 条状态机回归测试（覆盖输入框回缩钳位、旧高度 `onScroll` 保活、短会话首次溢出、插话收缩与 `onScrollEnd` 补滚；撤回改动后 6/13 失败），在 `apps/client/test/timeline-follow.test.tsx` 新增 3 条端到端回归测试。
+- **回归守卫**：在 `apps/client/test/stick-to-bottom.test.ts` 新增 6 条状态机回归测试（覆盖输入框回缩钳位、旧高度 `onScroll` 保活、短会话首次溢出、插话收缩、发送布局同帧虚拟列表 `scrollTop` 抖动与 `onScrollEnd` 补滚；撤回改动后 7/14 失败），在 `apps/client/test/timeline-follow.test.tsx` 新增 3 条端到端回归测试。
 
 ## 记住什么
 
