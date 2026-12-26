@@ -18,7 +18,7 @@
  */
 import type { AttachmentView, MessageView } from "@yuki/client-contracts";
 import { clearsContext } from "./scope";
-import { IN_FLIGHT } from "./store";
+import { IN_FLIGHT } from "./message-queries";
 
 /** The files a row carries, as the host keeps them in its `data` (`MessageView.data`). */
 export function filesOfRow(message: MessageView): readonly AttachmentView[] {

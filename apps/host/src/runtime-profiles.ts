@@ -7,6 +7,7 @@
  * The database stores only opaque IDs, display labels, and the read-only shared
  * host assets flag — never credentials or filesystem paths.
  */
+import { profileHasWork } from "./work-in-flight";
 import {
   isIsolatedProfileRuntime,
   isMultiAccountRestrictedRuntime,
@@ -537,29 +538,7 @@ export class RuntimeProfiles {
         }
       }
 
-      const busy = this.#store.value<number>(
-        `SELECT 1 FROM agent a WHERE a.profile_id = ? AND (
-          EXISTS (
-            SELECT 1 FROM message m
-             WHERE m.agent_id = a.id
-               AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
-          )
-          OR EXISTS (
-            SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
-             WHERE r.status IN ('queued', 'starting', 'running')
-               AND (
-                 r.agent_id = a.id
-                 OR (r.agent_id IS NULL AND COALESCE(t.assignee_agent, t.created_by_agent) = a.id)
-               )
-          )
-          OR EXISTS (
-            SELECT 1 FROM schedule_run sr
-             WHERE sr.agent_id = a.id AND sr.status = 'running'
-          )
-        )`,
-        profileId,
-      );
-      if (busy) {
+      if (profileHasWork(this.#store, profileId)) {
         throw new Refusal(
           "profile_in_use",
           "This account has active sessions or tasks running. Stop them first.",

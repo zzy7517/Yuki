@@ -13,6 +13,8 @@
 
 [写入草稿或直接创建任务](../../apps/host/src/tasks/proposals.ts)时，三种派单方式都按执行者所在机器选择 Git 工作目录。同一项目、同一父任务下有标题相同的未完成任务时拒绝重复派单，除非明确传入 `allow_duplicate`。直接创建时，等待工作目录检查结束后会再查重。见[跨机 Git 测试](../../apps/host/test/git-projects.test.ts)和[具名智能体测试](../../apps/host/test/leader-roles.test.ts)。
 
+[任务板和草稿](../../apps/host/src/tasks/creation.ts)共用标题、起点和确认时的字段转换规则。[初始状态](../../apps/host/src/tasks/status.ts)缺省为 `todo`，也接受 `backlog`。任务图校验保留内部错误，主机操作保留拒绝码，工具将错误作为 `isError` 文本返回。见[创建规则测试](../../apps/host/test/task-invariants.test.ts)与[工具测试](../../apps/host/test/conversation-tools.test.ts)。
+
 ### 按难度派单
 
 [任务设置](../../apps/client/src/pages/settings/tasks.tsx)复用[设置页 Host 切换器](../../apps/client/src/pages/settings/host-picker.tsx)与[执行者选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)，在所选 Host 维度下统一管理[按难度派单](../../apps/client/src/pages/settings/dispatch-tiers.tsx)与下方「Bug 评审 · 默认评审者」。写入 `tasks.setSettings` 时按 `machineId` 合并持久化 [`tasks.dispatchTiersByHost`](../../apps/host/src/tasks/archiver.ts) 与 `tasks.defaultBugReviewerByHost`，并透明兼容升级前的旧全局 `tasks.dispatchTiers` / `tasks.defaultBugReviewer`（对尚未单独配置过该 Host 的机器自动回退读取旧配置，显式保存该 Host 后互不串味）；旧主机未提供新字段时客户端自动回退兼容路径。按[契约](../../packages/client-contracts/src/dispatch-tiers.ts) 从易到难依次是 `simple`、`normal`、`complex`、`ultra`，每档候选同时支持**该机具名智能体**（`{ agentId }`）与**该机已安装裸运行时**（`{ runtime, model?, thinkingLevel? }`），模型和思考档留空时使用运行方式默认值。另支持全局可选的统一**派单提示词**（`tasks.dispatchPrompt`，上限 2000 字），留空沿用内置 4 档说明，填写后直接写入 `draft_task` / `create_subtask` 的 `tier` 参数描述与 MCP `instructions`。

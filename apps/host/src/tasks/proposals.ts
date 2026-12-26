@@ -1,24 +1,5 @@
-/*
- * What becomes of a proposal: a draft the user decides, or, when the settings say so, the task
- * itself.
- *
- * An agent proposes work with `draft_task` (a task's executor, `tools.ts`) or `draft_task` in a
- * chat (a conversation's agent, `conversation-tools.ts`). Both write the same row of the
- * conversation's timeline (`drafts.ts`); the two differ in who is talking, not in what a proposal
- * is. This file is the one place that turns a settled proposal into a row, so the two tools cannot
- * drift: a draft waiting for the user, or the task at once when the user switched
- * `tasks.createTasksDirectly` on (`archiver.ts` reads the setting on every call, so a change is in
- * effect for the next proposal and no session is opened again).
- *
- * The task itself is made by the board (`board.make`) in the proposing agent's name (`madeBy`), as
- * the user's own confirmation does it: the setting is the user's standing yes, so what the board
- * sees is still the user's call, and the board's checks (the executor on each project's machine,
- * the dependencies, the base) are the ones that refuse it.
- *
- * The duplicate check is here too, because it is the same question of every proposal: a project and
- * a parent that already have an open task with that title do not get a second one unless the caller
- * said it meant it (Multica's `issue create`, which refuses and names the task it found).
- */
+/** Both proposal tools use the same draft format. The user's setting decides
+ * on each call whether to save the draft or create the task immediately. */
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -27,24 +8,124 @@ import type {
   TaskDraftData,
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
-import type { DependencyInput, NewTaskInput, TaskBoard } from "./board";
-import { dispatchText } from "./worker-runtime";
-import type { TaskDrafts } from "./drafts";
-import { finished } from "./status";
-import { landingStatus } from "./drafts";
+import type { TaskBoard } from "./board";
+import { taskFromDraft, taskTitle } from "./creation";
+import {
+  bugReviewProperty,
+  bugReviewSpec,
+  dispatchText,
+  workerProperties,
+  withSkills,
+  type WorkerSelection,
+} from "./worker-runtime";
+import { schema, stringOf } from "./tool-input";
+import { landingStatus, type TaskDrafts } from "./drafts";
+import { finished, startingStatus, STARTING_STATUSES } from "./status";
 
 /** The sentence shared by dispatch instructions and proposal tool descriptions. */
 export const PROPOSAL_CONSTRAINTS_RULE =
   "Preserve key user wording, explicit constraints, and hard project rules verbatim rather than " +
   "paraphrasing them away.";
 
-/**
- * The body a proposal shows, in three parts: what it is for, what the work already knows, and
- * what makes it done. A reader who knows nothing else decides from these, so the goal and the
- * acceptance are not optional. The same words a task's executor and a chat's bot write, since a
- * person reads both.
- */
-export function proposedDescription(input: {
+type ProposalSource = "chat" | "worker";
+type ToolInput = Readonly<Record<string, unknown>>;
+
+/** Workers always delegate under their own task. Only a chat can name the parent or dependencies. */
+export function proposalSchema(source: ProposalSource) {
+  const chat = source === "chat";
+  return schema(
+    {
+      title: {
+        type: "string",
+        description: "A short title for this piece of work",
+      },
+      goal: { type: "string", description: "What it should achieve" },
+      decided: {
+        type: "string",
+        description:
+          "What you have already established, so the executor need not rediscover it",
+      },
+      acceptance: {
+        type: "string",
+        description: "How it will be judged done",
+      },
+      project: {
+        type: "string",
+        description: chat
+          ? "The target project, by name, name@host, path, or id, as list_projects names them. Required when this " +
+            "chat is not bound to a project; optional in a project chat to dispatch work to another project"
+          : "Optional target active project by name, name@host, path, or id, as list_projects names them, to run in another project (including on another host). Omit to stay in this task's project.",
+      },
+      ...workerProperties,
+      bug_review: bugReviewProperty,
+      assignee: {
+        type: "string",
+        description: chat
+          ? "The agent to do it, by name or id, as list_agents names them. It has " +
+            "to run on the machine of the target project: list_agents says which do"
+          : "The agent to do it, by name or id; absent defaults to you on the same machine, or pass `runtime` (from list_host_runtimes) across hosts. It has to run on the target project's machine (see list_agents). What the user's own task would be refused for is refused here, before anything is drafted",
+      },
+      status: {
+        type: "string",
+        ...(chat ? { enum: [...STARTING_STATUSES] } : {}),
+        description: chat
+          ? "todo (starts as soon as it is on the board, the default) or backlog (put on the board and started when the user moves it)"
+          : "todo (the user confirms it and it starts at once, the default) or backlog (it is only put on the board)",
+      },
+      base: {
+        type: "string",
+        description:
+          "The branch, commit or `#N` of another task the worktree starts at; absent is the project checkout's HEAD",
+      },
+      ...(chat
+        ? {
+            parent: {
+              type: "string",
+              description:
+                "The task this one is a subtask of, by #number or id; absent is none. The parent then takes its status from its subtasks",
+            },
+            depends_on: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "The tasks this one waits for, by #number or id: it starts once they are in review or done",
+            },
+          }
+        : {}),
+      allow_duplicate: {
+        type: "boolean",
+        description:
+          "Only when this really is another task of the same name: without it a task already open with this title, in this project and under this parent, is refused and named",
+      },
+    },
+    ["title", "goal", "acceptance"],
+    true,
+  );
+}
+
+export function proposalText(input: ToolInput, source: ProposalSource) {
+  const title = taskTitle(
+    stringOf(input, "title") ?? "",
+    source === "chat" ? "task" : "draft",
+  );
+  // Worker tools have always treated non-string description fields as absent.
+  const fields =
+    source === "chat"
+      ? input
+      : {
+          goal: stringOf(input, "goal"),
+          decided: stringOf(input, "decided"),
+          acceptance: stringOf(input, "acceptance"),
+        };
+  return {
+    title,
+    description: withSkills(proposedDescription(fields), input),
+    askedAssignee: stringOf(input, "assignee")?.trim() ?? "",
+    askedProject: stringOf(input, "project")?.trim() ?? "",
+  };
+}
+
+function proposedDescription(input: {
   goal?: string | undefined;
   decided?: string | undefined;
   acceptance?: string | undefined;
@@ -67,17 +148,29 @@ export function proposedDescription(input: {
   ].join("\n");
 }
 
-/**
- * Reject any `workspace` argument passed to agent task-proposal tools (`draft_task`,
- * `create_subtask`): the host always chooses the workspace mode from the target directory.
- */
-export function rejectWorkspaceArg(
-  input: Readonly<Record<string, unknown>>,
-): void {
+/** Validate these after resolving the executor, before looking up dependent tasks or reviews. */
+export function proposalStart(input: ToolInput) {
   if (input.workspace !== undefined)
     throw new Error(
       "workspace is chosen automatically by the host (isolated worktree for Git repositories) and cannot be specified",
     );
+  const status = startingStatus(stringOf(input, "status"), "tool");
+  const base = stringOf(input, "base")?.trim();
+  return { status, ...(base ? { base } : {}) };
+}
+
+export function proposalExecution(
+  input: ToolInput,
+  selected: WorkerSelection | undefined,
+) {
+  const review = bugReviewSpec(input.bug_review);
+  return {
+    ...(selected?.dispatch ? { dispatch: selected.dispatch } : {}),
+    ...(review ? { bugReview: review } : {}),
+    ...(selected?.modelOverride
+      ? { modelOverride: selected.modelOverride }
+      : {}),
+  };
 }
 
 /** The user, as the board names whoever a call acts for. The setting is their yes; they act. */
@@ -136,11 +229,7 @@ export class TaskProposals {
     return this.#deps.directly();
   }
 
-  /**
-   * Write the proposal: the task and its card at once when the setting is on, else the draft the
-   * user confirms, edits or discards. The task first: a board that refuses it leaves no row saying
-   * a task was asked for that never was.
-   */
+  /** For direct creation, write the card only after the board accepts the task. */
   async write(proposal: Proposal): Promise<ProposalWritten> {
     const { data, agentId, conversationId } = proposal;
     // All dispatch paths have resolved the executor by now. Use its checkout for
@@ -190,17 +279,16 @@ export class TaskProposals {
     proposal.beforeCreate?.();
     // A competing proposal may have created the task while the workspace was probed.
     placement();
-    // The task in the maker's name, as the user's own confirmation makes it: the board still acts
-    // for the user, since the setting is what says a proposal may become a task unasked.
+    // The user authorized direct creation. Credit the agent that proposed the work.
     const [task] = this.#deps.board.make(
       {
-        tasks: [{ ...this.#inputOf(data, agentId), review }],
+        tasks: [{ ...taskFromDraft(data, assignee), review }],
         conversationId,
         ...(data.parentId === undefined
           ? {}
           : { parent: data.parentId, delegated: data.delegated }),
         ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
-        status: landingStatus(data, undefined),
+        status: landingStatus(data),
         workspace,
         madeBy: agentId,
         ...(proposal.chainDepth !== undefined && proposal.chainDepth > 0
@@ -221,30 +309,6 @@ export class TaskProposals {
           ? {}
           : { turnMessageId: proposal.turnMessageId }),
       }),
-    };
-  }
-
-  /** A proposal as the board reads a new task: its executor absent is the agent proposing it. */
-  #inputOf(data: TaskDraftData, agentId: string): NewTaskInput {
-    return {
-      title: data.title,
-      description: data.description,
-      assignee: data.assignee ?? agentId,
-      modelOverride: data.modelOverride,
-      dispatch: data.dispatch,
-      ...(data.dependsOn === undefined || data.dependsOn.length === 0
-        ? {}
-        : {
-            dependsOn: data.dependsOn.map(
-              (edge): DependencyInput => ({
-                task: edge.taskId,
-                requireDone: edge.requireDone,
-              }),
-            ),
-          }),
-      ...(data.base === undefined || data.base === ""
-        ? {}
-        : { base: data.base }),
     };
   }
 }

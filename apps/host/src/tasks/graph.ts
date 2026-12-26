@@ -100,6 +100,26 @@ interface Derived {
   reason: "subtasks" | "all_cancelled";
 }
 
+/** Missing task references inside the graph, board and tools have no Wire problem code. */
+export function requireTask<T extends GraphTask>(
+  reference: string,
+  task: T | undefined,
+): T {
+  if (task === undefined) throw new Error(`no such task: ${reference}`);
+  return task;
+}
+
+/** During batch validation there is no waiting task yet. Existing edges can
+ * still change requireDone after their target was cancelled. */
+export function checkNewDependency(
+  target: GraphTask,
+  waiter?: GraphTask,
+): void {
+  if (target.status !== "cancelled") return;
+  const blocked = waiter ? `${nameOf(waiter)} cannot` : "nothing can";
+  throw new Error(`${nameOf(target)} is cancelled, so ${blocked} wait for it`);
+}
+
 /** A task as a reader names it: `#12 "Title"`. */
 export const nameOf = (task: Pick<GraphTask, "number" | "title">): string =>
   `#${task.number} "${task.title}"`;
@@ -301,18 +321,13 @@ export class TaskGraph {
    * `requireDone` is always allowed.
    */
   checkEdge(taskId: string, dependsOnId: string): void {
-    const task = this.#tasks.get(taskId);
-    const target = this.#tasks.get(dependsOnId);
-    if (task === undefined) throw new Error(`no such task: ${taskId}`);
-    if (target === undefined) throw new Error(`no such task: ${dependsOnId}`);
+    const task = requireTask(taskId, this.#tasks.get(taskId));
+    const target = requireTask(dependsOnId, this.#tasks.get(dependsOnId));
     if (taskId === dependsOnId)
       throw new Error(`${nameOf(task)} cannot wait for itself`);
     if (this.dependenciesOf(taskId).some((e) => e.dependsOnId === dependsOnId))
       return;
-    if (target.status === "cancelled")
-      throw new Error(
-        `${nameOf(target)} is cancelled, so ${nameOf(task)} cannot wait for it`,
-      );
+    checkNewDependency(target, task);
     // The two cycles the tree makes by itself, said plainly.
     if (this.ancestorsOf(taskId).some((t) => t.id === dependsOnId))
       throw new Error(
@@ -347,10 +362,8 @@ export class TaskGraph {
    * for it.
    */
   checkParent(taskId: string, parentId: string): void {
-    const task = this.#tasks.get(taskId);
-    const parent = this.#tasks.get(parentId);
-    if (task === undefined) throw new Error(`no such task: ${taskId}`);
-    if (parent === undefined) throw new Error(`no such task: ${parentId}`);
+    const task = requireTask(taskId, this.#tasks.get(taskId));
+    const parent = requireTask(parentId, this.#tasks.get(parentId));
     if (task.parentId === parentId) return;
     if (
       taskId === parentId ||
@@ -361,35 +374,25 @@ export class TaskGraph {
       );
     // Match checkEdge's ancestor/descendant refusal rules even when `parent.runsWithChildren` is true.
     const above = [parent, ...this.ancestorsOf(parentId)];
-    const aboveIds = new Set(above.map((t) => t.id));
     const below = [task, ...this.descendantsOf(taskId)];
-    const belowIds = new Set(below.map((t) => t.id));
-    for (const sub of below) {
-      const dep = this.dependenciesOf(sub.id).find((e) =>
-        aboveIds.has(e.dependsOnId),
+    const parentCycle = (cycle: string) =>
+      new Error(
+        `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, ${cycle}${TREE_HINT}`,
       );
-      if (dep !== undefined) {
-        const target = this.#tasks.get(dep.dependsOnId);
-        if (target !== undefined) {
-          throw new Error(
-            `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, #${sub.number} → #${target.number} → #${sub.number}${TREE_HINT}`,
-          );
+    const checkCrossing = (from: GraphTask[], to: GraphTask[]) => {
+      const targets = new Map(to.map((target) => [target.id, target]));
+      for (const source of from) {
+        for (const edge of this.dependenciesOf(source.id)) {
+          const target = targets.get(edge.dependsOnId);
+          if (target)
+            throw parentCycle(
+              `#${source.number} → #${target.number} → #${source.number}`,
+            );
         }
       }
-    }
-    for (const anc of above) {
-      const dep = this.dependenciesOf(anc.id).find((e) =>
-        belowIds.has(e.dependsOnId),
-      );
-      if (dep !== undefined) {
-        const target = this.#tasks.get(dep.dependsOnId);
-        if (target !== undefined) {
-          throw new Error(
-            `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, #${anc.number} → #${target.number} → #${anc.number}${TREE_HINT}`,
-          );
-        }
-      }
-    }
+    };
+    checkCrossing(below, above);
+    checkCrossing(above, below);
     const after = new TaskGraph(
       [...this.#tasks.values()].map((t) =>
         t.id === taskId ? { ...t, parentId } : t,
@@ -397,10 +400,7 @@ export class TaskGraph {
       this.#edges,
     );
     const cycle = after.#cycle(taskId);
-    if (cycle !== undefined)
-      throw new Error(
-        `${nameOf(task)} cannot be a subtask of ${nameOf(parent)}: that would close a cycle, ${cycle}${TREE_HINT}`,
-      );
+    if (cycle !== undefined) throw parentCycle(cycle);
   }
 
   /**
