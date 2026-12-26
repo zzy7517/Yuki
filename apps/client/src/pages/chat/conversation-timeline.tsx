@@ -569,12 +569,13 @@ export function ConversationTimeline(props: {
     } finally {
       captureAnchor = undefined;
     }
-    if (!latest || disposed || locating) return;
-    const index = rows().findIndex((row) => row.id === latest.id);
+    const place = latest;
+    if (!place || disposed || locating) return;
+    const index = rows().findIndex((row) => row.id === place.id);
     if (index < 0) return;
     transcriptList?.scrollToIndex({
       index,
-      viewOffset: -latest.offset,
+      viewOffset: -place.offset,
       animated: false,
     });
   }
