@@ -29,6 +29,7 @@ import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
 import { Descriptions, Disclosure, Selectable } from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
+import { AskCard } from "./ask";
 
 /** Height of the proposal header. */
 const cardHeaderHeight = 32;
@@ -486,12 +487,78 @@ export function Question(props: {
   sheet?: boolean;
   keys?: boolean;
 }) {
+  const host = useHost();
+  const native = () => {
+    const { ask, conversationId, replyId } = props.item;
+    return ask &&
+      conversationId &&
+      replyId &&
+      host.can("conversations.answerAsk")
+      ? { ask, conversationId, replyId }
+      : undefined;
+  };
+  // Key by request so a follow-up on the same reply starts with empty controls.
+  function NativeAnswer() {
+    return (
+      <If when={native()} else={<Label>{props.item.prompt}</Label>}>
+        {(current) => (
+          <Each
+            of={[current()]}
+            key={(request) =>
+              JSON.stringify([request.replyId, request.ask.requestId])
+            }
+          >
+            {(request) => (
+              <AskCard
+                inline={props.sheet}
+                keys={props.keys}
+                ask={request().ask}
+                conversationId={request().conversationId}
+                messageId={request().replyId}
+                agentId={props.item.agentId}
+                onDone={props.onDone}
+              />
+            )}
+          </Each>
+        )}
+      </If>
+    );
+  }
   return (
     <If
-      when={props.sheet}
-      else={<QuestionCard item={props.item} keys={props.keys} />}
+      when={props.item.ask}
+      else={
+        <If
+          when={props.sheet}
+          else={<QuestionCard item={props.item} keys={props.keys} />}
+        >
+          <QuestionForm {...props} />
+        </If>
+      }
     >
-      <QuestionForm {...props} />
+      <If when={props.sheet} else={<NativeAnswer />}>
+        <SmoothScroll style={grow} scrollbar={false}>
+          <View style={{ padding: space[16], gap: space[12] }}>
+            <NativeAnswer />
+            <If when={props.onConversation}>
+              <Button
+                label={uiText("openConversation")}
+                tone="ghost"
+                size={control.touch}
+                onPress={() => props.onConversation?.()}
+              />
+            </If>
+            <If when={props.onSource}>
+              <Button
+                label={uiText("jumpToSource")}
+                tone="ghost"
+                size={control.touch}
+                onPress={() => props.onSource?.()}
+              />
+            </If>
+          </View>
+        </SmoothScroll>
+      </If>
     </If>
   );
 }

@@ -4,6 +4,41 @@ import { expect, open, test } from "nsh/test";
 // box and the send button, on a phone sheet and on the desktop's dialog alike.
 const context = "The import job needs a store before Friday";
 
+for (const scenario of ["native-panel", "native-sheet"]) {
+  test(`${scenario} keeps all native questions and submits one structured answer`, async () => {
+    const app = await open("./fixtures/global-question.tsx", {
+      width: scenario === "native-panel" ? 800 : 390,
+      height: 900,
+      locale: "en-US",
+      platform: "web",
+      urlScheme: `yuki://fixture/${scenario}`,
+    });
+    await app.waitFor("text:Which database should we use?");
+    expect(app.shows("text:Use a replica?")).toBe(true);
+    await app.press("label:SQLite. Single file");
+    expect(app.enabled("label:Send")).toBe(false);
+    expect(app.shows("Not sent")).toBe(true);
+    await app.press("label:No");
+    await app.press("label:Send");
+    await app.waitFor(
+      'text:conversations.answerAsk:{"conversationId":"group","messageId":"r","requestId":"c1","answer":{"kind":"answered","answers":{"database":{"selected":["SQLite"]},"replica":{"selected":["No"]}}}}',
+    );
+  });
+}
+
+test("a native question never falls back to a flat answer on an older host", async () => {
+  const app = await open("./fixtures/global-question.tsx", {
+    width: 390,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "yuki://fixture/native-readonly",
+  });
+  await app.waitFor("text:Which database should we use?");
+  expect(app.shows("label:Your answer")).toBe(false);
+  expect(app.shows("text:Send answer")).toBe(false);
+});
+
 for (const width of [1440, 1024, 390])
   test(`at ${width}px the question dialog has the question, its context, the options and the answer box`, async () => {
     const app = await open("./fixtures/global-question.tsx", {

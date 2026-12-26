@@ -93,3 +93,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                | 本地排查      |
 | 040  | 2026-12-26 | [搁置任务选择「不回答」后没有继续](040-parked-question-skip-stalled.md)                                       | 本地排查      |
 | 041  | 2026-12-26 | [旧消息误消了刚发出的追问](041-previous-message-canceled-question.md)                                         | 本地排查      |
+| 042  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](042-native-question-flattened-in-panel.md)                                 | 本地排查      |

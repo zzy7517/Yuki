@@ -42,6 +42,8 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 请求期间禁用重复点击。切机、切项目、离开面板或重新检查后，旧回执不再跳转。任务列表推送即使先于创建回执到达也不作废请求。验证见[面板和工作区测试](../../apps/client/test/layerfs.test.tsx)。
 
+[问答弹层和聊天侧栏](../../apps/client/src/pages/chat/approvals.tsx)遇到原生提问时，按主机声明的 `conversations.answerAsk` 和问题中的会话、回复定位信息显示[原生问答卡片](../../apps/client/src/pages/chat/ask.tsx)。缺少能力或定位信息时只读，不把多题及保密字段合并成单条答复。见[问答回归](../../apps/client/test/global-question.test.tsx)。
+
 全局 Leader [待我处理](../task-reports.md#全局-leader-右栏的待我处理)以 `inbox.review` 识别按事项展示的主机，各类操作再按 [hello.ops 和来源状态](../../apps/client/src/pages/chat/needs-you-model.ts)过滤。私聊配对同时需要 `channels.confirmPair` 与 `channels.rejectPair`。
 
 主机声明 `taskWorkspace.sessionHistory` 时，顶栏双气泡才显示[跨任务的临时会话列表](../workspace/README.md#找回任务临时会话)。它与各任务自己的 `sessionList`、`sessionCreate` 分开判断。

@@ -31,6 +31,8 @@ import { bindCardKeys, CardKeys } from "./card-keys";
 export function AskCard(props: {
   ask: ChatAsk;
   inline?: boolean;
+  /** The docked panel owns shortcuts while it is open. */
+  keys?: boolean;
   conversationId: string;
   messageId: string;
   agentId: string | null;
@@ -48,10 +50,10 @@ export function AskCard(props: {
           q.replyId === props.messageId && q.questionId === props.ask.requestId,
       )?.id ?? `ask:${props.messageId}`;
   const keyed = (): boolean =>
-    !props.inline && CardKeys()({ kind: "question", id: cardId() });
+    !props.inline &&
+    (props.keys ?? CardKeys()({ kind: "question", id: cardId() }));
   const { busy: submitting, submit } = questionSubmission(cardId);
-  const busy = (): boolean =>
-    submitting() || (Boolean(props.inline) && host.state().status !== "open");
+  const busy = (): boolean => submitting() || host.state().status !== "open";
   const instant = () => {
     const question = props.ask.questions[0];
     return (
@@ -181,7 +183,7 @@ export function AskCard(props: {
                   <Choice
                     label={option().label}
                     hint={option().description}
-                    showHint={props.inline}
+                    showHint={props.inline || props.keys !== undefined}
                     selected={selected(question().id).includes(option().label)}
                     disabled={busy()}
                     onPress={() => choose(question(), option().label)}
