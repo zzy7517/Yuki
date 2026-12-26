@@ -32,7 +32,7 @@ const root = resolve(import.meta.dirname, "..");
 /** Prebuilt Android runtime archive published with the pinned nsh version. */
 export const ANDROID_RUNTIME = {
   archive: "nsh-android.tar.gz",
-  sha256: "8e7db98cfb1d75a935d58d217caa8c65e40b36fcc2cd178bb3b30bca4ae2bfad",
+  sha256: "4684cd0e68c5d2620d7906829942a6c2854c7e9c6095bf5af72810ef7eb69fec",
 };
 
 const VALID_ABIS = new Set(["arm64-v8a", "armeabi-v7a", "x86_64"]);

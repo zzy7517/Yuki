@@ -201,7 +201,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  '@botiverse/oar@0.157.0': 927cade5e726554255984d42b238afc3f0713d7cef8dc2c77fa5297bd0c475e9
+  '@botiverse/oar@0.159.1': e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2
 
 importers:
 
@@ -235,8 +235,8 @@ importers:
   apps/client:
     dependencies:
       '@botiverse/oar':
-        specifier: 0.157.0
-        version: 0.157.0(patch_hash=927cade5e726554255984d42b238afc3f0713d7cef8dc2c77fa5297bd0c475e9)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -269,8 +269,8 @@ importers:
   apps/host:
     dependencies:
       '@botiverse/oar':
-        specifier: 0.157.0
-        version: 0.157.0(patch_hash=927cade5e726554255984d42b238afc3f0713d7cef8dc2c77fa5297bd0c475e9)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@mastra/core':
         specifier: 1.91.0
         version: 1.91.0(express@5.3.0)(zod@4.6.7)
@@ -349,8 +349,8 @@ importers:
   apps/remote:
     dependencies:
       '@botiverse/oar':
-        specifier: 0.157.0
-        version: 0.157.0(patch_hash=927cade5e726554255984d42b238afc3f0713d7cef8dc2c77fa5297bd0c475e9)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/browser-engine':
         specifier: '*'
         version: link:../../packages/browser-engine
@@ -498,8 +498,8 @@ importers:
   packages/runtimes:
     dependencies:
       '@botiverse/oar':
-        specifier: 0.157.0
-        version: 0.157.0(patch_hash=927cade5e726554255984d42b238afc3f0713d7cef8dc2c77fa5297bd0c475e9)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
@@ -736,8 +736,8 @@ packages:
     engines: {node: '>=24'}
     hasBin: true
 
-  '@botiverse/oar@0.157.0':
-    resolution: {integrity: sha512-0U/R0kqpjhhZLPhuRdQ40+euogRo+bJjShSW/FqHuco8OFQoFqS00aA9phrr6DtWfeWCTREzjriXOg6JOBX4ag==}
+  '@botiverse/oar@0.159.1':
+    resolution: {integrity: sha512-K9hp472X4EinYFmSOAC6eWVCw7VfR9XspUBnwSWauFkzdrhk7Sm2JXothH/aU3CkWA/wT9CQzq5tAeOkiCrekA==}
     engines: {node: '>=24.0.0'}
     peerDependencies:
       '@cursor/sdk': 1.5.3
@@ -3479,7 +3479,7 @@ snapshots:
       - zod
     optional: true
 
-  '@botiverse/oar@0.157.0(patch_hash=927cade5e726554255984d42b238afc3f0713d7cef8dc2c77fa5297bd0c475e9)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
+  '@botiverse/oar@0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
     dependencies:
       '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
       cross-spawn: 7.1.2

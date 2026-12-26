@@ -31,6 +31,7 @@ import {
   UnsupportedOptionError,
   type AnswerQuestionOutcome,
   type AvailableInstallation,
+  type CommandEntry,
   type ContextBreakdown,
   type ContextUsage,
   type ControlOutcome,
@@ -127,6 +128,7 @@ import {
 } from "./native-children";
 import { Children } from "./children";
 import { cleanSessionTitle } from "../conversations/naming";
+import { sessionCommands } from "./commands";
 import { sessionTitle } from "./title";
 import { restored, SessionContext, type ContextSaved } from "./context";
 import {
@@ -832,6 +834,13 @@ interface LiveOptions extends LiveStart {
   onIdle: (live: Live) => void;
   onContext: (live: Live, saved: ContextSaved) => void;
   onTitle?: ((record: SessionRecord, title: string) => void) | undefined;
+  onCommands?:
+    | ((
+        record: SessionRecord,
+        commands: readonly CommandEntry[],
+        observedAt: string,
+      ) => void)
+    | undefined;
   /** The session is on an SSH machine or local SessionBroker; `closed` is told when the machine says it is over there. */
   remote?: boolean | undefined;
   /** True when the session lives on a draining older local SessionBroker generation. */
@@ -989,6 +998,42 @@ export class Live {
   } | null = null;
   /** Native tasks the runtime is tracking beside the turn. */
   readonly #tasks = new Map<string, ShownTask>();
+  /** Executable slash commands last advertised by this live session (undefined until observed). */
+  #commands: readonly CommandEntry[] | undefined;
+  #commandsObservedAt: string | undefined;
+
+  get availableCommands():
+    | {
+        readonly commands: readonly CommandEntry[];
+        readonly observedAt: string;
+      }
+    | undefined {
+    if (this.#commands === undefined || this.#commandsObservedAt === undefined)
+      return undefined;
+    return {
+      commands: this.#commands,
+      observedAt: this.#commandsObservedAt,
+    };
+  }
+
+  #recordCommands(
+    commands: readonly CommandEntry[],
+    onCommands: (
+      record: SessionRecord,
+      commands: readonly CommandEntry[],
+      observedAt: string,
+    ) => void,
+    receivedAt?: number,
+  ): void {
+    const observedAt = new Date(
+      typeof receivedAt === "number" && Number.isFinite(receivedAt)
+        ? receivedAt
+        : Date.now(),
+    ).toISOString();
+    this.#commands = commands;
+    this.#commandsObservedAt = observedAt;
+    onCommands(this.record, commands, observedAt);
+  }
 
   constructor(options: LiveOptions) {
     this.record = options.record;
@@ -1091,26 +1136,61 @@ export class Live {
     // of an agent's context in a project is titled too: the title names the chat of the turn the
     // runtime titled it in (`Titles.chatOf`), not whichever chat was open first.
     const onTitle = record.purpose === "chat" ? options.onTitle : undefined;
-    // An open/resume reply may be the only frame with a title. With no cursor oar
-    // only delivers future frames. Keep the separate event stream at its existing position.
+    const onCommands =
+      record.purpose === "chat" || record.purpose === "task"
+        ? options.onCommands
+        : undefined;
+    if (onCommands && this.#skipBefore !== null) {
+      let latest:
+        | { commands: readonly CommandEntry[]; receivedAt: number }
+        | undefined;
+      for (const past of options.session.records()) {
+        if (past.seq > this.#skipBefore) break;
+        const cmds = sessionCommands(
+          this.record.runtime,
+          this.session.id,
+          past,
+        );
+        if (cmds !== undefined)
+          latest = { commands: cmds, receivedAt: past.receivedAt };
+      }
+      if (latest !== undefined)
+        this.#recordCommands(latest.commands, onCommands, latest.receivedAt);
+    }
+    // An open/resume reply or startup notification may be the only frame with a title or
+    // available commands. With no cursor oar only delivers future frames. Keep the separate
+    // event stream at its existing position.
     const frameCursor =
       cursor ??
-      (onTitle ? { sessionId: options.session.id, afterSeq: -1 } : undefined);
+      (onTitle || onCommands
+        ? { sessionId: options.session.id, afterSeq: -1 }
+        : undefined);
     this.#offFrames =
-      record.runtime === "claude" || onTitle !== undefined
-        ? options.session.rawEvents((record) => {
+      record.runtime === "claude" ||
+      onTitle !== undefined ||
+      onCommands !== undefined
+        ? options.session.rawEvents((frame) => {
             // As below: a reader must not be taken down by what it told.
             try {
-              if (this.#skipBefore !== null && record.seq <= this.#skipBefore)
+              if (this.#skipBefore !== null && frame.seq <= this.#skipBefore)
                 return;
-              if (this.record.runtime === "claude") this.#context.frame(record);
+              if (this.record.runtime === "claude") this.#context.frame(frame);
               if (onTitle) {
                 const title = sessionTitle(
                   this.record.runtime,
                   this.session.id,
-                  record,
+                  frame,
                 );
                 if (title !== undefined) onTitle(this.record, title);
+              }
+              if (onCommands) {
+                const cmds = sessionCommands(
+                  this.record.runtime,
+                  this.session.id,
+                  frame,
+                );
+                if (cmds !== undefined)
+                  this.#recordCommands(cmds, onCommands, frame.receivedAt);
               }
             } catch (error) {
               options.warn(
@@ -2455,6 +2535,10 @@ export class Sessions {
   }
 
   #titles: SessionTitles | undefined;
+  readonly #knownCommands = new Map<
+    string,
+    { readonly commands: readonly CommandEntry[]; readonly observedAt: string }
+  >();
 
   useChatTitles(titles: SessionTitles): void {
     this.#titles = titles;
@@ -3444,6 +3528,45 @@ export class Sessions {
   /** The runtime session that is open for this one, while one is. */
   live(recordId: string): Live | undefined {
     return this.#live.get(recordId);
+  }
+
+  /**
+   * Executable slash commands last observed from a live session, or from the
+   * bounded per-(machine, runtime, cwd) in-memory cache when the target session
+   * has not opened or advertised commands yet. A live session's explicit report
+   * (including `[]`) is authoritative over the cache.
+   */
+  observedCommands(options: {
+    sessionId?: string | null | undefined;
+    machineId: string;
+    runtime: string;
+    cwd: string;
+  }):
+    | {
+        readonly commands: readonly CommandEntry[];
+        readonly observedAt: string;
+        readonly live: boolean;
+      }
+    | undefined {
+    const live =
+      options.sessionId != null
+        ? this.#live.get(options.sessionId)?.availableCommands
+        : undefined;
+    if (live !== undefined) {
+      return {
+        commands: live.commands,
+        observedAt: live.observedAt,
+        live: true,
+      };
+    }
+    const key = `${options.machineId}\0${options.runtime}\0${options.cwd}`;
+    const cached = this.#knownCommands.get(key);
+    if (cached === undefined) return undefined;
+    return {
+      commands: cached.commands,
+      observedAt: cached.observedAt,
+      live: false,
+    };
   }
 
   /**
@@ -5990,6 +6113,14 @@ export class Sessions {
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
       onTitle: this.#onTitle,
+      onCommands: (sessionRecord, commands, observedAt) =>
+        this.#rememberCommands(
+          remote?.machineId ?? this.#primary.id,
+          sessionRecord.runtime,
+          sessionRecord.cwd,
+          commands,
+          observedAt,
+        ),
       ...(remote === null
         ? {}
         : {
@@ -6541,6 +6672,23 @@ export class Sessions {
   }
 
   // Task runs can share a session. Keep its name on that session, never on the task.
+  #rememberCommands(
+    machineId: string,
+    runtime: string,
+    cwd: string,
+    commands: readonly CommandEntry[],
+    observedAt: string,
+  ): void {
+    const key = `${machineId}\0${runtime}\0${cwd}`;
+    this.#knownCommands.delete(key);
+    this.#knownCommands.set(key, { commands, observedAt });
+    while (this.#knownCommands.size > 128) {
+      const oldest = this.#knownCommands.keys().next().value;
+      if (oldest === undefined) break;
+      this.#knownCommands.delete(oldest);
+    }
+  }
+
   readonly #onTitle = (record: SessionRecord, raw: string): void => {
     if (record.taskId === null) {
       this.#titles?.fromSession(record, raw);

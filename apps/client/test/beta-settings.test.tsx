@@ -236,7 +236,7 @@ for (const withSsh of [true, false]) {
     async () => {
       const app = await open(fixture, {
         width: 1200,
-        height: 900,
+        height: 1040,
         locale: "en-US",
         urlScheme:
           "yuki://fixture/single-full-dynamic" + (withSsh ? "-with-ssh" : ""),
@@ -258,7 +258,7 @@ for (const withSsh of [true, false]) {
 test("removed filter waits for explicit recovery and a service switch clears both selections", async () => {
   const app = await open(fixture, {
     width: 1200,
-    height: 900,
+    height: 1040,
     locale: "en-US",
     urlScheme: "yuki://fixture/full-dynamic",
   });
@@ -297,7 +297,7 @@ function libraryCalls(app: Awaited<ReturnType<typeof open>>) {
 test("Skills, MCP and Beta share one explicit target across global pages", async () => {
   const app = await open(fixture, {
     width: 1280,
-    height: 920,
+    height: 1040,
     locale: "en-US",
     urlScheme: "yuki://fixture/full",
   });

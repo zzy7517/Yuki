@@ -1,4 +1,8 @@
-import type { Runtime, AvailableInstallation } from "@botiverse/oar";
+import type {
+  AvailableInstallation,
+  CommandEntry,
+  Runtime,
+} from "@botiverse/oar";
 import type {
   InventoryKind,
   InventoryItem,
@@ -68,22 +72,55 @@ export async function readList(
   }
 }
 
+/** Project live/cached session commands into a whitelisted `RuntimeList` (`view: "context"`). */
+export function observedCommandList(
+  commands: readonly CommandEntry[],
+  observedAt: string,
+  partial = false,
+): RuntimeList {
+  return {
+    kind: "ok",
+    observedAt,
+    partial,
+    view: "context",
+    items: commands.map((item) => project(item)),
+  };
+}
+
 export async function readSlash(
   runtime: Runtime,
   cwd: string,
   pluginCommands: readonly SlashEntry[] = [],
+  observedCommands?: readonly CommandEntry[],
 ): Promise<SlashList> {
   const found = await runtime.installation?.().catch(() => undefined);
   if (found?.kind !== "available")
     return {
-      commands: slashCatalog([], [], pluginCommands),
-      status: pluginCommands.length > 0 ? "partial" : "unavailable",
+      commands: slashCatalog(observedCommands ?? [], [], pluginCommands),
+      status:
+        observedCommands !== undefined || pluginCommands.length > 0
+          ? "partial"
+          : "unavailable",
     };
   const [commands, skills] = await Promise.all([
     readList(runtime, cwd, "commands", found),
     readList(runtime, cwd, "skills", found),
   ]);
-  const lists = [commands, skills];
+  const effectiveCommands: RuntimeList =
+    commands.kind === "ok"
+      ? commands
+      : observedCommands !== undefined
+        ? observedCommandList(
+            observedCommands,
+            "",
+            commands.kind === "unavailable",
+          )
+        : commands;
+  const mergedCommands =
+    commands.kind === "ok"
+      ? [...commands.items, ...(observedCommands ?? [])]
+      : (observedCommands ?? []);
+  const lists = [effectiveCommands, skills];
   const status = lists.every((list) => list.kind === "unsupported")
     ? pluginCommands.length > 0
       ? "partial"
@@ -102,7 +139,7 @@ export async function readSlash(
   return {
     status,
     commands: slashCatalog(
-      commands.kind === "ok" ? commands.items : [],
+      mergedCommands,
       skills.kind === "ok" ? skills.items : [],
       pluginCommands,
     ),

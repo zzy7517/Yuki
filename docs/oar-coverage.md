@@ -1,17 +1,17 @@
 # Yuki 的 OAR 接入说明
 
-主机、客户端、远端程序和运行时包固定使用 [@botiverse/oar 0.157.0](https://github.com/botiverse/oar/releases/tag/v0.157.0)。功能取决于安装的 CLI 版本、账号、项目目录和适配器。本文列的是产品入口，开发者 API 的每个参数未必都有对应的界面选项。
+主机、客户端、远端程序和运行时包固定使用 [@botiverse/oar 0.159.1](https://github.com/botiverse/oar/releases/tag/v0.159.1)。功能取决于安装的 CLI 版本、账号、项目目录和适配器。本文列的是产品入口，开发者 API 的每个参数未必都有对应的界面选项。
 
 ## 在当前项目里能用什么
 
 单聊输入 `/` 查询当前成员的命令和 Skills。选择候选项会填入草稿，发送后由对应 CLI 解释。输入命令前缀可以筛选，菜单支持翻页和刷新。切换成员、运行时、机器或项目时会重新查询。
 
-- 菜单合并原生命令、别名和可手动调用的 Skills，排除已禁用或明确禁止手动调用的 Skills，标出手动调用权限未知的条目。模型调用权限单独展示。
+- 菜单合并原生命令、别名、活跃会话实时上报的命令（ACP `available_commands_update` 与握手 `availableCommands`，并按 `(machineId, runtime, cwd)` 进程内缓存供同项目新会话复用）和可手动调用的 Skills，排除已禁用或明确禁止手动调用的 Skills，标出手动调用权限未知的条目。模型调用权限单独展示。
 - `/clear` 和 `/new` 在客户端重置上下文。单独发送 `/compact` 时优先使用运行时压缩接口。群聊和任务输入框没有单聊的斜杠菜单。
-- 在桌面端对话的「上下文」里，展开成员的「查看项目可用功能」，再选择命令、Skills、MCP 服务或工具。列表区分不支持、读取失败、部分结果和空结果。Agent 设置页不显示这些清单。
-- [项目清单](https://github.com/botiverse/oar/blob/v0.157.0/docs/spec/inventory.md)反映运行时在该目录中发现的条目。会话实际加载的工具还受权限和启动选项影响。部分适配器只能列出 MCP 工具。
+- 在桌面端对话的「上下文」里，展开成员的「查看项目可用功能」，再选择命令、Skills、MCP 服务或工具。独立命令查询不受支持时，命令标签页回退展示该工作目录最近活跃会话上报的命令（`view: "context"`）。列表区分不支持、读取失败、部分结果和空结果。Agent 设置页不显示这些清单。
+- [项目清单](https://github.com/botiverse/oar/blob/v0.159.1/docs/spec/inventory.md)反映运行时在该目录中发现的条目。会话实际加载的工具还受权限和启动选项影响。部分适配器只能列出 MCP 工具。
 
-[输入框](../apps/client/src/pages/chat/composer.tsx) · [清单查询](../apps/host/src/conversations/inventory.ts) · [SSH 转发](../apps/host/src/ssh/runtimes.ts)
+[输入框](../apps/client/src/pages/chat/composer.tsx) · [清单查询](../apps/host/src/conversations/inventory.ts) · [会话命令采集](../apps/host/src/sessions/commands.ts) · [SSH 转发](../apps/host/src/ssh/runtimes.ts)
 
 ## 会话与智能体
 
@@ -26,7 +26,7 @@
 | 会话记录       | 在活跃会话确认后，主机将仍保留的事件写入数据目录下的 `voyages/capture-*/session.jsonl`。即使应用了 OAR 的脱敏规则，文件仍可能含有私密输入、回复和工具数据。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | DSH 听写       | 单聊选择识别器，导入标准 16 kHz 单声道 PCM16 WAV，转写后填入草稿。文件上限取识别器限制与 2,950,000 字节的较小值。音频发到智能体所在机器，云端识别可能产生费用。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
-[消息交接](../apps/host/src/conversations/handoff.ts) · [原生事件归属](https://github.com/botiverse/oar/blob/v0.157.0/docs/spec/attribution.md) · [手动派发](https://github.com/botiverse/oar/blob/v0.157.0/docs/spec/subagents.md)
+[消息交接](../apps/host/src/conversations/handoff.ts) · [原生事件归属](https://github.com/botiverse/oar/blob/v0.159.1/docs/spec/attribution.md) · [手动派发](https://github.com/botiverse/oar/blob/v0.159.1/docs/spec/subagents.md)
 
 ## 运行时管理
 
