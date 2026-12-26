@@ -363,11 +363,13 @@ function ComposerBody(
     describe,
     onSubmit: () => outboxSignal()?.send(),
     escape: ({ isBlank }) => {
-      // Unified Escape stack: overlays -> open tray/panel -> cancel rewind -> pull latest held -> stop reply.
+      // Unified Escape stack: overlays -> open tray/panel -> cancel queued edit -> cancel rewind -> pull latest held -> stop reply.
       if (overlayShowing()) return undefined;
       if (expandedDetail()) return () => expandedDetail.set(null);
       if (dictationOpen()) return () => dictationOpen.set(false);
       const currentOutbox = outboxSignal();
+      if (currentOutbox?.editingQueued())
+        return () => currentOutbox.cancelQueuedEdit();
       if (store.rewinding()) return () => currentOutbox?.cancelRewind();
       const boxEmpty = isBlank();
       if (boxEmpty && currentOutbox?.heldQueue.isBusy()) {
@@ -596,6 +598,7 @@ function ComposerBody(
     store,
     origin,
     conversationId,
+    active: () => props.active !== false,
     projectId: () => props.projectId,
     kind: () => props.kind ?? "group",
     group: () => props.group,
@@ -782,6 +785,24 @@ function ComposerBody(
           >
             {uiText("typingGuardDockedNotice")}
           </Label>
+        </View>
+      </If>
+      <If when={outbox.editingQueued()}>
+        <View
+          testID="queued-edit-banner"
+          style={{ ...row, gap: space[8], justifyContent: "space-between" }}
+        >
+          <Label variant="small" tone="muted" style={{ flex: 1, minWidth: 0 }}>
+            {uiText("queueEditingBanner")}
+          </Label>
+          <Button
+            label={uiText("cancel")}
+            exit
+            tone="ghost"
+            size={control.sm}
+            labelVariant="caption"
+            onPress={() => outbox.cancelQueuedEdit()}
+          />
         </View>
       </If>
       <If when={store.rewinding()}>
@@ -991,7 +1012,15 @@ function ComposerBody(
             }}
             canAttach={takesFiles() && props.canAttach !== false}
             onAttach={pickFiles}
-            disabled={!sendable()}
+            editingQueued={Boolean(outbox.editingQueued())}
+            disabled={
+              outbox.editingQueued()
+                ? outbox.savingQueuedEdit() ||
+                  limits.tooLong() ||
+                  state().blank ||
+                  blocked()
+                : !sendable()
+            }
             onSend={outbox.send}
             onStop={props.writing ? stopConversation : undefined}
           >

@@ -912,6 +912,7 @@ export function registerProduct(deps: ProductDeps): Product {
     workspaceTasks: workspaceTaskMetas,
     pendingMemberStatus: (conversation, agentId) =>
       tasks.pendingMemberStatus(conversation, agentId),
+    queuedEditLease: (messageId) => engine.editLockOf(messageId),
   });
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
@@ -2854,6 +2855,40 @@ export function registerProduct(deps: ProductDeps): Product {
         args.string("messageId"),
       ),
     })),
+    op(wire, "conversations", "editQueuedLock", async (args) => {
+      const conversationId = args.string("conversationId");
+      const result = await engine.lockQueuedEdit(
+        conversationId,
+        args.string("messageId"),
+      );
+      return { conversationId, ...result };
+    }),
+    op(wire, "conversations", "editQueuedUnlock", (args) => {
+      const conversationId = args.string("conversationId");
+      return {
+        conversationId,
+        unlocked: engine.unlockQueuedEdit(
+          conversationId,
+          args.string("messageId"),
+        ),
+      };
+    }),
+    op(wire, "conversations", "editQueuedSave", (args) => {
+      const conversationId = args.string("conversationId");
+      const rawBlocks = args.raw("blocks");
+      const blocks = Array.isArray(rawBlocks)
+        ? (rawBlocks as [number, number][])
+        : undefined;
+      const result = engine.saveQueuedEdit(
+        conversationId,
+        args.string("messageId"),
+        {
+          text: args.string("text"),
+          ...(blocks !== undefined ? { blocks } : {}),
+        },
+      );
+      return { conversationId, ...result };
+    }),
     // A one-seat chat can take a queued message back and deliver it into the turn under way.
     op(wire, "conversations", "deliverNow", async (args) => {
       const conversationId = args.string("conversationId");

@@ -12,6 +12,7 @@ import {
 } from "../../services/artifacts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import { paneLimits } from "../../app/pane-width";
+import { bindZenRightPanel, useZenLayout } from "../../app/zen-layout";
 import { workspacesOf } from "../../services/bindings";
 import {
   Button,
@@ -90,6 +91,7 @@ export function TaskChatLayout(props: {
   const state = props.state;
   const host = useHost();
   const c = colors();
+  const zen = useZenLayout();
   /** Whether the workspace is shown, once the reader has said so with the button in the chat's bar. */
   const workspaceChosen = signal<boolean | undefined>(undefined);
   const workspaceOpen = () => workspaceChosen() ?? props.layout === "desktop";
@@ -122,8 +124,13 @@ export function TaskChatLayout(props: {
   });
   const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
   const hasArtifacts = () => !props.docked && host.can("artifacts.list");
+  const canDock = () => canBrowse() || hasArtifacts();
+  const workspaceShown = () =>
+    workspaceOpen() &&
+    canDock() &&
+    !(props.layout === "desktop" && zen.zenMode());
   const collapsedArtifactCount = computed(() =>
-    hasArtifacts() && !workspaceOpen()
+    hasArtifacts() && !workspaceShown()
       ? countScopedArtifacts(host, { taskId: props.id })
       : 0,
   );
@@ -137,10 +144,17 @@ export function TaskChatLayout(props: {
       { count },
     );
   };
-  const canDock = () => canBrowse() || hasArtifacts();
-  const workspaceShown = () => workspaceOpen() && canDock();
+  if (!props.docked) {
+    bindZenRightPanel({
+      available: () => props.layout === "desktop" && canDock(),
+      open: () => workspaceOpen(),
+      reveal: () => workspaceChosen.set(true),
+    });
+  }
   const links = createWorkspaceLinks(canBrowse, () =>
-    workspaceChosen.set(true),
+    props.layout === "desktop"
+      ? zen.revealRightPanel((open) => workspaceChosen.set(open))
+      : workspaceChosen.set(true),
   );
   const centerController = taskTabs(host, props.id);
   // Leaving the task ends unsent tabs. Tab selection only changes visibility.
@@ -440,8 +454,14 @@ export function TaskChatLayout(props: {
                     size={actionSize()}
                     iconSize={icon.md}
                     iconTestID="task-workspace-toggle"
-                    expanded={workspaceOpen()}
-                    onPress={() => workspaceChosen.set(!workspaceOpen())}
+                    expanded={workspaceShown()}
+                    onPress={() =>
+                      props.layout === "desktop"
+                        ? zen.toggleRightPanel(workspaceOpen(), (open) =>
+                            workspaceChosen.set(open),
+                          )
+                        : workspaceChosen.set(!workspaceOpen())
+                    }
                   />
                 </If>
                 <If when={!compact() && !item().archivedAt}>

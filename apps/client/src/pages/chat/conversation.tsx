@@ -20,6 +20,7 @@ import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
 import { computed, effect, signal, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../app/desktop-panel";
+import { bindZenRightPanel, useZenLayout } from "../../app/zen-layout";
 import { paneWidth } from "../../app/pane-width";
 import {
   Button,
@@ -261,6 +262,7 @@ export function Conversation(props: {
   const text = useText();
   const c = colors();
   const desktopPanel = useDesktopPanel();
+  const zen = useZenLayout();
   const panel = signal<PanelTab>("NeedsYou");
   const drawer = signal(false);
   const workspace = signal(false);
@@ -273,7 +275,8 @@ export function Conversation(props: {
   function showFiles() {
     if (props.layout === "desktop" || globalHome()) {
       panel.set("Files");
-      if (props.layout === "desktop") desktopPanel.set(true);
+      if (props.layout === "desktop")
+        zen.revealRightPanel((open) => desktopPanel.set(open));
       else drawer.set(true);
       return;
     }
@@ -564,7 +567,15 @@ export function Conversation(props: {
   /** A desktop's panel, which draws the waiting cards itself when open and active. */
   const panelColumn = () =>
     !browsing() && hasPanel() && props.layout === "desktop";
-  const panelOpen = () => panelColumn() && desktopPanel.open();
+  const panelOpen = () =>
+    panelColumn() && desktopPanel.open() && !zen.zenMode();
+  if (!props.embedded && !props.taskHeader) {
+    bindZenRightPanel({
+      available: () => panelColumn(),
+      open: () => desktopPanel.open(),
+      reveal: () => desktopPanel.set(true),
+    });
+  }
   /** True only when the docked desktop panel actually renders `panel-waiting` for this chat. */
   const panelHandlesWaiting = () =>
     panelOpen() && !(globalHome() && host.can("inbox.review"));
@@ -583,7 +594,7 @@ export function Conversation(props: {
     );
   };
   function togglePanel() {
-    desktopPanel.set(!desktopPanel.open());
+    zen.toggleRightPanel(desktopPanel.open(), (open) => desktopPanel.set(open));
   }
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
@@ -671,7 +682,8 @@ export function Conversation(props: {
       return;
     }
     props.onTask(id);
-    if (props.layout === "desktop") desktopPanel.set(true);
+    if (props.layout === "desktop")
+      zen.revealRightPanel((open) => desktopPanel.set(open));
     else if (!phone()) drawer.set(true);
   }
   /** Jump straight to a question, even when the reply is many pages back. */
@@ -1432,6 +1444,10 @@ export function Conversation(props: {
                   }
                   retryFor={retryFor}
                   onEditMessage={capabilities().edit ? editMessage : undefined}
+                  searchActive={
+                    !centerShowingOther() &&
+                    (!props.embedded || !!props.focusComposer)
+                  }
                   answering={
                     // This host says who answers; an older host's chat of one is read by its member.
                     hasProjectChats(host) && !historical()

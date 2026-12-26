@@ -98,6 +98,10 @@ interface ViewDeps {
     conversation: ConversationRecord,
     agentId: string,
   ) => MemberStatus | undefined;
+  /** Active editing lease for a queued message, if any. */
+  queuedEditLease?: (
+    messageId: string,
+  ) => { editingStartedAt: number; expiresAt: number } | undefined;
 }
 
 export class Views {
@@ -108,6 +112,7 @@ export class Views {
   readonly #workspaceTask: ViewDeps["workspaceTask"];
   readonly #workspaceTasks: ViewDeps["workspaceTasks"];
   readonly #pendingMemberStatus: ViewDeps["pendingMemberStatus"];
+  readonly #queuedEditLease: ViewDeps["queuedEditLease"];
 
   constructor(deps: ViewDeps) {
     this.#conversations = deps.conversations;
@@ -117,6 +122,7 @@ export class Views {
     this.#workspaceTask = deps.workspaceTask;
     this.#workspaceTasks = deps.workspaceTasks;
     this.#pendingMemberStatus = deps.pendingMemberStatus;
+    this.#queuedEditLease = deps.queuedEditLease;
   }
 
   #workspaceTaskOf(
@@ -279,7 +285,45 @@ export class Views {
 
   timeline(conversationId: string): TimelineSection {
     const { messages, hasMore } = this.history(conversationId, {});
-    return { messages, hasMore, held: [] };
+    const repliesByTrigger = new Map<string, MessageView[]>();
+    for (const row of messages) {
+      if (row.author === "agent" && row.replyToId) {
+        const list = repliesByTrigger.get(row.replyToId) ?? [];
+        list.push(row);
+        repliesByTrigger.set(row.replyToId, list);
+      }
+    }
+    const held: MessageView[] = [];
+    for (const row of messages) {
+      if (
+        row.author !== "user" ||
+        row.kind !== "message" ||
+        row.data.delivery !== "queue"
+      )
+        continue;
+      const replies = repliesByTrigger.get(row.id);
+      if (
+        !replies ||
+        replies.length === 0 ||
+        replies.some((reply) => reply.status !== "queued")
+      )
+        continue;
+      const lease = this.#queuedEditLease?.(row.id);
+      held.push(
+        lease
+          ? {
+              ...row,
+              data: {
+                ...row.data,
+                editing: true,
+                editingStartedAt: lease.editingStartedAt,
+                editingExpiresAt: lease.expiresAt,
+              },
+            }
+          : row,
+      );
+    }
+    return { messages, hasMore, held };
   }
 
   /** Start at the cursor, so a byte cut never leaves a hole. One oversized row travels

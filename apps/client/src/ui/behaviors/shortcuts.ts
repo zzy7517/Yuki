@@ -7,6 +7,10 @@
 export const shortcuts = {
   /** Opens the command palette. */
   palette: "mod+k",
+  /** Toggles transient Zen layout mode on desktop (hides/restores sidebars without overwriting preferences). */
+  zen: "mod+.",
+  /** Opens in-conversation timeline search. */
+  find: "mod+f",
   /** Saves what is being edited: a file in the workspace, a skill. */
   save: "mod+s",
   /** Sends a form's field, where Enter starts a new line; leaves a code block. */

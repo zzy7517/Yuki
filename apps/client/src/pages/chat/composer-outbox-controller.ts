@@ -5,7 +5,8 @@ import type {
 } from "@yuki/client-contracts";
 import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
-import { computed, effect, signal } from "nsh";
+import type { PasteRange } from "@yuki/client-contracts/composer-draft";
+import { computed, effect, lifecycle, signal, untracked } from "nsh";
 import type { EditorHandle } from "../../components/editor/editor";
 import { chatText, type serialize } from "../../components/editor";
 import { showToast } from "../../components/toast";
@@ -25,33 +26,47 @@ import {
   retryOutgoing,
 } from "./composer-draft";
 import { deliveries, type Delivery } from "./outbox";
+import {
+  QUEUED_EDIT_RENEW_INTERVAL_MS,
+  resolveQueuedEditSaveDecision,
+  shouldRenewQueuedEditLease,
+  supportsInPlaceQueuedEdit,
+  type QueuedEditSession,
+} from "./queued-message-edit";
 
 type Host = ReturnType<typeof useHost>;
 type DraftStore = ReturnType<typeof openComposerDraft>;
 type ArtifactsList = ReturnType<typeof useArtifactsList>;
 
-export type HeldBusyKind = "pull" | "drop";
+export type HeldBusyKind = "pull" | "drop" | "edit" | "save";
 
 export interface HeldQueueController {
   busyKind: (id: string) => HeldBusyKind | undefined;
   isBusy: () => boolean;
   notice: () => string;
-  take: (message: MessageView, kind: HeldBusyKind) => Promise<boolean>;
+  setNotice: (text: string) => void;
+  editingId: () => string | undefined;
+  supportsInPlaceEdit: () => boolean;
+  take: (message: MessageView, kind: "pull" | "drop") => Promise<boolean>;
+  startEdit: (message: MessageView) => Promise<boolean>;
+  focusEditor: () => void;
   canPullLatest: () => boolean;
   pullLatest: () => Promise<boolean>;
 }
 
 /**
- * Shared recall/drop controller for held (server-queued) messages and failed queued sends.
- * Both `HeldMessages` row controls and empty-composer `Esc` / `↑` pull-back share one
- * reactive per-message `busyMap` and error notice so rapid presses never double-recall the
- * same row and concurrent row actions never clobber each other's busy state.
+ * Shared recall/drop/in-place-edit controller for held (server-queued) messages and failed queued
+ * sends. Both `HeldMessages` row controls and empty-composer `Esc` / `↑` pull-back share one
+ * reactive per-message `busyMap` and error notice so rapid presses never double-recall or
+ * double-lock the same row.
  */
 export function createHeldQueueController(options: {
   host: Host;
   conversationId: () => string;
   held: () => readonly MessageView[];
   queuing?: () => readonly Delivery[];
+  editingId?: () => string | undefined;
+  onStartEdit?: (message: MessageView) => Promise<boolean>;
   onPullBack: (text: string) => void;
   onRestoreFailed?: (message: Outgoing) => void;
   onSettled: () => void;
@@ -64,9 +79,12 @@ export function createHeldQueueController(options: {
     return () => clearTimeout(timer);
   });
 
+  const supportsInPlaceEdit = () =>
+    Boolean(options.onStartEdit) && supportsInPlaceQueuedEdit(options.host);
+
   async function take(
     message: MessageView,
-    kind: HeldBusyKind,
+    kind: "pull" | "drop",
   ): Promise<boolean> {
     if (busyMap().has(message.id)) return false;
     busyMap.update((current) => {
@@ -109,6 +127,29 @@ export function createHeldQueueController(options: {
     }
   }
 
+  async function startEdit(message: MessageView): Promise<boolean> {
+    if (!supportsInPlaceEdit() || !options.onStartEdit) {
+      return take(message, "pull");
+    }
+    if (busyMap().has(message.id)) return false;
+    busyMap.update((current) => {
+      const next = new Map(current);
+      next.set(message.id, "edit");
+      return next;
+    });
+    notice.set("");
+    try {
+      return await options.onStartEdit(message);
+    } finally {
+      busyMap.update((current) => {
+        if (!current.has(message.id)) return current;
+        const next = new Map(current);
+        next.delete(message.id);
+        return next;
+      });
+    }
+  }
+
   const latestFailedQueued = () => {
     const entries = options.queuing?.() ?? [];
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -130,7 +171,8 @@ export function createHeldQueueController(options: {
   async function pullLatest(): Promise<boolean> {
     const held = options.held();
     if (held.length > 0) {
-      return take(held[held.length - 1]!, "pull");
+      const latest = held[held.length - 1]!;
+      return supportsInPlaceEdit() ? startEdit(latest) : take(latest, "pull");
     }
     const failed = latestFailedQueued();
     if (failed && options.onRestoreFailed) {
@@ -144,7 +186,12 @@ export function createHeldQueueController(options: {
     busyKind: (id) => busyMap().get(id),
     isBusy: () => busyMap().size > 0,
     notice,
+    setNotice: (text) => notice.set(text),
+    editingId: () => options.editingId?.(),
+    supportsInPlaceEdit,
     take,
+    startEdit,
+    focusEditor: () => options.onSettled(),
     canPullLatest,
     pullLatest,
   };
@@ -158,6 +205,7 @@ export function createComposerOutboxController(options: {
   store: DraftStore;
   origin: string;
   conversationId: string;
+  active?: () => boolean;
   projectId: () => string | undefined;
   kind: () => string;
   group: () => boolean;
@@ -194,6 +242,202 @@ export function createComposerOutboxController(options: {
 }) {
   const { host, store, origin, conversationId } = options;
   const outgoing = () => store.outgoing();
+  const editingQueued = signal<QueuedEditSession | undefined>(undefined);
+  const savingQueuedEdit = signal(false);
+
+  function cloneDoc(doc: DocNode | null | undefined): DocNode | null {
+    if (!doc || isBlankDoc(doc)) return null;
+    try {
+      return JSON.parse(JSON.stringify(doc)) as DocNode;
+    } catch {
+      return null;
+    }
+  }
+
+  function restoreStashedDoc(stashed: DocNode | null) {
+    if (stashed && !isBlankDoc(stashed)) {
+      options.setDocProgrammatically(stashed);
+    } else {
+      options.clearEditorProgrammatically();
+    }
+    options.flushDraft(true);
+  }
+
+  function keepAsOrdinaryDraftAfterSend() {
+    editingQueued.set(undefined);
+    options.flushDraft(true);
+    heldQueue.setNotice(uiText("queueEditSentKeptDraft"));
+    options.editor().focus();
+  }
+
+  async function startEditQueued(message: MessageView): Promise<boolean> {
+    const current = untracked(editingQueued);
+    if (current?.messageId === message.id) {
+      options.editor().focus();
+      return true;
+    }
+    try {
+      const answer = await host.call<ConversationResults["editQueuedLock"]>(
+        "conversations",
+        "editQueuedLock",
+        { conversationId, messageId: message.id },
+      );
+      if (!answer.locked) {
+        heldQueue.setNotice(uiText("queueEditCannotLock"));
+        options.editor().focus();
+        return false;
+      }
+      // If switching from another queued row, unlock the previous one while keeping the
+      // original user draft stashed from before queued editing began.
+      const stashedDoc = current
+        ? current.stashedDoc
+        : cloneDoc(options.editor().doc());
+      if (current) {
+        void host
+          .call("conversations", "editQueuedUnlock", {
+            conversationId,
+            messageId: current.messageId,
+          })
+          .catch(() => {});
+      }
+      const blocks = Array.isArray(message.data.blocks)
+        ? (message.data.blocks as PasteRange[])
+        : undefined;
+      editingQueued.set({
+        messageId: message.id,
+        originalText: message.text,
+        originalBlocks: blocks,
+        stashedDoc,
+        expiresAt: answer.expiresAt,
+      });
+      options.setDocProgrammatically(
+        chatText.read({
+          text: message.text,
+          blocks,
+          mentions: options.mentionRefs(),
+        }),
+      );
+      options.editor().focus();
+      return true;
+    } catch (error) {
+      heldQueue.setNotice(
+        uiText("queuePullFailed", { reason: problemText(error) }),
+      );
+      options.editor().focus();
+      return false;
+    }
+  }
+
+  function cancelQueuedEdit(opts?: { unlock?: boolean }) {
+    const session = untracked(editingQueued);
+    if (!session) return;
+    editingQueued.set(undefined);
+    restoreStashedDoc(session.stashedDoc);
+    if (opts?.unlock !== false && host.can("conversations.editQueuedUnlock")) {
+      void host
+        .call("conversations", "editQueuedUnlock", {
+          conversationId,
+          messageId: session.messageId,
+        })
+        .catch(() => {});
+    }
+    options.editor().focus();
+  }
+
+  async function saveQueuedEdit(): Promise<boolean> {
+    const session = untracked(editingQueued);
+    if (!session || savingQueuedEdit()) return false;
+    const sent = options.out.read();
+    const row = options.held().find((m) => m.id === session.messageId);
+    const hasAttachments =
+      Array.isArray(row?.data.attachments) && row.data.attachments.length > 0;
+    const decision = resolveQueuedEditSaveDecision(session, {
+      text: sent.text,
+      blocks: sent.blocks,
+      hasAttachments,
+    });
+    if (decision === "empty") return false;
+    if (decision === "unchanged") {
+      cancelQueuedEdit({ unlock: true });
+      return true;
+    }
+    savingQueuedEdit.set(true);
+    try {
+      const answer = await host.call<ConversationResults["editQueuedSave"]>(
+        "conversations",
+        "editQueuedSave",
+        {
+          conversationId,
+          messageId: session.messageId,
+          text: sent.text,
+          ...(sent.blocks && sent.blocks.length > 0
+            ? { blocks: sent.blocks }
+            : {}),
+        },
+      );
+      if (!answer.saved) {
+        // The row already ran or vanished while saving: keep edited text as an ordinary draft.
+        keepAsOrdinaryDraftAfterSend();
+        return false;
+      }
+      editingQueued.set(undefined);
+      restoreStashedDoc(session.stashedDoc);
+      options.editor().focus();
+      return true;
+    } catch (error) {
+      heldQueue.setNotice(
+        uiText("queueEditSaveFailed", { reason: problemText(error) }),
+      );
+      return false;
+    } finally {
+      savingQueuedEdit.set(false);
+    }
+  }
+
+  // If the queued row leaves the queue while being edited (e.g. lease expired away and it ran),
+  // seamlessly preserve the user's edited wording as an ordinary composer draft.
+  effect(() => {
+    const session = editingQueued();
+    const held = options.held();
+    if (!session || savingQueuedEdit()) return;
+    if (!held.some((item) => item.id === session.messageId)) {
+      untracked(() => keepAsOrdinaryDraftAfterSend());
+    }
+  });
+
+  // Renew the editing lease only while this conversation is visible and the window is active.
+  effect(() => {
+    const session = editingQueued();
+    const shouldRenew = shouldRenewQueuedEditLease({
+      editing: Boolean(session),
+      active: options.active ? options.active() : true,
+      lifecycleState: lifecycle(),
+    });
+    if (!session || !shouldRenew || !host.can("conversations.editQueuedLock"))
+      return;
+    const messageId = session.messageId;
+    const renew = () => {
+      if (untracked(editingQueued)?.messageId !== messageId) return;
+      void host
+        .call<ConversationResults["editQueuedLock"]>(
+          "conversations",
+          "editQueuedLock",
+          { conversationId, messageId },
+        )
+        .then((answer) => {
+          if (
+            !answer.locked &&
+            untracked(editingQueued)?.messageId === messageId &&
+            !untracked(savingQueuedEdit)
+          ) {
+            keepAsOrdinaryDraftAfterSend();
+          }
+        })
+        .catch(() => {});
+    };
+    const timer = setInterval(renew, QUEUED_EDIT_RENEW_INTERVAL_MS);
+    return () => clearInterval(timer);
+  });
 
   const flush = () =>
     void drainOutbox(store, host, origin, conversationId, (answer) =>
@@ -295,6 +539,10 @@ export function createComposerOutboxController(options: {
   }
 
   function send() {
+    if (untracked(editingQueued)) {
+      void saveQueuedEdit();
+      return;
+    }
     if (!options.sendable()) return;
     const editor = options.editor();
     options.flushDraft();
@@ -447,6 +695,8 @@ export function createComposerOutboxController(options: {
     conversationId: () => conversationId,
     held: options.held,
     queuing,
+    editingId: () => editingQueued()?.messageId,
+    onStartEdit: startEditQueued,
     onPullBack: prepend,
     onRestoreFailed: restore,
     onSettled: () => options.editor().focus(),
@@ -456,6 +706,10 @@ export function createComposerOutboxController(options: {
     outgoing,
     queuing,
     heldQueue,
+    editingQueued,
+    savingQueuedEdit,
+    cancelQueuedEdit,
+    saveQueuedEdit,
     flush,
     prepend,
     restore,

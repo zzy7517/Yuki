@@ -124,6 +124,10 @@ import {
   isArtifactDeleted,
   type OpenArtifactInput,
 } from "../../services/artifacts";
+import {
+  searchHighlightPlugin,
+  TimelineSearchHighlight,
+} from "./timeline-search";
 
 /** Every block of a reply (process, text, widget, question, time)
  * sits this far from the next, on every screen size. */
@@ -300,6 +304,7 @@ const MessageTextActions = context<MessageTextActionsValue>({
 const messageShownPlugins: TextPlugin[] = [
   shownMentions({ read: () => MessageTextActions().onMember }),
   shownFiles(),
+  searchHighlightPlugin(),
 ];
 const messageAgentPlugins: TextPlugin[] = [
   ...messageShownPlugins,
@@ -1680,6 +1685,10 @@ export function Message(props: {
       </If>
     </>
   );
+  const searchHighlight = TimelineSearchHighlight();
+  const isActiveSearchHit = () =>
+    Boolean(searchHighlight.query()) &&
+    searchHighlight.activeMessageId() === item().id;
   return (
     <MessageTextActions.Provider
       value={{
@@ -1688,6 +1697,7 @@ export function Message(props: {
       }}
     >
       <View
+        testID={isActiveSearchHit() ? "search-active-row" : undefined}
         onMouseEnter={reveal.onMouseEnter}
         onMouseLeave={reveal.onMouseLeave}
         onFocusIn={reveal.onFocusIn}
@@ -1704,6 +1714,12 @@ export function Message(props: {
                 ? 0
                 : space[16],
           paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+          ...(isActiveSearchHit()
+            ? {
+                backgroundColor: c().overlay,
+                borderRadius: radius.md,
+              }
+            : {}),
         }}
       >
         <If when={item().author === "user"}>
