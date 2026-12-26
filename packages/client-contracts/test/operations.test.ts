@@ -86,20 +86,18 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   };
   const legacy: Args["status"] = { taskId: "task" };
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("save");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("pullRequest");
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("setComparison");
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("syncBranch");
-  expect(OPERATION_ACTIONS.taskWorkspace).toEqual(
-    expect.arrayContaining([
-      "createPullRequest",
-      "queuePullRequest",
-      "previewPullRequest",
-      "pullRequestProgress",
-      "push",
-    ]),
-  );
-  // @ts-expect-error Publishing a branch requires a task binding.
-  const publish: Args["createPullRequest"] = { conversationId: "c" };
-  expect(publish).not.toHaveProperty("taskId");
+  for (const removed of [
+    "createPullRequest",
+    "queuePullRequest",
+    "previewPullRequest",
+    "pullRequestProgress",
+    "push",
+  ]) {
+    expect(OPERATION_ACTIONS.taskWorkspace).not.toContain(removed);
+  }
   const choose: Args["setComparison"] = {
     conversationId: "c",
     directoryId: "d",

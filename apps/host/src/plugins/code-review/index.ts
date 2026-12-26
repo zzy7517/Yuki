@@ -48,14 +48,6 @@ export class CodeReviewPlugin implements HostPlugin {
     return CODE_REVIEW_PLUGIN_ID;
   }
 
-  /** Never start a review or open a disabled plugin's database for a PR. */
-  latestSummary(taskId: string, directoryId: string): string | undefined {
-    const report = this.#store?.latestReport(taskId, directoryId);
-    return report
-      ? `Previous review (${report.baseRef}, ${report.headSha}): ${report.summary}`
-      : undefined;
-  }
-
   activate(ctx: HostPluginContext): void {
     const store = new CodeReviewStore(
       join(ctx.dataDir, "plugins", "code-review.db"),

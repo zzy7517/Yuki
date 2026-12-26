@@ -1,4 +1,3 @@
-import { TaskWorkspace } from "../src/tasks/task-workspace";
 import * as workspace from "../src/tasks/workspace";
 /*
  * Tasks run (`tasks/runner.ts` with `runs.ts`, `workspace.ts` and `tools.ts`): a task made
@@ -1789,135 +1788,6 @@ describe("a task's run", () => {
       await world.stop();
     }
   });
-
-  it.each([true, false])(
-    "queues a workspace PR only for its actual executor turn and consumes the request once (success %s)",
-    async (success) => {
-      const gate = latch();
-      let requestId = "";
-      const answers: { text: string; refused: boolean }[] = [];
-      const publish = { title: "Update login", body: "Verified locally" };
-      const ada = model(
-        async (turn, tools) => {
-          await holdsUntil(turn, gate);
-          answers.push(
-            await served(tools).call("create_pull_request", {
-              requestId,
-              ...publish,
-            }),
-          );
-        },
-        async (turn, tools) => {
-          const call = (args: Record<string, unknown>) =>
-            served(tools).call("create_pull_request", args);
-          answers.push(await call({ requestId: "unknown", ...publish }));
-          answers.push(await call({ requestId }));
-          answers.push(await call({ requestId, ...publish }));
-          answers.push(await call({ requestId, ...publish }));
-          turn.say("Done.");
-        },
-      );
-      const { world, task, agent } = await yard({
-        runtimes: [claude(ada.turn)],
-        plain: true,
-      });
-      const preview = vi
-        .spyOn(TaskWorkspace.prototype, "previewPullRequest")
-        .mockResolvedValue({
-          version: "v1",
-          repo: "github.com/team/demo",
-          branch: "topic",
-          base: "main",
-          changeCount: 1,
-          paths: ["file"],
-          title: "",
-          body: "",
-        });
-      const material = vi
-        .spyOn(TaskWorkspace.prototype, "pullRequestMaterial")
-        .mockResolvedValue("## Test plan");
-      const create = vi
-        .spyOn(TaskWorkspace.prototype, "createPullRequest")
-        .mockResolvedValue({
-          existing: false,
-          branch: "topic",
-          pullRequest: {
-            number: 1,
-            url: "https://github.com/team/demo/pull/1",
-            state: "draft",
-          },
-        });
-      try {
-        if (!success) create.mockRejectedValueOnce(new Error("Lost response"));
-        const made = await task({ title: "Work" });
-        await page(world, made.id);
-        const run = await runIs(world, made.id, "running");
-        await turnUnderWay(world, run.sessionId!);
-        const target = {
-          taskId: made.id,
-          directoryId: "dir",
-          branch: "topic",
-          expectedAgentId: agent.id,
-          draft: true,
-        };
-        const queue = (extra: Record<string, unknown>) =>
-          world.call<{ messageId: string }>(
-            "taskWorkspace",
-            "queuePullRequest",
-            {
-              ...target,
-              ...extra,
-            },
-          );
-        await refused(queue({}), "branch_changed");
-        await refused(
-          queue({ previewVersion: "v1", expectedAgentId: "other" }),
-          "leader_changed",
-        );
-        requestId = (await queue({ previewVersion: "v1" })).messageId;
-        await refused(queue({ previewVersion: "v1" }), "pr_pending");
-        const progress = () =>
-          world.call("taskWorkspace", "pullRequestProgress", target);
-        expect(await progress()).toEqual({ stage: "queued" });
-        expect(create).not.toHaveBeenCalled();
-        gate.open();
-        await until(() => answers.length === 5, "PR tool replies");
-        expect(ada.told).toHaveLength(2);
-        expect(ada.told[0]?.steered).toEqual([]);
-        expect(ada.told[1]?.input).toContain(requestId);
-        expect(answers.map((a) => a.refused)).toEqual([
-          true,
-          true,
-          false,
-          !success,
-          true,
-        ]);
-        expect(answers[2]?.text).toContain("Test plan");
-        expect(answers[3]?.text).toContain(
-          success ? "/pull/1" : "Lost response",
-        );
-        expect(create).toHaveBeenCalledExactlyOnceWith(
-          made.id,
-          "dir",
-          expect.objectContaining({
-            ...publish,
-            branch: "topic",
-            base: "main",
-            draft: true,
-            autoCommit: true,
-            previewVersion: "v1",
-          }),
-        );
-        expect(await progress()).toEqual({ stage: null });
-      } finally {
-        gate.open();
-        create.mockRestore();
-        material.mockRestore();
-        preview.mockRestore();
-        await world.stop();
-      }
-    },
-  );
 
   it("stopping a task chat cancels the active turn once and clears its queued follow-up", async () => {
     const ada = model(holds);
@@ -4595,7 +4465,6 @@ describe("the host's tools", () => {
         "ask_leader",
         "ask_user",
         "comment_task",
-        "create_pull_request",
         "create_subtask",
         "draft_task",
         "finish_task",

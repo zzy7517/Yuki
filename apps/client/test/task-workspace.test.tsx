@@ -1034,117 +1034,19 @@ test("hides redundant absolute paths in favor of the concise repository name and
   await app.waitFor("label:src/login.ts");
 });
 
-test("reopening Changes observes a running PR and binds its result without issuing another write", async () => {
-  const app = await openAt("pr-create-resume");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Pushing branch…");
-  await app.waitFor("id:workspace-pr-open");
-  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
-});
-
-test("a read-only MR provider without a badge has no PR action", async () => {
-  const app = await openAt("pr-create-agent-readonly");
+test("shows no built-in PR creation action when no PR exists for the branch", async () => {
+  const app = await openAt("pr-none");
   await app.waitFor("label:src/util.ts");
   await app.press("label:Changes");
   await app.waitUntil(() => /taskWorkspace\.pullRequest\b/.test(sent(app)));
+  expect(app.shows("label:Create PR")).toBe(false);
   expect(app.shows("label:Ask agent to create PR")).toBe(false);
-  expect(app.shows("label:Create PR")).toBe(false);
-});
-
-test("the PR action asks the current task agent and observes the badge without creating twice", async () => {
-  const app = await openAt("pr-create-agent");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Ask agent to create PR");
-  await app.press("label:Ask agent to create PR");
-  await app.waitFor("id:workspace-pr-open");
-  expect(sent(app)).toContain('"expectedAgentId":"ada"');
-  expect(sent(app)).toContain('"branch":"yuki/task-2"');
-  expect(sent(app)).not.toContain("previewPullRequest");
-  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
-});
-
-test("a queued dirty PR confirms only the previewed changes and draft choice", async () => {
-  const app = await openAt("pr-create-agent-dirty");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Ask agent to create PR");
-  await app.press("label:Ask agent to create PR");
-  await app.waitFor("label:Ask agent to commit, push and create PR");
-  expect(app.shows("label:PR title")).toBe(false);
+  expect(app.shows("label:Edit PR or create draft")).toBe(false);
+  expect(app.shows("id:workspace-pr-open")).toBe(false);
+  expect(sent(app)).not.toContain("createPullRequest");
   expect(sent(app)).not.toContain("queuePullRequest");
-  await app.press("label:Create as draft");
-  await app.press("label:Ask agent to commit, push and create PR");
-  await app.waitFor("id:workspace-pr-open");
-  expect(sent(app)).toContain('"previewVersion":"current"');
-  expect(sent(app)).toContain('"draft":true');
-  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
-});
-
-test("creates from a clean branch in one call and replaces the action with its PR", async () => {
-  const app = await openAt("pr-create-clean");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Create PR");
-  await app.press("label:Create PR");
-  await app.waitFor("id:workspace-pr-open");
-  expect(sent(app)).toContain("yuki/task-2/false");
   expect(sent(app)).not.toContain("previewPullRequest");
-  expect(app.shows("label:Create PR")).toBe(false);
-});
-
-test("dirty PR creation requires confirmation, passes edits and draft choice to the host", async () => {
-  const app = await openAt("pr-create-dirty");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Create PR");
-  await app.press("label:Create PR");
-  await app.waitFor("label:Commit, push and create PR");
-  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
-  expect(app.texts()).toContain("github.com/team/demo");
-  expect(app.texts().join(" ")).toContain(
-    "All 4 changed files will be committed",
-  );
-  await app.press("label:Create as draft");
-  await app.type("label:PR title", "Edited");
-  await app.press("label:Commit, push and create PR");
-  await app.waitFor("id:workspace-pr-draft");
-  expect(sent(app)).toContain("yuki/task-2/true/true/");
-  expect(sent(app)).toContain("Edited/Verify login");
-});
-
-test("an unavailable PR description requires manual input and does not auto-submit", async () => {
-  const app = await openAt("pr-create-manual");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Create PR");
-  await app.press("label:Create PR");
-  await app.waitFor("label:Commit, push and create PR");
-  expect(app.texts().join(" ")).toContain(
-    "Automatic PR generation is unavailable",
-  );
-  expect(sent(app)).not.toContain("taskWorkspace.createPullRequest");
-  await app.type("label:PR title", "Manual title");
-  await app.type("label:PR description", "Manual body");
-  await app.press("label:Commit, push and create PR");
-  await app.waitFor("id:workspace-pr-open");
-  expect(sent(app)).toContain("Manual title/Manual body");
-});
-
-test("a rejected push keeps the PR preview and directs the user to check remote history", async () => {
-  const app = await openAt("pr-create-force");
-  await app.waitFor("label:src/util.ts");
-  await app.press("label:Changes");
-  await app.waitFor("label:Edit PR or create draft");
-  await app.press("label:Edit PR or create draft");
-  await app.waitFor("label:Commit, push and create PR");
-  await app.press("label:Commit, push and create PR");
-  await app.waitUntil(() =>
-    app.texts().some((text) => text.includes("Check remote commits")),
-  );
-  expect(app.shows("label:PR title")).toBe(true);
-  expect(sent(app).split("taskWorkspace.createPullRequest").length).toBe(2);
+  expect(sent(app)).not.toContain("pullRequestProgress");
 });
 
 test("distinguishes Open, Draft, and Merged PR badges with distinct icons and opens external URLs", async () => {

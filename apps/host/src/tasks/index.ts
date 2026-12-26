@@ -84,7 +84,6 @@ import { SCHEDULE_TOOLS_INSTRUCTIONS } from "../schedules/tools";
 import type { Engine } from "../conversations/engine";
 import { describeConversation } from "../conversations/scope";
 import type { ConversationDrafts } from "../conversations/drafts";
-import { ReviewQueue } from "./workspace-pr-queue";
 import { TaskChats } from "./chats";
 import { jsonObject } from "../json-columns";
 import {
@@ -425,7 +424,6 @@ function indexesOf(value: unknown, what: string): number[] | undefined {
 }
 
 interface TasksDeps {
-  latestReview?: (taskId: string, directoryId: string) => string | undefined;
   bindings: RuntimeBindings;
   hostRuntimes: HostRuntimesReader;
   engine: Engine;
@@ -524,7 +522,6 @@ interface TasksDeps {
   now?: (() => number) | undefined;
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
   sessions: RunSessions &
-    Partial<Pick<Sessions, "oneshot">> &
     Pick<
       Sessions,
       | "refusedOf"
@@ -623,7 +620,6 @@ export class Tasks {
   }
   readonly #cleanup: WorkspaceCleanup;
   readonly #workspacePanel: TaskWorkspace;
-  readonly #reviewQueue: ReviewQueue;
   /** The interactive terminals of the workspaces, when this machine can open a PTY. */
   readonly #terminals: TaskTerminals;
   /** Embedded browser orchestration & multi-node routing (`browser.ts`). */
@@ -809,67 +805,12 @@ export class Tasks {
         const agent = deps.agents.get(id);
         return agent ? (agent.machineId ?? deps.primary.id) : undefined;
       },
-      reviewContext: (id, where) => {
-        const task = tasks.get(id);
-        const context = {
-          title: task?.title ?? "",
-          description: task?.description ?? "",
-        };
-        if (
-          !task ||
-          !this.#dispatchTiersFor(where.machineId).simple?.length ||
-          !deps.sessions.oneshot
-        )
-          return context;
-        const chat = this.#chats.id(id);
-        const report = chat
-          ? deps.store.get<{ text: string }>(
-              `SELECT text FROM message
-            WHERE conversation_id = ? AND kind = 'message' AND author = 'agent'
-              AND status = 'done' AND json_valid(data)
-              AND json_extract(data, '$.taskReport') = 1
-              AND coalesce(json_extract(data, '$.taskRole'), 'executor') = 'executor'
-            ORDER BY seq DESC LIMIT 1`,
-              chat,
-            )?.text
-          : undefined;
-        return {
-          ...context,
-          report: report ?? "",
-          review: deps.latestReview?.(id, where.directoryId) ?? "",
-          generate: async (prompt: string) => {
-            const selection = await this.#workerRuntime()(
-              { tier: "simple" },
-              task.projectId,
-              executorOf(task) ?? "",
-              undefined,
-              where.machineId,
-            );
-            if (!selection) return;
-            const agent = deps.agents.require(selection.id);
-            if ((agent.machineId ?? deps.primary.id) !== where.machineId)
-              return;
-            const result = await deps.sessions.oneshot?.(agent, {
-              restricted: true,
-              conversationId: null,
-              cwd: where.path,
-              prompt,
-              name: "Pull request",
-              timeoutMs: 30_000,
-            });
-            return result?.end.status === "completed" && !result.timedOut
-              ? result.text
-              : undefined;
-          },
-        };
-      },
       tasks: () => tasks.list(),
       projects: () => deps.projects.list(),
       machineOf: deps.machineOf,
       primaryId: deps.primary.id,
       warn: deps.warn,
     });
-    this.#reviewQueue = new ReviewQueue(deps.engine, this.#workspacePanel);
     // The workspaces' interactive terminals (`terminal.ts`): a person's shell in the bound
     // directory, on the machine the binding resolves to. Held whether or not a PTY can be
     // opened; the ops are declared only when one can (`register`).
@@ -1921,7 +1862,6 @@ export class Tasks {
           {
             ...shared,
             runner: this.#runner,
-            reviewQueue: this.#reviewQueue,
             questions: this.#questions,
             messageGuard: this.#messageGuard,
             replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
@@ -3586,94 +3526,6 @@ export class Tasks {
         { unordered: true },
       ),
 
-      op(
-        wire,
-        "taskWorkspace",
-        "pullRequestProgress",
-        async (args) => {
-          const taskId = args.string("taskId");
-          const directory = panelDirectory(args);
-          const progress = await this.#workspacePanel.pullRequestProgress(
-            taskId,
-            directory,
-          );
-          return progress.stage
-            ? progress
-            : (this.#reviewQueue.pending(
-                taskId,
-                directory,
-                args.optionalString("branch"),
-              ) ?? progress);
-        },
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "taskWorkspace",
-        "queuePullRequest",
-        (args) => {
-          const taskId = args.string("taskId");
-          this.#requireExecutor(taskId);
-          return this.#reviewQueue.enqueue(
-            taskId,
-            panelDirectory(args),
-            args.string("branch"),
-            args.string("expectedAgentId"),
-            args.optionalBoolean("draft") ?? false,
-            args.optionalString("previewVersion"),
-            args.optionalString("locale"),
-          );
-        },
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "taskWorkspace",
-        "push",
-        (args) =>
-          this.#workspacePanel.push(
-            args.string("taskId"),
-            panelDirectory(args),
-            args.optionalString("branch"),
-          ),
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "taskWorkspace",
-        "previewPullRequest",
-        (args) =>
-          this.#workspacePanel.previewPullRequest(
-            args.string("taskId"),
-            panelDirectory(args),
-            {
-              branch: args.optionalString("branch"),
-              base: args.optionalString("base"),
-            },
-            args.optionalBoolean("scopeOnly"),
-          ),
-        { unordered: true },
-      ),
-      op(
-        wire,
-        "taskWorkspace",
-        "createPullRequest",
-        (args) =>
-          this.#workspacePanel.createPullRequest(
-            args.string("taskId"),
-            panelDirectory(args),
-            {
-              branch: args.optionalString("branch"),
-              base: args.optionalString("base"),
-              title: args.optionalString("title"),
-              body: args.optionalString("body"),
-              draft: args.optionalBoolean("draft"),
-              previewVersion: args.optionalString("previewVersion"),
-              autoCommit: args.optionalBoolean("autoCommit"),
-            },
-          ),
-        { unordered: true },
-      ),
       op(
         wire,
         "taskWorkspace",

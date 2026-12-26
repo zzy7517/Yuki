@@ -82,7 +82,7 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
     }
   });
 
-  it("creates a PR over the SSH workspace wire with the remote CLI and its stdin", async () => {
+  it("looks up a read-only PR badge over the SSH workspace wire using the bound remote", async () => {
     const lab = await yard({ runs: true }, usual);
     const { world, home } = lab;
     try {
@@ -106,12 +106,7 @@ esac
         `#!/bin/sh
 case "$1 $2" in
   "pr list")
-    if test -e "$HOME/body"; then
-      echo '[{"number":47,"url":"https://github.com/team/demo/pull/47","state":"OPEN","title":"Remote PR","headRefName":"yuki/task-1","isCrossRepository":false}]'
-    else
-      echo '[]'
-    fi ;;
-  "pr create") pwd > "$HOME/where"; cat > "$HOME/body"; echo https://github.com/team/demo/pull/47 ;;
+    echo '[{"number":47,"url":"https://github.com/team/demo/pull/47","state":"OPEN","title":"Remote PR","headRefName":"yuki/task-1","isCrossRepository":false}]' ;;
   *) exit 1 ;;
 esac
 `,
@@ -173,64 +168,41 @@ esac
       const taskId = result.tasks[0]!.id;
       await runIs(world, taskId, "completed");
       const checkout = join(home, ".yuki-remote", "worktrees", "task-1");
+      const expectedPr = {
+        number: 47,
+        url: "https://github.com/team/demo/pull/47",
+        state: "open",
+        title: "Remote PR",
+      };
       expect(
         world.host.product.tasks.board.detail(taskId)?.workspace,
       ).toMatchObject({ baseRef: "review/main" });
       expect(
         await world.call("taskWorkspace", "status", { taskId }),
       ).toMatchObject({ comparison: { target: "review/main" } });
-      writeFileSync(join(checkout, "new.txt"), "remote change\n");
-      const body = "Remote body\n$HOME";
-      const created = await world.call<
-        TaskWorkspaceResults["createPullRequest"]
-      >("taskWorkspace", "createPullRequest", {
-        taskId,
-        autoCommit: true,
-        body,
-        title: "Remote PR",
-      });
-      expect(created.pullRequest.number).toBe(47);
-      expect(readFileSync(join(home, "where"), "utf8").trim()).toBe(
-        realpathSync(checkout),
-      );
-      expect(readFileSync(join(home, "body"), "utf8")).toBe(body);
-      expect(
-        execFileSync("git", ["-C", bare, "show", created.branch + ":new.txt"], {
-          encoding: "utf8",
-        }),
-      ).toBe("remote change\n");
       expect(
         await world.call("taskWorkspace", "pullRequest", {
           taskId,
-          branch: created.branch,
+          branch: "yuki/task-1",
         }),
-      ).toEqual({ pullRequest: created.pullRequest });
+      ).toEqual({ pullRequest: expectedPr });
       // A different remote must not display the bound badge, even with the same branch name.
       expect(
         await world.host.ssh.workspacePullRequest(host.machineId, {
           root: checkout,
           scope: "test",
-          branch: created.branch,
+          branch: "yuki/task-1",
           remoteName: "origin",
         }),
       ).toEqual({ pullRequest: null });
-      // Exercise the daemon's badge lookup after cache invalidation and a user retry.
+      // Exercise the daemon's badge lookup after cache invalidation.
       expect(
         await world.call("taskWorkspace", "pullRequest", {
           taskId,
-          branch: created.branch,
+          branch: "yuki/task-1",
           refresh: true,
         }),
-      ).toEqual({ pullRequest: created.pullRequest });
-      expect(
-        await world.call("taskWorkspace", "createPullRequest", {
-          taskId,
-          branch: created.branch,
-          title: "Do not create again",
-          body: "Second write",
-        }),
-      ).toMatchObject({ existing: true, pullRequest: created.pullRequest });
-      expect(readFileSync(join(home, "body"), "utf8")).toBe(body);
+      ).toEqual({ pullRequest: expectedPr });
     } finally {
       await lab.close();
     }

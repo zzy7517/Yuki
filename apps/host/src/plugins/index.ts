@@ -15,14 +15,12 @@ export const BUILTIN_PLUGIN_DEFAULTS: Readonly<Record<string, boolean>> = {
 };
 
 /** Register all top-level built-in host plugins on the shared manager. */
-export function registerBuiltinPlugins(plugins: HostPluginManager) {
-  const codeReview = new CodeReviewPlugin();
+export function registerBuiltinPlugins(plugins: HostPluginManager): void {
   plugins.register(new GenerativeUiPlugin());
-  plugins.register(codeReview);
+  plugins.register(new CodeReviewPlugin());
   plugins.register(new DiffExplainPlugin());
   plugins.register(new TriagePlugin());
   plugins.register(pixelOfficePlugin);
-  return { codeReview };
 }
 
 export {
