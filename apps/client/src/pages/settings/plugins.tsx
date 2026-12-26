@@ -36,7 +36,10 @@ import { ToggleSwitch } from "../../ui/selection-controls";
 import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
 
+const marketPluginId = "yuki.market-watch";
+
 function pluginIcon(id: string): IconName {
+  if (id === marketPluginId) return "trend";
   if (id === pixelOfficeView.id) return pixelOfficeView.icon;
   if (id === "yuki.generative-ui") return "panel";
   if (id === "yuki.memory-log") return "database";
@@ -47,6 +50,7 @@ function pluginIcon(id: string): IconName {
 }
 
 function pluginDescription(plugin: HostPluginView): string {
+  if (plugin.id === marketPluginId) return uiText("pluginsMarketDescription");
   if (plugin.id === pixelOfficeView.id)
     return uiText(pixelOfficeView.description);
   if (plugin.id === "yuki.generative-ui") {
@@ -299,7 +303,10 @@ export function PluginsSettings(props: {
         id: "plugins-session-group",
         title: uiText("pluginsSessionGroup"),
         items: items.filter(
-          (item) => item.toggleable && item.id !== pixelOfficeView.id,
+          (item) =>
+            item.toggleable &&
+            item.id !== pixelOfficeView.id &&
+            item.id !== marketPluginId,
         ),
       },
       {
@@ -307,6 +314,13 @@ export function PluginsSettings(props: {
         title: uiText("pluginsTaskViewsGroup"),
         items: items.filter(
           (item) => item.toggleable && item.id === pixelOfficeView.id,
+        ),
+      },
+      {
+        id: "plugins-tools-group",
+        title: uiText("pluginsToolsGroup"),
+        items: items.filter(
+          (item) => item.toggleable && item.id === marketPluginId,
         ),
       },
       {

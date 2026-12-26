@@ -23,7 +23,12 @@ import type { BrowserHostArgs, BrowserHostResults } from "./browser";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { SessionBreakdownResult } from "./context-usage";
-import type { HostPluginsArgs, HostPluginsResults } from "./host-plugins";
+import type {
+  HostPluginsArgs,
+  HostPluginsResults,
+  MarketWatchArgs,
+  MarketWatchResults,
+} from "./host-plugins";
 import type { McpArgs, McpResults } from "./mcp";
 import type { MemoryArgs, MemoryResults } from "./memory";
 import type { InboxResponse, InboxResults } from "./inbox";
@@ -473,6 +478,8 @@ export interface OperationResults extends UnknownResults {
   conversations: ConversationResults;
   inbox: InboxResults;
   machines: MachinesResults;
+  /** Dynamically registered by the plugin and absent from the static operation list. */
+  marketWatch: MarketWatchResults;
   mcp: McpResults;
   memory: MemoryResults;
   places: PlacesResults;
@@ -574,6 +581,7 @@ export interface OperationArgs extends UnknownArgs {
   conversations: ConversationArgs;
   inbox: InboxArgs;
   machines: MachinesArgs;
+  marketWatch: MarketWatchArgs;
   mcp: McpArgs;
   memory: MemoryArgs;
   places: PlaceArgs;

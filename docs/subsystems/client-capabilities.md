@@ -64,6 +64,18 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [工具栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)显示该标签页控制台缓冲区中可查看的网页错误数。主机声明 [taskWorkspace.browserConsole](../../apps/host/src/pipe/browser-ops.ts) 时，点击可查看最近 20 条错误及可用的来源地址，过长的消息和地址会截短。旧主机只显示计数。隐私输入期间隐藏入口并禁止读取，期间产生的记录也不在退出后展示。验证见[标签页测试](../../apps/client/test/center-browser.test.tsx)和[主机端到端测试](../../apps/host/test/browser-mcp-and-wire.test.ts)。
 
+## Tradex 行情插件
+
+在「设置 → 插件 → 工作区工具」启用 [Tradex](../../apps/host/src/plugins/market-watch/index.ts)（`yuki.market-watch`，默认关闭）。主机只读 Bitget 的 [USDT 合约公开行情](https://www.bitget.com/docs/catalog/classic-contract-market/classic-contract-market)，无需密钥，不注册智能体工具或下单操作。客户端在全局 Leader 的[右栏](../../apps/client/src/pages/chat/conversation-panel.tsx)底部显示[行情入口](../../apps/client/src/plugins/market-watch/leader.tsx)，手机从「会话信息」进入。当前连接必须同时声明 `marketWatch.quotes` 和 `marketWatch.candles`。缺少任意一项时，入口和看盘面板一起卸载，聊天草稿不变。
+
+点开[看盘面板](../../apps/client/src/plugins/market-watch/page.tsx)可以切换标的和周期、查看成交量及逐根 K 线。主机提供 `marketWatch.symbols` 时可按代码搜索合约，最多自选 12 个。[自选列表](../../apps/client/src/plugins/market-watch/watchlist.ts)、当前标的、周期与右栏报价开关在本设备按主机保存。首次显示 BTC、ETH 和 SOL，清空后保留空列表。
+
+[订阅](../../apps/client/src/plugins/market-watch/feed.ts)在右栏只请求当前标的，展开时换成整个自选列表。主机提供 `marketWatch.watch` 时，[行情流](../../apps/host/src/plugins/market-watch/stream.ts)复用一条 [Bitget WebSocket](https://www.bitget.com/zh-CN/docs/classic/websocket/contract/public/Tickers-Channel)，每秒合并每个标的的更新。[插件管理器](../../apps/host/src/plugins/manager.ts)为 `wire:ops` 处理函数提供可选的 [PluginWirePeer](../../apps/host/src/plugins/types.ts)。事件限于发起调用的连接与注册的目标，不广播、不重放。收起右栏、切到其他聊天、应用进入后台或连接断开时取消订阅。最后一位订阅者离开后关闭行情流，停用插件还会中止在途 HTTP 请求并注销操作。
+
+首次进入和手动刷新时读取[行情快照](../../apps/host/src/plugins/market-watch/bitget.ts)。每 15 秒检查缺少推送的合约，按需补读快照。按合约的报价时间去重，超过 30 秒没有新数据时标记延迟，右栏隐藏旧价格。K 线仅在展开后每 10 秒刷新，切换标的或周期会丢弃旧请求的答复。图表按设备时区标时。
+
+离线验证用 `pnpm exec vitest run apps/host/test/market-watch-plugin.test.ts` 和 `pnpm --filter @yuki/client client:test test/market-watch-navigation.test.tsx test/market-watch.test.tsx test/market-chart.test.tsx test/plugins-settings.test.tsx --offline`。
+
 ## 任务视图插件
 
 [registerBuiltinPlugins](../../apps/host/src/plugins/index.ts) 默认启用 [yuki.pixel-office](../../apps/host/src/plugins/pixel-office.ts)。它只提供任务视图，不申请宿主权限，不注册工具、动作或命令。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)用现有的 `plugins.setEnabled` 切换，主机[保存选择并推送插件清单](../../apps/host/src/plugins/wire.ts)，重启后沿用。客户端只渲染随应用发布的视图。
