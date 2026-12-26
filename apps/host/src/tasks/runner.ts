@@ -2071,7 +2071,7 @@ export class TaskRunner implements TaskRuns {
         ended: {
           status: "failed",
           error:
-            "The workspace could not be saved. Check the host log before closing it.",
+            "The LayerFS workspace needs attention. Keep it open and check the host log for the checkpoint result before retrying.",
         },
       };
     return result;

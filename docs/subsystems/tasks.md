@@ -126,7 +126,18 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。首次新建任务时与普通 Git worktree 共用基准分支上游快进解析（仍不修改项目本地 HEAD）。
 - 运行中每分钟、结束时、面板提交后和正常卸载前尝试保存文件系统快照。**保存范围含任务中新写入的忽略文件**，勿把凭据写入任务目录。工作区保存和 Git 提交彼此独立。守护进程崩溃时只能恢复最近成功保存的内容。主机离线期间不会调度远端定时保存。
 - [清理](../../packages/reposcan/src/cleanup.ts)先按原规则检查。保存失败或挂载忙时停止，不强制卸载。正常清理卸载目录，保留快照供重开。请求删除分支时还需确认项目仓库已包含该提交且任务没有其他本地分支、标签或 stash。无法证明合入就保留。卸载目录不代表 Store 物理空间已释放，不应手动递归删除挂载目录。
-- 当 LayerFS FUSE 挂载点因守护进程内部错误进入无响应状态（`EIO` / `ENOTCONN`）时：`inspectWorktree` 报告 `unreadable` 而非 `missing`；`leftoverWorktrees` 照常列出处于 `EIO` / `ENOTCONN` 的残留任务目录而非静默遗漏；`checkpointWorkspace` 返回明确 I/O 失败错误；`layerPaths` 跳过受损挂载而不波及同项目其他任务，下游依赖改为直接从 Store 导出已提交分支；重开任务（`prepareLayer`）自动通过 `workspace unmount --discard --force`（必要时对父目录规范化真实路径后回退 `fusermount3 -uz` / `umount -f`，兼容符号链接 `worktrees` 根）解除僵死挂载并按最近已提交快照重挂；`takeAwayWorktree` 在未指定 `discardChanges` 时拒绝静默跳过，指定 `discardChanges` 后先解除并重挂最近快照再核对合入状态与回收分支；`removeDeadLayer` 对源仓库已永久消失或 `ready: false` 的僵死挂载同样先解除再清理记录。
+- [任务说明](../../apps/host/src/tasks/briefing.ts)会提醒使用 LayerFS 的 Worker 避免在挂载内运行 `pnpm install` 或清空 `node_modules`。显式安装不受上面的隐式检查开关保护。遇到锁文件漂移时，把要验证的提交和必要的未提交更改复制到普通文件系统上的独立临时检出，在那里安装和测试。只带回需要的源码改动，勿回拷依赖树或修改共享 Store。该提示不拦截 shell 命令，不改变普通 Git 工作树或已有的冷安装流程。
+
+### LayerFS 挂载失活与恢复
+
+本机和 SSH 执行机共用 [工作区实现](../../packages/reposcan/src/layerfs/workspace.ts)。根目录或 Git 标记返回 `EIO`、`ENOTCONN` 时，即使 CLI 状态正常，也按访问失效处理。扫描仍列出不可读的残留目录，列举上游工作树跳过受损挂载。下游依赖可从 Store 导出已保存分支。
+
+1. 保存时通过 `workspace list --sandbox host --detail` 核对唯一的路径、句柄、项目、分支和调用方。核对通过才直接向 daemon 提交。即使提交成功也报告挂载失活，运行中不卸载。日志记录已确认的检查点或失败原因。
+2. 重开时先保存，再普通卸载，收到确认且目录为空或已消失才重挂。旧版懒卸载留下空目录并撞上 `Exists` 时，最多按同一流程恢复一次。清理失活挂载前也要保全写入层，未要求丢弃改动的回收仍拒绝操作。
+3. 遇到登记冲突、保存失败、忙碌、脏写入或 `Retained` 时停止。保留任务记录与数据，不强卸载、不重发失败的卸载、不关闭共享 daemon。查看本机日志或 SSH 主机详情，确认其他进程已释放后再处理忙碌挂载。
+4. 若上游要求 `do not resend`，保留现场。使用执行机原来的 CLI，在原 `LAYERFS_ROOT=<工作树根>/.layerfs/runtime` 和 `LAYERFS_CALLER=yuki` 下，按日志的 `layerfs project export` 指引把已确认检查点导出到普通磁盘上新的私有绝对路径。核对 Git 分支和未提交文件。导出含忽略文件，不能找回未确认的写入。未确认保存时先保留写入层和 Store，交由管理员核查。v2.0.0 的 `workspace doctor` 可能误报正常。
+
+[恢复测试](../../packages/reposcan/test/layerfs-recovery.test.ts)覆盖故障与拒绝路径。已配置 LayerFS 的 Linux 可单独运行 `YUKI_TEST_LAYERFS_NATIVE=1 pnpm exec vitest run packages/reposcan/test/layerfs-recovery.test.ts -t "native LayerFS recovery"`，只对读取探针模拟 EIO，验证真实保存与重挂。按下方真挂载规则清理临时目录。事故证据见[复盘 022](../../postmortem/022-layerfs-retained-mount.md)。
 
 ## 约束
 
