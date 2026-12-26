@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   advanceCronRunPast,
   computeNextCronRunAt,
+  minCronIntervalMinutes,
   parseCronExpression,
+  previewNextCronRuns,
   validateCronExpression,
   validateScheduleTimezone,
 } from "../src/schedules";
@@ -137,5 +139,47 @@ describe("schedule cron engine", () => {
       Date.parse("2026-01-05T10:00:00.000Z"),
     );
     expect(new Date(skipped!).toISOString()).toBe("2026-01-06T09:00:00.000Z");
+  });
+
+  it("previews multiple upcoming run times accurately including impossible dates", () => {
+    const upcoming = previewNextCronRuns(
+      "*/15 9 * * *",
+      "UTC",
+      Date.parse("2026-06-01T08:59:00.000Z"),
+      5,
+    );
+    expect(upcoming.map((ts) => new Date(ts).toISOString())).toEqual([
+      "2026-06-01T09:00:00.000Z",
+      "2026-06-01T09:15:00.000Z",
+      "2026-06-01T09:30:00.000Z",
+      "2026-06-01T09:45:00.000Z",
+      "2026-06-02T09:00:00.000Z",
+    ]);
+    expect(
+      previewNextCronRuns(
+        "0 0 30 2 *",
+        "UTC",
+        Date.parse("2026-01-01T00:00:00.000Z"),
+        5,
+      ),
+    ).toEqual([]);
+  });
+
+  it("computes exact minimum interval in minutes across same-day, midnight wrap, and multi-day crons", () => {
+    expect(minCronIntervalMinutes("* * * * *")).toBe(1);
+    expect(minCronIntervalMinutes("*/4 * * * *")).toBe(4);
+    expect(minCronIntervalMinutes("0,3,10 * * * *")).toBe(3);
+    expect(minCronIntervalMinutes("*/5 * * * *")).toBe(5);
+    expect(minCronIntervalMinutes("0 * * * *")).toBe(60);
+    expect(minCronIntervalMinutes("0 9 * * *")).toBe(1440);
+    expect(minCronIntervalMinutes("0 9 * * 1")).toBe(7 * 1440);
+    // Midnight wrap on consecutive days: 23:59 -> 00:00 is 1 minute apart.
+    expect(minCronIntervalMinutes("0,59 0,23 * * *")).toBe(1);
+    // Monthly 1st-of-month never has consecutive days, so wrap does not shrink gap below 59 min.
+    expect(minCronIntervalMinutes("0,59 0,23 1 * *")).toBe(59);
+    // Leap day Feb 29 matches every 4 years minimum (1461 days).
+    expect(minCronIntervalMinutes("0 0 29 2 *")).toBe(1461 * 1440);
+    // Impossible date Feb 30 returns null.
+    expect(minCronIntervalMinutes("0 0 30 2 *")).toBeNull();
   });
 });

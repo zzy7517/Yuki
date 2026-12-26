@@ -19,8 +19,8 @@ export const DEFAULT_SURVEY_ROUND_THRESHOLD = 3;
 /**
  * Read-only lookup/survey tools mounted on the global Leader that count toward the per-turn
  * survey wave budget. Coordination writes (`draft_task`, `comment_task`, `mark_inbox_read`,
- * `archive_inbox`, `write_artifact`, `request_agent`, `answer_request`, `cancel_request`,
- * `memory_cache_set`, `memory_cache_invalidate`) and inline display tools (`render_ui`,
+ * `archive_inbox`, `write_artifact`, `manage_schedule`, `request_agent`, `answer_request`,
+ * `cancel_request`, `memory_cache_set`, `memory_cache_invalidate`) and inline display tools (`render_ui`,
  * `show_widget`, `read_widget_guide`) are intentionally excluded.
  */
 export const GLOBAL_LEADER_SURVEY_TOOLS: ReadonlySet<string> = new Set([
@@ -32,6 +32,7 @@ export const GLOBAL_LEADER_SURVEY_TOOLS: ReadonlySet<string> = new Set([
   "locate_task_session",
   "list_inbox",
   "inbox_unread",
+  "list_schedules",
   "read_artifact",
   "list_artifacts",
   "memory_overview",

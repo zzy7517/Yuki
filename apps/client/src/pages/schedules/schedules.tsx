@@ -79,6 +79,14 @@ export function Schedules(props: {
     return schedule.runtimeId ?? uiText("schedulesFieldAgentDefault");
   };
 
+  const creatorBadgeLabel = (schedule: ScheduleView): string => {
+    if (schedule.createdByAgentId) {
+      const found = host.agent(schedule.createdByAgentId);
+      if (found) return uiText("schedulesCreatedByAgent", { name: found.name });
+    }
+    return uiText("schedulesCreatedByAgentUnknown");
+  };
+
   const machineName = (machineId: string): string =>
     machines().find((entry) => entry.id === machineId)?.name ?? machineId;
 
@@ -324,6 +332,13 @@ export function Schedules(props: {
                             >
                               {title()}
                             </Label>
+                            <If when={item().createdByKind === "agent"}>
+                              <Badge
+                                label={creatorBadgeLabel(item())}
+                                tone="neutral"
+                                size="caption"
+                              />
+                            </If>
                             <Badge
                               label={badge().label}
                               tone={badge().tone}

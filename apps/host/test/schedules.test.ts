@@ -55,6 +55,7 @@ function createHarness(options: {
   runner?: LocalScheduleRunner;
   runtimeOf?: (runtimeId: string) => Runtime | undefined;
   runTimeoutMs?: number;
+  maxConcurrentRuns?: number;
   sshOverride?: SshHosts;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "yuki-schedules-"));
@@ -137,6 +138,7 @@ function createHarness(options: {
     runtimeOf: options.runtimeOf ?? (() => undefined),
     localRunner: options.runner,
     runTimeoutMs: options.runTimeoutMs,
+    maxConcurrentRuns: options.maxConcurrentRuns,
     now: options.clock,
     timer: false,
     warn: () => undefined,
@@ -1516,6 +1518,110 @@ describe("host schedules", () => {
         problem: { code: "unknown_schedule" },
       });
       expect(h.schedules.store.get(schedDelete.id)).toBeUndefined();
+    } finally {
+      h.close();
+    }
+  });
+
+  it("caps concurrent local scheduled runs in tick() and drains remaining due schedules oldest-first", async () => {
+    let clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const started: string[] = [];
+    const resolvers = new Map<string, () => void>();
+    const h = createHarness({
+      clock: () => clock,
+      maxConcurrentRuns: 2,
+      runner: async (req) => {
+        started.push(req.schedule.name);
+        await new Promise<void>((resolve) => {
+          resolvers.set(req.schedule.name, resolve);
+        });
+        return {
+          output: `done:${req.schedule.name}`,
+          error: null,
+          nativeSessionId: null,
+        };
+      },
+    });
+    try {
+      const makeDue = (name: string, dueAt: number) =>
+        h.schedules.store.create({
+          name,
+          prompt: `Run ${name}`,
+          projectId: h.project.id,
+          directoryId: h.project.primary!.id,
+          machineId: h.primary.id,
+          agentId: h.agent.id,
+          runtimeId: "claude",
+          model: null,
+          thinkingLevel: null,
+          cron: "0 9 * * *",
+          timezone: "UTC",
+          isolation: "local",
+          archiveOnFinish: true,
+          maxRuns: null,
+          status: "active",
+          nextRunAt: dueAt,
+          lastRunAt: null,
+          pausedAt: null,
+          lastError: null,
+          remoteSyncedAt: null,
+          createdAt: clock,
+          updatedAt: clock,
+        });
+
+      const sC = makeDue("C-latest", clock);
+      const sA = makeDue("A-oldest", clock - 20_000);
+      const sB = makeDue("B-middle", clock - 10_000);
+
+      await h.schedules.tick(clock);
+      await until(() => started.length === 2, "two schedules start");
+      // Only 2 of the 3 due schedules start concurrently, ordered oldest-due first.
+      expect(started).toEqual(["A-oldest", "B-middle"]);
+      expect(h.schedules.store.get(sC.id)!.nextRunAt).toBe(clock);
+
+      // Free one slot and tick again: the 3rd due schedule starts immediately.
+      resolvers.get("A-oldest")!();
+      await until(
+        () => h.schedules.runningLocal().length === 1,
+        "one slot freed",
+      );
+      clock += 1_000;
+      await h.schedules.tick(clock);
+      await until(() => started.length === 3, "third schedule starts");
+      expect(started).toEqual(["A-oldest", "B-middle", "C-latest"]);
+
+      resolvers.get("B-middle")!();
+      resolvers.get("C-latest")!();
+      await h.schedules.waitForIdle();
+      expect(h.schedules.store.listRuns(sA.id)).toHaveLength(1);
+      expect(h.schedules.store.listRuns(sB.id)).toHaveLength(1);
+      expect(h.schedules.store.listRuns(sC.id)).toHaveLength(1);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("supports atomic paused creation and creator provenance on HostSchedules.createSchedule", async () => {
+    const clock = Date.parse("2026-06-01T08:00:00.000Z");
+    const h = createHarness({ clock: () => clock });
+    try {
+      const created = await h.schedules.createSchedule({
+        name: "Agent draft check",
+        prompt: "Check CI",
+        projectId: h.project.id,
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        initialStatus: "paused",
+        createdByKind: "agent",
+        createdByAgentId: h.agent.id,
+        createdByConversationId: "conv-123",
+      });
+      expect(created.status).toBe("paused");
+      expect(created.nextRunAt).toBeNull();
+      expect(created.pausedAt).toBe(clock);
+      expect(created.createdByKind).toBe("agent");
+      expect(created.createdByAgentId).toBe(h.agent.id);
+      expect(created.createdByConversationId).toBe("conv-123");
     } finally {
       h.close();
     }
