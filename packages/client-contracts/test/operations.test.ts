@@ -4,24 +4,12 @@
  * the catalog has has to be one the host registers. The two are read here as text, because the
  * host does its registration at runtime and a client cannot import it.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { OPERATION_ACTIONS } from "../src/index";
-
-const hostSources = fileURLToPath(
-  new URL("../../../apps/host/src", import.meta.url),
-);
-
-/** Every TypeScript source under a directory, at any depth. */
-function sources(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) return sources(path);
-    return entry.name.endsWith(".ts") ? [path] : [];
-  });
-}
+import { hostRegistrationSources } from "./host-registration-sources";
 
 /** `op(wire, "<target>", "<action>"`, with whatever the wire is called there. */
 const registration =
@@ -29,8 +17,8 @@ const registration =
 
 /** Everything the host registers, as `target.action`. */
 function registered(): string[] {
-  return sources(hostSources).flatMap((file) =>
-    [...readFileSync(file, "utf8").matchAll(registration)].map(
+  return hostRegistrationSources().flatMap(({ text }) =>
+    [...text.matchAll(registration)].map(
       ([, target, action]) => `${target}.${action}`,
     ),
   );
@@ -47,7 +35,7 @@ describe("the operation catalog", () => {
   it("reads the host's registrations", () => {
     expect(
       host.length,
-      "no `op(wire, target, action)` was found under apps/host/src",
+      "no `op(wire, target, action)` was found in the host registration sources",
     ).toBeGreaterThan(0);
   });
 

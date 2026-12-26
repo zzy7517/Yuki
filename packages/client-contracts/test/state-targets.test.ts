@@ -1,15 +1,12 @@
 /*
  * AST-level parity check between `@yuki/client-contracts` (`STATE_TARGET_SECTIONS`,
  * `DYNAMIC_STATE_TARGET_SECTIONS`, `OPERATION_ACTIONS`) and the host's registrations in
- * `apps/host/src` (`publish(...)`, `wire.stateOf(...)`, and `op(...)`).
+ * the host and shared machine library (`publish(...)`, `wire.stateOf(...)`, and `op(...)`).
  *
  * Uses the TypeScript compiler AST rather than a string regex so single-quoted literals,
  * template literals (`tasks.${id}`, `sessions.${sessionId}.nativeChild.${newId()}`), and
  * factory-returned section objects are all verified structurally.
  */
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
@@ -44,18 +41,7 @@ import {
   type WorkspaceCleanupSettings,
   type WorkspaceTerminalStatusView,
 } from "../src/index";
-
-const hostSources = fileURLToPath(
-  new URL("../../../apps/host/src", import.meta.url),
-);
-
-function tsFiles(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) return tsFiles(full);
-    return entry.name.endsWith(".ts") ? [full] : [];
-  });
-}
+import { hostRegistrationSources } from "./host-registration-sources";
 
 /** Normalize a string literal, template literal, or local identifier constant to a target pattern. */
 function resolveTargetPattern(
@@ -183,16 +169,8 @@ function scanHostAst(): {
   const states: FoundStateRegistration[] = [];
   const ops: string[] = [];
 
-  for (const fullPath of tsFiles(hostSources)) {
-    const rel = relative(hostSources, fullPath).replaceAll("\\", "/");
-    if (rel === "wire.ts") continue;
-    const text = readFileSync(fullPath, "utf8");
-    const sf = ts.createSourceFile(
-      fullPath,
-      text,
-      ts.ScriptTarget.Latest,
-      true,
-    );
+  for (const { file, text } of hostRegistrationSources()) {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
 
     const locals = new Map<string, ts.Expression>();
     const collectLocals = (node: ts.Node): void => {
@@ -218,7 +196,7 @@ function scanHostAst(): {
           const target = resolveTargetPattern(node.arguments[1]!, locals);
           const sections = extractSectionsFromArg(node.arguments[2]!);
           states.push({
-            file: rel,
+            file,
             target: target ?? "<unresolved>",
             sections,
           });
@@ -233,7 +211,7 @@ function scanHostAst(): {
           const target = resolveTargetPattern(node.arguments[0]!, locals);
           const sections = extractStateOfSections(node.arguments[1]!);
           states.push({
-            file: rel,
+            file,
             target: target ?? "<unresolved>",
             sections,
           });
