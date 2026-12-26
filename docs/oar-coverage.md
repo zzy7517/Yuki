@@ -6,12 +6,12 @@
 
 单聊输入 `/` 查询当前成员的命令和 Skills。选择候选项会填入草稿，发送后由对应 CLI 解释。输入命令前缀可以筛选，菜单支持翻页和刷新。切换成员、运行时、机器或项目时会重新查询。
 
-- 菜单合并原生命令、别名和可手动调用的 Skills，排除已禁用或明确禁止手动调用的 Skills，标出手动调用权限未知的条目。模型调用权限单独展示。
+- 菜单合并原生命令、别名、活跃会话实时上报的命令（ACP `available_commands_update` 与握手 `availableCommands`，并按 `(machineId, runtime, cwd)` 进程内缓存供同项目新会话复用）和可手动调用的 Skills，排除已禁用或明确禁止手动调用的 Skills，标出手动调用权限未知的条目。模型调用权限单独展示。
 - `/clear` 和 `/new` 在客户端重置上下文。单独发送 `/compact` 时优先使用运行时压缩接口。群聊和任务输入框没有单聊的斜杠菜单。
-- 在桌面端对话的「上下文」里，展开成员的「查看项目可用功能」，再选择命令、Skills、MCP 服务或工具。列表区分不支持、读取失败、部分结果和空结果。Agent 设置页不显示这些清单。
+- 在桌面端对话的「上下文」里，展开成员的「查看项目可用功能」，再选择命令、Skills、MCP 服务或工具。独立命令查询不受支持时，命令标签页回退展示该工作目录最近活跃会话上报的命令（`view: "context"`）。列表区分不支持、读取失败、部分结果和空结果。Agent 设置页不显示这些清单。
 - [项目清单](https://github.com/botiverse/oar/blob/v0.159.1/docs/spec/inventory.md)反映运行时在该目录中发现的条目。会话实际加载的工具还受权限和启动选项影响。部分适配器只能列出 MCP 工具。
 
-[输入框](../apps/client/src/pages/chat/composer.tsx) · [清单查询](../apps/host/src/conversations/inventory.ts) · [SSH 转发](../apps/host/src/ssh/runtimes.ts)
+[输入框](../apps/client/src/pages/chat/composer.tsx) · [清单查询](../apps/host/src/conversations/inventory.ts) · [会话命令采集](../apps/host/src/sessions/commands.ts) · [SSH 转发](../apps/host/src/ssh/runtimes.ts)
 
 ## 会话与智能体
 

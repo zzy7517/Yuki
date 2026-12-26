@@ -81,6 +81,7 @@ export function useComposerSlash(options: {
           options.conversationId,
           options.projectId(),
           id,
+          options.answering()?.sessionId ?? null,
           agent?.runtime,
           agent?.machineId,
           reload(),
