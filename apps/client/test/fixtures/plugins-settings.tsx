@@ -97,6 +97,16 @@ function Fixture() {
       enabled: true,
       capabilities: [],
     });
+  if (mode === "market")
+    pluginList.push({
+      id: "yuki.market-watch",
+      name: "Tradex",
+      description: "Watch prices",
+      version: "1.0.0",
+      toggleable: true,
+      capabilities: ["wire:ops"],
+      enabled: false,
+    });
 
   let memorySettings: MemorySettings = {
     enabled: false,

@@ -26,6 +26,7 @@ import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
+import { LeaderMarket } from "../../plugins/market-watch/leader";
 import { Proposal, Question } from "./approvals";
 import { MemoryPanel, memoryScope } from "./memory-panel";
 import { GroupStatus, LeaderStatusStrip } from "./panel-status";
@@ -119,6 +120,7 @@ export function ConversationPanel(props: {
   drawer: boolean;
   tab: Signal<PanelTab>;
   global?: boolean;
+  covered?: boolean;
   /** Desktop ordinary chats: Files tab is hosted inside this panel. */
   chatFiles?: boolean;
   files?: () => JSX.Element;
@@ -468,6 +470,9 @@ export function ConversationPanel(props: {
                 </View>
               </If>
             </SmoothScroll>
+          </If>
+          <If when={props.global && !props.covered && features.marketWatch()}>
+            <LeaderMarket layout={props.layout} />
           </If>
           {/* At most half the panel, so the middle keeps its room however much waits. */}
           <If when={waiting() > 0}>

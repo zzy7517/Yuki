@@ -162,6 +162,27 @@ test("renders complete Chinese copy and navigates to Memory in Chinese", async (
   app.dispose();
 });
 
+test("Tradex is an opt-in workspace plugin controlled by the host", async () => {
+  const app = await openPlugins({
+    mode: "market",
+    locale: "zh-CN",
+    height: 1080,
+  });
+  await app.waitFor(
+    "id:plugins-tools-group >> id:plugin-row-yuki.market-watch",
+  );
+  expect(app.shows("text:工作区工具")).toBe(true);
+  expect(app.shows("id:plugins-session-group >> label:Tradex")).toBe(false);
+  await app.press("label:Tradex");
+  await app.waitFor("text:已启用 2/3");
+  expect(calls(app).join(" ")).toContain(
+    'plugins.setEnabled {"pluginId":"yuki.market-watch","enabled":true}',
+  );
+  await app.press("label:Tradex");
+  await app.waitFor("text:已启用 1/3");
+  app.dispose();
+});
+
 test("an older host cannot bring back the retired task skin or count its switch", async () => {
   const app = await openPlugins({ mode: "office", locale: "zh-CN" });
   await app.waitFor("id:plugin-row-yuki.generative-ui");

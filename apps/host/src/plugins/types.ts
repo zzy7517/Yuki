@@ -186,7 +186,17 @@ export interface PluginReviewSessionService {
   }): Promise<PluginReviewSessionResult>;
 }
 
-export type PluginWireOpHandler = (args: Args) => unknown | Promise<unknown>;
+/** Optional, connection-scoped replies for a live plugin operation. No broadcast or replay. */
+export interface PluginWirePeer {
+  readonly id: number;
+  emit(name: string, data: unknown): void;
+  onDrop(listener: () => void): () => void;
+}
+
+export type PluginWireOpHandler = (
+  args: Args,
+  peer: PluginWirePeer | undefined,
+) => unknown | Promise<unknown>;
 
 /** Scoped API surface handed to a plugin during `activate(ctx)`. */
 export interface HostPluginContext {

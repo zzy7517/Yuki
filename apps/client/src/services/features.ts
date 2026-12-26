@@ -35,6 +35,8 @@ export interface Features {
   mcp: () => boolean;
   /** Persistent multi-version artifacts (`artifacts.list`). */
   artifacts: () => boolean;
+  /** The watchlist and its chart are provided together by the market plugin. */
+  marketWatch: () => boolean;
   /** A message can carry files (`conversations.attach`). */
   attachments: () => boolean;
   /**
@@ -87,6 +89,8 @@ export function useFeatures(): Features {
     plugins: () => host.can("plugins.setEnabled"),
     mcp: served("mcp"),
     artifacts: () => host.can("artifacts.list"),
+    marketWatch: () =>
+      host.can("marketWatch.quotes") && host.can("marketWatch.candles"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
     upgrade: () => !host.everConnected() || host.can("upgrade.check"),

@@ -48,6 +48,7 @@ const now = Date.now();
 const primary = "m-local";
 const address = UrlScheme.url() ?? "";
 const panel = address.includes("leader-panel");
+const market = address.includes("leader-panel-market");
 const history = address.includes("task-history");
 const direct = address.includes("direct-project");
 /**
@@ -1036,11 +1037,19 @@ function Fixture(props: { skin: PaletteId }) {
       error: null,
     });
   }
+  let marketCharts = true;
   const sync = () =>
     host.state.update((state) => ({
       ...state,
       status: address.includes("quota-offline") ? "reconnecting" : "open",
-      ops,
+      ops: market
+        ? [
+            ...ops,
+            "marketWatch.quotes",
+            ...(address.includes("market-stream") ? ["marketWatch.watch"] : []),
+            ...(marketCharts ? ["marketWatch.candles"] : []),
+          ]
+        : ops,
       targets: {
         ...state.targets,
         agents: target({
@@ -1215,6 +1224,25 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (market && target === "marketWatch") {
+      if (action === "watch") return { ok: true } as T;
+      if (action === "quotes")
+        return {
+          quotes: [
+            {
+              symbol: "BTCUSDT",
+              asOf: now,
+              last: 105.25,
+              high24h: 110,
+              low24h: 100,
+              change24h: 0.025,
+            },
+          ],
+          updatedAt: now,
+        } as T;
+      if (action === "candles") return { candles: [] } as T;
+      throw new Error(`Unexpected market operation ${action}`);
+    }
     if (vibeRows && target === "agents" && action === "runtimes")
       return answerRuntimes(args) as T;
     if (target === "taskWorkspace" && action === "sessionHistory" && history)
@@ -1694,6 +1722,15 @@ function Fixture(props: { skin: PaletteId }) {
         <Text>{`refreshes:${calls().filter((call) => call.startsWith("call:subscription.refresh")).length}`}</Text>
       </If>
       <If when={!withUsage}>
+        <If when={market}>
+          <Button
+            label="Toggle chart operation"
+            onPress={() => {
+              marketCharts = !marketCharts;
+              sync();
+            }}
+          />
+        </If>
         <If when={panel}>
           <Button
             label="Reassign release"
