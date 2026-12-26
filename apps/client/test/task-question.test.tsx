@@ -5,6 +5,7 @@ import { expect, open, test } from "nsh/test";
 const fixture = "./fixtures/task-question.tsx";
 
 const places = [
+  ["the parked task itself", 1440, 900, "yuki://fixture/parked"],
   ["the desktop page", 1440, 900, undefined],
   ["the tablet page", 1024, 768, undefined],
   ["the phone page", 390, 844, undefined],

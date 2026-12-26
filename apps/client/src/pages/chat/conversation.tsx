@@ -114,6 +114,7 @@ import {
   conversationQuestions,
   questionRowIndex,
   questionSource,
+  sourceQuestions,
 } from "./question-row";
 import { RemoveMember } from "./remove-member";
 import { MemberInspect } from "./run/member-inspect";
@@ -577,7 +578,7 @@ export function Conversation(props: {
   let reveal: ((replyId: string | null) => void) | undefined;
   const questions = computed(() =>
     conversationQuestions(
-      host.pending(),
+      props.taskSession ? host.pending() : sourceQuestions(host, props.id),
       props.id,
       props.taskSession?.questionRuns(),
       props.taskSession?.taskId,

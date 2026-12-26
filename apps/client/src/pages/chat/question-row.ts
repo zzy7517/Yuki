@@ -1,3 +1,21 @@
+import type { useHost } from "../../services/host";
+
+/** Parked tasks keep their questions on the task itself, away from the source chat's shortcuts. */
+export function sourceQuestions(
+  host: Pick<ReturnType<typeof useHost>, "pending" | "tasks">,
+  id: string,
+) {
+  const items = host.pending().filter((entry) => entry.conversationId === id);
+  if (!items.some((entry) => entry.taskId)) return items;
+  const parked = new Set(
+    host
+      .tasks()
+      .filter((task) => task.status === "later")
+      .map((task) => task.id),
+  );
+  return items.filter((entry) => !entry.taskId || !parked.has(entry.taskId));
+}
+
 /** Where the transcript row that carries a question is, or undefined when the question is not on a
  * loaded row (it has no reply, or the reply is older than what is loaded). */
 export function questionRowIndex(

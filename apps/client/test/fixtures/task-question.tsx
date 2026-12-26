@@ -80,6 +80,8 @@ function Fixture() {
   const panel = UrlScheme.url() === "yuki://fixture/panel";
   const native = UrlScheme.url() === "yuki://fixture/native";
   const readOnly = UrlScheme.url() === "yuki://fixture/readonly";
+  const parked = UrlScheme.url() === "yuki://fixture/parked";
+  const currentTask = parked ? { ...task, status: "later" } : task;
   const sent = signal("");
   const prompt = "Which branch should I cut?";
   const entry = {
@@ -140,13 +142,17 @@ function Fixture() {
               ? status === "pending"
                 ? [entry]
                 : []
-              : [question(status)],
+              : [
+                  parked
+                    ? { ...question(status), taskId: task.id, sessionId: "" }
+                    : question(status),
+                ],
           },
         },
         tasks: {
           version: 1,
           revisions: {},
-          sections: { list: [task], archived: [] },
+          sections: { list: [currentTask], archived: [] },
         },
         "conversations.execution": {
           version: 1,
@@ -184,7 +190,7 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            task: readOnly ? { ...task, status: "done" } : task,
+            task: readOnly ? { ...task, status: "done" } : currentTask,
             activity: [],
           },
         },

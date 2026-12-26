@@ -203,18 +203,20 @@ function Fixture() {
       : []),
   ];
   const asked: InteractionView[] =
-    scenario === "quiet" || scenario === "proposalonly"
-      ? []
-      : scenario === "crowded"
-        ? Array.from({ length: 5 }, (_, i) =>
-            question(false, null, `q${i + 1}`),
-          )
-        : [
-            question(
-              scenario === "multi",
-              scenario === "onreply" ? "m40" : null,
-            ),
-          ];
+    scenario === "parked"
+      ? [{ ...question(false, null), taskId: "t12" }]
+      : scenario === "quiet" || scenario === "proposalonly"
+        ? []
+        : scenario === "crowded"
+          ? Array.from({ length: 5 }, (_, i) =>
+              question(false, null, `q${i + 1}`),
+            )
+          : [
+              question(
+                scenario === "multi",
+                scenario === "onreply" ? "m40" : null,
+              ),
+            ];
   /** Captain's proposal, where one waits: it asks for approval in this group. */
   const operations: CaptainOperationView[] =
     scenario === "proposal" || scenario === "proposalonly" ? [proposal] : [];
@@ -242,7 +244,7 @@ function Fixture() {
     number: 12,
     title: "Implement the login API",
     conversationId: "group",
-    status: quiet ? "todo" : "in_review",
+    status: scenario === "parked" ? "later" : quiet ? "todo" : "in_review",
     runStatus: "completed",
     comments: 0,
     createdAt: base + minute,
