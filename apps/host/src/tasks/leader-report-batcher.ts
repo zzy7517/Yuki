@@ -30,6 +30,8 @@ export interface LeaderReportInput {
   text: string;
   data: Record<string, unknown>;
   report?: string | undefined;
+  /** Automated delegation chain depth carried by the reporting Worker turn. */
+  chainDepth?: number | undefined;
 }
 
 export interface LeaderDeliveryPayload {
@@ -95,7 +97,17 @@ export function formatBatchedLeaderPayload(
     throw new Error("Cannot format an empty leader report batch.");
   }
   if (items.length === 1) {
-    return { text: first.text, data: first.data };
+    const chainDepth =
+      typeof first.chainDepth === "number" &&
+      Number.isInteger(first.chainDepth) &&
+      first.chainDepth > 0
+        ? first.chainDepth
+        : undefined;
+    return {
+      text: first.text,
+      data:
+        chainDepth === undefined ? first.data : { ...first.data, chainDepth },
+    };
   }
   const allReports = items.every((item) => item.event === "worker_report");
   const allQuestions = items.every((item) => item.event === "worker_question");
@@ -111,12 +123,22 @@ export function formatBatchedLeaderPayload(
     event = "worker_batch";
     header = `[Batched Worker updates (${items.length}) — not a user instruction]`;
   }
+  const maxChainDepth = items.reduce((max, item) => {
+    const depth =
+      typeof item.chainDepth === "number" &&
+      Number.isInteger(item.chainDepth) &&
+      item.chainDepth > 0
+        ? item.chainDepth
+        : 0;
+    return Math.max(max, depth);
+  }, 0);
   return {
     text: `${header}\n\n${items.map((item) => item.text).join("\n\n---\n\n")}`,
     data: {
       event,
       batched: true,
       count: items.length,
+      ...(maxChainDepth > 0 ? { chainDepth: maxChainDepth } : {}),
       taskIds: [...new Set(items.map((item) => item.taskId))],
       taskNumbers: [...new Set(items.map((item) => item.taskNumber))],
       items: items.map((item) => ({
@@ -187,6 +209,45 @@ export class LeaderReportBatcher {
     const batch = this.#batches.get(conversationId);
     if (batch === undefined || !this.#isWaitingForIdle(batch)) return;
     this.#flush(conversationId, batch);
+  }
+
+  /**
+   * Mark pending `worker_report` items for `(conversationId, taskId)` as consumed (for example
+   * when the Global Leader already read the task's completed report via `get_task`).
+   * Leaves `worker_question` items and other tasks untouched; cancels the batch timer if empty.
+   * Returns consumed items in FIFO order.
+   */
+  consumeReports(
+    conversationId: string,
+    taskId: string,
+    predicate?: (item: LeaderReportInput) => boolean,
+  ): LeaderReportInput[] {
+    if (this.#closed) return [];
+    const batch = this.#batches.get(conversationId);
+    if (batch === undefined || batch.pending.length === 0) return [];
+    const consumed: LeaderReportInput[] = [];
+    const remaining: PendingEntry[] = [];
+    for (const entry of batch.pending) {
+      if (
+        entry.item.taskId === taskId &&
+        entry.item.event === "worker_report" &&
+        (predicate === undefined || predicate(entry.item))
+      ) {
+        consumed.push(entry.item);
+      } else {
+        remaining.push(entry);
+      }
+    }
+    if (consumed.length === 0) return [];
+    batch.pending = remaining;
+    if (batch.pending.length === 0) {
+      if (batch.timer !== undefined) {
+        clearTimeout(batch.timer);
+        batch.timer = undefined;
+      }
+      this.#pruneBatchIfEmpty(conversationId, batch);
+    }
+    return consumed;
   }
 
   /** Count of pending items currently buffered (optionally scoped to one conversation). */

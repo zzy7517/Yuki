@@ -112,6 +112,8 @@ export interface Proposal {
   allowDuplicate?: boolean | undefined;
   /** Re-validate proposer liveness after async workspace resolution before creating the task. */
   beforeCreate?: (() => void) | undefined;
+  /** Automated delegation chain depth to persist when creating a task directly. */
+  chainDepth?: number | undefined;
 }
 
 /** What a proposal left behind: the row, and the task when one was made at once. */
@@ -201,6 +203,9 @@ export class TaskProposals {
         status: landingStatus(data, undefined),
         workspace,
         madeBy: agentId,
+        ...(proposal.chainDepth !== undefined && proposal.chainDepth > 0
+          ? { chainDepth: proposal.chainDepth }
+          : {}),
       },
       USER,
     );

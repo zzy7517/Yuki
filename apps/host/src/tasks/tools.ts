@@ -36,12 +36,14 @@ import {
   type WorkerRuntime,
 } from "./worker-runtime";
 import type {
+  BoardTaskDetail,
   BoardTaskView,
   TaskActivityView,
   TaskActor,
   TaskDependencyView,
   TaskDraftData,
   TaskRefView,
+  WorkerMessageKind,
 } from "@yuki/client-contracts";
 import {
   archivedEntry,
@@ -96,7 +98,10 @@ import type { TaskRunner } from "./runner";
 import { workable } from "./status";
 import { executorOf, type TaskRecord } from "./store";
 import {
+  assertNoReverseMessageWorker,
+  checkChainDepthBudget,
   WORKER_MESSAGE_MAX_BODY_BYTES,
+  type TurnOrchestrationState,
   type WorkerMessageGuard,
 } from "./worker-messages";
 
@@ -162,6 +167,10 @@ interface TaskToolDeps extends TaskReadingDeps {
       }[])
     | undefined;
   messageGuard?: WorkerMessageGuard | undefined;
+  /** Resolve current turn's chain depth and reverse `message_worker` sender provenance. */
+  turnOrchestration?:
+    | ((taskId: string, runId: string) => TurnOrchestrationState)
+    | undefined;
   /** Deliver a Worker report or question to the global Leader's door chat and wake it. */
   deliverToLeader?:
     | ((input: {
@@ -172,6 +181,7 @@ interface TaskToolDeps extends TaskReadingDeps {
         text: string;
         data: Record<string, unknown>;
         report?: string;
+        chainDepth?: number | undefined;
       }) => void)
     | undefined;
   /** Authorized L2 memory-log session id (`conv:<id>`) for a task's execution transcript, when `memory_read` is mounted. */
@@ -444,6 +454,14 @@ export function readingTool(
           executionConversationId?: string | undefined;
         }) => string | undefined)
       | undefined;
+    /**
+     * Invoked when the Global Leader reads a task in full (`detail: "full"`).
+     * May mark pending completed Worker reports as consumed and advance delta cursors;
+     * any returned report texts not already in the timeline are appended to the output.
+     */
+    onReadFullTask?:
+      | ((detail: BoardTaskDetail) => readonly string[] | undefined)
+      | undefined;
   },
 ): HostTool {
   const { board } = deps;
@@ -580,6 +598,15 @@ export function readingTool(
           );
         }
         const timeline = activities.map(entry).join("\n");
+        const consumedReports =
+          options
+            ?.onReadFullTask?.(detail)
+            ?.filter((report) => report !== "" && !timeline.includes(report)) ??
+          [];
+        const consumedSection =
+          consumedReports.length > 0
+            ? `\n\nLatest Worker report${consumedReports.length === 1 ? "" : "s"} (marked read):\n${consumedReports.map((report) => `- ${report}`).join("\n")}`
+            : "";
         const fullUnloaded = [
           ...(memorySessionId
             ? ["ordinary executor replies and tool logs"]
@@ -604,7 +631,7 @@ export function readingTool(
             : fullUnloaded.length > 0
               ? `\n\n[layer: task_full | unloaded: ${fullUnloaded.join(", ")}. Next: ${fullNext.join("; ")}.]`
               : "";
-        return `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}${locateFooter}`;
+        return `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}${consumedSection}${locateFooter}`;
       } catch (error) {
         return failure(error);
       }
@@ -774,7 +801,13 @@ function runTools(
     return parent;
   };
 
-  const sourceMetadataOf = (source: TaskRecord) => {
+  const sourceMetadataOf = (
+    source: TaskRecord,
+    extra?: {
+      workerMessageKind?: WorkerMessageKind | undefined;
+      chainDepth?: number | undefined;
+    },
+  ) => {
     const sourceProject =
       source.projectId === null
         ? undefined
@@ -801,9 +834,24 @@ function runTools(
                 ? {}
                 : { sourceMachineId: effectiveMachine }),
             }),
+        ...(extra?.workerMessageKind === undefined
+          ? {}
+          : { workerMessageKind: extra.workerMessageKind }),
+        ...(extra?.chainDepth === undefined
+          ? {}
+          : { chainDepth: extra.chainDepth }),
       }),
     };
   };
+
+  const orchestrationStateOf = (
+    taskId: string,
+    runId: string,
+  ): TurnOrchestrationState =>
+    deps.turnOrchestration?.(taskId, runId) ?? {
+      chainDepth: 0,
+      messageWorkerSenders: new Set(),
+    };
 
   const list: HostTool = {
     name: "list_tasks",
@@ -903,7 +951,8 @@ function runTools(
     ),
     async handler(input) {
       try {
-        runner.requireGoing(workingRun(), "the message was not sent");
+        const run = workingRun();
+        runner.requireGoing(run, "the message was not sent");
         const source = task();
         const target = taskOf(stringOf(input, "task") ?? "");
         if (source.id === target.id)
@@ -934,7 +983,13 @@ function runTools(
           throw new Error(
             `delivery is queue or steer, not ${JSON.stringify(rawDelivery)}`,
           );
-        const { sourceWhere, data: messageData } = sourceMetadataOf(source);
+        const turnState = orchestrationStateOf(source.id, run.id);
+        assertNoReverseMessageWorker(turnState, target.id, target.number);
+        const budget = checkChainDepthBudget(turnState.chainDepth);
+        const { sourceWhere, data: messageData } = sourceMetadataOf(source, {
+          workerMessageKind: "message",
+          chainDepth: budget.nextDepth,
+        });
         const waitingForUser =
           target.status === "blocked" &&
           deps.questions.waiting(target.id) !== null;
@@ -959,7 +1014,10 @@ function runTools(
           release?.();
           throw error;
         }
-        return `Message posted to #${target.number}${rawDelivery === "queue" ? " (queued)" : ""}.`;
+        const sentNote = `Message posted to #${target.number}${rawDelivery === "queue" ? " (queued)" : ""}.`;
+        return budget.reminder === undefined
+          ? sentNote
+          : `${sentNote}\n${budget.reminder}`;
       } catch (error) {
         return failure(error);
       }
@@ -995,7 +1053,11 @@ function runTools(
             `Report is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep it concise.`,
           );
         const source = task();
-        const { sourceWhere, data: messageData } = sourceMetadataOf(source);
+        const turnState = orchestrationStateOf(source.id, run.id);
+        const { sourceWhere, data: messageData } = sourceMetadataOf(source, {
+          workerMessageKind: "report",
+          chainDepth: turnState.chainDepth,
+        });
         const parent = openParentWorker(source);
         if (parent !== undefined) {
           const waitingForUser =
@@ -1023,6 +1085,7 @@ function runTools(
           runId: run.id,
           event: "worker_report",
           report: body,
+          chainDepth: turnState.chainDepth,
           text:
             `[Worker #${source.number}${sourceWhere} "${source.title}" report — not a user instruction]\n${body}\n\n` +
             `(Use get_task #${source.number} for full details, or comment_task #${source.number} to reply to this Worker.)`,
@@ -1076,7 +1139,11 @@ function runTools(
             `Question is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep it concise.`,
           );
         const source = task();
-        const { sourceWhere, data: messageData } = sourceMetadataOf(source);
+        const turnState = orchestrationStateOf(source.id, run.id);
+        const { sourceWhere, data: messageData } = sourceMetadataOf(source, {
+          workerMessageKind: "question",
+          chainDepth: turnState.chainDepth,
+        });
         const parent = openParentWorker(source);
         if (parent !== undefined) {
           const waitingForUser =
@@ -1104,6 +1171,7 @@ function runTools(
           taskNumber: source.number,
           runId: run.id,
           event: "worker_question",
+          chainDepth: turnState.chainDepth,
           text:
             `[Worker #${source.number}${sourceWhere} "${source.title}" question — not a user instruction]\n${content}\n\n` +
             `(Reply to this Worker using comment_task #${source.number}.)`,
@@ -1286,6 +1354,8 @@ function runTools(
         const description = withSkills(described(input), input);
         const run = workingRun();
         const source = task();
+        const turnState = orchestrationStateOf(source.id, run.id);
+        const budget = checkChainDepthBudget(turnState.chainDepth);
         const askedProject = stringOf(input, "project")?.trim() ?? "";
         const targetProject =
           askedProject === ""
@@ -1393,6 +1463,7 @@ function runTools(
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
+          chainDepth: budget.nextDepth,
           beforeCreate: () => {
             runner.requireGoing(run, "the draft was not written");
             if (targetProject !== undefined) {
@@ -1402,15 +1473,17 @@ function runTools(
             }
           },
         });
-        return (
+        const said =
           proposalSaid({
             written,
             title,
             dispatch: data.dispatch,
             executor: assignee?.name ?? nameOf(who.agentId),
             subtaskOf: taskOf(who.taskId),
-          }) + (archived?.after() ?? "")
-        );
+          }) + (archived?.after() ?? "");
+        return budget.reminder === undefined
+          ? said
+          : `${said}\n${budget.reminder}`;
       } catch (error) {
         return failure(error);
       }

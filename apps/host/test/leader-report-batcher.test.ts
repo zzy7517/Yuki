@@ -639,4 +639,121 @@ describe("LeaderReportBatcher", () => {
       setTimeoutSpy.mockRestore();
     }
   });
+
+  it("consumes pending worker_report items when read via get_task without touching worker_question, other tasks, or later reports", () => {
+    let busy = true;
+    const delivered: Array<{
+      taskIds: string[];
+      events: string[];
+      chainDepth: unknown;
+    }> = [];
+    const batcher = new LeaderReportBatcher({
+      isBusy: () => busy,
+      isStale: () => false,
+      deliver: (_target, payload, items) => {
+        delivered.push({
+          taskIds: items.map((item) => item.taskId),
+          events: items.map((item) => item.event),
+          chainDepth: payload.data.chainDepth,
+        });
+        return { id: `m-${delivered.length}`, createdAt: Date.now() };
+      },
+    });
+
+    try {
+      // Single pending report for t1: consuming empties the batch and cancels its timer completely.
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({
+          taskId: "t1",
+          taskNumber: 1,
+          runId: "r1",
+          report: "T1 complete",
+        }),
+      );
+      expect(batcher.pendingCount(DOOR_A.conversationId)).toBe(1);
+      const consumedSolo = batcher.consumeReports(DOOR_A.conversationId, "t1");
+      expect(consumedSolo.map((item) => item.report)).toEqual(["T1 complete"]);
+      expect(batcher.pendingCount(DOOR_A.conversationId)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      busy = false;
+      batcher.notifySettled(DOOR_A.conversationId);
+      vi.advanceTimersByTime(5_000);
+      expect(delivered).toHaveLength(0);
+
+      // Mixed batch while busy: t1 report + t1 question + t2 report.
+      busy = true;
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({
+          taskId: "t1",
+          taskNumber: 1,
+          runId: "r2",
+          report: "T1 round 2",
+          chainDepth: 3,
+        }),
+      );
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({
+          taskId: "t1",
+          taskNumber: 1,
+          runId: "r2",
+          event: "worker_question",
+          report: undefined,
+          text: "Question from t1",
+          chainDepth: 4,
+        }),
+      );
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({
+          taskId: "t2",
+          taskNumber: 2,
+          runId: "r1",
+          report: "T2 complete",
+          chainDepth: 9,
+        }),
+      );
+      vi.advanceTimersByTime(DEFAULT_LEADER_REPORT_BATCH_WINDOW_MS);
+      expect(delivered).toHaveLength(0);
+
+      // Consume t1's pending reports -> removes ONLY t1's worker_report; t1's question and t2's report remain!
+      const consumedMixed = batcher.consumeReports(DOOR_A.conversationId, "t1");
+      expect(consumedMixed.map((item) => item.report)).toEqual(["T1 round 2"]);
+      expect(batcher.pendingCount(DOOR_A.conversationId)).toBe(2);
+
+      // Settling flushes t1's question + t2's report with max chainDepth = 9.
+      busy = false;
+      batcher.notifySettled(DOOR_A.conversationId);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toEqual({
+        taskIds: ["t1", "t2"],
+        events: ["worker_question", "worker_report"],
+        chainDepth: 9,
+      });
+
+      // A newer report for t1 arriving AFTER consume delivers normally.
+      batcher.enqueue(
+        DOOR_A,
+        makeReport({
+          taskId: "t1",
+          taskNumber: 1,
+          runId: "r3",
+          report: "T1 round 3",
+          chainDepth: 5,
+        }),
+      );
+      vi.advanceTimersByTime(DEFAULT_LEADER_REPORT_BATCH_WINDOW_MS);
+      expect(delivered).toHaveLength(2);
+      expect(delivered[1]).toEqual({
+        taskIds: ["t1"],
+        events: ["worker_report"],
+        chainDepth: 5,
+      });
+    } finally {
+      batcher.close();
+    }
+  });
 });
