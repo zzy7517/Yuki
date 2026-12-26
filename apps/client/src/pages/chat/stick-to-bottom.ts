@@ -10,9 +10,10 @@
  * - Streaming height growth (`contentHeight` grows while `scrollTop` stays flat) never
  *   detaches (`deltaUp === 0`).
  * - Content shrinking / viewport expansion / rubber-band bounce at the bottom never
- *   detaches (`distance <= BOTTOM_SLACK_PX` or `distance <= prevDistance`).
- * - Upward displacement that genuinely moves away from the bottom (`deltaUp > 0` and
- *   `distance > prevDistance` and `distance > BOTTOM_SLACK_PX`) accumulates until
+ *   detaches (`distance <= BOTTOM_SLACK_PX` or `distance <= prevDistance` or clamped
+ *   `scrollTop` drop explained by `viewportHeight` growth / `contentHeight` shrink).
+ * - Upward displacement that genuinely moves away from the bottom (`effectiveDeltaUp > 0`
+ *   and `distance > prevDistance` and `distance > BOTTOM_SLACK_PX`) accumulates until
  *   `UPWARD_DETACH_PX` (24pt), then detaches immediately.
  * - Viewport shrinkage (composer growing taller, keyboard opening) keeps the bottom
  *   locked whenever `sticking` was already true.
@@ -70,7 +71,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   let detached = false;
   let suppressed = false;
 
-  let prevScrollTop: number | undefined;
+  let lastScroll: ScrollGeometry | undefined;
   let prevDistance: number | undefined;
   let upwardAccum = 0;
   let tapAt = -Infinity;
@@ -80,6 +81,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   let distanceFromEnd = 0;
 
   let pendingFollow = false;
+  let pendingFollowBaselineHeight: number | undefined;
   let pendingAnimated = false;
   let chasingEnd = false;
   let recoverAfterTap = false;
@@ -87,6 +89,19 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   let lastSticking = sticking;
   let lastNearEnd = sticking;
   let lastFarFromEnd = false;
+
+  function detach(): void {
+    sticking = false;
+    pendingFollow = false;
+    pendingFollowBaselineHeight = undefined;
+    chasingEnd = false;
+    recoverAfterTap = false;
+    upwardAccum = 0;
+  }
+
+  function hasOverflow(ch = contentHeight, vh = viewportHeight): boolean {
+    return vh === 0 || ch > vh;
+  }
 
   function emitEdges() {
     const effectiveSticking = sticking && !detached;
@@ -115,6 +130,11 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   function markTapInTimeline(): void {
     tapAt = now();
     if (sticking && !detached && !suppressed) {
+      if (distanceFromEnd <= BOTTOM_SLACK_PX) {
+        pendingFollow = false;
+        pendingFollowBaselineHeight = undefined;
+        chasingEnd = false;
+      }
       recoverAfterTap = true;
     }
   }
@@ -127,9 +147,10 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
       0,
       geo.contentHeight - geo.viewportHeight - geo.scrollTop,
     );
-    const previousTop = prevScrollTop;
+    const previous = lastScroll;
     const previousDistance = prevDistance;
-    prevScrollTop = geo.scrollTop;
+    const previousKnownContent = contentHeight;
+    lastScroll = geo;
     prevDistance = distance;
     contentHeight = geo.contentHeight;
     viewportHeight = geo.viewportHeight;
@@ -138,36 +159,59 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     let detachedByUser = false;
 
     if (sticking && !suppressed && !detached) {
-      if (previousTop !== undefined) {
-        const deltaUp = previousTop - geo.scrollTop;
+      if (previous !== undefined) {
+        // Subtract non-user clamping caused by content shrinking (steer fold / virtual-list
+        // height correction) or viewport expanding (composer clearing on send).
+        const contentShrink = Math.max(
+          0,
+          previous.contentHeight - geo.contentHeight,
+        );
+        const topUp = previous.scrollTop - geo.scrollTop - contentShrink;
+        const bottomUp =
+          previous.scrollTop +
+          previous.viewportHeight -
+          (geo.scrollTop + geo.viewportHeight);
+        const effectiveDeltaUp = Math.min(topUp, bottomUp);
         const movedAwayFromBottom =
           distance > BOTTOM_SLACK_PX &&
           (previousDistance === undefined || distance > previousDistance);
-        if (deltaUp > 0 && movedAwayFromBottom) {
-          upwardAccum += deltaUp;
+        // While waiting for newly sent rows to lay out, ignore scrollTop jitter on frames
+        // where contentHeight itself mutated (virtual-list cell re-measurement); pure upward
+        // user scroll (contentHeight unchanged) still detaches immediately.
+        const layoutSettlingOnSend =
+          pendingFollow && geo.contentHeight !== previous.contentHeight;
+        if (
+          effectiveDeltaUp > 0 &&
+          movedAwayFromBottom &&
+          !layoutSettlingOnSend
+        ) {
+          upwardAccum += effectiveDeltaUp;
           if (upwardAccum >= UPWARD_DETACH_PX) {
-            sticking = false;
-            pendingFollow = false;
-            chasingEnd = false;
-            recoverAfterTap = false;
-            upwardAccum = 0;
+            detach();
             detachedByUser = true;
           }
-        } else if (geo.scrollTop > previousTop || distance <= BOTTOM_SLACK_PX) {
+        } else if (
+          geo.scrollTop > previous.scrollTop ||
+          distance <= BOTTOM_SLACK_PX
+        ) {
           upwardAccum = 0;
         }
-      } else if (!chasingEnd && !pendingFollow && distance > BOTTOM_SLACK_PX) {
-        // First scroll event after initialScrollAtEnd (before any baseline scrollTop was observed).
+      } else if (
+        !chasingEnd &&
+        !pendingFollow &&
+        distance > BOTTOM_SLACK_PX &&
+        previousKnownContent > geo.viewportHeight &&
+        geo.contentHeight <= previousKnownContent
+      ) {
+        // First scroll event after initialScrollAtEnd (before any baseline scrollTop was observed):
+        // only detach when the list was already overflowing and content did not grow in this frame.
         upwardAccum += distance;
         if (upwardAccum >= UPWARD_DETACH_PX) {
-          sticking = false;
-          pendingFollow = false;
-          recoverAfterTap = false;
-          upwardAccum = 0;
+          detach();
           detachedByUser = true;
         }
       }
-    } else if (previousTop === undefined || geo.scrollTop >= previousTop) {
+    } else if (previous === undefined || geo.scrollTop >= previous.scrollTop) {
       upwardAccum = 0;
     }
 
@@ -177,16 +221,25 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
       !detached &&
       !suppressed &&
       distance <= BOTTOM_SLACK_PX &&
-      (previousTop === undefined || geo.scrollTop >= previousTop)
+      (previous === undefined || geo.scrollTop >= previous.scrollTop)
     ) {
       sticking = true;
       upwardAccum = 0;
     }
 
     if (sticking && distance <= BOTTOM_SLACK_PX) {
-      chasingEnd = false;
-      pendingFollow = false;
-      recoverAfterTap = false;
+      // Do not consume `pendingFollow` on an `onScroll` for the pre-send content height:
+      // wait until the new row lays out in `onContentSizeChange` (or `contentHeight` grows).
+      const settledNewContent =
+        !pendingFollow ||
+        (pendingFollowBaselineHeight !== undefined &&
+          geo.contentHeight > pendingFollowBaselineHeight);
+      if (settledNewContent) {
+        chasingEnd = false;
+        pendingFollow = false;
+        pendingFollowBaselineHeight = undefined;
+        recoverAfterTap = false;
+      }
       upwardAccum = 0;
     }
 
@@ -195,12 +248,17 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   }
 
   function onContentSizeChange(nextContentHeight: number): ScrollAction {
-    const grew = nextContentHeight > contentHeight;
+    const previousContent = contentHeight;
+    const grew = nextContentHeight > previousContent;
+    const distanceBeforeGrowth =
+      lastScroll !== undefined && viewportHeight > 0
+        ? Math.max(0, previousContent - viewportHeight - lastScroll.scrollTop)
+        : distanceFromEnd;
     contentHeight = nextContentHeight;
-    if (prevScrollTop !== undefined && viewportHeight > 0) {
+    if (lastScroll !== undefined && viewportHeight > 0) {
       distanceFromEnd = Math.max(
         0,
-        contentHeight - viewportHeight - prevScrollTop,
+        contentHeight - viewportHeight - lastScroll.scrollTop,
       );
       prevDistance = distanceFromEnd;
     }
@@ -214,9 +272,9 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     if (pendingFollow) {
       const animated = pendingAnimated;
       pendingFollow = false;
+      pendingFollowBaselineHeight = undefined;
       recoverAfterTap = false;
-      chasingEnd = animated;
-      distanceFromEnd = 0;
+      chasingEnd = hasOverflow(nextContentHeight);
       emitEdges();
       return { type: "scrollToEnd", animated };
     }
@@ -235,16 +293,21 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     }
 
     // Normal at-bottom streaming is followed synchronously by List's native
-    // `maintainVisibleContentPosition`; only issue JS `scrollToEnd` when chasing an explicit
-    // jump or recovering after a tap-fold hold.
-    if (!chasingEnd && !recoverAfterTap) {
+    // `maintainVisibleContentPosition`. Issue JS `scrollToEnd` when chasing an explicit
+    // jump, recovering after a tap-fold hold, overflowing before a scroll baseline exists,
+    // or when already beyond native `autoscrollToBottomThreshold` without an upward drag.
+    const needsJsFollow =
+      chasingEnd ||
+      recoverAfterTap ||
+      (upwardAccum === 0 &&
+        (lastScroll === undefined || distanceBeforeGrowth > BOTTOM_SLACK_PX));
+    if (!needsJsFollow) {
       emitEdges();
       return { type: "none" };
     }
 
     const animated = chasingEnd ? pendingAnimated : false;
     recoverAfterTap = false;
-    distanceFromEnd = 0;
     emitEdges();
     return { type: "scrollToEnd", animated };
   }
@@ -253,7 +316,6 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     if (!chasingEnd) return { type: "none" };
     chasingEnd = false;
     if (canAutoFollow() && distanceFromEnd > BOTTOM_SLACK_PX) {
-      distanceFromEnd = 0;
       emitEdges();
       return { type: "scrollToEnd", animated: false };
     }
@@ -266,20 +328,23 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
     }
     const shrank = viewportHeight > 0 && nextViewportHeight < viewportHeight;
     viewportHeight = nextViewportHeight;
-    if (prevScrollTop !== undefined && contentHeight > 0) {
+    if (lastScroll !== undefined && contentHeight > 0) {
       distanceFromEnd = Math.max(
         0,
-        contentHeight - viewportHeight - prevScrollTop,
+        contentHeight - viewportHeight - lastScroll.scrollTop,
       );
       prevDistance = distanceFromEnd;
+    }
+    if (contentHeight > 0 && contentHeight <= nextViewportHeight) {
+      chasingEnd = false;
     }
 
     if (canAutoFollow() && (pendingFollow || recoverAfterTap || shrank)) {
       const animated = pendingFollow ? pendingAnimated : false;
-      pendingFollow = false;
-      recoverAfterTap = false;
-      chasingEnd = animated;
-      distanceFromEnd = 0;
+      // Preserve `pendingFollow` across viewport layout (e.g. composer shrinking when cleared)
+      // so the newly sent row's `onContentSizeChange` still gets its follow-up jump.
+      if (!pendingFollow) recoverAfterTap = false;
+      if (pendingFollow && hasOverflow()) chasingEnd = true;
       emitEdges();
       return { type: "scrollToEnd", animated };
     }
@@ -291,31 +356,31 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   function requestStickToBottom(options?: {
     animated?: boolean;
     deferToLayout?: boolean;
+    expectLayout?: boolean;
   }): ScrollAction {
     const animated = Boolean(options?.animated);
+    const deferToLayout = Boolean(options?.deferToLayout);
+    const expectLayout = deferToLayout || (options?.expectLayout ?? true);
     sticking = true;
     upwardAccum = 0;
     tapAt = -Infinity;
     recoverAfterTap = false;
-    distanceFromEnd = 0;
-    pendingFollow = true;
+    pendingFollow = expectLayout;
+    pendingFollowBaselineHeight =
+      expectLayout && !deferToLayout ? contentHeight : undefined;
     pendingAnimated = animated;
-    if (options?.deferToLayout) {
+    if (deferToLayout) {
       chasingEnd = false;
       emitEdges();
       return { type: "none" };
     }
-    chasingEnd = true;
+    chasingEnd = hasOverflow();
     emitEdges();
     return { type: "scrollToEnd", animated };
   }
 
   function detachForNavigation(): void {
-    sticking = false;
-    pendingFollow = false;
-    chasingEnd = false;
-    recoverAfterTap = false;
-    upwardAccum = 0;
+    detach();
     emitEdges();
   }
 
@@ -333,17 +398,14 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
   }
 
   function reset(nextSticking: boolean): void {
+    detach();
     sticking = nextSticking;
-    prevScrollTop = undefined;
+    lastScroll = undefined;
     prevDistance = undefined;
-    upwardAccum = 0;
     tapAt = -Infinity;
     contentHeight = 0;
     distanceFromEnd = 0;
-    pendingFollow = false;
     pendingAnimated = false;
-    chasingEnd = false;
-    recoverAfterTap = false;
     emitEdges();
   }
 
@@ -355,7 +417,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}) {
       distanceFromEnd,
       viewportHeight,
       contentHeight,
-      scrollTop: prevScrollTop,
+      scrollTop: lastScroll?.scrollTop,
       pendingFollow,
     };
   }

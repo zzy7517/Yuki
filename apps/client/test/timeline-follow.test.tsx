@@ -210,3 +210,76 @@ test("streaming thinking text inside an expanded process window stays scrolled t
   // And its top scrolled above the process window as it grew taller than 176px.
   expect(thoughtBox.y).toBeLessThan(windowBox().y);
 });
+
+test("sending from far up (while Back to the latest is shown) scrolls to the bottom, hides the pill, and manual scroll up restores the pill on new output", async () => {
+  const app = await page();
+  await app.scroll(messages, -1200);
+  await app.waitFor(back);
+  expect(app.shows(back)).toBe(true);
+
+  await app.type("role:textbox", "Back to bottom on send");
+  await app.press("label:Send");
+  await app.waitFor("id:process-window");
+  await app.waitFor(back, { state: "gone" });
+  await app.wait(200);
+  expect(app.shows(back)).toBe(false);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  // Subsequent streaming updates keep following without surfacing Back to the latest.
+  await app.press("label:Thinking step");
+  await app.waitFor("text:Thinking note 1");
+  await app.wait(100);
+  expect(app.shows(back)).toBe(false);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  // Manual upward scroll detaches without pulling back on thinking updates,
+  // and surfaces Back to the latest once new tail output arrives.
+  await app.scroll(messages, -300);
+  await app.wait(150);
+  const anchor = box(app, "text:Back to bottom on send").y;
+  await app.press("label:Thinking step");
+  await app.wait(150);
+  expect(box(app, "text:Back to bottom on send").y).toBe(anchor);
+  await app.press("label:Grow last");
+  await app.waitFor(back);
+  expect(app.shows(back)).toBe(true);
+  expect(box(app, "text:Back to bottom on send").y).toBe(anchor);
+});
+
+test("sending a multi-line message (composer grows then shrinks) stays at the bottom without popping up Back to the latest", async () => {
+  const app = await page();
+  const initialHeight = box(app, messages).height;
+  await app.type("role:textbox", "Multi-line prompt 1");
+  for (let i = 2; i <= 6; i++) {
+    await app.keyboard.press("shift+enter");
+    await app.type("role:textbox", `Multi-line prompt ${i}`);
+  }
+  await app.wait(100);
+  expect(box(app, messages).height).toBeLessThan(initialHeight);
+
+  await app.press("label:Send");
+  await app.waitFor("id:process-window");
+  await app.wait(200);
+  expect(app.shows(back)).toBe(false);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  await app.press("label:Thinking step");
+  await app.waitFor("text:Thinking note 1");
+  await app.wait(100);
+  expect(app.shows(back)).toBe(false);
+  expect(inView(app, "id:process-window")).toBe(true);
+});
+
+test("sending right after tapping inside the timeline clears tap-hold and follows the arriving reply", async () => {
+  const app = await page();
+  await app.press("label:Start thinking");
+  await app.waitFor("id:process-window");
+  // Tap inside the timeline (arms 150ms tapHolding), then send immediately.
+  await app.press("label:Thinking process");
+  await app.type("role:textbox", "Immediate send after tap");
+  await app.press("label:Send");
+  await app.waitFor("text:Immediate send after tap");
+  await app.wait(250);
+  expect(app.shows(back)).toBe(false);
+  expect(inView(app, "text:Immediate send after tap")).toBe(true);
+});
