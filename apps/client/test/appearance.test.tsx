@@ -75,11 +75,28 @@ test("the reading column defaults to comfortable and respects a saved width", as
   for (const stored of [undefined, "standard", "wide", "comfortable"]) {
     const app = await page(stored ? { "yuki.chat.width": stored } : {});
     expect(app.texts()).toContain(
-      `Preferences: ${stored ?? "comfortable"} false`,
+      `Preferences: ${stored ?? "comfortable"} true`,
     );
     expect(app.storage()["yuki.chat.width"]).toBe(stored);
     app.dispose();
   }
+});
+
+test("the outline respects a saved opt-out and saves a new one", async () => {
+  const app = await page({ "yuki.chat.rail": "false" });
+  expect(app.texts()).toContain("Preferences: comfortable false");
+  await app.press("label:Conversation rail");
+  await app.waitFor("text:Preferences: comfortable true");
+  expect(app.storage()["yuki.chat.rail"]).toBe("true");
+  app.dispose();
+});
+
+test("the retired extra-narrow preference opens in Narrow", async () => {
+  const app = await page({ "yuki.chat.width": "extra-narrow" });
+  expect(app.texts()).toContain("Preferences: compact true");
+  await app.press("label:Chat content width");
+  expect(app.count("label:Extra narrow")).toBe(0);
+  app.dispose();
 });
 
 test("changing mode only updates previews that support it", async () => {
@@ -308,9 +325,9 @@ test("the fonts and the chat's settings are each one card under a title, each li
   for (const line of [
     "A font installed on this computer.",
     "For code, paths and branch names.",
-    "Comfortable adds side margins and limits text to 768 px.",
+    "Comfortable adds side margins and limits text to 720 px.",
     "Compact shows the file's name; expanded shows the image.",
-    "Marks for recent messages at the chat's right edge; click one to jump.",
+    "Jump between turns on the left after four prompts on larger screens.",
   ])
     expect(app.texts()).toContain(line);
   // Nothing is said about where a setting is kept, or how it works.

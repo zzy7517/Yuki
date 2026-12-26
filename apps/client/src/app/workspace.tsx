@@ -240,7 +240,6 @@ export function Workspace(props: {
     ) : undefined;
   const chatColumn = () => ({
     width: props.chatWidth,
-    sidebarCollapsed: props.layout === "desktop" && desktopRail(),
     rail: props.chatRail,
   });
   const taskStack = signal<readonly string[]>([]);
@@ -815,11 +814,7 @@ export function Workspace(props: {
   follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
-  follow(() =>
-    host.can("plugins.invokeAction") || features.plugins()
-      ? "plugins"
-      : undefined,
-  );
+  follow(() => (host.can("plugins.invokeAction") ? "plugins" : undefined));
   follow(() => (features.artifacts() ? "artifacts" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
   if (platform.os === "web")

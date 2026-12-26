@@ -1068,6 +1068,7 @@ describe("interrupted turn continuation integration", {
       dataDir,
       taskRuns: true,
     });
+    cleanups.push(() => w1.halt());
     const { project } = await w1.call<ProjectResults["add"]>(
       "projects",
       "add",
@@ -1095,13 +1096,14 @@ describe("interrupted turn continuation integration", {
       ],
     });
     const taskId = created.tasks[0]!.id;
+    // The host marks the run as running before the runtime receives the brief.
     await until(
       () =>
         w1.host.store.value<string>(
           "SELECT status FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
           taskId,
-        ) === "running",
-      "first task run running",
+        ) === "running" && seenInputs.length > 0,
+      "the runtime to receive the brief for the first running task",
       15_000,
     );
     const run1Id = w1.host.store.value<string>(

@@ -1,7 +1,13 @@
 import type { RunBlock } from "@yuki/client-contracts";
 import type { JSX, ScrollRef } from "nsh";
 import { signal, View } from "nsh";
-import { Caption, colors, Label, SmoothScroll } from "../../components";
+import {
+  Caption,
+  colors,
+  Label,
+  Markdown,
+  SmoothScroll,
+} from "../../components";
 import { border, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure, Selectable } from "../../ui";
@@ -18,9 +24,16 @@ export function ProcessStep(props: { value: RunBlock }) {
     <If
       when={tool()}
       else={
-        <If when={props.value.type === "thinking" ? props.value : undefined}>
-          {(step) => <Thought id={step().id} text={step().text} />}
-        </If>
+        <>
+          <If when={props.value.type === "text" ? props.value : undefined}>
+            {(step) => (
+              <Markdown value={step().text} variant="reading" compactHeadings />
+            )}
+          </If>
+          <If when={props.value.type === "thinking" ? props.value : undefined}>
+            {(step) => <Thought id={step().id} text={step().text} />}
+          </If>
+        </>
       }
     >
       {(step) => (
@@ -35,7 +48,7 @@ export function ProcessStep(props: { value: RunBlock }) {
   );
 }
 
-/** Public assistant text is rendered by ProcessFlow, outside these folds. */
+/** Private reasoning stays folded even when the reader opens the work log. */
 function Thought(props: { id: string; text: string }) {
   const c = colors();
   const opened = signal<string | undefined>(undefined);

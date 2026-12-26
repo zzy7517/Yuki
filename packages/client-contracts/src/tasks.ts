@@ -272,6 +272,13 @@ export interface TaskOutputEvent {
   state: "active" | "idle";
 }
 
+/** One stretch in a single status. Only the current stretch can be open. */
+export interface TaskWaitPeriod {
+  status: "in_review" | "later";
+  start: number;
+  end?: number;
+}
+
 /** A task as the board lists it. */
 export interface BoardTaskView {
   id: string;
@@ -344,6 +351,8 @@ export interface BoardTaskView {
    * host.
    */
   runStartedAt?: number | null;
+  /** End of the same executor run. Omitted if it never started, is live, or the host predates timing. */
+  runFinishedAt?: number;
   /**
    * The tasks it waits for: its first run (and a rerun) starts only once every one is resolved.
    * Absent from a host older than dependencies, which is none.
@@ -364,6 +373,8 @@ export interface BoardTaskView {
   createdAt: number;
   /** Latest transition into done, only while done. Absent on older hosts or without a status record. */
   completedAt?: number;
+  /** Review and deferred periods since the last reopening, in event order. Optional on older hosts. */
+  waitPeriods?: TaskWaitPeriod[];
   /** Newest active timeline entry, excluding maintenance and pure transitions into later/done/cancelled. Absent on older hosts. */
   lastActivityAt?: number;
   /** Moves on active changes, comments, and artifacts; pure transitions into later/done/cancelled preserve it so the board order does not jump. */

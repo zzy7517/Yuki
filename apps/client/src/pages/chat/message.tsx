@@ -103,7 +103,11 @@ import { DeliveryLine } from "./composer-delivery";
 import { replyContent } from "./conversation-policy";
 import { activeReply } from "./member-status";
 import { messageTime } from "./message-time";
-import { processRowHeight, runFlowPieces } from "./process-segments";
+import {
+  processFoldKeys,
+  processRowHeight,
+  runFlowPieces,
+} from "./process-segments";
 import {
   resolveTaskMessageRole,
   senderWithRole,
@@ -493,8 +497,8 @@ function TurnSteps(props: {
   initialSpeaker: () => FlowSpeaker;
   renderResumedHeader: (stamp?: string) => JSX.Element;
   initialStamp: () => string;
-  isSegmentOpen: (ordinal: number) => boolean;
-  onSegmentOpenChange: (ordinal: number, open: boolean) => void;
+  isSegmentOpen: (keys: number[]) => boolean;
+  onSegmentOpenChange: (keys: number[], open: boolean) => void;
   onViewMore?: (() => void) | undefined;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
@@ -509,12 +513,12 @@ function TurnSteps(props: {
       initialStamp={props.initialStamp}
       textOf={props.textOf}
       pluginsFor={props.pluginsFor}
-      segment={(segment, ordinal) => (
+      segment={(segment, keys) => (
         <TurnSegment
           detail={props.detail}
           steps={() => segment().steps}
-          open={() => props.isSegmentOpen(ordinal())}
-          onOpenChange={(open) => props.onSegmentOpenChange(ordinal(), open)}
+          open={() => props.isSegmentOpen(keys())}
+          onOpenChange={(open) => props.onSegmentOpenChange(keys(), open)}
           onViewMore={props.onViewMore}
         />
       )}
@@ -776,11 +780,9 @@ function ProcessFlow(props: {
   renderResumedHeader: (stamp?: string) => JSX.Element;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   pluginsFor: MessagePlugins;
-  segment: (
-    segment: () => ProcessSegment,
-    ordinal: () => number,
-  ) => JSX.Element;
+  segment: (segment: () => ProcessSegment, keys: () => number[]) => JSX.Element;
 }) {
+  const positions = computed(() => processFoldKeys(props.pieces));
   const pieceKey = (piece: RunFlowPiece): string =>
     piece.type === "segment"
       ? `seg-${piece.segment.id}`
@@ -848,23 +850,15 @@ function ProcessFlow(props: {
           const showHeader = () => needsExecutorHeader(prevSpeaker(), isTask());
           const headerStamp = () =>
             prevSpeaker() === "none" ? props.initialStamp() : undefined;
-          const ordinal = () => {
-            let count = 0;
-            const limit = index();
-            for (let i = 0; i < limit; i++) {
-              const entry = props.pieces[i];
-              if (entry?.type === "segment" && !entry.segment.note) count += 1;
-            }
-            return count;
-          };
+          const keys = () => positions()[index()] ?? [];
           return (
             <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
               <If when={showHeader()}>
                 {props.renderResumedHeader(headerStamp())}
               </If>
-              <If when={segment().note} else={props.segment(segment, ordinal)}>
+              <If when={segment().note} else={props.segment(segment, keys)}>
                 {(text) => (
-                  <Markdown value={text()} variant="body" compactHeadings />
+                  <Markdown value={text()} variant="reading" compactHeadings />
                 )}
               </If>
             </View>
@@ -916,8 +910,8 @@ function TurnSegment(props: {
         }}
       >
         <Label
-          variant="caption"
-          tone="muted"
+          variant="small"
+          tone="mutedInk"
           lines={1}
           style={{ flexShrink: 1 }}
         >
@@ -1019,7 +1013,6 @@ export function Message(props: {
    */
   delivery?: { failure?: string } & DeliveryActions;
   phone: boolean;
-  compact?: boolean;
   captain?: boolean;
   /** Pure read-only snapshot (e.g. native subagent timeline): hides interactive mutations & fork. */
   readOnly?: boolean;
@@ -1063,12 +1056,10 @@ export function Message(props: {
       );
     }),
   );
-  function setProcessSegmentOpen(ordinal: number, next: boolean) {
-    processOpen.set({
-      ...processOpen(),
-      [ordinal]: next,
-    });
-    setProcessFold(foldScope(), item().id, ordinal, next);
+  const isProcessOpen = (keys: number[]) =>
+    keys.some((key) => processOpen()[key]);
+  function setProcessSegmentOpen(keys: number[], next: boolean) {
+    processOpen.set(setProcessFold(foldScope(), item().id, keys, next));
   }
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
   const minAnswerHeight = signal(0);
@@ -1174,7 +1165,7 @@ export function Message(props: {
   const progressNotes = () => props.progress ?? [];
   /** An insert or progress note ends the process underway. Its words sit between the two in seq order. */
   const pieces = computed(() =>
-    runFlowPieces(content().steps, inserts(), progressNotes(), active()),
+    runFlowPieces(content(), inserts(), progressNotes(), active()),
   );
   // Inserts can follow the active process until the session records their steers.
   const lastSegmentId = computed(
@@ -1489,15 +1480,15 @@ export function Message(props: {
 
   const renderProcessSegment = (
     segment: () => ProcessSegment,
-    ordinal: () => number,
+    keys: () => number[],
   ) => {
     const live = () => lastSegmentId() === segment().id;
     return (
       <>
         <ReasoningPanel
           steps={() => segment().steps}
-          open={() => processOpen()[ordinal()] ?? false}
-          onOpenChange={(next) => setProcessSegmentOpen(ordinal(), next)}
+          open={() => isProcessOpen(keys())}
+          onOpenChange={(next) => setProcessSegmentOpen(keys(), next)}
           live={live}
           status={liveStatus}
           stopBusy={() => stopping() && item().status !== "stopping"}
@@ -1710,8 +1701,7 @@ export function Message(props: {
               ? space[8]
               : props.phone
                 ? 0
-                : space[16],
-          paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+                : space[4],
           ...(isActiveSearchHit()
             ? {
                 backgroundColor: c().overlay,
@@ -2087,7 +2077,7 @@ export function Message(props: {
                       </If>
                     </View>
                   )}
-                  isSegmentOpen={(ordinal) => processOpen()[ordinal] ?? false}
+                  isSegmentOpen={isProcessOpen}
                   onSegmentOpenChange={setProcessSegmentOpen}
                   onViewMore={
                     props.readOnly ? undefined : () => process.set(true)
@@ -2220,7 +2210,8 @@ export function Message(props: {
                         minAnswerHeight.set(event.bounds.size.height);
                     }}
                     style={{
-                      paddingHorizontal: space[2],
+                      paddingTop:
+                        pieces().at(-1)?.type === "segment" ? space[2] : 0,
                       minHeight:
                         active() && minAnswerHeight() > 0
                           ? minAnswerHeight()

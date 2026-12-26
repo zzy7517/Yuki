@@ -185,6 +185,7 @@ export type TextVariant =
   | "caption"
   | "small"
   | "body"
+  | "reading"
   | "subtitle"
   | "title"
   | "display";

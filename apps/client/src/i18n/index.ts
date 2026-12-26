@@ -88,8 +88,8 @@ const messages = {
     "窗口窄时，几个选项看起来可能一样。",
   ],
   comfortableWidthHint: [
-    "Comfortable adds side margins and limits text to 768 px.",
-    "舒适模式两侧留白，正文最宽 768 像素。",
+    "Comfortable adds side margins and limits text to 720 px.",
+    "舒适模式两侧留白，正文最宽 720 像素。",
   ],
   picturesInMessages: ["Images in messages", "消息里的图片"],
   picturesInMessagesHint: [
@@ -98,7 +98,6 @@ const messages = {
   ],
   picturesCompact: ["Compact", "紧凑"],
   picturesExpanded: ["Expanded", "展开"],
-  extraNarrow: ["Extra narrow", "最窄"],
   narrow: ["Narrow", "窄"],
   comfortable: ["Comfortable", "舒适"],
   standard: ["Standard", "标准"],
@@ -122,8 +121,8 @@ const messages = {
   ],
   conversationRail: ["Conversation rail", "对话索引"],
   conversationRailHint: [
-    "Marks for recent messages at the chat's right edge; click one to jump.",
-    "聊天区右边给最近的消息做的记号，点了跳过去。",
+    "Jump between turns on the left after four prompts on larger screens.",
+    "电脑和平板上提问满四次后，点左侧刻度跳到对应轮次。",
   ],
   elementPicker: ["Element picker", "选取元素"],
   elementPickerHint: [

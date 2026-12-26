@@ -1,4 +1,12 @@
-import { type JSX, cleanup, computed, effect, signal, View } from "nsh";
+import {
+  type JSX,
+  type Signal,
+  cleanup,
+  computed,
+  effect,
+  signal,
+  View,
+} from "nsh";
 import {
   Button,
   colors,
@@ -46,6 +54,10 @@ const HERO_COOLDOWN_MS = 350;
 
 interface Navigation {
   items: Needs;
+  /** When the caller renders the queue, share its selection with the card and drawer. */
+  actionSelection?: Signal<string | undefined>;
+  /** A timeline can show cumulative waiting instead of the latest event's age. */
+  actionTimeLabel?: string;
   layout?: Layout;
   onTask: (id: string) => void;
   onConversation?: ((id: string) => void) | undefined;
@@ -91,7 +103,8 @@ export function NeedsYou(props: Navigation): JSX.Element {
   const clockTick = setInterval(() => now.set(Date.now()), 30_000);
   cleanup(() => clearInterval(clockTick));
 
-  const selectedActionId = signal<string | undefined>(undefined);
+  const selectedActionId =
+    props.actionSelection ?? signal<string | undefined>(undefined);
   const lastActionIndex = signal(0);
 
   const drawerScope = signal<"actions" | "reports" | undefined>(undefined);
@@ -369,6 +382,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
             {(entry) => (
               <NeedHeroCard
                 item={entry()}
+                timeLabel={props.actionTimeLabel}
                 index={activeAction().index}
                 total={props.items.actions.length}
                 now={now()}
@@ -395,7 +409,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
       </If>
 
       {/* Partition B: 1-line compact queue (rendered only when more than 1 action waits) */}
-      <If when={props.items.actions.length > 1}>
+      <If when={!props.actionSelection && props.items.actions.length > 1}>
         <View testID="needs-queue" style={{ gap: space[4] }}>
           <View
             style={{

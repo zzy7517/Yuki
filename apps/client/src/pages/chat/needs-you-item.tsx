@@ -82,6 +82,7 @@ function decisionMeta(item: Extract<Need, { kind: "decision" }>): string {
  */
 export function NeedHeroCard(props: {
   item: Need;
+  timeLabel?: string | undefined;
   index: number;
   total: number;
   now: number;
@@ -455,7 +456,7 @@ export function NeedHeroCard(props: {
             lines={1}
             style={{ fontVariant: ["tabular-nums"] }}
           >
-            {time().short}
+            {props.timeLabel ?? time().short}
           </Label>
           <If when={props.total > 1}>
             <View

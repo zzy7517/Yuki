@@ -153,6 +153,60 @@ const DEFAULTS: TaskBoardSettings = {
 };
 
 describe("the task board", () => {
+  it("splits review around later, ignores edits and resets intervals on reopening", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, project } = await place(world);
+      const {
+        tasks: [task],
+      } = await make(world, {
+        projectId: project.id,
+        tasks: [{ title: "Review", assignee: agent.id }],
+      });
+      const id = task!.id;
+      await page(world, id);
+      const move = async (status: "in_review" | "later" | "done" | "todo") => {
+        await update(world, id, { status });
+        await statusOf(world, id, status);
+        await until(
+          () => listed(world)[0]?.status === status,
+          "board status " + status,
+        );
+        return activity(world, id).findLast((a) => a.kind === "status")!
+          .createdAt;
+      };
+      const first = await move("in_review");
+      const parked = await move("later");
+      expect(listed(world)[0]?.waitPeriods).toEqual([
+        { status: "in_review", start: first, end: parked },
+        { status: "later", start: parked },
+      ]);
+      await update(world, id, { title: "Revised" });
+      const resumed = await move("in_review");
+      const done = await move("done");
+      const expected = [
+        { status: "in_review", start: first, end: parked },
+        { status: "later", start: parked, end: resumed },
+        { status: "in_review", start: resumed, end: done },
+      ];
+      expect(listed(world)[0]?.waitPeriods).toEqual(expected);
+      await archive(world, id);
+      expect((await putAway(world, 1))[0]?.waitPeriods).toEqual(expected);
+      await move("todo");
+      await move("done");
+      expect(listed(world)[0]?.waitPeriods).toBeUndefined();
+      const latest = await move("in_review");
+      expect(listed(world)[0]?.waitPeriods).toEqual([
+        { status: "in_review", start: latest },
+      ]);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("keeps the completion timestamp through edits and archive, dropping it on reopen", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),

@@ -55,7 +55,10 @@ export function baseText(
     color: usage === "prose" ? theme.colors.ink : theme.colors.foreground,
     fontFamily: theme.font,
     fontSmoothing: textSmoothing(usage),
-    ...textStyle(theme.face(variant), "prose"),
+    ...textStyle(
+      theme.face(usage === "prose" && variant === "body" ? "reading" : variant),
+      "prose",
+    ),
   };
 }
 

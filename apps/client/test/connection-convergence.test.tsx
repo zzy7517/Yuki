@@ -142,6 +142,17 @@ test("mobile phone opens directly to QR scan pairing without manual address or t
   expect(app.shows("text:connected:none")).toBe(true);
 
   await app.clear("label:Pairing link");
+  await app.type(
+    "label:Pairing link",
+    encodePairingOffer({ ...offer, expiresAt: 1 }),
+  );
+  await app.press("label:Connect");
+  await app.waitFor(
+    "text:Pairing expired. Generate a new code on your computer",
+  );
+  expect(app.shows("text:connected:none")).toBe(true);
+
+  await app.clear("label:Pairing link");
   await app.type("label:Pairing link", encodePairingOffer(offer));
   await app.press("label:Connect");
   await app.waitFor("text:/relay:wss:\\/\\/relay\\.example\\.com\\/yuki/");

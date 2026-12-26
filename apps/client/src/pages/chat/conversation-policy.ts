@@ -169,12 +169,19 @@ export function retryAction(
   }
 }
 
+export interface ReplyContent {
+  steps: RunBlock[];
+  answer?: string;
+  /** A submitted task report that must stand apart from ordinary narration. */
+  reportStep?: RunBlock;
+}
+
 /** The same public text boundaries apply to the live stream and stored rows.
  * Only a task report uses the row's text for something other than the final answer. */
 export function replyContent(
   message: MessageView,
   live: readonly RunBlock[] = [],
-): { steps: RunBlock[]; answer?: string } {
+): ReplyContent {
   const active = activeReply(message.status);
   let blocks = active ? live : savedBlocks(message);
   if (
@@ -220,7 +227,8 @@ export function replyContent(
     // The executor may have said the report immediately before submitting it.
     // Only coalesce that adjacent copy, never a note across a steer or other call.
     if (before?.type === "text" && before.text.trim() === summary) {
-      if (tail && tail.trim() !== summary) return { steps, answer: tail };
+      if (tail && tail.trim() !== summary)
+        return { steps, answer: tail, reportStep: before };
       steps.splice(finish - 1, 1);
     }
     if (!tail) return { steps, answer: text };
@@ -233,11 +241,9 @@ export function replyContent(
         (part) => part.type === "text" && part.text.trim() === summary,
       )
     ) {
-      steps.splice(finish < 0 ? steps.length : finish + 1, 0, {
-        type: "text",
-        id: "task-report",
-        text,
-      });
+      const reportStep: RunBlock = { type: "text", id: "task-report", text };
+      steps.splice(finish < 0 ? steps.length : finish + 1, 0, reportStep);
+      return { steps, answer: tail, reportStep };
     }
     return { steps, answer: tail };
   }

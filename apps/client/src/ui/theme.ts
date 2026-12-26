@@ -243,7 +243,8 @@ const face = (size: number, line: number, prose: number): TextFace => ({
  * two smallest roles.
  * - caption: times, counts, badges, metadata
  * - small: list rows, buttons, secondary text, help
- * - body: running text, inputs
+ * - body: interface text, inputs
+ * - reading: transcript prose (including notes inside an open work log)
  * - subtitle: section and dialog titles, Markdown headings
  * - title: page and detail titles
  * - display: only the connection page's and empty states' artwork */
@@ -262,6 +263,11 @@ const typeScale: Record<TextVariant, Record<Layout, TextFace>> = {
     desktop: face(14, 20, 24),
     tablet: face(14, 20, 24),
     phone: face(15, 22, 26),
+  },
+  reading: {
+    desktop: face(15, 24, 24),
+    tablet: face(15, 24, 24),
+    phone: face(15, 26, 26),
   },
   subtitle: {
     desktop: face(16, 24, 26),

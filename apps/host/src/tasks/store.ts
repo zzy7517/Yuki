@@ -17,12 +17,14 @@ import type {
   TaskCommentKind,
   TaskQueueReason,
   TaskRunStatus,
+  TaskWaitPeriod,
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
 import {
   commentEntry,
   isTaskDispatch,
   isTaskPinnable,
+  statusEntry,
   conversationData,
   statusData,
   stripTaskActivityMessageData,
@@ -160,6 +162,7 @@ interface TaskRow extends Row {
   run_id: string | null;
   run_status: string | null;
   run_started_at: number | null;
+  run_finished_at: number | null;
   run_queue_reason: string | null;
   id: string;
   title: string;
@@ -409,6 +412,9 @@ const recordOf = (
       archivedAt: row.archived_at,
     }),
   ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
+  ...(row.run_finished_at === null
+    ? {}
+    : { runFinishedAt: row.run_finished_at }),
   lastActivityAt: row.last_activity_at ?? row.created_at,
   archivedAt: row.archived_at,
   archivedBy: row.archived_by,
@@ -499,19 +505,14 @@ const SELECT_TASK = `
                AND json_extract(a.data, '$.to') IN (${QUIET_TRANSITION_SQL})
              )) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
-         (SELECT r.id FROM task_run r
-           WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
-           AS run_id,
-         (SELECT r.status FROM task_run r
-           WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
-           AS run_status,
-         (SELECT COALESCE(r.started_at, r.created_at) FROM task_run r
-           WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
-           AS run_started_at,
-         (SELECT r.queue_reason FROM task_run r
-           WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
-           AS run_queue_reason
-    FROM task t`;
+         latest.id AS run_id, latest.status AS run_status,
+         COALESCE(latest.started_at, latest.created_at) AS run_started_at,
+         CASE WHEN latest.started_at IS NOT NULL THEN latest.finished_at END AS run_finished_at,
+         latest.queue_reason AS run_queue_reason
+    FROM task t
+    LEFT JOIN task_run latest ON latest.rowid = (
+      SELECT r.rowid FROM task_run r WHERE r.task_id = t.id AND r.agent_id IS NULL
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)`;
 
 export { executorOf } from "@yuki/client-contracts";
 
@@ -639,6 +640,46 @@ export class TaskStore {
       .map((row) =>
         recordOf(row, workspaces.get(row.id) ?? [], this.#unreadableOf(row.id)),
       );
+  }
+
+  /** One indexed read for the client list. Edits and background runs never move a status boundary. */
+  waitPeriods(ids: string[]): Map<string, TaskWaitPeriod[]> {
+    const periods = new Map<string, TaskWaitPeriod[]>();
+    if (!ids.length) return periods;
+    const rows = this.#store.all<{
+      id: string;
+      task_id: string;
+      created_at: number;
+      data: string;
+    }>(
+      `SELECT id, task_id, created_at, data FROM task_activity
+        WHERE task_id IN (SELECT value FROM json_each(?)) AND kind = 'status'
+        ORDER BY task_id, rowid`,
+      JSON.stringify(ids),
+    );
+    for (const row of rows) {
+      const id = row.task_id;
+      const move = statusEntry(
+        parseJsonObject(
+          row.data,
+          (how) => `the status of entry ${row.id} (${how})`,
+          this.#unreadableOf(row.id),
+        ),
+      );
+      const open = periods.get(id)?.at(-1);
+      if (!move || move.from === "done" || move.from === "cancelled") {
+        periods.delete(id);
+      } else if (open && open.end === undefined) {
+        if (move.from === open.status) open.end = row.created_at;
+        else periods.delete(id);
+      }
+      if (move?.to === "in_review" || move?.to === "later") {
+        const list = periods.get(id) ?? [];
+        list.push({ status: move.to, start: row.created_at });
+        periods.set(id, list);
+      }
+    }
+    return periods;
   }
 
   /** Every task's workspaces, in their order, from one read. */

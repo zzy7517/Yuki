@@ -271,8 +271,8 @@ export function registerTaskOps(
       wire,
       "tasks",
       {
-        list: () => board.list(),
-        archived: () => board.list({ archived: "only" }),
+        list: () => board.list({ timing: true }),
+        archived: () => board.list({ archived: "only", timing: true }),
         settings: () => boardSettings(deps.settings),
       },
       { eager: true },
@@ -727,7 +727,10 @@ export function registerTaskOps(
 
   offs.push(
     op(wire, "tasks", "list", (args): TaskResults["list"] => ({
-      tasks: board.list({ archived: archivedFilterOf(args.raw("archived")) }),
+      tasks: board.list({
+        archived: archivedFilterOf(args.raw("archived")),
+        timing: true,
+      }),
     })),
   );
 

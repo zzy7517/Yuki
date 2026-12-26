@@ -1,16 +1,18 @@
 import { expect, test } from "nsh/test";
-import { chatColumnCap } from "../src/pages/tasks/reading-column";
+import { chatColumnCap, chatWidths } from "../src/pages/tasks/reading-column";
 
-test("the chat column cap follows the appearance setting", () => {
-  expect(chatColumnCap("extra-narrow", false)).toBe(600);
-  expect(chatColumnCap("compact", false)).toBe(640);
-  expect(chatColumnCap("comfortable", false)).toBe(768 + 32);
-  expect(chatColumnCap("comfortable", true, true)).toBe(768 + 16 + 64);
-  expect(chatColumnCap("standard", false)).toBe(1120);
+test("the four widths account for gutters without taking the index out of the reading area", () => {
+  expect(chatWidths).toEqual(["compact", "comfortable", "standard", "wide"]);
+  for (const [width, text] of [
+    ["compact", 600],
+    ["comfortable", 720],
+    ["standard", 960],
+  ] as const) {
+    expect(chatColumnCap(width, false)).toBe(text + 32);
+    expect(chatColumnCap(width, true)).toBe(
+      text + (width === "standard" ? 80 : 96),
+    );
+  }
   expect(chatColumnCap("wide", false)).toBeUndefined();
-});
-
-test("the icon rail draws the standard chat one step in", () => {
-  expect(chatColumnCap("standard", true)).toBe(960);
-  expect(chatColumnCap("compact", true)).toBe(640);
+  expect(chatColumnCap("wide", true)).toBeUndefined();
 });

@@ -216,6 +216,7 @@ function Fixture() {
   const selected = signal("main-site");
   const activeTaskId = signal(initialTaskId);
   const overviewFilter = signal<OverviewFilter>("all");
+  const statistics = signal(false);
   const foldedParents = signal<string[]>([]);
   const groupByParent = signal(true);
 
@@ -385,7 +386,7 @@ function Fixture() {
               <TaskWorkspaceOverview
                 filter={overviewFilter}
                 hidden={false}
-                onOfficeOpen={() => {}}
+                statistics={statistics}
                 items={host.tasks()}
                 archived={[]}
                 names={projectNames}

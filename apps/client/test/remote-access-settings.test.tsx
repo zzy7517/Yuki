@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { manualClock, test } from "./async-test";
 
 const fixture = "./fixtures/remote-access-settings.tsx";
 
@@ -60,6 +61,30 @@ for (const [layout, width, height] of [
     app.dispose();
   });
 }
+
+test("the old expiration timer leaves a replacement QR alone and the new one removes the link", async () => {
+  const app = await open(fixture, {
+    platform: "linux",
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    clock: {},
+    urlScheme: "yuki://fixture/connected?initial=Remote%20access",
+  });
+  const clock = manualClock(app);
+  await app.waitFor("label:New pairing QR");
+  await app.press("label:New pairing QR");
+  await app.waitFor("id:relay-pairing-qr");
+  await clock.runFor(400_000);
+  await app.press("label:New pairing QR");
+  await clock.runFor(210_000);
+  expect(app.shows("label:Copy link")).toBe(true);
+  await clock.runFor(400_000);
+  expect(app.shows("id:relay-pairing-qr")).toBe(false);
+  expect(app.shows("label:Copy link")).toBe(false);
+  expect(app.enabled("label:New pairing QR")).toBe(true);
+  app.dispose();
+});
 
 test("connects a Relay address, generates QR in both modes, copies link, and disconnects", async () => {
   const app = await openSettings({

@@ -142,22 +142,30 @@ function Fixture() {
   const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "";
   const conversationId = scenario === "captain-review" ? "captain" : "group";
   const timeline: TimelineSection | undefined =
-    scenario === "empty"
-      ? { messages: [], hasMore: false, held: [] }
-      : scenario === "short" || scenario === "machine-link"
-        ? {
-            messages: [
-              message(1, "user", "ping"),
-              message(2, "agent", "Pong."),
-            ],
-            hasMore: false,
-            held: [],
-          }
-        : scenario === "held"
-          ? heldTimeline(false)
-          : scenario === "captain-review"
-            ? captainReviewTimeline()
-            : undefined;
+    scenario === "outline" || scenario === "no-outline"
+      ? {
+          messages: Array.from({ length: 80 }, (_, i) =>
+            message(i + 1, i % 2 ? "agent" : "user", "Message " + (i + 1)),
+          ),
+          hasMore: false,
+          held: [],
+        }
+      : scenario === "empty"
+        ? { messages: [], hasMore: false, held: [] }
+        : scenario === "short" || scenario === "machine-link"
+          ? {
+              messages: [
+                message(1, "user", "ping"),
+                message(2, "agent", "Pong."),
+              ],
+              hasMore: false,
+              held: [],
+            }
+          : scenario === "held"
+            ? heldTimeline(false)
+            : scenario === "captain-review"
+              ? captainReviewTimeline()
+              : undefined;
   // "machine-link": the conversation's project is on an SSH host whose link is being brought
   // back after a drop, said over the transcript.
   const relay = {
@@ -365,8 +373,7 @@ function Fixture() {
         <ChatColumn.Provider
           value={() => ({
             width: defaultChatWidth,
-            sidebarCollapsed: false,
-            rail: scenario === "short",
+            rail: scenario === "short" || scenario === "outline",
           })}
         >
           <Conversation
