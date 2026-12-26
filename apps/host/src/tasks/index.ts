@@ -134,6 +134,8 @@ import {
   conversationTools,
   DISPATCH_INSTRUCTIONS,
 } from "./conversation-tools";
+import { LeaderRoundBudget } from "./leader-round-budget";
+import { leaderRole } from "./standing";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
 import { TaskBrowsers, type TaskBrowsersDeps } from "./browser";
@@ -1941,12 +1943,38 @@ export class Tasks {
     const builtInNames = new Set(tools.map((tool) => tool.name));
     const pluginTools =
       extra?.tools.filter((tool) => !builtInNames.has(tool.name)) ?? [];
+    const isGlobalLeader = (): boolean =>
+      leaderRole(
+        {
+          agentId,
+          project: undefined,
+          conversationId: conversationIdOf(),
+        },
+        this.#deps.globalLeader?.() ?? null,
+      ) === "global";
+    const roundBudget =
+      !taskId && isGlobalLeader() && this.#deps.turnOf !== undefined
+        ? new LeaderRoundBudget({
+            turnId: () => {
+              const currentId = conversationIdOf();
+              return currentId === null
+                ? undefined
+                : this.#deps.turnOf?.(agentId, currentId);
+            },
+            isActive: isGlobalLeader,
+          })
+        : undefined;
     const initial = this.#dispatchTiers;
     const tiers = configuredTiers(initial);
-    const allTools = (enabled: typeof tiers): readonly HostTool[] => [
-      ...dispatchToolsFor(tools, enabled),
-      ...pluginTools,
-    ];
+    const allTools = (enabled: typeof tiers): readonly HostTool[] => {
+      const combined: HostTool[] = [
+        ...dispatchToolsFor(tools, enabled),
+        ...pluginTools,
+      ];
+      return roundBudget === undefined
+        ? combined
+        : roundBudget.wrapTools(combined);
+    };
     const instructionsParts = [
       ...(taskId
         ? this.#deps.artifacts !== undefined
