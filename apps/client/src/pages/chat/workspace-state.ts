@@ -53,6 +53,7 @@ import {
   opensOnDiff,
   syncFailure,
 } from "./workspace-policy";
+import { workspaceRequests } from "./workspace-requests";
 import { allChanges, filterFiles, workspaceTargetKey } from "./workspace-tree";
 
 export { workspaceTargetKey };
@@ -748,16 +749,12 @@ export function createWorkspaceState(
     file()?.edit ? content(file()!) : undefined,
   );
   const dirty = () => original() !== undefined && original() !== text();
-  let statusRequestId = 0,
-    openedRequestId = 0,
-    treeRequestId = 0;
+  const requests = workspaceRequests();
   let filesAsked = false;
   let alive = true;
   cleanup(() => {
     alive = false;
-    ++statusRequestId;
-    ++openedRequestId;
-    ++treeRequestId;
+    requests.invalidateAll();
   });
   const changes = computed(() => sections().flatMap((one) => one.working));
   const working = (path: string) =>
@@ -863,7 +860,7 @@ export function createWorkspaceState(
       | { target: WorkspaceTarget; fetch?: true }
       | { target: WorkspaceTarget; branch: string },
   ): Promise<number | undefined> {
-    const requestId = ++statusRequestId;
+    const requestId = requests.status.begin();
     const isFetch = Boolean(request && "fetch" in request && request.fetch);
     reading.set(true);
     if (isFetch && request) fetchingTarget.set(request.target);
@@ -936,7 +933,7 @@ export function createWorkspaceState(
           }
         }),
       );
-      if (requestId !== statusRequestId) return undefined;
+      if (!requests.status.isCurrent(requestId)) return undefined;
       const latest = checkouts();
       const answers = steps.map((step, index) =>
         step.skipped ? (latest[index] ?? step.fallback) : step.entry,
@@ -964,7 +961,7 @@ export function createWorkspaceState(
         if (codeOf(selected?.problem) === "no_workspace") {
           files.set(undefined);
           partial.set(false);
-          ++treeRequestId;
+          requests.tree.invalidate();
         }
         if (!answers.some((row) => row.answer)) {
           status.set(undefined);
@@ -1014,7 +1011,7 @@ export function createWorkspaceState(
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         files.set(undefined);
         partial.set(false);
-        ++treeRequestId;
+        requests.tree.invalidate();
       }
       status.set(selected.answer);
       failure.set(undefined);
@@ -1029,7 +1026,7 @@ export function createWorkspaceState(
       }
       return requestId;
     } finally {
-      if (requestId === statusRequestId) {
+      if (requests.status.isCurrent(requestId)) {
         reading.set(false);
         fetchingTarget.set(undefined);
       }
@@ -1147,7 +1144,7 @@ export function createWorkspaceState(
         return;
       }
       // Supersede any older in-flight `read()` so pre-sync responses cannot overwrite fresh status.
-      ++statusRequestId;
+      requests.status.invalidate();
       const previousPath =
         checkouts().find((one) => sameTarget(one.repo.target, target))?.answer
           ?.path ?? status()?.path;
@@ -1169,7 +1166,7 @@ export function createWorkspaceState(
         status.set(result.status);
         failure.set(undefined);
         if (result.outcome === "synced") {
-          ++treeRequestId;
+          requests.tree.invalidate();
           if (filesAsked) void readFiles();
           else {
             files.set(undefined);
@@ -1219,10 +1216,10 @@ export function createWorkspaceState(
 
   async function readFiles() {
     filesAsked = true;
-    const requestId = ++treeRequestId;
+    const requestId = requests.tree.begin();
     try {
       const answer = await host.call("taskWorkspace", "tree", defaultTarget);
-      if (requestId !== treeRequestId) return;
+      if (!requests.tree.isCurrent(requestId)) return;
       const path = status()?.path ?? options.initialRootPath;
       setWorkspaceTreeSnapshot(host, address, defaultTarget, {
         files: answer.files,
@@ -1235,7 +1232,7 @@ export function createWorkspaceState(
         partial.set(answer.truncated);
       filesFailure.set(undefined);
     } catch (problem) {
-      if (requestId !== treeRequestId) return;
+      if (!requests.tree.isCurrent(requestId)) return;
       if (codeOf(problem) === "no_workspace") {
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         clearWorkspaceTreeView(host, address, defaultTarget);
@@ -1252,7 +1249,7 @@ export function createWorkspaceState(
   }
 
   function clearOpened() {
-    const requestId = ++openedRequestId;
+    const requestId = requests.opened.begin();
     review.set(undefined);
     opened.set(undefined);
     diff.set(undefined);
@@ -1291,13 +1288,13 @@ export function createWorkspaceState(
         ...(committed ? { committed } : {}),
         ...(from ? { from } : {}),
       });
-      if (requestId !== openedRequestId) return undefined;
+      if (!requests.opened.isCurrent(requestId)) return undefined;
       remember(key, { ...readCache.get(key), checkout, path, diff: answer });
       // The rows on screen are this answer already: keep the ones drawn, and their place.
       if (!sameDiff(known, answer)) diff.set(answer);
       return requestId;
     } catch (problem) {
-      if (requestId !== openedRequestId) return undefined;
+      if (!requests.opened.isCurrent(requestId)) return undefined;
       if (known) {
         dropReading(key, "diff");
         diff.set(undefined);
@@ -1363,7 +1360,7 @@ export function createWorkspaceState(
         path,
         ...(workspaceImageMime(path) && !initialDraft ? { image: true } : {}),
       });
-      if (requestId !== openedRequestId) return;
+      if (!requests.opened.isCurrent(requestId)) return;
       if (answer.path !== path) throw new Error("Unexpected workspace file");
       // Keep large image payloads only for the lifetime of this open file.
       if (answer.image) dropReading(key, "file");
@@ -1385,7 +1382,7 @@ export function createWorkspaceState(
       text.set(content(answer));
       file.set(answer);
     } catch (problem) {
-      if (requestId !== openedRequestId) return;
+      if (!requests.opened.isCurrent(requestId)) return;
       const hasDraft =
         initialDraft !== undefined || cache()?.has(path) === true;
       if (hasDraft) {
@@ -1408,14 +1405,14 @@ export function createWorkspaceState(
   async function reload() {
     const current = file();
     if (!current || saving()) return;
-    const requestId = ++openedRequestId;
+    const requestId = requests.opened.begin();
     const before = text();
     try {
       const latest = await host.call("taskWorkspace", "file", {
         ...openedTarget(),
         path: current.path,
       });
-      if (requestId !== openedRequestId || before !== text()) return;
+      if (!requests.opened.isCurrent(requestId) || before !== text()) return;
       if (!latest.edit) {
         disk.set(latest);
         issue.set(uiText("workspaceCannotReload"));
@@ -1433,7 +1430,7 @@ export function createWorkspaceState(
       disk.set(undefined);
       issue.set(undefined);
     } catch (problem) {
-      if (requestId === openedRequestId) issue.set(problem);
+      if (requests.opened.isCurrent(requestId)) issue.set(problem);
     }
   }
 
@@ -1441,7 +1438,7 @@ export function createWorkspaceState(
     const current = file();
     if (!current?.edit || saving() || !dirty() || !alive) return;
     const { path } = current;
-    const requestId = ++openedRequestId;
+    const requestId = requests.opened.begin();
     const sent = text();
     const savedScope = checkoutKey();
     const entries = session.get(savedScope);
@@ -1460,7 +1457,7 @@ export function createWorkspaceState(
       // What was read before the write is not what is on disk now.
       forget(path, checkoutKey());
       clearWorkspaceTreeSnapshot(host, address, savedTarget);
-      if (sameTarget(savedTarget, defaultTarget)) ++treeRequestId;
+      if (sameTarget(savedTarget, defaultTarget)) requests.tree.invalidate();
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) {
         entries.delete(path);
@@ -1468,7 +1465,7 @@ export function createWorkspaceState(
         touchDrafts(host);
       }
       if (!alive) return;
-      if (requestId === openedRequestId) {
+      if (requests.opened.isCurrent(requestId)) {
         file.set(answer);
         update(text());
         disk.set(undefined);
@@ -1480,20 +1477,20 @@ export function createWorkspaceState(
       notifyWorkspaceMutated(host, savedTarget, instanceId);
       if (
         !options.stayInEditorOnSave &&
-        requestId === openedRequestId &&
+        requests.opened.isCurrent(requestId) &&
         !dirty() &&
         working(path)
       )
         await showDiff(path, working(path)?.from ?? null);
     } catch (problem) {
-      if (requestId !== openedRequestId) return;
+      if (!requests.opened.isCurrent(requestId)) return;
       issue.set(problem);
       try {
         const latest = await host.call("taskWorkspace", "file", {
           ...openedTarget(),
           path,
         });
-        if (requestId === openedRequestId) disk.set(latest);
+        if (requests.opened.isCurrent(requestId)) disk.set(latest);
       } catch {
         /* the draft and the original failure stay visible while disconnected */
       }
@@ -1506,7 +1503,7 @@ export function createWorkspaceState(
     includeFiles?: boolean;
     refreshPr?: boolean;
   }) {
-    const requestId = openedRequestId;
+    const requestId = requests.opened.current();
     if (refreshOptions?.refreshPr) prAsked.clear();
     const readingStatus = read();
     const shouldRefreshFiles =
@@ -1518,7 +1515,7 @@ export function createWorkspaceState(
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         files.set(undefined);
         partial.set(false);
-        ++treeRequestId;
+        requests.tree.invalidate();
       }
     }
     await readingStatus;
@@ -1528,7 +1525,7 @@ export function createWorkspaceState(
     const at = opened();
     if (
       at &&
-      requestId === openedRequestId &&
+      requests.opened.isCurrent(requestId) &&
       !saving() &&
       !dirty() &&
       !failure()
@@ -1569,7 +1566,7 @@ export function createWorkspaceState(
       // HEAD moved: drop cached diffs, tree snapshot and places for this checkout only.
       clearWorkspaceStatusSnapshot(host, address, defaultTarget);
       clearWorkspaceTreeSnapshot(host, address, defaultTarget);
-      ++treeRequestId;
+      requests.tree.invalidate();
       if (!filesAsked) {
         files.set(undefined);
         partial.set(false);
@@ -1843,6 +1840,38 @@ export function createWorkspaceState(
     annotationError.set("");
   }
 
+  function currentAnnotationRead(read: {
+    status: number | undefined;
+    opened: number | undefined;
+  }) {
+    return (
+      alive &&
+      requests.opened.isCurrent(read.opened) &&
+      requests.status.isCurrent(read.status)
+    );
+  }
+
+  function currentAnnotationRecipient(
+    key: string,
+    current: WorkspaceAnnotationDraft,
+    access: Extract<TaskAnnotationAccess, { writable: true }>,
+  ) {
+    if (
+      annotationKey() !== key ||
+      annotationStore.get(key) !== current ||
+      annotationStale()
+    )
+      return;
+    const recipient = annotationAccess();
+    if (
+      !recipient.writable ||
+      recipient.conversationId !== access.conversationId ||
+      recipient.executorId !== access.executorId
+    )
+      return;
+    return recipient;
+  }
+
   async function sendAnnotation() {
     if (!canSendAnnotation() || !alive || !taskId) return;
     const key = annotationKey();
@@ -1866,15 +1895,10 @@ export function createWorkspaceState(
     sendingAnnotation.set(true);
     annotationError.set("");
     try {
-      // Re-read this checkout only. A cached preview can outlive the diff,
-      // and another client can change the task while the host is reading.
-      const openedAt = openedRequestId;
+      // Another client can change the checkout or reassign the task while either request is in flight.
+      const openedAt = requests.opened.current();
       const statusRequest = await read({ target: openedTarget() });
-      if (
-        !alive ||
-        openedRequestId !== openedAt ||
-        statusRequest !== statusRequestId
-      )
+      if (!currentAnnotationRead({ status: statusRequest, opened: openedAt }))
         return;
       const fresh = activeStatus();
       if (!fresh) {
@@ -1886,21 +1910,11 @@ export function createWorkspaceState(
         : undefined;
       const diffRequest = await showDiff(at.path, at.from, committed, review());
       if (
-        !alive ||
-        diffRequest !== openedRequestId ||
-        statusRequest !== statusRequestId ||
-        annotationKey() !== key ||
-        annotationStore.get(key) !== current ||
-        annotationStale()
+        !currentAnnotationRead({ status: statusRequest, opened: diffRequest })
       )
         return;
-      const recipient = annotationAccess();
-      if (
-        !recipient.writable ||
-        recipient.conversationId !== access.conversationId ||
-        recipient.executorId !== access.executorId
-      )
-        return;
+      const recipient = currentAnnotationRecipient(key, current, access);
+      if (!recipient) return;
       const sent = { ...current, attempt };
       changeAnnotation(key, sent);
       await host.call<ConversationResults["send"]>("conversations", "send", {

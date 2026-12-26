@@ -421,21 +421,18 @@ function Fixture() {
               title="Task #96"
               accessible={true}
               onAccessLost={() => {}}
-              rows={indexed().rows}
-              additions={indexed().additions}
-              processInserts={indexed().processInserts}
-              recipients={indexed().recipients}
+              messages={indexed()}
               members={members}
               target={`conversations.${CHAT}`}
               loaded={true}
               noCachedMessages={false}
               hasMessages={messages().length > 0}
-              paging={false}
               phone={windowSize().width < 600}
-              onPageOlder={() => {}}
-              onInsert={() => {}}
-              onInsertClose={() => {}}
-              insertPanel={() => <View />}
+              insert={{
+                open: () => {},
+                close: () => {},
+                panel: () => <View />,
+              }}
               onTask={() => {}}
               onWidgetDraft={() => {}}
               onQuote={() => {}}

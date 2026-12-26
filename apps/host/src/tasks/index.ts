@@ -14,11 +14,7 @@
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
 import { BugReviews, reviewTool } from "./bug-review";
-import {
-  dispatchToolsFor,
-  reviewResolver,
-  workerRuntime,
-} from "./worker-runtime";
+import { reviewResolver, workerRuntime } from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
@@ -59,9 +55,7 @@ import { onThisHost } from "../agent-files";
 import { DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Artifacts } from "../artifacts";
-import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
 import type { HostSchedules } from "../schedules";
-import { SCHEDULE_TOOLS_INSTRUCTIONS } from "../schedules/tools";
 import type { Engine } from "../conversations/engine";
 import { describeConversation } from "../conversations/scope";
 import type { ConversationDrafts } from "../conversations/drafts";
@@ -113,9 +107,9 @@ import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
 import {
   type ConversationToolDeps,
   conversationTools,
-  DISPATCH_INSTRUCTIONS,
 } from "./conversation-tools";
 import { LeaderRoundBudget } from "./leader-round-budget";
+import { SessionToolServers } from "./session-tools";
 import { leaderRole } from "./standing";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
@@ -264,8 +258,6 @@ export interface TasksDeps {
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
-  /** Where each agent is working now, for what `list_agents` says of who is free. */
-  occupied?: ConversationToolDeps["occupied"];
   /** Questions a direct chat's runtime is waiting on, shown with a task's (`conversations/engine.ts`). */
   chatQuestions?: (() => InteractionView[]) | undefined;
   /**
@@ -379,7 +371,10 @@ export class Tasks {
   #dispatchTiers: TaskDispatchTiersConfig;
   #dispatchTiersByHost: TaskDispatchTiersByHost;
   #dispatchPrompt: string;
-  readonly #refreshTools = new Set<() => void>();
+  readonly #sessionTools = new SessionToolServers(() => ({
+    tiers: this.#advertisedTiers(),
+    prompt: this.#dispatchPrompt,
+  }));
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
   readonly #reviews: BugReviews;
@@ -1438,9 +1433,6 @@ export class Tasks {
       ...(this.#deps.globalLeader === undefined
         ? {}
         : { globalLeader: this.#deps.globalLeader }),
-      ...(this.#deps.occupied === undefined
-        ? {}
-        : { occupied: this.#deps.occupied }),
     };
     const tools = taskId
       ? taskTools(
@@ -1529,9 +1521,6 @@ export class Tasks {
             request: () => scope?.request() ?? null,
           },
         );
-    const builtInNames = new Set(tools.map((tool) => tool.name));
-    const pluginTools =
-      extra?.tools.filter((tool) => !builtInNames.has(tool.name)) ?? [];
     const isGlobalLeader = (): boolean =>
       leaderRole(
         {
@@ -1559,71 +1548,12 @@ export class Tasks {
             isActive: isGlobalLeader,
           })
         : undefined;
-    const tiers = this.#advertisedTiers();
-    const initialKey = tiers.join(",");
-    const initialPrompt = this.#dispatchPrompt;
-    const allTools = (
-      enabled: readonly TaskDispatchTier[],
-      prompt: string,
-    ): readonly HostTool[] => {
-      const combined: HostTool[] = [
-        ...dispatchToolsFor(tools, enabled, prompt),
-        ...pluginTools,
-      ];
-      return roundBudget === undefined
-        ? combined
-        : roundBudget.wrapTools(combined);
-    };
-    const instructionsParts = [
-      ...(taskId
-        ? this.#deps.artifacts !== undefined
-          ? [ARTIFACT_TOOLS_INSTRUCTIONS]
-          : []
-        : [
-            DISPATCH_INSTRUCTIONS,
-            ...(builtInNames.has("manage_schedule")
-              ? [SCHEDULE_TOOLS_INSTRUCTIONS]
-              : []),
-          ]),
-      ...(tiers.length > 0 && builtInNames.has("draft_task")
-        ? [
-            initialPrompt
-              ? `When the current tool schema offers tier, choose by task difficulty for automatic Worker selection. Tier guidance: ${initialPrompt}`
-              : "When the current tool schema offers tier, choose by task difficulty for automatic Worker selection.",
-          ]
-        : []),
-      ...(extra?.instructions ? [extra.instructions] : []),
-    ];
-    return serveMcpTools({
-      name: TOOLS_SERVER,
-      tools: allTools(tiers, initialPrompt),
-      ...(instructionsParts.length === 0
-        ? {}
-        : { instructions: instructionsParts.join("\n\n") }),
-    }).then((served) => {
-      if (!builtInNames.has("draft_task")) {
-        return served;
-      }
-      const refresh = (): void => {
-        served.setTools(
-          allTools(this.#advertisedTiers(), this.#dispatchPrompt),
-        );
-      };
-      // Settings may have changed while the HTTP server was opening.
-      if (
-        initialKey !== this.#advertisedTiers().join(",") ||
-        initialPrompt !== this.#dispatchPrompt
-      ) {
-        refresh();
-      }
-      this.#refreshTools.add(refresh);
-      return {
-        server: served.server,
-        close: async () => {
-          this.#refreshTools.delete(refresh);
-          await served.close();
-        },
-      };
+    return this.#sessionTools.serve({
+      tools,
+      extra,
+      roundBudget,
+      worker: Boolean(taskId),
+      artifacts: this.#deps.artifacts !== undefined,
     });
   }
 
@@ -1983,9 +1913,7 @@ export class Tasks {
       before.join(",") !== after.join(",") ||
       (after.length > 0 && beforePrompt !== this.#dispatchPrompt)
     ) {
-      for (const refresh of this.#refreshTools) {
-        refresh();
-      }
+      this.#sessionTools.refresh();
     }
   }
 

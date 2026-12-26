@@ -7,6 +7,7 @@ import {
   taskMessageMeta,
   type WorkerMessageKind,
 } from "@yuki/client-contracts";
+import { joinedReplyOf } from "../conversations/joined-replies";
 import type { Timeline } from "../conversations/store";
 import type { Store } from "../store";
 import type { TaskRunStore } from "./runs";
@@ -344,13 +345,7 @@ function collectTurnInputs(
       minSeq,
     )) {
       const data = parseJsonRecord(row.data);
-      const joined = data.joinedReplies;
-      if (
-        typeof joined === "object" &&
-        joined !== null &&
-        !Array.isArray(joined) &&
-        Reflect.get(joined, agentId) === replyId
-      ) {
+      if (joinedReplyOf(data, agentId) === replyId) {
         byId.set(row.id, {
           id: row.id,
           seq: Number(row.seq),

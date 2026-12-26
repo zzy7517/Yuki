@@ -65,17 +65,34 @@ const agentRowHeight = { phone: 52, desktop: 32 } as const;
 const phoneSheetHeight = 380;
 const phoneFooterHeight = 56;
 
+export type AgentPicker =
+  | { kind: "leader" }
+  | { kind: "project" }
+  | { kind: "task"; project: ProjectView }
+  | { kind: "chat" }
+  | { kind: "temp"; machineId: string | undefined; allowSwitch: boolean };
+
+function switchOperation(kind: AgentPicker["kind"]) {
+  switch (kind) {
+    case "task":
+      return "switchTaskAgent";
+    case "project":
+      return "switchProjectAgent";
+    case "leader":
+      return "switchGlobalLeader";
+    case "chat":
+    case "temp":
+      return undefined;
+  }
+}
+
 export function StewardMenu(props: {
   conversationId: string;
   members: MemberView[];
   current?: string | null;
   appearance?: "seat" | "composer";
   phone?: boolean;
-  leader?: boolean;
-  projectChat?: boolean;
-  taskProject?: ProjectView | undefined;
-  /** Pin agent/runtime choices to this machine (for task free chats). */
-  workspaceMachineId?: string | undefined;
+  picker: AgentPicker;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
@@ -87,8 +104,14 @@ export function StewardMenu(props: {
   let turn = 0;
   const activeSteward = () =>
     pending() !== undefined ? pending() : (props.current ?? null);
+  const taskProject = () =>
+    props.picker.kind === "task" ? props.picker.project : undefined;
+  const workspaceMachineId = () =>
+    props.picker.kind === "temp" ? props.picker.machineId : undefined;
+  const projectChat = () => props.picker.kind === "project";
+  const choosesLeader = () => props.picker.kind === "leader";
   const project = () => {
-    if (props.taskProject) return props.taskProject;
+    if (props.picker.kind === "task") return props.picker.project;
     const projectId =
       host.section<ConversationInfo>(
         `conversations.${props.conversationId}`,
@@ -102,22 +125,10 @@ export function StewardMenu(props: {
   };
   const runtime = () =>
     host.can("agents.resolveRuntime") && props.appearance === "composer";
-  /**
-   * Whether the choice is the global Leader's own: the chat that is its door. Any other
-   * agent is chosen as any agent.
-   */
-  const choosesLeader = () =>
-    !props.taskProject && !props.projectChat && !!props.leader;
   function choose(agentId: string | null) {
     if (props.disabled || agentId === activeSteward()) return;
     const previousAgentId = props.current;
-    const switchOp = props.taskProject
-      ? "switchTaskAgent"
-      : props.projectChat
-        ? "switchProjectAgent"
-        : props.leader
-          ? "switchGlobalLeader"
-          : undefined;
+    const switchOp = switchOperation(props.picker.kind);
     if (switchOp && (previousAgentId == null || agentId == null)) return;
     const currentTurn = ++turn;
     pending.set(agentId);
@@ -168,19 +179,19 @@ export function StewardMenu(props: {
   // A chat of several picks a steward among the members it has, or none at all. A bot's one seat
   // can be handed to any agent this chat's machine allows, not only whoever sits in it now;
   // current members stay first, so the person already here is the first choice.
-  const plural = () => !props.projectChat && props.members.length > 1;
+  const plural = () => !projectChat() && props.members.length > 1;
   const choices = () => {
     if (plural()) return props.members.map((member) => member.agentId);
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
     const project =
-      props.taskProject ??
+      taskProject() ??
       (conversation
         ? host.projects().find((entry) => entry.id === conversation.projectId)
         : undefined);
     const machineId =
-      props.workspaceMachineId ??
+      workspaceMachineId() ??
       (project && project.kind !== "agent_home"
         ? (project.machineId ?? undefined)
         : undefined);
@@ -229,7 +240,7 @@ export function StewardMenu(props: {
   const location = (id: string) => {
     const target = machine(id);
     const runtime = host.agent(id)?.runtime;
-    if (props.taskProject && runtime) return runtimeName(runtime);
+    if (taskProject() && runtime) return runtimeName(runtime);
     if (!inComposer() || !target || machines().length < 2) return "";
     const name =
       target.kind === "primary" ? uiText("sshHostThisComputer") : target.name;
@@ -249,7 +260,7 @@ export function StewardMenu(props: {
             inSheet()
               ? uiText(
                   inComposer()
-                    ? props.leader
+                    ? choosesLeader()
                       ? "switchLeaderAgent"
                       : "switchAgent"
                     : "steward2",
@@ -271,7 +282,9 @@ export function StewardMenu(props: {
                 accessibilityLabel={
                   inSheet()
                     ? undefined
-                    : uiText(props.leader ? "switchLeaderAgent" : "switchAgent")
+                    : uiText(
+                        choosesLeader() ? "switchLeaderAgent" : "switchAgent",
+                      )
                 }
                 accessibilityState={{ disabled: !!props.disabled }}
                 focusVisibleStyle={focusRing(c())}
@@ -406,9 +419,9 @@ export function StewardMenu(props: {
         current={answering()}
         disabled={props.disabled}
         machineId={
-          props.workspaceMachineId ??
-          props.taskProject?.machineId ??
-          (props.projectChat ? (project()?.machineId ?? undefined) : undefined)
+          workspaceMachineId() ??
+          taskProject()?.machineId ??
+          (projectChat() ? (project()?.machineId ?? undefined) : undefined)
         }
         onSelect={choose}
       />

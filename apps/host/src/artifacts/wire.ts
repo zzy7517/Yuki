@@ -24,6 +24,7 @@ import {
 import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import { fileSize } from "../attachments";
 import type {
+  ConversationRecord,
   Conversations,
   MessageRecord,
   Timeline,
@@ -266,6 +267,80 @@ function parseWorkspaceTarget(raw: unknown): {
     owner: taskId !== "" ? taskId : { conversationId },
     ...(directoryId === undefined ? {} : { directoryId }),
   };
+}
+
+function requireSourceMessage(
+  deps: ArtifactWireDeps,
+  conversationId: string,
+  messageId: string,
+) {
+  const conversation = deps.conversations.get(conversationId);
+  if (conversation === undefined) {
+    throw new Refusal(
+      "unknown_conversation",
+      `no conversation is ${conversationId}`,
+      { id: conversationId },
+    );
+  }
+  const message = deps.timeline.get(messageId);
+  if (message === undefined || message.conversationId !== conversationId) {
+    throw new Refusal("not_found", `no such message: ${messageId}`, {
+      messageId,
+    });
+  }
+  return { conversation, message };
+}
+
+async function saveMessageArtifact(
+  deps: ArtifactWireDeps,
+  conversation: ConversationRecord,
+  messageId: string,
+  input: {
+    title: string;
+    kind: "html" | "markdown" | "mermaid";
+    content: string;
+    summary: string;
+  },
+): Promise<ArtifactResults["createFromMessage"]> {
+  const conversationId = conversation.id;
+  const project = deps.projects.get(conversation.projectId);
+  const projectId =
+    project !== undefined && project.kind === "project" ? project.id : null;
+
+  const written = await deps.artifacts.write({
+    title: input.title,
+    kind: input.kind,
+    bytes: Buffer.from(input.content, "utf8"),
+    summary: input.summary,
+    actor: USER_ACTOR,
+    projectId,
+    taskId: conversation.taskId ?? null,
+    conversationId,
+    messageId,
+  });
+
+  attachMessageArtifactRef(deps.timeline, messageId, {
+    artifactId: written.artifact.id,
+    title: written.artifact.title,
+    kind: written.artifact.kind,
+    version: written.version.version,
+    filename: written.version.filename,
+    size: written.version.size,
+    summary: written.version.summary,
+  });
+  deps.conversationChanged?.(conversationId);
+
+  if (written.artifact.taskId !== null) {
+    deps.recordTaskArtifact?.(written.artifact.taskId, USER_ACTOR, {
+      artifactId: written.artifact.id,
+      title: written.artifact.title,
+      version: written.version.version,
+      kind: written.artifact.kind,
+      summary: written.version.summary,
+    });
+  }
+
+  return { artifact: written.artifact, version: written.version };
 }
 
 export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
@@ -746,23 +821,11 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         const requestedTitle = args.optionalString("title")?.trim();
         const fallbackCode = args.optionalString("fallbackCode");
 
-        const conversation = deps.conversations.get(conversationId);
-        if (conversation === undefined) {
-          throw new Refusal(
-            "unknown_conversation",
-            `no conversation is ${conversationId}`,
-            { id: conversationId },
-          );
-        }
-        const message = deps.timeline.get(messageId);
-        if (
-          message === undefined ||
-          message.conversationId !== conversationId
-        ) {
-          throw new Refusal("not_found", `no such message: ${messageId}`, {
-            messageId,
-          });
-        }
+        const { conversation, message } = requireSourceMessage(
+          deps,
+          conversationId,
+          messageId,
+        );
 
         const fromActivity = extractWidgetFromActivity(message, blockId);
         const fromTranscript =
@@ -796,46 +859,12 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
           fromTranscript.title ??
           "Interactive Widget";
 
-        const project = deps.projects.get(conversation.projectId);
-        const projectId =
-          project !== undefined && project.kind === "project"
-            ? project.id
-            : null;
-
-        const written = await artifacts.write({
+        return saveMessageArtifact(deps, conversation, messageId, {
           title,
           kind: "html",
-          bytes: Buffer.from(code, "utf8"),
+          content: code,
           summary: "Saved from widget",
-          actor: USER_ACTOR,
-          projectId,
-          taskId: conversation.taskId ?? null,
-          conversationId,
-          messageId,
         });
-
-        attachMessageArtifactRef(deps.timeline, messageId, {
-          artifactId: written.artifact.id,
-          title: written.artifact.title,
-          kind: written.artifact.kind,
-          version: written.version.version,
-          filename: written.version.filename,
-          size: written.version.size,
-          summary: written.version.summary,
-        });
-        deps.conversationChanged?.(conversationId);
-
-        if (written.artifact.taskId !== null) {
-          deps.recordTaskArtifact?.(written.artifact.taskId, USER_ACTOR, {
-            artifactId: written.artifact.id,
-            title: written.artifact.title,
-            version: written.version.version,
-            kind: written.artifact.kind,
-            summary: written.version.summary,
-          });
-        }
-
-        return { artifact: written.artifact, version: written.version };
       },
     ),
 
@@ -856,23 +885,11 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         }
         const providedContent = args.optionalString("content");
 
-        const conversation = deps.conversations.get(conversationId);
-        if (conversation === undefined) {
-          throw new Refusal(
-            "unknown_conversation",
-            `no conversation is ${conversationId}`,
-            { id: conversationId },
-          );
-        }
-        const message = deps.timeline.get(messageId);
-        if (
-          message === undefined ||
-          message.conversationId !== conversationId
-        ) {
-          throw new Refusal("not_found", `no such message: ${messageId}`, {
-            messageId,
-          });
-        }
+        const { conversation, message } = requireSourceMessage(
+          deps,
+          conversationId,
+          messageId,
+        );
 
         const content =
           providedContent !== undefined && providedContent.trim() !== ""
@@ -890,49 +907,15 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
             ? requestedTitle
             : deriveMessageTitle(content, rawKind);
 
-        const project = deps.projects.get(conversation.projectId);
-        const projectId =
-          project !== undefined && project.kind === "project"
-            ? project.id
-            : null;
-
-        const written = await artifacts.write({
+        return saveMessageArtifact(deps, conversation, messageId, {
           title,
           kind: rawKind,
-          bytes: Buffer.from(content, "utf8"),
+          content,
           summary:
             rawKind === "mermaid"
               ? "Saved diagram from message"
               : "Saved from message",
-          actor: USER_ACTOR,
-          projectId,
-          taskId: conversation.taskId ?? null,
-          conversationId,
-          messageId,
         });
-
-        attachMessageArtifactRef(deps.timeline, messageId, {
-          artifactId: written.artifact.id,
-          title: written.artifact.title,
-          kind: written.artifact.kind,
-          version: written.version.version,
-          filename: written.version.filename,
-          size: written.version.size,
-          summary: written.version.summary,
-        });
-        deps.conversationChanged?.(conversationId);
-
-        if (written.artifact.taskId !== null) {
-          deps.recordTaskArtifact?.(written.artifact.taskId, USER_ACTOR, {
-            artifactId: written.artifact.id,
-            title: written.artifact.title,
-            version: written.version.version,
-            kind: written.artifact.kind,
-            summary: written.version.summary,
-          });
-        }
-
-        return { artifact: written.artifact, version: written.version };
       },
     ),
 

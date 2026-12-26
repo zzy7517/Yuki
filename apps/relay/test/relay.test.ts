@@ -734,6 +734,7 @@ describe("standalone single-node relay server", () => {
       clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
       clientNonceB64: randomTokenB64Url(32),
     };
+    const pendingCloses = [];
     for (let i = 0; i < RELAY_LIMITS.maxConnsPerHost; i += 1) {
       const ws = track(
         new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
@@ -749,6 +750,7 @@ describe("standalone single-node relay server", () => {
       );
       const openMsg = await nextControl();
       expect(openMsg.type).toBe("conn-open");
+      pendingCloses.push(waitClose(ws));
     }
 
     // The (maxConnsPerHost + 1)-th connection must be rejected with 4429 host_conn_limit.
@@ -767,6 +769,14 @@ describe("standalone single-node relay server", () => {
     const overflowClose = await waitClose(overflowWs);
     expect(overflowClose.code).toBe(RelayCloseCode.OverloadedOrWedged);
     expect(overflowClose.reason).toBe("host_conn_limit");
+
+    relay.drain();
+    expect(await Promise.all(pendingCloses)).toEqual(
+      Array.from({ length: RELAY_LIMITS.maxConnsPerHost }, () => ({
+        code: RelayCloseCode.Draining,
+        reason: "draining",
+      })),
+    );
   });
 
   test("preserves 24h grace credential across same-hash replay, writes revoke tombstones, and sweeps expired rows", async () => {

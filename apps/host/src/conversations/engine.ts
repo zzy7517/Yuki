@@ -17,22 +17,14 @@
  * - Historical topics can wake another agent with `@Name` at the start of a line of a reply.
  *   Direct project chats only coordinate through explicit agent requests.
  *
- * And what a project is now (`scope.ts`, ADR-0004):
- *
- * - A project's chat is made with one agent and keeps it: naming that agent opens the same chat
- *   again (`openProjectChat`). The project's configured runtime is a default only — the recipient
- *   of a historical topic that names nobody, and the executor a new task of the project starts
- *   with — and changing it moves no chat and no history.
- * - What an agent learned in one chat of a project it knows in the others: one context,
- *   `(project, agent)`, with an instance of the runtime's session for each directory its turns
- *   started in (`Sessions.forTurn`). So an agent works in one chat of a project at a time: a
- *   message for it in another is refused (`agent_busy`) while it has a turn under way or
- *   accepted there, and is never queued behind that one in secret. A task's execution chat is
- *   apart from this, as its session is.
+ * - A direct project chat addresses its bound agent. A historical topic without a
+ *   direct recipient needs an explicit mention (see leaderOf in scope.ts).
+ * - Each chat has its own session. The same agent may reply in several chats of a project
+ *   concurrently. Only collaboration requests use the project's per-agent queue.
  * - What a turn does belongs to the chat of that turn: its tools, its directories, what it
  *   spends and what it posts. Nothing is read off a mutable "current chat".
  */
-import type { ChatAbilities, OccupancyView } from "@yuki/client-contracts";
+import type { ChatAbilities } from "@yuki/client-contracts";
 import type {
   InputImage,
   InputOrigin,
@@ -110,6 +102,7 @@ import type { ConversationDraft, ForkDraftSpec } from "./drafts";
 
 import { ConversationQueue } from "./queue";
 import { ConversationRecipients } from "./recipients";
+import { joinedReplyOf } from "./joined-replies";
 import { SteerDeliveries } from "./steers";
 import {
   Running,
@@ -139,9 +132,7 @@ const CARRY_ROWS = 24;
 /** What an agent's mention may do, given how many its user message has started. */
 type BudgetVerdict = "wake" | "wake_last" | "capped";
 
-/**
- * Where an agent is held in a project, outside the chat asked about: what `agent_busy` says of it.
- */
+/** A collaboration request being answered on behalf of a project. */
 export interface HeldElsewhere {
   /** The chat it is held in; null for a turn that speaks as no chat of the project. */
   conversationId: string | null;
@@ -151,7 +142,7 @@ export interface HeldElsewhere {
   answering: boolean;
 }
 
-/** What an agent's work in a project shares across its chats: the key of its context. */
+/** Collaboration requests are serialized per project and agent. */
 const contextKey = (projectId: string, agentId: string): string =>
   `context\u0000${projectId}\u0000${agentId}`;
 
@@ -219,6 +210,13 @@ interface SendInput {
   channel?: import("../channels/mark").ChannelMark | undefined;
 }
 
+interface ConversationEvents {
+  onWorking(reply: MessageRecord, conversation: ConversationRecord): void;
+  onReply(reply: MessageRecord, conversation: ConversationRecord): void;
+  onEnd(reply: MessageRecord): void;
+  onUserMessage(conversationId: string, messageId: string): void;
+}
+
 export interface EngineDeps {
   /** Active host-intercepted plugin slash command names (lowercased, without `/`). */
   pluginSlashNames?: () => ReadonlySet<string>;
@@ -279,25 +277,8 @@ export interface EngineDeps {
         daemonHosted?(machineId: string | null): boolean;
       }
     | undefined;
-  /** A reply reached `done`: a channel sends it back to the person it answers. */
-  onReply?:
-    | ((reply: MessageRecord, conversation: ConversationRecord) => void)
-    | undefined;
-  /** A reply started being written: a channel can show that, once. */
-  onWorking?:
-    | ((reply: MessageRecord, conversation: ConversationRecord) => void)
-    | undefined;
-  /** A reply ended, however it ended: a channel can take a typing signal down. */
-  onEnd?: ((reply: MessageRecord) => void) | undefined;
   /** The inbox moved: a direct chat is waiting on a runtime question, or no longer is. */
   onAsks?: (() => void) | undefined;
-  /**
-   * The user's row is written (`send`), before anything is said back to it: a chat of one is
-   * named after the first thing said in it (`conversations/title.ts`). Never waited for.
-   */
-  onUserMessage?:
-    | ((conversationId: string, messageId: string) => void)
-    | undefined;
   /**
    * A conversation was made, with the first message that asked for it: it is a target of its own from now
    * on (`product.ts`). Never waited for.
@@ -438,28 +419,19 @@ export class Engine {
   readonly #clearing = new Map<string, Promise<void>>();
   /** Whether a member's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
   readonly #files: AgentFiles;
-  readonly #onReply:
-    | ((reply: MessageRecord, conversation: ConversationRecord) => void)
-    | undefined;
-  readonly #onWorking:
-    | ((reply: MessageRecord, conversation: ConversationRecord) => void)
-    | undefined;
-  readonly #onEnd: ((reply: MessageRecord) => void) | undefined;
+  #events: ConversationEvents | undefined;
   /** Subscribers notified once a conversation lane finishes its active work and becomes idle. */
   readonly #onLaneSettled = new Set<
     (conversationId: string, agentId?: string) => void
   >();
   /** The lanes: what each (conversation, agent) still has to run, in order. */
   readonly #chains = new Map<string, Promise<void>>();
-  /** What each (project, agent) context still has to run, across the project's chats. */
+  /** Pending collaboration turns per project and agent. */
   readonly #contexts = new Map<string, Promise<void>>();
   /** The session of each turn that speaks for an agent outside any chat (`speakFor`), by what it answers. */
   readonly #speaking = new Map<string, string>();
   /**
-   * The turns answering a request of another agent (`collab/`), by the context they answer in:
-   * what it answers, and the chat it speaks as — null where it speaks as none. Such a turn writes
-   * no reply row, so it is kept here: it holds the agent's place in the project exactly as a turn
-   * under way in a chat does, from the moment the request is taken to the moment the turn ends.
+   * A collaboration turn writes no reply row. Track its request and optional chat until it ends.
    */
   readonly #answering = new Map<
     string,
@@ -475,9 +447,6 @@ export class Engine {
   /** Native fork anchors carried from a committed fork draft to its first turn. */
   readonly #pendingForks = new Map<string, ForkDraftSpec>();
   readonly #onAsks: (() => void) | undefined;
-  readonly #onUserMessage:
-    | ((conversationId: string, messageId: string) => void)
-    | undefined;
   readonly #onCreated: ((conversationId: string) => void) | undefined;
   readonly #onRecover: (() => void) | undefined;
   readonly #globalLeader: EngineDeps["globalLeader"];
@@ -538,11 +507,7 @@ export class Engine {
       takesImages: (runtimeId, machineId, sessionId) =>
         deps.sessions.takesImages(runtimeId, machineId, sessionId),
     });
-    this.#onReply = deps.onReply;
-    this.#onWorking = deps.onWorking;
-    this.#onEnd = deps.onEnd;
     this.#onAsks = deps.onAsks;
-    this.#onUserMessage = deps.onUserMessage;
     this.#onCreated = deps.onCreated;
     this.#onRecover = deps.onRecover;
     this.#globalLeader = deps.globalLeader;
@@ -552,6 +517,15 @@ export class Engine {
     this.#factsDelta = deps.factsDelta;
     this.#reports = deps.reports;
     this.#pluginSlashNames = deps.pluginSlashNames;
+  }
+
+  /** The product connects the consumers together before recovery starts. */
+  connectProduct(events: ConversationEvents): () => void {
+    if (this.#events) throw new Error("Conversation events already connected");
+    this.#events = events;
+    return () => {
+      if (this.#events === events) this.#events = undefined;
+    };
   }
 
   attachmentOwner(conversation: ConversationRecord) {
@@ -602,26 +576,6 @@ export class Engine {
   }
 
   /* ---------------------------------------------------------------- send */
-
-  /**
-   * Cross-chat shared context and `busyElsewhere` blocking between project chats are abolished:
-   * each chat holds its own session and never blocks another chat in the same project.
-   */
-  busyElsewhere(
-    _projectId: string,
-    _agentId: string,
-    _exceptConversationId: string,
-  ): HeldElsewhere | undefined {
-    return undefined;
-  }
-
-  /**
-   * Every agent at work in a shared project context. Cross-chat occupancy locks are abolished,
-   * so this stays empty.
-   */
-  occupancies(): OccupancyView[] {
-    return [];
-  }
 
   /**
    * Whether an agent is currently answering another collaboration request for a project (`#answering`).
@@ -746,9 +700,7 @@ export class Engine {
    * Something of the host's for an agent to act on in a chat, read as a message would be: a folded
    * system row saying what it is, and a turn of the agent's that answers it. The turn is told the
    * row (`system says: …`), and its tools are given `data.requestId` when the row carries one.
-   * The reply is the agent's row in the chat as any reply is: it can be stopped, it holds the
-   * agent's place in the project, and its usage is the chat's. Nothing is written or started in a
-   * chat that is archived, gone or a task's, or for an agent that is not there.
+   * The reply runs in this chat's lane and its usage belongs to this chat.
    */
   deliver(
     conversationId: string,
@@ -785,18 +737,9 @@ export class Engine {
   }
 
   /**
-   * A turn that no chat row shows: what answers a request from another agent (`collab/`). It is a
-   * turn of the agent's context in the project — the instance that starts where the project does —
-   * one at a time with whatever else the agent does in the project (`inContext`), whichever chat
-   * each was accepted in. An agent with a direct chat speaks as that chat (`TurnOptions.chat`),
-   * so its tools act for it — a task it proposes is that chat's, for the user to confirm there —
-   * and it is that chat's turn too, one at a time with its replies there (`inSequence`); nothing
-   * is written to the chat's timeline.
-   *
-   * It holds the agent's place in the project as a turn under way in a chat does (`#answerIn`): a
-   * message for it in another chat of the project is refused, not taken to wait there. Undefined
-   * where there is nowhere to work; `requirePrimary` says so (`project_has_no_directory`) for a
-   * project with no directory.
+   * Answer a collaboration request without writing to a chat timeline. Requests run in order
+   * per project and agent. When speaking for a chat, the turn also takes that chat's lane
+   * and its tools act for that chat. Independent chats can keep accepting messages.
    */
   async speakFor(
     agentId: string,
@@ -867,11 +810,6 @@ export class Engine {
     );
   }
 
-  /**
-   * A turn answering a request of another agent holds the agent's place in its project from before
-   * its first word to after its last (`#answering`): what a message, a mention and a request of
-   * another agent read to know who is at work (`busyElsewhere`), since the turn writes no row.
-   */
   async #answerIn<T>(
     projectId: string,
     agentId: string,
@@ -946,12 +884,6 @@ export class Engine {
    * The user says something. The row is written and the wakes are queued before this returns; the
    * runs happen after it. A `steer` joins an agent that is already answering instead of starting a
    * second reply, and a retry with the same `clientId` is the same message.
-   *
-   * An agent that has a turn under way, or accepted, in another chat of the same project is not
-   * written to (`agent_busy`, naming every agent of the message that is): the whole message is
-   * refused in the same step that would have written it, so no row, no claimed file and no
-   * draft's words are left behind, and nothing waits in that other chat without the person
-   * knowing. The same `clientId` sent again is the same message before any of that is asked.
    */
   async send(input: SendInput, draft?: ConversationDraft): Promise<SendResult> {
     let conversation =
@@ -1129,7 +1061,7 @@ export class Engine {
     this.#changed([conversation.id]);
     // After the row is written, whichever way the words came (a client's call, or a chat
     // platform's): a chat of one is named after the first thing said in it. Never waited for.
-    if (!scheduler) this.#onUserMessage?.(conversation.id, message.id);
+    if (!scheduler) this.#events?.onUserMessage(conversation.id, message.id);
     return this.#steers.result(this.#timeline.get(message.id) ?? message);
   }
 
@@ -1283,22 +1215,6 @@ export class Engine {
     this.#ended(reply.id);
   }
 
-  #joinedIntoReply(
-    row: MessageRecord,
-    agentId: string,
-    replyId: string,
-  ): boolean {
-    const joinedReplies = row.data.joinedReplies;
-    if (
-      typeof joinedReplies === "object" &&
-      joinedReplies !== null &&
-      !Array.isArray(joinedReplies) &&
-      Reflect.get(joinedReplies, agentId) === replyId
-    )
-      return true;
-    return false;
-  }
-
   #maybeContinueInterruptedChat(replyId: string): void {
     if (this.#closing) return;
     const reply = this.#timeline.get(replyId);
@@ -1350,7 +1266,7 @@ export class Engine {
               (row) =>
                 row.author === "user" &&
                 row.kind === "message" &&
-                !this.#joinedIntoReply(row, agentId, reply.id),
+                joinedReplyOf(row.data, agentId) !== reply.id,
             )
         : false;
     const queuedCount =
@@ -2098,7 +2014,7 @@ export class Engine {
           this.#timeline.setData(reply.id, { ...row.data, runFrom });
           this.#timeline.transition(reply.id, ["queued"], "working");
           this.#conversations.setSeen(conversation.id, agentId, trigger.seq);
-          this.#onWorking?.(
+          this.#events?.onWorking(
             this.#timeline.get(reply.id) ?? reply,
             conversation,
           );
@@ -2522,15 +2438,7 @@ export class Engine {
     return next;
   }
 
-  /**
-   * Queue work behind whatever the agent's context in a project is doing, in whichever of the
-   * project's chats. Work already accepted for an agent there runs one turn at a time, in the
-   * order it was accepted: this orders it and starts nothing. A message for an agent that is
-   * busy in another chat was already refused (`agent_busy`), so what comes through here is what
-   * was accepted before, was left by a host that stopped under it, or is an answer from another
-   * agent brought (`deliver`) to the chat it was asked from while the agent works in another: that
-   * one waits where the person can see it, and runs after the turn under way.
-   */
+  /** Serialize collaboration turns for the same project and agent. */
   inContext<T>(
     projectId: string,
     agentId: string,
@@ -2570,7 +2478,6 @@ export class Engine {
   requireIdleProjectChat(id: string): void {
     if (
       this.#timeline.active(id).length ||
-      this.occupancies().some((one) => one.conversationId === id) ||
       hasPendingRequestFrom(this.#store, id) ||
       [...this.#answering.values()].some((one) => one.conversationId === id)
     )
@@ -2580,8 +2487,8 @@ export class Engine {
       );
   }
 
-  /** Launching can take seconds. Recheck the chat and occupancy before
-   * committing so concurrent sends and competing switches cannot lose a turn. */
+  /** Launching can take seconds. Recheck the recipient and this chat's pending
+   * work before committing so concurrent sends and switches cannot lose a turn. */
   async switchProjectAgent(
     id: string,
     previous: string,
@@ -3282,7 +3189,7 @@ export class Engine {
       target.onWorking?.();
       this.#changed([target.conversation.id]);
       if (!this.#scheduleFor(target.conversation))
-        this.#onWorking?.(
+        this.#events?.onWorking(
           this.#timeline.get(running.replyId) ?? target.reply,
           target.conversation,
         );
@@ -3846,7 +3753,7 @@ export class Engine {
       if (!scheduler && outcome.end.status === "completed") {
         const finished = this.#timeline.get(reply.id) ?? reply;
         this.#wake(finished, agent, conversation);
-        this.#onReply?.(finished, conversation);
+        this.#events?.onReply(finished, conversation);
       }
     }
     this.#ended(reply.id);
@@ -3885,7 +3792,7 @@ export class Engine {
   #ended(id: string): void {
     const finished = this.#timeline.get(id);
     if (finished !== undefined && ENDED.has(finished.status)) {
-      this.#onEnd?.(finished);
+      this.#events?.onEnd(finished);
       if (
         finished.agentId !== null &&
         !this.isLaneBusy(finished.conversationId, finished.agentId)
@@ -3897,11 +3804,6 @@ export class Engine {
   /**
    * A reply that names other agents who took part in the chat wakes them, under the wake budget
    * of the message it descends from.
-   *
-   * One that is working in another chat of the project is not woken: it takes no work in a second
-   * chat at a time, and nothing is queued for it here behind a turn it is having elsewhere without
-   * the person knowing. The name stays in the reply as words, and a row in the chat says why it
-   * woke nobody.
    */
   #wake(
     reply: MessageRecord,
@@ -4217,13 +4119,7 @@ export class Engine {
       )
         return true;
       if (options?.replyId === undefined) return false;
-      const joinedReplies = row.data.joinedReplies;
-      return (
-        typeof joinedReplies === "object" &&
-        joinedReplies !== null &&
-        !Array.isArray(joinedReplies) &&
-        (joinedReplies as Record<string, unknown>)[me.id] === options.replyId
-      );
+      return joinedReplyOf(row.data, me.id) === options.replyId;
     };
     const rows = unseen.filter(
       (row) => !deferred.has(row.id) && !sameTurnSteer(row),

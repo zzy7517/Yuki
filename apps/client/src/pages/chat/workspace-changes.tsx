@@ -45,6 +45,8 @@ import {
   allChanges,
   baseName,
   changeCaption,
+  changeLetter,
+  changeStageKey,
   changeCategory,
   type ChangeFilter,
   changeFullPath,
@@ -176,28 +178,8 @@ function ChangeRow(props: {
   const counts = () => countsOf(change());
   const full = () => changeFullPath(change().path, change().repo);
   const stage = () =>
-    change().committed
-      ? uiText("workspaceBranchChanges")
-      : uiText(
-          change().change === "untracked"
-            ? "workspaceNew"
-            : change().change === "conflicted"
-              ? "workspaceConflict"
-              : change().staged
-                ? change().unstaged
-                  ? "workspaceBoth"
-                  : "workspaceStaged"
-                : "workspaceUnstaged",
-        );
-  const mark = () =>
-    ({
-      modified: "M",
-      added: "A",
-      renamed: "R",
-      deleted: "D",
-      untracked: "?",
-      conflicted: "U",
-    })[change().change];
+    uiText(changeStageKey(change(), Boolean(change().committed)));
+  const mark = () => changeLetter(change().change);
   const caption = () => changeCaption(change().path, change().repo);
   return (
     <View

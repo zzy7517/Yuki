@@ -135,7 +135,6 @@ export {
 } from "./live";
 import {
   SessionLauncher,
-  type Kept,
   type ProjectSessionSettings,
   refusalsOf,
   supportsStdioMcp,
@@ -590,7 +589,7 @@ export class Sessions {
     return this.#records.instancesOf(projectId, agentId);
   }
 
-  /** The instance of an agent's context in a project that its chats point at now, if there is one. */
+  /** The current project context for background collaboration, if any. */
   contextOf(projectId: string, agentId: string): SessionRecord | undefined {
     return this.#records.contextOf(projectId, agentId);
   }
@@ -717,11 +716,7 @@ export class Sessions {
     };
   }
 
-  /**
-   * The session that holds an agent's side of a conversation now.
-   * For a chat whose agent shares a context with the project's other chats, it is the context's
-   * current instance that the chat's member row points at.
-   */
+  /** The session currently linked to this chat member. */
   of(agentId: string, conversationId: string): SessionRecord | undefined {
     return this.#records.of(agentId, conversationId);
   }
@@ -2836,43 +2831,27 @@ export class Sessions {
         }
       }
       signal.throwIfAborted();
-      const options = this.#launcher.options(
+      const launch = {
         runtime,
         installation,
-        first,
         agent,
         name,
-        askEffort,
+        effort: askEffort,
         tools,
         catalogServers,
         leader,
         hostQuestions,
         directories,
         settings,
-        request,
+        signal,
         localProfileEnv,
-      );
-      let activeOptions = options;
-      let record = first;
-      let started: {
-        session: Session;
-        instructed: boolean;
-        rustActivation: RustSessionActivation;
-        built: SessionOptions;
-        kept: Kept;
+        remoteProfile: remoteProfileRef,
       };
+      let record = first;
+      let attempt = this.#launcher.prepare({ ...launch, record, request });
+      let started: Awaited<ReturnType<typeof attempt.start>>;
       try {
-        started = await this.#launcher.startSession(
-          runtime,
-          installation,
-          activeOptions,
-          askEffort,
-          record,
-          rust,
-          signal,
-          remoteProfileRef,
-          agent.profileId ?? undefined,
-        );
+        started = await attempt.start();
       } catch (error) {
         signal.throwIfAborted();
         if (record.nativeId === null || !isUnlistedResume(error))
@@ -2881,34 +2860,11 @@ export class Sessions {
           `[sessions] ${record.runtime} no longer has session ${record.nativeId}; the conversation starts a new one`,
         );
         record = this.#replace(record);
-        activeOptions = this.#launcher.options(
-          runtime,
-          installation,
-          record,
-          agent,
-          name,
-          askEffort,
-          tools,
-          catalogServers,
-          leader,
-          hostQuestions,
-          directories,
-          settings,
-          undefined,
-          localProfileEnv,
-        );
-        started = await this.#launcher.startSession(
-          runtime,
-          installation,
-          activeOptions,
-          askEffort,
-          record,
-          rust,
-          signal,
-          remoteProfileRef,
-          agent.profileId ?? undefined,
-        );
+        // A replacement starts fresh, without the original turn's fork or output schema.
+        attempt = this.#launcher.prepare({ ...launch, record });
+        started = await attempt.start();
       }
+      const activeOptions = attempt.options;
       const { session } = started;
       opened = session;
       signal.throwIfAborted();

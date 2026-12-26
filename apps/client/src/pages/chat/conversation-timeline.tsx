@@ -99,6 +99,33 @@ const SCROLL_KEYS = new Set([
 /** Keep native prepend anchoring without enabling competing native bottom-autoscroll. */
 const ANCHOR_PREPENDS = {} as const;
 
+/** Snapshots contain just rows. Live transcripts also carry the index built by indexInserts. */
+interface TimelineMessages {
+  rows: MessageView[];
+  additions?: Map<string, MessageView[]>;
+  /** Inserts and progress drawn between the reply's processes. */
+  processInserts?: Map<string, MessageView[]>;
+  processProgress?: Map<string, MessageView[]>;
+  /** Id of the visible row holding a folded insert or progress note. */
+  foldedTo?: Map<string, string>;
+  recipients?: Map<string, string[]>;
+}
+
+interface TimelineHistory {
+  hasOlder: () => boolean | undefined;
+  paging: () => boolean;
+  pageOlder: () => Promise<void>;
+  /** Live chats can reopen around a saved row. Review timelines only load older messages. */
+  navigation?: {
+    detached: () => boolean;
+    pageNewer: () => void;
+    latest: () => void;
+    locate: (id: string) => Promise<void>;
+    restore: () => ReadingPosition | undefined;
+    restored: () => void;
+  };
+}
+
 export function ConversationTimeline(props: {
   globalLeader?: boolean;
   onOpenFile?: OpenReference;
@@ -110,17 +137,10 @@ export function ConversationTimeline(props: {
   accessible: boolean;
   onAccessLost: () => void;
   onReadDraft?: () => void;
-  rows: MessageView[];
+  messages: TimelineMessages;
   taskRunStarts?: ReadonlyMap<string, number>;
   /** An open queued/starting task run shown at the tail until its real reply row opens. */
   pendingTaskRun?: PendingTaskRun | undefined;
-  additions: Map<string, MessageView[]>;
-  /** Inserts drawn between a reply's processes, by that reply's id. */
-  processInserts?: Map<string, MessageView[]>;
-  /** Mid-run executor progress reports drawn in true chronological order, by reply id. */
-  processProgress?: Map<string, MessageView[]>;
-  /** Map from folded message id (insert or progress note) to the visible row id that holds it. */
-  foldedTo?: Map<string, string>;
   /** Task role context (executor and leader ids), when rendered inside a task conversation. */
   taskContext?: TaskRoleContext;
   /** The reader's messages on their way, by row id: the rows at the end not taken by the host yet. */
@@ -131,15 +151,12 @@ export function ConversationTimeline(props: {
    * queue, or one that failed is scrolled to, so they see what happened to it.
    */
   sendingId?: string;
-  recipients: Map<string, string[]>;
   members: MemberView[];
   /** The conversation's target (`conversations.<id>`), whose state the timeline waits for. */
   target: string;
   loaded: boolean;
   noCachedMessages: boolean;
   hasMessages: boolean;
-  hasOlder?: boolean;
-  paging: boolean;
   phone: boolean;
   compact?: boolean;
   /** Captain's own conversation: its replies need no name row. */
@@ -149,20 +166,15 @@ export function ConversationTimeline(props: {
   /** Custom empty-state title for read-only snapshot timelines. */
   emptyTitle?: string;
   rail?: boolean;
-  onPageOlder: () => void | Promise<void>;
   live?: boolean;
-  detached?: boolean;
-  onPageNewer?: () => void;
-  onLatest?: () => void;
-  locate?: (id: string) => Promise<void>;
-  restore?: ReadingPosition;
-  onRestored?: () => void;
+  history?: TimelineHistory;
   writable?: boolean;
-  onInsert: (message: MessageView) => void;
-  /** The message or card whose insert popover is open. */
-  insertingId?: string;
-  onInsertClose: () => void;
-  insertPanel: () => JSX.Element;
+  insert?: {
+    open: (message: MessageView) => void;
+    messageId?: string;
+    close: () => void;
+    panel: () => JSX.Element;
+  };
   onTask: (id: string) => void;
   onPending?: () => void;
   onWidgetDraft: (conversationId: string, text: string) => void;
@@ -195,6 +207,11 @@ export function ConversationTimeline(props: {
   let transcriptList: ListRef | undefined;
   const firstVisibleId = signal<string>();
   const phone = () => props.phone;
+  const paging = () => props.history?.paging() ?? false;
+  const hasOlder = () => props.history?.hasOlder() ?? false;
+  const navigation = () => props.history?.navigation;
+  const detached = () => navigation()?.detached() ?? false;
+  const restore = () => navigation()?.restore();
   /**
    * Who an empty chat is with: the agent the host says answers (`answering`: the Leader, or a
    * free chat's agent), else (an older host) the one member of a chat of one.
@@ -207,7 +224,7 @@ export function ConversationTimeline(props: {
         : undefined;
   // Single-source Stick-to-Bottom state machine: edge-triggered signals only update when
   // boolean state crosses a boundary, never on every scrolled pixel.
-  const sticking = signal(!untracked(() => props.restore));
+  const sticking = signal(!untracked(restore));
   const layout = Screen();
   const contentBelow = signal(false);
   const farFromEnd = signal(false);
@@ -247,7 +264,7 @@ export function ConversationTimeline(props: {
     const { distanceFromEnd, viewportHeight, contentHeight } =
       scroller.snapshot();
     const emptyTail =
-      bottomPadding + (props.detached || props.pendingTaskRun ? 0 : listGap);
+      bottomPadding + (detached() || props.pendingTaskRun ? 0 : listGap);
     const below =
       viewportHeight > 0 &&
       contentHeight > viewportHeight &&
@@ -278,9 +295,9 @@ export function ConversationTimeline(props: {
     // Sending cancels any in-flight saved-anchor restore so it cannot suppress or hijack scroll.
     locating = undefined;
     locatingSignal.set(undefined);
-    if (untracked(() => props.restore)) props.onRestored?.();
+    if (untracked(restore)) navigation()?.restored();
     scroller.setSuppressed(false);
-    const deferToLayout = untracked(() => Boolean(props.detached));
+    const deferToLayout = untracked(detached);
     const smooth =
       !deferToLayout &&
       animateFollow(reduceMotion()) &&
@@ -292,7 +309,7 @@ export function ConversationTimeline(props: {
     );
   });
   const rows = computed(() =>
-    props.rows.filter((message) => !isCaptainOutcome(message)),
+    props.messages.rows.filter((message) => !isCaptainOutcome(message)),
   );
   // Track tail message mutations while detached from bottom so the pill surfaces on new output
   // without reacting to older rows prepended at index 0.
@@ -308,7 +325,7 @@ export function ConversationTimeline(props: {
   let seenTail = untracked(tailSignature);
   effect(() => {
     const nextTail = tailSignature();
-    if (sticking() || locatingSignal() || props.restore) {
+    if (sticking() || locatingSignal() || restore()) {
       seenTail = nextTail;
       if (untracked(unseenActivity)) unseenActivity.set(false);
       return;
@@ -320,7 +337,7 @@ export function ConversationTimeline(props: {
     }
   });
   effect(() => {
-    scroller.setDetached(Boolean(props.detached));
+    scroller.setDetached(detached());
   });
   const sameFailures = computed(() => sameFailureAsNext(rows()));
   const taskContext = computed((): TaskRoleContext | undefined => {
@@ -470,7 +487,7 @@ export function ConversationTimeline(props: {
     scroller.setSuppressed(
       Boolean(
         locatingSignal() ||
-          props.restore ||
+          restore() ||
           rowFocus()?.conversationId === chatId(),
       ),
     );
@@ -481,11 +498,7 @@ export function ConversationTimeline(props: {
   const searchFocusSignal = signal(0);
   const searchResults = computed(() => {
     if (!searchOpen()) return { query: "", hits: [] as TimelineSearchHit[] };
-    return searchTimelineRows(rows(), searchQuery(), {
-      additions: props.additions,
-      processInserts: props.processInserts,
-      processProgress: props.processProgress,
-    });
+    return searchTimelineRows(rows(), searchQuery(), props.messages);
   });
   const activeSearchHit = computed((): TimelineSearchHit | undefined => {
     const idx = searchHitIndex();
@@ -586,7 +599,7 @@ export function ConversationTimeline(props: {
     locatingSignal.set(undefined);
     unseenActivity.set(false);
     seenTail = untracked(tailSignature);
-    scroller.reset(!untracked(() => props.restore));
+    scroller.reset(!untracked(restore));
     contentBelow.set(false);
   });
   // A saved position may be outside the live window. Fetch just the page around the row.
@@ -594,7 +607,7 @@ export function ConversationTimeline(props: {
   effect(() => {
     const focus = rowFocus();
     const jump = focus && focus.conversationId === chatId() ? focus : undefined;
-    const position = props.restore;
+    const position = restore();
     const id = jump?.messageId ?? position?.id;
     if (!id || locating === id || !loaded() || props.live === false) return;
     const target = props.target;
@@ -602,9 +615,9 @@ export function ConversationTimeline(props: {
     locatingSignal.set(id);
     untracked(async () => {
       const resolveRowId = (targetId: string) =>
-        props.foldedTo?.get(targetId) ?? targetId;
+        props.messages.foldedTo?.get(targetId) ?? targetId;
       if (!rows().some((row) => row.id === resolveRowId(id)))
-        await props.locate?.(id);
+        await navigation()?.locate(id);
       queueMicrotask(() => {
         if (disposed || target !== props.target || locating !== id) return;
         locating = undefined;
@@ -633,7 +646,7 @@ export function ConversationTimeline(props: {
             host.chatCache()?.rememberPosition(chat, undefined);
           }
         }
-        props.onRestored?.();
+        navigation()?.restored();
         if (jump && rowFocus() === jump) rowFocus.set(null);
       });
     });
@@ -660,11 +673,11 @@ export function ConversationTimeline(props: {
     if (props.readOnly) return;
     const id = chatId();
     const cache = host.chatCache();
-    if (!id || !props.live || locating || props.restore) return;
+    if (!id || !props.live || locating || restore()) return;
     const scope = chatViewScope(hostIdentity(host.address()), id);
     clearTimeout(measureTimer);
     const turn = ++measurement;
-    if (atEnd && !props.detached) {
+    if (atEnd && !detached()) {
       setChatScrollMemory(scope, { atEnd: true });
       if (cache?.read(id)?.position) cache.rememberPosition(id, undefined);
       return;
@@ -682,7 +695,7 @@ export function ConversationTimeline(props: {
   // post-prepend scroll position.
   let captureAnchor: (() => void) | undefined;
   async function pageOlder() {
-    if (props.paging || captureAnchor) return;
+    if (paging() || captureAnchor) return;
     stopFollowingEnd();
     let latest: ReadingPosition | undefined;
     const capture = async () => {
@@ -698,7 +711,7 @@ export function ConversationTimeline(props: {
     };
     try {
       await inFlight;
-      await props.onPageOlder();
+      await props.history?.pageOlder();
       await inFlight;
     } finally {
       captureAnchor = undefined;
@@ -720,16 +733,16 @@ export function ConversationTimeline(props: {
     if (
       previous === undefined ||
       locating ||
-      props.paging ||
-      props.restore ||
+      paging() ||
+      restore() ||
       !props.live
     )
       return;
     const threshold = Math.min(300, scroller.snapshot().viewportHeight / 2);
-    if (props.hasOlder && offset <= threshold && offset < previous)
+    if (hasOlder() && offset <= threshold && offset < previous)
       void pageOlder();
-    else if (props.detached && distance <= threshold && offset > previous)
-      props.onPageNewer?.();
+    else if (detached() && distance <= threshold && offset > previous)
+      navigation()?.pageNewer();
   }
   function registerAction(id: string, focus: () => void) {
     actions.set(id, focus);
@@ -741,11 +754,9 @@ export function ConversationTimeline(props: {
       if (actions.get(id) === focus) actions.delete(id);
     };
   }
-  const pagingShown = shownWhile(() => props.paging);
+  const pagingShown = shownWhile(paging);
   const showBackToBottom = () =>
-    Boolean(props.detached) ||
-    farFromEnd() ||
-    (!sticking() && unseenActivity());
+    detached() || farFromEnd() || (!sticking() && unseenActivity());
   const pillMotion = passing();
   let wasPillShown = false;
   effect(() => {
@@ -889,29 +900,29 @@ export function ConversationTimeline(props: {
               paddingRight: props.rail ? chatGutters.rail : chatGutters.right,
               // The header's slot stays, empty, with a gap after it: take that
               // gap back while there is nothing older to load.
-              paddingTop: (phone() ? 16 : 12) - (props.hasOlder ? 0 : 12),
+              paddingTop: (phone() ? 16 : 12) - (hasOlder() ? 0 : 12),
               paddingBottom: bottomPadding,
               gap: listGap,
             }}
             header={() => (
-              <If when={props.hasOlder}>
+              <If when={hasOlder()}>
                 <View style={{ alignItems: "center" }}>
                   <View
                     role="button"
                     accessibilityLabel={uiText("loadEarlierMessages")}
-                    accessibilityState={{ busy: props.paging }}
+                    accessibilityState={{ busy: paging() }}
                     onPress={() => {
                       void pageOlder();
                     }}
                     hoverStyle={
-                      props.paging ? undefined : { opacity: opacity.muted }
+                      paging() ? undefined : { opacity: opacity.muted }
                     }
                     focusVisibleStyle={focusRing(c())}
                     style={{
                       ...row,
                       gap: space[8],
                       paddingVertical: space[4],
-                      cursor: props.paging ? "default" : "pointer",
+                      cursor: paging() ? "default" : "pointer",
                     }}
                   >
                     <If when={pagingShown()}>
@@ -926,7 +937,7 @@ export function ConversationTimeline(props: {
             )}
             footer={() => (
               <>
-                <If when={!props.detached ? props.pendingTaskRun : undefined}>
+                <If when={!detached() ? props.pendingTaskRun : undefined}>
                   {(run) => (
                     <PendingTaskRunRow
                       run={run}
@@ -935,13 +946,13 @@ export function ConversationTimeline(props: {
                     />
                   )}
                 </If>
-                <If when={props.detached}>
+                <If when={detached()}>
                   <Button
                     label={uiText("loadNewerMessages")}
                     tone="ghost"
                     size={control.sm}
-                    disabled={props.paging}
-                    onPress={() => props.onPageNewer?.()}
+                    disabled={paging()}
+                    onPress={() => navigation()?.pageNewer()}
                   />
                 </If>
               </>
@@ -1002,19 +1013,26 @@ export function ConversationTimeline(props: {
                     onOpenFileInCenter={props.onOpenFileInCenter}
                     onReadDraft={readDraft}
                     registerAction={registerAction}
-                    additions={props.additions.get(message().id) ?? []}
-                    inserts={props.processInserts?.get(message().id) ?? []}
-                    progress={props.processProgress?.get(message().id) ?? []}
+                    additions={
+                      props.messages.additions?.get(message().id) ?? []
+                    }
+                    inserts={
+                      props.messages.processInserts?.get(message().id) ?? []
+                    }
+                    progress={
+                      props.messages.processProgress?.get(message().id) ?? []
+                    }
                     taskContext={taskContext()}
                     canInsert={
                       host.status() === "open" &&
                       props.writable !== false &&
-                      props.recipients.has(message().id)
+                      !!props.insert &&
+                      !!props.messages.recipients?.has(message().id)
                     }
-                    onInsert={() => props.onInsert(message())}
-                    inserting={props.insertingId === message().id}
-                    onInsertClose={props.onInsertClose}
-                    insertPanel={props.insertPanel}
+                    onInsert={() => props.insert?.open(message())}
+                    inserting={props.insert?.messageId === message().id}
+                    onInsertClose={props.insert?.close}
+                    insertPanel={props.insert?.panel}
                     sameFailureAsNext={sameFailures().has(message().id)}
                     delivery={props.deliveries?.get(message().id)}
                     phone={phone()}
@@ -1100,13 +1118,13 @@ export function ConversationTimeline(props: {
                 }}
                 focusVisibleStyle={focusRing(c())}
                 onPress={() => {
-                  if (props.detached) {
+                  if (detached()) {
                     clearTapHold();
                     scroller.requestStickToBottom({
                       animated: false,
                       deferToLayout: true,
                     });
-                    props.onLatest?.();
+                    navigation()?.latest();
                     props.onAtEnd?.(true);
                     rememberPosition(true);
                   } else {

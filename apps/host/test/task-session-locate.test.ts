@@ -641,7 +641,10 @@ describe("on-demand task session location and progressive disclosure", () => {
       tempSessionCount: (id) => (id === "task-198" ? 2 : 0),
     };
 
-    const tool = locateTaskSessionTool(deps, () => undefined);
+    let authorized = true;
+    const tool = locateTaskSessionTool(deps, () => {
+      if (!authorized) throw new Error("Not a managed project");
+    });
     const invoke = async (args: Record<string, unknown>) => {
       const res = await tool.handler(args, {} as never);
       if (typeof res === "string")
@@ -714,6 +717,48 @@ describe("on-demand task session location and progressive disclosure", () => {
       path: "/home/dev/.codex/sessions/2026/12/21/rollout-9999.jsonl",
       displayPath: "~/.codex/sessions/2026/12/21/rollout-9999.jsonl",
       verificationSource: "persisted_from_live",
+    });
+
+    online = true;
+    const beforeErrors = probeCalls;
+    const invalid = await invoke({ task: "#198", run: "2", lane: "unknown" });
+    expect(invalid).toMatchObject({
+      isError: true,
+      body: { locationStatus: "not_found", reason: "invalid_argument" },
+    });
+    const absent = await invoke({ task: "#198", run: "99" });
+    expect(absent.body.nativeLocation.reason).toBe("run_not_found");
+    expect(absent.body.otherRuns).toHaveLength(3);
+    expect(JSON.stringify(absent.body.otherRuns)).not.toContain("sess-codex");
+    authorized = false;
+    const denied = await invoke({ task: "#198", run: "2" });
+    expect(denied.isError).toBe(true);
+    expect(denied.body.task).toEqual({ id: "task-198", number: 198 });
+    expect(denied.body.nativeLocation.reason).toBe("outside_managed_projects");
+    expect(denied.body).not.toHaveProperty("otherRuns");
+    expect(probeCalls).toBe(beforeErrors);
+    authorized = true;
+
+    // An explicit index ignores the lane. An unsuccessful probe must not expose its diagnostic.
+    deps.probeNativeFile = async () => ({
+      kind: "failed",
+      reason: SECRET_TRANSCRIPT,
+    });
+    const failed = await invoke({ task: "#198", run: "#2", lane: "executor" });
+    expect(failed.body.selection.selectedRunId).toBe("run-2");
+    expect(failed.body.nativeLocation).toMatchObject({
+      reason: "live_probe_failed",
+      verificationSource: "persisted_from_live",
+      displayPath: "~/.codex/sessions/2026/12/21/rollout-9999.jsonl",
+    });
+    expect(JSON.stringify(failed)).not.toContain(SECRET_TRANSCRIPT);
+
+    deps.probeNativeFile = async () => ({ kind: "unsupported" });
+    const unsupported = await invoke({ task: "#198", run: "run-2" });
+    expect(unsupported.body.nativeLocation).toMatchObject({
+      reason: "runtime_version_no_file_locator",
+      verificationSource: "none",
+      path: null,
     });
 
     // Plan task reports plan_has_no_runs; unknown task reports task_not_found.

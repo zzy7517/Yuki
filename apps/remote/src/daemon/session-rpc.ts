@@ -2,10 +2,12 @@ import type { ControlOutcome, GoalSetOptions, Session } from "@botiverse/oar";
 import {
   ErrorCode,
   errorMessage,
+  type ControlAnswers,
   type Members,
   type MethodName,
   type ParamsOf,
   type ReplyOf,
+  type ToldOutcome,
 } from "@yuki/remote-protocol";
 import { isValidProfileId, nativeUsage } from "@yuki/runtimes";
 import type { Bridge, Client, Entry } from "./daemon-state";
@@ -37,7 +39,7 @@ interface SessionDeps {
 }
 
 /** A control's answer, as the host reads the same facts off the mirrored records. */
-function outcomeOf(outcome: ControlOutcome): ReplyOf<"session.control"> {
+function outcomeOf(outcome: ControlOutcome): ToldOutcome {
   const { request: _request, response: _response, ...rest } = outcome;
   return rest;
 }
@@ -208,7 +210,7 @@ export function sessionHandlers(
 
   const control = async (
     entry: Entry,
-    params: Record<string, unknown>,
+    params: ParamsOf<"session.control">,
   ): Promise<
     | { result: ReplyOf<"session.control">; targetSeq: number }
     | {
@@ -218,7 +220,9 @@ export function sessionHandlers(
         reply: () => ReplyOf<"session.control">;
       }
   > => {
-    const op = text(params, "op");
+    const { op } = params;
+    if (typeof op !== "string" || op.length === 0)
+      throw badRequest("op must be a word");
     const args = params.args ?? {};
     if (!isRecord(args)) {
       throw badRequest("args must be an object");
@@ -256,7 +260,7 @@ export function sessionHandlers(
       );
     }
     const session = entry.session;
-    let result: ReplyOf<"session.control"> | null = null;
+    let result: ReplyOf<"session.control">;
     let targetSeq = entry.ring.lastSeq;
     switch (op) {
       case "prompt":
@@ -269,11 +273,12 @@ export function sessionHandlers(
             `this runtime cannot ${op}`,
           );
         }
-        const options = args.options ?? {};
-        if (typeof args.input !== "string" || !isRecord(options)) {
+        const { input, options: rawOptions } = params.args ?? {};
+        const options = rawOptions ?? {};
+        if (typeof input !== "string" || !isRecord(options)) {
           throw badRequest("Expected text input and an options object");
         }
-        const outcome = await member.call(session, args.input, options);
+        const outcome = await member.call(session, input, options);
         result = outcomeOf(outcome);
         targetSeq = outcome.response.seq;
         break;
@@ -313,7 +318,7 @@ export function sessionHandlers(
           kind: outcome.kind,
           ...("code" in outcome ? { code: outcome.code } : {}),
           ...("reason" in outcome ? { reason: outcome.reason } : {}),
-        };
+        } satisfies ControlAnswers[typeof op];
         targetSeq = Math.max(...seqs);
         break;
       }
@@ -330,7 +335,7 @@ export function sessionHandlers(
         const action = op === "goalRead" ? "read" : "clear";
         const outcome =
           op === "goalSet"
-            ? await goal.set(goalOptions(args.options))
+            ? await goal.set(goalOptions(params.args?.options))
             : await goal[action]();
         result = outcomeOf(outcome);
         targetSeq = outcome.response.seq;
@@ -344,22 +349,23 @@ export function sessionHandlers(
             "this runtime cannot answerQuestion",
           );
         }
-        if (!isAnswer(args.answer)) {
+        const answer = params.args?.answer;
+        if (!isAnswer(answer)) {
           throw badRequest("Invalid answer");
         }
         const outcome = await session.answerQuestion(
           text(args, "requestId"),
-          args.answer,
+          answer,
         );
-        if (outcome.kind === "rejected") {
-          const declined = { ...outcome };
+        const answered = { ...outcome } satisfies ControlAnswers[typeof op];
+        if (answered.kind === "rejected") {
           if (operationId !== undefined) {
-            rememberOp(entry, operationId, fingerprint, declined);
+            rememberOp(entry, operationId, fingerprint, answered);
           }
-          return { result: declined, targetSeq: entry.ring.lastSeq };
+          return { result: answered, targetSeq: entry.ring.lastSeq };
         }
-        result = { ...outcome };
-        targetSeq = outcome.response.seq;
+        result = answered;
+        targetSeq = answered.response.seq;
         break;
       }
       case "abort": {
@@ -394,7 +400,7 @@ export function sessionHandlers(
           seq: targetSeq,
           ...(request === undefined ? {} : { requestId: request.id }),
           ...(response === undefined ? {} : { response: response.body }),
-        };
+        } satisfies ControlAnswers[typeof op];
         markDead(entry, "disposed");
         // The host asked for it: the lines its going wrote are not held for one to come and read.
         if (entry.readTo >= said) {
@@ -402,8 +408,11 @@ export function sessionHandlers(
         }
         break;
       }
-      default:
-        throw badRequest(`no control ${op}`);
+      default: {
+        // Unknown operations can still arrive from a different daemon build.
+        const unknownOp: never = op;
+        throw badRequest(`no control ${unknownOp}`);
+      }
     }
     if (operationId !== undefined) {
       rememberOp(entry, operationId, fingerprint, result);

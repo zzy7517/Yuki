@@ -1,12 +1,35 @@
 import type { AgentMessage, ViewMessageRow } from "../src/index";
 import { describe, expect, it } from "vitest";
 import {
+  formatTaskResultText,
   logBlocks,
+  parseTaskResultText,
   runBlocks,
   savedSteps,
   savedTools,
   splitReply,
 } from "../src/index";
+
+describe("source chat task results", () => {
+  it("keeps the stored text used to deduplicate reports, including empty summaries", () => {
+    const task = { number: 12, title: "Review #3" };
+    expect(formatTaskResultText(task)).toBe("#12 Review #3");
+    expect(formatTaskResultText(task, "")).toBe("#12 Review #3\n\n");
+    const text = formatTaskResultText(task, "A\n\nB");
+    expect(text).toBe("#12 Review #3\n\nA\n\nB");
+    expect(parseTaskResultText(text)).toEqual({
+      title: "#12 Review #3",
+      number: 12,
+      body: "A\n\nB",
+    });
+  });
+  it("handles older headings without turning unrelated Markdown into a task", () => {
+    expect(parseTaskResultText("#3\t任务\r\n内容")?.body).toBe("内容");
+    expect(parseTaskResultText("#3 任务")?.body).toBe("");
+    expect(parseTaskResultText("#0 Test")).toBeUndefined();
+    expect(parseTaskResultText("# Title")).toBeUndefined();
+  });
+});
 
 let seq = 0;
 const row = (message: object): ViewMessageRow => {

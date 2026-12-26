@@ -52,23 +52,20 @@ function ReviewTimeline(props: { id: string; phone: boolean }) {
       title={uiText("bugReview")}
       accessible
       onAccessLost={() => {}}
-      rows={rows()}
-      additions={new Map()}
-      recipients={new Map()}
+      messages={{ rows: rows() }}
       members={[]}
       target={target()}
       loaded={!!tail()}
       live={!!tail()}
       noCachedMessages={false}
       hasMessages={!!rows().length}
-      hasOlder={more() ?? tail()?.hasMore ?? false}
-      paging={busy()}
+      history={{
+        hasOlder: () => more() ?? tail()?.hasMore ?? false,
+        paging: busy,
+        pageOlder: history,
+      }}
       phone={props.phone}
-      onPageOlder={history}
       writable={false}
-      onInsert={() => {}}
-      onInsertClose={() => {}}
-      insertPanel={() => <View />}
       onTask={() => {}}
       onWidgetDraft={() => {}}
       onQuote={() => {}}

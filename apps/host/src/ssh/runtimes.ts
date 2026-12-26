@@ -97,6 +97,8 @@ import {
   ErrorCode,
   type Attached,
   type ControlAnswers,
+  type ControlArgs,
+  type ControlCommand,
   type ControlOp,
   type Inventory,
   type MembersReply,
@@ -1174,20 +1176,18 @@ export class RemoteRuntimes {
    */
   async control<O extends ControlOp>(
     sessionId: string,
-    op: O,
-    args: Record<string, unknown> = {},
+    command: ControlCommand<O>,
     limitMs?: number,
   ): Promise<ControlAnswers[O]> {
-    return await this.require().control(
-      {
-        sessionId,
-        op,
-        args,
-        clientOperationId: randomUUID(),
-        payloadFingerprint: createHash("sha256")
-          .update(JSON.stringify({ op, args }))
-          .digest("hex"),
-      },
+    const { op, args = {} } = command;
+    const replay = {
+      clientOperationId: randomUUID(),
+      payloadFingerprint: createHash("sha256")
+        .update(JSON.stringify({ op, args }))
+        .digest("hex"),
+    };
+    return await this.require().control<O>(
+      { sessionId, ...command, ...replay },
       limitMs,
     );
   }
@@ -1578,7 +1578,7 @@ export class RemoteRuntimes {
 
   /** End a session of the machine there, as its own dispose would. */
   async stop(sessionId: string): Promise<void> {
-    await this.control(sessionId, "dispose", {}, 30_000);
+    await this.control(sessionId, { op: "dispose", args: {} }, 30_000);
   }
 
   /** Hold the stream of a session from now on (records of it may have come first). */
@@ -1623,7 +1623,7 @@ type RecordPairOp =
 /**
  * What the machine answered a control, as the face answers with it: oar's outcome, whose two
  * records stay on the machine (the host reads them from its mirror). The daemon sends the
- * outcome's words alone (`apps/remote/src/daemon/daemon.ts`, `outcomeOf`).
+ * outcome's words alone (`apps/remote/src/daemon/session-rpc.ts`, `outcomeOf`).
  */
 const asOutcome = <T>(answer: unknown): T => answer as T;
 
@@ -1656,10 +1656,10 @@ function sealMirror(
   runtimes: RemoteRuntimes,
 ): Session {
   const control = async (
-    op: RecordPairOp,
-    args: Record<string, unknown>,
+    command: ControlCommand<RecordPairOp>,
   ): Promise<ControlResult> => {
-    const answer = await runtimes.control(mirror.sessionId, op, args);
+    const { op } = command;
+    const answer = await runtimes.control(mirror.sessionId, command);
     if (answer.requestId === undefined)
       throw new Error(
         `the machine answered ${op} without naming its request record`,
@@ -1674,38 +1674,40 @@ function sealMirror(
   const members = async (): Promise<MembersReply> =>
     await runtimes.rpc("session.members", { sessionId: mirror.sessionId });
   const { members: has } = started;
-  // `compact` and `answerQuestion` answer with an outcome of their own, not with a record pair:
-  // they take the machine's answer as it is (the fourth step's finding).
+  // Compaction, goal operations and answers use the daemon reply directly.
   return sealSession({
     id: mirror.sessionId,
     capabilities: started.capabilities,
     prompt: async (input: string, options?: PromptOptions) =>
-      await control("prompt", { input, options }),
+      await control({ op: "prompt", args: { input, options } }),
     ...(has.steer
       ? {
           steer: async (input: string, options?: InputOptions) =>
-            await control("steer", { input, options }),
+            await control({ op: "steer", args: { input, options } }),
         }
       : {}),
     queue: async (input: string, options?: InputOptions) =>
-      await control("queue", { input, options }),
+      await control({ op: "queue", args: { input, options } }),
     ...(has.withdraw
       ? {
           withdraw: async (inputId: string) =>
-            await control("withdraw", { value: inputId }),
+            await control({ op: "withdraw", args: { value: inputId } }),
         }
       : {}),
     ...(has.stopTask
       ? {
           stopTask: async (taskId: string) =>
-            await control("stopTask", { value: taskId }),
+            await control({ op: "stopTask", args: { value: taskId } }),
         }
       : {}),
     ...(has.compact && has.compactControl
       ? {
           compact: async (): Promise<CompactionOutcome> =>
             asOutcome<CompactionOutcome>(
-              await runtimes.control(mirror.sessionId, "compact"),
+              await runtimes.control(mirror.sessionId, {
+                op: "compact",
+                args: {},
+              }),
             ),
         }
       : {}),
@@ -1714,17 +1716,24 @@ function sealMirror(
           goal: {
             set: async (options: GoalSetOptions) =>
               asOutcome<ControlOutcome>(
-                await runtimes.control(mirror.sessionId, "goalSet", {
-                  options,
+                await runtimes.control(mirror.sessionId, {
+                  op: "goalSet",
+                  args: { options },
                 }),
               ),
             read: async () =>
               asOutcome<ControlOutcome>(
-                await runtimes.control(mirror.sessionId, "goalRead"),
+                await runtimes.control(mirror.sessionId, {
+                  op: "goalRead",
+                  args: {},
+                }),
               ),
             clear: async () =>
               asOutcome<ControlOutcome>(
-                await runtimes.control(mirror.sessionId, "goalClear"),
+                await runtimes.control(mirror.sessionId, {
+                  op: "goalClear",
+                  args: {},
+                }),
               ),
           },
         }
@@ -1732,16 +1741,16 @@ function sealMirror(
     ...(has.answerQuestion
       ? {
           answerQuestion: async (
-            requestId: unknown,
-            answer: unknown,
+            requestId: string,
+            answer: ControlArgs["answerQuestion"]["answer"],
           ): Promise<AnswerOutcome> =>
-            await runtimes.control(mirror.sessionId, "answerQuestion", {
-              requestId,
-              answer,
+            await runtimes.control(mirror.sessionId, {
+              op: "answerQuestion",
+              args: { requestId, answer },
             }),
         }
       : {}),
-    abort: async () => await control("abort", {}),
+    abort: async () => await control({ op: "abort", args: {} }),
     rawEvents: (observer: RawEventObserver, cursor?: Cursor) =>
       mirror.kernel.rawEvents(observer, cursor),
     records: () => mirror.kernel.records(),
@@ -1774,7 +1783,7 @@ function sealMirror(
         }
       : {}),
     dispose: async () => {
-      await control("dispose", {});
+      await control({ op: "dispose", args: {} });
     },
   });
 }

@@ -94,6 +94,38 @@ function oldIndex(f: ReturnType<typeof fixture>) {
 }
 
 describe("memory log source cursors", () => {
+  it("rolls back events and both source cursors when the final index write fails", () => {
+    const f = fixture();
+    const raw = new DatabaseSync(f.index);
+    try {
+      f.append("a", 1);
+      expect(f.sync()).toBe(2);
+      const cursors = raw.prepare(
+        "SELECT key, value FROM meta WHERE key LIKE 'sync_cursor:%' ORDER BY key",
+      );
+      const before = cursors.all();
+      f.append("a", 2);
+      raw.exec(`
+        CREATE TRIGGER reject_index BEFORE INSERT ON session_index
+        WHEN NEW.session_id = 'task:a'
+        BEGIN SELECT RAISE(ABORT, 'index interrupted'); END;
+      `);
+      expect(() => f.sync()).toThrow(/index interrupted/);
+      expect(cursors.all()).toEqual(before);
+      expect(f.events("conv:ca")).toHaveLength(1);
+      expect(f.events("task:a")).toHaveLength(1);
+      raw.exec("DROP TRIGGER reject_index");
+      f.restart();
+      expect(f.sync()).toBe(2);
+      expect(f.sync()).toBe(0);
+      expect(f.events("conv:ca")).toHaveLength(2);
+      expect(f.events("task:a")).toHaveLength(2);
+    } finally {
+      raw.close();
+      f.close();
+    }
+  });
+
   it("makes progress on old gaps despite a different tail on every page", () => {
     const f = fixture();
     try {

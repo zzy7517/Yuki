@@ -29,6 +29,7 @@ import {
   isTaskDispatch,
   isPictureType,
   messageArtifactsOf,
+  parseTaskResultText,
   runBlocks,
   runFromOf,
   type MessageArtifactRef,
@@ -1351,7 +1352,7 @@ export function Message(props: {
     ...host.list<BoardTaskView>("tasks", "archived"),
   ];
   const task = () => tasks().find((entry) => entry.id === item().data.taskId);
-  // The runner prefixes a task_result with "#N title". Only that first line is a link.
+  // Link only the task report heading. Older reports may have a number but no task id.
   // Keep answer() intact for Copy and leave the rest to the selectable Markdown view.
   const report = computed(() => {
     const message = item();
@@ -1362,15 +1363,7 @@ export function Message(props: {
       active()
     )
       return undefined;
-    const header = /^(#([1-9]\d*)[ \t]+[^\r\n]+)(?:\r?\n){0,2}/.exec(
-      message.text,
-    );
-    if (!header) return undefined;
-    return {
-      title: header[1]!,
-      number: Number(header[2]),
-      body: message.text.slice(header[0].length),
-    };
+    return parseTaskResultText(message.text);
   });
   const openableFileRefs = computed(() => {
     if (

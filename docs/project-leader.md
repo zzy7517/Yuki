@@ -310,6 +310,8 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 
 ## 4. 发送、互斥与恢复
 
+> 第 4、5 节保留迁移 0038 时的规则。迁移 0059 后，普通聊天不再因同一智能体在另一条聊天中工作而被拒绝。当前处理见 [Engine](../apps/host/src/conversations/engine.ts) 与[独立会话测试](../apps/host/test/unified-free-chats.test.ts)。
+
 ### 4.1 一条消息怎么走（`Engine.send`）
 
 1. 取聊天、分类；SSH 机器离线就拒绝（原有）。
@@ -455,7 +457,7 @@ A → B → A：A 的实例一直留着，回到 A 时续的还是原来那个�
 
 在 `briefing.ts` 与 `handoff.ts` 中：未读历史行保留附件物化路径（调用 `filesOf(row)`），`task_result` 超 2000 字截断时附带 `get_task #N` 指引；Worker / 协作唤醒（`worker_report` / `worker_question` / `agent_request_result`）不再使用 `system says:` 特权前缀；冷启动 `messageHandoff` 与 `projectHandoff` 对齐 80 条 / 10 万字符上限并剥离历史 `thinking` 与原始工具载荷；原生排队结算（`#enqueueReply` / `#scheduleHeld`）补齐 `setSeen`。
 
-`list_projects` 精简列出每个未归档代码项目的名称、主目录路径与所在主机及在线状态（多目录项目在 Leader 视野下附带目录路径列表，不输出项目/目录 UUID、项目默认运行配置或每项目重复的运行时清单）；`list_host_runtimes` 按主机名或 ID 查询该机器上实际已安装且可用的运行时与模型（不传入 `host` 时在多主机下先列出全部已知主机及在线状态，自动过滤未安装的 `missing` 运行时）。`list_agents` 每行标明是不是全局 Leader、此刻在哪个项目的哪条聊天里工作（`Engine.occupancies()`）。
+`list_projects` 精简列出每个未归档代码项目的名称、主目录路径与所在主机及在线状态（多目录项目在 Leader 视野下附带目录路径列表，不输出项目/目录 UUID、项目默认运行配置或每项目重复的运行时清单）；`list_host_runtimes` 按主机名或 ID 查询该机器上实际已安装且可用的运行时与模型（不传入 `host` 时在多主机下先列出全部已知主机及在线状态，自动过滤未安装的 `missing` 运行时）。`list_agents` 每行标明全局 Leader 身份、工作状态与机器兼容性，隐藏其他聊天的项目和会话信息。
 这些工具在归档的聊天里照旧拒绝（原有行为）。
 
 读任务不唤醒任何 Worker、不改状态和已读、不授予接管或批准的权限（`leader-tasks.test.ts` 比对了读前读后的任务表和收件箱表；概况里的收件箱计数是直接查表，

@@ -3,6 +3,7 @@ import { newId, type Store } from "../store";
 import type { SteerAttempt } from "../sessions";
 import type { ConversationQueue } from "./queue";
 import type { Conversations, MessageRecord, Timeline } from "./store";
+import { joinedRepliesOf, joinedReplyOf } from "./joined-replies";
 
 function recipients(value: unknown): string[] {
   return Array.isArray(value)
@@ -132,17 +133,12 @@ export class SteerDeliveries {
       }
       const data = row.data;
       const joined = recipients(data.joined);
-      const replies = data.joinedReplies;
       this.timeline.setData(messageId, {
         ...data,
         woke: recipients(data.woke),
         joined: joined.includes(agentId) ? joined : [...joined, agentId],
         joinedReplies: {
-          ...(typeof replies === "object" &&
-          replies !== null &&
-          !Array.isArray(replies)
-            ? replies
-            : {}),
+          ...joinedRepliesOf(data),
           [agentId]: replyId,
         },
       });
@@ -220,11 +216,7 @@ export class SteerDeliveries {
     if (!intent || !row) {
       return "withdrawn";
     }
-    const replies = row.data.joinedReplies;
-    const confirmed: unknown =
-      typeof replies === "object" && replies !== null && !Array.isArray(replies)
-        ? Reflect.get(replies, agentId)
-        : undefined;
+    const confirmed = joinedReplyOf(row.data, agentId);
     if (
       intent.outcome === "accepted" ||
       confirmed === intent.reply_id ||

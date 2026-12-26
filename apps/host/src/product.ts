@@ -1,19 +1,7 @@
-/*
- * The lists (`agents`, `machines`, `projects`, `conversations`, and the task board as `tasks`)
- * are sent to a client with its `hello`, and every conversation, session and task is a target of
- * its own. A module registers what its target can be asked to do and what it shows, and says when
- * its state moved; which sections really changed, and when they go out, is the pipe's (`pipe/`).
- *
- * The vocabulary is the clients' (`@yuki/client-contracts`): every action here is one the client
- * already calls. What this host does not have, it does not register, and the client leaves the
- * place for it empty: plugins, routines, Captain, providers, and an agent loop of this host's
- * own. The task board is here (`tasks/`): read and moved by hand, and its tasks are run
- * (`tasks/runner.ts`) in sessions of their own, which this file opens the host's tools for.
- *
- * Projects are added from a page too (`projects.add`, `projects.createFresh`), as orca adds
- * repositories (`git.ts`, `projects.ts`), on this machine or on an SSH host (`ssh/hosts.ts`,
- * whose own target `sshHosts` is registered here); and the repositories inside a folder are
- * looked for, to add several at once (`projects.scanNested`, `nested.ts`).
+/**
+ * Construct the product modules and register their wire operations. The registered
+ * operations determine hello.ops. Bind consumers before recovery starts work and
+ * register each disposer as soon as its resource is available.
  */
 import { type HostTool } from "@botiverse/oar/mcp";
 import {
@@ -336,19 +324,6 @@ function assembleProduct(
       return undefined;
     }
   };
-  let deliver:
-    | ((
-        reply: import("./conversations/store").MessageRecord,
-        conversation: import("./conversations/store").ConversationRecord,
-      ) => void)
-    | undefined;
-  let onUserMessage:
-    | ((conversationId: string, messageId: string) => void)
-    | undefined;
-  let working: typeof deliver;
-  let ended:
-    | ((reply: import("./conversations/store").MessageRecord) => void)
-    | undefined;
   const engine: Engine = new EngineClass({
     ...(deps.now === undefined ? {} : { now: deps.now }),
     pluginSlashNames: () => plugins.slashNames(),
@@ -392,12 +367,7 @@ function assembleProduct(
           : ssh.standing(machineId),
       daemonHosted: (machineId) => sessions.isDaemonHosted(machineId),
     },
-    onReply: (reply, conversation) => deliver?.(reply, conversation),
-    onWorking: (reply, conversation) => working?.(reply, conversation),
-    onEnd: (reply) => ended?.(reply),
     onAsks: () => wire.pushNow("inbox"),
-    onUserMessage: (conversationId, messageId) =>
-      onUserMessage?.(conversationId, messageId),
     // A conversation made with its first message is a target of its own from then on.
     onCreated: (conversationId) => {
       showConversation(conversationId);
@@ -642,13 +612,6 @@ function assembleProduct(
     },
   });
   offs.push(() => channels.dispose());
-  let onLayerReply: ((conversationId: string) => void) | undefined;
-  deliver = (reply, conversation) => {
-    channels.deliver(reply, conversation);
-    onLayerReply?.(conversation.id);
-  };
-  working = (reply, conversation) => channels.working(reply, conversation);
-  ended = (reply) => channels.done(reply);
   const workspaceTaskMeta = (taskId: string) => {
     const row = store.get<{
       number: number;
@@ -714,16 +677,6 @@ function assembleProduct(
       : { tidyTimeoutMs: deps.namingTimeoutMs }),
   });
   sessions.useChatTitles(titles);
-  onUserMessage = (conversationId, messageId) => {
-    memory.enqueue(messageId);
-    void titles.afterUserMessage(conversationId, messageId);
-    plugins.emitDomainEvent({
-      kind: "conversation:message",
-      conversationId,
-      messageId,
-      at: deps.now?.() ?? Date.now(),
-    });
-  };
   const places = new Places({
     store,
     wire,
@@ -806,7 +759,6 @@ function assembleProduct(
       engine.writingIn(conversationId, agentId),
     // What a Leader's tools and turns need of the rest of the host (`ADR-0004`).
     globalLeader,
-    occupied: () => engine.occupancies(),
     sessionTools: sessionPluginTools,
     executionMemorySession,
     // Agents asking other agents (`collab/`): made after the board, since its tools read it.
@@ -1181,10 +1133,27 @@ function assembleProduct(
     updateSlots: (machineId, slots) => tasks.updateLayerSlots(machineId, slots),
     warn: deps.warn,
   });
-  onLayerReply = (conversationId) => {
-    void layer.onReply(conversationId);
-  };
   offs.push(...layer.offs);
+  offs.push(
+    engine.connectProduct({
+      onWorking: (reply, conversation) => channels.working(reply, conversation),
+      onReply(reply, conversation) {
+        channels.deliver(reply, conversation);
+        void layer.onReply(conversation.id);
+      },
+      onEnd: (reply) => channels.done(reply),
+      onUserMessage(conversationId, messageId) {
+        memory.enqueue(messageId);
+        void titles.afterUserMessage(conversationId, messageId);
+        plugins.emitDomainEvent({
+          kind: "conversation:message",
+          conversationId,
+          messageId,
+          at: deps.now?.() ?? Date.now(),
+        });
+      },
+    }),
+  );
 
   registerRustAccelerationOps({ offs, deps, wire });
   const readOnlyWs = tasks.readOnlyWorkspace();

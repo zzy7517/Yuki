@@ -7,6 +7,8 @@ import type {
 import { WireError } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
 import { hunkHeading, rowsOfHunk } from "../src/pages/chat/workspace-diff";
+import { changeRows, fileKeyOf } from "../src/pages/chat/workspace-change-rows";
+import { workspaceRequests } from "../src/pages/chat/workspace-requests";
 import { workspaceIconSource } from "../src/pages/chat/workspace-icons";
 import {
   branchWords,
@@ -22,6 +24,7 @@ import {
   changeCategory,
   changeFullPath,
   changeLetter,
+  changeStageKey,
   changeTone,
   countsOf,
   filterFiles,
@@ -423,4 +426,99 @@ test("why a commit was not made: the host's own reason in the panel's words, els
   expect(commitFailure(new Error("the host is busy"))).toContain(
     "the host is busy",
   );
+});
+
+test("file stage gives committed and special changes priority over staging flags", () => {
+  const both = change("main.ts", { staged: true, unstaged: true });
+  expect(changeStageKey(both, true)).toBe("workspaceBranchChanges");
+  expect(changeStageKey({ ...both, change: "untracked" }, false)).toBe(
+    "workspaceNew",
+  );
+  expect(changeStageKey({ ...both, change: "conflicted" }, false)).toBe(
+    "workspaceConflict",
+  );
+  expect(changeStageKey(both, false)).toBe("workspaceBoth");
+  expect(changeStageKey({ ...both, unstaged: false }, false)).toBe(
+    "workspaceStaged",
+  );
+  expect(changeStageKey({ ...both, staged: false }, false)).toBe(
+    "workspaceUnstaged",
+  );
+});
+
+test("a later workspace read supersedes only its own result until the panel closes", () => {
+  const { status, opened, tree, invalidateAll } = workspaceRequests();
+  const statusRead = status.begin();
+  const fileRead = opened.begin();
+  const treeRead = tree.begin();
+  opened.begin();
+  expect(opened.isCurrent(fileRead)).toBe(false);
+  expect(status.isCurrent(statusRead)).toBe(true);
+  expect(tree.isCurrent(treeRead)).toBe(true);
+  expect(opened.isCurrent(undefined)).toBe(false);
+  const currentFile = opened.current();
+  invalidateAll();
+  expect(opened.isCurrent(currentFile)).toBe(false);
+  expect(status.isCurrent(statusRead)).toBe(false);
+  expect(tree.isCurrent(treeRead)).toBe(false);
+});
+
+test("layers claim each file once, keep unclassified files and honor per-file folds", () => {
+  const first = change("a.ts"),
+    second = change("b.ts");
+  const key = fileKeyOf(second);
+  const layerFile = { path: second.path, role: "entry", plus: 1, minus: 0 };
+  const layer = { id: "one", title: "One", summary: "", files: [layerFile] };
+  const hunk: WorkspaceDiffHunk = {
+    oldStart: 1,
+    oldLines: 6,
+    newStart: 1,
+    newLines: 6,
+    heading: "",
+    lines: Array.from({ length: 6 }, () => ({
+      kind: "context",
+      text: "unchanged",
+    })),
+  };
+  const input: Parameters<typeof changeRows>[0] = {
+    items: [first, second],
+    layers: [layer, { ...layer, id: "two" }],
+    viewed: new Set([second.path]),
+    collapsed: new Set([fileKeyOf(first)]),
+    errors: new Map(),
+    diffs: new Map([
+      [key, { ...second, binary: false, truncated: false, hunks: [hunk] }],
+    ]),
+    folded: true,
+    expandedFolds: new Set(),
+    split: false,
+    stopped: false,
+    committed: false,
+    truncated: true,
+  };
+  const rows = changeRows(input);
+  expect(rows.map((row) => row.kind)).toEqual([
+    "layer-header",
+    "file-header",
+    "diff-heading",
+    "diff-fold",
+    "file-spacer",
+    "file-header",
+    "truncated",
+  ]);
+  expect(rows[0]).toEqual({
+    kind: "layer-header",
+    key: "layer:one",
+    layer,
+    fileCount: 1,
+    viewedCount: 1,
+  });
+  const fold = rows.find((row) => row.kind === "diff-fold");
+  if (!fold || fold.kind !== "diff-fold") throw new Error("missing fold");
+  expect(fold.hidden).toBe(6);
+  const expanded = changeRows({
+    ...input,
+    expandedFolds: new Set([fold.foldKey]),
+  });
+  expect(expanded.filter((row) => row.kind === "diff-pair").length).toBe(6);
 });

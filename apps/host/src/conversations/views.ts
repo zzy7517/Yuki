@@ -178,8 +178,7 @@ export class Views {
       ...(conversation.directAgentId && conversation.directAgentId !== leaderId
         ? { projectEntryAgentId: conversation.directAgentId }
         : {}),
-      ownContext:
-        inProject && (conversation.ownContext || !policy.ownsProjectContext),
+      ownContext: inProject,
       leaderId,
       // For a client older than `leaderId`: the same agent, so it shows who will answer.
       ...(conversation.modelOverride

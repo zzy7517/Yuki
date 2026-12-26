@@ -25,6 +25,7 @@ import {
   placeOutgoing,
   retryOutgoing,
 } from "./composer-draft";
+import type { AgentPicker } from "./members";
 import { deliveries, type Delivery } from "./outbox";
 import {
   QUEUED_EDIT_RENEW_INTERVAL_MS,
@@ -210,13 +211,7 @@ export function createComposerOutboxController(options: {
   kind: () => string;
   group: () => boolean;
   leader: () => string | null | undefined;
-  agentPicker: () =>
-    | "leader"
-    | "project"
-    | "task"
-    | "chat"
-    | "temp"
-    | undefined;
+  agentPicker: () => AgentPicker["kind"] | undefined;
   members: () => readonly MemberView[];
   addressableIds: () => readonly string[];
   mentionRefs: () => { id: string; label: string }[];

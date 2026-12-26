@@ -1613,6 +1613,11 @@ describe("the daemon", { timeout: 90_000 }, () => {
     });
     await client.refuse("worktree.removeDead", { path }, ErrorCode.bad_request);
     expect(existsSync(path)).toBe(true);
+    // With no branch name Git removes only the worktree, even if deletion was requested.
+    expect(await take({ deleteBranch: true })).toEqual({
+      result: "removed",
+      branch: "none",
+    });
     const dead = join(join(one.paths.root, "worktrees"), "p3", "task-4");
     mkdirSync(dead, { recursive: true });
     writeFileSync(join(dead, "only-copy.txt"), "kept until the user says\n");
@@ -1745,6 +1750,11 @@ describe("the daemon", { timeout: 90_000 }, () => {
         op: "prompt",
         args: { input: { text: "malformed" } },
       },
+      ErrorCode.bad_request,
+    );
+    await watcher.refuse(
+      "session.control",
+      { sessionId: started.sessionId, op: "prompt" },
       ErrorCode.bad_request,
     );
     await watcher.refuse(

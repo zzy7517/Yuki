@@ -19,6 +19,17 @@ export function workspaceTargetKey(target: WorkspaceTarget): string {
   ]);
 }
 
+export function changeStageKey(
+  item: Pick<WorkspaceChangeView, "change" | "staged" | "unstaged">,
+  committed: boolean,
+) {
+  if (committed) return "workspaceBranchChanges";
+  if (item.change === "untracked") return "workspaceNew";
+  if (item.change === "conflicted") return "workspaceConflict";
+  if (!item.staged) return "workspaceUnstaged";
+  return item.unstaged ? "workspaceBoth" : "workspaceStaged";
+}
+
 /** The letter of a change, as git's own short status writes it: drawn at the file's left. */
 export function changeLetter(change: WorkspaceChangeKind): string {
   switch (change) {

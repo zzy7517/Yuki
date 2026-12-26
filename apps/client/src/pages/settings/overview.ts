@@ -25,105 +25,210 @@ import { follow, useHost } from "../../services/host";
 import { createRuntimeListing } from "./runtimes/listing";
 import { type Given, inConflict } from "./skills/library";
 
+interface SectionDescriptor {
+  name: string;
+  icon: IconName;
+  title: Message;
+  group: Parameters<typeof uiText>[0];
+  hint?: Parameters<typeof uiText>[0];
+  ownPhoneHeader?: boolean;
+  scope?: "view" | "edit" | "legacyRoster" | "machineLibrary";
+  feature?: keyof Features | "customAgents";
+  /** Overview summaries need live state even when their detail panel is closed. */
+  follow?: "mcp" | "prompts" | "skills" | "plugins" | "workspaces" | "relay";
+}
+
 export const sections = [
-  ["Agents", "robot", "agents", "settingsExecution"],
-  ["Custom agents", "robot", "customAgents", "settingsExecution"],
-  ["Runtimes", "cpu", "runtimes", "settingsExecution"],
-  ["MCP servers", "plug", "mcpServers", "settingsExecution"],
-  ["Skills", "book", "skills", "settingsExecution"],
-  ["Plugins", "plugins", "plugins", "settingsExecution"],
-  ["Chats", "chat", "chats", "settingsWork"],
-  ["Prompts", "lines", "prompts", "settingsWork"],
-  ["Memory", "book", "memoryTitle", "settingsWork"],
-  ["Tasks", "tasks", "tasks", "settingsWork"],
-  ["Workspaces", "folder", "workspaces", "settingsWork"],
-  ["Archived", "archive", "archived", "settingsWork"],
-  ["Machines", "monitor", "machines", "settingsConnections"],
-  ["Messaging", "chat", "channels", "settingsConnections"],
-  ["Remote access", "globe", "remoteAccess", "settingsConnections"],
-  ["Appearance", "palette", "appearance", "settingsDevice"],
-  ["Notifications", "bell", "notifications", "settingsDevice"],
-  ["Usage", "cpu", "usage", "settingsMaintenance"],
-  ["Logs", "scroll", "logs", "settingsMaintenance"],
-  ["Beta", "flask", "beta", "settingsMaintenance"],
-  ["Update", "arrowCircleUp", "update", "settingsMaintenance"],
-] as const satisfies readonly (readonly [
-  string,
-  IconName,
-  Message,
-  Parameters<typeof uiText>[0],
-])[];
+  {
+    name: "Agents",
+    icon: "robot",
+    title: "agents",
+    group: "settingsExecution",
+    hint: "leaderSettingsHint",
+    scope: "legacyRoster",
+  },
+  {
+    name: "Custom agents",
+    icon: "robot",
+    title: "customAgents",
+    group: "settingsExecution",
+    hint: "customAgentsSettingsHint",
+    feature: "customAgents",
+  },
+  {
+    name: "Runtimes",
+    icon: "cpu",
+    title: "runtimes",
+    group: "settingsExecution",
+    hint: "runtimesHint",
+    scope: "view",
+  },
+  {
+    name: "MCP servers",
+    icon: "plug",
+    title: "mcpServers",
+    group: "settingsExecution",
+    ownPhoneHeader: true,
+    scope: "machineLibrary",
+    feature: "mcp",
+    follow: "mcp",
+  },
+  {
+    name: "Skills",
+    icon: "book",
+    title: "skills",
+    group: "settingsExecution",
+    ownPhoneHeader: true,
+    scope: "machineLibrary",
+    feature: "skills",
+    follow: "skills",
+  },
+  {
+    name: "Plugins",
+    icon: "plugins",
+    title: "plugins",
+    group: "settingsExecution",
+    hint: "hostPluginsHint",
+    feature: "plugins",
+    follow: "plugins",
+  },
+  {
+    name: "Chats",
+    icon: "chat",
+    title: "chats",
+    group: "settingsWork",
+    hint: "chatsSettingsHint",
+  },
+  {
+    name: "Prompts",
+    icon: "lines",
+    title: "prompts",
+    group: "settingsWork",
+    hint: "promptsSettingsHint",
+    feature: "prompts",
+    follow: "prompts",
+  },
+  {
+    name: "Memory",
+    icon: "book",
+    title: "memoryTitle",
+    group: "settingsWork",
+    hint: "memorySettingsHint",
+    feature: "memory",
+  },
+  {
+    name: "Tasks",
+    icon: "tasks",
+    title: "tasks",
+    group: "settingsWork",
+    hint: "tasksSettingsHint",
+    feature: "tasks",
+  },
+  {
+    name: "Workspaces",
+    icon: "folder",
+    title: "workspaces",
+    group: "settingsWork",
+    hint: "workspacesSettingsHint",
+    scope: "view",
+    feature: "workspaces",
+    follow: "workspaces",
+  },
+  {
+    name: "Archived",
+    icon: "archive",
+    title: "archived",
+    group: "settingsWork",
+    hint: "archivedSettingsHint",
+  },
+  {
+    name: "Machines",
+    icon: "monitor",
+    title: "machines",
+    group: "settingsConnections",
+    ownPhoneHeader: true,
+  },
+  {
+    name: "Messaging",
+    icon: "chat",
+    title: "channels",
+    group: "settingsConnections",
+    ownPhoneHeader: true,
+    feature: "channels",
+  },
+  {
+    name: "Remote access",
+    icon: "globe",
+    title: "remoteAccess",
+    group: "settingsConnections",
+    hint: "relayDescription",
+    feature: "relay",
+    follow: "relay",
+  },
+  {
+    name: "Appearance",
+    icon: "palette",
+    title: "appearance",
+    group: "settingsDevice",
+    hint: "appearanceSettingsHint",
+  },
+  {
+    name: "Notifications",
+    icon: "bell",
+    title: "notifications",
+    group: "settingsDevice",
+    hint: "notificationsSettingsHint",
+  },
+  {
+    name: "Usage",
+    icon: "cpu",
+    title: "usage",
+    group: "settingsMaintenance",
+    scope: "view",
+  },
+  {
+    name: "Logs",
+    icon: "scroll",
+    title: "logs",
+    group: "settingsMaintenance",
+    ownPhoneHeader: true,
+    feature: "logs",
+  },
+  {
+    name: "Beta",
+    icon: "flask",
+    title: "beta",
+    group: "settingsMaintenance",
+    hint: "betaSettingsHint",
+    scope: "edit",
+    feature: "beta",
+  },
+  {
+    name: "Update",
+    icon: "arrowCircleUp",
+    title: "update",
+    group: "settingsMaintenance",
+    hint: "updateSettingsHint",
+    feature: "upgrade",
+  },
+] as const satisfies readonly SectionDescriptor[];
 
-export type SettingsSection = (typeof sections)[number][0];
+export type SettingsSection = (typeof sections)[number]["name"];
+type Section = SectionDescriptor & { name: SettingsSection };
 
-/**
- * The sections Settings lists. The ones that are the app's own are always there; the others where
- * the host has what they configure (`services/features`), as a host without model providers has no
- * model services to configure. Update is the host's too: listed where the checkout it runs
- * from can be asked of (`upgrade.check`).
- */
-export const settingSectionsOf = (
-  features: Pick<
-    Features,
-    | "logs"
-    | "memory"
-    | "prompts"
-    | "mcp"
-    | "skills"
-    | "plugins"
-    | "tasks"
-    | "workspaces"
-    | "channels"
-    | "relay"
-    | "upgrade"
-    | "beta"
-  >,
+export function sectionDescriptor(name: SettingsSection): Section {
+  return sections.find((section) => section.name === name)!;
+}
+
+export function settingSectionsOf(
+  features: Features,
   customAgents: boolean,
-): (typeof sections)[number][] =>
-  sections.filter(([name]) => {
-    switch (name) {
-      case "Agents":
-      case "Machines":
-      case "Chats":
-      case "Usage":
-      case "Runtimes":
-      case "Archived":
-      case "Notifications":
-      case "Appearance":
-        return true;
-      case "Custom agents":
-        return customAgents;
-      case "Logs":
-        return features.logs();
-      case "Memory":
-        return features.memory();
-      case "Prompts":
-        return features.prompts();
-      case "MCP servers":
-        return features.mcp();
-      case "Skills":
-        return features.skills();
-      case "Plugins":
-        return features.plugins();
-      case "Tasks":
-        return features.tasks();
-      // The worktrees' cleanup is tasks' own doing: a host without the board has none to tidy.
-      case "Workspaces":
-        return features.workspaces();
-      case "Messaging":
-        return features.channels();
-      case "Remote access":
-        return features.relay();
-      case "Beta":
-        return features.beta();
-      case "Update":
-        return features.upgrade();
-      default: {
-        const _exhaustive: never = name;
-        return _exhaustive;
-      }
-    }
+): Section[] {
+  return sections.filter(({ feature }: Section) => {
+    if (!feature) return true;
+    return feature === "customAgents" ? customAgents : features[feature]();
   });
+}
 
 export function relayStatusText(
   status: RelayStatusView["status"] | undefined,
@@ -190,14 +295,10 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   );
   const machines = () => host.list<MachineView>("machines");
   follow(() => "machines");
-  // Asked for only where the host has them: a target it lacks is answered missing.
-  follow(() => (features.mcp() ? "mcp" : undefined));
-  follow(() => (features.prompts() ? "prompts" : undefined));
-  follow(() => (features.skills() ? "skills" : undefined));
-  follow(() => (features.plugins() ? "plugins" : undefined));
-  // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
-  follow(() => (features.workspaces() ? "workspaces" : undefined));
-  follow(() => (features.relay() ? "relay" : undefined));
+  for (const section of sections) {
+    if (!("follow" in section)) continue;
+    follow(() => (features[section.feature]() ? section.follow : undefined));
+  }
   const runtimes = createRuntimeListing();
   const choices = computed(() =>
     runtimes.machines().filter((machine) => machine.status !== "pending"),
@@ -219,15 +320,20 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     const machine = target();
     return !!machine && machineState(machine).online;
   });
-  const filters = (name: SettingsSection) =>
-    (name === "Agents" && !host.can("agents.resolveRuntime")) ||
-    name === "Usage" ||
-    name === "Runtimes" ||
-    name === "Workspaces";
-  const edits = (name: SettingsSection) =>
-    name === "Beta" ||
-    (host.can("agents.library") &&
-      (name === "MCP servers" || name === "Skills"));
+  const filters = (name: SettingsSection) => {
+    const { scope } = sectionDescriptor(name);
+    return (
+      scope === "view" ||
+      (scope === "legacyRoster" && !host.can("agents.resolveRuntime"))
+    );
+  };
+  const edits = (name: SettingsSection) => {
+    const { scope } = sectionDescriptor(name);
+    return (
+      scope === "edit" ||
+      (scope === "machineLibrary" && host.can("agents.library"))
+    );
+  };
   // An existing filter becomes redundant on the last remaining machine. A
   // missing filter, however, needs explicit recovery before showing totals.
   effect(() => {

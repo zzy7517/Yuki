@@ -102,7 +102,7 @@ import { ConversationTimeline } from "./conversation-timeline";
 import type { TaskRoleContext } from "./task-role";
 import { createConversationState } from "./conversation-state";
 import { InsertMessage } from "./insert-message";
-import { InviteAgents, StewardMenu } from "./members";
+import { type AgentPicker, InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
 import { HomeLeaderUnsupported } from "./leader-unsupported";
 import { ResetProjectDialog, resetRefusalText } from "./reset-project-dialog";
@@ -201,39 +201,40 @@ function LeaderSeat(props: {
   );
 }
 
+export interface ConversationCenter {
+  tabBar: () => JSX.Element;
+  tabBody: (onArtifactDraftPrompt?: (text: string) => void) => JSX.Element;
+  hasTabs: () => boolean;
+  active: () => boolean;
+  reviewDraft: WorkspaceReviewDraft;
+  openSubagent: (child: NativeChildView, sessionId: string) => void;
+}
+
 export function Conversation(props: {
   id: string;
   layout: Layout;
   access?: ConversationAccess;
-  taskRunStarts?: ReadonlyMap<string, number>;
-  pendingTaskRun?: PendingTaskRun | undefined;
   focusComposer?: boolean;
-  taskHeader?: () => JSX.Element;
-  contextTitle?: string;
+  /** Execution chats and historical task notes share the same header and run state. */
+  taskSession?: {
+    header: () => JSX.Element;
+    title: () => string;
+    runStarts: () => ReadonlyMap<string, number>;
+    pendingRun: () => PendingTaskRun | undefined;
+    questionRuns: () => readonly { sessionId: string | null }[];
+    modelOverride: () => string | undefined;
+  };
   contextHeader?: () => JSX.Element;
-  /** Embedded inside a central temporary-session tab: hides outer page Header. */
-  embedded?: boolean;
-  /** Working directory path shown in an embedded temporary-session strip. */
-  embeddedDirectory?: string | undefined;
-  /** Parent-provided central tab bar, body, and active-tab predicate (e.g. from TaskChatLayout). */
-  centerTabBar?: () => JSX.Element;
-  centerTabBody?: (
-    onArtifactDraftPrompt?: (text: string) => void,
-  ) => JSX.Element;
-  hasTaskTabs?: () => boolean;
-  centerActive?: () => boolean;
-  reviewDraft?: WorkspaceReviewDraft | undefined;
+  /** A central temporary-session tab shows the directory strip instead of a page header. */
+  embedded?: { directory: string | undefined };
+  /** Task layouts supply the complete tab set together. Ordinary chats own their tabs. */
+  center?: ConversationCenter;
   /** A parent-owned workspace can disable links without falling back to the chat dock. */
   fileOpener?: () => OpenReference | undefined;
   /** Direct center-tab opener for file references mentioned in chat replies. */
   fileOpenerInCenter?: () => OpenReference | undefined;
-  /** Opens a runtime-native subagent in a read-only central tab (e.g. from TaskChatLayout). */
-  onOpenSubagent?:
-    | ((child: NativeChildView, sessionId: string) => void)
-    | undefined;
   /** Opens a persistent artifact in a central tab (delegated from parent task/layout when present). */
   onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
-  questionRuns?: readonly { sessionId: string | null }[];
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
   onBack?: () => void;
@@ -253,7 +254,6 @@ export function Conversation(props: {
   /** Opens the Pending page, from Captain's approvals strip on a phone. */
   onPending?: () => void;
   taskId?: string;
-  taskModel?: string | undefined;
   onCloseTask: () => void;
   /** Opens a project's settings: where its Leader and its folders are changed. */
   onManageProject?: ((projectId: string) => void) | undefined;
@@ -288,7 +288,7 @@ export function Conversation(props: {
   // Ordinary chats with a browsable workspace also get a central tab controller for files & terminals.
   const ownCenter = chatTabs(host, props.id);
   const reviewDraft =
-    props.reviewDraft ??
+    props.center?.reviewDraft ??
     (!props.access && !props.embedded
       ? createReviewDraft(host, () => {
           ownCenter.select(MAIN_TAB_ID);
@@ -296,9 +296,20 @@ export function Conversation(props: {
         })
       : undefined);
   const ownCenterEnabled = () =>
-    !props.centerTabBar &&
+    !props.center &&
     !props.embedded &&
     (canBrowse() || host.can("artifacts.list"));
+  const openSubagent = () => {
+    if (props.center) return props.center.openSubagent;
+    if (!ownCenterEnabled()) return undefined;
+    return (child: NativeChildView, sessionId: string) =>
+      ownCenter.openSubagent({
+        sessionId,
+        childKey: child.id,
+        name: child.name,
+        conversationId: props.id,
+      });
+  };
   const openArtifact = (): ((input: OpenArtifactInput) => void) | undefined => {
     if (props.onOpenArtifact) return props.onOpenArtifact;
     if (ownCenterEnabled() && host.can("artifacts.list")) {
@@ -358,32 +369,12 @@ export function Conversation(props: {
       ?.conversationId === props.id;
   const globalHome = () =>
     door() && host.can("conversations.ensureGlobalLeader");
-  const taskProject = () =>
-    props.access?.kind === "task" &&
-    project()?.kind === "project" &&
-    host.can("conversations.switchTaskAgent")
-      ? project()
-      : undefined;
-  const agentPicker = () => {
-    if (taskProject()) return "task";
-    if (!capabilities().chooseAgent) return undefined;
-    if (props.access?.kind === "temp") return "temp";
-    if (directAgent())
-      return host.can("conversations.switchProjectAgent")
-        ? "project"
-        : undefined;
-    if (door())
-      return host.can("conversations.switchGlobalLeader")
-        ? "leader"
-        : undefined;
-    return hasProjectChats(host) || !messages().length ? "chat" : undefined;
-  };
   const directAgent = () =>
     props.access
       ? undefined
       : (info() ?? summary() ?? draftSummary())?.directAgentId;
   const title = () =>
-    props.contextTitle ??
+    props.taskSession?.title() ??
     (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??
@@ -400,6 +391,37 @@ export function Conversation(props: {
             summary()?.projectId ??
             draftSummary()?.projectId),
       );
+  const agentPicker = computed((): AgentPicker | undefined => {
+    if (props.access?.kind === "task") {
+      const taskProject = project();
+      if (
+        taskProject?.kind === "project" &&
+        host.can("conversations.switchTaskAgent")
+      )
+        return { kind: "task", project: taskProject };
+    }
+    if (props.access?.kind === "temp") {
+      // Prompt shortcuts still need the pinned machine when switching is unavailable.
+      return {
+        kind: "temp",
+        machineId:
+          props.access.machineId || project()?.machineId || host.primaryId(),
+        allowSwitch: capabilities().chooseAgent,
+      };
+    }
+    if (!capabilities().chooseAgent) return undefined;
+    if (directAgent())
+      return host.can("conversations.switchProjectAgent")
+        ? { kind: "project" }
+        : undefined;
+    if (door())
+      return host.can("conversations.switchGlobalLeader")
+        ? { kind: "leader" }
+        : undefined;
+    return hasProjectChats(host) || !messages().length
+      ? { kind: "chat" }
+      : undefined;
+  });
   /** Every project the group works in, in its order: the one it says, or all of them. */
   const projects = () =>
     conversationProjects(
@@ -466,7 +488,7 @@ export function Conversation(props: {
   });
   const ownCenterTarget = () => bindings()[0]?.target;
   const centerShowingOther = () =>
-    (props.centerActive?.() ?? false) ||
+    (props.center?.active() ?? false) ||
     (ownCenterEnabled() && ownCenter.activeId() !== MAIN_TAB_ID);
   const ownOpenFileInCenter = (): OpenReference | undefined => {
     if (!ownCenterTarget() || !links.open()) return undefined;
@@ -547,7 +569,11 @@ export function Conversation(props: {
       .filter((op) => op.requiresApproval && op.status === "pending");
   let reveal: ((replyId: string | null) => void) | undefined;
   const questions = computed(() =>
-    conversationQuestions(host.pending(), props.id, props.questionRuns),
+    conversationQuestions(
+      host.pending(),
+      props.id,
+      props.taskSession?.questionRuns(),
+    ),
   );
   const asking = () => questions().strip;
   /** The question whose dialog is open, when the strip had nowhere else to go. */
@@ -578,7 +604,7 @@ export function Conversation(props: {
     !browsing() && hasPanel() && props.layout === "desktop";
   const panelOpen = () =>
     panelColumn() && desktopPanel.open() && !zen.zenMode();
-  if (!props.embedded && !props.taskHeader) {
+  if (!props.embedded && !props.taskSession) {
     bindZenRightPanel({
       available: () => panelColumn(),
       open: () => desktopPanel.open(),
@@ -743,7 +769,7 @@ export function Conversation(props: {
     return ok === true;
   }
   const visiblePendingRun = computed(() => {
-    const run = props.pendingTaskRun;
+    const run = props.taskSession?.pendingRun();
     if (!run) return undefined;
     if (messages().some((message) => message.data.taskRunId === run.runId))
       return undefined;
@@ -942,6 +968,7 @@ export function Conversation(props: {
       <If when={!hasProjectChats(host) && group()}>
         <StewardMenu
           appearance="seat"
+          picker={{ kind: "chat" }}
           conversationId={props.id}
           members={members()}
           current={leaderId()}
@@ -1112,8 +1139,8 @@ export function Conversation(props: {
     <CardKeys.Provider value={keysTaker}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <View style={{ ...grow, backgroundColor: c().canvas }}>
-          {props.taskHeader?.()}
-          <If when={!props.embedded && !props.taskHeader}>
+          {props.taskSession?.header()}
+          <If when={!props.embedded && !props.taskSession}>
             <Header
               title={title()}
               layout={props.layout}
@@ -1176,18 +1203,18 @@ export function Conversation(props: {
             >
               <Label
                 variant="caption"
-                mono={Boolean(props.embeddedDirectory)}
+                mono={Boolean(props.embedded?.directory)}
                 tone="muted"
                 lines={1}
                 style={{ flex: 1, minWidth: 0 }}
               >
-                {props.embeddedDirectory || uiText("centerFreeChatHint")}
+                {props.embedded?.directory || uiText("centerFreeChatHint")}
               </Label>
             </View>
           </If>
           {props.phoneStatus?.()}
           {props.contextHeader?.()}
-          {props.centerTabBar?.()}
+          {props.center?.tabBar()}
           <If when={ownCenterEnabled()}>
             <CenterTabBar
               controller={ownCenter}
@@ -1196,7 +1223,7 @@ export function Conversation(props: {
               phone={phone()}
             />
           </If>
-          {props.centerTabBody?.((draftText) =>
+          {props.center?.tabBody((draftText) =>
             widgetDraft.set({ conversationId: props.id, text: draftText }),
           )}
           <If when={ownCenterEnabled()}>
@@ -1364,17 +1391,12 @@ export function Conversation(props: {
                     Boolean(summary() || info() || isDraft() || props.access)
                   }
                   onReadDraft={props.onReadDraft}
-                  rows={indexed().rows}
-                  taskRunStarts={props.taskRunStarts}
+                  messages={indexed()}
+                  taskRunStarts={props.taskSession?.runStarts()}
                   pendingTaskRun={visiblePendingRun()}
-                  additions={indexed().additions}
-                  processInserts={indexed().processInserts}
-                  processProgress={indexed().processProgress}
-                  foldedTo={indexed().foldedTo}
                   taskContext={taskContext()}
                   deliveries={deliveryRows()}
                   sendingId={ownNewest()}
-                  recipients={indexed().recipients}
                   members={members()}
                   onMember={(agentId) => {
                     const named = members().find((m) => m.agentId === agentId);
@@ -1387,48 +1409,54 @@ export function Conversation(props: {
                   target={target()}
                   loaded={Boolean(shownTimeline())}
                   live={Boolean(timeline())}
-                  detached={detached()}
-                  onLatest={forgetOlder}
-                  onPageNewer={() => void history("after")}
-                  locate={(id) => history("around", id)}
-                  restore={restore()}
-                  onRestored={() => restore.set(undefined)}
+                  history={{
+                    paging,
+                    hasOlder,
+                    pageOlder: () => history(),
+                    navigation: {
+                      detached,
+                      latest: forgetOlder,
+                      pageNewer: () => void history("after"),
+                      locate: (id) => history("around", id),
+                      restore,
+                      restored: () => restore.set(undefined),
+                    },
+                  }}
                   noCachedMessages={noCachedMessages()}
                   hasMessages={messages().length > 0}
-                  hasOlder={hasOlder()}
-                  paging={paging()}
                   phone={phone()}
                   compact={column().compact}
                   captain={props.captain}
                   rail={column().rail}
                   onPending={props.onPending}
-                  onPageOlder={() => history()}
                   writable={capabilities().writable}
-                  onInsert={(message) => {
-                    lateInsert.set(false);
-                    inserting.set({
-                      message,
-                      recipients: indexed().recipients.get(message.id) ?? [],
-                    });
+                  insert={{
+                    open: (message) => {
+                      lateInsert.set(false);
+                      inserting.set({
+                        message,
+                        recipients: indexed().recipients.get(message.id) ?? [],
+                      });
+                    },
+                    messageId: inserting()?.message.id,
+                    close: () => inserting.set(undefined),
+                    panel: () => (
+                      <If when={inserting()}>
+                        {(entry) => (
+                          <InsertMessage
+                            message={entry().message}
+                            initialRecipients={entry().recipients}
+                            recipients={() =>
+                              indexed().recipients.get(entry().message.id) ?? []
+                            }
+                            phone={phone()}
+                            onLate={() => lateInsert.set(true)}
+                            onClose={() => inserting.set(undefined)}
+                          />
+                        )}
+                      </If>
+                    ),
                   }}
-                  insertingId={inserting()?.message.id}
-                  onInsertClose={() => inserting.set(undefined)}
-                  insertPanel={() => (
-                    <If when={inserting()}>
-                      {(entry) => (
-                        <InsertMessage
-                          message={entry().message}
-                          initialRecipients={entry().recipients}
-                          recipients={() =>
-                            indexed().recipients.get(entry().message.id) ?? []
-                          }
-                          phone={phone()}
-                          onLate={() => lateInsert.set(true)}
-                          onClose={() => inserting.set(undefined)}
-                        />
-                      )}
-                    </If>
-                  )}
                   onTask={props.onTaskPage ?? openTask}
                   onWidgetDraft={(conversationId, text) =>
                     widgetDraft.set({ conversationId, text })
@@ -1509,41 +1537,24 @@ export function Conversation(props: {
               </If>
               <If when={capabilities().compose}>
                 <Composer
-                  onOpenSubagent={
-                    props.onOpenSubagent ??
-                    (ownCenterEnabled()
-                      ? (child, sessionId) =>
-                          ownCenter.openSubagent({
-                            sessionId,
-                            childKey: child.id,
-                            name: child.name,
-                            conversationId: props.id,
-                          })
-                      : undefined)
-                  }
+                  onOpenSubagent={openSubagent()}
                   draft={outbox}
                   reviewDraft={reviewDraft}
-                  hasTaskTabs={
-                    props.hasTaskTabs ??
-                    (() => ownCenterEnabled() && ownCenter.tabs().length > 0)
-                  }
-                  active={
-                    !centerShowingOther() &&
-                    (!props.embedded || !!props.focusComposer)
-                  }
-                  autoFocus={props.focusComposer}
-                  deferFocus={!!firstAsk() || !!firstProposal()}
+                  focus={{
+                    hasTaskTabs:
+                      props.center?.hasTabs ??
+                      (() => ownCenterEnabled() && ownCenter.tabs().length > 0),
+                    active:
+                      !centerShowingOther() &&
+                      (!props.embedded || !!props.focusComposer),
+                    autoFocus: props.focusComposer,
+                    deferFocus: !!firstAsk() || !!firstProposal(),
+                  }}
                   agentPicker={agentPicker()}
-                  showContext={props.access?.kind !== "temp"}
-                  workspaceMachineId={
-                    props.access?.kind === "temp"
-                      ? props.access.machineId ||
-                        project()?.machineId ||
-                        host.primaryId()
-                      : undefined
+                  modelOverride={
+                    props.taskSession?.modelOverride() ??
+                    summary()?.modelOverride
                   }
-                  modelOverride={props.taskModel ?? summary()?.modelOverride}
-                  taskProject={taskProject()}
                   id={props.id}
                   name={title()}
                   members={members()}
@@ -1607,23 +1618,13 @@ export function Conversation(props: {
                 <ReadOnlySubagentsBar
                   sessionId={() =>
                     members().find((member) => member.sessionId)?.sessionId ??
-                    props.questionRuns?.findLast((run) => run.sessionId)
-                      ?.sessionId ??
+                    props.taskSession
+                      ?.questionRuns()
+                      ?.findLast((run) => run.sessionId)?.sessionId ??
                     undefined
                   }
                   phone={phone()}
-                  onOpenSubagent={
-                    props.onOpenSubagent ??
-                    (ownCenterEnabled()
-                      ? (child, sessionId) =>
-                          ownCenter.openSubagent({
-                            sessionId,
-                            childKey: child.id,
-                            name: child.name,
-                            conversationId: props.id,
-                          })
-                      : undefined)
-                  }
+                  onOpenSubagent={openSubagent()}
                 />
               </If>
             </View>

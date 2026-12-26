@@ -5,7 +5,6 @@ import type {
   MessageView,
   NativeChildView,
   ProjectResults,
-  ProjectView,
   PromptShortcutScope,
 } from "@yuki/client-contracts";
 import type {
@@ -57,7 +56,7 @@ import { Dictation } from "./dictation";
 import { HeldMessages } from "./held-messages";
 import { rememberChatAgent } from "./last-chat-agent";
 import { activeReply } from "./member-status";
-import { StewardMenu } from "./members";
+import { type AgentPicker, StewardMenu } from "./members";
 import { AttachmentSummary, ComposerStatusBar } from "./prompt-composer";
 import { useSessionDetails, type SessionPillKind } from "./session-details";
 import {
@@ -66,14 +65,13 @@ import {
 } from "./workspace-review-draft";
 
 interface ComposerProps {
-  active?: boolean;
-  deferFocus?: boolean;
-  autoFocus?: boolean;
-  hasTaskTabs?: (() => boolean) | undefined;
-  agentPicker?: "leader" | "project" | "task" | "chat" | "temp" | undefined;
-  /** Whether to show context usage metrics and the context-sources tray (disabled for task temporary sessions). */
-  showContext?: boolean | undefined;
-  taskProject?: ProjectView | undefined;
+  focus?: {
+    active?: boolean;
+    deferFocus?: boolean;
+    autoFocus?: boolean;
+    hasTaskTabs?: () => boolean;
+  };
+  agentPicker?: AgentPicker;
   modelOverride?: string | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
   reviewDraft?: WorkspaceReviewDraft | undefined;
@@ -112,8 +110,6 @@ interface ComposerProps {
   alignWithContent?: boolean;
   held: MessageView[];
   widgetDraft?: { conversationId: string; text: string } | undefined;
-  /** Pin the runtime/agent picker to a specific machine (task temporary sessions). */
-  workspaceMachineId?: string | undefined;
   /** Text the reader selected in a reply: it goes after the draft as a quote. */
   quote?: { conversationId: string; text: string } | undefined;
   /**
@@ -216,7 +212,9 @@ export function Composer(props: ComposerProps) {
               <RewindComposer
                 entry={entry()}
                 name={props.name}
-                active={props.active !== false && !props.deferFocus}
+                active={
+                  props.focus?.active !== false && !props.focus?.deferFocus
+                }
                 blocked={Boolean(props.blocked || props.missingDirectory)}
                 onRewind={props.onRewind}
                 onClose={() => {
@@ -395,13 +393,13 @@ function ComposerBody(
     host,
     store,
     conversationId,
-    active: () => props.active !== false,
-    deferFocus: () => Boolean(props.deferFocus),
-    autoFocus: () => Boolean(props.autoFocus),
+    active: () => props.focus?.active !== false,
+    deferFocus: () => Boolean(props.focus?.deferFocus),
+    autoFocus: () => Boolean(props.focus?.autoFocus),
     blocked,
     group: () => props.group,
     tablet: () => props.tablet,
-    hasTaskTabs: () => Boolean(props.hasTaskTabs?.()),
+    hasTaskTabs: () => Boolean(props.focus?.hasTaskTabs?.()),
     mentionMembers: () =>
       addressable().map((agent) => ({
         id: agent.id,
@@ -566,18 +564,27 @@ function ComposerBody(
     return props.leader ?? props.members[0]?.agentId ?? undefined;
   });
 
+  const picker = () => {
+    const selection = props.agentPicker;
+    return selection?.kind === "temp" && !selection.allowSwitch
+      ? undefined
+      : selection;
+  };
   const promptScope = computed((): PromptShortcutScope => {
     const id = activeAgentId();
     const agent = id ? host.agent(id) : undefined;
-    const projectId = props.projectId ?? props.taskProject?.id ?? null;
+    const selection = props.agentPicker;
+    const taskProject =
+      selection?.kind === "task" ? selection.project : undefined;
+    const projectId = props.projectId ?? taskProject?.id ?? null;
     const project = projectId ? host.projectDisplay(projectId) : undefined;
     const projectMachineId =
       project && "machineId" in project ? project.machineId : undefined;
     const machineId =
-      props.workspaceMachineId ??
+      (selection?.kind === "temp" ? selection.machineId : undefined) ??
       (agent ? machineOfAgent(agent, host.primaryId()) : undefined) ??
       projectMachineId ??
-      props.taskProject?.machineId ??
+      taskProject?.machineId ??
       host.primaryId() ??
       null;
     const runtime = agent?.runtime ?? null;
@@ -590,7 +597,7 @@ function ComposerBody(
     scope: promptScope,
     commandsEnabled: () => props.commandsEnabled,
     membersCount: () => props.members.length,
-    isTaskChat: () => props.agentPicker === "task",
+    isTaskChat: () => props.agentPicker?.kind === "task",
     namedOnly,
     answering,
     text,
@@ -650,12 +657,12 @@ function ComposerBody(
     store,
     origin,
     conversationId,
-    active: () => props.active !== false,
+    active: () => props.focus?.active !== false,
     projectId: () => props.projectId,
     kind: () => props.kind ?? "group",
     group: () => props.group,
     leader: () => props.leader,
-    agentPicker: () => props.agentPicker,
+    agentPicker: () => picker()?.kind,
     members: () => props.members,
     addressableIds: () => addressable().map((agent) => agent.id),
     mentionRefs,
@@ -771,7 +778,7 @@ function ComposerBody(
     conversationId,
     activeAgentId,
     contextSessionId,
-    () => props.showContext !== false,
+    () => props.agentPicker?.kind !== "temp",
   );
   let shownAgent: string | undefined;
   let shownSession: string | undefined;
@@ -1023,15 +1030,13 @@ function ComposerBody(
           <ComposerActionBar
             phone={props.phone}
             width={cardWidth() ?? composerWidth()}
-            height={
-              props.phone && props.agentPicker ? control.touch : footHeight
-            }
+            height={props.phone && picker() ? control.touch : footHeight}
             blocked={blocked()}
             composing={editor.composing()}
             writing={props.writing}
             blank={state().blank && state().files === 0}
             canMention={!!props.group}
-            hasAgentPicker={Boolean(props.agentPicker)}
+            hasAgentPicker={Boolean(picker())}
             canDictation={Boolean(dictationAgentId())}
             dictationOpen={dictationOpen()}
             onToggleDictation={() => dictationOpen.set(!dictationOpen())}
@@ -1077,30 +1082,30 @@ function ComposerBody(
             onSend={outbox.send}
             onStop={props.writing ? stopConversation : undefined}
           >
-            <If when={props.agentPicker}>
-              <StewardMenu
-                appearance="composer"
-                phone={props.phone}
-                conversationId={conversationId}
-                members={props.members}
-                current={props.leader}
-                leader={props.agentPicker === "leader"}
-                projectChat={props.agentPicker === "project"}
-                taskProject={props.taskProject}
-                workspaceMachineId={props.workspaceMachineId}
-                modelOverride={props.modelOverride}
-                disabled={
-                  blocked() ||
-                  switching() ||
-                  props.writing ||
-                  !!outbox.outgoing().length
-                }
-                onSwitching={switching.set}
-                onChosen={(id) => {
-                  if (props.agentPicker === "chat") rememberChatAgent(id);
-                  editor.focus();
-                }}
-              />
+            <If when={picker()}>
+              {(selection) => (
+                <StewardMenu
+                  appearance="composer"
+                  phone={props.phone}
+                  conversationId={conversationId}
+                  members={props.members}
+                  current={props.leader}
+                  picker={selection()}
+                  modelOverride={props.modelOverride}
+                  disabled={
+                    blocked() ||
+                    switching() ||
+                    props.writing ||
+                    !!outbox.outgoing().length
+                  }
+                  onSwitching={switching.set}
+                  onChosen={(id) => {
+                    if (props.agentPicker?.kind === "chat")
+                      rememberChatAgent(id);
+                    editor.focus();
+                  }}
+                />
+              )}
             </If>
           </ComposerActionBar>
         }

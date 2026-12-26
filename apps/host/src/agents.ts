@@ -364,7 +364,7 @@ export class Agents {
       thinkingLevel: record.thinkingLevel as ThinkingLevel | null,
       machineId: record.machineId,
       ...(record.profileId === null ? {} : { profileId: record.profileId }),
-      // This host has no plugins: an agent runs the runtime's own tools.
+      // Host plugins are managed globally. These legacy fields describe per-agent plugins.
       plugins: [],
       skippedPlugins: [],
       systemRole: record.systemRole,

@@ -317,13 +317,12 @@ function Fixture() {
                 leader="ada"
                 group
                 commandsEnabled
-                agentPicker="chat"
+                agentPicker={{ kind: "chat" }}
                 canAttach
                 phone={layout() === "phone"}
                 tablet={layout() === "tablet"}
                 writing
-                autoFocus
-                deferFocus={Boolean(question())}
+                focus={{ autoFocus: true, deferFocus: Boolean(question()) }}
                 held={held()}
                 projectId="proj-1"
               />

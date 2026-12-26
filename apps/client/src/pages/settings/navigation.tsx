@@ -15,13 +15,13 @@ import { icon, radius, space, weight } from "../../components/tokens";
 import { useHost } from "../../services/host";
 import { uiText, useText } from "../../i18n";
 import {
-  sections,
+  sectionDescriptor,
   type SettingsSection,
   type useSettingsOverview,
 } from "./overview";
 
 export function settingsGroup(name: SettingsSection) {
-  return uiText(sections.find(([key]) => key === name)![3]);
+  return uiText(sectionDescriptor(name).group);
 }
 
 export function useSectionTitle() {
@@ -30,7 +30,7 @@ export function useSectionTitle() {
   return (name: SettingsSection) =>
     name === "Agents" && host.can("agents.resolveRuntime")
       ? uiText("leader")
-      : text(sections.find(([key]) => key === name)![2]);
+      : text(sectionDescriptor(name).title);
 }
 
 export const settingsNavWidth = 220;
@@ -49,9 +49,9 @@ export function SettingsNavigation(props: {
   const sectionTitle = useSectionTitle();
   const groups = computed(() => {
     const items = props.available();
-    return [...new Set(items.map((item) => item[3]))].map((group) => ({
+    return [...new Set(items.map((item) => item.group))].map((group) => ({
       group,
-      entries: items.filter((item) => item[3] === group),
+      entries: items.filter((item) => item.group === group),
     }));
   });
   // The design writes warnings in the warning ink and errors in muted ink
@@ -104,18 +104,18 @@ export function SettingsNavigation(props: {
                   {uiText(group().group)}
                 </Label>
               </View>
-              <Each of={group().entries} key={(item) => item[0]}>
+              <Each of={group().entries} key={(item) => item.name}>
                 {(item) => {
-                  const selected = () => props.current === item()[0];
-                  const itemSummary = () => props.summary(item()[0]);
+                  const selected = () => props.current === item().name;
+                  const itemSummary = () => props.summary(item().name);
                   return (
                     <View
                       role="button"
-                      accessibilityLabel={sectionTitle(item()[0])}
+                      accessibilityLabel={sectionTitle(item().name)}
                       accessibilityState={{
                         selected: selected(),
                       }}
-                      onPress={() => props.onSelect(item()[0])}
+                      onPress={() => props.onSelect(item().name)}
                       focusVisibleStyle={focusRing(c(), "inset")}
                       hoverStyle={{
                         backgroundColor: selected()
@@ -139,7 +139,7 @@ export function SettingsNavigation(props: {
                       }}
                     >
                       <Icon
-                        name={item()[1]}
+                        name={item().icon}
                         size={icon.md}
                         tone={!props.phone && selected() ? "ink" : "muted"}
                       />
@@ -150,7 +150,7 @@ export function SettingsNavigation(props: {
                         style={{ flex: 1, minWidth: 0 }}
                         tone={props.phone || selected() ? "ink" : "mutedInk"}
                       >
-                        {sectionTitle(item()[0])}
+                        {sectionTitle(item().name)}
                       </Label>
                       <If
                         when={
@@ -172,7 +172,10 @@ export function SettingsNavigation(props: {
                               failed={itemSummary().tone === "red"}
                             />
                           </If>
-                          <Label variant="small" tone={summaryTone(item()[0])}>
+                          <Label
+                            variant="small"
+                            tone={summaryTone(item().name)}
+                          >
                             {itemSummary().text}
                           </Label>
                         </View>

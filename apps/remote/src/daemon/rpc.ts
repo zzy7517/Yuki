@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type {
   MethodName,
   ParamsOf,
@@ -26,7 +27,7 @@ export interface Transport {
   ): void;
 }
 
-interface Call<M extends MethodName> {
+export interface Call<M extends MethodName> {
   readonly client: Client;
   readonly params: ParamsOf<M>;
   readonly reply: (result: ReplyOf<M>) => void;
@@ -61,6 +62,13 @@ export function rpcGroup<K extends MethodName>(
       });
   }
   return group;
+}
+
+/** The directory asked of, absolute: a relative one is this process's, which is nobody's. */
+export function directory(raw: unknown, name: string): string {
+  const path = typeof raw === "string" ? raw : "";
+  if (!isAbsolute(path)) throw badRequest(`${name} must be an absolute path`);
+  return path;
 }
 
 export const text = (params: Record<string, unknown>, name: string): string => {

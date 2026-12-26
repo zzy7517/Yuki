@@ -129,21 +129,14 @@ function Fixture() {
         <ConversationTimeline
           title="Group"
           accessible
-          rows={rows}
-          additions={new Map()}
-          recipients={new Map()}
+          messages={{ rows: rows }}
           members={[]}
           target="conversations.fixture"
           loaded
           noCachedMessages={false}
           hasMessages
-          paging={false}
           phone={windowSize().width < 600}
           onAccessLost={noop}
-          onPageOlder={noop}
-          onInsert={noop}
-          onInsertClose={noop}
-          insertPanel={() => <View />}
           onTask={noop}
           onWidgetDraft={noop}
           onQuote={noop}

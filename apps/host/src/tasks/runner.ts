@@ -39,6 +39,7 @@ import {
 import { workspaceBusy } from "./bug-review-gate";
 import type { BugReviews } from "./bug-review";
 import type { TaskChats } from "./chats";
+import { joinedReplyOf } from "../conversations/joined-replies";
 import type { TaskLane as Lane } from "../conversations/queue";
 import { commentEntry, reviewerCommentData } from "@yuki/client-contracts";
 import type {
@@ -83,9 +84,9 @@ import { executorOf, type TaskRecord, type TaskStore } from "./store";
 import type { TaskBoard, TaskRuns } from "./board";
 import type { TaskGraph } from "./graph";
 import type { RunRecord, TaskRunStore } from "./runs";
-import { type Worktree, WorktreeFailure } from "./workspace";
+import { WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
-import { prepareGitRemoteBase, projectDefaultBranch } from "../git-remotes";
+import { prepareRunWorktree } from "./run-worktree";
 import type { ProjectRecord } from "../projects";
 
 /** What a run says when the agent that is to execute the task is not in the registry. */
@@ -523,14 +524,10 @@ export class TaskRunner implements TaskRuns {
                 row.createdAt <= interrupted.createdAt
               )
                 return false;
-              const joinedReplies = row.data.joinedReplies;
               if (
                 interruptedReply !== undefined &&
                 executor !== null &&
-                typeof joinedReplies === "object" &&
-                joinedReplies !== null &&
-                !Array.isArray(joinedReplies) &&
-                Reflect.get(joinedReplies, executor) === interruptedReply.id
+                joinedReplyOf(row.data, executor) === interruptedReply.id
               )
                 return false;
               return true;
@@ -1838,157 +1835,63 @@ export class TaskRunner implements TaskRuns {
       // The machine the work is on: this one, or an SSH host, which makes the worktree and fills
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
-      for (const [at, one] of where.entries()) {
+      for (const [index, workspace] of where.entries()) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
-        const directory = paths.get(one.directoryId)!;
-        const before = task.workspaces[at];
-        // The base is worked out now: one the task depends on may be done, and its branch gone.
-        // The one the task named is the first directory's alone. A base that names a task's branch
-        // that is gone is no base, by the rule of the machine's own git (`@yuki/reposcan`,
-        // `prepareWorktree`), the same here and over ssh; the worktree says when it was so.
-        const asked = board.baseFor(task, one.directoryId);
-        const why = asked.why;
-        let base = asked.base;
-        const gitCheckout =
-          project.mode === "git"
-            ? project.checkouts.find(
-                (item) => item.directoryId === directory.id,
-              )
-            : undefined;
-        const gitRepo = gitCheckout
-          ? project.repos.find((item) => item.id === gitCheckout.repoId)
-          : undefined;
-        const gitRemoteName = gitCheckout?.remoteName || "origin";
-        const defaultBranch = projectDefaultBranch(gitRepo, directory);
-        // For cross-machine Git projects creating a fresh worktree:
-        // - Cross-machine upstream task branches and explicit remote-prefixed bases are fetched
-        //   here via `prepareGitRemoteBase` (refusing silent fallback on missing upstream branch).
-        // - Unspecified `base === null` is resolved directly by `prepareWorktree` with a single
-        //   lightweight fetch and safe offline fallback (no double-fetch, no HEAD pollution).
-        if (
-          project.mode === "git" &&
-          (before?.path === null || before?.path === undefined) &&
-          (before?.branch === null || before?.branch === undefined)
-        ) {
-          if (gitCheckout !== undefined && gitRepo !== undefined) {
-            const remoteName = gitRemoteName;
-            const remotePrefix = `${remoteName}/`;
-            // Check whether an explicit/derived task branch came from another machine.
-            let crossMachineDepBranch: string | null = null;
-            if (base !== null && /^yuki\/task-\d+/.test(base)) {
-              const num = Number(/^yuki\/task-(\d+)/.exec(base)?.[1] ?? "0");
-              const upstream =
-                num > 0 ? this.#deps.tasks.find(String(num)) : undefined;
-              if (
-                upstream !== undefined &&
-                upstream.machineId !== undefined &&
-                upstream.machineId !== null &&
-                upstream.machineId !== machineId
-              ) {
-                crossMachineDepBranch = base;
-              }
-            }
-            if (crossMachineDepBranch !== null) {
-              try {
-                const resolved = await prepareGitRemoteBase(machine.git, {
-                  checkoutPath: directory.path,
-                  remoteName,
-                  defaultBranch: gitRepo.defaultBranch,
-                  wantedBranch: crossMachineDepBranch,
-                });
-                base = resolved.baseRef;
-              } catch (depErr) {
-                const detail =
-                  depErr instanceof Error ? depErr.message : String(depErr);
-                const missingBranchOnly =
-                  /not found on remote|does not exist on remote|couldn't find remote ref/i.test(
-                    detail,
-                  );
-                return {
-                  ended: {
-                    status: "failed",
-                    error: missingBranchOnly
-                      ? `Upstream task branch ${crossMachineDepBranch} was created on another machine and is not pushed to remote ${remoteName}. Push it first, or run this task on that machine.`
-                      : `Could not fetch upstream task branch ${crossMachineDepBranch} from remote ${remoteName}: ${detail}`,
-                  },
-                };
-              }
-            } else if (base !== null && base.startsWith(remotePrefix)) {
-              try {
-                const resolved = await prepareGitRemoteBase(machine.git, {
-                  checkoutPath: directory.path,
-                  remoteName,
-                  defaultBranch: gitRepo.defaultBranch,
-                  wantedBranch: base.slice(remotePrefix.length),
-                });
-                base = resolved.baseRef;
-              } catch (fetchErr) {
-                return {
-                  ended: {
-                    status: "failed",
-                    error:
-                      fetchErr instanceof Error
-                        ? fetchErr.message
-                        : `Could not fetch requested base branch ${base}.`,
-                  },
-                };
-              }
-            }
-          }
-        }
-        let made: Worktree;
-        try {
-          made = await machine.worktree({
-            projectPath: directory.path,
-            projectId: directory.id,
-            number: task.number,
-            base,
-            defaultBranch,
-            ...(gitCheckout ? { remoteName: gitRemoteName } : {}),
-            known: before?.branch ?? null,
-            primary: at === 0,
-            place: before?.path ?? null,
-          });
-        } catch (error) {
+        const previous = task.workspaces[index];
+        const primary = index === 0;
+        const description = primary ? undefined : workspace.name;
+        const requested = board.baseFor(task, workspace.directoryId);
+        const prepared = await prepareRunWorktree(machine, {
+          project,
+          directory: paths.get(workspace.directoryId)!,
+          number: task.number,
+          primary,
+          base: requested.base,
+          previous,
+          upstreamMachine: (number) => tasks.find(number)?.machineId,
+        });
+        if (prepared.kind === "fetch_failed")
+          return { ended: { status: "failed", error: prepared.message } };
+        if (prepared.kind === "worktree_failed")
           return {
             ended: {
               status: "failed",
               error: this.#noWorktree(
-                error,
-                why,
+                prepared.error,
+                requested.why,
                 run,
                 remote ? machineId : null,
-                at === 0 ? undefined : one.name,
+                description,
               ),
             },
           };
+        const { worktree, base } = prepared;
+        if (worktree.baseGone === true && base !== null)
+          await this.#noteBaseGone(task, base, description);
+        if (worktree.layerfs) {
+          layers.push(worktree.path);
+          workspace.independent = true;
         }
-        if (made.baseGone === true && base !== null)
-          await this.#noteBaseGone(task, base, at === 0 ? undefined : one.name);
-        if (made.layerfs) {
-          layers.push(made.path);
-          one.independent = true;
-        }
-        if (made.baseSync !== undefined)
+        if (worktree.baseSync !== undefined)
           baseSyncs.push({
-            directoryId: one.directoryId,
-            name: one.name,
-            ...made.baseSync,
+            directoryId: workspace.directoryId,
+            name: workspace.name,
+            ...worktree.baseSync,
           });
-        one.cwd = made.cwd;
-        one.branch = made.branch;
+        workspace.cwd = worktree.cwd;
+        workspace.branch = worktree.branch;
         if (
-          before?.path !== made.path ||
-          before.branch !== made.branch ||
-          made.baseSync !== undefined
+          previous?.path !== worktree.path ||
+          previous.branch !== worktree.branch ||
+          worktree.baseSync !== undefined
         )
           board.setWorktree(
             task.id,
-            one.directoryId,
-            made.path,
-            made.branch,
-            made.baseSync,
+            workspace.directoryId,
+            worktree.path,
+            worktree.branch,
+            worktree.baseSync,
           );
       }
       if (live.stopped !== undefined)

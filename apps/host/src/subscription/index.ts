@@ -95,31 +95,33 @@ interface Kept {
   askedAt: number;
 }
 
+// A machine reads one shared Magpie file. A failed read keeps the last snapshot
+// and can be retried without extending its lifetime.
+interface MachineCards {
+  cached?: {
+    at: number;
+    detected: boolean;
+    readings: Partial<Record<SubscriptionSource, SubscriptionReading>>;
+  };
+  loading?: Promise<MagpieCards | MagpieUnread | null | undefined>;
+  unread?: boolean;
+}
+
+// Each source (including isolated profiles) owns its native request floor.
+// Publish a saved card only for the source the caller actually refreshed.
+interface SourceState {
+  kept?: Kept;
+  flight?: Promise<SubscriptionReading>;
+  shown?: SubscriptionReading;
+  accountChangedAt?: number;
+}
+
 export class SubscriptionUsage {
   readonly #route: SubscriptionRoute;
   readonly #now: () => number;
   readonly #timeoutMs: number;
-  readonly #cards = new Map<
-    string,
-    {
-      at: number;
-      detected: boolean;
-      readings: Partial<Record<SubscriptionSource, SubscriptionReading>>;
-    }
-  >();
-  // Reading the shared file for one source must not publish changes to the others.
-  readonly #shownCards = new Map<string, SubscriptionReading>();
-  readonly #accountChangedAt = new Map<string, number>();
-  readonly #loading = new Map<
-    string,
-    Promise<{ answer: MagpieCards | MagpieUnread | null | undefined }>
-  >();
-  // Machines that said their saved cards are there and could not be read, the last time they
-  // were asked (`magpieUnread`). A reading that failed is not kept in `#cards`, so the next
-  // refresh asks again.
-  readonly #unread = new Set<string>();
-  readonly #kept = new Map<string, Kept>();
-  readonly #flights = new Map<string, Promise<SubscriptionReading>>();
+  readonly #cards = new Map<string, MachineCards>();
+  readonly #sources = new Map<string, SourceState>();
 
   constructor(
     route: SubscriptionRoute,
@@ -133,14 +135,24 @@ export class SubscriptionUsage {
     this.#timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS;
   }
 
+  #source(id: string): SourceState {
+    let state = this.#sources.get(id);
+    if (!state) {
+      state = {};
+      this.#sources.set(id, state);
+    }
+    return state;
+  }
+
   /** What the cache holds, one entry per machine and per source; it asks nothing. */
   machines(): SubscriptionMachine[] {
     return this.#route.machines().map((machineId) => {
+      const cards = this.#cards.get(machineId);
       const profiles = this.#route.profiles?.(machineId) ?? [];
       const profileReadings: SubscriptionReading[] = profiles.map((profile) => {
-        const stored = this.#kept.get(
+        const stored = this.#sources.get(
           key(machineId, profile.source, profile.id),
-        )?.reading;
+        )?.kept?.reading;
         const base = stored ?? idle(profile.source);
         return {
           ...base,
@@ -150,15 +162,13 @@ export class SubscriptionUsage {
       });
       return {
         machineId,
-        magpieDetected: this.#cards.get(machineId)?.detected ?? false,
-        ...(this.#unread.has(machineId) ? { magpieUnread: true as const } : {}),
+        magpieDetected: cards?.cached?.detected ?? false,
+        ...(cards?.unread ? { magpieUnread: true as const } : {}),
         useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
-        readings: SUBSCRIPTION_SOURCES.map(
-          (source) =>
-            this.#shownCards.get(key(machineId, source)) ??
-            this.#kept.get(key(machineId, source))?.reading ??
-            idle(source),
-        ),
+        readings: SUBSCRIPTION_SOURCES.map((source) => {
+          const state = this.#sources.get(key(machineId, source));
+          return state?.shown ?? state?.kept?.reading ?? idle(source);
+        }),
         ...(profileReadings.length > 0 ? { profileReadings } : {}),
       };
     });
@@ -199,9 +209,9 @@ export class SubscriptionUsage {
     const sources =
       args.source === undefined ? SUBSCRIPTION_SOURCES : [args.source];
     const tasks: Promise<unknown>[] = sources.map((source) => {
-      const card = this.#cards.get(machineId)?.readings[source];
+      const card = this.#cards.get(machineId)?.cached?.readings[source];
       if (card) {
-        this.#shownCards.set(key(machineId, source), card);
+        this.#source(key(machineId, source)).shown = card;
         return Promise.resolve(card);
       }
       return this.#ask(machineId, source, args.force === true);
@@ -224,33 +234,29 @@ export class SubscriptionUsage {
     const magpie = this.#route.magpie;
     if (!magpie) return;
     const at = this.#now();
-    const cached = this.#cards.get(id);
+    const state: MachineCards = this.#cards.get(id) ?? {};
+    const cached = state.cached;
     if (
       cached &&
       at - cached.at < (force ? SUBSCRIPTION_FLOOR_MS : SUBSCRIPTION_STANDS_MS)
     )
       return;
     const enabled = magpie.enabled(id);
-    const pending =
-      this.#loading.get(id) ??
-      within(magpie.read(id, enabled), MAGPIE_CARDS_MS).then(
-        (answer) => ({ answer }),
-        // The machine could not be asked (not connected, or it did not answer in time): that is
-        // not its saying the cards could not be read.
-        (): { answer: undefined } => ({ answer: undefined }),
-      );
-    this.#loading.set(id, pending);
-    const { answer } = await pending;
-    if (this.#loading.get(id) !== pending) return;
-    this.#loading.delete(id);
-    // Not read this time, either way: what was read before stands where it is, and nothing of
-    // this is kept, so the next refresh asks again.
+    this.#cards.set(id, state);
+    // An offline machine did not report unreadable cards.
+    state.loading ??= within(magpie.read(id, enabled), MAGPIE_CARDS_MS).catch(
+      () => undefined,
+    );
+    const pending = state.loading;
+    const answer = await pending;
+    if (state.loading !== pending) return;
+    delete state.loading;
     if (answer === undefined) return;
     if (answer !== null && "unread" in answer) {
-      this.#unread.add(id);
+      state.unread = true;
       return;
     }
-    this.#unread.delete(id);
+    delete state.unread;
     const cards = answer;
     const readings: Partial<Record<SubscriptionSource, SubscriptionReading>> =
       {};
@@ -259,7 +265,8 @@ export class SubscriptionUsage {
       if (
         !enabled ||
         !card ||
-        card.sampledAt <= (this.#accountChangedAt.get(key(id, source)) ?? 0)
+        card.sampledAt <=
+          (this.#sources.get(key(id, source))?.accountChangedAt ?? 0)
       )
         continue;
       const reading = subscriptionReadingOf(
@@ -281,7 +288,7 @@ export class SubscriptionUsage {
           viaMagpie: true,
         };
     }
-    this.#cards.set(id, { at, detected: cards !== null, readings });
+    state.cached = { at, detected: cards !== null, readings };
   }
 
   /** Publish the target and what it answers. Returns a teardown function. */
@@ -300,16 +307,12 @@ export class SubscriptionUsage {
             !magpie ||
             enabled === undefined ||
             !this.#route.machines().includes(id) ||
-            (enabled && !this.#cards.get(id)?.detected)
+            (enabled && !this.#cards.get(id)?.cached?.detected)
           )
             throw new Refusal("unavailable", "Magpie unavailable");
           if (enabled !== magpie.enabled(id)) {
             magpie.set(id, enabled);
-            this.#loading.delete(id);
-            this.#cards.delete(id);
-            for (const source of SUBSCRIPTION_SOURCES) {
-              this.#shownCards.delete(key(id, source));
-            }
+            this.#resetCards(id);
           }
           const result = await this.refresh({ machineId: id });
           wire.pushNow("subscription");
@@ -347,30 +350,39 @@ export class SubscriptionUsage {
     };
   }
 
+  #resetCards(machineId: string): void {
+    const cards = this.#cards.get(machineId);
+    if (cards) {
+      delete cards.loading;
+      delete cards.cached;
+    }
+    for (const source of SUBSCRIPTION_SOURCES) {
+      const state = this.#sources.get(key(machineId, source));
+      if (state) delete state.shown;
+    }
+  }
+
   invalidate(
     machineId: string,
     source: SubscriptionSource,
     profileId?: string,
-  ) {
-    const id = key(machineId, source, profileId);
-    if (profileId === undefined) {
-      this.#loading.delete(machineId);
-      this.#forgetCard(machineId, source);
-    }
-    this.#kept.delete(id);
-    this.#flights.delete(id);
+  ): void {
+    // Replace the state so an answer for a previous account cannot publish.
+    this.#sources.delete(key(machineId, source, profileId));
+    if (profileId !== undefined) return;
+    const cards = this.#cards.get(machineId);
+    if (cards) delete cards.loading;
+    this.#forgetCard(machineId, source);
   }
 
   // A saved file can reappear after a failed read. Never restore a card
   // sampled before a known account change or a native sign-out.
   #forgetCard(machineId: string, source: SubscriptionSource): void {
-    const id = key(machineId, source);
-    this.#accountChangedAt.set(id, this.#now());
-    const cards = this.#cards.get(machineId);
-    if (cards) {
-      delete cards.readings[source];
-    }
-    this.#shownCards.delete(id);
+    const state = this.#source(key(machineId, source));
+    state.accountChangedAt = this.#now();
+    delete state.shown;
+    const cached = this.#cards.get(machineId)?.cached;
+    if (cached) delete cached.readings[source];
   }
 
   async #ask(
@@ -380,10 +392,10 @@ export class SubscriptionUsage {
     profileId?: string,
   ): Promise<SubscriptionReading> {
     const id = key(machineId, source, profileId);
-    const flight = this.#flights.get(id);
+    const state = this.#source(id);
+    const { flight, kept, shown: card } = state;
     if (flight !== undefined) return await flight;
     const askedAt = this.#now();
-    const kept = this.#kept.get(id);
     if (
       kept !== undefined &&
       askedAt - kept.askedAt <
@@ -391,39 +403,37 @@ export class SubscriptionUsage {
     ) {
       return kept.reading;
     }
-    const card = profileId === undefined ? this.#shownCards.get(id) : undefined;
     const run = this.#take(machineId, source, kept?.reading, profileId);
-    this.#flights.set(id, run);
+    state.flight = run;
     try {
       const reading = await run;
-      if (this.#flights.get(id) === run) {
-        this.#kept.set(id, { reading, askedAt });
-        if (
-          profileId === undefined &&
-          (reading.reason === "not_signed_in" ||
-            reading.reason === "credentials_rejected" ||
-            reading.reason === "credentials_expired")
-        ) {
-          this.#forgetCard(machineId, source);
-        }
-        // An expired/missing card falls back to native. Keep its original
-        // sample on transient failure only, never in the native cache.
-        if (card && this.#shownCards.get(id) === card) {
-          if (reading.status === "error") {
-            this.#shownCards.set(id, {
-              ...card,
-              status: "error",
-              reason: reading.reason ?? "unknown",
-              readAt: reading.readAt ?? askedAt,
-            });
-          } else {
-            this.#shownCards.delete(id);
-          }
+      if (this.#sources.get(id) !== state) return reading;
+      state.kept = { reading, askedAt };
+      if (
+        profileId === undefined &&
+        (reading.reason === "not_signed_in" ||
+          reading.reason === "credentials_rejected" ||
+          reading.reason === "credentials_expired")
+      ) {
+        this.#forgetCard(machineId, source);
+      }
+      // An expired/missing card falls back to native. Keep its original
+      // sample on transient failure only, never in the native cache.
+      if (card && state.shown === card) {
+        if (reading.status === "error") {
+          state.shown = {
+            ...card,
+            status: "error",
+            reason: reading.reason ?? "unknown",
+            readAt: reading.readAt ?? askedAt,
+          };
+        } else {
+          delete state.shown;
         }
       }
       return reading;
     } finally {
-      if (this.#flights.get(id) === run) this.#flights.delete(id);
+      delete state.flight;
     }
   }
 

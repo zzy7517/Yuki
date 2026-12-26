@@ -11,14 +11,12 @@
  */
 import {
   messageArtifactCitationsOf,
-  taskMessageMeta,
   type ChatNameSource,
   type MessageKind,
   type MessageStatus,
   type MessageView,
   type MemberStatus,
   type MemberView,
-  type OccupancyView,
 } from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
@@ -265,16 +263,6 @@ export class Conversations {
       agentId,
     );
     return id === undefined ? undefined : this.get(id);
-  }
-
-  /** Background coordination uses the agent's shared project context.
-   * A switched chat is private and may now be speaking to someone else. */
-  sharedDirectOf(
-    projectId: string,
-    agentId: string,
-  ): ConversationRecord | undefined {
-    const chat = this.directOf(projectId, agentId);
-    return chat?.ownContext ? undefined : chat;
   }
 
   /** The project's historical main chat, when it has one: no new one is made. */
@@ -809,9 +797,7 @@ export class Conversations {
   }
 
   /**
-   * Where an agent's context got to in each of a project's chats that share it: the main chat
-   * and its topics (`scope.ts`'s `ownsContext`). A topic forked from a reply keeps a context of
-   * its own and is not among them; nor is an execution chat of a task.
+   * Participant marks for older project contexts. Exclude forks and switched direct chats.
    */
   participantsOfProject(
     projectId: string,
@@ -1618,71 +1604,6 @@ export class Timeline {
       .map(messageOfRow)
       .filter((row) => clearsContext(row, agentId))
       .at(-1);
-  }
-
-  /**
-   * Another chat of a project the agent has a turn under way in, or one accepted and waiting:
-   * the reply of its own in flight there that has been waiting longest. Undefined when the agent
-   * is free in every other chat of the project. An execution chat of a task is not looked at: a
-   * task's session is the task's, and does not hold the agent's context.
-   */
-  busyElsewhere(
-    projectId: string,
-    agentId: string,
-    exceptConversationId: string,
-  ): { conversationId: string; replyId: string } | undefined {
-    const row = this.#store.get<Row>(
-      `SELECT m.id, m.conversation_id FROM message m
-         JOIN conversation c ON c.id = m.conversation_id
-        WHERE c.project_id = ? AND m.agent_id = ? AND c.scope = 'project' AND c.own_context = 0 AND c.deleted_at IS NULL
-          AND m.conversation_id <> ? AND m.status IN ${IN_FLIGHT_SQL}
-        ORDER BY m.created_at, m.rowid LIMIT 1`,
-      projectId,
-      agentId,
-      exceptConversationId,
-    );
-    return row === undefined
-      ? undefined
-      : {
-          conversationId: row.conversation_id as string,
-          replyId: row.id as string,
-        };
-  }
-
-  /**
-   * Every agent with a reply in flight in a chat, one for each chat: `(agent, chat)` and how it
-   * stands. `projectOf` names the project a chat's work holds an agent in, or undefined for a
-   * chat that does not (a free chat's, or a task's).
-   */
-  occupancies(
-    projectOf: (conversationId: string) => string | undefined,
-  ): OccupancyView[] {
-    const out: OccupancyView[] = [];
-    for (const row of this.active()) {
-      if (row.agentId === null || taskMessageMeta(row.data).taskRunId !== null)
-        continue;
-      const projectId = projectOf(row.conversationId);
-      if (projectId === undefined) continue;
-      const status =
-        row.status === "working" || row.status === "waiting_for_input"
-          ? row.status
-          : "queued";
-      const known = out.find(
-        (one) => one.projectId === projectId && one.agentId === row.agentId,
-      );
-      // One at work outranks one waiting; one waiting on the person outranks one working.
-      if (known === undefined || rank(status) > rank(known.status)) {
-        const next: OccupancyView = {
-          projectId,
-          agentId: row.agentId,
-          conversationId: row.conversationId,
-          status,
-        };
-        if (known === undefined) out.push(next);
-        else out[out.indexOf(known)] = next;
-      }
-    }
-    return out;
   }
 
   /** How many agent-to-agent wakes descend from a user row: what one message may start is capped. */

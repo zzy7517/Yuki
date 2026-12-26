@@ -294,29 +294,24 @@ function Fixture() {
         <ConversationTimeline
           title="Group"
           accessible
-          rows={[
-            newCardRow,
-            noteCardRow,
-            legacyDispatchRow,
-            deletedNewRow,
-            deletedLegacyRow,
-            assignInGroupRow,
-            agentCardRow,
-          ]}
-          additions={new Map()}
-          recipients={new Map()}
+          messages={{
+            rows: [
+              newCardRow,
+              noteCardRow,
+              legacyDispatchRow,
+              deletedNewRow,
+              deletedLegacyRow,
+              assignInGroupRow,
+              agentCardRow,
+            ],
+          }}
           members={[]}
           target="conversations.fixture"
           loaded
           noCachedMessages={false}
           hasMessages
-          paging={false}
           phone={windowSize().width < 600}
           onAccessLost={noop}
-          onPageOlder={noop}
-          onInsert={noop}
-          onInsertClose={noop}
-          insertPanel={() => <View />}
           onTask={(id) => opened.update((list) => [...list, id])}
           onWidgetDraft={noop}
           onQuote={noop}

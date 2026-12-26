@@ -582,6 +582,33 @@ describe("the cache a machine's readings are kept in", () => {
     ).toBe(0.1);
   });
 
+  it("invalidating a profile drops its pending reading and keeps the machine card", async () => {
+    const args = { machineId: "this-machine", source: "codex" } as const;
+    const profile = { ...args, profileId: "work" };
+    const pending = Promise.withResolvers<AccountRead>();
+    const { route, asks } = routeOf({ codex: () => pending.promise });
+    route.profiles = () => [{ id: "work", source: "codex", label: "Work" }];
+    route.magpie = {
+      enabled: () => true,
+      set: () => {},
+      read: async () => ({
+        codex: { sampledAt: NOW - 1, windows: [window("Weekly", 0.3)] },
+      }),
+    };
+    const usage = new SubscriptionUsage(route, { now: () => NOW });
+    const machine = await usage.refresh(args);
+    const previous = usage.refresh(profile);
+    expect(asks).toHaveLength(1);
+    usage.invalidate(profile.machineId, profile.source, profile.profileId);
+    pending.resolve(available([window("Weekly", 0.9)]));
+    const after = await previous;
+    expect(after.profileReadings).toMatchObject([
+      { profileId: "work", status: "idle", pools: [] },
+    ]);
+    expect(readingOf(after, "codex")).toEqual(readingOf(machine, "codex"));
+    expect(readingOf(after, "codex").viaMagpie).toBe(true);
+  });
+
   it("keeps each machine's readings to that machine", async () => {
     const { route, asks } = routeOf(
       {

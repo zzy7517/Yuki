@@ -26,7 +26,9 @@
 
 已运行预览版 `0074-message-history-revisions` 的主机按[完整旧名和 SQL 摘要](../../apps/host/src/db.ts)识别此次迁移，保留已有修订号。主线的 `0074-interactive-artifacts` 独立执行。见[两种升级路径的测试](../../apps/host/test/db.test.ts)。
 
-[MemoryLogStore.syncFromHost](../../apps/host/src/plugins/memory-log/store.ts) 按行号追踪新增消息，另记还没完成的回复。编辑重跑会在原问题上改文字，删除旧回复后还可能复用行号。[主库迁移 0075](../../apps/host/src/migrations/0075-message-history-revisions.sql) 记录删除过的最大行号。新消息复用旧行号时递增接收会话的历史修订号，即使消息发往另一个会话也能补齐。修改已完成消息的正文会递增会话历史修订号和该消息的文字修订号。重跑不改正文时，旧问题只记一次。
+[MemoryLogStore.syncFromHost](../../apps/host/src/plugins/memory-log/store.ts) 把主库读取和日志写入交给 [HostLogSync](../../apps/host/src/plugins/memory-log/host-sync.ts)。它在同一连接上合并消息与工具事件、补录任务活动并刷新 [L1 会话索引](../../apps/host/src/plugins/memory-log/session-index.ts)，全部成功后才提交。查询侧分别提供 [全文检索](../../apps/host/src/plugins/memory-log/search.ts)、[只读 SQL](../../apps/host/src/plugins/memory-log/readonly-query.ts) 和 [L0 缓存](../../apps/host/src/plugins/memory-log/hot-cache.ts)。
+
+同步按行号追踪新增消息，另记还没完成的回复。编辑重跑会在原问题上改文字，删除旧回复后还可能复用行号。[主库迁移 0075](../../apps/host/src/migrations/0075-message-history-revisions.sql) 记录删除过的最大行号。新消息复用旧行号时递增接收会话的历史修订号，即使消息发往另一个会话也能补齐。修改已完成消息的正文会递增会话历史修订号和该消息的文字修订号。重跑不改正文时，旧问题只记一次。
 
 同一次删尾后，复用旧行号的消息共用修订号。同步游标回到缩短后的末尾，后续追加的消息从新位置读取。下一次同步仅对历史修订号变化的可见会话补扫旧行号范围内的消息，未完成的替换回复跟踪到结束。已同步的问答和来源指针保留，索引按消息 ID 与文字修订号追加新证据。旧日志的修订号为零。补扫结果、游标与修订号在同一事务提交，失败下次重试。暂停期间仍由主库记录修订号，恢复时只补录主库仍保留的正文。
 

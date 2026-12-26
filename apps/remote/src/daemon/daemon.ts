@@ -46,6 +46,7 @@ import { createRemoteBrowsers } from "./browsers";
 import { machineLibrary } from "./library";
 import { createRemoteSchedules } from "./schedules";
 import type { Bridge, Client, Entry } from "./daemon-state";
+import { worktreeHandlers } from "./worktree-rpc";
 import { machineHandlers } from "./machine-rpc";
 import { isRecord, parseRemoteProfileRef, text, type Handling } from "./rpc";
 import { membersOf, sessionHandlers } from "./session-rpc";
@@ -111,7 +112,6 @@ import {
   type ReplyOf,
   type ScheduleRunUpdated,
   type SessionAlreadyExistsData,
-  type WorktreeMethod,
 } from "@yuki/remote-protocol";
 import { loginShellEnvironment, type LoginShellCapture } from "../login-env";
 import {
@@ -1722,13 +1722,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     notified[method as NotificationName](client, params);
   };
 
-  /** A worktree method of the machine's, answered by the rules the host applies on its own machine too (`@yuki/reposcan`). */
-  const worktrees =
-    (method: WorktreeMethod): Handling =>
-    async (client, id, params) => {
-      respond(client, id, await services.worktree(method, params));
-    };
-
   const machineSampler = new MachinePresenceResourceSampler({
     diskPath: at.root,
   });
@@ -1959,19 +1952,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           branch: text(params, "branch"),
         }),
       ),
-    "worktree.create": worktrees("worktree.create"),
-    "worktree.remove": worktrees("worktree.remove"),
-    "worktree.layerGuide": worktrees("worktree.layerGuide"),
-    "worktree.layerfs": worktrees("worktree.layerfs"),
-    "worktree.captureSnapshot": worktrees("worktree.captureSnapshot"),
-    "worktree.verifySnapshot": worktrees("worktree.verifySnapshot"),
-    "worktree.layerLimit": worktrees("worktree.layerLimit"),
-    "worktree.unmountLayer": worktrees("worktree.unmountLayer"),
-    "worktree.checkpoint": worktrees("worktree.checkpoint"),
-    "worktree.list": worktrees("worktree.list"),
-    "worktree.inspect": worktrees("worktree.inspect"),
-    "worktree.leftovers": worktrees("worktree.leftovers"),
-    "worktree.removeDead": worktrees("worktree.removeDead"),
+    ...worktreeHandlers(transport, services.worktrees),
     "rust.status": async (client, id, params) =>
       respond(
         client,
