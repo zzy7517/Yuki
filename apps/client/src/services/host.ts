@@ -35,6 +35,7 @@ import {
   context,
   effect,
   lifecycle,
+  network,
   platform,
   signal,
   untracked,
@@ -42,6 +43,7 @@ import {
   type Signal,
 } from "nsh";
 import { connect } from "websocket";
+import { RELAY_LIMITS } from "@yuki/relay-contract";
 import { reflow } from "../components/motion";
 import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
 import { setLru } from "./bounded-lru";
@@ -312,6 +314,16 @@ const RECONNECT_GRACE_MS = 2_000;
  */
 const GIVEN_UP_RETRY_MS = 60_000;
 
+// Try often during a brief route change, then stay at one attempt every ten seconds.
+const RELAY_RETRY_MS = [500, 700, 1000, 1000, 2000, 3000, 6000];
+const RELAY_WAKE_MS = 5000;
+
+function nativeRelay(
+  address: HostAddress | null,
+): address is HostAddress & { relay: RelayHostProfile } {
+  return platform.os !== "web" && address?.relay !== undefined;
+}
+
 // upgrade.check and upgrade.start each include a Git fetch of up to 60 s.
 export const upgradeTimeout = { timeoutMs: 120_000 };
 
@@ -509,20 +521,69 @@ export function createHost(options: HostOptions = {}) {
   });
   cleanup(() => clearTimeout(grace));
 
-  // Back in the foreground (the system may have cut the connection meanwhile, and the retries
-  // have slowed to their longest pause, or given up): reconnect now, or check the one that looks
-  // open.
   let active = untracked(lifecycle) === "active";
+  let route = untracked(network);
+
+  function relayRetryDelay(retry: number): number {
+    const delay = RELAY_RETRY_MS[retry] ?? 10_000;
+    const relay = untracked(address)?.relay;
+    return relay?.pair && !relay.resumeBundle.pending
+      ? Math.max(delay, RELAY_LIMITS.inviteCooldownMs)
+      : delay;
+  }
+
+  function pauseRelayIfNeeded(): void {
+    const idle =
+      !active &&
+      untracked(failures) >= 5 &&
+      untracked(upgrades.status)?.state !== "running";
+    if ((!untracked(network).online || idle) && wire?.pauseRetries() === true) {
+      paused.set(true);
+    }
+  }
+
+  function wake(): void {
+    const at = untracked(address);
+    if (nativeRelay(at)) {
+      if (!untracked(network).online) {
+        return;
+      }
+      if (untracked(paused)) {
+        failures.set(0);
+        paused.set(false);
+      }
+      // Give a new pairing its full handshake window. For a paired phone the ping
+      // travels through the encrypted pipe, so it checks the computer as well as the relay.
+      wire?.wake(at.relay.pair ? undefined : RELAY_WAKE_MS);
+    } else if (untracked(paused) && at) {
+      start(at, { keepWorkspace: true });
+    } else {
+      wire?.wake();
+    }
+  }
+
   effect(() => {
     const now = lifecycle() === "active";
-    if (now && !active)
-      untracked(() => {
-        const at = address();
-        if (paused() && at) start(at, { keepWorkspace: true });
-        else wire?.wake();
-      });
-    if (!now && active) void cache?.flush();
+    const link = network();
+    const resumed = now && !active;
+    const routeChanged =
+      route.kind !== link.kind ||
+      (route.cellularData === "restricted" &&
+        link.cellularData === "notRestricted");
+    const leaving = !now && active;
+    route = link;
     active = now;
+    untracked(() => {
+      const mobile = nativeRelay(address());
+      if (mobile && (!now || !link.online)) {
+        pauseRelayIfNeeded();
+      } else if (resumed || (mobile && routeChanged)) {
+        wake();
+      }
+      if (leaving) {
+        void cache?.flush();
+      }
+    });
   });
 
   // The retries gave up: the app stays given up for a while (a phone saves its battery), but not
@@ -534,7 +595,9 @@ export function createHost(options: HostOptions = {}) {
     revive = undefined;
     if (!paused()) return;
     const at = untracked(address);
-    if (!at) return;
+    if (!at || nativeRelay(at)) {
+      return;
+    }
     revive = setTimeout(() => {
       revive = undefined;
       if (untracked(paused) && untracked(address) === at)
@@ -597,14 +660,24 @@ export function createHost(options: HostOptions = {}) {
     }
     const preview = createChatCache(next);
     cache = preview;
+    const mobile = nativeRelay(next);
     const connection = new Wire({
+      ...(mobile ? { retryDelayMs: relayRetryDelay } : {}),
       open: (events) => {
         const current = untracked(address) ?? next;
+        if (mobile && !untracked(network).online) {
+          events.close();
+          return { send(): void {}, close(): void {} };
+        }
         return open
           ? open(current, events)
           : openSocket(current, events, preview.hasList(), (updatedRelay) => {
               const latest = untracked(address);
-              if (latest?.relay?.relayHostId === updatedRelay.relayHostId) {
+              if (
+                wire === connection &&
+                latest?.relay?.deviceId === updatedRelay.deviceId &&
+                latest.relay.relayHostId === updatedRelay.relayHostId
+              ) {
                 address.set({ ...latest, relay: updatedRelay });
               }
             });
@@ -643,6 +716,7 @@ export function createHost(options: HostOptions = {}) {
           lastOnline.set(Date.now());
           hasConnected.set(true);
           everConnected.set(true);
+          paused.set(false);
           failures.set(0);
           const ops = untracked(state).ops;
           if (ops.includes("upgrade.check") || ops.includes("upgrade.status")) {
@@ -653,6 +727,9 @@ export function createHost(options: HostOptions = {}) {
           }
         },
         dropped: () => {
+          if (mobile) {
+            pauseRelayIfNeeded();
+          }
           openedSessions.delete(connection);
           dropKept(connection);
           taskOutput.reset();
@@ -663,6 +740,10 @@ export function createHost(options: HostOptions = {}) {
           if (count === 1 && untracked(hasConnected))
             lastOnline.set(Date.now());
           failures.set(count);
+          if (mobile) {
+            pauseRelayIfNeeded();
+            return;
+          }
           if (
             count >= 5 &&
             untracked(everConnected) &&
@@ -1025,11 +1106,22 @@ export function createHost(options: HostOptions = {}) {
     watchUpgrade: upgrades.start,
     refreshUpgrade: upgrades.refresh,
     retry: () => {
-      if (address()) start(address());
+      const at = untracked(address);
+      if (nativeRelay(at) && untracked(paused)) {
+        wake();
+      } else if (at) {
+        start(at);
+      }
     },
-    reconnect: () => wire?.retryNow(),
+    reconnect: (): void => {
+      if (nativeRelay(untracked(address))) {
+        wake();
+      } else {
+        wire?.retryNow();
+      }
+    },
     /** Reconnect now if the connection is down, else check the one that looks open. */
-    wake: () => wire?.wake(),
+    wake,
     can: (op: string) => opsSet().has(op),
     names,
     agents: () => list("agents"),

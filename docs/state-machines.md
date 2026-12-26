@@ -30,17 +30,17 @@
 type WireStatus = "connecting" | "open" | "reconnecting";
 ```
 
-代码里还有四个布尔与它并列，合起来才是这台机器的状态（`apps/client/src/services/host.ts:194-330`）：
+[createHost](../apps/client/src/services/host.ts) 还记录连续失败次数和三个标记。
 
-| 名字            | 含义                                         | 位置            |
-| --------------- | -------------------------------------------- | --------------- |
-| `status`        | 上面三个值；`paused` 时留在 `"reconnecting"` | wire.ts:66      |
-| `failures`      | 连续几次尝试没拿到 hello                     | host.ts:315-330 |
-| `everConnected` | 本次运行连上过至少一次                       | host.ts:203     |
-| `paused`        | 连续失败 ≥5 且曾经连上 ⇒ 放弃（`givenUp`）   | host.ts:319-328 |
-| `disconnected`  | 掉线超过 2 s 宽限后给用户看的提示            | host.ts:213-228 |
+| 名字            | 含义                                         | 位置                 |
+| --------------- | -------------------------------------------- | -------------------- |
+| `status`        | 上面三个值；`paused` 时留在 `"reconnecting"` | wire.ts:66           |
+| `failures`      | 连续几次尝试没拿到 hello                     | host.ts:315-330      |
+| `everConnected` | 本次运行连上过至少一次                       | host.ts:203          |
+| `paused`        | 已暂停自动重试，唤醒条件取决于连接方式       | host.ts `createHost` |
+| `disconnected`  | 掉线超过 2 s 宽限后给用户看的提示            | host.ts:213-228      |
 
-`tools/tla/Connection.tla` 把 `paused` 抽象成第五个状态 `givenUp`，因为一个放弃了的 wire 没有任何别的动作能做 —— 它是状态，不是状态上的一个开关。
+[Connection.tla](../tools/tla/Connection.tla) 和下表描述默认连接策略，把暂停抽象为第五个状态 `givenUp`。手机中转另有依赖网络和前后台状态的暂停条件，见下文。
 
 ### 事件与转移
 
@@ -55,9 +55,15 @@ type WireStatus = "connecting" | "open" | "reconnecting";
 | `reconnecting`              | 2 s 宽限到期            | —                         | 显示「已断开」                    | host.ts:220-228   |
 | 任意                        | `close()`               | —                         | `closed`，等待中的调用全部拒绝    | wire.ts:296-306   |
 
-### 门
+### 手机中转
 
-与 op 注册无关，与 feature 无关。受**平台**影响一处：`wiggle` 的唤醒只有浏览器页面才有（`wakeOnPageEvents`，wire.ts:186-205 绑 `visibilitychange`/`online`），桌面窗口靠 60 s revive。
+[createHost](../apps/client/src/services/host.ts) 对原生端的中转连接监听 nsh 的 `network` 和 `lifecycle`。前台恢复联网、网络类型改变、蜂窝数据限制解除或应用回到前台时，会调用 [Wire.wake](../packages/client-contracts/src/wire.ts)。等待重试时立即连接。已配对的连接若在握手，最多再等 5 秒。已经收到 `hello` 且主机支持心跳时，立即通过加密连接检查主机，5 秒内收到任何主机帧就保留连接。已有心跳的期限只能缩短。首次配对仍有完整的握手时间。
+
+- 前台短暂断开后，重试间隔从 500 毫秒逐步增加到 10 秒，连上后重置。使用邀请码时自动重试至少等到中转规定的冷却间隔。
+- 系统明确离线时暂停重试。后台连续失败 5 次也暂停，主机更新进行中除外。等前台联网后继续，期间不启动 60 秒定时器。
+- 暂停只取消排队的重试，保留当前工作区、聊天列表和订阅。恢复时重新订阅，断线时未收到答复的调用仍会失败，不自动重发。
+
+验证见[手机唤醒测试](../apps/client/test/mobile-wake.test.tsx)和 [Wire 测试](../packages/client-contracts/test/wire.test.ts)。下方 TLC 结论只覆盖默认策略。
 
 ### TLC 结论
 

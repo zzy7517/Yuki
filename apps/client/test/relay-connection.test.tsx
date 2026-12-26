@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 import {
   deriveRelayHostId,
   encodePairingOffer,
@@ -35,6 +36,29 @@ async function makeOffer(
     ...overrides,
   };
 }
+
+test("an expired saved relay profile asks for a fresh code instead of retrying a dead address", async () => {
+  const built = await createRelayProfileFromOffer(await makeOffer());
+  const initial = {
+    origin: built.origin,
+    relay: {
+      ...built.relay,
+      pair: undefined,
+      resumeBundle: { current: { token: "expired", expiresAt: 1 } },
+    },
+  };
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "zh-CN",
+    platform: "android",
+    storage: { initial: JSON.stringify(initial), preFailed: "1" },
+  });
+  await app.waitFor("text:配对已过期，请在电脑上生成新的二维码");
+  expect(app.shows("label:重试")).toBe(false);
+  expect(app.enabled("label:扫描电脑上的二维码")).toBe(true);
+  expect(app.shows("text:connected:none")).toBe(true);
+});
 
 test("Retry preserves the mobile pairing profile including its direct origin", async () => {
   const initial = await createRelayProfileFromOffer(

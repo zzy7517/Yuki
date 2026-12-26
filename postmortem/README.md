@@ -86,3 +86,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 032  | 2026-12-26 | [MCP 桥接测试清理目录时模拟 CLI 仍在退出](032-mcp-fixture-teardown.md)                                        | #393          |
 | 033  | 2026-12-26 | [远端错误缺少字段时，主机仍按会话丢失处理](033-malformed-runtime-errors.md)                                   | `e66f0444`    |
 | 034  | 2026-12-26 | [迟到的推送让 Leader 右栏重新显示过期报价](034-delayed-market-tick.md)                                        | #395          |
+| 035  | 2026-12-26 | [任务中断测试在运行时收到任务说明前就检查输入次数](035-task-brief-test-race.md)                               | #397          |
+| 036  | 2026-12-26 | [手机重连时，旧连接的关闭通知可能清掉待确认凭据](036-stale-relay-credential.md)                               | #397          |

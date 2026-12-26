@@ -1,8 +1,8 @@
 import type { WireSocketEvents } from "@yuki/client-contracts/wire";
-import { mount, signal, Text, View } from "nsh";
+import { mount, platform, signal, Text, View } from "nsh";
 import { Button } from "../../src/components";
 import { showsWorkspace } from "../../src/app/workspace-gate";
-import { createHost } from "../../src/services/host";
+import { createHost, type HostAddress } from "../../src/services/host";
 
 /**
  * What a phone shows after the app went to the background and came back, with the sockets driven
@@ -20,11 +20,30 @@ function Fixture() {
       return { send: () => {}, close: () => {} };
     },
   });
-  const address = { origin: "http://fixture.invalid" };
+  const address: HostAddress = { origin: "http://fixture.invalid" };
+  if (platform.os === "android") {
+    address.relay = {
+      mode: "relay-only",
+      url: "ws://fixture.invalid",
+      relayHostId: "desktop",
+      relayEpoch: 1,
+      hostName: "desktop",
+      hostX25519PubB64: "x",
+      hostEd25519PubB64: "ed",
+      directOrigins: [],
+      deviceId: "phone",
+      deviceEd25519PubB64: "pub",
+      deviceEd25519PrivatePkcs8B64: "priv",
+      resumeBundle: {
+        current: { token: "resume", expiresAt: Date.now() + 600_000 },
+      },
+    };
+  }
   const greet = () =>
     sockets.at(-1)?.message(
       JSON.stringify({
         type: "hello",
+        heartbeat: true,
         ops: [],
         mounted: [],
         state: {
@@ -49,6 +68,9 @@ function Fixture() {
       </View>
       <Text>{"Attempts " + attempts()}</Text>
       <Text>{"Paused " + (host.paused() ? "yes" : "no")}</Text>
+      <Text>
+        {host.hasTarget("conversations") ? "List retained" : "No list"}
+      </Text>
       <Text>
         {showsWorkspace({
           connected: host.hasConnected(),
