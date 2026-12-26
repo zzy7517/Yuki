@@ -52,7 +52,7 @@ export function baseText(
   usage: "ui" | "prose" = "ui",
 ): TextStyle {
   return {
-    color: theme.colors.ink,
+    color: usage === "prose" ? theme.colors.ink : theme.colors.foreground,
     fontFamily: theme.font,
     fontSmoothing: textSmoothing(usage),
     ...textStyle(theme.face(variant), "prose"),
@@ -196,39 +196,52 @@ export function editorLook(
   return { nodes, marks, own, classes };
 }
 
+/** nsh draws the grid's top and left edges, and each cell's right and bottom.
+ * A 6% inset line over the 8% grid brings all four outer edges to about 14%. */
+export function tableStyles(
+  c: typeof light,
+  fit: TextStyle = {},
+): TextViewStyles {
+  return {
+    tableGrid: {
+      borderTopColor: c.tableLine,
+      borderLeftColor: c.tableLine,
+      outlineWidth: tokens.border.hair,
+      outlineOffset: -tokens.border.hair,
+      outlineColor: c.tableOutline,
+    },
+    tableHead: { backgroundColor: c.tableHeader },
+    tableCell: {
+      ...fit,
+      color: c.ink,
+      fontWeight: tokens.weight.regular,
+      borderRightColor: c.tableLine,
+      borderBottomColor: c.tableLine,
+    },
+    tableHeaderCell: {
+      ...fit,
+      color: c.ink,
+      fontWeight: tokens.weight.regular,
+      borderRightColor: c.tableLine,
+      borderBottomColor: c.tableEdge,
+    },
+  };
+}
+
 /** The plugins' look where the text is shown: TextView's part styles. */
 export function viewLook(
   plugins: readonly { styles?: TextStyles }[],
   theme: TextTheme,
 ): TextViewStyles {
   const { codeBlock, ...parts } = partsOf(plugins, theme);
-  const styles: Record<string, unknown> = { ...parts };
-  // A table is part of the text, not the renderer's own drawing: its cells say the ink, its header
-  // reads as a muted strong label over a faint band, and the hairlines nsh draws take the palette's
-  // border. Only the colours: nsh sets the line widths, so no line appears or goes.
-  styles.tableGrid = {
-    borderTopColor: theme.colors.border,
-    borderLeftColor: theme.colors.border,
-  };
-  styles.tableHead = { backgroundColor: theme.colors.overlay };
-  styles.tableCell = {
-    color: theme.colors.ink,
-    borderRightColor: theme.colors.border,
-    borderBottomColor: theme.colors.border,
-  };
-  styles.tableHeaderCell = {
-    color: theme.colors.mutedInk,
-    fontWeight: theme.tokens.weight.strong,
-    borderRightColor: theme.colors.border,
-    borderBottomColor: theme.colors.border,
+  const styles: Record<string, unknown> = {
+    ...parts,
+    ...tableStyles(theme.colors),
   };
   // The marker of a list's item is quieter than the item's text: it says where the item starts.
   styles.listMarker = { color: theme.colors.muted };
-  // Search match highlight reuses the Tone UI `highlight` semantic role (DESIGN §3).
-  styles.highlight = {
-    backgroundColor: theme.colors.highlight,
-    color: theme.colors.ink,
-  };
+  // Each highlight supplies its own fill (search matches and GitHub links).
+  styles.highlight = { color: theme.colors.ink };
   if (codeBlock) {
     const { box, text } = splitText(codeBlock);
     styles.codeBlock = box;

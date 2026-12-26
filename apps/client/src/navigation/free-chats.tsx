@@ -330,7 +330,7 @@ export function FreeChatsControl(props: {
                   justifyContent: "center",
                 }}
               >
-                <StatusDot color={c().blue} running />
+                <StatusDot color={c().activityBlue} running />
               </View>
             </If>
           }

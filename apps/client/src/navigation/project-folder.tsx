@@ -40,7 +40,7 @@ export function RunningChats(props: { count?: number }) {
   const c = colors();
   return (
     <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-      <StatusDot color={c().blue} running />
+      <StatusDot color={c().activityBlue} running />
       <Label variant="caption" tone="blue">
         {props.count === undefined
           ? uiText("running")

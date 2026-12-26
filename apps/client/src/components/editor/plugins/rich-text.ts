@@ -46,6 +46,7 @@ const heading = (
   variant: "title" | "subtitle" | "body",
   above: number,
 ) => ({
+  color: theme.colors.strongInk,
   fontSize: theme.face(variant).size,
   lineHeight: theme.face(variant).prose,
   fontWeight: weight.strong,
@@ -55,7 +56,7 @@ const heading = (
 /**
  * The one look of formatted text, in the editor and where it is shown: headings on the type
  * scale (title, subtitle, body; semibold), quotes behind
- * a 2-wide rule in muted ink, code in the monospace face on the selected fill, code blocks square
+ * a 2-wide rule in muted ink, code in the monospace face on a faint tint, code blocks square
  * on the surface with a border, links blue and underlined, rules one border wide.
  */
 function proseStyles(theme: TextTheme) {
@@ -89,13 +90,14 @@ function proseStyles(theme: TextTheme) {
       borderColor: c.border,
       marginVertical: space[8],
     },
-    strong: { fontWeight: weight.strong },
+    strong: { fontWeight: weight.strong, color: c.strongInk },
     emphasis: { fontStyle: "italic" as const },
     strikethrough: { textDecorationLine: "line-through" as const },
     code: {
       fontFamily: theme.mono,
       fontSize: small.size,
-      backgroundColor: c.selected,
+      color: c.ink,
+      backgroundColor: c.inlineCode,
     },
     link: { color: c.blue, textDecorationLine: "underline" as const },
   };

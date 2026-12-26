@@ -37,7 +37,11 @@ import { AgentFace } from "../components/agent-face";
 import { canHover, MenuFrame, touchScreen } from "../components/menu";
 import { hoverFade, motion } from "../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
-import { LinearStatusIcon, StatusDot } from "../components/status-dot";
+import {
+  sidebarStatusColor,
+  LinearStatusIcon,
+  StatusDot,
+} from "../components/status-dot";
 import {
   avatar,
   border,
@@ -127,7 +131,10 @@ export function ProjectWorkSummary(props: {
             marginRight: problems() ? space[8] : 0,
           }}
         >
-          <StatusDot color={active() ? c().green : c().blue} running />
+          <StatusDot
+            color={active() ? c().activityGreen : c().activityBlue}
+            running
+          />
           <Label tone="muted" variant="small">
             {active() || props.runningChats}
           </Label>
@@ -392,7 +399,7 @@ export function TaskL2Children(props: {
                   {chat().name}
                 </Label>
                 <If when={busy()}>
-                  <StatusDot color={c().blue} running />
+                  <StatusDot color={c().activityBlue} running />
                 </If>
                 <If when={chat().unread > 0}>
                   <UnreadPill
@@ -453,7 +460,7 @@ export function TaskL2Children(props: {
               >
                 <LinearStatusIcon
                   kind={statusKind()}
-                  color={c()[statusTone()]}
+                  color={sidebarStatusColor(c(), statusTone())}
                   size={icon.sm}
                   testID={`project-task-subagent-status-${props.task.id}-${child().id}-${statusKind()}`}
                 />
@@ -675,6 +682,7 @@ function ProjectTask(props: {
                     }
                     else={
                       <TaskGlyph
+                        sidebar
                         status={props.task.status}
                         size={icon.sm}
                         tone={receded() ? "faint" : undefined}
@@ -684,7 +692,7 @@ function ProjectTask(props: {
                   >
                     <StatusDot
                       size={icon.sm}
-                      color={problem(props.task) ? c().red : c().blue}
+                      color={problem(props.task) ? c().red : c().activityBlue}
                       running={running(props.task)}
                       failed={problem(props.task)}
                       testID={`task-status-dot-${props.task.id}`}
@@ -694,7 +702,7 @@ function ProjectTask(props: {
               >
                 <TaskStreamingRing
                   size={icon.sm}
-                  color={c().blue}
+                  color={c().activityBlue}
                   testID={`task-streaming-${props.task.id}`}
                 />
               </If>
@@ -751,7 +759,7 @@ function ProjectTask(props: {
                 )}
               >
                 <If when={folded() && branch()?.active}>
-                  <StatusDot color={c().blue} running />
+                  <StatusDot color={c().activityBlue} running />
                   <Label variant="caption" tone="muted">
                     {branch()?.active}
                   </Label>

@@ -119,8 +119,8 @@ export function SettingsNavigation(props: {
                       focusVisibleStyle={focusRing(c(), "inset")}
                       hoverStyle={{
                         backgroundColor: selected()
-                          ? c().selected
-                          : c().selectedSoft,
+                          ? c().navCurrent
+                          : c().navHover,
                       }}
                       style={{
                         ...row,
@@ -132,7 +132,9 @@ export function SettingsNavigation(props: {
                         borderRadius: props.phone ? 0 : radius.md,
                         borderBottomWidth: props.phone ? 1 : 0,
                         borderColor: c().border,
-                        backgroundColor: selected() ? c().selected : undefined,
+                        backgroundColor: selected()
+                          ? c().navCurrent
+                          : undefined,
                         cursor: "pointer",
                       }}
                     >

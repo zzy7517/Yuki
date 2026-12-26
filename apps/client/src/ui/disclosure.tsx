@@ -42,6 +42,7 @@ export const Disclosure = definePrimitive({
       label: string;
       accessibilityLabel?: string;
       trailing?: JSX.Element;
+      hoverBackground?: () => string;
       controlRef?: (node: ViewRef) => void;
       style?: ViewStyle;
       children?: JSX.Element;
@@ -50,6 +51,7 @@ export const Disclosure = definePrimitive({
       const press = createPressable({
         label: () => props.accessibilityLabel ?? props.label,
         expanded: state.open,
+        hoverBackground: props.hoverBackground,
         focusRingKind: "inset",
         onPress: state.toggle,
       });

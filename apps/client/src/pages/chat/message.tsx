@@ -102,7 +102,7 @@ import { DeliveryLine } from "./composer-delivery";
 import { replyContent } from "./conversation-policy";
 import { activeReply } from "./member-status";
 import { messageTime } from "./message-time";
-import { runFlowPieces } from "./process-segments";
+import { processRowHeight, runFlowPieces } from "./process-segments";
 import {
   resolveTaskMessageRole,
   senderWithRole,
@@ -788,7 +788,7 @@ function ProcessFlow(props: {
         : `insert-${piece.message.id}`;
   const isTask = () => props.taskContext?.isTask === true;
   return (
-    <View style={{ gap: space[20], alignSelf: "stretch" }}>
+    <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
       <Each of={props.pieces} key={pieceKey}>
         {(piece, index) => {
           // Which kind a key has does not change. The steps/messages do: read them through the
@@ -807,13 +807,15 @@ function ProcessFlow(props: {
             return (
               <If when={current()} else={<View />}>
                 {(message) => (
-                  <SteeredInsert
-                    message={message}
-                    phone={props.phone}
-                    taskContext={props.taskContext}
-                    textOf={props.textOf}
-                    pluginsFor={props.pluginsFor}
-                  />
+                  <View style={{ marginVertical: space[12] }}>
+                    <SteeredInsert
+                      message={message}
+                      phone={props.phone}
+                      taskContext={props.taskContext}
+                      textOf={props.textOf}
+                      pluginsFor={props.pluginsFor}
+                    />
+                  </View>
                 )}
               </If>
             );
@@ -905,9 +907,10 @@ function TurnSegment(props: {
     >
       <Disclosure.Trigger
         label={uiText("turnSteps")}
+        hoverBackground={() => c().overlay}
         style={{
           alignSelf: "flex-start",
-          minHeight: control.sm,
+          minHeight: processRowHeight,
           paddingHorizontal: space[2],
         }}
       >

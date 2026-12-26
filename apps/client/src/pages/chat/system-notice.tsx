@@ -5,6 +5,7 @@ import { AgentFace } from "../../components/agent-face";
 import { colors, Label, row, Screen, Selectable } from "../../components";
 import { avatar, border, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { processRowHeight } from "./process-segments";
 import { useHost } from "../../services/host";
 import {
   AgentRequestCard,
@@ -123,7 +124,7 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
                 alignSelf: "stretch",
                 alignItems: "center",
                 gap: space[12],
-                paddingVertical: space[12],
+                minHeight: processRowHeight,
                 paddingHorizontal: props.phone ? 0 : space[16],
               }}
             >
@@ -156,6 +157,10 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
               alignSelf: "stretch",
               justifyContent: "center",
               gap: space[8],
+              minHeight:
+                notice().kind === "interruptedTurnContinuation"
+                  ? processRowHeight
+                  : undefined,
               paddingVertical: space[4],
               paddingHorizontal: props.phone ? 0 : space[16],
             }}

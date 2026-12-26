@@ -114,14 +114,15 @@ test("highlightTextViewDocument wraps matched spans in highlight inline nodes", 
       },
     ],
   };
-  const highlighted = highlightTextViewDocument(doc, "zen");
+  const color = "#453a12";
+  const highlighted = highlightTextViewDocument(doc, "zen", color);
   expect(highlighted.blocks[0]).toEqual({
     type: "paragraph",
     content: [
       { type: "text", text: "Check " },
-      { type: "highlight", content: [{ type: "text", text: "Zen" }] },
+      { type: "highlight", color, content: [{ type: "text", text: "Zen" }] },
       { type: "text", text: " mode and " },
-      { type: "highlight", content: [{ type: "text", text: "zen" }] },
+      { type: "highlight", color, content: [{ type: "text", text: "zen" }] },
       { type: "text", text: " layout" },
     ],
   });

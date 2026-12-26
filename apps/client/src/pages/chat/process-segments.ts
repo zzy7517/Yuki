@@ -1,5 +1,8 @@
 import type { MessageView, RunBlock } from "@yuki/client-contracts";
 
+// design-value: shared line box for process summaries, including the Stop action.
+export const processRowHeight = 34;
+
 /** One thinking process of a reply: the steps since it began, or since the last insert or progress note. */
 export interface ProcessSegment {
   /** Stable for the life of the segment: `"start"`, the steer that opened it, or the progress note after which it resumed. */

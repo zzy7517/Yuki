@@ -1,4 +1,6 @@
 export const chatMessages = {
+  githubPullRequest: ["Pull request", "拉取请求"],
+  githubIssue: ["Issue", "议题"],
   inspectRun: ["Inspect", "查看"],
   inspectTrace: ["Trace", "轨迹"],
   inspectContext: ["Context", "上下文"],

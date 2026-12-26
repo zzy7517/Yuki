@@ -1,6 +1,6 @@
 import type { TextStyle, ViewStyle } from "nsh";
 import type { PaletteId } from "./palettes";
-import { setPalette } from "./palettes";
+import { readingColors, setPalette } from "./palettes";
 import type { DensityName } from "./tokens";
 import { colorScheme, context, platform } from "nsh";
 import inter from "../../assets/Inter-Variable.woff2";
@@ -23,7 +23,7 @@ export const media = {
 } as const;
 
 /** The built-in light mode retains the warm surfaces of the former Sand preset. */
-export const light = {
+const warm = {
   canvas: "#fdfdfc",
   input: "#ffffff",
   surface: "#f6f5f2",
@@ -70,8 +70,15 @@ export const light = {
   heatRank: "#d7e7f7",
 };
 
+export const light = {
+  ...warm,
+  foreground: warm.ink,
+  strongInk: warm.ink,
+  ...readingColors(warm.ink, warm.blue, warm.green),
+};
+
 /** Keep prose brighter than secondary labels without putting white text on a black canvas. */
-const dark: typeof light = {
+const cool: typeof warm = {
   canvas: "#131416",
   input: "#1e2023",
   surface: "#191a1d",
@@ -116,6 +123,13 @@ const dark: typeof light = {
   heat3: "#286ab2",
   heat4: "#338ced",
   heatRank: "#142941",
+};
+
+const dark: typeof light = {
+  ...cool,
+  foreground: "#d7d8da",
+  strongInk: "#eff0f2",
+  ...readingColors(cool.ink, cool.blue, cool.green),
 };
 
 export const Palette = context<() => typeof light>(() => light);

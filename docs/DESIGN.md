@@ -107,6 +107,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | `selected`                                                          | 选中的行、chip、菜单项的底                                                                                                                        | `#ebe9e3`                                               | `#292d33`                                               |
 | `selectedSoft`                                                      | 列表里悬停或按下的一行                                                                                                                            | `#ebe9e380`                                             | `#292d3380`                                             |
 | `ink`                                                               | 正文；也是正在输入的框、选中的 chip 的线                                                                                                          | `#1c1b18`                                               | `#e4e5e7`                                               |
+| `foreground`                                                        | 普通控件、菜单和输入框                                                                                                                            | `#1c1b18`                                               | `#d7d8da`                                               |
+| `strongInk`                                                         | 标题和正文里的粗体                                                                                                                                | `#1c1b18`                                               | `#eff0f2`                                               |
 | `mutedInk`                                                          | 要读的第二种文字（徽标里、图标）                                                                                                                  | `#3d3b36`                                               | `#bcbec2`                                               |
 | `muted`                                                             | 说明、时间、计数、占位符                                                                                                                          | `#605d56`                                               | `#a3a6ad`                                               |
 | `faint`                                                             | 更轻的东西：空闲的点、放下的箭头                                                                                                                  | `#7a7770`                                               | `#92959c`                                               |
@@ -141,6 +143,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 启动时 [`storedPalette`](../apps/client/src/app/appearance-preferences.ts) 保留 `local:` 开头的主题 ID，其余值都使用内置主题。旧的 `sand`、`win98`、`xp` 也走这条规则。读取时不改写原值，不改变明暗模式、字体或聊天偏好。用户下次选择主题时才保存新 ID。启动和重载用例见 [appearance.test.tsx](../apps/client/test/appearance.test.tsx)。
 
+深色模式下，普通控件、正文和标题相对画布的对比度依次约为 12.9∶1、14.6∶1 和 16.2∶1。选中行和激活页签用正文色，未选中侧栏标题用 `mutedInk`。设置导航的悬停和当前行分别用 6% 和 10% 的文字色作底。内置主题把侧栏里表示运行和完成的图标饱和度降至原来的约 55%，保留失败、待确认、未读徽标和头像的颜色。导入主题沿用其文字色和状态色。
+
 内置主题的正文对页面对比度约为浅色 16.9:1、深色 14.6:1。为避免长文过亮，分别保持在 17:1、15:1 以下。两种模式都要通过最低对比度检查（[palettes.test.tsx](../apps/client/test/palettes.test.tsx)）：正文对页和外壳 7:1，说明对页、外壳、选中行 4.5:1，faint 对页 3:1，四个状态色对页 4.5:1，主按钮的字对底 4.5:1（悬停和按下时也一样），品牌色对选中行 3:1，控件边框 `strong` 对页和外壳 3:1。
 
 **自己的主题**（`components/local-themes.ts`，id 是 `local:<id>`）：一份主题文件（`{ name, light, dark }`，每套是 `ThemeColors` 的 19 个角色的 `#rrggbb`，不是的就拒绝并说原因）经系统的文件选择器导入，存在本机（`Storage`，不进主机），和内置主题一样推出整张表；亮暗至少有一套，只有一套时卡片上写明「仅浅色 / 仅深色」。内置的和自己的都能导出（复制文件内容，或分享），自己的能删除（toast 里 5 秒内可撤销；正被选用的删掉以后回到默认主题）。主题只是数据，没有代码，以后别的设备和智能体做出来的主题都走这一条（§17）。
@@ -172,7 +176,10 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 - `line` 是界面文字的行高，`prose` 是成段文字（Markdown：消息、描述）的行高。**中文正文 1.7**（`prose` ÷ 字号）是 Yuki 留着 eta 的一条：拉丁字 1.4 够，汉字不够。成段文字用 `textStyle(face, "prose")`。
 - [命令之间的执行说明](../apps/client/src/pages/chat/message.tsx)和最终回复统一使用 `body` 的正文行高。桌面、平板为 14 / 24，手机为 15 / 26。常规文字字重 400。明暗模式下正文都用系统默认字体平滑（`auto`）。深色下控件、命令摘要和紧凑文字保留 `antialiased`。
-- [富文本阅读视图](../apps/client/src/components/editor/text-system.tsx)的 `body` 正文在相邻顶层内容块之间留 12px，列表项之间留 2px。单次换行沿用原行高，首尾无额外留白。流式回复和完成后保持相同间距。紧凑文字和输入框保留原间距。
+- [富文本阅读视图](../apps/client/src/components/editor/text-system.tsx)的 `body` 正文在相邻顶层内容块之间留 12px，列表项之间留 8px。单次换行沿用原行高，首尾无额外留白。流式回复和完成后保持相同间距。紧凑文字和输入框保留原间距。
+- 过程里的命令摘要、上下文分隔线和中断后继续执行的提示共用 34px 行高，长提示可换行。命令和说明之间留 8px，插话与前后步骤保持分隔。失败项数用红色。运行中的状态文字在 80% 至 100% 不透明度之间变化。
+- 行内代码沿用等宽字体，文字与正文同色，底色取正文色的 7%。[表格](../apps/client/src/components/editor/look.ts)单元格常规字重，表头加一层淡底，列与行之间的线取正文色的 8%，外框和表头分隔线约 14%。宽表格在栏内横向滚动。
+- [GitHub 引用](../apps/client/src/components/editor/plugins/github-references.tsx)仅在已解析的链接明确指向对应 PR 或 Issue，且文字只是网址或匹配的编号时显示图标、仓库和编号。自定义文案、编号不符、普通文本中的单独编号和代码保持原样。流式输出结束后再处理，保留原链接地址和锚点。
 - **字重**（`tokens.ts` 的 `weight`）：`regular` 400 给正文；`medium` 500 给行和列表里被叫到名字的东西（一行里的一项、一个群组的名字、标签旁边的值）；`strong` 600 给领头的（标题、节头、Markdown 标题）和被选中的东西的标签。和 paseo 不一样：它页面标题更轻（400 / 300），这里标题 600，记在 §17。
 - **字距**（`tracking`）：`code` 0.08em 只给配对码等需要逐字核对的机器文本，`Caption` 保持原文大小写和字距，`tight` −0.02em 给 `display`。别处不调字距。
 - 密度（`tokens.ts` 的 `densities`，`theme.ts` 的 `Density`）：主区域（对话、任务页、设置）是 `regular`，默认 `body`、`control.sm` 的按钮；侧栏、右栏、看板卡、菜单和弹层里是 `compact`（根上写 `<Compact>`），默认 `small`、`icon.sm` 的图标、`avatar.sm` 的头像。对话框从 compact 里打开时回到 regular（`<Regular>`）。
@@ -577,6 +584,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - 搜不到东西的空状态只有一个按钮（§13）：项目页同时有搜索词、筛选和范围时，先给「清除搜索」，清了以后才给下一个（筛选、范围的控件一直在工具栏里）。
 
 ## 17. 决定记录
+
+**2026-12-26 · 对话文字与控件分层。** 深色界面降低普通控件的亮度，保留正文亮度和系统字体平滑。统一命令摘要的行高，放宽列表间距，减轻行内代码和表格的底色。见[亮度检查](../apps/client/test/palettes.test.tsx)、[排版测试](../apps/client/test/text-view.test.tsx)和[链接测试](../apps/client/test/workspace-links.test.tsx)。
 
 **2026-12-26 · 聊天默认采用舒适宽度。** 普通聊天、任务聊天、临时会话和子智能体记录共用同一套[阅读栏设置](../apps/client/src/pages/tasks/reading-column.ts)。旧版只给普通聊天传了宽度。见[三栏留白与切换](../apps/client/test/chat-card-widths.test.tsx)和[打开任务后切换宽度](../apps/client/test/task-dispatch-overview.test.tsx)。
 

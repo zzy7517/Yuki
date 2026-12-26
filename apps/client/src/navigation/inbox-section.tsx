@@ -238,6 +238,7 @@ export function InboxSection(props: {
                             when={item().kind !== "schedule" && item().status}
                           >
                             <TaskGlyph
+                              sidebar
                               status={item().status as BoardTaskStatus}
                               size={icon.sm}
                             />

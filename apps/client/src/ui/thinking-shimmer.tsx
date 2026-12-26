@@ -25,7 +25,7 @@ export function ThinkingShimmer(props: {
     }
     void pulse.play(
       {
-        keyframes: { opacity: [1, 0.45, 1] },
+        keyframes: { opacity: [1, 0.8, 1] },
         duration: shimmerDuration,
       },
       { iterations: "infinite" },
