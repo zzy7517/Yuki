@@ -390,10 +390,12 @@ test("switching chats during a history edit keeps the ordinary draft's pending u
     1440,
     "default",
     true,
+    false,
+    { holdUploadUntilRewind: "true" },
   );
   await app.waitFor(header);
   await app.type("id:editor", "Next question");
-  await app.paste("id:editor", { files: ["test/composer.test.tsx"] });
+  await app.paste("id:editor", { files: ["test/composer-fixture.tsx"] });
   await app.waitUntil(() => !!app.storage().uploadWaiting);
   await app.hover("text:Initial words");
   await app.press("id:message-actions >> label:Edit");
@@ -411,7 +413,7 @@ test("switching chats during a history edit keeps the ordinary draft's pending u
   expect(app.texts().join(" ")).not.toContain("Task only");
   // The fixture completes the original upload at the same time the host accepts the edit.
   await app.press("label:Send");
-  await app.waitFor("label:File composer.test.tsx");
+  await app.waitFor("label:File composer-fixture.tsx");
   expect(app.texts().join(" ")).toContain("Next question");
   expect(app.storage().sent).toBe(undefined);
   await app.press("label:Send");

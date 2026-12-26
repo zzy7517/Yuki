@@ -356,7 +356,7 @@ void Promise.all([
         }
         if (_target === "conversations" && action === "attach") {
           const { uploadId, name } = args as { uploadId: string; name: string };
-          if (name === "composer.test.tsx") {
+          if (await Storage.getItem("holdUploadUntilRewind")) {
             const pending = new Promise<void>((resolve) => {
               finishUpload = resolve;
             });

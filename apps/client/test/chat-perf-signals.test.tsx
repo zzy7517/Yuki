@@ -127,6 +127,9 @@ test("editing composer draft doc triggers 0 recomputations in conversation-state
   });
 
   try {
+    // The composer accepts keystrokes only after the saved draft has loaded.
+    await conv.outbox.loaded;
+    expect(conv.outbox.ready()).toBe(true);
     const initialMessages = conv.messages();
     const initialIndexed = conv.indexed();
 
