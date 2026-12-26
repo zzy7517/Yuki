@@ -2,6 +2,7 @@ import { taskNumberFromBranch } from "@yuki/reposcan";
 import { prepareGitRemoteBase, projectDefaultBranch } from "../git-remotes";
 import type { Machine } from "../machine-work";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
+import { conflictingBranches } from "./branch-name";
 import type { Worktree } from "./workspace";
 
 interface WorktreeRequest {
@@ -39,7 +40,9 @@ function remoteBaseFor(
     const upstream = upstreamMachine(String(taskNumber));
     if (upstream != null && upstream !== directory.machineId)
       return { kind: "upstream", branch: base };
-    if (baseTaskNumber !== undefined) return undefined;
+    if (baseTaskNumber !== undefined) {
+      return undefined;
+    }
   }
 
   const prefix = `${remoteName}/`;
@@ -79,16 +82,14 @@ export async function prepareRunWorktree(
   if (
     request.baseTaskNumber !== undefined &&
     request.base === null &&
-    !previous?.path &&
-    !previous?.branch
-  )
+    (previous === undefined ||
+      (previous.path === null && previous.branch === null))
+  ) {
     return {
       kind: "fetch_failed",
-      message:
-        "Upstream task #" +
-        request.baseTaskNumber +
-        " has no recorded branch for this repository. Check the base and retry.",
+      message: `Upstream task #${request.baseTaskNumber} has no recorded branch for this repository. Check the base and retry.`,
     };
+  }
   const checkout =
     project.mode === "git"
       ? project.checkouts.find((item) => item.directoryId === directory.id)
@@ -118,15 +119,20 @@ export async function prepareRunWorktree(
   }
 
   try {
+    const name = previous?.branch ?? request.branchName;
+    const reservedBranches =
+      name === undefined
+        ? []
+        : conflictingBranches(name, request.reservedBranches ?? []);
     const worktree = await machine.worktree({
       projectPath: directory.path,
       projectId: directory.id,
       number: request.number,
-      ...(request.branchName ? { branchName: request.branchName } : {}),
-      ...(request.reservedBranches?.length
-        ? { reservedBranches: request.reservedBranches }
+      ...(request.branchName !== undefined
+        ? { branchName: request.branchName }
         : {}),
-      ...(!remote && request.baseTaskNumber
+      ...(reservedBranches.length > 0 ? { reservedBranches } : {}),
+      ...(!remote && request.baseTaskNumber !== undefined
         ? { baseTaskNumber: request.baseTaskNumber }
         : {}),
       base,

@@ -389,10 +389,10 @@ const recordOf = (
   ...(row.layerfs_machine_id ? { layerMachineId: row.layerfs_machine_id } : {}),
   workspaceMode: row.workspace_mode as TaskWorkspaceMode,
   baseBranch: row.upstream_branch ?? row.base_branch,
-  ...(row.base_task_number == null
+  ...(row.base_task_number === null
     ? {}
     : { baseTaskNumber: row.base_task_number }),
-  ...(row.branch_slug ? { branchSlug: row.branch_slug } : {}),
+  ...(row.branch_slug !== null ? { branchSlug: row.branch_slug } : {}),
   parentId: row.parent_id,
   ...(row.runs_with_children === 1 ? { runsWithChildren: true } : {}),
   assigneeAgentId: row.assignee_agent,
@@ -717,7 +717,9 @@ export class TaskStore {
        WHERE task_id <> ? AND (branch IS NOT NULL OR allocated_branch IS NOT NULL) AND directory_id IN (
          SELECT ? UNION
          SELECT sibling.directory_id FROM project_repo_checkout mine
-         JOIN project_repo_checkout sibling ON sibling.repo_id = mine.repo_id
+         JOIN project_repo source ON source.id = mine.repo_id
+         JOIN project_repo other ON other.canonical_key = source.canonical_key
+         JOIN project_repo_checkout sibling ON sibling.repo_id = other.id
          WHERE mine.directory_id = ?
        )`,
         taskId,
@@ -1011,13 +1013,14 @@ export class TaskStore {
         previous.path,
         previous.branch,
       );
-      if (position === 0)
+      if (position === 0) {
         this.#store.run(
           "UPDATE task SET worktree_path = NULL, worktree_branch = ?, updated_at = ? WHERE id = ?",
           branch,
           Date.now(),
           id,
         );
+      }
       return position !== undefined;
     });
   }

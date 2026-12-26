@@ -1,4 +1,5 @@
 import { isTaskBranchPrefix, isTaskBranchSlug } from "@yuki/client-contracts";
+import { TurnQueue } from "../conversations/turn-queue";
 import type { Settings } from "../settings";
 
 export const BRANCH_PREFIX_SETTING = "tasks.branchPrefix";
@@ -13,29 +14,39 @@ export function branchPrefix(settings: Pick<Settings, "get">): string {
   return isTaskBranchPrefix(stored) ? stored : "yuki";
 }
 
+// Git rejects parent/child refs. A generated suffix may also be part of a suggestion.
+function stem(name: string): string {
+  return name.replaceAll(/(?:-\d+)+(?=\/|$)/gu, "");
+}
+
+/** Keep other projects' unrelated names off the wire. */
+export function conflictingBranches(
+  name: string,
+  reserved: readonly string[],
+): string[] {
+  const wanted = stem(name);
+  return reserved.filter((ref) => {
+    const other = stem(ref);
+    return (
+      other === wanted ||
+      other.startsWith(`${wanted}/`) ||
+      wanted.startsWith(`${other}/`)
+    );
+  });
+}
+
 /** Keep conflicting names serialized through the database write, even for separate clones. */
 export class BranchAllocations {
-  readonly #pending = new Map<string, Promise<void>>();
+  readonly #queue = new TurnQueue();
 
   async run<T>(
     repository: string,
     name: string,
     allocate: () => Promise<T>,
   ): Promise<T> {
-    // A suggestion ending in -2 can also be the next candidate for another task.
-    const stem = name.replace(/(?:-\d+)+(?=\/|$)/g, "");
-    const key = repository + ":" + stem;
-    const previous = this.#pending.get(key);
-    const next = (previous ?? Promise.resolve()).then(allocate);
-    const settled = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.#pending.set(key, settled);
-    try {
-      return await next;
-    } finally {
-      if (this.#pending.get(key) === settled) this.#pending.delete(key);
-    }
+    // A generated name always has at least two components.
+    const key = stem(name.split("/", 2).join("/"));
+    const result = await this.#queue.run(repository, key, allocate);
+    return result;
   }
 }

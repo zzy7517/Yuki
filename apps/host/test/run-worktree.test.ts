@@ -74,24 +74,26 @@ it("serializes competing allocations across checkouts and releases on failure", 
   const other = allocations.run("repo", "team/fix-cache-2", async () =>
     order.push("second"),
   );
+  const child = allocations.run("repo", "team-2/fix-cache/detail", async () =>
+    order.push("child"),
+  );
   await allocations.run("elsewhere", "team/fix-cache", async () =>
     order.push("unrelated"),
   );
   expect(order).toEqual(["first", "unrelated"]);
   gate.resolve();
   await expect(first).rejects.toThrow("Git failed");
-  await other;
-  expect(order).toEqual(["first", "unrelated", "second"]);
+  await Promise.all([other, child]);
+  expect(order).toEqual(["first", "unrelated", "second", "child"]);
 });
 
 describe("per-directory worktree base", () => {
   it("does not silently start on the default branch for an unresolved task reference", async () => {
     const target = machine();
     const input = { ...request, base: null, baseTaskNumber: 42 };
-    expect(await prepareRunWorktree(target, input)).toMatchObject({
-      kind: "fetch_failed",
-      message: expect.stringContaining("#42"),
-    });
+    const result = await prepareRunWorktree(target, input);
+    assert(result.kind === "fetch_failed");
+    expect(result.message).toContain("#42");
     expect(target.worktree).not.toHaveBeenCalled();
   });
 
@@ -102,7 +104,14 @@ describe("per-directory worktree base", () => {
       base: "yuki/add-login",
       baseTaskNumber: 42,
       branchName: "team/fix-timeout",
-      reservedBranches: ["team/fix-timeout"],
+      reservedBranches: [
+        "team/fix-timeout",
+        "team/fix-timeout-2",
+        "team",
+        "team-2/fix-timeout",
+        "team/unrelated",
+        "private/other-project",
+      ],
     };
     const result = await prepareRunWorktree(target, input);
     expect(result).toMatchObject({
@@ -112,7 +121,12 @@ describe("per-directory worktree base", () => {
     expect(target.worktree).toHaveBeenCalledWith(
       expect.objectContaining({
         branchName: "team/fix-timeout",
-        reservedBranches: ["team/fix-timeout"],
+        reservedBranches: [
+          "team/fix-timeout",
+          "team/fix-timeout-2",
+          "team",
+          "team-2/fix-timeout",
+        ],
         base: "team/yuki/add-login",
       }),
     );

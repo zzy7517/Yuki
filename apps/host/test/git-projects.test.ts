@@ -129,7 +129,7 @@ describe("Git remote sanitization and canonical identity", () => {
 });
 
 describe("Git projects host operations", () => {
-  it("reserves an unpushed task branch across checkouts of the same Git project repository", async () => {
+  it("reserves an unpushed task branch across projects and checkouts of the same repository", async () => {
     const lab = await yard({});
     const { world } = lab;
     try {
@@ -137,21 +137,28 @@ describe("Git projects host operations", () => {
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       const repos = ["first", "second"].map((name) => ({
-        remoteUrl: "https://127.0.0.1:1/org/" + name + ".git",
+        remoteUrl: `https://127.0.0.1:1/org/${name}.git`,
       }));
       const { project } = await world.call<ProjectResults["createGit"]>(
         "projects",
         "createGit",
         { repos },
       );
-      const bind = async (index: number, path: string, machineId?: string) => {
-        makeRepoWithRemote(path, repos[index]!.remoteUrl);
+      const bind = async (
+        index: number,
+        path: string,
+        machineId?: string,
+        owner = project,
+      ): Promise<string> => {
+        const repo = owner.repos?.[index];
+        assert.isDefined(repo);
+        makeRepoWithRemote(path, repo.remoteUrl);
         const { checkout } = await world.call<ProjectResults["bindCheckout"]>(
           "projects",
           "bindCheckout",
           {
-            projectId: project.id,
-            repoId: project.repos![index]!.id,
+            projectId: owner.id,
+            repoId: repo.id,
             path,
             machineId,
           },
@@ -192,6 +199,23 @@ describe("Git projects host operations", () => {
         "yuki/fix-login-2",
       ]);
       expect(store.reservedBranches(local, task.id)).toEqual([]);
+      const { project: another } = await world.call<
+        ProjectResults["createGit"]
+      >("projects", "createGit", {
+        repos: [{ remoteUrl: "ssh://git@127.0.0.1:1/org/second.git" }],
+      });
+      expect(another.repos?.[0]?.canonicalKey).toBe(
+        project.repos?.[1]?.canonicalKey,
+      );
+      const separate = await bind(
+        0,
+        tempDir("yuki-second-project-"),
+        undefined,
+        another,
+      );
+      expect(store.reservedBranches(separate, child.id)).toEqual([
+        "yuki/fix-login-2",
+      ]);
     } finally {
       await lab.close();
     }
