@@ -67,8 +67,6 @@ const messages = {
   system: ["System", "跟随系统"],
   light: ["Light", "浅色"],
   dark: ["Dark", "深色"],
-  paletteMono: ["Mono", "黑白"],
-  paletteSand: ["Tone Sand", "暖沙"],
   theme: ["Theme", "主题"],
   themeImport: ["Import theme", "导入主题"],
   themeExport: ["Export theme", "导出主题"],
@@ -106,7 +104,7 @@ const messages = {
     "A font installed on this computer.",
     "本机已安装的字体。",
   ],
-  shippedFont: ["Inter Variable", "Inter Variable"],
+  shippedFont: ["Automatic", "自动"],
   monoFont: ["Monospace font", "等宽字体"],
   monoFontHint: [
     "For code, paths and branch names.",

@@ -2,7 +2,7 @@ import type { TextStyle, ViewStyle } from "nsh";
 import type { PaletteId } from "./palettes";
 import { setPalette } from "./palettes";
 import type { DensityName } from "./tokens";
-import { colorScheme, context } from "nsh";
+import { colorScheme, context, platform } from "nsh";
 import inter from "../../assets/Inter-Variable.woff2";
 import instrumentSans from "../../assets/InstrumentSans-Variable.woff2";
 import ibmPlexMono from "../../assets/IBMPlexMono-Regular.woff2";
@@ -22,105 +22,8 @@ export const media = {
   creditShade: "linear-gradient(0deg, #00000099 0%, #00000000 30%)",
 } as const;
 
-/** Default: Tone UI v1.3 Pure Architectural Neutral surfaces and ink (90/9/1) with WCAG 1.4.11 >= 3:1 control borders. */
+/** The built-in light mode retains the warm surfaces of the former Sand preset. */
 export const light = {
-  canvas: "#ffffff",
-  input: "#ffffff",
-  surface: "#fafafa",
-  chrome: "#fafafa",
-  selected: "#f4f4f5",
-  ink: "#09090b",
-  muted: "#505056",
-  mutedInk: "#323236",
-  faint: "#64646b",
-  border: "#e8e8eb",
-  strong: "#8c8c91",
-  button: "#09090b",
-  buttonInk: "#ffffff",
-  brand: "#09090b",
-  blue: "#2563a8",
-  blueFill: "#edf4fb",
-  green: "#1a7e64",
-  greenFill: "#eaf5f2",
-  purple: "#6a4ce2",
-  warning: "#9a6300",
-  warningInk: "#8a5700",
-  warningFill: "#f7f1e3",
-  warningLine: "#9a630066",
-  red: "#ce2d32",
-  redFill: "#fbecef",
-  ring: "#71717a",
-  selectedSoft: "#f4f4f580",
-  overlay: "#09090b08",
-  scrim: "#09090b1e",
-  sheetScrim: "#09090b29",
-  highlight: "#f5e6a8",
-  // Validated 4-series categorical chart colors (all >= 3:1 vs canvas & surface, CVD Delta E >= 11.5).
-  chartInput: "#257de0",
-  chartOutput: "#d95d1e",
-  chartCacheWrite: "#00917a",
-  chartCacheRead: "#6a4ce2",
-  // Usage heatmap & matrix intensity ramp derived from chartInput over canvas, plus subtle rank fill.
-  heatEmpty: "#f0f0f1",
-  heatFuture: "#f8f8f9",
-  heat1: "#cfe2f8",
-  heat2: "#9dc4f1",
-  heat3: "#62a1e9",
-  heat4: "#257de0",
-  heatRank: "#d8e8f9",
-};
-
-/** Tone UI v1.3 Pure Architectural Neutral dark center over translucent smoked-glass chrome. */
-const dark: typeof light = {
-  canvas: "#0a0a0b",
-  input: "#121213",
-  surface: "#171719",
-  chrome: "#121213a8",
-  selected: "#222225",
-  ink: "#fafafa",
-  muted: "#b4b4ba",
-  mutedInk: "#d4d4d8",
-  faint: "#94949b",
-  border: "#262629",
-  strong: "#6d6d73",
-  button: "#fafafa",
-  buttonInk: "#0a0a0b",
-  brand: "#fafafa",
-  blue: "#5aa8f5",
-  blueFill: "#112233",
-  green: "#3cc497",
-  greenFill: "#10241a",
-  purple: "#9887ef",
-  warning: "#ffc53d",
-  warningInk: "#f5b831",
-  warningFill: "#261e10",
-  warningLine: "#ffc53d66",
-  red: "#f26368",
-  redFill: "#2d1418",
-  ring: "#94949b",
-  selectedSoft: "#ffffff14",
-  overlay: "#ffffff0a",
-  scrim: "#00000066",
-  sheetScrim: "#000000a6",
-  highlight: "#453a12",
-  // Dark-surface stepped chart series (all >= 3:1 vs dark canvas & surface, CVD Delta E >= 12.8).
-  chartInput: "#338ced",
-  chartOutput: "#e76624",
-  chartCacheWrite: "#00a888",
-  chartCacheRead: "#9887ef",
-  // Dark-surface heatmap & matrix intensity ramp derived from chartInput over dark canvas.
-  heatEmpty: "#1d1d1f",
-  heatFuture: "#121214",
-  heat1: "#142b44",
-  heat2: "#1e4978",
-  heat3: "#286ab2",
-  heat4: "#338ced",
-  heatRank: "#142941",
-};
-
-/** Optional built-in warm-neutral Tone Sand preset (retained from Tone UI v1.2). */
-export const sandLight: typeof light = {
-  ...light,
   canvas: "#fdfdfc",
   input: "#ffffff",
   surface: "#f6f5f2",
@@ -135,11 +38,29 @@ export const sandLight: typeof light = {
   button: "#1c1b18",
   buttonInk: "#fdfdfc",
   brand: "#1c1b18",
+  blue: "#2563a8",
+  blueFill: "#edf4fb",
+  green: "#1a7e64",
+  greenFill: "#eaf5f2",
+  purple: "#6a4ce2",
+  warning: "#9a6300",
+  warningInk: "#8a5700",
+  warningFill: "#f7f1e3",
+  warningLine: "#9a630066",
+  red: "#ce2d32",
+  redFill: "#fbecef",
   ring: "#75726a",
   selectedSoft: "#ebe9e380",
   overlay: "#1c1b1808",
   scrim: "#1c1b181e",
   sheetScrim: "#1c1b1829",
+  highlight: "#f5e6a8",
+  // Validated 4-series categorical chart colors (all >= 3:1 vs canvas & surface, CVD Delta E >= 11.5).
+  chartInput: "#257de0",
+  chartOutput: "#d95d1e",
+  chartCacheWrite: "#00917a",
+  chartCacheRead: "#6a4ce2",
+  // Usage heatmap & matrix intensity ramp derived from chartInput over canvas, plus subtle rank fill.
   heatEmpty: "#efeee9",
   heatFuture: "#f7f6f3",
   heat1: "#cfe1f6",
@@ -149,40 +70,61 @@ export const sandLight: typeof light = {
   heatRank: "#d7e7f7",
 };
 
-export const sandDark: typeof light = {
-  ...dark,
-  canvas: "#141413",
-  input: "#191917",
-  surface: "#1f1e1c",
-  chrome: "#181816a8",
-  selected: "#292825",
-  ink: "#f3f2ee",
-  muted: "#a9a69d",
-  mutedInk: "#d5d2ca",
-  faint: "#8e8b82",
-  border: "#2e2d29",
-  strong: "#716e66",
-  button: "#f3f2ee",
-  buttonInk: "#141413",
-  brand: "#f3f2ee",
-  ring: "#8e8b82",
-  heatEmpty: "#262523",
-  heatFuture: "#1b1a18",
-  heat1: "#1c334a",
-  heat2: "#244f7b",
-  heat3: "#2b6db3",
+/** Keep prose brighter than secondary labels without putting white text on a black canvas. */
+const dark: typeof light = {
+  canvas: "#131416",
+  input: "#1e2023",
+  surface: "#191a1d",
+  chrome: "#191a1da8",
+  selected: "#292d33",
+  ink: "#e4e5e7",
+  muted: "#a3a6ad",
+  mutedInk: "#bcbec2",
+  faint: "#92959c",
+  border: "#2b2d31",
+  strong: "#6b6d75",
+  button: "#e4e5e7",
+  buttonInk: "#131416",
+  brand: "#e4e5e7",
+  blue: "#5aa8f5",
+  blueFill: "#112233",
+  green: "#3cc497",
+  greenFill: "#10241a",
+  purple: "#9887ef",
+  warning: "#ffc53d",
+  warningInk: "#f5b831",
+  warningFill: "#261e10",
+  warningLine: "#ffc53d66",
+  red: "#f26368",
+  redFill: "#2d1418",
+  ring: "#94979e",
+  selectedSoft: "#292d3380",
+  overlay: "#ffffff0a",
+  scrim: "#00000066",
+  sheetScrim: "#000000a6",
+  highlight: "#453a12",
+  // Dark-surface stepped chart series (all >= 3:1 vs dark canvas & surface, CVD Delta E >= 12.8).
+  chartInput: "#338ced",
+  chartOutput: "#e76624",
+  chartCacheWrite: "#00a888",
+  chartCacheRead: "#9887ef",
+  // Dark-surface heatmap & matrix intensity ramp derived from chartInput over dark canvas.
+  heatEmpty: "#22252a",
+  heatFuture: "#18191c",
+  heat1: "#142b44",
+  heat2: "#1e4978",
+  heat3: "#286ab2",
   heat4: "#338ced",
-  heatRank: "#1b3148",
+  heatRank: "#142941",
 };
 
 export const Palette = context<() => typeof light>(() => light);
 
-/** Use the neutral default until the device has loaded a built-in or imported theme. */
+/** A missing or still-loading local theme uses the built-in pair. */
 export function palette(
   mode: "light" | "dark",
   paletteId: PaletteId = "default",
 ): typeof light {
-  if (paletteId === "sand") return mode === "dark" ? sandDark : sandLight;
   const fallback = mode === "dark" ? dark : light;
   return setPalette(paletteId, mode) ?? fallback;
 }
@@ -239,15 +181,19 @@ export const fill: ViewStyle = {
 // in Chinese code. Leave emoji and missing glyphs to the platform.
 const systemCjk =
   '"MiSans", "HarmonyOS Sans SC", "OPPO Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC"';
-const systemSans = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto';
+// NSH treats the Apple aliases as generic system faces on every native OS.
+// On the web the browser resolves the aliases when available.
+const preferAppleSystem =
+  platform.os === "macos" || platform.os === "ios" || platform.os === "web";
+const systemSans = preferAppleSystem
+  ? `-apple-system, BlinkMacSystemFont, ${inter}, "Segoe UI", Roboto`
+  : `${inter}, "Segoe UI", Roboto`;
 const systemMono =
   'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"';
 
-/** Display headings (>= 24px) follow Tone UI v1.3 Instrument Sans + Inter + CJK stack. */
-export const displayFont = `${instrumentSans}, ${inter}, ${systemSans}, ${systemCjk}, system-ui, sans-serif`;
-
-/** Interface and running text follow Tone UI v1.3 Inter v4.1 + CJK stack. */
-export const systemFont = `${inter}, ${systemSans}, ${systemCjk}, system-ui, sans-serif`;
+/** Prefer Apple system faces where supported, then the bundled Inter face. */
+export const systemFont = `${systemSans}, ${systemCjk}, system-ui, sans-serif`;
+export const displayFont = `${instrumentSans}, ${systemFont}`;
 
 /** Code, paths and aligned numbers follow Tone UI v1.3 IBM Plex Mono + CJK stack. */
 export const monospaceFont = `${ibmPlexMono}, ${systemMono}, ${systemCjk}, monospace`;

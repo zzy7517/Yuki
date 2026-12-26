@@ -1,4 +1,4 @@
-import { expect, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 import {
   fontFamily,
   monoFontFamily,
@@ -13,12 +13,41 @@ const text = useText();
 test("running text has proportional faces and code keeps its own monospace stack", () => {
   const ui = systemFont.split(", ");
   const mono = monospaceFont.split(", ");
-  expect(ui[0]).toBe("Inter Variable");
+  expect(ui).toContain("Inter Variable");
   expect(ui).not.toContain("IBM Plex Mono");
   expect(ui.at(-1)).toBe("sans-serif");
   expect(mono[0]).toBe("IBM Plex Mono");
   expect(mono).not.toContain("Inter Variable");
   expect(mono.at(-1)).toBe("monospace");
+});
+
+test("Apple clients and browsers request Apple faces first, other native clients keep Inter", async () => {
+  for (const platform of [
+    "macos",
+    "ios",
+    "web",
+    "linux",
+    "windows",
+    "android",
+  ] as const) {
+    const app = await open("./fixtures/reading.tsx", {
+      platform,
+      width: 400,
+      height: 600,
+    });
+    await app.waitFor("text:Reading");
+    const fonts = app.spanStyle("text:Reading").fontFamily?.split(", ") ?? [];
+    if (platform === "macos" || platform === "ios" || platform === "web") {
+      expect(fonts.slice(0, 3)).toEqual([
+        "-apple-system",
+        "BlinkMacSystemFont",
+        "Inter Variable",
+      ]);
+    } else {
+      expect(fonts[0]).toBe("Inter Variable");
+    }
+    app.dispose();
+  }
 });
 
 test("Chinese faces precede generic fallback in both stacks", () => {
@@ -47,11 +76,11 @@ test("Appearance prepends each local family only to its own defaults", () => {
   expect(monoFontFamily({ mono: "" })).toBe(monospaceFont);
 });
 
-test("Appearance names each shipped face, in both languages, as what an empty field means", () => {
+test("Appearance describes automatic interface font selection without exposing CSS aliases", () => {
   language.set("en");
-  expect(text("shippedFont")).toBe(systemFont.split(",")[0]);
+  expect(text("shippedFont")).toBe("Automatic");
   expect(text("shippedMonoFont")).toBe(monospaceFont.split(",")[0]);
   language.set("zh");
-  expect(text("shippedFont")).toBe(systemFont.split(",")[0]);
+  expect(text("shippedFont")).toBe("自动");
   expect(text("shippedMonoFont")).toBe(monospaceFont.split(",")[0]);
 });

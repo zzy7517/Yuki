@@ -1,5 +1,6 @@
 import type { App } from "nsh/test";
 import type { PaletteId } from "../src/components/palettes";
+import { light } from "../src/components/theme";
 import { expect, open, test } from "nsh/test";
 import { testThemes, themeStorage } from "./theme-storage";
 import { buttons, onLine } from "./fixtures/inbox-actions";
@@ -41,6 +42,8 @@ const where = (app: App, selector: string) => {
 test("with the rows in the sidebar the page asks which one to open, and a row opens the task page", async () => {
   const app = await window();
   expect(where(app, firstRow)).toBe("sidebar");
+  expect(app.spanStyle("text:#480 Row 1").color).toBe(`${light.ink}ff`);
+  expect(app.spanStyle("text:#481 Row 2").color).toBe(`${light.mutedInk}ff`);
   expect(where(app, "label:#488 Filed")).toBe("gone");
   expect(app.shows("text:Select a notification")).toBe(true);
   await app.press(firstRow);

@@ -32,3 +32,19 @@ test("a plugin's editor half and view half both take effect", async () => {
   expect(app.shows("text:editor-looks: 1")).toBe(true);
   expect(app.shows("text:view-looks: 2")).toBe(true);
 });
+
+test("chat paragraphs have breathing room without padding single breaks or compact text", async () => {
+  const app = await open("./fixtures/reading.tsx", {
+    width: 600,
+    height: 600,
+    locale: "zh-CN",
+  });
+  await app.waitFor("label:List");
+  const height = (label: string) => app.layout(`label:${label}`)!.height;
+  expect(height("Lines")).toBe(48);
+  expect(height("Paragraphs") - height("Lines")).toBe(12);
+  expect(height("Streaming")).toBe(height("Paragraphs"));
+  expect(height("Compact")).toBe(44);
+  expect(height("List") - height("Lines")).toBe(2);
+  app.dispose();
+});
