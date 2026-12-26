@@ -97,18 +97,32 @@ test("same-frame streaming growth, content shrink clamping, and rubber-band over
   expect(scroller.snapshot().sticking).toBe(true);
   expect(scroller.onContentSizeChange(2120)).toEqual({ type: "none" });
 
-  // Next streaming growth at bottom is handled natively by List's maintainVisibleContentPosition
-  // without queuing a redundant JS scrollToEnd.
+  // If scrollTop had drifted behind native `autoscrollToBottomThreshold` with no user upward drag,
+  // the next content growth recovers via JS scrollToEnd instead of staying stranded.
   clock += 16;
   expect(scroller.onContentSizeChange(2280)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Once resting at the bottom (distance = 0), streaming growth is handled natively by List's
+  // maintainVisibleContentPosition without queuing a redundant JS scrollToEnd.
+  scroller.onScroll({
+    scrollTop: 1680,
+    contentHeight: 2280,
+    viewportHeight: 600,
+  });
+  clock += 16;
+  expect(scroller.onContentSizeChange(2360)).toEqual({
     type: "none",
   });
   expect(scroller.snapshot().sticking).toBe(true);
 
-  // Content shrinks (e.g. a row collapses) and browser clamps scrollTop 1680 -> 1500 while still at bottom (distance = 0).
+  // Content shrinks (e.g. a row collapses) and browser clamps scrollTop 1760 -> 1500 while still at bottom (distance = 0).
   scroller.onScroll({
-    scrollTop: 1680,
-    contentHeight: 2280,
+    scrollTop: 1760,
+    contentHeight: 2360,
     viewportHeight: 600,
   });
   scroller.onScroll({
@@ -305,4 +319,186 @@ test("returning from detached history defers pendingFollow until live rows lay o
     animated: false,
   });
   expect(scroller.snapshot().pendingFollow).toBe(false);
+});
+
+test("composer shrinking on send (viewport expansion + scrollTop clamp) never falsely detaches or eats pendingFollow", () => {
+  const scroller = createStickToBottom();
+  // Resting at bottom with a tall multi-line composer (viewport shrunk to 500).
+  scroller.onLayout(500);
+  scroller.onContentSizeChange(2000);
+  scroller.onScroll({
+    scrollTop: 1500,
+    contentHeight: 2000,
+    viewportHeight: 500,
+  });
+
+  // User hits Send: requestStickToBottom arms pendingFollow.
+  expect(scroller.requestStickToBottom({ animated: false })).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+
+  // Composer clears -> viewport expands 500 -> 600 BEFORE the new row lays out.
+  // onLayout must NOT consume pendingFollow before onContentSizeChange runs.
+  scroller.onLayout(600);
+  expect(scroller.snapshot().pendingFollow).toBe(true);
+
+  // Scroll view clamps scrollTop down by 100 (1500 -> 1400) while new row adds 140px (2000 -> 2140).
+  const scrollRes = scroller.onScroll({
+    scrollTop: 1400,
+    contentHeight: 2140,
+    viewportHeight: 600,
+  });
+  expect(scrollRes.detachedByUser).toBe(false);
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Arriving row layout still receives its scrollToEnd.
+  expect(scroller.onContentSizeChange(2140)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+  expect(scroller.snapshot().sticking).toBe(true);
+});
+
+test("sending from bottom preserves pendingFollow across pre-send onScroll and follows both user and reply rows", () => {
+  const scroller = createStickToBottom();
+  scroller.onLayout(600);
+  scroller.onContentSizeChange(2000);
+  scroller.onScroll({
+    scrollTop: 1400,
+    contentHeight: 2000,
+    viewportHeight: 600,
+  });
+
+  // Send while already at bottom (distance = 0, animated = false).
+  expect(scroller.requestStickToBottom({ animated: false })).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+
+  // Pre-send onScroll at the old contentHeight (2000) must NOT clear pendingFollow.
+  scroller.onScroll({
+    scrollTop: 1400,
+    contentHeight: 2000,
+    viewportHeight: 600,
+  });
+  expect(scroller.snapshot().pendingFollow).toBe(true);
+
+  // Optimistic user row lays out -> scrollToEnd fires and stays chasing until scroll settles.
+  expect(scroller.onContentSizeChange(2120)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+  expect(scroller.snapshot().pendingFollow).toBe(false);
+
+  // Host reply row arrives before the previous scroll finishes -> still scrolls to end.
+  expect(scroller.onContentSizeChange(2300)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+
+  // Once scroll lands at the new bottom, normal streaming returns to native follow.
+  scroller.onScroll({
+    scrollTop: 1700,
+    contentHeight: 2300,
+    viewportHeight: 600,
+  });
+  expect(scroller.onContentSizeChange(2380)).toEqual({ type: "none" });
+});
+
+test("first overflow in a short chat with no prior scrollTop never falsely detaches on send", () => {
+  const scroller = createStickToBottom();
+  // Short chat fits inside the 600px viewport: no onScroll has ever fired.
+  scroller.onLayout(600);
+  scroller.onContentSizeChange(300);
+
+  // User sends a message; optimistic row still fits inside 600px.
+  expect(scroller.requestStickToBottom({ animated: false })).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+  expect(scroller.onContentSizeChange(420)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+
+  // Agent reply overflows the viewport (760 > 600) and the very first onScroll reports scrollTop 0.
+  const firstScroll = scroller.onScroll({
+    scrollTop: 0,
+    contentHeight: 760,
+    viewportHeight: 600,
+  });
+  expect(firstScroll.detachedByUser).toBe(false);
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Next streaming growth follows to the bottom instead of getting stuck.
+  expect(scroller.onContentSizeChange(900)).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
+});
+
+test("content shrink (steer fold / row re-measure) does not falsely detach, while genuine upward scroll during shrink still detaches", () => {
+  const scroller = createStickToBottom();
+  scroller.onLayout(600);
+  scroller.onContentSizeChange(2200);
+  scroller.onScroll({
+    scrollTop: 1600,
+    contentHeight: 2200,
+    viewportHeight: 600,
+  });
+
+  // Steer row folds into reply: contentHeight shrinks 80px and scrollTop shifts down 80px.
+  const foldRes = scroller.onScroll({
+    scrollTop: 1520,
+    contentHeight: 2130,
+    viewportHeight: 600,
+  });
+  expect(foldRes.detachedByUser).toBe(false);
+  expect(scroller.snapshot().sticking).toBe(true);
+
+  // Re-settle at bottom.
+  scroller.onScroll({
+    scrollTop: 1600,
+    contentHeight: 2200,
+    viewportHeight: 600,
+  });
+
+  // Genuine 40px upward user scroll during a 50px content shrink (scrollTop drops 90px total)
+  // still isolates effectiveDeltaUp = 40 >= 24 and detaches immediately.
+  const userUpRes = scroller.onScroll({
+    scrollTop: 1510,
+    contentHeight: 2150,
+    viewportHeight: 600,
+  });
+  expect(userUpRes.detachedByUser).toBe(true);
+  expect(scroller.snapshot().sticking).toBe(false);
+});
+
+test("onScrollEnd snaps to bottom when real distanceFromEnd remains after animated send", () => {
+  const scroller = createStickToBottom();
+  scroller.onLayout(600);
+  scroller.onContentSizeChange(2000);
+  scroller.onScroll({
+    scrollTop: 800,
+    contentHeight: 2000,
+    viewportHeight: 600,
+  });
+  expect(scroller.snapshot().sticking).toBe(false);
+
+  // User sends while scrolled up -> animated chase starts.
+  expect(scroller.requestStickToBottom({ animated: true })).toEqual({
+    type: "scrollToEnd",
+    animated: true,
+  });
+  expect(scroller.onContentSizeChange(2200)).toEqual({
+    type: "scrollToEnd",
+    animated: true,
+  });
+
+  // Animation ends before reaching the new bottom (distanceFromEnd is still 800 > 2).
+  expect(scroller.onScrollEnd()).toEqual({
+    type: "scrollToEnd",
+    animated: false,
+  });
 });

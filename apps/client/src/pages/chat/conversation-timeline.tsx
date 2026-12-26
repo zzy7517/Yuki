@@ -197,7 +197,13 @@ export function ConversationTimeline(props: {
   const locatingSignal = signal<string | undefined>(undefined);
   const tapHolding = signal(false);
   let tapHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  let locating: string | undefined;
   cleanup(() => clearTimeout(tapHoldTimer));
+  const clearTapHold = () => {
+    clearTimeout(tapHoldTimer);
+    tapHoldTimer = undefined;
+    tapHolding.set(false);
+  };
   const holdTapFollow = () => {
     scroller.markTapInTimeline();
     tapHolding.set(true);
@@ -223,10 +229,35 @@ export function ConversationTimeline(props: {
     scroller.detachForNavigation();
   };
   const jumpToEnd = (animated: boolean) => {
+    clearTapHold();
     const smooth =
       animated && scroller.snapshot().distanceFromEnd > BOTTOM_SLACK_PX;
-    runScrollAction(scroller.requestStickToBottom({ animated: smooth }));
+    runScrollAction(
+      scroller.requestStickToBottom({ animated: smooth, expectLayout: false }),
+    );
   };
+  let shownSending: string | undefined;
+  effect(() => {
+    const id = props.sendingId;
+    if (!id || id === shownSending) return;
+    shownSending = id;
+    clearTapHold();
+    // Sending cancels any in-flight saved-anchor restore so it cannot suppress or hijack scroll.
+    locating = undefined;
+    locatingSignal.set(undefined);
+    if (untracked(() => props.restore)) props.onRestored?.();
+    scroller.setSuppressed(false);
+    const deferToLayout = untracked(() => Boolean(props.detached));
+    const smooth =
+      !deferToLayout &&
+      animateFollow(reduceMotion()) &&
+      scroller.snapshot().distanceFromEnd > BOTTOM_SLACK_PX;
+    // Arm the state machine before `tailSignature` reacts so sending while scrolled up
+    // never flashes the "Back to the latest" pill and always settles at the new bottom.
+    runScrollAction(
+      scroller.requestStickToBottom({ animated: smooth, deferToLayout }),
+    );
+  });
   const rows = computed(() =>
     props.rows.filter((message) => !isCaptainOutcome(message)),
   );
@@ -313,18 +344,6 @@ export function ConversationTimeline(props: {
       });
     }
   });
-  let shownSending: string | undefined;
-  effect(() => {
-    const id = props.sendingId;
-    if (!id || id === shownSending) return;
-    shownSending = id;
-    const smooth =
-      animateFollow(reduceMotion()) &&
-      scroller.snapshot().distanceFromEnd > BOTTOM_SLACK_PX;
-    // Arm the state machine so both an immediate jump and the arriving row's
-    // `onContentSizeChange` land at the bottom without a `setTimeout(..., 0)` race.
-    runScrollAction(scroller.requestStickToBottom({ animated: smooth }));
-  });
   let timelineFocus: ViewRef | undefined;
   let pendingFocus: string | undefined;
   let top: { id: string; offset: number } | undefined;
@@ -405,7 +424,6 @@ export function ConversationTimeline(props: {
     props.target.startsWith("conversations.")
       ? props.target.slice("conversations.".length)
       : undefined;
-  let locating: string | undefined;
   let disposed = false;
   let lastOffset: number | undefined;
   let measurement = 0;
@@ -886,6 +904,7 @@ export function ConversationTimeline(props: {
               focusVisibleStyle={focusRing(c())}
               onPress={() => {
                 if (props.detached) {
+                  clearTapHold();
                   scroller.requestStickToBottom({
                     animated: false,
                     deferToLayout: true,
