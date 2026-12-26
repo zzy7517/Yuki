@@ -7,16 +7,14 @@ import type {
   TaskWorkspaceSyncBranchResult,
   WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
-import { selectAutomaticComparisonTarget } from "@yuki/reposcan/workspace-ops";
+import {
+  rowsOf,
+  selectAutomaticComparisonTarget,
+} from "@yuki/reposcan/workspace-ops";
 import { NO_AUTHOR } from "../git";
 import { Refusal } from "../wire";
 import { isValidBranchRef, remoteRefs } from "./workspace-comparison";
-import {
-  gitFailed,
-  requireRepository,
-  rowsOf,
-  type Checkout,
-} from "./workspace-git";
+import { gitFailed, requireRepository, type Checkout } from "./workspace-git";
 
 const SYNC_TIMEOUT_MS = 60_000;
 const REMOTE_PREFIX = "refs/remotes/";

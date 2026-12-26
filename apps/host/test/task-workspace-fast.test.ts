@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ServerFrame } from "@yuki/client-wire-proto";
 import { workspaceFile } from "@yuki/remote/workspace-file";
 import {
+  DIFF_LINES_MAX,
   diffBatchKey,
+  LINE_CHARS_MAX,
   workspaceDiff,
   workspaceDiffBatch,
   workspaceStatus,
@@ -77,8 +79,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     });
   }
 
-  it("completes status, diff, diffBatch, and file in 1 remote RPC each without extra root probes or git calls", async () => {
-    const rpcLog: string[] = [];
+  function makeMachine(rpcLog: string[] = []) {
     const localGit = gitHere("git").ask;
     const opsDeps: WorkspaceOpsDeps = {
       async git(args, cwd, what) {
@@ -88,7 +89,7 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
           : { ok: false, stdout: "", said: r.said };
       },
     };
-    const machine = {
+    return {
       workspace: (opReq: Parameters<typeof workspaceFile>[0]) => {
         rpcLog.push(opReq.path ? "workspace.file" : "workspace.root");
         return workspaceFile(opReq);
@@ -110,8 +111,11 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
         return localGit(args, cwd, what);
       },
     } as unknown as Machine;
+  }
 
-    const panel = makePanel(machine);
+  it("completes status, diff, diffBatch, and file in 1 remote RPC each without extra root probes or git calls", async () => {
+    const rpcLog: string[] = [];
+    const panel = makePanel(makeMachine(rpcLog));
 
     const status = await panel.status("t1");
     expect(status.changes.map((c) => c.path)).toEqual(["a.ts", "c.ts"]);
@@ -145,17 +149,64 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     expect(rpcLog).toEqual(["workspace.file"]);
   });
 
-  it("falls back seamlessly when an older SSH daemon returns undefined for aggregated ops", async () => {
-    const localGit = gitHere("git").ask;
-    const machine = {
-      workspace: workspaceFile,
+  function legacyPanel() {
+    return makePanel({
+      ...makeMachine(),
       workspaceStatus: async () => undefined,
       workspaceDiff: async () => undefined,
       workspaceDiffBatch: async () => undefined,
-      git: localGit,
-    } as unknown as Machine;
+    });
+  }
 
-    const panel = makePanel(machine);
+  it("agrees on conflicts, renames, binary data and truncation with or without aggregated ops", async () => {
+    git(work, "mv", "b.ts", "moved.ts");
+    writeFileSync(join(work, "binary.bin"), Buffer.from([1, 0, 2]));
+    git(work, "add", "binary.bin");
+    writeFileSync(
+      join(work, "a.ts"),
+      "x".repeat(LINE_CHARS_MAX + 1) + "\n" + "y\n".repeat(DIFF_LINES_MAX),
+    );
+    // Three index stages represent an unresolved merge, without relying on a merge driver.
+    const blobs = [
+      git(work, "rev-parse", "HEAD:a.ts"),
+      git(work, "rev-parse", "HEAD:b.ts"),
+      git(work, "hash-object", "-w", "c.ts"),
+    ];
+    execFileSync("git", ["-C", work, "update-index", "--index-info"], {
+      input: blobs
+        .map((blob, i) => `100644 ${blob} ${i + 1}\tconflict.ts\n`)
+        .join(""),
+    });
+    writeFileSync(join(work, "conflict.ts"), "unresolved\n");
+    const aggregate = makePanel(makeMachine());
+    const legacy = legacyPanel();
+    const status = await aggregate.status("t1");
+    expect(status.changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: "conflict.ts", change: "conflicted" }),
+        expect.objectContaining({
+          path: "moved.ts",
+          from: "b.ts",
+          change: "renamed",
+        }),
+      ]),
+    );
+    expect((await legacy.status("t1")).changes).toEqual(status.changes);
+    const compare = async (path: string, from?: string) => {
+      const diff = await aggregate.diff("t1", path, from);
+      expect(await legacy.diff("t1", path, from)).toEqual(diff);
+      return diff;
+    };
+    expect((await compare("binary.bin")).binary).toBe(true);
+    expect((await compare("moved.ts", "b.ts")).from).toBe("b.ts");
+    const long = await compare("a.ts");
+    expect(long.truncated).toBe(true);
+    expect(long.hunks[0]?.lines).toHaveLength(DIFF_LINES_MAX);
+    expect(long.hunks[0]?.lines[1]?.text).toHaveLength(LINE_CHARS_MAX);
+  });
+
+  it("falls back seamlessly when an older SSH daemon returns undefined for aggregated ops", async () => {
+    const panel = legacyPanel();
     const status = await panel.status("t1");
     expect(status.changes.map((c) => c.path)).toEqual(["a.ts", "c.ts"]);
 

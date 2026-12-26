@@ -1417,6 +1417,41 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
     });
   });
 
+  it("keeps a concurrent rename when publishing content or restoring a version", async () => {
+    const { artifacts } = createHarness();
+    const actor = { kind: "user" as const, agentId: null };
+    const {
+      artifact: { id },
+    } = await artifacts.write({
+      title: "Original",
+      kind: "markdown",
+      bytes: Buffer.from("v1"),
+      actor,
+    });
+    const writing = artifacts.write({
+      artifactId: id,
+      expectedVersion: 1,
+      bytes: Buffer.from("v2"),
+      actor,
+    });
+    // Let the writer acquire its lock and reach the first asynchronous file operation.
+    await Promise.resolve();
+    const rename = artifacts.updateMeta(id, { title: "Renamed" });
+    const published = await writing;
+    const restoring = artifacts.restoreVersion(id, 1, actor);
+    const renameAgain = artifacts.updateMeta(id, { title: "Final" });
+    const restored = await restoring;
+    expect(rename.title).toBe("Renamed");
+    expect(published.artifact.title).toBe("Renamed");
+    expect(renameAgain.title).toBe("Final");
+    expect(restored.artifact.title).toBe("Final");
+    expect(artifacts.get(id)).toMatchObject({
+      title: "Final",
+      currentVersion: 3,
+    });
+    expect((await artifacts.readText(id)).text).toBe("v1");
+  });
+
   it("serializes concurrent version writes and KV updates without corrupting committed files or losing keys", async () => {
     const h = await createHarness();
     const initial = await h.artifacts.write({

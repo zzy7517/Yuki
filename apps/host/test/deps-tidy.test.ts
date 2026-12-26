@@ -2,7 +2,7 @@
  * The kept dependencies, taken away by the board's own hourly look (`archiver.ts`): the tree
  * nothing has asked for goes with the questions that are over, on the same clock.
  *
- * What is read here is only that the archiver asks `deps.ts`'s tidy — the tidy's own rules are its
+ * What is read here is only that the archiver asks `DepsTidy` — the tidy's own rules are its
  * package's to test (`reposcan/test/deps.test.ts`).
  */
 import {

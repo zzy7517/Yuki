@@ -1,4 +1,4 @@
-import { BugReviewPicker } from "../tasks/bug-review";
+import { BugReviewPicker } from "../tasks/bug-review-picker";
 import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   BoardTaskView,
@@ -33,16 +33,12 @@ import { shortcuts } from "../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { landTaskFiles } from "../../services/upload-queue";
+import { prepareTaskSubmission } from "../../services/upload-queue";
 import { dispatchLabel } from "../tasks/dispatch";
 import { createDescription, DescriptionBox } from "../tasks/description-box";
 import { Segmented } from "../../ui/tabs";
 
-export function draftTitle(message: MessageView) {
-  const title = message.data.title;
-  if (typeof title === "string" && title.trim()) return title;
-  return message.text.trim() ? message.text : uiText("draftNoTitle");
-}
+import { draftTitle } from "./draft-title";
 
 /** The executor select's width, as the new-task form's is. */
 const executorWidth = 116;
@@ -184,7 +180,13 @@ export function TaskDraftDetail(props: {
     busy.set(true);
     failure.set("");
     const text = description.read();
-    const pending = description.pendingFiles();
+    const requested = status();
+    const submission = prepareTaskSubmission(
+      host,
+      text,
+      description.pendingFiles(),
+      requested,
+    );
     let result: TaskResults["confirmDraft"];
     try {
       result = await host.call<TaskResults["confirmDraft"]>(
@@ -196,7 +198,7 @@ export function TaskDraftDetail(props: {
           edits: {
             title: title().trim(),
             description: text,
-            status: status(),
+            status: submission.initialStatus,
             ...(host.can("tasks.skipBugReview") &&
             (review() || data().bugReview)
               ? { bugReview: review() ?? null }
@@ -216,16 +218,11 @@ export function TaskDraftDetail(props: {
       return;
     }
     const { task } = result;
-    // The task is on the board, whatever becomes of its pictures: those not put on it are
-    // counted and said below, and can be added again from its page.
-    const missing =
-      pending.length > 0
-        ? await landTaskFiles(host, task.id, text, pending)
-        : 0;
+    const missing = await submission.finish(task.id);
     busy.set(false);
     showToast({
       title: uiText(
-        task.status === "backlog"
+        missing === 0 && requested === "backlog" && task.status === "backlog"
           ? "draftBackloggedToast"
           : "draftCreatedToast",
         { number: task.number },

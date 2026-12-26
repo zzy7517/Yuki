@@ -35,6 +35,8 @@
 
 「更改」展示整个工作区的变化，包含其他人或智能体写入的内容。Git 差异比较 HEAD 和当前磁盘，也显示未跟踪的新文件。部分暂存的文件可能在磁盘上已经恢复到 HEAD，列表仍会显示暂存状态。只有任务面板提供整个工作区的提交操作。
 
+本机和支持聚合查询的 SSH 守护进程在检出目录所在机器上读取 Git 和新文件。旧守护进程由[主机](../../apps/host/src/tasks/workspace-git.ts)分次请求 Git 命令。两条路径共用 [reposcan 的状态、分支比较和差异解析](../../packages/reposcan/src/workspace-ops.ts)，用同一组行数和行长上限截断，见[工作区兼容性测试](../../apps/host/test/task-workspace-fast.test.ts)。
+
 点文件直接在中央查看当前比较基准下的差异，按 F7 或 Shift+F7 在改动间移动。宽面板可切换并排显示，窄面板用统一视图。长行可以横向滚动，也可以点「换行」显示全文。相邻的删除行与新增行会标出改动的词。连续六行以上未改动时，可点「折叠上下文」，再点隐藏行数展开该段。点分组上的「查看全部」会在中央打开该分组的变更总览标签，按瀑布流同页展示全部修改文件与源文件的对比，支持按文件折叠、顶部文件快跳、宽屏默认并排/统一视图切换以及跳转到文件编辑或单文件差异批注；未提供中央标签的布局仍沿用右栏查看，其中 2 至 12 个文件的分组可用顶部标签切换，较大的分组使用上一个和下一个文件按钮。
 
 差异里的改动已经写入工作区。代码正文可直接拖选复制（不含行号与增删符号）；点行号栏（在支持行内批注的任务差异视图中改由工具栏文件按钮进入）可跳到文件编辑，点「差异」返回之前的改动。用「保存」或桌面的 Cmd/Ctrl+S 写入磁盘并刷新差异。
@@ -46,6 +48,8 @@
 工作区面板在「文件」页签头部保留紧凑的手动刷新按钮，并继续随面板打开、切回前台（`lifecycle() === "active"`）、重连恢复、智能体运行或工具步骤结束、保存文件、提交、刷新远端与分支同步自动刷新。
 
 「更改」页签顶部展示清爽的分支行（分支名 + 右侧 PR 标识与折叠式更改筛选搜索图标按钮；多仓模式搜索图标位于面板顶部工具位，点击按需展开/收起搜索框，不再单独占行显示「所有更改」汇总行）。当主机声明 `taskWorkspace.pullRequest` 时，客户端在打开「更改」页签后通过独立无序的 `taskWorkspace.pullRequest` 异步查询当前分支关联的只读 PR/MR（本机直接执行、SSH 远端经守护进程 `workspace.pullRequest` 执行，主机按 `(machineId, path, remoteName, canonicalKey, branch)` 合并并发查询，命中缓存 60 秒，空结果缓存 15 秒，较早的查询不能覆盖刷新结果，缺失 CLI/认证失败/超时/旧远端守护进程均静默降级为 `null`，不阻塞 `taskWorkspace.status` 或 `tree`）：有 PR 时在分支行右侧展示外部链接标识，并用不同图标与状态色区分未合入（Open 为绿色 `gitPullRequest`、Draft 为中性 `gitPullRequest`）与已合入（Merged 为紫色 `gitMerge`）；无 PR 时不占位。徽章查询按检出绑定的远端指定仓库，核对返回链接与源分支并排除 fork 的同名分支；同域名仓库改名或迁移时经 `gh repo view` 确认并缓存规范仓库后再匹配，未确认或跨域名链接仍拒绝。
+
+客户端按主机、工作区目标和当前检出分支分别保存 PR 结果。分支名更新时，上一分支的徽章与链接立即消失。新分支查询失败、当前检出没有分支名或主机未声明查询能力时隐藏徽章，改动列表仍可使用。
 
 验证用 `pnpm exec vitest run packages/reposcan/test/hosted-review.test.ts packages/reposcan/test/workspace-shared.test.ts apps/host/test/task-workspace-fast.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
 

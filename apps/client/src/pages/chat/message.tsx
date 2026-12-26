@@ -116,7 +116,7 @@ import { MemberRun } from "./run/member-run";
 import { RunPanel } from "./run/run-panel";
 import { runInView } from "./run/run-timing";
 import { processFailureCount, processSummary } from "./run/tool-line";
-import { draftTitle } from "./task-draft-detail";
+import { draftTitle } from "./draft-title";
 import { OpenUiView, openUiFrom } from "../../plugins";
 import { Widget, widgetFrom } from "./widgets/widget";
 import { ArtifactCard } from "./artifact-card";

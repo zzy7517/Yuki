@@ -23,10 +23,17 @@ export interface ConversationSchedule {
   recovers(reply: MessageRecord): boolean;
 }
 
+export type TurnStop = "interrupt" | "closing" | "failed";
+
+/** Host shutdown preserves undelivered input for recovery. */
+export const withdrawsSteers = (stop: TurnStop | undefined): boolean =>
+  stop !== undefined && stop !== "closing";
+
 /** A turn owns its controls. A late steer or stop must never reach a later turn
  * that happens to reuse the same session. */
 export class Running {
-  #accepting = true;
+  #closed = false;
+  #stopped = false;
   #started: PromiseWithResolvers<boolean> | undefined;
   #steering = Promise.resolve();
 
@@ -39,6 +46,20 @@ export class Running {
     if (options?.started === false) {
       this.#started = Promise.withResolvers<boolean>();
     }
+  }
+
+  /** Only an explicit stop withdraws pending steers. A normal end still allows queue fallback. */
+  get stopped(): boolean {
+    return this.#stopped;
+  }
+
+  /** Stop taking input before the runtime can safely be interrupted. */
+  markStopping(): void {
+    if (!this.#closed) this.#stopped = true;
+  }
+
+  get #accepting(): boolean {
+    return !this.#closed && !this.#stopped;
   }
 
   /** Signal that the runtime has accepted this turn's prompt and steers may be delivered. */
@@ -75,8 +96,9 @@ export class Running {
     return sent;
   }
 
-  stop(): void {
-    if (!this.#accepting) return;
+  stop(reason: TurnStop = "interrupt"): void {
+    if (this.#closed) return;
+    if (withdrawsSteers(reason)) this.markStopping();
     this.#close();
     void this.sessions.stop(this.sessionId);
   }
@@ -88,7 +110,7 @@ export class Running {
   }
 
   #close(): void {
-    this.#accepting = false;
+    this.#closed = true;
     const gate = this.#started;
     if (gate === undefined) return;
     this.#started = undefined;

@@ -1,6 +1,6 @@
 import type { JSX, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { touchScreen } from "../components/menu";
+import { touchScreen } from "../components/pointer";
 import { colors, row } from "../components/theme";
 import {
   border,

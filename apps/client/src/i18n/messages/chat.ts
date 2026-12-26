@@ -442,9 +442,17 @@ export const chatMessages = {
   queueThem: ["them", "他们"],
   queueSeparator: [", ", "、"],
   queueLabel: ["Queued message: {{text}}", "排队中的消息：{{text}}"],
+  composerReadFailed: [
+    "Couldn’t load the draft and unsent messages. Your saved copy is unchanged.",
+    "草稿和待发消息读取失败，已保留原有内容。",
+  ],
+  composerSaveFailed: [
+    "Couldn’t save the draft and unsent messages. Retry before closing the app.",
+    "草稿和待发消息保存失败，请在退出应用前重试。",
+  ],
   rewindEditing: [
-    "Editing this message. Send to re-run from here",
-    "正在编辑这条消息。发送后从这里重新跑",
+    "Edit text only. Sending keeps the original attachments and replaces later messages.",
+    "仅编辑正文。发送后保留原附件，从这里重新运行并替换后续消息。",
   ],
   rewindEdit: ["Edit", "编辑"],
   queuePullBack: ["Pull back to edit", "撤回到输入框"],

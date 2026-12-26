@@ -15,6 +15,7 @@ async function chat(
   skin = "default",
   execution: boolean | "failed" = false,
   direct = false,
+  storage: Record<string, string> = {},
 ) {
   const messages = rows.map(
     (row, index): MessageView => ({
@@ -44,6 +45,7 @@ async function chat(
     locale: "en-US",
     storage: {
       ...themeStorage(skin),
+      ...storage,
       messages: JSON.stringify(messages),
       ...(direct ? { direct: "true" } : {}),
       ...(execution === true ? { legacyPRs: "true" } : {}),
@@ -263,4 +265,203 @@ test("retry prefers the direct user trigger, and editing remains separate", asyn
   expect(app.count("label:Edit")).toBe(2);
   await app.press("label:Retry");
   expect(JSON.parse(app.storage().rewind!).messageId).toBe("m2");
+});
+
+const draftKey = 'yuki.composer.v2.["http://example.invalid","group"]';
+
+test("retrying a failed draft read restores the composer before accepting edits", async () => {
+  const saved = JSON.stringify({
+    doc: {
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "Saved draft" }] },
+      ],
+    },
+    outgoing: [{ id: "unsent", text: "Waiting for delivery", attachments: [] }],
+  });
+  const app = await chat(
+    [{ author: "user", text: "Original" }],
+    1440,
+    "default",
+    false,
+    false,
+    {
+      failReadOnce: draftKey,
+      [draftKey]: saved,
+    },
+  );
+  await app.waitFor("label:Retry");
+  expect(app.shows("id:editor")).toBe(false);
+  expect(app.storage()[draftKey]).toBe(saved);
+  expect(app.storage().sent).toBe(undefined);
+  await app.press("label:Retry");
+  await app.waitFor("text:Saved draft");
+  await app.waitUntil(() => !!app.storage().sent);
+  expect(JSON.parse(app.storage().sent!)).toMatchObject({
+    clientId: "unsent",
+    text: "Waiting for delivery",
+  });
+});
+
+async function editWhileDrafted() {
+  const file = {
+    id: "file1",
+    name: "later.txt",
+    contentType: "text/plain",
+    size: 6,
+  };
+  const app = await chat(
+    [{ author: "user", text: "Original message" }],
+    1440,
+    "default",
+    false,
+    false,
+    {
+      rejectFirstRewind: "yes",
+      [draftKey]: JSON.stringify({
+        doc: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "Next question" },
+                { type: "attachment", attrs: file },
+              ],
+            },
+          ],
+        },
+        uploads: { file1: file },
+        outgoing: [],
+      }),
+    },
+  );
+  await app.waitFor("label:File later.txt");
+  await app.hover("text:Original message");
+  await app.press("id:message-actions >> label:Edit");
+  await app.waitFor("id:rewind-banner");
+  return app;
+}
+
+test("cancelling a history edit restores the ordinary draft and its file", async () => {
+  const app = await editWhileDrafted();
+  expect(app.texts().join(" ")).not.toContain("Next question");
+  expect(app.shows("label:File later.txt")).toBe(false);
+  expect(app.shows("label:Attach files")).toBe(false);
+  await app.type("id:editor", " uncommitted");
+  await app.keyboard.press("escape");
+  await app.waitFor("label:File later.txt");
+  expect(app.texts().join(" ")).toContain("Next question");
+  expect(app.texts().join(" ")).not.toContain("uncommitted");
+  expect(app.storage()[draftKey]).toContain("Next question");
+  expect(app.storage().rewind).toBe(undefined);
+});
+
+test("a refused history edit can be retried without sending or deleting the ordinary draft", async () => {
+  const app = await editWhileDrafted();
+  await app.type("id:editor", " revised");
+  await app.paste("id:editor", { files: ["assets/onboard.jpg"] });
+  expect(app.texts().join(" ")).not.toContain("onboard.jpg");
+  await app.press("label:Send");
+  await app.waitUntil(() => !!app.storage().refusedRewind);
+  expect(app.shows("id:rewind-banner")).toBe(true);
+  expect(app.texts().join(" ")).toContain("revised");
+  expect(app.storage()[draftKey]).not.toContain("revised");
+  await app.waitUntil(() => app.enabled("label:Send"));
+  await app.press("label:Send");
+  await app.waitFor("label:File later.txt");
+  expect(JSON.parse(app.storage().rewind!)).toEqual({
+    conversationId: "group",
+    messageId: "m1",
+    text: "Original message revised",
+  });
+  expect(app.storage().sent).toBe(undefined);
+  expect(app.texts().join(" ")).toContain("Next question");
+  expect(app.storage()[draftKey]).toContain("later.txt");
+});
+
+test("switching chats during a history edit keeps the ordinary draft's pending upload in its own chat", async () => {
+  const app = await chat(
+    [
+      { author: "user", text: "Initial words" },
+      card,
+      { text: report, data: result },
+    ],
+    1440,
+    "default",
+    true,
+  );
+  await app.waitFor(header);
+  await app.type("id:editor", "Next question");
+  await app.paste("id:editor", { files: ["test/composer.test.tsx"] });
+  await app.waitUntil(() => !!app.storage().uploadWaiting);
+  await app.hover("text:Initial words");
+  await app.press("id:message-actions >> label:Edit");
+  await app.waitFor("id:rewind-banner");
+  await app.type("id:editor", " revised");
+  await app.press(header);
+  await app.waitFor("id:task-chat");
+  expect(app.shows("id:rewind-banner")).toBe(false);
+  expect(app.texts().join(" ")).not.toContain("Next question");
+  await app.type("id:editor", "Task only");
+  await app.press("id:free-chats-trigger");
+  await app.press("id:free-chat-group");
+  await app.waitFor("id:rewind-banner");
+  expect(app.texts().join(" ")).toContain("Initial words revised");
+  expect(app.texts().join(" ")).not.toContain("Task only");
+  // The fixture completes the original upload at the same time the host accepts the edit.
+  await app.press("label:Send");
+  await app.waitFor("label:File composer.test.tsx");
+  expect(app.texts().join(" ")).toContain("Next question");
+  expect(app.storage().sent).toBe(undefined);
+  await app.press("label:Send");
+  await app.waitUntil(() => !!app.storage().sent);
+  expect(JSON.parse(app.storage().sent!)).toMatchObject({
+    conversationId: "group",
+    text: "Next question",
+    attachments: [app.storage().uploadWaiting],
+  });
+});
+
+test("history editing waits for the queue lock and queued edit to release the unsent draft", async () => {
+  const app = await chat([
+    { author: "user", text: "Original message" },
+    {
+      author: "user",
+      text: "Queued task",
+      data: { held: true, woke: ["ada"] },
+    },
+  ]);
+  await app.type("id:editor", "Unsent draft");
+  await app.hover("text:Original message");
+  await app.waitFor("id:message-actions >> label:Edit");
+  await app.press("label:Edit queued message: Queued task");
+  await app.waitFor("label:Grant queue lock");
+  await app.hover("text:Original message");
+  expect(app.count("id:message-actions >> label:Edit")).toBe(0);
+  await app.press("label:Grant queue lock");
+  await app.waitFor("id:queued-edit-banner");
+  await app.type("id:editor", " revised");
+  await app.hover("text:Original message");
+  expect(app.count("id:message-actions >> label:Edit")).toBe(0);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !!app.storage().unlocked);
+  expect(JSON.parse(app.storage().unlocked!)).toEqual({
+    conversationId: "group",
+    messageId: "m2",
+  });
+  await app.waitFor("text:Unsent draft");
+  await app.hover("text:Original message");
+  await app.press("id:message-actions >> label:Edit");
+  await app.waitFor("id:rewind-banner");
+  // Move focus out of the rich editor so the timeline owns Find.
+  await app.keyboard.press("f6");
+  await app.keyboard.press("mod+f");
+  await app.waitFor("id:timeline-search-bar");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:timeline-search-bar"));
+  expect(app.shows("id:rewind-banner")).toBe(true);
+  await app.press("id:rewind-banner >> label:Cancel");
+  await app.waitFor("text:Unsent draft");
+  expect(app.storage().rewind).toBe(undefined);
 });

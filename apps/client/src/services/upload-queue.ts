@@ -1,4 +1,4 @@
-import type { AttachmentView } from "@yuki/client-contracts";
+import type { AttachmentView, TaskDraftStatus } from "@yuki/client-contracts";
 import type { UploadState } from "@yuki/client-contracts/composer-doc";
 import type { Uploads } from "../components/editor";
 import type { useHost } from "./host";
@@ -116,34 +116,42 @@ export async function uploadTaskFiles(
 }
 
 /**
- * What becomes of the files pasted into a task's description before the task existed, now that
- * it does: sent (`uploadTaskFiles`), and those that were put on the description. Returns how many
- * are not on the task: the ones that could not be sent, or all of them when none could be put on.
- * The task is made all the same; the caller says the count, and they can be added again from the
- * task's page.
+ * The board may start a todo immediately. Keep a new task in the backlog until the
+ * same update can claim all its files and release it. A partial upload stays parked.
  */
-export async function landTaskFiles(
+export function prepareTaskSubmission(
   host: Host,
-  taskId: string,
   description: string,
   files: readonly { id: string; file: File }[],
-): Promise<number> {
-  if (files.length === 0) return 0;
-  const { uploaded, failed } = await uploadTaskFiles(host, taskId, files);
-  let missing = failed;
-  if (uploaded.length > 0) {
+  requested: TaskDraftStatus,
+): {
+  initialStatus: TaskDraftStatus;
+  finish: (taskId: string) => Promise<number>;
+} {
+  const initialStatus: TaskDraftStatus =
+    files.length > 0 ? "backlog" : requested;
+  async function finish(taskId: string): Promise<number> {
+    if (files.length === 0) {
+      return 0;
+    }
+    const { uploaded, failed } = await uploadTaskFiles(host, taskId, files);
+    if (uploaded.length === 0) {
+      return files.length;
+    }
     try {
       await host.call("tasks", "update", {
         taskId,
         description,
         attachments: uploaded.map((file) => file.id),
+        initialAttachments: true,
+        ...(failed === 0 && requested === "todo" ? { status: "todo" } : {}),
       });
+      return failed;
     } catch {
-      // Not one of them was put on the description: said of all of them.
-      missing = files.length;
+      return files.length;
     }
   }
-  return missing;
+  return { initialStatus, finish };
 }
 
 /**

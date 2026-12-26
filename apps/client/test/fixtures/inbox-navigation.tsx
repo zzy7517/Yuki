@@ -7,7 +7,13 @@ import type {
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { Fonts, Palette, SafeArea, palette } from "../../src/components";
+import {
+  Button,
+  Fonts,
+  Palette,
+  SafeArea,
+  palette,
+} from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { resumeComposerOutbox } from "../../src/pages/chat/composer-draft";
 import { Workspace } from "../../src/app/workspace";
@@ -98,6 +104,15 @@ void Promise.all([
   Storage.getItem("execution"),
   Storage.getItem("direct"),
   Storage.getItem("legacyPRs"),
+  Storage.getItem("failReadOnce").then((target) => {
+    if (!target) return;
+    const read = Storage.getItem.bind(Storage);
+    Storage.getItem = async (key) => {
+      if (key !== target) return read(key);
+      Storage.getItem = read;
+      throw new Error("Transient read failure");
+    };
+  }),
   // This app has its own test engine. Hold reads only for the two synthetic
   // tasks, so waiting on an unnecessary read cannot pass by timing luck.
   Storage.getItem("slowDraft").then((slow) => {
@@ -111,6 +126,7 @@ void Promise.all([
 ]).then(([storedSkin, unread, transcript, execution, direct, legacyPRs]) => {
   const layer = transcript === "layer";
   const messages: MessageView[] = JSON.parse(layer ? "[]" : transcript || "[]");
+  const held = messages.filter((message) => message.data.held === true);
   const board = transcript
     ? [
         detail("avatars", 83, "Change avatars"),
@@ -136,6 +152,7 @@ void Promise.all([
 
   function Fixture() {
     const host = createHost();
+    const grantLock = signal<(() => void) | undefined>(undefined);
     const target = <T,>(sections: T) => ({
       sections,
       revisions: {},
@@ -155,7 +172,15 @@ void Promise.all([
           ]
         : legacyPRs
           ? ["pullRequests.scan", "pullRequests.scanTask"]
-          : state.ops,
+          : held.length
+            ? [
+                "conversations.send",
+                "conversations.rewind",
+                "conversations.editQueuedLock",
+                "conversations.editQueuedUnlock",
+                "conversations.editQueuedSave",
+              ]
+            : state.ops,
       missing: transcript ? { "tasks.other": true } : state.missing,
       targets: {
         ...state.targets,
@@ -212,7 +237,11 @@ void Promise.all([
                         status: "idle",
                       },
                     ],
-                timeline: { messages, hasMore: false, held: [] },
+                timeline: {
+                  messages: messages.filter((message) => !message.data.held),
+                  hasMore: false,
+                  held,
+                },
               }),
             }
           : {}),
@@ -282,6 +311,7 @@ void Promise.all([
     host.address.set({ origin: "http://example.invalid" });
     resumeComposerOutbox(host);
     if (transcript) {
+      let finishUpload: (() => void) | undefined;
       host.call = async <T,>(
         _target: string,
         action: string,
@@ -315,6 +345,33 @@ void Promise.all([
         if (action === "ensureGlobalLeader")
           await Storage.setItem("ensured", "true");
         if (_target === "pullRequests") await Storage.setItem("prCall", action);
+        if (action === "editQueuedLock") {
+          await new Promise<void>((resolve) => grantLock.set(resolve));
+          grantLock.set(undefined);
+          return { conversationId: "group", locked: true } as T;
+        }
+        if (action === "editQueuedUnlock") {
+          await Storage.setItem("unlocked", JSON.stringify(args));
+          return { conversationId: "group", unlocked: true } as T;
+        }
+        if (_target === "conversations" && action === "attach") {
+          const { uploadId, name } = args as { uploadId: string; name: string };
+          if (name === "composer.test.tsx") {
+            const pending = new Promise<void>((resolve) => {
+              finishUpload = resolve;
+            });
+            await Storage.setItem("uploadWaiting", uploadId);
+            await pending;
+          }
+          return {
+            attachment: {
+              id: uploadId,
+              name,
+              size: 1,
+              contentType: "text/plain",
+            },
+          } as T;
+        }
         if (_target === "conversations" && action === "send") {
           await Storage.setItem("sent", JSON.stringify(args));
           const { clientId, text } = args as {
@@ -331,8 +388,15 @@ void Promise.all([
           await Storage.setItem("readChat", JSON.stringify(args));
         if (action === "retry")
           await Storage.setItem("retry", JSON.stringify(args));
-        if (action === "rewind")
+        if (action === "rewind") {
+          finishUpload?.();
+          if (await Storage.getItem("rejectFirstRewind")) {
+            await Storage.removeItem("rejectFirstRewind");
+            await Storage.setItem("refusedRewind", JSON.stringify(args));
+            throw new Error("Rewind refused");
+          }
           await Storage.setItem("rewind", JSON.stringify(args));
+        }
         return undefined as T;
       };
     } else answerInbox(host);
@@ -365,6 +429,12 @@ void Promise.all([
                 onChatRail={noop}
                 onFonts={noop}
               />
+              <If when={grantLock()}>
+                <Button
+                  label="Grant queue lock"
+                  onPress={() => grantLock()?.()}
+                />
+              </If>
               <NotificationHost />
             </SafeArea>
           </Fonts.Provider>

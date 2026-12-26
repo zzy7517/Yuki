@@ -38,6 +38,7 @@ import { hint } from "../../ui/tooltip";
 import type { CenterOpenActions } from "./center-tabs-state";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ChangesPane } from "./workspace-changes";
+import { workspaceTargetKey } from "./workspace-tree";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { inWorkspace, type FileReference } from "./workspace-links";
@@ -284,7 +285,6 @@ export function WorkspacePanel(props: {
 
   /** The two lists with their icon tabs, and the file opened over them. */
   function Body() {
-    const tab = state.tab;
     return (
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
@@ -338,8 +338,8 @@ export function WorkspacePanel(props: {
                           .sections()
                           .find(
                             (one) =>
-                              JSON.stringify(one.repo.target) ===
-                              JSON.stringify(change.target),
+                              workspaceTargetKey(one.repo.target) ===
+                              workspaceTargetKey(change.target),
                           )?.answer?.path ?? state.status()?.path,
                       mode: "diff",
                       from: change.from,

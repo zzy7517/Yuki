@@ -1,4 +1,4 @@
-import { BugReviewPicker } from "./bug-review";
+import { BugReviewPicker } from "./bug-review-picker";
 import { RuntimeButton } from "../settings/agents/runtime";
 import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
@@ -33,7 +33,7 @@ import {
 } from "../../services/agent-machine";
 import { leaderOf } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
-import { landTaskFiles } from "../../services/upload-queue";
+import { prepareTaskSubmission } from "../../services/upload-queue";
 import { createDescription, DescriptionBox } from "./description-box";
 import { taskFreeChats, taskGroups } from "./task-place";
 
@@ -259,7 +259,13 @@ export function NewTask(props: {
     if (!ready()) return;
     busy.set(true);
     const text = description.read();
-    const pending = description.pendingFiles();
+    const requested = start() === "backlog" ? "backlog" : "todo";
+    const submission = prepareTaskSubmission(
+      host,
+      text,
+      description.pendingFiles(),
+      requested,
+    );
     const convId = chosenConversation();
     const projId = convId && !free() ? "" : shownProjectId();
     const gitMachine = isGitProject() ? projectMachineId() : undefined;
@@ -277,7 +283,7 @@ export function NewTask(props: {
             dependsOn: waitsFor().map((task) => ({ task })),
           },
         ],
-        status: start() === "backlog" ? "backlog" : "todo",
+        status: submission.initialStatus,
         ...(projId ? { projectId: projId } : {}),
         ...(gitMachine ? { machineId: gitMachine } : {}),
         ...(!parent() && !isGitProject() ? directories.args() : {}),
@@ -285,12 +291,7 @@ export function NewTask(props: {
       }),
     );
     const made = result?.tasks[0];
-    // The task is made, whatever becomes of its pictures: those not put on it are counted and
-    // said below, and can be added again from its page.
-    const missing =
-      made && pending.length > 0
-        ? await landTaskFiles(host, made.id, text, pending)
-        : 0;
+    const missing = made ? await submission.finish(made.id) : 0;
     busy.set(false);
     if (made) {
       props.onClose();

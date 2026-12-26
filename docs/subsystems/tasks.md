@@ -83,11 +83,23 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 定向验证可运行 `pnpm exec vitest run apps/host/test/bug-review.test.ts apps/host/test/task-runs.test.ts apps/host/test/ssh-agents-worktrees.test.ts packages/reposcan/test/workspace-guard.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
 
+## 新任务的描述附件
+
+[新建任务](../../apps/client/src/pages/tasks/new-task.tsx)和[确认草稿](../../apps/client/src/pages/chat/task-draft-detail.tsx)共用 [prepareTaskSubmission](../../apps/client/src/services/upload-queue.ts)。没有待传文件时按用户选择创建。有文件时先创建积压任务，上传成功后通过一次 `tasks.update` 绑定文件并按原选择开工。部分失败时保留成功的文件并停留在积压区。主机收到 `initialAttachments` 时检查任务仍在积压区、描述未改且没有绑定其他文件，冲突时拒绝更新。见[上传提交测试](../../apps/client/test/upload-queue.test.ts)和[执行者实收测试](../../apps/host/test/task-runs.test.ts)。
+
 ## 任务聊天时间线
 
 `task_run` 拥有排队与启动前状态，`message` 表只持久化真实因果顺序的消息，不再在 `run_queued` 时提前写入 `queued` 回复行。[任务对话](../../apps/host/src/tasks/conversation.ts)在完成初始提示与记忆装配（并在进入串行队列后合并等待期间新到达的开工前输入）后，同步调用 [TaskChats.reserveReply](../../apps/host/src/tasks/chats.ts) 在时间线末尾创建执行者回复行，由 [Engine.turn](../../apps/host/src/conversations/engine.ts) 转为 `working` 并注册 `work.active` 后再触发 `run_started`，避免推送未就绪的中间帧，并确保开工前到达的所有消息（Leader `record` / `steer` / `queue`、用户消息、跨 Worker 留言和系统提示）在持久化 `seq` 上严格早于执行回复。SSH 重连复挂（`resume`）时复用已有进行中的回复行；在 `queued`/`starting` 阶段即失败或被带原因中断时，[TaskChats.runEvent](../../apps/host/src/tasks/chats.ts)在清空待处理输入前于末尾补写终态回复行并保留 `inputIds`，静默撤回不留空行。排队与启动中的成员状态由 [Tasks.pendingMemberStatus](../../apps/host/src/tasks/index.ts) 经 [Views.membersOf](../../apps/host/src/conversations/views.ts) 投影，重试幂等、并发写入守卫与无 `messageId` 停止由 [ConversationSchedule](../../apps/host/src/conversations/execution.ts) 协同 `task_run` 完成。
 
 客户端[任务详情](../../apps/client/src/pages/tasks/task-detail-state.ts)从 `task.runs` 派生处于 `queued`/`starting` 的 `pendingRun`，由[会话页](../../apps/client/src/pages/chat/conversation.tsx)在对应回复行尚未出现时透传给[对话时间线](../../apps/client/src/pages/chat/conversation-timeline.tsx)在列表尾部渲染状态卡，并在主机声明 `tasks.interrupt` 时支持直接停止，真实回复行到达后无缝替换。对于升级前旧库中已预留 `seq` 的历史任务，[聊天索引](../../apps/client/src/pages/chat/insert-message.tsx)依据 `run_started` 时间戳在展示层将早于开工的各类顶层消息统一归位到预留回复上方（对新模型零重排），且避免将早于开工的旧留言误判为运行中插话或阶段汇报。分页、已读游标、未读计数、插话归属和跳转均以持久化 `seq` 为准。验证见[任务运行测试](../../apps/host/test/task-runs.test.ts)、[任务聊天布局](../../apps/client/test/task-chat-ordering.test.tsx)和[插话归属](../../apps/client/test/insert-message.test.ts)。
+
+插话仍在等运行时答复时，用户也可以停止该轮。任务聊天与内部评论沿用[会话投递规则](sessions.md#运行中收到排队消息)，按原轮次的停止原因判断迟到的拒收能否转为排队。停止之后新发的指令保留自己的投递机会。
+
+### 等待依赖时收到消息
+
+[TaskRunner](../../apps/host/src/tasks/runner.ts) 的 `#pendingStart` 根据当前任务、依赖图和执行者的历史会话决定是否用待投递的消息启动运行。首次执行和显式重跑都要检查依赖。消息唤醒只有找到可续接的旧会话才能跳过首次执行的检查。尚无会话时，即使上一条排队记录已被手动中断，新消息也要等依赖满足。评审者的答复沿用独立队列。
+
+上游取消时，[TaskBoard](../../apps/host/src/tasks/board.ts) 的 `blockOnCancelled` 撤回排队中的首次执行或重跑，保留 [conversation_input](../../apps/host/src/conversations/queue.ts) 中的消息。系统因依赖标记的 `blocked` 任务会继续接收消息，直到 `#settle` 确定阻塞原因消失，再检查其余依赖。执行者开工时按序接收积压消息，经运行时确认开始才消费。用户对下游聊天执行「全部停止」会清除仍在等待的输入，即使此时没有运行。
 
 ### 重启接回与不可逆中断的单次安全续跑
 
@@ -109,7 +121,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - 设置页的[磁盘统计](../../packages/reposcan/src/layerfs/storage.ts)只读本机或远端执行机的任务根目录。工作区扫描保留原有目录大小（Linux 用 `du -sb`，包含共享文件），另按任务记录、规范路径、项目和分支匹配 LayerFS 2 的 Linux host 写入层。每次扫描在执行机上读一次登记表，无法确认归属时显示占用未知。自动清理不读取这些统计，清理判断也不使用它们。
 - Beta 页 LayerFS 详情按机器汇总所有项目的共享库和当前 daemon 的数字写入层数据库，按文件系统已分配的块统计，包含 SQLite 日志与共享内存文件。模板、工具和独立依赖缓存不计入。数据库可能有空闲页，文件系统也可能共享物理块，不能据此预测删除可释放的空间。缺少写入层统计时仅展示共享库，缺少共享库统计时隐藏汇总。验证见 [layerfs-storage.test.ts](../../packages/reposcan/test/layerfs-storage.test.ts)。
 - 挂载槽位探测、上限调整与安全卸载由 [slots.ts](../../packages/reposcan/src/layerfs/slots.ts) 和 [unmountLayer](../../packages/reposcan/src/layerfs/workspace.ts) 提供，本机与 SSH 远端共用同一实现。`worktreeInventory` 附带当前机器的 `layerSlots`（`mountedCount` / `maxWorkspaces` / `daemonRunning`）与按路径标记的 `layerMounted`（未启用且无活跃挂载时不附加冗余字段），由 [WorkspaceCleanup](../../apps/host/src/tasks/cleanup.ts) 经 `workspaces` 状态推送至「设置 → 工作区」；`layerGuide` 同步在 `checks.slots` 下发槽位信息供「设置 → Beta」展示。`workspaces.unmountFinished` 仅对无活跃运行的已结束（`done` / `cancelled` 或已归档）任务执行 `workspace commit` 后再 `workspace unmount`（绝不传 `--discard` 或 `--force`，也不删除 `.layerfs/<task>.json` 或分支快照），遇 `Busy` 或运行中任务安全跳过并回报计数。`layerfs.setLimit`（[setLayerLimit](../../apps/host/src/tasks/layerfs.ts)）校验整数 `1–256` 后调用 `layerfs machine update <linux-host|macos-host> --workspaces <K> --detail --json`；`layerfs 2.0.0` 在 `host` 守护进程存活时返回 `InUse`（即使已卸载完仍需等待守护进程空闲退出），不强杀守护进程，按 `reason: "inUse"` 如实回传并提示先卸载挂载待其空闲退出后保存，新上限在下次守护进程启动时生效。验证见 [layerfs-slots.test.ts](../../packages/reposcan/test/layerfs-slots.test.ts)、[cleanup-run.test.ts](../../apps/host/test/cleanup-run.test.ts) 与 [layerfs.test.ts](../../apps/host/test/layerfs.test.ts)。
-- [prepareLayer](../../packages/reposcan/src/layerfs/workspace.ts) 在执行机的 `worktrees/.layerfs/` 保管任务记录和私有 Store。常规任务按目录、Git 对象格式及当前锁文件依赖缓存指纹（含 `DEPS_CACHE_VERSION` 版本号）复用同一基础快照，升级依赖缓存布局版本后自动失效旧版基础快照，不再把 Git 提交或全量远端跟踪引用编入快照键；命中已有基础快照时仅在挂载目录内增量 `git fetch --quiet --prune` 并检出目标提交与远端引用（从上游任务或丢弃脏改动重建的独立快照仍按提交单独建立）。从本地 Git 对象检出跟踪文件，仅复用已完成的锁文件依赖缓存。冷安装仍在任务目录中进行。主目录的脏文件、忽略文件和 Git 配置不会整目录导入。任一远端 URL 含内嵌凭据都会被拒绝，非 `origin` 远端引用一并同步；清理与本机/远端 `DepsTidy` 会按上限自动回收未引用的基础快照项目与失效记录。
+- [prepareLayer](../../packages/reposcan/src/layerfs/workspace.ts) 在执行机的 `worktrees/.layerfs/` 保管任务记录和私有 Store。常规任务按目录、Git 对象格式及当前锁文件依赖缓存指纹（含 `DEPS_CACHE_VERSION` 版本号）复用同一基础快照，升级依赖缓存布局版本后自动失效旧版基础快照，不再把 Git 提交或全量远端跟踪引用编入快照键；命中已有基础快照时仅在挂载目录内增量 `git fetch --quiet --prune` 并检出目标提交与远端引用（从上游任务或丢弃脏改动重建的独立快照仍按提交单独建立）。从本地 Git 对象检出跟踪文件，仅复用已完成的锁文件依赖缓存。冷安装仍在任务目录中进行。主目录的脏文件、忽略文件和 Git 配置不会整目录导入。任一远端 URL 含内嵌凭据都会被拒绝，非 `origin` 远端引用一并同步；清理与本机/远端 [DepsTidy](../../packages/reposcan/src/deps-tidy.ts) 会按上限自动回收未引用的基础快照项目与失效记录。
 - 在 LayerFS 工作空间内启动的本机与远端会话通过 [`layerfsSessionEnv`](../../packages/reposcan/src/layerfs/workspace.ts) 在用户未显式配置 `pnpm_config_verify_deps_before_run` 时默认注入 `pnpm_config_verify_deps_before_run=warn`（不覆盖用户自定义值；运行时拒绝 `env` 选项时干净回退），避免 `pnpm@12+` 隐式运行 `verifyDepsBeforeRun` 并在 FUSE 上并发删除 `node_modules/.pnpm` 触发上游 EIO 锁死。
 - 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。首次新建任务时与普通 Git worktree 共用基准分支上游快进解析（仍不修改项目本地 HEAD）。
 - 运行中每分钟、结束时、面板提交后和正常卸载前尝试保存文件系统快照。**保存范围含任务中新写入的忽略文件**，勿把凭据写入任务目录。工作区保存和 Git 提交彼此独立。守护进程崩溃时只能恢复最近成功保存的内容。主机离线期间不会调度远端定时保存。
@@ -171,7 +183,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 `later` 是仅允许用户手动切入的未结束状态（[`status.ts`](../../apps/host/src/tasks/status.ts) 中 `reviewed: false, workable: false`，数据库迁移 [`0070-task-later-status.sql`](../../apps/host/src/migrations/0070-task-later-status.sql)）：
 
-- **运行与静默**：切入 `later` 不中断运行中的轮次，也不清理或卸载工作区；后台运行完成、调用 `finish_task`、附属 Bug Review 结算、发起 `ask_user` 或上游依赖取消时均保持 `later` 状态不变，总结照常写入该任务聊天，但退出收件箱与「待我处理」且不主动唤醒全局 Leader。
+- **运行与静默**　切入 `later` 不中断正在启动或执行的轮次，也不清理或卸载工作区。即使用户在 `starting` 期间切入，[`TaskBoard.executorStarted`](../../apps/host/src/tasks/board.ts) 也会在写入事务中读取最新状态，保留 `later`。后台运行完成、调用 `finish_task`、附属 Bug Review 结算、发起 `ask_user` 或上游依赖取消时均保持 `later` 状态不变，总结照常写入该任务聊天，但退出收件箱与「待我处理」且不主动唤醒全局 Leader。
 - **用户唤醒**：只有用户手动改状态、在任务聊天发送非 `record` 消息或回答挂起提问时（[`board.ts`](../../apps/host/src/tasks/board.ts) `recordMessage` / [`questions.ts`](../../apps/host/src/tasks/questions.ts) `answer`），才会自动转为 `in_progress` 并恢复执行；其他智能体或系统消息不改变 `later` 状态。
 - **权限与父子关系**：Agent 工具不能将任务设为 `later`；子任务切入 `later` 不改写纯计划父任务的状态（[`board.ts`](../../apps/host/src/tasks/board.ts) `update`、[`graph.ts`](../../apps/host/src/tasks/graph.ts) `derive`）。
 - **排序与时间边界**：纯状态切入 `later`、`done` 或 `cancelled` 时保留原 `updated_at` 且不抬升 `lastActivityAt`（[`store.ts`](../../apps/host/src/tasks/store.ts) `TaskStore.update` 与 `SELECT_TASK`），避免老任务或其所属项目在搁置/关闭时跳到列表顶部；时间线 `task_activity` 记录、`completedAt`、收件箱清理、实时同步及 `archiveStale` 自动归档静默期仍按实际状态变更时间正常生效。离开上述状态或产生真实进展（编辑内容、评论、新运行等）时照常刷新 `updated_at` 与 `lastActivityAt`。

@@ -6,7 +6,7 @@ import type {
 import type { Point, ViewStyle } from "nsh";
 import type { Layout } from "../components";
 import type { CreateChat } from "./project-folder";
-import { computed, safeArea, signal, View } from "nsh";
+import { computed, effect, safeArea, signal, View } from "nsh";
 import { Sheet } from "nsh/base";
 import {
   Button,
@@ -207,10 +207,13 @@ export function FreeChatsControl(props: {
     open.set(next);
   }
 
-  createDismissable({
-    onDismiss: () => show(false),
-    enabled: () =>
-      open() && !menu() && !renaming() && !resetting() && !archiving(),
+  // A disabled stack entry still blocks Escape in the editor underneath it.
+  effect(() => {
+    if (!open()) return;
+    createDismissable({
+      onDismiss: () => show(false),
+      enabled: () => !menu() && !renaming() && !resetting() && !archiving(),
+    });
   });
 
   function archive(group: ConversationSummary) {

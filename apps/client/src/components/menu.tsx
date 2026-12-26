@@ -27,8 +27,10 @@ import { menuMotion } from "./motion";
 import { screenInsets } from "./safe-area";
 import { SmoothScroll } from "./smooth-scroll";
 import { colors, focusRing, Screen } from "./theme";
-import { control, icon, radius, shadow, space, weight } from "./tokens";
-import { Icon, Label } from "./text";
+import { icon, radius, shadow, space, weight } from "./tokens";
+import { Icon, Label } from "../ui/text";
+import { canHover, touchScreen, touchRow } from "./pointer";
+export { canHover, touchSlop, touchScreen, touchRow } from "./pointer";
 
 /** The grabber atop a phone sheet. */
 const grabberWidth = 36;
@@ -65,43 +67,6 @@ export function menuEngine(
 ): MenuEngine {
   if (presentation === "popup") return desktop ? "menu" : "popover";
   return "sheet";
-}
-
-interface MediaQueryHost {
-  matchMedia?: (query: string) => { matches: boolean };
-}
-
-/** Whether a browser's primary pointer matches `query`, else `fallback`. */
-function pointerMatches(query: string, fallback: boolean) {
-  if (platform.os !== "web") return fallback;
-  const match = (globalThis as MediaQueryHost).matchMedia?.(query);
-  return match ? match.matches : fallback;
-}
-
-/**
- * A finger is the pointer: menu rows and tap areas grow to the touch size,
- * whatever the layout (it does not change how a menu shows).
- */
-export const touchScreen = pointerMatches(
-  "(pointer: coarse)",
-  !platform.desktop,
-);
-
-/**
- * The pointer can rest over a view, so hover feedback means something there;
- * a touch would leave it behind. NSH reports no pointer capability, so a
- * native app counts its desktops (a mouse), a browser asks its media query.
- */
-export const canHover = pointerMatches("(hover: hover)", platform.desktop);
-
-/** The least height of a menu row a finger presses, in a popup. */
-export const touchRow = control.touch;
-
-/** Expand a compact control's hit area without moving the surrounding labels. */
-export function touchSlop(height: ViewStyle["height"], coarse = touchScreen) {
-  if (!coarse || typeof height !== "number" || height >= control.touch)
-    return undefined;
-  return Math.ceil((control.touch - height) / 2);
 }
 
 /** What a submenu's page holds: its title, and its rows, built on demand. */
