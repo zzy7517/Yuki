@@ -1,6 +1,6 @@
 import { computed, Scroll, signal, View } from "nsh";
-import { colors, row } from "../components/theme";
-import { border, control, radius, space, weight } from "../components/tokens";
+import { colors, row } from "./theme";
+import { border, control, radius, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { CopyButton } from "./copy-button";

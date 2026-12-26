@@ -2,16 +2,9 @@ import type { WindowRef } from "nsh/desktop";
 import type { ViewStyle } from "nsh";
 import { Image, View, windowSize } from "nsh";
 import logo from "../../assets/Yuki-Logo.png";
-import { colors, row } from "../components/theme";
-import type { light } from "../components/theme";
-import {
-  border,
-  control,
-  icon,
-  sizes,
-  space,
-  weight,
-} from "../components/tokens";
+import { colors, row } from "./theme";
+import type { light } from "./theme";
+import { border, control, icon, sizes, space, weight } from "./tokens";
 import { Label } from "./text";
 import {
   chromeBackdrop,

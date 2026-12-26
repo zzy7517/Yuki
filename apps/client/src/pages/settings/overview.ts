@@ -11,7 +11,7 @@ import type {
   UpgradeStatusView,
   WorkspaceSections,
 } from "@yuki/client-contracts";
-import type { IconName } from "../../components/icons";
+import type { IconName } from "../../ui/icons";
 import type { Message } from "../../i18n";
 import type { Features } from "../../services/features";
 import type { AppearanceProps } from "./appearance";

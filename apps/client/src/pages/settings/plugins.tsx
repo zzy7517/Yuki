@@ -2,7 +2,7 @@ import type {
   HostPluginCapability,
   HostPluginView,
 } from "@yuki/client-contracts";
-import type { IconName } from "../../components/icons";
+import type { IconName } from "../../ui/icons";
 import type { SettingsSection } from "./overview";
 import { computed, signal, View } from "nsh";
 import {

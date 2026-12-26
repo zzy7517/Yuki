@@ -5,7 +5,7 @@ import type {
   SshHostView,
 } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
-import type { IconName } from "../../../components/icons";
+import type { IconName } from "../../../ui/icons";
 import type { Layout } from "../../../components";
 import { keymap } from "nsh";
 import { cleanup, effect, signal, untracked, View } from "nsh";
@@ -21,8 +21,8 @@ import {
   row,
   SmoothScroll,
 } from "../../../components";
-import { shownWhile } from "../../../components/pending";
-import { Spinner } from "../../../components/spinner";
+import { shownWhile } from "../../../ui/pending";
+import { Spinner } from "../../../ui/spinner";
 import { StatusDot } from "../../../components/status-dot";
 import {
   control,

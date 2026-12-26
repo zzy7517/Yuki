@@ -1,10 +1,9 @@
 import { expect, open, test } from "nsh/test";
 import {
-  dotFace,
-  dotSize,
   type LinearStatusKind,
   linearStatusSvg,
 } from "../src/components/status-dot";
+import { dotFace, dotSize } from "../src/ui/status-dot";
 
 const fixture = "./fixtures/status-dot.tsx";
 

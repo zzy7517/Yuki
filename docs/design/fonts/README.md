@@ -24,7 +24,7 @@
 
 主线把 `systemFont` 直接指向 `monospaceFont`。英文在整句中占固定宽度，单词之间的空格偏宽，500 字重也没有对应的字体文件。分开后，侧栏「Design review 设计评审」在同一字号下由约 164 px 缩到 139 px。聊天仍用 Yuki 的正文行高，桌面 14/24、手机 15/26，给汉字和标点留出空间。界面和聊天共用 Geist，和外观页已有的两项设置一致。字体文件已在仓库中，这次重新加载三个静态字重，Web 包增加 138,052 字节字体资源。
 
-[完整字体顺序见设计规范第 4 节](../../DESIGN.md#4-字体和分工)。`apps/client/src/components/theme.ts` 统一定义字体栈，`ui/text.tsx`、`components/text.tsx`、`components/editor/look.ts` 和 `components/editor/plugins/rich-text.ts` 分别供标签、Markdown、富文本编辑和显示使用。代码块桌面 13/22、手机 14/24。Yuki 没有 Orca 的独立终端，命令输入输出走 `pages/chat/run/tool-code.tsx`。工作区文件编辑和 diff 各自使用等宽栈。变更列表的文件名、目录和任务栏的分支名也明确选用等宽，手机任务栏间距由 8 px 收到 4 px。
+[完整字体顺序见设计规范第 4 节](../../DESIGN.md#4-字体和分工)。`apps/client/src/ui/theme.ts` 统一定义字体栈，`ui/text.tsx`、`components/text.tsx`、`components/editor/look.ts` 和 `components/editor/plugins/rich-text.ts` 分别供标签、Markdown、富文本编辑和显示使用。代码块桌面 13/22、手机 14/24。Yuki 没有 Orca 的独立终端，命令输入输出走 `pages/chat/run/tool-code.tsx`。工作区文件编辑和 diff 各自使用等宽栈。变更列表的文件名、目录和任务栏的分支名也明确选用等宽，手机任务栏间距由 8 px 收到 4 px。
 
 ## Orca 源码对照
 

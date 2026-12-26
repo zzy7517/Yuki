@@ -30,7 +30,7 @@ import {
   Screen,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { Spinner } from "../../components/spinner";
+import { Spinner } from "../../ui/spinner";
 import { LinearStatusIcon } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";

@@ -1,8 +1,8 @@
 import type { JSX, TextStyle } from "nsh";
-import type { IconName } from "../components/icons";
-import type { light, TextVariant } from "../components/theme";
+import type { IconName } from "./icons";
+import type { light, TextVariant } from "./theme";
 import { Image, Text, View } from "nsh";
-import { iconPaths } from "../components/icons";
+import { iconPaths } from "./icons";
 import {
   colors,
   densityDefaults,
@@ -11,8 +11,8 @@ import {
   monoFontFamily,
   textFaces,
   textSmoothing,
-} from "../components/theme";
-import { icon, opacity, space, tracking, weight } from "../components/tokens";
+} from "./theme";
+import { icon, opacity, space, tracking, weight } from "./tokens";
 
 export function Label(props: {
   children?: JSX.Element | string | number;

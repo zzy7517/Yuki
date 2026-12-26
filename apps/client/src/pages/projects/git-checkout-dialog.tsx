@@ -23,8 +23,8 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { shownWhile } from "../../components/pending";
-import { Spinner } from "../../components/spinner";
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
 import { showToast } from "../../components/toast";
 import {
   border,

@@ -9,7 +9,7 @@ import {
   Label,
   row,
 } from "../../components";
-import { MenuRow } from "../../components/menu";
+import { MenuRow } from "../../ui/menu-frame";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";

@@ -1,12 +1,7 @@
-import type { Wheel } from "../src/components/rolling-number";
+import type { Wheel } from "../src/ui/rolling-number";
 import { expect, open, test } from "nsh/test";
 import { motion } from "../src/components/motion";
-import {
-  retarget,
-  turn,
-  wheelsAt,
-  wrap,
-} from "../src/components/rolling-number";
+import { retarget, turn, wheelsAt, wrap } from "../src/ui/rolling-number";
 
 // A rolling number: where each wheel turns to (pure), and the number as drawn, on a manual clock
 // (the wheels turn on the engine, docs/DESIGN.md §12).

@@ -18,7 +18,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import {
   border,
   control,

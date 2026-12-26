@@ -4,7 +4,7 @@ import type {
 } from "@yuki/client-contracts";
 import { computed, type JSX, View } from "nsh";
 import { Button, colors, grow, Icon, Label, row } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, shortDateTime } from "../../services/time-format";

@@ -1,4 +1,4 @@
-import type { IconName } from "../components/icons";
+import type { IconName } from "../ui/icons";
 import type { Message } from "../i18n";
 import type { Features } from "../services/features";
 

@@ -1,7 +1,7 @@
 import { View } from "nsh";
-import { colors } from "../components/theme";
+import { colors } from "./theme";
 import { Label } from "./text";
-import { radius, space, weight } from "../components/tokens";
+import { radius, space, weight } from "./tokens";
 
 /** A dark multi-line tooltip box shared by usage hover targets across Settings and Tasks. */
 export function HintBox(props: { lines: string[] }) {

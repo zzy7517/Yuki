@@ -10,7 +10,7 @@ import {
   Screen,
   SkeletonReveal,
 } from "../../src/components";
-import { settled } from "../../src/components/pending";
+import { settled } from "../../src/ui/pending";
 import { space } from "../../src/components/tokens";
 import { Widget } from "../../src/pages/chat/widgets/widget";
 import { PersonaStep } from "../../src/pages/onboarding/persona-step";

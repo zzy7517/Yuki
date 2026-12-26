@@ -11,19 +11,11 @@ import {
   windowSize,
 } from "nsh";
 import { Dialog } from "nsh/base";
-import { Regular } from "../components/density";
-import { fade, fadeIn, fadeOut, motion, passing } from "../components/motion";
-import { screenInsets } from "../components/safe-area";
-import { colors, fill, row } from "../components/theme";
-import {
-  control,
-  icon,
-  layer,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../components/tokens";
+import { Regular } from "./density";
+import { fade, fadeIn, fadeOut, motion, passing } from "./motion";
+import { screenInsets } from "./safe-area";
+import { colors, fill, row } from "./theme";
+import { control, icon, layer, radius, shadow, space, weight } from "./tokens";
 import { createDismissable } from "./behaviors";
 import { CloseButton } from "./button";
 import { noWindowChrome, WindowChrome } from "./desktop-frame";

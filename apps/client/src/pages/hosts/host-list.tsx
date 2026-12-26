@@ -9,8 +9,8 @@ import {
   Label,
   row,
 } from "../../components";
-import { canHover } from "../../components/menu";
-import { shownWhile } from "../../components/pending";
+import { canHover } from "../../ui/pointer";
+import { shownWhile } from "../../ui/pending";
 import { StatusDot } from "../../components/status-dot";
 import {
   control,

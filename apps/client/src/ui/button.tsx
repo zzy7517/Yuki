@@ -1,21 +1,13 @@
 import type { ViewRef, ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
-import type { light, TextVariant } from "../components/theme";
+import type { IconName } from "./icons";
+import type { light, TextVariant } from "./theme";
 import { keymap, View } from "nsh";
-import { pickerTarget } from "../components/element-picker";
-import { touchSlop } from "../components/pointer";
-import { shownWhile } from "../components/pending";
-import { Spinner, SpinningIcon } from "../components/spinner";
-import { colors, densityDefaults, row } from "../components/theme";
-import {
-  icon,
-  opacity,
-  radius,
-  shadow,
-  sheen,
-  space,
-  weight,
-} from "../components/tokens";
+import { pickerTarget } from "./element-picker";
+import { touchSlop } from "./pointer";
+import { shownWhile } from "./pending";
+import { Spinner, SpinningIcon } from "./spinner";
+import { colors, densityDefaults, row } from "./theme";
+import { icon, opacity, radius, shadow, sheen, space, weight } from "./tokens";
 import { useText } from "../i18n";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";

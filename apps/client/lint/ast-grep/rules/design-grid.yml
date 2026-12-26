@@ -7,7 +7,7 @@ note: |
   the component (`const rowHeight = 52`), and on the grid. Or the line says why it is not:
   `// design-value: <reason>`.
 ignores:
-  - src/components/tokens.ts
+  - src/ui/tokens.ts
 rule:
   kind: variable_declarator
   all:

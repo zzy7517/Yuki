@@ -55,7 +55,7 @@ import {
   pluginActionLabel,
   pluginActionsOf,
 } from "../plugins";
-import { iconPaths, type IconName } from "../components/icons";
+import { iconPaths, type IconName } from "../ui/icons";
 import { useModels } from "../services/models";
 import { fade, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";

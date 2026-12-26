@@ -84,6 +84,8 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
 
+[订阅读取](../../apps/host/src/subscription/route.ts)按机器和账号配置选择数据源，远端不可用时只报告该机器的错误。[升级检查](../../apps/host/src/upgrade/busy.ts)汇总本机重启会打断的任务、聊天与定时计划。已经可以重接的守护进程会话不阻塞升级。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。
@@ -126,7 +128,7 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 - 生产代码里的能力来自 hello，不来自客户端常量。
 - 还没连上过时，个别入口可以先占着位置（`everConnected` 为假）。一旦连上，以主机这份名单为准。
-- 文案和设计值不在这一页。它们对齐 [docs/DESIGN.md](../DESIGN.md)，由 `pnpm lint:client` 扫。
+- 页面按主机能力决定展示哪些操作，再把数据和回调传给界面组件。[组件分层](../DESIGN.md#10-组件)、文案和设计值由 `pnpm lint:client` 检查。
 
 ## 现有验证命令
 

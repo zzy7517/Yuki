@@ -1,9 +1,9 @@
 import type { ViewStyle } from "nsh";
-import type { TextVariant } from "../components/theme";
+import type { TextVariant } from "./theme";
 import { View } from "nsh";
-import { colors, focusRing, row } from "../components/theme";
-import { chosenFade, hoverFade } from "../components/motion";
-import { border, radius, shadow, space, weight } from "../components/tokens";
+import { colors, focusRing, row } from "./theme";
+import { chosenFade, hoverFade } from "./motion";
+import { border, radius, shadow, space, weight } from "./tokens";
 import { createRovingFocus } from "./behaviors";
 import { Label } from "./text";
 

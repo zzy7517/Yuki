@@ -24,7 +24,7 @@ import {
 import { Badge } from "../../../ui/badge";
 import { SearchField } from "../../../ui/search-field";
 import { showToast } from "../../../components/toast";
-import { shownWhile } from "../../../components/pending";
+import { shownWhile } from "../../../ui/pending";
 import {
   control,
   icon,

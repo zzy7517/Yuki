@@ -1,16 +1,8 @@
 import type { JSX, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { touchScreen } from "../components/pointer";
-import { colors, row } from "../components/theme";
-import {
-  border,
-  control,
-  icon,
-  radius,
-  shadow,
-  space,
-  weight,
-} from "../components/tokens";
+import { touchScreen } from "./pointer";
+import { colors, row } from "./theme";
+import { border, control, icon, radius, shadow, space, weight } from "./tokens";
 import { createDismissable } from "./behaviors";
 import { Button } from "./button";
 import { Label } from "./text";

@@ -11,7 +11,7 @@ import {
   View,
 } from "nsh";
 import { motion } from "./motion";
-import { Icon } from "../ui/text";
+import { Icon } from "./text";
 
 // The app's one spinner (#380): the icon set's `spinner`, turning on the engine for as long as
 // it is drawn (docs/DESIGN.md §12: nothing perpetual runs per frame in the app). When the user

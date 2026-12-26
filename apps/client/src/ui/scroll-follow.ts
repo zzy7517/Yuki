@@ -1,6 +1,8 @@
 import type { ScrollRef, WheelEvent } from "nsh";
-import { reduceMotion } from "nsh";
-import { onWindows } from "../app/platform";
+import { platform, reduceMotion } from "nsh";
+
+// Browsers already smooth wheel input. Only native Windows needs our glide.
+export const onWindows = platform.os === "windows";
 
 /** New messages glide, unless the user asked for less motion. */
 export function animateFollow(reduceMotion: boolean) {

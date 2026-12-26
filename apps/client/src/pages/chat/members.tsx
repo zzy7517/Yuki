@@ -22,16 +22,8 @@ import {
 import { AgentFace } from "../../components/agent-face";
 import { CheckControl } from "../../ui/selection-controls";
 import { EmptyState } from "../../components/empty-state";
-import {
-  canHover,
-  inSheet,
-  MenuFrame,
-  MenuRow,
-  MenuRule,
-  touchRow,
-  touchScreen,
-  touchSlop,
-} from "../../components/menu";
+import { inSheet, MenuFrame, MenuRow, MenuRule } from "../../ui/menu-frame";
+import { canHover, touchRow, touchScreen, touchSlop } from "../../ui/pointer";
 import { CloseButton } from "../../ui/button";
 import { showToast } from "../../components/toast";
 import {

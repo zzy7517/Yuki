@@ -3,7 +3,7 @@ language: tsx
 severity: error
 message: Avoid pastel status boxes (TONE-024); use neutral surface, hairline border, and semantic linear icons.
 ignores:
-  - src/components/theme.ts
+  - src/ui/theme.ts
   - src/components/palettes.ts
   - src/pages/chat/workspace-diff.tsx
 rule:

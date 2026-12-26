@@ -1,0 +1,17 @@
+id: module-source
+language: tsx
+rule:
+  any:
+    - inside:
+        any:
+          - kind: import_statement
+          - kind: export_statement
+          - kind: import_require_clause
+        field: source
+    - inside:
+        kind: arguments
+        inside:
+          kind: call_expression
+          has:
+            field: function
+            regex: ^(import|require)$

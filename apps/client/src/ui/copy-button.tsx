@@ -1,5 +1,5 @@
 import type { ViewStyle } from "nsh";
-import type { light } from "../components/theme";
+import type { light } from "./theme";
 import { cleanup, Clipboard, signal } from "nsh";
 import { uiText } from "../i18n";
 import { Button } from "./button";

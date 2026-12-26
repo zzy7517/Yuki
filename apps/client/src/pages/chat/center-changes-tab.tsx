@@ -40,7 +40,6 @@ import {
   untracked,
   View,
 } from "nsh";
-import { onWindows } from "../../app/platform";
 import {
   Button,
   colors,
@@ -53,7 +52,7 @@ import {
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { hostIdentity } from "../../services/host-storage-key";
-import { wheelScroll } from "../../components/scroll-follow";
+import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 import {
   border,
   control,

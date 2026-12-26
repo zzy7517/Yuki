@@ -1,9 +1,6 @@
 import type { JSX, ViewProps, ViewStyle } from "nsh";
 import { context, View } from "nsh";
-import {
-  selectShown,
-  takeShownCopies,
-} from "../components/editor/shown-selection";
+import { selectShown, takeShownCopies } from "./shown-selection";
 
 const InSelectable = context<boolean>(false);
 

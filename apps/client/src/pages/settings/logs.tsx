@@ -14,7 +14,7 @@ import {
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
-import { MenuRow } from "../../components/menu";
+import { MenuRow } from "../../ui/menu-frame";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";

@@ -22,7 +22,7 @@ import {
   Screen,
   SmoothScroll,
 } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import {
   control,
   icon,

@@ -2,7 +2,7 @@ import { effect, keymap, platform, Scroll, signal, View } from "nsh";
 import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { FocusAreas } from "../../app/focus-areas";
 import { AgentFace } from "../../components/agent-face";
-import { canHover, touchSlop } from "../../components/menu";
+import { canHover, touchSlop } from "../../ui/pointer";
 import { chosenFade, hoverFade } from "../../components/motion";
 import {
   dotSize,

@@ -1,5 +1,5 @@
 export { Badge, UnreadPill } from "./badge";
-export { StatusDot, dotSize } from "../components/status-dot";
+export { StatusDot, dotSize } from "./status-dot";
 export { Banner, type BannerTone } from "./banner";
 export { BackButton, Button, CloseButton } from "./button";
 export { Callout, WarningLine } from "./callout";
@@ -42,7 +42,6 @@ export {
   SettingTitle,
 } from "./setting";
 export { CheckControl, ToggleSwitch } from "./selection-controls";
-export { PaneHandle } from "./split-pane";
 export { Card, Separator } from "./surface";
 export { Segmented, Tabs } from "./tabs";
 export { Caption, Icon, Label, RowChevron } from "./text";

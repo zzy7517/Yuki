@@ -10,9 +10,8 @@ import {
   View,
   type ViewStyle,
 } from "nsh";
-import { onWindows } from "../../app/platform";
 import { grow, Icon, Label, type Layout, row, Screen } from "../../components";
-import { wheelScroll } from "../../components/scroll-follow";
+import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 import { control, icon, space } from "../../components/tokens";
 import { DisclosureMark } from "../../ui";
 import { createPressable } from "../../ui/behaviors";

@@ -6,7 +6,7 @@ import type {
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
 import { effect } from "nsh";
-import { shownWhile } from "../components/pending";
+import { shownWhile } from "../ui/pending";
 import { localizedText, uiText } from "../i18n";
 import { follow, useHost } from "./host";
 import { problemText } from "./problem-text";

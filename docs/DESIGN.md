@@ -28,13 +28,13 @@
 | 对话框                             | `ui/dialog.tsx` 的 `Modal`；要确认的用 `ui/dialogs.tsx` 的 `ConfirmDialog`；改一个名字的用 `FieldDialog`                                | §7、§10、§12  |
 | 标签页、分段切换                   | `ui/tabs.tsx` 的 `Tabs`（下划线 / 侧栏）、`Segmented`                                                                                   | §10、§12      |
 | 复选、单选、开关                   | `ui/selection-controls.tsx` 的 `CheckControl`、`ToggleSwitch`                                                                           | §10           |
-| 徽标、状态点                       | `ui/badge.tsx` 的 `Badge`；`components/status-dot.tsx` 的 `StatusDot`（`running` 空心环，`failed` 是叉）                                | §9            |
+| 徽标、状态点                       | `ui/badge.tsx` 的 `Badge`；`ui/status-dot.tsx` 的 `StatusDot`（`running` 空心环，`failed` 是叉）                                        | §9            |
 | 一条提示或警告                     | `ui/callout.tsx` 的 `Callout`、`WarningLine`                                                                                            | §10、§13      |
 | 列表行、段头                       | `ui/list-row.tsx` 的 `ListRow`、`SectionHeader`；设置里的实体行用 `pages/settings/section.tsx` 的 `EntityRow`                           | §10           |
 | 设置项（名字、控件）、设置的一组   | `ui/setting.tsx` 的 `SettingRow`、`SettingGroup`（一张卡，标题在卡外）；控件用 `settingTriggerStyle`、`settingFieldStyle`               | §10、§13      |
 | 折叠                               | `ui/disclosure.tsx` 的 `Disclosure`                                                                                                     | §12           |
 | 空状态                             | `ui/empty.tsx` 的 `Empty`（一句灰字加最多一个按钮）；会加载、会失败的用 `components/empty-state.tsx` 的 `EmptyState`                    | §10、§13      |
-| 等待                               | `components/spinner.tsx` 的 `Spinner`，或 `Button busy`；多步骤的用 `components/progress-notification.tsx`                              | §12           |
+| 等待                               | `ui/spinner.tsx` 的 `Spinner`，或 `Button busy`；多步骤的用 `components/progress-notification.tsx`                                      | §12           |
 | 通知、撤销                         | `components/toast.tsx`（带 `action`）                                                                                                   | §12           |
 | 卡片、分隔线                       | `ui/surface.tsx` 的 `Card`、`Separator`                                                                                                 | §8            |
 | 复制                               | `ui/copy-button.tsx` 的 `CopyButton`                                                                                                    | §10           |
@@ -44,11 +44,11 @@
 | 键盘（Esc、方向键、打字定位）      | `ui/behaviors/`，不要自己写；替换输入框的卡片接窗口级的按键用 `pages/chat/card-keys.ts`                                                 | §12           |
 | 新页面、改壳、改导航               | `app/workspace.tsx`、`navigation/`；页面只管自己的内容                                                                                  | §11           |
 | 界面文案、术语                     | `i18n/messages/*.ts` 的 `[en, zh]` 元组                                                                                                 | §13、§14      |
-| 取一个数（颜色、间距、字号、圆角） | `components/tokens.ts`、`components/theme.ts`                                                                                           | §3 到 §8、§15 |
-| 改主题、主题的推导                 | `components/theme.ts`、`components/palettes.ts`                                                                                         | §3            |
+| 取一个数（颜色、间距、字号、圆角） | `ui/tokens.ts`、`ui/theme.ts`                                                                                                           | §3 到 §8、§15 |
+| 改主题、主题的推导                 | `ui/theme.ts`、`ui/colors.ts`、`components/theme.ts`、`components/palettes.ts`                                                          | §3            |
 | 自己的主题：导入、导出、存本机     | `components/local-themes.ts`（主题只是数据）；外观页的主题卡在 `pages/settings/appearance.tsx`，小窗口在 `theme-preview.tsx`            | §3            |
 | 亮暗两套                           | 新颜色写进主题支持的每种模式，或由主题推出来                                                                                            | §3            |
-| 动效                               | `components/motion.ts` 的 `motion`，处处尊重 `reduceMotion()`                                                                           | §12           |
+| 动效                               | `ui/motion.ts` 的 `motion`，处处尊重 `reduceMotion()`                                                                                   | §12           |
 | 评审一屏                           | §12 末尾的清单                                                                                                                          | §12           |
 | 要和这份文档不一样                 | 先写进 §17 决定记录，再动代码                                                                                                           | §17           |
 | 产品/主机行为的硬约束              | `docs/adr/` 里按编号写；§17 只留一行并链过去                                                                                            | ADR、§17      |
@@ -96,7 +96,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 3. 颜色
 
-内置主题用 `components/theme.ts` 的 `light` 和 `dark`，本地主题经 `components/palettes.ts` 的 `ofSet` 映射到相同的颜色角色。一个名字一对值、组件只说名字（`c().ink`、`tone="muted"`）。**必须**：组件里不写十六进制、`rgb()`，也不在 token 后面拼透明度（`${c().warning}1f`），要就加进两套里（§15 的 `design-color` 拦这个）。下表的值取自 `theme.ts`，改了那里这份表就旧了，以代码为准。
+内置主题用 `ui/theme.ts` 的 `light` 和 `dark`，本地主题经 `components/palettes.ts` 的 `ofSet` 映射到相同的颜色角色。一个名字一对值、组件只说名字（`c().ink`、`tone="muted"`）。**必须**：组件里不写十六进制、`rgb()`，也不在 token 后面拼透明度（`${c().warning}1f`），要就加进两套里（§15 的 `design-color` 拦这个）。下表的值取自 `theme.ts`，改了那里这份表就旧了，以代码为准。
 
 | 名字                                                                | 用在哪                                                                                                                                            | 亮                                                      | 暗                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------- |
@@ -155,7 +155,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 桌面工作区「文件」页签里，[目录名和文件名](../apps/client/src/pages/chat/workspace-list.tsx)使用界面字体（`small`），完整路径仍用等宽字体。每行最小高度和虚拟列表的预估高度同取 `control.sm`。每层缩进 `space[8]`，最多计八层。文件行预留展开箭头的位置，使同层的图标和名称分别对齐。图标用 `icon.md`，与名称相隔 `space[4]`。手机和平板保留等宽名称、单色图标和 `control.md` 行高。
 
-外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
+外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`ui/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 
 - 界面首选用户指定的字体。未指定时显示「自动」。macOS、iOS 和网页先尝试 `-apple-system`、BlinkMacSystemFont。之后各端依次尝试 Inter Variable、Segoe UI、Roboto、中文屏显栈（MiSans、HarmonyOS Sans SC、OPPO Sans、系统中文）、`system-ui`、`sans-serif`。
 - 等宽依次尝试用户指定的等宽字体、IBM Plex Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、中文屏显栈、`monospace`。
@@ -186,7 +186,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 6. 间距、控件高度、图标尺寸
 
-全部在 `components/tokens.ts`，这里是唯一写数的地方：
+下表的数值统一定义在 `ui/tokens.ts`。
 
 | 名字        | 值                                                                                                      | 说明                                                                                  |
 | ----------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
@@ -200,7 +200,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | `sizes`     | `sidebar` 288、`tabletList` 320、`rail` 64、`panel` 360、`header` 48、`sectionHeader` 40、`phoneNav` 64 | 壳的固定尺寸（§11）                                                                   |
 | `scrollbar` | `bar` 10、`inset` 2、`thumbMin` 32                                                                      | 应用自己画的滚动条（§8）：槽的宽、滑块四周的留白（滑块 6 宽、离边 2）、滑块最短的长度 |
 
-不是 token 的长度（一行的最小高、一列的宽、对话框的宽）是各自组件里有名字的常量，也在网格上（§15 的 `design-grid`）：`ui/dialog.tsx` 的 `dialogWidth`（`sm` 360、`md` 448、`lg` 560、`xl` 640），`ui/list-row.tsx` 的 `listRowHeight` 56，`ui/menu.tsx` 的 `menuWidth` 172，`components/menu.tsx` 的 `touchRow` 44，`ui/empty.tsx` 的 `emptyWidth`（`narrow` 320、`wide` 448），`pages/settings/settings.tsx` 的设置浮层 768 × 576、目录列 192。
+不是 token 的长度（一行的最小高、一列的宽、对话框的宽）是各自组件里有名字的常量，也在网格上（§15 的 `design-grid`）：`ui/dialog.tsx` 的 `dialogWidth`（`sm` 360、`md` 448、`lg` 560、`xl` 640），`ui/list-row.tsx` 的 `listRowHeight` 56，`ui/menu.tsx` 的 `menuWidth` 172，`ui/pointer.ts` 的 `touchRow` 44，`ui/empty.tsx` 的 `emptyWidth`（`narrow` 320、`wide` 448），`pages/settings/settings.tsx` 的设置浮层 768 × 576、目录列 192。
 
 **必须**：网格是 1、2 或 4 的倍数；别处写一个数要带 `// design-value: 理由`。**应该**：一列里的间距只用一个值，一行里的也只用一个；图标默认取密度的值，不另给。
 
@@ -216,7 +216,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | `xl`   | 对话框                                                                                                        |
 | `pill` | 它包的东西高度的一半：状态徽标、开关（菜单里自己画的那一个也是）、单选、状态点、滚动条的滑块                  |
 
-**必须**：行和表头不带圆角，一个角说「这浮在页面上」，行没有浮；贴边的东西（手机的抽屉、平板的侧抽屉、手机上整页的设置）不带圆角，它们没有角。**必须**：只有 `MenuFrame`（`components/menu.tsx`，`ActionMenu` 和各页自己的菜单都建在它上面）和 `Modal` 自己给手机抽屉留直角，别处不写 `borderRadius: 0`。不是抽屉的菜单，角（`md`，与行内 `sm` 悬停胶囊同心）和阴影（`shadow.popover`）由 `MenuFrame` 给，调用处不各写一遍，所以没有一个菜单是直角的或贴在页面上的。
+**必须**：行和表头不带圆角，一个角说「这浮在页面上」，行没有浮；贴边的东西（手机的抽屉、平板的侧抽屉、手机上整页的设置）不带圆角，它们没有角。**必须**：只有 `MenuFrame`（`ui/menu-frame.tsx`，`ActionMenu` 和各页自己的菜单都建在它上面）和 `Modal` 自己给手机抽屉留直角，别处不写 `borderRadius: 0`。不是抽屉的菜单，角（`md`，与行内 `sm` 悬停胶囊同心）和阴影（`shadow.popover`）由 `MenuFrame` 给，调用处不各写一遍，所以没有一个菜单是直角的或贴在页面上的。
 
 组件直接使用 `tokens.ts` 的 `radius`，例如控件写 `radius.md`，状态点写 `radius.pill`。
 
@@ -251,7 +251,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 单 Leader 主机的侧栏项目行**不显示**项目 Leader 或回复者：项目名下没有副标题、标志或模型。项目的运行配置在项目设置里看（跟随全局 Leader 或单独覆盖），侧栏只保留项目名、折叠箭头、新建入口、任务数与未读。输入框底部的运行方式按钮把运行时名称换成同一套标志，模型、思考等级、机器和下拉箭头保持原样；没有标志时仍写运行时名称。桌面侧栏的全局 Leader 行和设置 › Leader › 默认 Leader 的当前按钮，在当前配置是 Codex 运行方式时同样用标志代替运行时名称，模型、思考等级和机器（按钮上原有的）仍写出，具名智能体的名称保留；其他运行方式仍写名称。侧栏窄于默认宽度时，全局 Leader 行上的这一段说明仍收起。选择菜单、其他设置页和具名智能体的头像加名称不改。
 
-**状态记号**统一用 `components/status-dot.tsx` 的 `StatusDot`（`dotSize` 8）。`Badge` 用行内图标和文字表示状态，任务沿用 `TaskGlyph`。未读计数单独用 `UnreadPill`。
+**状态记号**统一用 `ui/status-dot.tsx` 的 `StatusDot`（`dotSize` 8）。`Badge` 用行内图标和文字表示状态，任务沿用 `TaskGlyph`。未读计数单独用 `UnreadPill`。
 
 一般状态用实心点，进行中（`running`）用静止的空心环。失败或阻塞（`failed`）优先，画同宽的叉。比 `dotSize` 小的记号放不下叉时保留实心点，配文字说明。
 
@@ -277,51 +277,52 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **组件放在哪里**
 
-- 多个页面共用的展示和交互放在 `ui/`。组件接收展示所需的数据、当前状态和回调。跨页面共享的业务组件放在 `components/`，用明确的模块路径引入，避免通过自己的聚合出口形成循环依赖。
+- 多个页面共用的展示和交互放在 `ui/`。组件接收展示所需的数据、当前状态和回调。跨页面共享的业务组件放在 `components/`，例如读取栏宽偏好的 `PaneHandle`。
+- `components/` 可以使用 `ui/`，`ui/` 不能导入或转导出 `components/`。目录内部直接引用实现文件，避免通过自己的聚合出口形成循环依赖。页面原有的 `components/tokens.ts` 等入口仍可用。
 - 如果两处操作需要相同的领域判断，先在所属业务里共用逻辑。聊天的提议卡和手机审批页共用 `createProposal` 与 `ProposalActions`，实时工具步骤和执行记录共用 `ToolCallCard`。只有聊天用到的组件仍跟随聊天模块。
 - 页面决定哪些字段有业务含义、缺失值怎样解释、何时向主机提交。新增使用场景先查 [Tone UI 组件对照](tonenote-research.md#组件对照)，再决定扩展现有组件或补一个新组件。
 
-| 原语                                        | 用途                                    | 什么时候用                                                                                                     | 不要怎么用                                                                                |
-| ------------------------------------------- | --------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `Label`                                     | 一段字                                  | 所有文字                                                                                                       | 不给数字字号；`mono` 只给机器文本                                                         |
-| `Caption`                                   | 保留原文大小写的小标题                  | 分区标题、列头                                                                                                 | 不给一句话                                                                                |
-| `Icon`                                      | 图标集里的一枚（`components/icons.ts`） | 装饰时省 `accessibilityLabel`                                                                                  | 不自己画 SVG 当图标                                                                       |
-| `RowChevron`                                | 手机列表行末的箭头                      | 行通向一页                                                                                                     | 桌面上不用                                                                                |
-| `Button`                                    | 按钮                                    | `primary` 一屏一个；`plain` 是默认；`ghost` 给图标按钮和退出的路；`danger` 只在确认里                          | 不给取消、关闭配 `danger` 或快捷键                                                        |
-| `BackButton`、`CloseButton`                 | 返回、关闭                              | 标题栏、对话框                                                                                                 | 不换颜色                                                                                  |
-| `FilterBar`                                 | 已选条件和撤销操作                      | 由页面提供稳定 ID、可读名称与移除操作。多个条件可一起清除                                                      | 清除条件不连带重置搜索词或统计区间                                                        |
-| `createDataTable`、`DataTableToolbar`       | 多字段搜索、排序与匹配计数              | 页面先限定数据范围，筛选与排序后再分组，宽窄屏共用结果                                                         | 保留页面已有的清除和排序入口，避免重复按钮                                                |
-| `MasterDetailNav`                           | 详情里的前后导航                        | 按可见列表的 ID 顺序切换，首尾禁用越界操作                                                                     | 条目消失时不沿用旧下标选择其他条目                                                        |
-| `TimelineItem`                              | 执行记录与活动                          | 状态配文字，时间和耗时由业务层提供。重试与打开详情分开操作                                                     | 缺失耗时不填零，并行调用的耗时不能相加当作总时长                                          |
-| `Descriptions`                              | 一组只读键值                            | 任务草稿、审批参数、主机详情。手机默认上下排，宽屏对齐两列                                                     | 可编辑的内容用 `FormField`                                                                |
-| `CodeBlock`                                 | 只读片段与日志                          | `tailLines` 控制预览，复制保留原文和行尾                                                                       | 编辑和语法高亮用编辑器插件                                                                |
-| `KpiCard`                                   | 单项指标及比较                          | 数值和比较区间可换行，业务层提供格式化文案                                                                     | 成本增加不自动标成正面变化                                                                |
-| `Meter`                                     | 同组数据的相对大小                      | 同一组使用同一上限，行内同时给出准确值                                                                         | 传输进度用 `DownloadProgressBar`                                                          |
-| `Badge`                                     | 行内图标和文字                          | 状态、计数、标签                                                                                               | 不当按钮                                                                                  |
-| `StatusDot`                                 | 圆点；失败是叉，进行中是空心环          | 任何状态的记号                                                                                                 | 失败优先于进行中；失败不只换颜色                                                          |
-| `Chip`                                      | 可点、可删的小标签                      | 选中的成员、过滤器                                                                                             | 不拿来当徽标显示状态                                                                      |
-| `Callout`                                   | 带底色的一块提示                        | 表单上的错误、一条警告、一段说明                                                                               | 不拿来排版；能一行说完用 `WarningLine`                                                    |
-| `WarningLine`                               | 一行带警告标记的字                      | 行内、卡片里的提醒                                                                                             | —                                                                                         |
-| `CopyButton`                                | 复制                                    | 代码块、路径旁                                                                                                 | —                                                                                         |
-| `Card`、`Separator`                         | 一张卡、一条线                          | 分组                                                                                                           | 卡里不再套卡                                                                              |
-| `Disclosure`                                | 折叠                                    | 任何会折起来的标题（箭在标题前，§12）                                                                          | 不自己画箭头                                                                              |
-| `Empty`                                     | 空状态                                  | 一句灰字加最多一个按钮                                                                                         | 不放插画                                                                                  |
-| `EmptyState`                                | 一块区域的空、加载中、失败              | `page` 使用 `Empty`，`card`、`row` 使用带细线的卡。菜单无匹配项时用 `ui/empty.tsx` 的 `EmptyMenu` 显示一行提示 | 不画插画；不给第二个按钮（失败时是 Retry 和 Details）                                     |
-| `Header`                                    | 顶栏                                    | 页面、对话框、面板                                                                                             | 不在它上面叠别的东西                                                                      |
-| `ListRow`、`SectionHeader`                  | 一行、段头                              | 列表、设置的入口                                                                                               | 行里不放两个以上的动作                                                                    |
-| `ActionMenu`、`ActionItem`、`ActionSub`     | 菜单                                    | 行上的「更多」、筛选、排序、视图；一个决定的选项多、值才是重点时用 `ActionSub`                                 | 选中的项画勾不加底，底色只给指针所在的行；抽屉不塞超过一屏，选项多就分页                  |
-| `Popover`                                   | 锚在触发器上的浮层                      | 点开的一小块表单或选择                                                                                         | 要人做决定时用 `Modal`                                                                    |
-| `Tooltip`、`hint`                           | 悬停提示                                | 只给图标按钮起名                                                                                               | 不给已经有字的控件；重要的字不放这里                                                      |
-| `Field`、`FormField`                        | 输入框、带标签的表单字段                | 表单                                                                                                           | 错误用 `invalid` 和 `error`，不自己画红圈                                                 |
-| `SearchField`                               | 搜索框                                  | 列表、选择器的搜索                                                                                             | —                                                                                         |
-| `LayoutSelect`、`ModelSelect`               | 下拉                                    | 已知选项与可搜索下拉（`searchable` 走 `MenuFrame` + `SearchField` + `MenuRow`）；选模型用 `ModelSelect`        | —                                                                                         |
-| `CheckControl`、`ToggleSwitch`              | 复选、单选、开关                        | 表单、设置行                                                                                                   | 开关只给「开 / 关」                                                                       |
-| `SettingGroup`、`SettingRow`、`SettingCell` | 设置的一组、一项、卡里的一格            | 设置页里「名字、控件」的行：一组一张卡，行间一条细线，标题在卡外                                               | 列表型的节不用它；说明最多一行，拿不准不写；开关留在行尾，宽的控件（菜单、字段）标 `wide` |
-| `Tabs`、`Segmented`                         | 标签页、分段切换                        | 几块不同内容的页签用 `Tabs`；同一块东西换一个看法（总览 / 列表）用 `Segmented`                                 | 不拿 `Segmented` 当按钮组                                                                 |
-| `Modal`                                     | 对话框、抽屉、手机的整页                | 要人停下来做决定；手机的设置                                                                                   | 不拿它做提示                                                                              |
-| `ConfirmDialog`                             | 确认                                    | 不可撤销或危险的动作                                                                                           | 红色只在这里出现                                                                          |
-| `FieldDialog`                               | 改一个名字                              | 重命名                                                                                                         | —                                                                                         |
-| `PaneHandle`                                | 拖宽一栏                                | 桌面的侧栏、右栏                                                                                               | —                                                                                         |
+| 原语                                        | 用途                            | 什么时候用                                                                                                     | 不要怎么用                                                                                |
+| ------------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `Label`                                     | 一段字                          | 所有文字                                                                                                       | 不给数字字号；`mono` 只给机器文本                                                         |
+| `Caption`                                   | 保留原文大小写的小标题          | 分区标题、列头                                                                                                 | 不给一句话                                                                                |
+| `Icon`                                      | 图标集里的一枚（`ui/icons.ts`） | 装饰时省 `accessibilityLabel`                                                                                  | 不自己画 SVG 当图标                                                                       |
+| `RowChevron`                                | 手机列表行末的箭头              | 行通向一页                                                                                                     | 桌面上不用                                                                                |
+| `Button`                                    | 按钮                            | `primary` 一屏一个；`plain` 是默认；`ghost` 给图标按钮和退出的路；`danger` 只在确认里                          | 不给取消、关闭配 `danger` 或快捷键                                                        |
+| `BackButton`、`CloseButton`                 | 返回、关闭                      | 标题栏、对话框                                                                                                 | 不换颜色                                                                                  |
+| `FilterBar`                                 | 已选条件和撤销操作              | 由页面提供稳定 ID、可读名称与移除操作。多个条件可一起清除                                                      | 清除条件不连带重置搜索词或统计区间                                                        |
+| `createDataTable`、`DataTableToolbar`       | 多字段搜索、排序与匹配计数      | 页面先限定数据范围，筛选与排序后再分组，宽窄屏共用结果                                                         | 保留页面已有的清除和排序入口，避免重复按钮                                                |
+| `MasterDetailNav`                           | 详情里的前后导航                | 按可见列表的 ID 顺序切换，首尾禁用越界操作                                                                     | 条目消失时不沿用旧下标选择其他条目                                                        |
+| `TimelineItem`                              | 执行记录与活动                  | 状态配文字，时间和耗时由业务层提供。重试与打开详情分开操作                                                     | 缺失耗时不填零，并行调用的耗时不能相加当作总时长                                          |
+| `Descriptions`                              | 一组只读键值                    | 任务草稿、审批参数、主机详情。手机默认上下排，宽屏对齐两列                                                     | 可编辑的内容用 `FormField`                                                                |
+| `CodeBlock`                                 | 只读片段与日志                  | `tailLines` 控制预览，复制保留原文和行尾                                                                       | 编辑和语法高亮用编辑器插件                                                                |
+| `KpiCard`                                   | 单项指标及比较                  | 数值和比较区间可换行，业务层提供格式化文案                                                                     | 成本增加不自动标成正面变化                                                                |
+| `Meter`                                     | 同组数据的相对大小              | 同一组使用同一上限，行内同时给出准确值                                                                         | 传输进度用 `DownloadProgressBar`                                                          |
+| `Badge`                                     | 行内图标和文字                  | 状态、计数、标签                                                                                               | 不当按钮                                                                                  |
+| `StatusDot`                                 | 圆点；失败是叉，进行中是空心环  | 任何状态的记号                                                                                                 | 失败优先于进行中；失败不只换颜色                                                          |
+| `Chip`                                      | 可点、可删的小标签              | 选中的成员、过滤器                                                                                             | 不拿来当徽标显示状态                                                                      |
+| `Callout`                                   | 带底色的一块提示                | 表单上的错误、一条警告、一段说明                                                                               | 不拿来排版；能一行说完用 `WarningLine`                                                    |
+| `WarningLine`                               | 一行带警告标记的字              | 行内、卡片里的提醒                                                                                             | —                                                                                         |
+| `CopyButton`                                | 复制                            | 代码块、路径旁                                                                                                 | —                                                                                         |
+| `Card`、`Separator`                         | 一张卡、一条线                  | 分组                                                                                                           | 卡里不再套卡                                                                              |
+| `Disclosure`                                | 折叠                            | 任何会折起来的标题（箭在标题前，§12）                                                                          | 不自己画箭头                                                                              |
+| `Empty`                                     | 空状态                          | 一句灰字加最多一个按钮                                                                                         | 不放插画                                                                                  |
+| `EmptyState`                                | 一块区域的空、加载中、失败      | `page` 使用 `Empty`，`card`、`row` 使用带细线的卡。菜单无匹配项时用 `ui/empty.tsx` 的 `EmptyMenu` 显示一行提示 | 不画插画；不给第二个按钮（失败时是 Retry 和 Details）                                     |
+| `Header`                                    | 顶栏                            | 页面、对话框、面板                                                                                             | 不在它上面叠别的东西                                                                      |
+| `ListRow`、`SectionHeader`                  | 一行、段头                      | 列表、设置的入口                                                                                               | 行里不放两个以上的动作                                                                    |
+| `ActionMenu`、`ActionItem`、`ActionSub`     | 菜单                            | 行上的「更多」、筛选、排序、视图；一个决定的选项多、值才是重点时用 `ActionSub`                                 | 选中的项画勾不加底，底色只给指针所在的行；抽屉不塞超过一屏，选项多就分页                  |
+| `Popover`                                   | 锚在触发器上的浮层              | 点开的一小块表单或选择                                                                                         | 要人做决定时用 `Modal`                                                                    |
+| `Tooltip`、`hint`                           | 悬停提示                        | 只给图标按钮起名                                                                                               | 不给已经有字的控件；重要的字不放这里                                                      |
+| `Field`、`FormField`                        | 输入框、带标签的表单字段        | 表单                                                                                                           | 错误用 `invalid` 和 `error`，不自己画红圈                                                 |
+| `SearchField`                               | 搜索框                          | 列表、选择器的搜索                                                                                             | —                                                                                         |
+| `LayoutSelect`、`ModelSelect`               | 下拉                            | 已知选项与可搜索下拉（`searchable` 走 `MenuFrame` + `SearchField` + `MenuRow`）；选模型用 `ModelSelect`        | —                                                                                         |
+| `CheckControl`、`ToggleSwitch`              | 复选、单选、开关                | 表单、设置行                                                                                                   | 开关只给「开 / 关」                                                                       |
+| `SettingGroup`、`SettingRow`、`SettingCell` | 设置的一组、一项、卡里的一格    | 设置页里「名字、控件」的行：一组一张卡，行间一条细线，标题在卡外                                               | 列表型的节不用它；说明最多一行，拿不准不写；开关留在行尾，宽的控件（菜单、字段）标 `wide` |
+| `Tabs`、`Segmented`                         | 标签页、分段切换                | 几块不同内容的页签用 `Tabs`；同一块东西换一个看法（总览 / 列表）用 `Segmented`                                 | 不拿 `Segmented` 当按钮组                                                                 |
+| `Modal`                                     | 对话框、抽屉、手机的整页        | 要人停下来做决定；手机的设置                                                                                   | 不拿它做提示                                                                              |
+| `ConfirmDialog`                             | 确认                            | 不可撤销或危险的动作                                                                                           | 红色只在这里出现                                                                          |
+| `FieldDialog`                               | 改一个名字                      | 重命名                                                                                                         | —                                                                                         |
+| `PaneHandle`                                | 拖宽一栏                        | 桌面的侧栏、右栏                                                                                               | —                                                                                         |
 
 任务页的对话不另做原语：评论用 `Card`，系统事件是一行图标加灰字，运行行用 `Button` 和 `Icon`（状态、`步骤 · N`、时长、执行记录的图标按钮）。作者行不吸顶：这个滚动容器认 `position: sticky`，但钉不住。
 
@@ -340,10 +341,10 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | 对话框     | 居中                                              | 居中                                  | 从底部出来的抽屉，动作整宽叠放               |
 | 底部       | 整窗底栏（最左端纯图标设置按钮 + CLI 订阅源轮播） | 同桌面                                | 页签栏（`sizes.phoneNav`）                   |
 
-- **最小可点的高度按是不是触屏定**，不按布局定（`components/menu.tsx` 的 `touchScreen`）：能触摸的屏上，菜单的行和按钮至少 `control.touch`，在平板上也一样。
+- **最小可点的高度按是不是触屏定**，不按布局定（`ui/pointer.ts` 的 `touchScreen`）：能触摸的屏上，菜单的行和按钮至少 `control.touch`，在平板上也一样。
 - **密度**跟着位置走，不跟着布局走（§5）：侧栏和右栏在桌面上也是 compact。
 - **壳和页面分工**：`app/workspace.tsx` 和 `navigation/` 决定几栏、哪一栏在左边、页面怎么换；一个页面只说自己的内容。手机上一页压着一页：新的一页从边上滑进来盖住旧的，回去再滑走（`motion.pageIn` / `pageOut`）。
-- **宽度是用户的**：侧栏、右栏、任务属性栏可以拖（`PaneHandle`，`app/pane-width.ts` 记住）；对话内容的宽度在 `Appearance` 里选。
+- **宽度是用户的**：侧栏、右栏、任务属性栏可以拖（`components/split-pane.tsx` 的 `PaneHandle`，`app/pane-width.ts` 记住）；对话内容的宽度在 `Appearance` 里选。
 - 页面里**不要**自己按宽度判断「这里是右栏还是一页」，这是壳的事（§16 有一条没改完的）。
 - **桌面和平板的聊天列表按主项目分组。** 默认显示「全部」，也可只看单聊或群聊。只列有匹配聊天的项目。多项目聊天只在主项目下出现，悬停链接图标可查看关联项目。「已归档」在项目列表末尾。
 - **桌面侧栏展开时顶栏只写 Yuki，头像留在 Leader 行。** 折成窄条后，Leader 下方的[项目区域](../apps/client/src/navigation/project-work.tsx)仅列正在工作的智能体的运行时标志（§9）。任务须在进行中且本轮正在启动或执行，项目聊天只计正在回复的成员。按智能体 ID 合并，同一运行时的不同人分开显示。没有标志或没有工作就不占位。悬停和读屏可查智能体、项目与工作项。按下打开对应任务或聊天，有多项时先选择。可以从「自由聊天」浮层或经典视图的项目行新建项目聊天。
@@ -377,8 +378,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **指针和触屏**
 
-- **菜单里选中画勾，底色只给指针所在的行。** `checked` 是「这是选中的值」，画一个勾；悬停、按下的底色是「指针在这一行」，两件事不合并，选中的行不加底（`ui/menu.tsx`、`pages/tasks/menu.tsx`）。弹层里行的悬停底色是菜单里的一枚 chip：行离菜单两边 4、圆角，字的位置不变（`components/menu.tsx` 的 `MenuRow`）。
-- **悬停才出现的东西，触屏上要常显。** 行上的「更多」、复制、拖动的把手，用 `canHover`（`components/menu.tsx`）判断：能悬停才藏，不能就常显。**必须**：新写的悬停操作都走这一条。
+- **菜单里选中画勾，底色只给指针所在的行。** `checked` 是「这是选中的值」，画一个勾；悬停、按下的底色是「指针在这一行」，两件事不合并，选中的行不加底（`ui/menu.tsx`、`pages/tasks/menu.tsx`）。弹层里行的悬停底色是菜单里的一枚 chip：行离菜单两边 4、圆角，字的位置不变（`ui/menu-frame.tsx` 的 `MenuRow`）。
+- **悬停才出现的东西，触屏上要常显。** 行上的「更多」、复制、拖动的把手，用 `canHover`（`ui/pointer.ts`）判断：能悬停才藏，不能就常显。**必须**：新写的悬停操作都走这一条。
 - **点一下不挪页面，打字也不挪。** 读者眼睛所在的位置不因为自己点了一下而变：展开一行、加载更早的消息、内容在下面长出来，可见的内容留在原处。新消息进来，在底部的跟着走，往上翻过就不跟；输入框长高、键盘出来让视口变矮，在底部的还留在底部。**必须**：能收到上面插进来的内容、或者最后一行会长高的区域用 `List` 的 `maintainVisibleContentPosition`（对话页的时间线，`pages/chat/conversation-timeline.tsx`：自动跟随只容许离底部 2 点的舍入误差，已读另算），并在那一下按下、那一下按键时把它暂停，不然人点开的那一行会被顶出视口；`Scroll` 钉不住位置，这类区域不用它。滚过一屏给一条回去的路：对话页离底部超过一屏时，时间线右下角出「回到最新」；别的长页面是「回顶部」（还没做，§16）。
 - **聊天算已读，要人正在看。** 三个条件一起成立才把这条聊天标成已读：应用在前台并且窗口有焦点、这条聊天正开着、时间线停在底部附近（离底部 64 以内，新回复在屏幕上看得到）。退到后台、窗口没焦点、或者正在往上翻，回复来了就留着未读，等条件成立再标。正在写的回复不计入。归档的聊天不显示未读。
 - **手指至少 `control.touch`。** 触屏上小的按钮和菜单触发器用 `touchSlop(控件高度)` 算出两侧的 `hitSlop`。鼠标和已足够大的控件保持原有热区。
@@ -402,9 +403,9 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | 1 到 3 秒        | 禁用，加转圈或「正在…」 | `Button busy`（`shownWhile` 延后到 `motion.reveal` 才画，画了至少留 `motion.minShown`）；`Spinner` |
 | 3 秒以上，或多步 | 禁用，给阶段            | `components/progress-notification.tsx`（部署远端程序已经有阶段）                                   |
 
-**必须**：禁用是立刻的；可见的加载要等一等再出（`components/pending.ts` 的 `shownWhile`），快的时候不闪一下；等的时候画面是原来的样子（上一次的状态和它的话、原来的按钮，只是按不下），不先空一下，到了别处已经在进行的等待（打开页面时一个连接正在建立）则一打开就照实说；等完了，说过程的那些话（「正在连接…」、一行「正在扫描…」）立刻换成结果，不多留，只有转圈按 `motion.minShown` 留一下；按钮里的转圈占图标的位置，宽度不变。进行中的文案写「正在…」（§13）。
+**必须**：禁用是立刻的；可见的加载要等一等再出（`ui/pending.ts` 的 `shownWhile`），快的时候不闪一下；等的时候画面是原来的样子（上一次的状态和它的话、原来的按钮，只是按不下），不先空一下，到了别处已经在进行的等待（打开页面时一个连接正在建立）则一打开就照实说；等完了，说过程的那些话（「正在连接…」、一行「正在扫描…」）立刻换成结果，不多留，只有转圈按 `motion.minShown` 留一下；按钮里的转圈占图标的位置，宽度不变。进行中的文案写「正在…」（§13）。
 
-**动效**：处处问 `reduceMotion()`，开着的时候改了也跟着停；用户要少动时转圈站着不动，但「忙」还给读屏说。时长全在 `components/motion.ts` 的 `motion`，不另写。
+**动效**：处处问 `reduceMotion()`，开着的时候改了也跟着停；用户要少动时转圈站着不动，但「忙」还给读屏说。时长全在 `ui/motion.ts` 的 `motion`，不另写。
 
 交互参考 [Tone UI 对齐协议](https://tonenote.chendahuang.com/r/tone/guides/align.md)（TN-BRAND-111）。nsh 客户端用已有的主题、组件和动效接口实现。按键输入和即时筛选直接更新。过渡只写实际变化的属性，响应系统的减少动态效果设置。下表的时长单位为毫秒。
 
@@ -432,7 +433,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **验收完一项**：状态的圆先交叉淡成勾（`motion.check`），那一行亮一下（`services/completed.ts`，`motion.reflow` 那么久）再走。
 - **静止时没有在跑的动画**；列表重排 200 行时没有超过 50 毫秒的长任务。
 
-**循环的动效交给引擎**：转圈、流式回复的光标、骨架的扫光、数字的滚动，用 `createMotion().play(…, { iterations: "infinite" })`，或者 `AnimatedValue` 上的弹簧加派生的节点（`components/rolling-number.tsx`）。**必须**：不在应用里 `requestAnimationFrame` 加 `signal.set` 去跑一个循环，一个成员跑一小时不能把页面钉在每秒几十帧上。头像是静态的。
+**循环的动效交给引擎**：转圈、流式回复的光标、骨架的扫光、数字的滚动，用 `createMotion().play(…, { iterations: "infinite" })`，或者 `AnimatedValue` 上的弹簧加派生的节点（`ui/rolling-number.tsx`）。**必须**：不在应用里 `requestAnimationFrame` 加 `signal.set` 去跑一个循环，一个成员跑一小时不能把页面钉在每秒几十帧上。头像是静态的。
 
 **不夸口**：界面不说它没做的事。「已删除」只在主机回话以后说；进行中用过程的话，结果的话留给结果（§13）。
 
@@ -521,6 +522,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | `type-scale`        | 写了字号、行高；`Label` / `Caption` / `Markdown` 给了 `size` 而不是 `variant`                                 |
 | `interaction-style` | 强制全大写的文字样式、对所有属性做过渡、单独的背景滤镜                                                        |
 | `shared-no-pages`   | `ui/`、`components/`、`services/`、`i18n/` 从相对路径直接引用、转导出或动态加载 `pages/`                      |
+| `ui-no-components`  | `ui/` 通过相对路径引用、转导出或动态加载 `components/`，包括类型和聚合入口                                    |
 | `button-label`      | 页面、导航、应用壳及 UI 中声明 `role="button"` 的 `View` 缺少显式名称或使用空名称                             |
 | `copy-jsx`          | `Label`、`Text` 的直接文本和 `label`、`accessibilityLabel`、`title`、`hint`、`tooltip` 里的中英文字符串字面量 |
 | `copy-em-dash`      | `i18n/messages/*.ts` 的字符串里有破折号                                                                       |

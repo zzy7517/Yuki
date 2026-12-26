@@ -1,7 +1,6 @@
 import type { JSX, ViewRef, ViewStyle } from "nsh";
 import type { Layout } from "./theme";
 import {
-  cleanup,
   context,
   effect,
   platform,
@@ -10,7 +9,6 @@ import {
   signal,
   View,
 } from "nsh";
-import { hoverFade, pressFade } from "./motion";
 import {
   Menu,
   MenuItem,
@@ -19,18 +17,17 @@ import {
   Sheet,
   Submenu,
 } from "nsh/base";
-import { trackPopup } from "../ui/behaviors/dismissable";
+import { trackPopup } from "./behaviors/dismissable";
 import { uiText } from "../i18n";
 import { Compact } from "./density";
-import { EmptyMenu } from "../ui/empty";
-import { menuMotion } from "./motion";
+import { EmptyMenu } from "./empty";
+import { hoverFade, menuMotion, pressFade } from "./motion";
 import { screenInsets } from "./safe-area";
 import { SmoothScroll } from "./smooth-scroll";
 import { colors, focusRing, Screen } from "./theme";
 import { icon, radius, shadow, space, weight } from "./tokens";
-import { Icon, Label } from "../ui/text";
+import { Icon, Label } from "./text";
 import { canHover, touchScreen, touchRow } from "./pointer";
-export { canHover, touchSlop, touchScreen, touchRow } from "./pointer";
 
 /** The grabber atop a phone sheet. */
 const grabberWidth = 36;
@@ -39,28 +36,15 @@ const sheetMaxHeight = "80%";
 /** A popup's hover fill is a chip inside the menu, this far in from its sides. */
 const chipInset = space[4];
 
-/** How a menu shows: a sheet at the bottom of the screen, or a popup at its trigger. */
 type MenuPresentation = "sheet" | "popup";
 
-/**
- * How a menu shows in a layout. The layout decides, not the platform: a
- * phone's menu is the design's sheet at the bottom (full width, a grabber,
- * 52pt rows); a tablet's and a desktop's is a popup at the trigger, so an
- * iPad or an unfolded foldable, which draw the tablet layout, get the popup.
- */
+/** Layout chooses the presentation, including on tablets and foldables. */
 export function menuPresentation(layout: Layout): MenuPresentation {
   return layout === "phone" ? "sheet" : "popup";
 }
 
-/** The NSH component that draws a menu. */
 type MenuEngine = "menu" | "popover" | "sheet";
 
-/**
- * Which NSH component draws a presentation on this platform. A popup is
- * NSH's `Menu` on a desktop and a `Popover` on touch. A sheet is always
- * `Sheet`: unlike NSH's `Menu`, it lets a short menu keep the same framing
- * and minimum height as a long one.
- */
 export function menuEngine(
   presentation: MenuPresentation,
   desktop: boolean = platform.desktop,
@@ -69,43 +53,27 @@ export function menuEngine(
   return "sheet";
 }
 
-/** What a submenu's page holds: its title, and its rows, built on demand. */
 interface MenuPage {
+  id: string;
   title: string;
   content: () => JSX.Element | undefined;
 }
 
-/** The menu around a `MenuRow`: whether NSH's `Menu` draws it, how it shows, and how to close it. */
 const MenuHost = context<{
   native: boolean;
   sheet: boolean;
   close: () => void;
-  /** The submenu page shown in place of the root's rows, by its id; none at the root. */
-  page: () => string | undefined;
-  /** Shows a submenu's page in place (a sheet and a popover; NSH's `Menu` opens a flyout instead). */
-  push: (id: string) => void;
-  /** Back a page; at the root, closes the menu. */
-  back: () => void;
-  /** Where a `MenuSub` leaves its page, by id, for as long as it is drawn at the root. */
-  pages: Map<string, MenuPage>;
+  openPage: (page: MenuPage) => void;
 }>({
   native: true,
   sheet: false,
   close: () => {},
-  page: () => undefined,
-  push: () => {},
-  back: () => {},
-  pages: new Map(),
+  openPage: () => {},
 });
 
 /** Whether the menu around it is a sheet: rows take the sheet's padding. */
 export function inSheet() {
   return MenuHost().sheet;
-}
-
-/** The menu around a row: to open a submenu's page, go back, or close, as the engine does it. */
-export function useMenu() {
-  return MenuHost();
 }
 
 /** The grabber at the top of a sheet. */
@@ -184,30 +152,21 @@ export function MenuFrame(props: {
     props.onOpenChange?.(next);
   };
   const close = () => change(false);
-  // The page of a submenu shown in place of the root's rows (DESIGN §11: a submenu in a sheet or
-  // a popover replaces the page and has a back header). At the root, Back closes the menu.
-  const page = signal<string | undefined>(undefined);
-  const pages = new Map<string, MenuPage>();
-  const back = () => (page() ? page.set(undefined) : close());
+  // Sheets and popovers show one submenu in place. Native menus open their own flyouts.
+  const page = signal<MenuPage | undefined>(undefined);
+  const back = () => page.set(undefined);
   trackPopup(opened);
-  // A menu that closed is at its root next time.
   effect(() => {
-    if (!opened()) page.set(undefined);
+    if (!opened()) back();
   });
-  /** A close asked from outside the rows (the backdrop, Escape) leaves a page before the menu. */
+  // Backdrop and Escape dismiss the active page before closing the menu.
   const asked = (next: boolean) => {
-    if (!next && page()) {
-      page.set(undefined);
-      return;
-    }
-    change(next);
+    if (!next && page()) back();
+    else change(next);
   };
   const surfaceInsets = screenInsets();
   const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
-  // A popup grows out of its trigger's corner and goes back into it.
   const rise = () => menuMotion(props.align ?? "start", reduceMotion());
-  // A popup floats, whoever opens it: crisp Tone UI menu corner (`radius.md`), subtle hairline
-  // border (`border`), canvas surface, and popover shadow. A phone's sheet keeps its own edge.
   const popupStyle = (): ViewStyle => ({
     borderRadius: radius.md,
     borderWidth: 1,
@@ -244,30 +203,22 @@ export function MenuFrame(props: {
   };
   // The popover's rows scroll within the room on its side, as a menu's do.
   const room = signal<number | undefined>(undefined);
-  const shown = () => {
-    const id = page();
-    return id ? pages.get(id) : undefined;
-  };
   const contentBody = (native: boolean) => (
     <Compact>
-      {/* The root stays mounted while a page is shown, so its `MenuSub`s keep their pages
-          here; it is only not drawn. */}
-      <View
-        testID="menu-root"
-        style={{ display: shown() ? "none" : undefined }}
-      >
+      {/* Keep the root mounted so Back preserves the rows' local state. */}
+      <View testID="menu-root" style={{ display: page() ? "none" : undefined }}>
         {props.children}
         <If when={props.empty}>
           {(text) => <NoMenuChoices text={text()} native={native} />}
         </If>
       </View>
       <If when={page()}>
-        {(id) => (
-          <View testID={`menu-page:${id()}`}>
+        {(active) => (
+          <View testID={`menu-page:${active().id}`}>
             <If when={!sheet()}>
-              <MenuBack title={pages.get(id()!)?.title ?? ""} onBack={back} />
+              <MenuBack title={active().title} onBack={back} />
             </If>
-            {pages.get(id()!)?.content()}
+            {active().content()}
           </View>
         )}
       </If>
@@ -277,18 +228,10 @@ export function MenuFrame(props: {
     native,
     sheet: sheet(),
     close,
-    page: () => page(),
-    push: (id: string) => {
-      if (!native) page.set(id);
+    openPage: (next: MenuPage) => {
+      if (!native) page.set(next);
     },
-    back,
-    pages,
   });
-  const content = (native: boolean) => (
-    <MenuHost.Provider value={host(native)}>
-      {contentBody(native)}
-    </MenuHost.Provider>
-  );
   const viaMenu = () => (
     <Menu
       placement={props.sideMenu ? "right" : "bottom"}
@@ -303,7 +246,9 @@ export function MenuFrame(props: {
       backdropStyle={{ backgroundColor: c().sheetScrim }}
       trigger={props.trigger}
     >
-      {content(true)}
+      <MenuHost.Provider value={host(true)}>
+        {contentBody(true)}
+      </MenuHost.Provider>
     </Menu>
   );
   const viaPopover = () => (
@@ -321,7 +266,7 @@ export function MenuFrame(props: {
         popupEndingStyle={rise().ending}
         trigger={props.trigger}
       >
-        <If when={!shown() && props.header}>
+        <If when={!page() && props.header}>
           <Compact>{props.header}</Compact>
         </If>
         <SmoothScroll
@@ -373,10 +318,10 @@ export function MenuFrame(props: {
           backdropStyle={{ backgroundColor: c().sheetScrim }}
         >
           <Grabber />
-          <If when={shown()} else={props.sheetHeader}>
-            {(shown) => <MenuBack title={shown().title} onBack={back} />}
+          <If when={page()} else={props.sheetHeader}>
+            {(active) => <MenuBack title={active().title} onBack={back} />}
           </If>
-          <If when={!shown() && props.header}>
+          <If when={!page() && props.header}>
             <Compact>{props.header}</Compact>
           </If>
           <SmoothScroll
@@ -555,29 +500,21 @@ export function MenuRule(props: { style: ViewStyle }) {
   );
 }
 
-/**
- * A submenu of a `MenuFrame`: `trigger` is its row at the root, `children` its rows. Where NSH's
- * `Menu` draws the menu, NSH's `Submenu` opens them beside the trigger; in a sheet or a popover
- * the page replaces the root's rows in place, under a back header (DESIGN §11), and Back at the
- * root closes the menu. `id` names the page; `title` is what the back header says.
- */
+/** Build a page only when its row is selected. */
 export function MenuSub(props: {
   id: string;
   title: string;
-  /** The row at the root. It opens the page itself where the menu is not NSH's (`useMenu`). */
-  trigger: JSX.Element;
+  trigger: (open: () => void) => JSX.Element;
   children?: JSX.Element;
 }) {
   const host = MenuHost();
-  // Its page is left with the menu for as long as the row is drawn (the root stays mounted
-  // while a page is shown, so this holds then too).
-  const content = () => props.children;
-  host.pages.set(props.id, { title: props.title, content });
-  cleanup(() => {
-    if (host.pages.get(props.id)?.content === content)
-      host.pages.delete(props.id);
-  });
+  const open = () =>
+    host.openPage({
+      id: props.id,
+      title: props.title,
+      content: () => props.children,
+    });
   if (host.native)
-    return <Submenu trigger={props.trigger}>{props.children}</Submenu>;
-  return props.trigger;
+    return <Submenu trigger={props.trigger(open)}>{props.children}</Submenu>;
+  return props.trigger(open);
 }

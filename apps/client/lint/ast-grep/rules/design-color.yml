@@ -6,8 +6,8 @@ note: |
   A hex colour, rgb()/rgba() or an alpha pasted onto a token (`${c().warning}1f`) goes into the
   palette as a token (light and dark), or the line says why: `// design-value: <reason>`.
 ignores:
-  - src/components/tokens.ts
-  - src/components/theme.ts
+  - src/ui/tokens.ts
+  - src/ui/theme.ts
   - src/components/palettes.ts
 rule:
   any:

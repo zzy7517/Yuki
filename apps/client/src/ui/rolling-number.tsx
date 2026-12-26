@@ -11,7 +11,7 @@ import {
   View,
 } from "nsh";
 import { motion } from "./motion";
-import { Label } from "../ui/text";
+import { Label } from "./text";
 import { textFaces } from "./theme";
 
 // The wheels turn on the engine (docs/DESIGN.md §12): each wheel's position is an animated value

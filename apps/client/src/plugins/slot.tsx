@@ -23,8 +23,8 @@ import {
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Modal, dialogWidth } from "../ui/dialog";
-import { iconPaths, type IconName } from "../components/icons";
-import { SmoothScroll } from "../components/smooth-scroll";
+import { iconPaths, type IconName } from "../ui/icons";
+import { SmoothScroll } from "../ui/smooth-scroll";
 import { Icon, Label } from "../ui/text";
 import { colors, row } from "../components/theme";
 import {

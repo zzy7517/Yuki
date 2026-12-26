@@ -3,8 +3,8 @@ import { Scroll, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { hint } from "../../ui/tooltip";
-import { shownWhile } from "../../components/pending";
-import { Spinner } from "../../components/spinner";
+import { shownWhile } from "../../ui/pending";
+import { Spinner } from "../../ui/spinner";
 import { StatusDot } from "../../components/status-dot";
 import {
   avatar,

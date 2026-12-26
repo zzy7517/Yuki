@@ -10,7 +10,7 @@ import {
 } from "../../components";
 import { CheckControl } from "../../ui/selection-controls";
 import { EmptyState } from "../../components/empty-state";
-import { settled } from "../../components/pending";
+import { settled } from "../../ui/pending";
 import { icon, opacity, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";

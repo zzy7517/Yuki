@@ -10,16 +10,4 @@ files:
 rule:
   kind: string
   regex: ^["'](\.\.?/)+pages(/|["'])
-  any:
-    - inside:
-        any:
-          - kind: import_statement
-          - kind: export_statement
-        field: source
-    - inside:
-        kind: arguments
-        inside:
-          kind: call_expression
-          has:
-            field: function
-            kind: import
+  matches: module-source

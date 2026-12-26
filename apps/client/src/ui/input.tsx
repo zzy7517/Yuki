@@ -1,8 +1,8 @@
 import type { InputRef, JSX, TextStyle, ViewStyle } from "nsh";
 import { effect, reduceMotion, signal, untracked, View } from "nsh";
 import { Input } from "nsh/base";
-import { pickerTarget } from "../components/element-picker";
-import { curve, motion, passing } from "../components/motion";
+import { pickerTarget } from "./element-picker";
+import { curve, motion, passing } from "./motion";
 import {
   colors,
   fontFamily,
@@ -11,8 +11,8 @@ import {
   textFaces,
   textSmoothing,
   textStyle,
-} from "../components/theme";
-import { control, radius, space, weight } from "../components/tokens";
+} from "./theme";
+import { control, radius, space, weight } from "./tokens";
 import { Label } from "./text";
 
 /**

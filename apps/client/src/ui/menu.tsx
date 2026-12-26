@@ -1,31 +1,18 @@
 import type { JSX, ViewStyle } from "nsh";
-import type { IconName } from "../components/icons";
-import type { light } from "../components/theme";
+import type { IconName } from "./icons";
+import type { light } from "./theme";
 import { signal, View } from "nsh";
-import { pickerTarget } from "../components/element-picker";
+import { pickerTarget } from "./element-picker";
 import {
   inSheet,
   MenuFrame,
   menuPresentation,
   MenuRow,
   MenuSub,
-  useMenu,
-} from "../components/menu";
-import {
-  canHover,
-  touchRow,
-  touchScreen,
-  touchSlop,
-} from "../components/pointer";
-import { colors, focusRing, grow, row, Screen } from "../components/theme";
-import {
-  control,
-  icon,
-  opacity,
-  radius,
-  space,
-  weight,
-} from "../components/tokens";
+} from "./menu-frame";
+import { canHover, touchRow, touchScreen, touchSlop } from "./pointer";
+import { colors, focusRing, grow, row, Screen } from "./theme";
+import { control, icon, opacity, radius, space, weight } from "./tokens";
 import { useText } from "../i18n";
 import { Button } from "./button";
 import { Icon, Label } from "./text";
@@ -273,13 +260,7 @@ export function ActionItem(props: {
   );
 }
 
-/**
- * A submenu of an `ActionMenu`: one row at the root, its label and the value chosen (a sort's
- * order, a filter's scope) and a chevron, which opens its children as a page in place of the
- * root's rows, under a back header (DESIGN §11). Where NSH's `Menu` draws the menu they open
- * beside the row instead. Put a decision behind one when its options are many and the value
- * is what matters; a menu whose every option is on screen does not survive its third decision.
- */
+/** A decision with its current value on the root row and choices in a submenu. */
 export function ActionSub(props: {
   /** Names the page; unique in its menu. */
   id: string;
@@ -289,21 +270,20 @@ export function ActionSub(props: {
   disabled?: boolean;
   children?: JSX.Element;
 }) {
-  const host = useMenu();
   const value = () =>
     typeof props.value === "function" ? props.value() : props.value;
   return (
     <MenuSub
       id={props.id}
       title={props.label}
-      trigger={
+      trigger={(open) => (
         <MenuRow
           label={props.label}
           description={value()}
           disabled={props.disabled}
           closeOnSelect={false}
           style={itemStyle(false)}
-          onSelect={() => host.push(props.id)}
+          onSelect={open}
         >
           <Label variant="small" style={{ flex: 1 }}>
             {props.label}
@@ -322,7 +302,7 @@ export function ActionSub(props: {
           </If>
           <Icon name="right" size={icon.sm} tone="muted" />
         </MenuRow>
-      }
+      )}
     >
       {props.children}
     </MenuSub>

@@ -1,4 +1,4 @@
-import type { IconName } from "./icons";
+import type { IconName } from "../ui/icons";
 import type { ViewRef } from "nsh";
 import { computed, effect, keymap, signal, View } from "nsh";
 import { uiText } from "../i18n";

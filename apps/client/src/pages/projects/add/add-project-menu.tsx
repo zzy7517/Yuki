@@ -16,9 +16,9 @@ import {
   row,
   SmoothScroll,
 } from "../../../components";
-import { canHover } from "../../../components/menu";
+import { canHover } from "../../../ui/pointer";
 import { menuMotion } from "../../../components/motion";
-import { screenInsets } from "../../../components/safe-area";
+import { screenInsets } from "../../../ui/safe-area";
 import {
   control,
   icon,

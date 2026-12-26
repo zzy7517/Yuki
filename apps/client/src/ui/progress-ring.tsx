@@ -9,8 +9,8 @@ import {
   untracked,
   View,
 } from "nsh";
-import { motion } from "../components/motion";
-import { colors, fill } from "../components/theme";
+import { motion } from "./motion";
+import { colors, fill } from "./theme";
 import { hint } from "./tooltip";
 
 export type ProgressRingSize = "xs" | "sm" | "md" | "lg";

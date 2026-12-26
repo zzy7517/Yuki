@@ -26,7 +26,7 @@ import {
   type Layout,
 } from "../../components";
 import { hoverFade } from "../../components/motion";
-import { RollingNumber } from "../../components/rolling-number";
+import { RollingNumber } from "../../ui/rolling-number";
 import { LinearStatusIcon } from "../../components/status-dot";
 import {
   border,

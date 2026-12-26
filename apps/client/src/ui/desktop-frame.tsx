@@ -1,17 +1,10 @@
 import type { ResizeEdge, WindowRef, WindowState } from "nsh/desktop";
 import type { ViewProps, ViewStyle } from "nsh";
-import type { light } from "../components/theme";
+import type { light } from "./theme";
 import { colorScheme, context, effect, Image, platform, View } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
-import { colors, row } from "../components/theme";
-import {
-  border,
-  control,
-  icon,
-  layer,
-  opacity,
-  space,
-} from "../components/tokens";
+import { colors, row } from "./theme";
+import { border, control, icon, layer, opacity, space } from "./tokens";
 import { useText } from "../i18n";
 import { hint } from "./tooltip";
 

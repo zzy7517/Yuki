@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { smoothScrollProps } from "../src/components/smooth-scroll";
+import { smoothScrollProps } from "../src/ui/smooth-scroll";
 
 function fakeGlide() {
   const calls: string[] = [];

@@ -14,7 +14,7 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { ElementPicking } from "../../components/element-picker";
+import { ElementPicking } from "../../ui/element-picker";
 import {
   addLocalTheme,
   localId,

@@ -1,9 +1,9 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
-import { touchScreen } from "../components/pointer";
-import { StatusDot } from "../components/status-dot";
-import { colors, focusRing, row } from "../components/theme";
-import { border, control, space, weight } from "../components/tokens";
+import { touchScreen } from "./pointer";
+import { StatusDot } from "./status-dot";
+import { colors, focusRing, row } from "./theme";
+import { border, control, space, weight } from "./tokens";
 import { Label } from "./text";
 
 /** Each event has one primary action. Optional secondary actions are siblings, so

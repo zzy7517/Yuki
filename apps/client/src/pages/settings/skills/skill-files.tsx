@@ -11,7 +11,7 @@ import {
   textFaces,
   textStyle,
 } from "../../../components";
-import { canHover } from "../../../components/menu";
+import { canHover } from "../../../ui/pointer";
 import { hoverFade } from "../../../components/motion";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";

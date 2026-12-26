@@ -1,7 +1,7 @@
 import type { McpServerView } from "@yuki/client-contracts";
 import type { JSX, TextStyle } from "nsh";
 import { computed, openUrl, signal, View, windowSize } from "nsh";
-import { SmoothScroll } from "../../../components/smooth-scroll";
+import { SmoothScroll } from "../../../ui/smooth-scroll";
 import { useLibraryEffects } from "../library/controller";
 import { colors, Fonts, monoFontFamily, row } from "../../../components/theme";
 import { border, icon, space } from "../../../components/tokens";

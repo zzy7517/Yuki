@@ -1,10 +1,7 @@
 import type { Platform } from "nsh/test";
 import { expect, open, test } from "nsh/test";
-import {
-  menuEngine,
-  menuPresentation,
-  touchSlop,
-} from "../src/components/menu";
+import { menuEngine, menuPresentation } from "../src/ui/menu-frame";
+import { touchSlop } from "../src/ui/pointer";
 
 // A menu shows as the layout says, whatever the platform: the phone layout's is the sheet at
 // the bottom (its grabber on top), the tablet's and the desktop's a popup at the trigger.

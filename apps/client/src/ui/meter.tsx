@@ -1,6 +1,6 @@
 import { View } from "nsh";
-import { colors, type light } from "../components/theme";
-import { radius, space } from "../components/tokens";
+import { colors, type light } from "./theme";
+import { radius, space } from "./tokens";
 
 /** Keep small positive shares visible. The adjacent value stays exact. */
 export function meterPercent(value: number, max: number) {

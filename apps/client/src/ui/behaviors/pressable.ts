@@ -1,8 +1,8 @@
 import type { AccessibilityRole, AccessibilityState, ViewStyle } from "nsh";
 import { signal } from "nsh";
-import { canHover } from "../../components/pointer";
-import { hoverFade, pressFade } from "../../components/motion";
-import { colors, focusRing } from "../../components/theme";
+import { canHover } from "../pointer";
+import { hoverFade, pressFade } from "../motion";
+import { colors, focusRing } from "../theme";
 
 interface PressableOptions {
   role?: AccessibilityRole;

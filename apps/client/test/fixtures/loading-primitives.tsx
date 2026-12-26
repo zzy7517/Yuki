@@ -9,9 +9,9 @@ import {
   Screen,
 } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
-import { settled, shownWhile } from "../../src/components/pending";
+import { settled, shownWhile } from "../../src/ui/pending";
 import { startProgress } from "../../src/components/progress-notification";
-import { SpinningIcon } from "../../src/components/spinner";
+import { SpinningIcon } from "../../src/ui/spinner";
 import { showToast } from "../../src/components/toast";
 import { icon, space } from "../../src/components/tokens";
 

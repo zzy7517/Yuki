@@ -6,7 +6,7 @@ import type {
   PlaceResolved,
   PlacesResults,
 } from "@yuki/client-contracts";
-import type { IconName } from "../../../components/icons";
+import type { IconName } from "../../../ui/icons";
 import { keymap } from "nsh";
 import { cleanup, effect, signal, untracked, View } from "nsh";
 import { SearchField } from "../../../ui";

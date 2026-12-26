@@ -12,7 +12,7 @@ import {
   row,
   SmoothScroll,
 } from "../../../components";
-import { canHover, touchScreen } from "../../../components/menu";
+import { canHover, touchScreen } from "../../../ui/pointer";
 import {
   avatar,
   border,

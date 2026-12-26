@@ -1,4 +1,4 @@
-import type { IconName } from "./icons";
+import type { IconName } from "../ui/icons";
 import {
   cleanup,
   createMotion,
@@ -9,7 +9,7 @@ import {
   View,
 } from "nsh";
 import { uiText } from "../i18n";
-import { canHover, touchScreen } from "./pointer";
+import { canHover, touchScreen } from "../ui/pointer";
 import { motion } from "./motion";
 import { Icon, Label } from "../ui/text";
 import { colors, focusRing, row } from "./theme";

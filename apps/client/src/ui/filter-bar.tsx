@@ -1,7 +1,7 @@
 import type { ViewStyle } from "nsh";
 import { View } from "nsh";
-import { row } from "../components/theme";
-import { control, space } from "../components/tokens";
+import { row } from "./theme";
+import { control, space } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Chip } from "./chip";

@@ -6,7 +6,7 @@ note: |
   `<Label variant="small">`, `<Markdown variant=…>`, `textStyle(type("small"))`. Icon and control
   sizes are not text and are left to design-number.
 ignores:
-  - src/components/theme.ts
+  - src/ui/theme.ts
 rule:
   any:
     # fontSize: 13, lineHeight: phone() ? 20 : 18, labelSize: 12…

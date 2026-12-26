@@ -7,7 +7,7 @@ import { NativeDialog } from "../../ui/dialog";
 import { Segmented } from "../../ui/tabs";
 import { Selectable } from "../../ui/selectable";
 import { Label } from "../../ui/text";
-import { screenInsets } from "../safe-area";
+import { screenInsets } from "../../ui/safe-area";
 import { colors, fill, row } from "../theme";
 import { border, control, icon, radius, space, weight } from "../tokens";
 import { resolveMermaidDiagram } from "./renderer";

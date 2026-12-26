@@ -22,7 +22,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { shownWhile } from "../../components/pending";
+import { shownWhile } from "../../ui/pending";
 import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";

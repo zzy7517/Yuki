@@ -1,7 +1,7 @@
 import type { JSX, TextStyle, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { colors, row, Screen, textFaces, textStyle } from "../components/theme";
-import { border, control, radius, space, weight } from "../components/tokens";
+import { colors, row, Screen, textFaces, textStyle } from "./theme";
+import { border, control, radius, space, weight } from "./tokens";
 import { Selectable } from "./selectable";
 import { Label } from "./text";
 

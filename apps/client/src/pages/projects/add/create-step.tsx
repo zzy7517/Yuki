@@ -18,7 +18,7 @@ import {
   textFaces,
   textStyle,
 } from "../../../components";
-import { shownWhile } from "../../../components/pending";
+import { shownWhile } from "../../../ui/pending";
 import { control, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";

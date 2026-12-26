@@ -12,7 +12,7 @@ import type {
 } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Button, colors, focusRing, Icon, Label, row } from "../../components";
-import { canHover } from "../../components/menu";
+import { canHover } from "../../ui/pointer";
 import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
 import {

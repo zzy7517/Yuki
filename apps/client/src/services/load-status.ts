@@ -1,6 +1,6 @@
 import type { EmptyStatus } from "../components/empty-state";
 import { cleanup, effect, signal, untracked } from "nsh";
-import { settled } from "../components/pending";
+import { settled } from "../ui/pending";
 import { uiText } from "../i18n";
 import { useHost } from "./host";
 
