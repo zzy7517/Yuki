@@ -240,7 +240,6 @@ export function Workspace(props: {
     ) : undefined;
   const chatColumn = () => ({
     width: props.chatWidth,
-    sidebarCollapsed: props.layout === "desktop" && desktopRail(),
     rail: props.chatRail,
   });
   const taskStack = signal<readonly string[]>([]);

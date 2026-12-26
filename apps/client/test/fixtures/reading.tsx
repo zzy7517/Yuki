@@ -18,12 +18,16 @@ function Reading() {
         <chatText.View label="List" text={{ text: "- 第一项\n- 第二项" }} />
         <Label variant="title">Heading</Label>
         <chatText.View
+          label="Sections"
+          text={{ text: "# 一级\n\n## 二级\n\n### 三级" }}
+        />
+        <chatText.View
           label="Rich"
           text={{ text: "正文 **强调** 和 `inline`" }}
         />
         <Markdown
           value="说明 **重点** 和 `example`"
-          variant="body"
+          variant="reading"
           compactHeadings
         />
         <Markdown value="[owner/name#32](https://github.com/owner/name/pull/32)" />

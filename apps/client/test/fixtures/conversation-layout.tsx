@@ -365,7 +365,6 @@ function Fixture() {
         <ChatColumn.Provider
           value={() => ({
             width: defaultChatWidth,
-            sidebarCollapsed: false,
             rail: scenario === "short",
           })}
         >

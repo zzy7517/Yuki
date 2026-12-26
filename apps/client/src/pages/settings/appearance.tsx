@@ -52,7 +52,6 @@ const themeLabels = {
 } as const;
 export type Theme = keyof typeof themeLabels;
 const widthLabels = {
-  "extra-narrow": "extraNarrow",
   compact: "narrow",
   comfortable: "comfortable",
   standard: "standard",

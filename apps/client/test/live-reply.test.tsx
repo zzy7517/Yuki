@@ -7,6 +7,31 @@ const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 const note = "I'll check config.json first.";
 const answer = "The baseUrl is missing /v1.";
 
+test("one work log keeps notes with the tools and restores them in order", async () => {
+  const app = await open("./fixtures/live-reply.tsx", {
+    width: 1440,
+    height: 1100,
+  });
+  await app.waitFor("id:process-window");
+  expect(app.count("label:Thinking process")).toBe(1);
+  expect(app.count("text:" + note)).toBe(0);
+  expect(app.shows(answer)).toBe(true);
+  expect(app.spanStyle("text:" + answer).fontSize).toBe(15);
+  await app.press("Finish");
+  await app.waitFor("label:What this turn did");
+  expect(app.count("label:What this turn did")).toBe(1);
+  expect(app.count("text:" + note)).toBe(0);
+  await app.press("label:What this turn did");
+  const lines = app.texts();
+  expect(lines.indexOf(note)).toBeGreaterThan(-1);
+  expect(lines.indexOf("read · config.json")).toBeGreaterThan(
+    lines.indexOf(note),
+  );
+  await app.press("Reload");
+  expect(app.count("text:" + note)).toBe(1);
+  app.dispose();
+});
+
 test("dark desktop process notes use the answer's normal reading size during and after a run", async () => {
   const app = await open("./fixtures/live-reply.tsx", {
     platform: "macos",
@@ -18,11 +43,12 @@ test("dark desktop process notes use the answer's normal reading size during and
     for (const text of [note, answer]) {
       const style = app.spanStyle(`text:${text}`);
       expect([style.fontSize, style.lineHeight, style.fontWeight]).toEqual([
-        14, 24, 400,
+        15, 24, 400,
       ]);
     }
   };
   await app.waitFor("id:streaming-caret");
+  await app.press("id:process-window >> label:Thinking process");
   checkProse();
   await app.press("Finish");
   await app.waitFor("label:Copy");
@@ -37,31 +63,32 @@ for (const width of [1440, 390]) {
     const app = await open("./fixtures/live-reply.tsx", { width, height: 900 });
     // At work: collapsible process window for steps + live streaming answer with caret.
     expect(app.shows("id:process-window")).toBe(true);
-    expect(app.shows("id:process-earlier >> text:Thinking")).toBe(true);
+    expect(app.count("id:process-earlier")).toBe(0);
     expect(app.shows("id:process-window >> text:Read config.json")).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
     expect(app.shows("label:Retry")).toBe(false);
     expect(app.count("label:Note")).toBe(0);
-    expect(app.shows(note)).toBe(true);
+    expect(app.shows(note)).toBe(false);
     expect(app.shows("label:Thinking")).toBe(false);
     expect(app.shows("id:step-check")).toBe(false);
     expect(app.shows("baseUrl: https://example.invalid")).toBe(false);
-    await app.press("id:process-earlier >> label:Thinking process");
+    await app.press("id:process-window >> label:Thinking process");
     expect(app.shows("label:Thinking")).toBe(true);
     // A thought starts folded; its words open on a press.
     expect(app.shows("Look at the provider config.")).toBe(false);
-    await app.press("id:process-earlier >> label:Thinking process");
+    await app.press("id:process-window >> label:Thinking process");
     // Streaming answer is visible directly in reply-answer with 2px accent caret.
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.shows("id:streaming-caret")).toBe(true);
     expect(app.shows(answer)).toBe(true);
-    // The other segment opens independently of the thought.
+    // Opening the log reveals the public note and tools, keeping the thought closed.
     await app.press("id:process-window >> label:Thinking process");
     expect(app.shows("id:step-check")).toBe(true);
+    expect(app.count("text:" + note)).toBe(1);
 
     // Collapsing the live process window hides the step rows while keeping Stop & streaming answer.
     await app.press("id:process-window >> label:Thinking process");
-    expect(app.count("text:" + note)).toBe(1);
+    expect(app.count("text:" + note)).toBe(0);
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
 
@@ -73,7 +100,7 @@ for (const width of [1440, 390]) {
     expect(app.shows("text:Read config.json")).toBe(true);
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.shows(answer)).toBe(true);
-    expect(app.count("text:" + note)).toBe(1);
+    expect(app.count("text:" + note)).toBe(0);
     expect(app.shows("label:Copy")).toBe(true);
     expect(app.shows("label:Retry")).toBe(false);
     const finished = app.texts();
@@ -88,6 +115,7 @@ test("running tool step shows spinner turning into check when completed", async 
   const app = await open("./fixtures/live-reply.tsx", {
     width: 1440,
     height: 900,
+    urlScheme: "yuki://fixture/running-note",
   });
   await app.press("Running tool");
   expect(app.shows("id:process-window >> text:Reading config.json…")).toBe(
@@ -97,11 +125,17 @@ test("running tool step shows spinner turning into check when completed", async 
   expect(app.shows("id:step-spinner")).toBe(true);
   expect(app.shows("id:step-check")).toBe(false);
 
+  // The second fold (after the note) stays open when the answer combines both.
+  expect(app.count("label:Thinking process")).toBe(2);
   await app.press("Complete tool");
+  expect(app.count("label:Thinking process")).toBe(1);
   expect(app.shows("id:process-window >> text:Read config.json")).toBe(true);
-  await app.press("id:process-window >> label:Thinking process");
   expect(app.shows("id:step-spinner")).toBe(false);
   expect(app.shows("id:step-check")).toBe(true);
+  await app.press("id:process-window >> label:Thinking process");
+  await app.press("Finish");
+  expect(app.shows("id:step-check")).toBe(false);
+  expect(app.shows(note)).toBe(false);
 });
 
 /** What the turn before the reply's said, and what the reply says once its run has begun. */
@@ -211,19 +245,11 @@ for (const width of [1440, 390]) {
       true,
     );
     expect(app.shows("id:steered-insert-time")).toBe(true);
-    expect(app.shows("id:process-earlier >> nth=0 >> text:Thinking")).toBe(
-      true,
-    );
-    expect(
-      app.shows("id:process-earlier >> nth=1 >> text:Read config.json"),
-    ).toBe(true);
+    expect(app.count("id:process-earlier")).toBe(1);
+    expect(app.shows("id:process-earlier >> text:Read config.json")).toBe(true);
     expect(app.shows("id:process-window >> text:Read .env")).toBe(true);
-    const earlier = app.layout("id:process-earlier >> nth=1")!;
-    const noteBox = app.layout("text:" + note)!;
-    expect(noteBox.y).toBeGreaterThan(
-      app.layout("id:process-earlier >> nth=0")!.y,
-    );
-    expect(earlier.y).toBeGreaterThan(noteBox.y);
+    const earlier = app.layout("id:process-earlier")!;
+    expect(app.shows(note)).toBe(false);
     const inserted = app.layout("id:steered-insert")!;
     const live = app.layout("id:process-window")!;
     const time = app.layout("id:steered-insert-time")!;
@@ -244,12 +270,12 @@ for (const width of [1440, 390]) {
     expect(app.shows("text:read · .env")).toBe(false);
     await app.press("id:process-window >> label:Thinking process");
     expect(app.shows("text:read · .env")).toBe(true);
-    expect(app.count("text:" + note)).toBe(1);
+    expect(app.count("text:" + note)).toBe(0);
     expect(app.shows("read · config.json")).toBe(false);
     expect(app.shows("Check the key next.")).toBe(false);
 
     await app.press("id:process-window >> label:Thinking process");
-    await app.press("id:process-earlier >> nth=1 >> label:Thinking process");
+    await app.press("id:process-earlier >> label:Thinking process");
     expect(app.count("text:" + note)).toBe(1);
     expect(app.shows("read · config.json")).toBe(true);
     expect(app.count("label:Stop")).toBe(1);
@@ -279,8 +305,9 @@ test("a second insert sits at its own boundary", async () => {
   const texts = app.texts();
   const first = texts.indexOf("Also check the key.");
   const second = texts.indexOf("And the timeout.");
-  expect(first).toBeGreaterThan(texts.indexOf(note));
-  expect(texts.indexOf(note)).toBeGreaterThan(-1);
+  expect(first).toBeGreaterThan(texts.indexOf("Read config.json"));
+  expect(texts.indexOf("Read config.json")).toBeGreaterThan(-1);
+  expect(texts).not.toContain(note);
   expect(second).toBeGreaterThan(first);
   expect(texts.lastIndexOf("Thinking…")).toBeGreaterThan(second);
   expect(app.count("label:Stop")).toBe(1);
@@ -371,11 +398,11 @@ for (const [width, height] of [
     await app.press("label:View more");
     expect(app.shows(panel)).toBe(true);
     // The window under it is as it was: nothing opened in place.
-    expect(app.shows("id:process-earlier >> text:Thinking")).toBe(true);
+    expect(app.count("id:process-earlier")).toBe(0);
     expect(app.shows("id:process-window >> text:Read config.json")).toBe(true);
     // The panel's timing strip and the whole process.
     expect(app.shows("label:Generation")).toBe(true);
-    expect(app.count(`text:${note}`)).toBe(2);
+    expect(app.count(`text:${note}`)).toBe(1);
     expect(app.texts().some((text) => text.includes("config.json"))).toBe(true);
     // What the run writes next comes into the open panel and streams live.
     expect(app.shows("Checking the key next.")).toBe(false);
@@ -465,7 +492,7 @@ for (const width of [1440, 1024, 390]) {
     // Collapsing still folds to just the header; expanding restores full height.
     await app.press("label:Thinking process");
     const collapsedWindow = app.layout("id:process-window")!;
-    expect(collapsedWindow.height).toBe(34);
+    expect(collapsedWindow.height).toBe(28);
     await app.press("label:Thinking process");
     expect(app.layout("id:process-window")!.height).toBe(afterWindow.height);
 
@@ -495,7 +522,7 @@ async function assertStopButtonFlush(
   const stopBox = app.layout("label:Stop")!;
   expect(stopBox.x + stopBox.width).toBe(windowBox.x + windowBox.width);
   expect(stopBox.y).toBeGreaterThanOrEqual(windowBox.y);
-  expect(stopBox.y + stopBox.height).toBeLessThanOrEqual(windowBox.y + 34);
+  expect(stopBox.y + stopBox.height).toBeLessThanOrEqual(windowBox.y + 28);
 
   if (width >= 600) {
     expect(app.viewStyle("label:Stop")?.backgroundColor ?? null).toBeNull();
@@ -509,7 +536,7 @@ async function assertStopButtonFlush(
   await app.press("id:process-window >> label:Thinking process");
   const collapsedWindow = app.layout("id:process-window")!;
   const collapsedStop = app.layout("label:Stop")!;
-  expect(collapsedWindow.height).toBe(34);
+  expect(collapsedWindow.height).toBe(28);
   expect(collapsedStop.x + collapsedStop.width).toBe(
     collapsedWindow.x + collapsedWindow.width,
   );
@@ -543,18 +570,19 @@ for (const width of [1440, 1024, 390]) {
 }
 
 for (const width of [1440, 390]) {
-  test(`Pi task progress stays visible when the tool panel closes (${width})`, async () => {
+  test(`Pi answer stays visible when the process notes are folded (${width})`, async () => {
     const app = await open("./fixtures/live-reply.tsx", {
       width,
       height: 1150,
       urlScheme: "yuki://fixture/pi-task",
     });
-    expect(app.shows(note)).toBe(true);
+    expect(app.shows(note)).toBe(false);
     expect(app.shows("label:Note")).toBe(false);
     expect(app.count("label:Stop")).toBe(1);
     await app.press("id:process-window >> label:Thinking process");
-    await app.press("id:process-window >> label:Thinking process");
     expect(app.shows(note)).toBe(true);
+    await app.press("id:process-window >> label:Thinking process");
+    expect(app.shows(note)).toBe(false);
     expect(app.shows(answer)).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
   });
@@ -566,16 +594,18 @@ test("an expanded process stays open when the turn finishes instead of collapsin
     height: 900,
     locale: "en-US",
   });
-  // Reader opens the second segment (read config.json) while leaving the first closed.
+  // Opening the whole log still leaves private thoughts folded.
   await app.press("id:process-window >> label:Thinking process");
   expect(app.shows("text:read · config.json")).toBe(true);
-  expect(app.shows("label:Thinking")).toBe(false);
+  expect(app.shows("label:Thinking")).toBe(true);
+  expect(app.shows("Look at the provider config.")).toBe(false);
 
-  // Turn finishes: the reader's expanded segment stays open; the untouched segment stays collapsed.
+  // Turn finishes: the reader's expanded segment stays open.
   await app.press("Finish");
   expect(app.shows("id:process-window")).toBe(false);
   expect(app.shows("text:read · config.json")).toBe(true);
-  expect(app.shows("label:Thinking")).toBe(false);
+  expect(app.shows("label:Thinking")).toBe(true);
+  expect(app.shows("Look at the provider config.")).toBe(false);
   expect(app.shows("id:reply-answer")).toBe(true);
 });
 

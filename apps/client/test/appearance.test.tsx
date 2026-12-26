@@ -82,6 +82,14 @@ test("the reading column defaults to comfortable and respects a saved width", as
   }
 });
 
+test("the retired extra-narrow preference opens in Narrow", async () => {
+  const app = await page({ "yuki.chat.width": "extra-narrow" });
+  expect(app.texts()).toContain("Preferences: compact false");
+  await app.press("label:Chat content width");
+  expect(app.count("label:Extra narrow")).toBe(0);
+  app.dispose();
+});
+
 test("changing mode only updates previews that support it", async () => {
   const app = await page({ [storeKey]: JSON.stringify(own) });
   expect(app.shows("label:System")).toBe(true);
@@ -308,7 +316,7 @@ test("the fonts and the chat's settings are each one card under a title, each li
   for (const line of [
     "A font installed on this computer.",
     "For code, paths and branch names.",
-    "Comfortable adds side margins and limits text to 768 px.",
+    "Comfortable adds side margins and limits text to 720 px.",
     "Compact shows the file's name; expanded shows the image.",
     "Marks for recent messages at the chat's right edge; click one to jump.",
   ])

@@ -158,7 +158,6 @@ export function ConversationTimeline(props: {
   noCachedMessages: boolean;
   hasMessages: boolean;
   phone: boolean;
-  compact?: boolean;
   /** Captain's own conversation: its replies need no name row. */
   captain?: boolean;
   /** Pure read-only snapshot (e.g. native subagent timeline). */
@@ -938,13 +937,7 @@ export function ConversationTimeline(props: {
             footer={() => (
               <>
                 <If when={!detached() ? props.pendingTaskRun : undefined}>
-                  {(run) => (
-                    <PendingTaskRunRow
-                      run={run}
-                      phone={phone()}
-                      compact={props.compact}
-                    />
-                  )}
+                  {(run) => <PendingTaskRunRow run={run} phone={phone()} />}
                 </If>
                 <If when={detached()}>
                   <Button
@@ -1036,7 +1029,6 @@ export function ConversationTimeline(props: {
                     sameFailureAsNext={sameFailures().has(message().id)}
                     delivery={props.deliveries?.get(message().id)}
                     phone={phone()}
-                    compact={props.compact}
                     captain={props.captain}
                     readOnly={props.readOnly}
                     members={props.members}
@@ -1231,7 +1223,6 @@ export function ConversationTimeline(props: {
 function PendingTaskRunRow(props: {
   run: () => PendingTaskRun;
   phone: boolean;
-  compact?: boolean;
 }) {
   const host = useHost();
   const c = colors();
@@ -1273,8 +1264,7 @@ function PendingTaskRunRow(props: {
       style={{
         alignSelf: "stretch",
         gap: space[8],
-        paddingVertical: props.phone ? 0 : space[16],
-        paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+        paddingVertical: props.phone ? 0 : space[4],
       }}
     >
       <View

@@ -46,10 +46,16 @@ test("controls, headings and both prose paths use their dark reading roles", asy
   expect(app.spanStyle("text:Reading").color).toBe(c.foreground + "ff");
   for (const title of ["Heading", "强调", "重点"])
     expect(app.spanStyle(`text:${title}`).color).toBe(c.strongInk + "ff");
+  for (const title of ["一级", "二级", "三级"]) {
+    const style = app.spanStyle(`text:${title}`);
+    expect([style.fontSize, style.lineHeight]).toEqual([16, 24]);
+  }
+  expect(app.spanStyle("text:Heading").fontSize).toBe(20);
   for (const code of ["inline", "example"]) {
     const style = app.spanStyle(`text:${code}`);
     expect(style.color).toBe(c.ink + "ff");
     expect(style.backgroundColor).toBe(c.inlineCode);
+    expect(style.fontSize).toBe(13);
   }
   expect(app.shows("label:Pull request")).toBe(true);
   expect(app.shows("label:Issue")).toBe(true);

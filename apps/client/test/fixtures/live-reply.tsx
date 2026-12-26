@@ -528,7 +528,9 @@ function Fixture() {
       case "twice":
         return twice;
       case "runningTool":
-        return runningTool;
+        return UrlScheme.url()?.includes("running-note")
+          ? opened.slice(0, 2)
+          : runningTool;
       case "planAndTools":
         return planAndTools;
       case "plain":

@@ -71,6 +71,8 @@ export function Markdown(props: {
   const variant = () =>
     props.variant ?? (props.dense || compact() ? "small" : "body");
   const body = () => type(variant());
+  const reading = () =>
+    (variant() === "body" || variant() === "reading") && !props.dense;
   /** Where compact: a table's cells and a code block in the body's size, at its tight line. */
   const fit = () => (compact() ? textStyle(body()) : {});
   const heading = () => {
@@ -139,19 +141,21 @@ export function Markdown(props: {
           fontFamily: fontFamily(fonts().interface),
           fontSize: body().size,
           lineHeight: props.dense ? body().line : body().prose,
-          fontSmoothing: textSmoothing(
-            variant() === "body" && !props.dense ? "prose" : "ui",
-          ),
+          fontSmoothing: textSmoothing(reading() ? "prose" : "ui"),
           color: c().ink,
         },
         paragraph: { marginTop: 0, marginBottom: 0 },
-        list:
-          variant() === "body" && !props.dense ? { gap: space[8] } : undefined,
+        list: reading() ? { gap: space[8] } : undefined,
         strong: { color: c().strongInk, fontWeight: weight.strong },
         // The item's marker is quieter than its text: it says where an item starts, not what it says.
         listMarker: { color: c().muted },
         codeBlockCode: { ...code(), ...fit() },
-        code: { ...code(), color: c().ink, backgroundColor: c().inlineCode },
+        code: {
+          ...code(),
+          ...(variant() === "reading" ? { fontSize: type("small").size } : {}),
+          color: c().ink,
+          backgroundColor: c().inlineCode,
+        },
         heading1: headings() ? heading() : { color: c().strongInk },
         heading2: headings() ? heading() : { color: c().strongInk },
         heading3: headings() ? heading() : { color: c().strongInk },

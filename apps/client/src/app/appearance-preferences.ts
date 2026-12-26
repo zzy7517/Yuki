@@ -68,7 +68,10 @@ export function createAppearancePreferences() {
   let widthChosen = false;
   void readStored(chatWidthKey)
     .then((stored) => {
-      const width = chatWidths.find((choice) => choice === stored);
+      const width =
+        stored === "extra-narrow"
+          ? "compact"
+          : chatWidths.find((choice) => choice === stored);
       if (width && !widthChosen) chatWidth.set(width);
     })
     .catch(() => {});

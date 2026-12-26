@@ -1,6 +1,7 @@
 import type { MessageView, RunBlock } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
+  processFoldKeys,
   processPieces,
   processSegments,
   runFlowPieces,
@@ -185,7 +186,7 @@ test("runFlowPieces interleaves Task #105 progress reports, steers, and live tai
     tool("t7", "commandExecution", "running"),
   ];
 
-  const live = runFlowPieces(steps, [u2, l1], [c1, c2], true);
+  const live = runFlowPieces({ steps }, [u2, l1], [c1, c2], true);
   expect(
     live.map((piece) =>
       piece.type === "segment"
@@ -206,7 +207,7 @@ test("runFlowPieces interleaves Task #105 progress reports, steers, and live tai
 
   // Right after c2 completes before the next tool starts, an empty live segment stays at the bottom.
   const rightAfterC2 = runFlowPieces(
-    steps.slice(0, -1),
+    { steps: steps.slice(0, -1) },
     [u2, l1],
     [c1, c2],
     true,
@@ -218,7 +219,12 @@ test("runFlowPieces interleaves Task #105 progress reports, steers, and live tai
   });
 
   // Once finished, empty trailing segment after c2 is omitted.
-  const finished = runFlowPieces(steps.slice(0, -1), [u2, l1], [c1, c2], false);
+  const finished = runFlowPieces(
+    { steps: steps.slice(0, -1) },
+    [u2, l1],
+    [c1, c2],
+    false,
+  );
   expect(finished.at(-1)).toMatchObject({ type: "progress", message: c2 });
 });
 
@@ -238,7 +244,7 @@ test("runFlowPieces preserves strict seq order even when comment_task tool calls
 
   // Even without completed comment_task calls in steps, c1 precedes u2 and c2 sits after t3
   // with an empty live segment below c2 while running.
-  const live = runFlowPieces(steps, [u2, l1], [c1, c2], true);
+  const live = runFlowPieces({ steps }, [u2, l1], [c1, c2], true);
   expect(
     live.map((piece) =>
       piece.type === "segment"
@@ -255,4 +261,38 @@ test("runFlowPieces preserves strict seq order even when comment_task tool calls
     ["progress", "c2"],
     ["segment", "after-progress-c2", []],
   ]);
+});
+
+test("logs combine multiple notes and tools without crossing inserts or hiding a task report", () => {
+  const note = (id: string): RunBlock => ({ type: "text", id, text: id });
+  const reportStep = note("report");
+  const log = [
+    note("first"),
+    tool("a", "read"),
+    note("second"),
+    tool("b", "read"),
+  ];
+  const insert = msg("question", 5);
+  const after = tool("c", "commandExecution");
+  const pieces = runFlowPieces(
+    {
+      steps: [...log, steer("cut"), after, reportStep],
+      reportStep,
+      answer: "Done.",
+    },
+    [insert],
+    [],
+    false,
+  );
+  expect(pieces).toMatchObject([
+    { type: "segment", segment: { steps: log } },
+    { type: "insert", message: insert },
+    { type: "segment", segment: { steps: [after] } },
+    { type: "segment", segment: { note: "report" } },
+  ]);
+  expect(processFoldKeys(pieces)).toEqual([[0, 1], [], [2], []]);
+  const stopped = runFlowPieces({ steps: log }, [], [], false);
+  expect(stopped).toHaveLength(4);
+  expect(stopped[0]).toMatchObject({ segment: { note: "first" } });
+  expect(stopped[2]).toMatchObject({ segment: { note: "second" } });
 });

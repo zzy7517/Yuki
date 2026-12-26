@@ -1425,7 +1425,6 @@ export function Conversation(props: {
                   noCachedMessages={noCachedMessages()}
                   hasMessages={messages().length > 0}
                   phone={phone()}
-                  compact={column().compact}
                   captain={props.captain}
                   rail={column().rail}
                   onPending={props.onPending}
@@ -1599,7 +1598,7 @@ export function Conversation(props: {
                   writing={runningReplies()}
                   phone={phone()}
                   tablet={props.layout === "tablet"}
-                  alignWithContent={column().alignComposer}
+                  rail={column().rail}
                   held={timeline()?.held ?? []}
                   kind={
                     info()?.kind ??

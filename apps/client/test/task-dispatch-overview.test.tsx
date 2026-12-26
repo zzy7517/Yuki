@@ -33,9 +33,9 @@ test("changing chat width in Settings resizes an open task conversation", async 
   const messages = "id:task-chat >> id:conversation-messages";
   await app.waitFor(messages);
   for (const [choice, width] of [
-    ["窄", 640],
-    ["舒适", 848],
-    ["标准", 1120],
+    ["窄", 680],
+    ["舒适", 800],
+    ["标准", 1040],
   ] as const) {
     await app.press("label:设置");
     await app.press("text:外观");

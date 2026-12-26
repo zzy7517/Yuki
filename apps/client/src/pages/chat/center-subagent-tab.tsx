@@ -693,7 +693,6 @@ export function CenterSubagentTabView(props: {
                 style={{ ...grow, minHeight: 0, ...column().style }}
               >
                 <ConversationTimeline
-                  compact={column().compact}
                   rail={column().rail}
                   readOnly
                   title={child()?.name ?? props.tab.name}
