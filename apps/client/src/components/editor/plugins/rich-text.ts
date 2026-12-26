@@ -129,8 +129,7 @@ function proseEditor(theme: TextTheme) {
   };
 }
 
-/** The view's own: no room under headings and around blocks beyond what the editor leaves, the
- * markers and the task box as the editor draws them. */
+/** The text system sets the gaps between blocks and between list items. */
 function proseView(theme: TextTheme) {
   const none = { marginBottom: 0 };
   return {
@@ -138,7 +137,7 @@ function proseView(theme: TextTheme) {
     heading2: none,
     heading3: none,
     blockquote: { marginVertical: 0, gap: 0 },
-    list: { marginVertical: 0, gap: 0, paddingLeft: 0 },
+    list: { marginVertical: 0, paddingLeft: 0 },
     listItem: { marginVertical: 0, gap: 0 },
     listItemContent: { gap: 0 },
     listMarker: { color: theme.colors.muted },

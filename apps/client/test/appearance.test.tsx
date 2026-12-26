@@ -2,7 +2,7 @@ import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { expect, open, test } from "nsh/test";
 
 // Settings › Appearance: the color mode and the themes as previews,
-// the themes as tiles with the user's own after the built-in ones, a theme with one set saying
+// the themes as tiles with the user's own after the built-in pair, a theme with one set saying
 // which it draws, and the theme file to copy out.
 
 const fixture = "./fixtures/appearance.tsx";
@@ -79,13 +79,13 @@ test("changing mode only updates previews that support it", async () => {
   expect(app.viewStyle("label:Day >> id:theme-preview")?.backgroundColor).toBe(
     "#fffaf3ff",
   );
-  expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#0a0a0bff",
-  );
+  expect(
+    app.viewStyle("label:Light / Dark >> id:theme-preview")?.backgroundColor,
+  ).toBe("#131416ff");
   await app.press("label:Light");
-  expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#ffffffff",
-  );
+  expect(
+    app.viewStyle("label:Light / Dark >> id:theme-preview")?.backgroundColor,
+  ).toBe("#fdfdfcff");
   expect(app.viewStyle("label:Day >> id:theme-preview")?.backgroundColor).toBe(
     "#fffaf3ff",
   );
@@ -94,10 +94,12 @@ test("changing mode only updates previews that support it", async () => {
   await app.waitFor("text:Chosen: system default");
 });
 
-test("Mono and Tone Sand are the built-in themes", async () => {
+test("one built-in theme pairs Light with Dark", async () => {
   const app = await page();
   expect(app.count("id:theme-preview")).toBe(2);
   for (const gone of [
+    "Mono",
+    "Tone Sand",
     "Windows XP",
     "Windows 98",
     "Snow",
@@ -110,8 +112,37 @@ test("Mono and Tone Sand are the built-in themes", async () => {
     "Dracula",
   ])
     expect(app.shows(`label:${gone}`)).toBe(false);
-  expect(app.shows("label:Mono")).toBe(true);
-  expect(app.shows("label:Tone Sand")).toBe(true);
+  expect(app.shows("label:Light / Dark")).toBe(false);
+  expect(
+    app.viewStyle("label:Light >> id:theme-preview")?.backgroundColor,
+  ).toBe("#fdfdfcff");
+  expect(app.viewStyle("label:Dark >> id:theme-preview")?.backgroundColor).toBe(
+    "#131416ff",
+  );
+  await app.press("label:Light");
+  await app.waitFor("text:Chosen: light default");
+  await app.press("label:Dark");
+  await app.waitFor("text:Chosen: dark default");
+});
+
+test("following the system updates the active preview until the user picks a mode", async () => {
+  const app = await page();
+  await app.press("label:System");
+  await app.waitFor("text:Chosen: system default");
+  await app.setColorScheme("light");
+  await app.waitFor("text:Scheme: light");
+  expect(app.accessibility("label:Light")?.selected).toBe(true);
+  expect(app.accessibility("label:Dark")?.selected).toBe(false);
+  await app.press("label:System");
+  await app.waitFor("text:Chosen: light default");
+  await app.setColorScheme("dark");
+  expect(app.texts()).toContain("Scheme: light");
+  await app.press("label:System");
+  await app.waitFor("text:Scheme: dark");
+  expect(app.accessibility("label:Dark")?.selected).toBe(true);
+  await app.press("label:Light");
+  await app.waitFor("text:Chosen: light default");
+  expect(app.storage()["yuki.appearance"]).toBe("light");
 });
 
 test("single-mode themes preserve system preference and export only the available colors", async () => {
@@ -123,14 +154,14 @@ test("single-mode themes preserve system preference and export only the availabl
   const json = app.texts().find((line) => line.includes('"base": "#fffaf3"'));
   expect(Object.keys(JSON.parse(json!))).toEqual(["name", "light"]);
   await app.press("label:Close");
-  await app.press("label:Mono");
+  await app.press("label:Light / Dark");
   await app.waitFor("text:Chosen: system default");
   expect(app.shows("label:System")).toBe(true);
 });
 
-for (const id of ["win98", "xp"]) {
+for (const id of ["sand", "win98", "xp"]) {
   for (const mode of ["system", "light", "dark"]) {
-    test(`saved ${id} falls back to Mono on startup and reload in ${mode} mode`, async () => {
+    test(`saved ${id} uses the built-in pair on startup and reload in ${mode} mode`, async () => {
       let storage: Record<string, string> = {
         "yuki.appearance.palette": id,
         "yuki.appearance": mode,
@@ -179,15 +210,15 @@ test("a dark-only local theme temporarily overrides a light preference", async (
   await app.waitFor("text:Scheme: dark");
   expect(app.shows("label:Light")).toBe(false);
   expect(app.texts()).toContain("Dark only");
-  await app.press("label:Mono");
+  await app.press("label:Light / Dark");
   await app.waitFor("text:Scheme: light");
   expect(app.storage()["yuki.appearance"]).toBe("light");
 });
 
-test("a theme of the user's own comes after the built-in ones, and is chosen by its id", async () => {
+test("a theme of the user's own comes after the built-in pair, and is chosen by its id", async () => {
   const app = await page({ [storeKey]: JSON.stringify(own) });
   await app.waitFor("label:Harbor");
-  expect(below(app, "Harbor", "Mono")).toBe(true);
+  expect(below(app, "Harbor", "Light / Dark")).toBe(true);
   expect(below(app, "Day", "Harbor")).toBe(true);
   // A theme with one set says so on its tile, and once chosen, on the mode row.
   expect(app.texts()).toContain("Light only");
@@ -230,11 +261,28 @@ test("removing a theme of the user's own takes it off the list, with a toast to 
   ).toEqual(["Day", "Harbor"]);
 });
 
+test("removing the last local theme restores the two mode previews and undo restores the picker", async () => {
+  const app = await page({ [storeKey]: JSON.stringify([own[0]]) });
+  await app.press("label:Harbor");
+  await app.press("label:Harbor >> label:Remove theme");
+  await app.waitFor("label:Dark >> id:theme-preview");
+  expect(app.accessibility("label:Dark")?.selected).toBe(true);
+  await app.press("label:Light");
+  await app.waitFor("text:Chosen: light default");
+  await app.press("id:toast >> label:Undo");
+  await app.waitFor("label:Harbor");
+  expect(app.accessibility("label:Light / Dark")?.selected).toBe(true);
+  expect(app.shows("label:Light >> id:theme-preview")).toBe(false);
+});
+
 test("the theme file is shown to copy, and the dialog closes", async () => {
   const app = await page();
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
-  expect(app.texts().some((t) => t.includes('"base": "#ffffff"'))).toBe(true);
+  const file = app.texts().find((t) => t.includes('"base": "#fdfdfc"'));
+  const exported = JSON.parse(file!);
+  expect(exported.name).toBe("Light / Dark");
+  expect(exported.dark.base).toBe("#131416");
   // The dialog's own close is the way out.
   await app.press("label:Close");
   expect(app.count("text:Export theme")).toBe(1);
@@ -264,9 +312,16 @@ test("the page says the same in Chinese, and on a phone", async () => {
   expect(app.shows("label:跟随系统")).toBe(true);
   expect(app.shows("label:浅色")).toBe(true);
   expect(app.shows("label:深色")).toBe(true);
-  expect(app.shows("label:黑白")).toBe(true);
-  expect(app.shows("label:暖沙")).toBe(true);
+  expect(app.shows("label:浅色 / 深色")).toBe(false);
+  expect(app.shows("label:黑白")).toBe(false);
+  expect(app.shows("label:暖沙")).toBe(false);
+  expect(app.shows("label:石墨灰")).toBe(false);
   expect(app.count("id:theme-preview")).toBe(2);
+  const light = app.layout("label:浅色 >> id:theme-preview")!;
+  const dark = app.layout("label:深色 >> id:theme-preview")!;
+  expect(light.y).toBe(dark.y);
+  expect(light.x + light.width).toBeLessThan(dark.x);
+  expect(dark.clipped).toBe(false);
   expect(app.texts()).toContain("主题");
   expect(app.texts()).toContain("导入主题");
   expect(app.texts()).toContain("导出主题");
@@ -280,14 +335,15 @@ test("the page says the same in Chinese, and on a phone", async () => {
 test("phone theme previews fit two across and keep imported themes aligned", async () => {
   const app = await page({ phone: "1", [storeKey]: JSON.stringify(own) });
   await app.waitFor("label:Harbor");
-  const mono = app.layout("label:Mono >> id:theme-preview")!;
-  const sand = app.layout("label:Tone Sand >> id:theme-preview")!;
+  const builtIn = app.layout("label:Light / Dark >> id:theme-preview")!;
   const harbor = app.layout("label:Harbor >> id:theme-preview")!;
-  expect(mono.y).toBe(sand.y);
-  expect(mono.x + mono.width).toBeLessThan(sand.x);
+  const day = app.layout("label:Day >> id:theme-preview")!;
+  expect(builtIn.y).toBe(harbor.y);
+  expect(builtIn.x + builtIn.width).toBeLessThan(harbor.x);
   expect(harbor.clipped).toBe(false);
-  expect(sand.height).toBe(mono.height);
-  expect(Math.abs(harbor.height - mono.height)).toBeLessThanOrEqual(1);
-  expect(Math.abs(mono.height - (mono.width * 10) / 16)).toBeLessThan(1);
+  expect(day.x).toBe(builtIn.x);
+  expect(day.y).toBeGreaterThan(builtIn.y);
+  expect(Math.abs(harbor.height - builtIn.height)).toBeLessThanOrEqual(1);
+  expect(Math.abs(builtIn.height - (builtIn.width * 10) / 16)).toBeLessThan(1);
   app.dispose();
 });

@@ -37,8 +37,7 @@ export const avatar = { sm: 16, md: 24, lg: 32, xl: 40 } as const;
 
 /** The weights the shipped faces draw: Regular; `medium` for what is named inside a row or a
  * list, a group's name, a value beside its label; `strong` for what heads something (a title, a
- * section, a Markdown heading) and for a chosen thing's label. Geist has SemiBold for 600 and
- * JetBrains Mono Bold (700). */
+ * section, a Markdown heading) and for a chosen thing's label. */
 export const weight = { regular: 400, medium: 500, strong: 600 } as const;
 
 /** Letter spacing, in em of the text's size: `code` for pairing codes, `tight` for display

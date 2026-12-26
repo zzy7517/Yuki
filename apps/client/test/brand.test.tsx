@@ -6,8 +6,8 @@ import { chosenEdge, palette } from "../src/components/theme";
 // count.
 const fixture = "./fixtures/brand.tsx";
 const modes = [
-  ["light", "#09090b"],
-  ["dark", "#fafafa"],
+  ["light", "#1c1b18"],
+  ["dark", "#e4e5e7"],
 ] as const;
 
 test("the edge of a chosen row is 2px of the brand, taken out of the row's own left padding; a row not chosen keeps the room and shows none", () => {

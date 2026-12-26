@@ -259,6 +259,7 @@ export function InboxSection(props: {
                           <Label
                             variant="small"
                             lines={1}
+                            tone={item().unread ? "ink" : "mutedInk"}
                             weight={
                               item().unread ? weight.strong : weight.regular
                             }
