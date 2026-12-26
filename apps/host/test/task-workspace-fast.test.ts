@@ -158,6 +158,28 @@ describe("SSH single-RTT workspace operations and legacy fallback", () => {
     });
   }
 
+  it.each(["aggregated", "legacy"])(
+    "reads listed untracked files in %s diffs even when git status hides them",
+    async (mode) => {
+      git(work, "config", "status.showUntrackedFiles", "no");
+      const panel =
+        mode === "legacy" ? legacyPanel() : makePanel(makeMachine());
+      const file = { path: "c.ts", change: "untracked", plus: 1 };
+      const status = await panel.status("t1");
+      expect(status.changes).toContainEqual(expect.objectContaining(file));
+
+      const batch = await panel.diffBatch("t1", [
+        { path: "a.ts" },
+        { path: "c.ts" },
+      ]);
+      expect.soft(batch.results[diffBatchKey("c.ts")]).toMatchObject({
+        ok: true,
+        diff: file,
+      });
+      expect(await panel.diff("t1", "c.ts")).toMatchObject(file);
+    },
+  );
+
   it("agrees on conflicts, renames, binary data and truncation with or without aggregated ops", async () => {
     git(work, "mv", "b.ts", "moved.ts");
     writeFileSync(join(work, "binary.bin"), Buffer.from([1, 0, 2]));

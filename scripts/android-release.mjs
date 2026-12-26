@@ -20,6 +20,7 @@ import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeAssets } from "./client-assets.mjs";
 import { stableVersion } from "./mac-release-config.mjs";
+import { cleanCheckoutHead } from "./release-checkout.mjs";
 import {
   installArchiveToCache,
   isPinnedArchive,
@@ -229,12 +230,10 @@ export async function stage(dir, commit, config) {
 
 async function main() {
   const debug = process.argv.includes("--debug");
-  const git = (...args) =>
-    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-  if (git("status", "--porcelain")) {
+  const commit = cleanCheckoutHead(root);
+  if (commit === null) {
     throw new Error("Use a clean release checkout");
   }
-  const commit = git("rev-parse", "HEAD");
   const { config, apk, abis } = androidConfig(
     process.env.VERSION,
     Number(process.env.BUILD),
@@ -262,7 +261,7 @@ async function main() {
     if (apksigner) {
       run(apksigner, "verify", "--print-certs", builtApk);
     }
-    if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain")) {
+    if (cleanCheckoutHead(root) !== commit) {
       throw new Error("Checkout changed while packaging");
     }
     const dest = join(out, apk);

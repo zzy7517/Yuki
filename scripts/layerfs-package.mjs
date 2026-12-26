@@ -15,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { cleanCheckoutHead } from "./release-checkout.mjs";
 
 export const revision = "1a8d46c24de70d217fa95e510c85beb2575ecfc6";
 
@@ -25,9 +26,7 @@ export async function digest(path) {
 }
 
 export function checkSource(source) {
-  const git = (...args) =>
-    execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
-  if (git("rev-parse", "HEAD") !== revision || git("status", "--porcelain"))
+  if (cleanCheckoutHead(source) !== revision)
     throw new Error("Use a clean LayerFS v2.0.0 checkout");
 }
 

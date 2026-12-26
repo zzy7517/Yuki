@@ -19,6 +19,7 @@ import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RELEASES, VERSION, installArchiveToCache } from "./nsh.mjs";
 import { releaseConfig, stableVersion } from "./mac-release-config.mjs";
+import { cleanCheckoutHead } from "./release-checkout.mjs";
 import { writeAssets } from "./client-assets.mjs";
 import {
   assertEmbedded,
@@ -239,12 +240,10 @@ async function main() {
   if (process.platform !== "darwin") {
     throw new Error("Build and notarize on a Mac");
   }
-  const git = (...args) =>
-    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-  if (git("status", "--porcelain")) {
+  const commit = cleanCheckoutHead(root);
+  if (commit === null) {
     throw new Error("Use a clean release checkout");
   }
-  const commit = git("rev-parse", "HEAD");
   const { tag, assets, config, archives, zip, identity, temp, key, smoke } =
     resolveOptions(commit);
   const out = join(root, "apps/client/dist-macos");
@@ -306,7 +305,7 @@ async function main() {
     mkdirSync(dist);
     run("ditto", "-c", "-k", "--keepParent", bundle, join(dist, zip));
     if (!key) {
-      if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain")) {
+      if (cleanCheckoutHead(root) !== commit) {
         throw new Error("Checkout changed while packaging");
       }
       renameSync(join(dist, zip), join(out, zip));
@@ -327,7 +326,7 @@ async function main() {
       dist,
       ...files,
     );
-    if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain")) {
+    if (cleanCheckoutHead(root) !== commit) {
       throw new Error("Checkout changed while packaging");
     }
     if (smoke) {

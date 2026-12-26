@@ -381,6 +381,18 @@ describe("a task's workspace, asked of git itself", () => {
     });
   });
 
+  it("distinguishes an empty untracked file from a missing one over SSH when git status hides new files", async () => {
+    git(worktree, "config", "status.showUntrackedFiles", "no");
+    const there = panel(false);
+    expect(await there.file("t2", "empty.txt")).toMatchObject({
+      kind: "text",
+      lines: [],
+    });
+    expect(await there.file("t2", "nope.txt")).toMatchObject({
+      kind: "missing",
+    });
+  });
+
   it("walks the files of the workspace as a project's are walked", async () => {
     const tree = await panel().tree("t2");
     // What is on the disk: the file that was taken away is not, and the one that moved is

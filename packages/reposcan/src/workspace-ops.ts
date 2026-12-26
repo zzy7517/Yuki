@@ -188,6 +188,19 @@ export function diffBatchKey(path: string, from?: string | null): string {
   return JSON.stringify([path, from ?? null]);
 }
 
+/** List the workspace and look up individual changes with the same untracked-file policy. */
+export function workspaceStatusArgs(paths?: readonly string[]): string[] {
+  return [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    ...(paths === undefined ? ["--branch"] : []),
+    "--untracked-files=all",
+    "--",
+    ...(paths ?? ["."]),
+  ];
+}
+
 export function rowsOf(out: string): string[] {
   const rows = out.split("\n");
   if (rows.at(-1) === "") rows.pop();
@@ -900,16 +913,7 @@ export async function workspaceStatus(
   // after any remote fetch has settled so working changes, HEAD and remote refs match.
   const [statusReply, numstatReply, refsReply, headReply] = await Promise.all([
     deps.git(
-      [
-        "--literal-pathspecs",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--branch",
-        "--untracked-files=all",
-        "--",
-        ".",
-      ],
+      ["--literal-pathspecs", ...workspaceStatusArgs()],
       req.root,
       "reading what changed",
     ),
@@ -1380,7 +1384,7 @@ export async function workspaceDiff(
   }
 
   const statusReply = await deps.git(
-    ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", req.path],
+    ["--literal-pathspecs", ...workspaceStatusArgs([req.path])],
     req.root,
     "reading the file's status",
   );
@@ -1631,11 +1635,7 @@ export async function workspaceDiffBatch(
     const statusReply = await deps.git(
       [
         "--literal-pathspecs",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--",
-        ...unresolved.map((one) => one.path),
+        ...workspaceStatusArgs(unresolved.map((one) => one.path)),
       ],
       req.root,
       "reading the files' status",

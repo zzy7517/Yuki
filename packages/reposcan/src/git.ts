@@ -17,6 +17,13 @@
 const NOT_FOR_GIT =
   /^(?:GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_PREFIX|LANGUAGE|LANG|LC_.*)$/;
 
+// Cleanup must see untracked work even when the user hides it from interactive status.
+export const CLEANUP_STATUS_ARGS = [
+  "status",
+  "--porcelain",
+  "--untracked-files=normal",
+] as const;
+
 /** Non-interactive git overrides shared by worktree and host git commands. */
 export const NON_INTERACTIVE_GIT_ENV = {
   LC_ALL: "C",

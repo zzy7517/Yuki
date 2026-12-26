@@ -75,7 +75,9 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
-本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。已暂存、未暂存或未跟踪的改动都会阻止自动清理。
+本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。
+
+已暂存、未暂存或未跟踪的改动都会阻止自动清理。即使设置了 `status.showUntrackedFiles=no`，[工作树扫描和删除](../../packages/reposcan/src/cleanup.ts)以及 [LayerFS 保存前后的检查](../../packages/reposcan/src/layerfs/workspace.ts)也会检查未跟踪文件。手动删除有未提交改动的工作树仍需明确选择丢弃改动。检查只影响当次 Git 命令，用户配置保持不变。见[复盘 039](../../postmortem/039-hidden-untracked-files-lost.md)。
 
 ## 附属 Bug Review
 
