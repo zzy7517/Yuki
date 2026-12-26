@@ -126,35 +126,35 @@ const emptyLogin = {
   pathSegments: [],
 };
 
-describe("remote independent schedules", () => {
-  function hostSchedule(root: string, clock: number): RemoteScheduleSpec {
-    return {
-      id: "a",
-      name: "Daily check",
-      prompt: "Check this",
-      cwd: root,
-      runtimeId: "claude",
-      model: null,
-      thinkingLevel: null,
-      cron: "0 9 * * *",
-      timezone: "UTC",
-      isolation: "local",
-      archiveOnFinish: false,
-      maxRuns: null,
-      status: "active",
-      nextRunAt: clock,
-      runCount: 0,
-      updatedAt: clock,
-    };
-  }
+function hostSchedule(root: string, clock: number): RemoteScheduleSpec {
+  return {
+    id: "a",
+    name: "Daily check",
+    prompt: "Check this",
+    cwd: root,
+    runtimeId: "claude",
+    model: null,
+    thinkingLevel: null,
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    isolation: "local",
+    archiveOnFinish: false,
+    maxRuns: null,
+    status: "active",
+    nextRunAt: clock,
+    runCount: 0,
+    updatedAt: clock,
+  };
+}
 
+describe("remote independent schedules", () => {
   it("keeps an in-flight notification with its owner when another host reuses the schedule ID after ACK", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-schedule-rebind-"));
     dirs.push(root);
     const clock = Date.parse("2026-06-01T09:00:00Z");
     const spec = hostSchedule(root, clock);
     const finishing = Promise.withResolvers<void>();
-    const notify = vi.fn();
+    const notify = vi.fn<(run: RemoteScheduleRun, scope?: string) => void>();
     let prompted = false;
     const manager = createRemoteSchedules({
       root,
@@ -165,7 +165,9 @@ describe("remote independent schedules", () => {
       login: emptyLogin,
       now: () => {
         // The finishing timestamp marks the start of the receipt's save.
-        if (prompted) finishing.resolve();
+        if (prompted) {
+          finishing.resolve();
+        }
         return clock;
       },
       log: () => undefined,
@@ -178,7 +180,9 @@ describe("remote independent schedules", () => {
       await finishing.promise;
       const { runs } = await manager.pullRuns(undefined, "hostA");
       const [receipt] = runs;
-      if (!receipt) throw new Error("Expected a pending receipt");
+      if (!receipt) {
+        throw new Error("Expected a pending receipt");
+      }
       expect(receipt.status).toBe("succeeded");
       await Promise.all([
         manager.pullRuns([receipt.id], "hostA"),
@@ -215,7 +219,9 @@ describe("remote independent schedules", () => {
       login: emptyLogin,
       now: () => clock,
       log: () => undefined,
-      onRunUpdated: vi.fn(),
+      onRunUpdated: () => {
+        throw new Error("Invalid receipt published");
+      },
     });
     await manager.init();
     try {
@@ -620,7 +626,9 @@ describe("remote independent schedules", () => {
         // Occupy this run's path after the claim, before Git creates the worktree.
         const { runs } = await manager.pullRuns();
         const [claim] = runs;
-        if (!claim) throw new Error("Expected a pending claim");
+        if (!claim) {
+          throw new Error("Expected a pending claim");
+        }
         const path = join(
           root,
           "schedule-worktrees",
@@ -1496,10 +1504,14 @@ describe("remote independent schedules", () => {
       login: emptyLogin,
       now: () => clock,
       log: (event) => {
-        if (event === "schedules.run_failed") tickFailed.resolve();
+        if (event === "schedules.run_failed") {
+          tickFailed.resolve();
+        }
       },
       onRunUpdated: (run) => {
-        if (run.trigger === "schedule") completed.resolve(run);
+        if (run.trigger === "schedule") {
+          completed.resolve(run);
+        }
       },
     });
     await manager.init();

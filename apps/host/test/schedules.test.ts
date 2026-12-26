@@ -58,6 +58,7 @@ function createHarness(options: {
   runTimeoutMs?: number;
   maxConcurrentRuns?: number;
   sshOverride?: SshHosts;
+  configureSsh?: (hosts: SshHosts) => void;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "yuki-schedules-"));
   const repoDir = join(dir, "my-repo");
@@ -99,6 +100,7 @@ function createHarness(options: {
     now: options.clock,
     warn: () => undefined,
   });
+  options.configureSsh?.(ssh);
   const engine = new Engine({
     store,
     projects,
@@ -1355,7 +1357,7 @@ describe("host schedules", () => {
   ) {
     const calls: { method: string; params: Record<string, unknown> }[] = [];
     const runs: unknown[] = [];
-    let manual: RemoteScheduleRun;
+    let manual: RemoteScheduleRun | undefined = undefined;
     const machineId = "shared";
     let existing:
       | { id: string; owner?: { projectId: string; directoryId: string } }
@@ -1374,7 +1376,9 @@ describe("host schedules", () => {
       request: async (method: string, params: Record<string, unknown>) => {
         calls.push({ method, params });
         if (method === "schedules.bind") return { bound: true };
-        if (method === "schedules.runNow") return { run: manual };
+        if (method === "schedules.runNow") {
+          return { run: manual };
+        }
         if (method === "schedules.pullRuns")
           return { runs, schedules: [existing] };
         if (method === "schedules.sync") await onSync?.();
@@ -1510,8 +1514,11 @@ describe("host schedules", () => {
     async (kind) => {
       const { h, id, calls, manual, foreign } = remoteSchedule(kind);
       try {
-        if (kind === "bound") manual.scheduleId = "another-plan";
-        else manual.definition = foreign;
+        if (kind === "bound") {
+          manual.scheduleId = "another-plan";
+        } else {
+          manual.definition = foreign;
+        }
         await expect(h.schedules.runNow(id)).rejects.toMatchObject({
           problem: { code: "bad_state" },
         });
@@ -1554,29 +1561,32 @@ describe("host schedules", () => {
   });
 
   it("does not start watching SSH machines again after the scheduler stops", () => {
-    let notify: ((machineId: string) => void) | undefined;
-    const unwatch = vi.fn();
-    const ssh = {
-      list: () => [{ machineId: "shared" }],
-      onChange(handler: (machineId: string) => void) {
-        notify = handler;
-        return () => {
-          notify = undefined;
-        };
-      },
-      watch: vi.fn(() => unwatch),
-      program: () => null,
-    };
+    const listeners = new Set<(machineId: string) => void>();
+    const unwatch = vi.fn<() => void>();
+    const watch = vi.fn(() => unwatch);
     const h = createHarness({
       clock: () => 1,
-      sshOverride: ssh as unknown as SshHosts,
+      configureSsh(ssh) {
+        vi.spyOn(ssh, "watch").mockImplementation(watch);
+        vi.spyOn(ssh, "onChange").mockImplementation((handler) => {
+          listeners.add(handler);
+          return () => {
+            listeners.delete(handler);
+          };
+        });
+        vi.spyOn(ssh, "program").mockReturnValue(null);
+      },
     });
     try {
+      const [notify] = listeners;
+      expect(notify).toBeDefined();
       notify?.("shared");
-      expect(ssh.watch).toHaveBeenCalledTimes(1);
+      notify?.("shared");
+      expect(watch).toHaveBeenCalledTimes(1);
       h.schedules.stop();
+      expect(listeners.size).toBe(0);
       notify?.("shared");
-      expect(ssh.watch).toHaveBeenCalledTimes(1);
+      expect(watch).toHaveBeenCalledTimes(1);
     } finally {
       h.close();
     }
@@ -2079,7 +2089,7 @@ describe("host schedules", () => {
     {
       scenario: "failed worktree",
       status: "active",
-      error: expect.stringContaining("Failed to create isolated git worktree"),
+      error: "Failed to create isolated git worktree",
     },
     { scenario: "pause before stat returns", status: "active", error: null },
   ])(
@@ -2119,9 +2129,17 @@ describe("host schedules", () => {
         expect(runner).not.toHaveBeenCalled();
         expect(h.schedules.runningLocal()).toEqual([]);
         expect(h.schedules.getView(schedule.id)?.status).toBe(status);
-        expect(h.schedules.listRuns(schedule.id)).toMatchObject(
-          error === null ? [] : [{ status: "failed", error }],
-        );
+        const runs = h.schedules.listRuns(schedule.id);
+        if (error === null) {
+          expect(runs).toEqual([]);
+        } else {
+          expect(runs).toMatchObject([{ status: "failed" }]);
+          if (scenario === "failed worktree") {
+            expect(runs[0]?.error).toContain(error);
+          } else {
+            expect(runs[0]?.error).toBe(error);
+          }
+        }
         expect(h.inbox.list("open")).toMatchObject(
           error === null ? [] : [{ kind: "schedule", status: "failed" }],
         );
