@@ -192,6 +192,7 @@ describe("RemoteRuntimes.open already_exists Leader verification", () => {
     bridges: readonly { bridgeId: string; name: string }[] = [
       { bridgeId: "b-yuki", name: "yuki" },
     ],
+    startFailures: RemoteRefusal[] = [],
   ) {
     const remote = new RemoteRuntimes("ssh-machine", {
       warn: () => undefined,
@@ -224,6 +225,8 @@ describe("RemoteRuntimes.open already_exists Leader verification", () => {
       request: async (method: string, params: Record<string, unknown>) => {
         requests.push({ method, params });
         if (method === "session.start") {
+          const failure = startFailures.shift();
+          if (failure) throw failure;
           throw new RemoteRefusal(
             ErrorCode.already_exists,
             `a session for ${String(params.hostId)} is already open`,
@@ -276,6 +279,84 @@ describe("RemoteRuntimes.open already_exists Leader verification", () => {
     assert.isDefined(runtime);
     return { remote, runtime, requests, notifications, emit };
   }
+
+  it("only retries a rejected Antigravity Leader preload once with a new bridge", async () => {
+    const options = {
+      cwd: "/project",
+      env: { YUKI_LEADER: "1" },
+      mcpServers: [
+        { name: "yuki", type: "http" as const, url: "http://127.0.0.1:1" },
+      ],
+    };
+    const preload = new RemoteRefusal(
+      ErrorCode.leader_mcp_preload,
+      "preload failed",
+    );
+    const { remote, runtime, requests } = setupMockRemote(
+      "antigravity",
+      {},
+      [],
+      [preload, preload],
+    );
+    await expect(
+      remote.open(runtime, INSTALLATION, options, "leader"),
+    ).rejects.toThrow("preload failed");
+    expect(requests.map((r) => r.method)).toEqual([
+      "session.start",
+      "session.start",
+    ]);
+    expect(requests[0]?.params.mcp).not.toEqual(requests[1]?.params.mcp);
+    const recovered = setupMockRemote(
+      "antigravity",
+      {
+        sessionId: "s-leader",
+        restricted: true,
+        runtimeId: "antigravity",
+        cwd: options.cwd,
+      },
+      undefined,
+      [preload],
+    );
+    const session = await recovered.remote.open(
+      recovered.runtime,
+      INSTALLATION,
+      options,
+      "host-leader-1",
+    );
+    expect(session.id).toBe("s-leader");
+    expect(recovered.requests.map((r) => r.method)).toEqual([
+      "session.start",
+      "session.start",
+      "session.attach",
+    ]);
+
+    const disconnected = setupMockRemote(
+      "antigravity",
+      {},
+      [],
+      [new RemoteRefusal(ErrorCode.bridge_disconnected, "bridge gone", {})],
+    );
+    await expect(
+      disconnected.remote.open(
+        disconnected.runtime,
+        INSTALLATION,
+        options,
+        "leader",
+      ),
+    ).rejects.toThrow("bridge gone");
+    expect(disconnected.requests).toHaveLength(1);
+
+    const worker = setupMockRemote("antigravity", {}, [], [preload]);
+    await expect(
+      worker.remote.open(
+        worker.runtime,
+        INSTALLATION,
+        { cwd: options.cwd, mcpServers: options.mcpServers },
+        "worker",
+      ),
+    ).rejects.toThrow("preload failed");
+    expect(worker.requests).toHaveLength(1);
+  });
 
   it("resumes a verified restricted Leader process and filters MCP bridges strictly through filterLeaderMcpServers", async () => {
     const yukiServer = await startStubMcpServer("yuki");
