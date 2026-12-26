@@ -749,6 +749,12 @@ export class Engine {
       )?.id;
   }
 
+  /** Latest model response boundary in the active lane, if exposed by the runtime. */
+  lookupWaveSeq(conversationId: string, agentId: string): number | undefined {
+    const running = this.#running.get(laneKey(conversationId, agentId));
+    return running && this.#sessions.live(running.sessionId)?.lookupWaveSeq;
+  }
+
   /** Whether an agent has a reply under way or accepted in this one chat. */
   busyIn(conversationId: string, agentId: string): boolean {
     return this.#timeline

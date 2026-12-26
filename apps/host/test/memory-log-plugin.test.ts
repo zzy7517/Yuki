@@ -1627,6 +1627,73 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     }
   });
 
+  it("requires a specific identifier even with a recall cue and centers the snippet on it", () => {
+    const store = new MemoryLogStore(
+      join(tempDir("precheck-focus-"), "memory-log.db"),
+    );
+    try {
+      const scope = "project-a";
+      const sessionId = "conv:older";
+      const ts = Date.UTC(2026, 11, 21);
+      store.upsertSession({
+        id: sessionId,
+        scope,
+        title: "Earlier",
+        startedAt: ts,
+      });
+      const append = (content: string) =>
+        store.appendEvent({
+          sessionId,
+          ts,
+          role: "assistant",
+          kind: "assistant_msg",
+          content,
+        });
+      const query = "operation bot审查和日志记录以前的p1.cn，这个域名换了";
+      append("operation bot 和项目文件夹绑定，与审查和日志无关");
+      append("p1 cn are two separate tokens");
+      append("operation bot old-p1.cn");
+      append("operation bot p1.cn.example.org");
+      expect(store.precheck([scope], query).clues.length).toBeGreaterThan(0);
+      expect(
+        store.precheck(["personal", scope], "以前 operation bot 12:30 的情况")
+          .clues.length,
+      ).toBeGreaterThan(0);
+      expect(store.precheck(["personal", scope], query).clues).toHaveLength(0);
+      append(
+        "operation bot " + "其他讨论。".repeat(100) + "修复 p1.cn 的旧链接",
+      );
+      const matched = store.precheck(["personal", scope], query);
+      expect(matched.clues).toHaveLength(1);
+      expect(matched.clues[0]?.snippet).toContain("p1.cn");
+      expect(matched.text).not.toContain("项目文件夹");
+      expect(
+        store.precheck(["personal", scope], "以前 https://p1.cn").clues[0]
+          ?.snippet,
+      ).toContain("p1.cn 的旧链接");
+      expect(
+        store.precheck(["personal", scope], "上次聊的 operation bot").clues,
+      ).toHaveLength(3);
+
+      // A common identifier can confirm a candidate found through a rarer term.
+      for (let i = 0; i < 6; i++) append("p1.cn release " + i);
+      append("operation bot discussed p1.cn2");
+      const frequent = store.precheck(["personal", scope], query);
+      expect(frequent.clues).toHaveLength(1);
+      expect(frequent.clues[0]?.snippet).toContain("p1.cn 的旧链接");
+      for (const target of ["#1", "#450", "TASK-450", "src/file.ts"]) {
+        append("review " + target + "0");
+        const lookup = () =>
+          store.precheck(["personal", scope], "以前 operation bot " + target);
+        expect(lookup().clues, target).toHaveLength(0);
+        append((target.startsWith("#") ? "repo" : "review ") + target);
+        expect(lookup().clues[0]?.snippet, target).toContain(target);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
   it("runs 0-token rare-word precheck with DF filtering, recall cue relaxation, recent-window exclusion, budget/truncation hints, and silent degradation", () => {
     const dir = tempDir("yuki-mem-precheck-");
     const dbPath = join(dir, "memory-log.db");

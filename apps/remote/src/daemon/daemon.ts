@@ -47,7 +47,12 @@ import { machineLibrary } from "./library";
 import { createRemoteSchedules } from "./schedules";
 import { bridgeLocalMcpServers } from "../../../host/src/mcp/local-bridge";
 import { jsonRpcIdsOf } from "../../../host/src/mcp/jsonrpc-bridge";
-import { nativeUsage, isLeaderLaunch, SessionWork } from "@yuki/runtimes";
+import {
+  nativeUsage,
+  isLeaderLaunch,
+  SessionWork,
+  YUKI_MCP_BRIDGE_NAME,
+} from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
   appendFile,
@@ -243,6 +248,8 @@ interface Bridge {
   readonly hostId: string;
   owner: Client | null;
   shim: Client | null;
+  /** The latest shim went away before its host answered. An ordinary completed probe is fine. */
+  lostPending: boolean;
   /** True once the current owner has registered its local bridge handlers and is ready to receive traffic. */
   claimed: boolean;
   /** Timestamp when the host disconnected; bounds the grace hold window across sequential calls. */
@@ -799,6 +806,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     bridge.heldNotifications.length = 0;
   };
 
+  const detachShim = (bridge: Bridge, reason: string): void => {
+    bridge.lostPending = bridge.pending.size > 0 || bridge.held.size > 0;
+    bridge.shim = null;
+    bridge.pending.clear();
+    clearHeldBridge(bridge);
+    if (bridge.owner !== null && !bridge.owner.closed)
+      notify(bridge.owner, "mcp.close", { bridgeId: bridge.bridgeId, reason });
+  };
+
   /**
    * The session's end takes its bridges with it: the host that served the tools is told, and the
    * CLI's MCP server, when one is still there, is told too and goes. Nothing is served for a
@@ -1290,6 +1306,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             hostId,
             owner: client,
             shim: null,
+            lostPending: false,
             claimed: true,
             disconnectedAt: null,
             pending: new Map(),
@@ -1332,6 +1349,23 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
               throw error;
             }
           }
+          // Antigravity can report a successful resume after abandoning MCP preload.
+          // Only reject before publishing any records, when no prompt has been sent.
+          if (
+            runtimeId === "antigravity" &&
+            isLeaderLaunch(given) &&
+            mcp.some(
+              ({ name, bridgeId }) =>
+                name === YUKI_MCP_BRIDGE_NAME &&
+                bridges.get(bridgeId)?.lostPending,
+            )
+          ) {
+            await session.dispose();
+            throw new Refused(
+              ErrorCode.leader_mcp_preload,
+              "Antigravity lost the Yuki MCP connection during startup. The message was not sent.",
+            );
+          }
         } catch (error) {
           // Nothing was opened for the bridges: a server that asked for one already is told so.
           for (const each of mcp) {
@@ -1349,7 +1383,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             bridges.delete(each.bridgeId);
             client.bridges.delete(each.bridgeId);
           }
-          const shaped = remoteError(error);
+          const shaped =
+            error instanceof Refused ? error.shape : remoteError(error);
           log("session", "open failed", {
             hostId,
             runtimeId,
@@ -1926,6 +1961,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
       client.kind = "shim";
       bridge.shim = client;
+      bridge.lostPending = false;
       // What the server before it was waiting on ended with it: the ids it knew are not the
       // ones this one will write.
       bridge.pending.clear();
@@ -2005,19 +2041,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         // asks for the same id and is served on it. Only the session's end closes it.
         client.bridges.delete(bridgeId);
         if (bridge.shim !== client) return;
-        bridge.shim = null;
-        if (bridge.owner !== null && !bridge.owner.closed)
-          notify(bridge.owner, "mcp.close", {
-            bridgeId,
-            reason: String(params.reason ?? "the CLI closed its MCP server"),
-          });
         log("mcp", "shim closed", {
           bridgeId,
           pending: bridge.pending.size,
           held: bridge.held.size,
         });
-        bridge.pending.clear();
-        clearHeldBridge(bridge);
+        detachShim(
+          bridge,
+          String(params.reason ?? "the CLI closed its MCP server"),
+        );
         return;
       }
       client.bridges.delete(bridgeId);
@@ -2758,14 +2790,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         // A server the CLI started after this one speaks for the bridge now: this one's going
         // says nothing of it.
         if (bridge === undefined || bridge.shim !== client) continue;
-        bridge.shim = null;
-        bridge.pending.clear();
-        clearHeldBridge(bridge);
-        if (bridge.owner !== null && !bridge.owner.closed)
-          notify(bridge.owner, "mcp.close", {
-            bridgeId,
-            reason: "the CLI's MCP server process is gone",
-          });
+        detachShim(bridge, "the CLI's MCP server process is gone");
       }
     } else {
       for (const bridgeId of client.bridges) {
