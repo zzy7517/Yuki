@@ -2,7 +2,7 @@
  * Per-conversation coalescing, rate-limiting, busy-Leader deferral, and stale-run filtering for
  * Worker reports/questions delivered to the global Leader (`report_to_leader`, `ask_leader`).
  *
- * Pure in-memory host scheduler sitting between `Tasks` and `Engine.deliver` (zero schema changes):
+ * Scheduling policy. LeaderDelivery owns the durable records behind these timers:
  * - Coalesces reports arriving within `batchWindowMs` (default 2s) into one `Engine.deliver` call.
  * - Enforces a sliding-window rate limit (`rateLimitMax` per `rateLimitWindowMs`, default 3 / 60s).
  * - Defers delivery while the target Leader lane is busy and flushes once that turn settles.
@@ -22,6 +22,8 @@ export interface LeaderDeliveryTarget {
 export type LeaderReportEvent = "worker_report" | "worker_question";
 
 export interface LeaderReportInput {
+  /** Stable outbox sequence. Never passed to the model. */
+  eventId?: number;
   taskId: string;
   taskNumber: number;
   runId: string;
@@ -55,6 +57,8 @@ export interface LeaderReportBatcherOptions extends LeaderReportBatchConfig {
   resolveTarget?:
     | ((current: LeaderDeliveryTarget) => LeaderDeliveryTarget | null)
     | undefined;
+  discard?: (items: readonly LeaderReportInput[]) => void;
+  recent?: (target: LeaderDeliveryTarget) => number[];
   isBusy: (target: LeaderDeliveryTarget) => boolean;
   isStale: (item: LeaderReportInput) => boolean;
   deliver: (
@@ -161,6 +165,8 @@ export class LeaderReportBatcher {
     | undefined;
   readonly #isBusy: (target: LeaderDeliveryTarget) => boolean;
   readonly #isStale: (item: LeaderReportInput) => boolean;
+  readonly #discard: LeaderReportBatcherOptions["discard"];
+  readonly #recent: LeaderReportBatcherOptions["recent"];
   readonly #deliver: LeaderReportBatcherOptions["deliver"];
   readonly #onDelivered: LeaderReportBatcherOptions["onDelivered"];
   readonly #warn: (message: string) => void;
@@ -184,6 +190,8 @@ export class LeaderReportBatcher {
     this.#resolveTarget = options.resolveTarget;
     this.#isBusy = options.isBusy;
     this.#isStale = options.isStale;
+    this.#discard = options.discard;
+    this.#recent = options.recent;
     this.#deliver = options.deliver;
     this.#onDelivered = options.onDelivered;
     this.#warn = options.warn ?? (() => undefined);
@@ -239,6 +247,7 @@ export class LeaderReportBatcher {
       }
     }
     if (consumed.length === 0) return [];
+    this.#discard?.(consumed);
     batch.pending = remaining;
     if (batch.pending.length === 0) {
       if (batch.timer !== undefined) {
@@ -281,7 +290,10 @@ export class LeaderReportBatcher {
     const created: Batch = {
       target,
       pending: [],
-      deliveries: initialDeliveries ? [...initialDeliveries] : [],
+      deliveries: [
+        ...(initialDeliveries ?? []),
+        ...(this.#recent?.(target) ?? []),
+      ].sort((a, b) => a - b),
       timer: undefined,
       delivering: false,
     };
@@ -297,10 +309,15 @@ export class LeaderReportBatcher {
   }
 
   #appendEntry(batch: Batch, item: LeaderReportInput): void {
+    if (
+      item.eventId !== undefined &&
+      batch.pending.some((entry) => entry.item.eventId === item.eventId)
+    )
+      return;
     // Supersede any buffered reports from an older run of the same task.
-    batch.pending = batch.pending.filter(
-      (entry) =>
-        entry.item.taskId !== item.taskId || entry.item.runId === item.runId,
+    this.#remove(
+      batch,
+      (other) => other.taskId === item.taskId && other.runId !== item.runId,
     );
     const normalizedText = normalizeText(item.text);
     const duplicate = batch.pending.some(
@@ -310,7 +327,10 @@ export class LeaderReportBatcher {
         entry.item.event === item.event &&
         entry.normalizedText === normalizedText,
     );
-    if (duplicate) return;
+    if (duplicate) {
+      this.#discard?.([item]);
+      return;
+    }
     batch.pending.push({ item, normalizedText });
   }
 
@@ -349,9 +369,29 @@ export class LeaderReportBatcher {
   #flush(conversationId: string, batch: Batch): void {
     if (this.#closed || batch.delivering || batch.pending.length === 0) return;
 
-    batch.pending = batch.pending.filter(
-      (entry) => !this.#isStaleSafe(entry.item),
-    );
+    try {
+      this.#tryFlush(conversationId, batch);
+    } catch (error) {
+      this.#warn(
+        `[tasks] failed to deliver batched leader reports: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      if (batch.pending.length > 0)
+        this.#scheduleWithDelay(conversationId, batch, 1_000);
+    }
+  }
+
+  #remove(batch: Batch, matches: (item: LeaderReportInput) => boolean): void {
+    const removed = batch.pending.filter((entry) => matches(entry.item));
+    if (removed.length === 0) return;
+    this.#discard?.(removed.map((entry) => entry.item));
+    const entries = new Set(removed);
+    batch.pending = batch.pending.filter((entry) => !entries.has(entry));
+  }
+
+  #tryFlush(conversationId: string, batch: Batch): void {
+    this.#remove(batch, this.#isStale);
     if (batch.pending.length === 0) {
       this.#pruneBatchIfEmpty(conversationId, batch);
       return;
@@ -361,7 +401,7 @@ export class LeaderReportBatcher {
       ? this.#resolveTarget(batch.target)
       : batch.target;
     if (resolved === null) {
-      batch.pending = [];
+      this.#remove(batch, () => true);
       this.#pruneBatchIfEmpty(conversationId, batch);
       return;
     }
@@ -372,7 +412,7 @@ export class LeaderReportBatcher {
     batch.target = resolved;
 
     // A busy Leader is never interrupted: leave items pending with no timer until `notifySettled`.
-    if (this.#isBusySafe(resolved)) return;
+    if (this.#isBusy(resolved)) return;
 
     const now = this.#now();
     this.#pruneDeliveries(batch, now);
@@ -382,32 +422,27 @@ export class LeaderReportBatcher {
       return;
     }
 
-    const items = batch.pending.map((entry) => entry.item);
+    const pending = batch.pending;
+    const items = pending.map((entry) => entry.item);
     batch.pending = [];
     batch.delivering = true;
+    let delivered: LeaderDeliveryResult | undefined;
     try {
-      const payload = formatBatchedLeaderPayload(items);
-      const delivered = this.#deliver(resolved, payload, items);
-      if (delivered !== undefined) {
-        batch.deliveries.push(now);
-        this.#onDelivered?.(delivered, resolved, items);
-      }
-    } catch (error) {
-      this.#warn(
-        `[tasks] failed to deliver batched leader reports: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+      delivered = this.#deliver(
+        resolved,
+        formatBatchedLeaderPayload(items),
+        items,
       );
+      if (!delivered) throw new Error("Leader unavailable");
+      batch.deliveries.push(now);
     } finally {
       batch.delivering = false;
-      if (!this.#closed) {
-        if (batch.pending.length > 0) {
-          this.#schedule(conversationId, batch);
-        } else {
-          this.#pruneBatchIfEmpty(conversationId, batch);
-        }
-      }
+      if (!delivered && !this.#closed) batch.pending.unshift(...pending);
     }
+    // Once committed, publication failures must never cause another delivery.
+    this.#schedule(conversationId, batch);
+    this.#pruneBatchIfEmpty(conversationId, batch);
+    this.#onDelivered?.(delivered, resolved, items);
   }
 
   #migrateBatch(
@@ -417,12 +452,13 @@ export class LeaderReportBatcher {
   ): void {
     const moved = fromBatch.pending;
     const inheritedDeliveries = fromBatch.deliveries;
-    fromBatch.pending = [];
-    fromBatch.deliveries = [];
     const toBatch = this.#getOrCreateBatch(toTarget, inheritedDeliveries);
     const waitingForIdle = this.#isWaitingForIdle(toBatch);
     toBatch.target = toTarget;
     for (const entry of moved) this.#appendEntry(toBatch, entry.item);
+    // Keep the source intact if reading the new lane's durable window fails.
+    fromBatch.pending = [];
+    fromBatch.deliveries = [];
     this.#pruneBatchIfEmpty(fromConversationId, fromBatch);
     if (toBatch.pending.length === 0) return;
     if (waitingForIdle && this.#isBusySafe(toBatch.target)) return;
@@ -452,19 +488,6 @@ export class LeaderReportBatcher {
     } catch (error) {
       this.#warn(
         `[tasks] failed to inspect leader busy state: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return false;
-    }
-  }
-
-  #isStaleSafe(item: LeaderReportInput): boolean {
-    try {
-      return this.#isStale(item);
-    } catch (error) {
-      this.#warn(
-        `[tasks] failed to inspect stale leader report state: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );

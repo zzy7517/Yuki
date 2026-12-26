@@ -20,7 +20,7 @@
     "start": "pnpm --filter @yuki/host start",
     "start:relay": "pnpm --filter @yuki/relay start",
     "typecheck:host": "pnpm --filter @yuki/host typecheck",
-    "typecheck:packages": "pnpm --filter @yuki/browser-engine --filter @yuki/relay --filter @yuki/relay-contract --filter @yuki/remote --filter @yuki/reposcan --filter @yuki/places --filter @yuki/runtimes --filter @yuki/client-contracts --filter @yuki/client-wire-proto typecheck",
+    "typecheck:packages": "pnpm --filter @yuki/browser-engine --filter @yuki/host-core --filter @yuki/machine-library --filter @yuki/mcp-bridge --filter @yuki/remote-protocol --filter @yuki/relay --filter @yuki/relay-contract --filter @yuki/remote --filter @yuki/reposcan --filter @yuki/places --filter @yuki/runtimes --filter @yuki/client-contracts --filter @yuki/client-wire-proto typecheck",
     "typecheck:client": "pnpm --filter @yuki/client client:check",
     "lint:client": "pnpm --filter @yuki/client client:lint",
     "lint": "oxlint --type-aware --deny-warnings --ignore-pattern \"**/node_modules/**\" --ignore-pattern \"**/dist/**\" --ignore-pattern \"**/.nsh/**\" --ignore-pattern \"**/*.gen.ts\" apps packages scripts test tools vitest.config.ts",

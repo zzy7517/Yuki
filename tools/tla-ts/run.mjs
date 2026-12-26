@@ -135,7 +135,7 @@ const COPIES = [
     ],
   },
   {
-    why: "apps/host/src/wire.ts imports node:crypto, and the checker cannot load a module that imports a Node builtin",
+    why: "packages/host-core/src/wire.ts imports node:crypto, and the checker cannot load a module that imports a Node builtin",
     files: [
       {
         from: "apps/host/src/plugins/manager.ts",
@@ -146,7 +146,7 @@ const COPIES = [
         // The two classes the manager uses from wire.ts, copied verbatim; checked against it.
         from: "mirror/plugins-wire.ts",
         to: "plugins/wire.ts",
-        verbatimOf: "apps/host/src/wire.ts",
+        verbatimOf: "packages/host-core/src/wire.ts",
       },
     ],
   },

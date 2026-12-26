@@ -16,9 +16,9 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { FolderHashes } from "../src/skills/files";
-import { identityOf } from "../src/skills/frontmatter";
-import { ensurePlaced, SKILL_ROOTS } from "../src/skills/place";
+import { FolderHashes } from "@yuki/machine-library/skills/files";
+import { identityOf } from "@yuki/machine-library/skills/frontmatter";
+import { ensurePlaced, SKILL_ROOTS } from "@yuki/machine-library/skills/place";
 import { until } from "./client";
 import {
   agent,

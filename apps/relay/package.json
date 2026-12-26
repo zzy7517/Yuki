@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Standalone zero-trust single-node Yuki Relay (LAN same-Wi-Fi or public VPS).",
   "license": "Apache-2.0",
+  "exports": { "./server": "./src/server.ts" },
   "scripts": {
     "dev": "tsx watch src/main.ts",
     "start": "node --import tsx src/main.ts",

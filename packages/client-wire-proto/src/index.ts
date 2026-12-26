@@ -6,7 +6,7 @@
  * here — no `prompt`, no `session.pin`, no "built-in" anything. What can be called is
  * whatever the running server registered, and `hello` says exactly that.
  *
- * The whole protocol is five frames in and six out:
+ * The whole protocol is five frames in and seven out:
  *
  * ```
  * in : call { target, action, args?, requestId? }   subscribe | unsubscribe { target }   native
@@ -15,6 +15,7 @@
  *      state { target, version, snapshot|patch }    event { target, name, data }
  *      error { message }                            (a frame that cannot be read at all)
  *      pong                                         (the answer to a ping, at once)
+ *      ops { ops }                                  (full replacement after a registry change)
  * ```
  *
  * Three things that used to be special are now the same thing as everything else:
@@ -192,6 +193,8 @@ interface PongFrame {
 
 export type ServerFrame =
   | HelloFrame
+  /** Replacement for hello.ops only. A subscription is not a new connection. */
+  | { type: "ops"; ops: OpDescriptor[] }
   | ReplyFrame
   | ReplyErrorFrame
   | StateFrame
@@ -204,6 +207,7 @@ export const SERVER_FRAME_TYPES = [
   "error",
   "event",
   "hello",
+  "ops",
   "pong",
   "reply",
   "state",

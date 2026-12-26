@@ -74,6 +74,7 @@ export class MemoryLogPlugin implements HostPlugin {
   readonly #dbPath: string;
   #store: MemoryLogStore | null = null;
   #active = false;
+  #repairTimer: ReturnType<typeof setTimeout> | undefined;
   #controller = new AbortController();
 
   constructor(deps: MemoryLogPluginDeps) {
@@ -166,6 +167,8 @@ export class MemoryLogPlugin implements HostPlugin {
 
   deactivate(): void {
     this.#active = false;
+    clearTimeout(this.#repairTimer);
+    this.#repairTimer = undefined;
     this.#controller.abort();
     this.#store?.close();
     this.#store = null;
@@ -175,10 +178,38 @@ export class MemoryLogPlugin implements HostPlugin {
   syncStrict(): { syncedEvents: number; touchedSessions: string[] } {
     if (!this.#active) return { syncedEvents: 0, touchedSessions: [] };
     const { hostDb, resolvers } = this.#deps;
-    return this.#ensureStore().syncFromHost(
-      hostDb,
-      typeof resolvers === "function" ? resolvers() : resolvers,
-    );
+    const store = this.#ensureStore();
+    const started = performance.now();
+    let result;
+    try {
+      result = store.syncFromHost(
+        hostDb,
+        typeof resolvers === "function" ? resolvers() : resolvers,
+      );
+    } catch (error) {
+      // Failed pages roll back with their cursor. Retry a pending repair
+      // even when no user request arrives after a transient write failure.
+      if (store.repairPending()) this.#scheduleRepair(30_000);
+      throw error;
+    }
+    // Yield between pages, even if no foreground queries arrive. A slow batch
+    // leaves the event loop proportionally more time for interactive requests.
+    if (!store.repairPending()) {
+      clearTimeout(this.#repairTimer);
+      this.#repairTimer = undefined;
+    } else {
+      this.#scheduleRepair(Math.max(50, (performance.now() - started) * 5));
+    }
+    return result;
+  }
+
+  #scheduleRepair(delay: number): void {
+    if (this.#repairTimer || !this.#active) return;
+    this.#repairTimer = setTimeout(() => {
+      this.#repairTimer = undefined;
+      this.sync();
+    }, delay);
+    this.#repairTimer.unref();
   }
 
   /** Sync new host records into L2/L1 when the plugin is active. */

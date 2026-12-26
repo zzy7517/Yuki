@@ -37,7 +37,7 @@ import {
   forwardJsonRpcOverHttp,
   jsonRpcErrorLines,
   jsonRpcIdsOf,
-} from "../mcp/jsonrpc-bridge";
+} from "@yuki/mcp-bridge/jsonrpc";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createSessionKernel,
@@ -107,7 +107,7 @@ import {
   type ReplyOf,
   type SessionAlreadyExistsData,
   type Started,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import {
   filterLeaderMcpServers,
   isLeaderLaunch,

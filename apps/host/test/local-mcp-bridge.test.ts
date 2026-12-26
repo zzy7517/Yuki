@@ -20,7 +20,7 @@ import {
   bridgeLocalMcpServers,
   bridgeLocalTools,
   type LocalMcpServerConfig,
-} from "../src/mcp/local-bridge";
+} from "@yuki/mcp-bridge";
 import { World, registryOf } from "./world";
 
 /** Run one stdio shim process, send raw JSON-RPC lines, close stdin, and read all JSON replies. */

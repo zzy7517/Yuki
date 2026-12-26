@@ -14,10 +14,20 @@
 - 本机这边看远端运行时的瘦客户端：`ThinRuntime`、`RemoteRuntimes`（`apps/host/src/ssh/runtimes.ts`）。
 - 远端进程：`apps/remote/src/daemon/daemon.ts`，git 与 worktree 用 `@yuki/reposcan`（`apps/remote/src/daemon/services.ts` 里的 `gitEnv`）。
 
+## RPC 契约与分派
+
+[共享协议包](../../packages/remote-protocol/src/index.ts)定义协议版本、13 字节帧头、能力名称、参数与响应。主机和守护进程都直接引用 `@yuki/remote-protocol`。旧入口 `@yuki/remote/protocol` 继续透传同一份导出。新增调度绑定通过 `hello.capabilities` 协商，保持主协议版本 1。
+
+[守护进程](../../apps/remote/src/daemon/daemon.ts)汇总注册表并从实际方法名生成能力列表，拒绝未知方法，统一处理停机检查和帧发送。[RPC 适配器](../../apps/remote/src/daemon/rpc.ts)按方法检查参数和返回类型，具体处理器仍校验来自连接的数据。
+
+- [会话请求](../../apps/remote/src/daemon/session-rpc.ts)处理接回、控制、重复操作、缺口和成员查询。开启、接回和控制的响应仍须等对应记录发送后才能写出。
+- [机器请求](../../apps/remote/src/daemon/machine-rpc.ts)处理机器资源和运行时操作。
+- [调度请求](../../apps/remote/src/daemon/schedule-rpc.ts)按连接校验计划归属，独立调度器负责持久化和触发。
+
 ## 主要运行路径
 
 1. 用户点连接。`SshHosts` 起一条没有命令的 `ssh -N` 主连接（`run.ts`）。要口令时经 askpass 问到页面上，答案不落盘。
-2. 连上之后 `deploy.ts` 按阶段把远端程序放到 `~/.yuki-remote/versions/`，核对哈希，再脱离这条 SSH 会话启动守护进程。源码检出运行时由这份检出构建远端程序（`scripts/remote.mjs`），一次构建失败不留到下次连接，再连接会重新构建；打包版 `Yuki.app` 内置主机由 `remoteBundleRootOf` 定位随包预构建产物（`Contents/Resources/host/apps/remote/dist/`），在只读挂载下零写盘直接读取，不触发运行时构建。经连接传过去的文件最多等十五分钟，机器不再接收时按没送到收场：连接照常建立，页面上说明原因。
+2. 连上之后 `deploy.ts` 按阶段把远端程序放到 `~/.yuki-remote/versions/`，核对哈希，再脱离这条 SSH 会话启动守护进程。源码检出运行时由这份检出构建远端程序（`scripts/remote.mjs`），[构建脚本](../../scripts/remote.mjs) 将守护进程和中继实际引用的工作区文件、注入的 SQL、清单、锁文件和补丁的内容哈希写入 `yuki-remote.meta.json`。并发连接共享一次构建。下次连接发现输入变化、丢失或旧清单缺少哈希时，[部署器](../../apps/host/src/ssh/deploy.ts) 重新构建，失败后也可重试。打包版 `Yuki.app` 内置主机由 `remoteBundleRootOf` 定位随包预构建产物（`Contents/Resources/host/apps/remote/dist/`），在只读挂载下零写盘直接读取，不触发运行时构建。经连接传过去的文件最多等十五分钟，机器不再接收时按没送到收场：连接照常建立，页面上说明原因。
 3. 之后的目录、仓库和 worktree 由守护进程在那台机器上答，规则与本机同一份 `@yuki/reposcan`。工作区状态、单文件差异与批量差异在守护进程声明 `workspace.status`、`workspace.diff`、`workspace.diffBatch` 能力（[工作区聚合操作](../../packages/reposcan/src/workspace-ops.ts)）时单次 RPC 在远端本地并发完成，并直接用 Node `fs` 统计未跟踪文件行数与 `readdir(..., { withFileTypes: true })`（[目录遍历](../../packages/reposcan/src/project-files.ts)）跳过不必要的 `lstat`；连接旧守护进程时主机自动回落到并行化的 `git.run` 路径。`places.serve` 在执行前登记并在结束时清理，客户端断连时立即取消在途扫描。
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。远端守护程序将 `session.contextBreakdown` 拆为独立 RPC（由 `hello.capabilities` 宣告），不再在 `session.members` 中顺带调用 `session.contextBreakdown()`，防止查 `resources` / `nativeSessionFile` 时误触发 Claude Code 的批量 `count_tokens` 请求；[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 在连接未宣告该能力的旧版守护程序时自动回退至 `session.members`，并统一解包 `{ error: string }` 向上抛出可读错误。验证见 [context-breakdown.test.ts](../../apps/remote/test/context-breakdown.test.ts) 与 [context-sources.test.ts](../../apps/host/test/context-sources.test.ts)。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
@@ -80,7 +90,7 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 
 ## 定时任务常驻与同步
 
-绑定 SSH 机器项目的用户定时任务通过 `schedules.sync` / `schedules.upsert` / `schedules.delete` / `schedules.runNow` / `schedules.pullRuns` 同步到[远端调度器](../../apps/remote/src/daemon/schedules.ts)，状态原子写入远端根目录的 `schedules/state.json`。只要远端仍有 `active` 定时任务、在途执行或尚未被主机确认（ack）的执行记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)就不会在无连接时自动空闲退出，从而在本地主机休眠或 SSH 断线期间也能独立按 cron 触发；主机重连后幂等拉回执行结果并写入独立会话与收件箱，详见[定时任务](schedules.md)。验证见 `apps/remote/test/schedules.test.ts` 与 `apps/host/test/schedules.test.ts`。
+绑定 SSH 机器项目的用户定时任务在连接时通过 `schedules.bind` 绑定主机与目标机器的持久标识，再由 `schedules.sync` / `schedules.upsert` / `schedules.delete` / `schedules.runNow` / `schedules.pullRuns` 同步到[远端调度器](../../apps/remote/src/daemon/schedules.ts)，状态原子写入远端根目录的 `schedules/state.json`。只要远端仍有 `active` 定时任务、在途执行或尚未被主机确认（ack）的执行记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)就不会在无连接时自动空闲退出，从而在本地主机休眠或 SSH 断线期间也能独立按 cron 触发；主机重连后幂等拉回执行结果并写入独立会话与收件箱，详见[定时任务](schedules.md)。验证见 `apps/remote/test/schedules.test.ts` 与 `apps/host/test/schedules.test.ts`。
 
 ## 内嵌浏览器节点
 

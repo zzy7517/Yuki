@@ -115,6 +115,8 @@ export function registerPluginsWire({
   }
 
   const push = (): void => {
+    // Publish only after a toggle has settled, never midway through registration.
+    wire.broadcast({ type: "ops", ops: wire.descriptors() });
     wire.pushNow("plugins");
   };
 

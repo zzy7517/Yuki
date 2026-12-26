@@ -70,7 +70,7 @@ import {
   type ParamsOf,
   type ReplyOf,
   type WorktreeMethod,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import { DEPS_INSTALL_TIMEOUT_MS } from "@yuki/reposcan";
 import {
   closeSync,

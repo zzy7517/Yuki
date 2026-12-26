@@ -499,6 +499,27 @@ describe("Host plugins wire & World integration", () => {
     }
   });
 
+  it("keeps hello ops current through plugin toggles without a new connection", async () => {
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", () => {})),
+    });
+    try {
+      const name = "generativeUi.resolveDiff";
+      expect(world.ops()).toContain(name);
+      const current = world.client.state().targets.agents;
+      for (const enabled of [false, true, false, true]) {
+        await world.call("plugins", "setEnabled", {
+          pluginId: GENERATIVE_UI_PLUGIN_ID,
+          enabled,
+        });
+        expect(world.ops().includes(name)).toBe(enabled);
+        expect(world.client.state().targets.agents).toBe(current);
+      }
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("resolves live task worktree hunks via generativeUi.resolveDiff with filtering, path guards, and disable cleanup", async () => {
     const dir = tempDir("yuki-genui-diffref-");
     const repoDir = join(dir, "repo");

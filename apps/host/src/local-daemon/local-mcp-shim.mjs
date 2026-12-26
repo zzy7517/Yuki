@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * Lightweight zero-dependency stdio MCP shim for the local SessionBroker.
- * Speaks the exact 13-byte frame protocol of `@yuki/remote/protocol` over a
+ * Speaks the exact 13-byte frame protocol of `@yuki/remote-protocol` over a
  * direct Unix socket / Windows named pipe, staying alive on `mcp.hostLost`
  * so running CLIs survive Yuki host restarts seamlessly.
  */

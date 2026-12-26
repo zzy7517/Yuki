@@ -34,13 +34,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import {
-  createReadStream,
-  existsSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-} from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { SshConnectionStage, SshFailure } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
@@ -49,8 +43,7 @@ import {
   AGENT_SOCKET_NAME,
   ErrorCode,
   REMOTE_ROOT_NAME,
-} from "@yuki/remote/protocol";
-import { LIBRARY_MIGRATIONS } from "@yuki/remote/library-migrations";
+} from "@yuki/remote-protocol";
 import {
   RemoteNoDaemon,
   RemoteRefusal,
@@ -1039,12 +1032,12 @@ export function remoteBundleRootOf(hostDir: string): string {
 }
 
 /**
- * Where the built program is: `apps/remote/dist`, built by `scripts/remote.mjs` when it is not or
- * when what it is made of is newer. Built once while it goes; a build that did not go is not kept,
- * and the next connection builds again.
+ * Installed hosts read the embedded bundle. A checkout compares both entry graphs and
+ * injected files with the build manifest before deciding whether to reuse it.
  */
 export function bundleOf(root: string): () => Promise<RemoteBundle> {
   const dist = join(root, "apps", "remote", "dist");
+  const checkout = existsSync(join(root, "scripts", "remote.mjs"));
   let building: Promise<RemoteBundle> | undefined;
   return () => {
     building ??= (async () => {
@@ -1053,11 +1046,13 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
           const parsed = JSON.parse(
             readFileSync(join(dist, "yuki-remote.meta.json"), "utf8"),
           ) as {
+            inputs?: unknown;
             file?: unknown;
             sha256?: unknown;
             relay?: { file?: unknown; sha256?: unknown };
           };
           if (
+            (checkout && stale(root, parsed.inputs)) ||
             typeof parsed.file !== "string" ||
             parsed.file.length === 0 ||
             typeof parsed.sha256 !== "string" ||
@@ -1086,7 +1081,7 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
         }
       };
       let bundle = read();
-      if (bundle === null || stale(dist, root)) {
+      if (bundle === null && checkout) {
         await new Promise<void>((resolve, reject) =>
           execFile(
             process.execPath,
@@ -1105,77 +1100,36 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
           ),
         );
         bundle = read();
-        if (bundle === null)
-          throw new DeployFailure(
-            "Yuki's remote program could not be built on this computer.",
-            "Look at what is kept of the attempt in Settings › Logs, then connect again.",
-          );
       }
+      if (bundle === null)
+        throw new DeployFailure(
+          "Yuki's remote program could not be built on this computer.",
+          "Look at what is kept of the attempt in Settings › Logs, then connect again.",
+        );
       return bundle;
-    })().catch((error: unknown) => {
-      // A build that did not go is kept for no one: its failure's step is to connect again, and
-      // that connection is to build again, not to be told of the one before.
+    })().finally(() => {
+      // Coalesce concurrent connections but re-check after a checkout edit or a failed build.
       building = undefined;
-      throw error;
     });
     return building;
   };
 }
 
-/** Whether anything the bundle is made of changed since it was built. */
-function stale(dist: string, root: string): boolean {
-  let built: number;
-  try {
-    built = statSync(join(dist, "yuki-remote.cjs")).mtimeMs;
-  } catch {
+/** Missing metadata from an older build, unreadable paths and deleted files also require a rebuild. */
+function stale(root: string, inputs: unknown): boolean {
+  if (!inputs || typeof inputs !== "object" || Array.isArray(inputs))
     return true;
-  }
-  const newest = (dir: string): number => {
-    let most = 0;
-    let entries;
-    try {
-      const info = statSync(dir);
-      if (info.isFile()) return info.mtimeMs;
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return 0;
-    }
-    for (const entry of entries) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) most = Math.max(most, newest(path));
-      else if (/\.(ts|mts|cjs|mjs|json|patch)$/.test(entry.name)) {
-        try {
-          most = Math.max(most, statSync(path).mtimeMs);
-        } catch {
-          // Gone meanwhile: nothing of it.
-        }
-      }
-    }
-    return most;
-  };
-  for (const part of [
-    "apps/remote/src",
-    "apps/host/src/mcp",
-    "apps/host/src/skills",
-    "apps/host/src/pipe",
-    "apps/host/src/git.ts",
-    "apps/host/src/store.ts",
-    "apps/host/src/wire.ts",
-    "apps/remote/library-migrations.json",
-    ...LIBRARY_MIGRATIONS.map((name) => `apps/host/src/migrations/${name}.sql`),
-    "packages/client-wire-proto/src",
-    "apps/remote/package.json",
-    "patches",
-    "pnpm-lock.yaml",
-    "packages/runtimes/src",
-    "scripts/remote.mjs",
-    "packages/browser-engine/package.json",
-    "packages/browser-engine/src",
-    "packages/reposcan/package.json",
-    "packages/reposcan/src",
-    "packages/places/src",
-    "packages/client-contracts/src",
-  ])
-    if (newest(join(root, part)) > built) return true;
-  return false;
+  const entries = Object.entries(inputs);
+  return (
+    entries.length === 0 ||
+    entries.some(([name, digest]) => {
+      if (!name || name.includes("\\") || name.split("/").includes(".."))
+        return true;
+      return (
+        createHash("sha256")
+          .update(readFileSync(join(root, name)))
+          .digest("hex") !== digest
+      );
+    })
+  );
 }

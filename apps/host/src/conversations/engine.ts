@@ -32,8 +32,6 @@
  * - What a turn does belongs to the chat of that turn: its tools, its directories, what it
  *   spends and what it posts. Nothing is read off a mutable "current chat".
  */
-import { mentionedMembers } from "@yuki/client-contracts/composer-target";
-import { routeMessage } from "@yuki/client-contracts/routing";
 import type { ChatAbilities, OccupancyView } from "@yuki/client-contracts";
 import type {
   InputImage,
@@ -81,7 +79,6 @@ import {
   isInterruptedTurnContinuationMessage,
   planChatInterruptedContinuation,
 } from "../sessions/interrupted-turn-continuation";
-import { offline } from "../ssh/runtimes";
 import { explain } from "../sessions/failure";
 import {
   HeldRecalls,
@@ -112,6 +109,8 @@ import { describeConversation, directRecipient, isSoloChat } from "./scope";
 import type { ConversationDraft, ForkDraftSpec } from "./drafts";
 
 import { ConversationQueue } from "./queue";
+import { ConversationRecipients } from "./recipients";
+import { SteerDeliveries } from "./steers";
 import {
   Running,
   type ConversationSchedule,
@@ -220,7 +219,7 @@ interface SendInput {
   channel?: import("../channels/mark").ChannelMark | undefined;
 }
 
-interface EngineDeps {
+export interface EngineDeps {
   /** Active host-intercepted plugin slash command names (lowercased, without `/`). */
   pluginSlashNames?: () => ReadonlySet<string>;
   memoryNote?: (
@@ -399,7 +398,9 @@ export class Engine {
   readonly #scheduleFor: EngineDeps["scheduleFor"];
   readonly #store: Store;
   readonly #conversations: Conversations;
+  readonly #recipients: ConversationRecipients;
   readonly queue: ConversationQueue;
+  readonly #steers: SteerDeliveries;
   readonly #timeline: Timeline;
   readonly #agents: Agents;
   readonly #projects: Projects;
@@ -511,7 +512,15 @@ export class Engine {
     this.#store = deps.store;
     this.queue = new ConversationQueue(deps.store);
     this.#conversations = new Conversations(deps.store, deps);
+    this.#recipients = new ConversationRecipients(deps, this.#conversations);
     this.#timeline = new Timeline(deps.store, deps);
+    this.#steers = new SteerDeliveries(
+      deps.store,
+      this.#timeline,
+      this.queue,
+      this.#conversations,
+    );
+    this.#steers.recover();
     this.#agents = deps.agents;
     this.#projects = deps.projects;
     this.#sessions = deps.sessions;
@@ -593,124 +602,6 @@ export class Engine {
   }
 
   /* ---------------------------------------------------------------- send */
-
-  /**
-   * A conversation in a project on an SSH host wakes agents there: while the host is not linked,
-   * nothing can be asked of it, and the message is not written (`machine_offline`). Asked before
-   * anything is written or changed on the conversation, its two ways of waking agents being a
-   * message and a rewind.
-   */
-  #wakeThere(conversation: ConversationRecord): void {
-    const machines = this.#machines;
-    if (machines === undefined) return;
-    const project = this.#projects.get(conversation.projectId);
-    if (project === undefined) return;
-    const recipient =
-      conversation.directAgentId && conversation.main
-        ? directRecipient(conversation)
-        : null;
-    const target = recipient ? this.#agents.get(recipient) : undefined;
-    const machineId = target
-      ? (target.machineId ?? machines.primaryId)
-      : (project.machineId ?? machines.primaryId);
-    if (machineId !== machines.primaryId && !machines.online(machineId))
-      throw offline(machineId);
-  }
-
-  /** The agents a project's chats may name: those that run on the project's machine, as `#addressableIn` allows. */
-  #whoWorksIn(project: ProjectRecord): { id: string; name: string }[] {
-    const machines = this.#machines;
-    return this.#agents
-      .list()
-      .filter((one) => {
-        if (machines === undefined) return true;
-        const m = one.machineId ?? machines.primaryId;
-        if (project.mode === "git") {
-          return project.checkouts.some((c) => c.machineId === m);
-        }
-        return m === project.machineId;
-      })
-      .map((one) => ({ id: one.id, name: one.name }));
-  }
-
-  /**
-   * Whether an agent can be written to in a project's chat: it is there (`unknown_mention`) and
-   * it runs on the project's machine (`agent_other_machine`), which, on an SSH host, is linked
-   * (`machine_offline`) — a machine that is away is for a moment, a binding that is wrong is
-   * for someone to fix. Nothing here adds anyone to the chat.
-   */
-  #addressableIn(project: ProjectRecord, agentId: string): void {
-    const agent = this.#agents.get(agentId);
-    if (agent === undefined)
-      throw new Refusal("unknown_mention", `no agent is ${agentId}`, {
-        agentId,
-      });
-    const machines = this.#machines;
-    if (machines === undefined) return;
-    const machineId = agent.machineId ?? machines.primaryId;
-    if (project.mode === "git") {
-      if (machineId !== machines.primaryId && !machines.online(machineId))
-        throw offline(machineId);
-      return;
-    }
-    if (machineId !== project.machineId)
-      throw agentOtherMachine(agent, project.machineId);
-    if (
-      project.machineId !== machines.primaryId &&
-      !machines.online(project.machineId)
-    )
-      throw offline(project.machineId);
-  }
-
-  /**
-   * A direct chat has exactly one recipient. Historical topics address agents by id.
-   * Any invalid recipient refuses the message.
-   */
-  #routeInProject(
-    conversation: ConversationRecord,
-    project: ProjectRecord,
-    mentions: readonly string[] | undefined,
-  ): { targets: string[]; named: string[] } {
-    const named = [...new Set(mentions ?? [])].filter((id) => id !== "");
-    if (conversation.directAgentId !== undefined) {
-      const target = directRecipient(conversation);
-      if (!target || this.#agents.get(target) === undefined)
-        throw new Refusal(
-          "unknown_agent",
-          "This chat’s agent is gone.",
-          ...(target ? [{ id: target }] : []),
-        );
-      const other = named.find((id) => id !== target);
-      if (other)
-        throw new Refusal(
-          "not_addressable_here",
-          "This conversation has one recipient.",
-          { agentId: other },
-        );
-      // Historical main chats of the Leader version could target the home Leader across machines;
-      // no other direct recipient can cross a machine boundary.
-      if (!conversation.main || this.#globalLeader?.()?.agentId !== target)
-        this.#addressableIn(project, target);
-      return { targets: [target], named };
-    }
-    if (named.length > 0) {
-      for (const id of named) this.#addressableIn(project, id);
-      return { targets: named, named };
-    }
-    if (
-      conversation.ownContext &&
-      conversation.stewardId !== null &&
-      this.#agents.get(conversation.stewardId) !== undefined
-    ) {
-      this.#addressableIn(project, conversation.stewardId);
-      return { targets: [conversation.stewardId], named: [] };
-    }
-    throw new Refusal(
-      "leader_required",
-      `${project.name} has no bound agent in this topic: name one with @ to write here.`,
-      { projectId: project.id },
-    );
-  }
 
   /**
    * Cross-chat shared context and `busyElsewhere` blocking between project chats are abolished:
@@ -863,12 +754,18 @@ export class Engine {
     conversationId: string,
     agentId: string,
     row: { text: string; data: Record<string, unknown> },
+    commitDelivery?: (system: MessageRecord) => void,
   ): { row: MessageRecord; reply: MessageRecord } | undefined {
     if (!this.canDeliver(conversationId, agentId)) return undefined;
     const placed = this.#store.transaction(() => {
       this.#conversations.touch(conversationId, agentId);
       const system = this.#timeline.system(conversationId, row.text, row.data);
       const reply = this.#timeline.reply(conversationId, agentId, system);
+      if (commitDelivery) {
+        // Do not acknowledge an outbox entry without reserving the answer too.
+        this.queue.add(system, reply);
+        commitDelivery(system);
+      }
       return { row: system, reply };
     });
     this.#schedule(conversationId, agentId, placed.reply.id);
@@ -1072,7 +969,7 @@ export class Engine {
     if (draft === undefined) {
       conversation = this.#conversations.require(conversation.id);
     }
-    this.#wakeThere(conversation);
+    this.#recipients.wakeThere(conversation);
     if (input.clientId !== undefined) {
       if (input.clientId === "" || input.clientId.length > 128)
         throw new Refusal(
@@ -1089,7 +986,7 @@ export class Engine {
             "client_id_taken",
             `clientId ${input.clientId} is taken`,
           );
-        return this.#sent(earlier);
+        return this.#steers.result(earlier);
       }
     }
     const blocks = input.blocks ?? [];
@@ -1108,30 +1005,12 @@ export class Engine {
     const scheduler = this.#scheduleFor(conversation);
     // Every chat but an execution chat is one agent's to answer: a turn there is the runtime's own.
     const solo = scheduler === undefined;
-    const project = this.#projects.get(conversation.projectId);
-    const policy = describeConversation(conversation, project);
-    const inProject =
-      solo && project !== undefined && policy.scope === "project";
-    const members =
-      draft && (conversation.stewardId ?? conversation.directAgentId)
-        ? [(conversation.stewardId ?? conversation.directAgentId)!]
-        : this.#conversations
-            .participants(conversation.id)
-            .map((one) => one.agentId);
-    if (
-      input.expectedAgentId !== undefined &&
-      ((inProject &&
-        conversation.directAgentId &&
-        input.expectedAgentId !== directRecipient(conversation)) ||
-        (scheduler && input.expectedAgentId !== conversation.stewardId))
-    )
-      throw new Refusal(
-        "leader_changed",
-        "The recipient changed. Check the agent and send again.",
-      );
-    const routing = inProject
-      ? this.#routeInProject(conversation, project, input.mentions)
-      : this.#routeFree(conversation, scheduler, members, input.mentions);
+    const routing = this.#recipients.route(
+      conversation,
+      scheduler,
+      !!draft,
+      input,
+    );
     // In task execution conversations, host-intercepted plugin slash commands (e.g. `/review`,
     // `/explain`, `/triage`) must never leak into a Worker CLI turn.
     const reservedSlashes = this.#pluginSlashNames?.();
@@ -1170,11 +1049,6 @@ export class Engine {
         this.attachmentOwner(conversation),
         files,
       );
-      const plannedReplies = Object.fromEntries(
-        planned.flatMap((target) =>
-          target.join ? [[target.agentId, target.join.replyId] as const] : [],
-        ),
-      );
       return this.#timeline.append({
         id,
         conversationId: conversation.id,
@@ -1189,12 +1063,7 @@ export class Engine {
           woke: planned
             .filter((target) => !target.join)
             .map((target) => target.agentId),
-          joined: planned
-            .filter((target) => target.join)
-            .map((target) => target.agentId),
-          ...(Object.keys(plannedReplies).length === 0
-            ? {}
-            : { joinedReplies: plannedReplies }),
+          joined: [],
           // The files it carries, as the page draws them and as its readers are told.
           ...(carried.length === 0 ? {} : { attachments: carried }),
           // Persistent `@artifact` citations attached to the message.
@@ -1212,20 +1081,18 @@ export class Engine {
     const replies: MessageRecord[] = [];
     // All input is recorded once. A scheduler reserves the reply later,
     // after its gates have passed. Either path queues the original row.
-    const reserve = (
-      row: MessageRecord,
-      agentId: string,
-      queued = input.mode === "queue",
-    ) => {
+    const reserve = (row: MessageRecord, agentId: string) => {
       if (scheduler) return this.queue.add(row);
       const reply = this.#timeline.reply(conversation.id, agentId, row);
-      if (solo && queued) this.queue.add(row, reply);
+      if (solo && input.mode === "queue") this.queue.add(row, reply);
       replies.push(reply);
     };
     const record = () => {
       const row = write();
-      for (const target of planned)
+      for (const target of planned) {
         if (!target.join) reserve(row, target.agentId);
+        else this.#steers.plan(row.id, target.agentId, target.join.replyId);
+      }
       return row;
     };
     const message = scheduler
@@ -1239,39 +1106,17 @@ export class Engine {
     if (draft?.fork !== undefined)
       this.#pendingForks.set(conversation.id, draft.fork);
     draft?.accepted();
-    const joined: string[] = [];
-    const joinedReplies: Record<string, string> = {};
+    let steered = false;
     for (const { agentId, join: running } of planned) {
       if (!running) continue;
-      if (await this.trySteer(running, message, agentId)) {
-        joined.push(agentId);
-        joinedReplies[agentId] = running.replyId;
+      if (await this.trySteer(running, message, agentId, true)) {
+        steered = true;
+      } else if (!running.stopped) {
+        const reply = this.#steers.fallback(message.id, agentId, !!scheduler);
+        if (reply) replies.push(reply);
       }
     }
-    if (
-      planned.some(
-        ({ agentId, join }) => join !== undefined && !joined.includes(agentId),
-      )
-    )
-      this.#store.transaction(() => {
-        // Stop can precede the runtime's rejection. These steers had no queue row
-        // to withdraw, so honor the original turn's stop before reserving a reply.
-        const wake = planned.filter(
-          ({ agentId, join }) => !joined.includes(agentId) && !join?.stopped,
-        );
-        const nextData: Record<string, unknown> = {
-          ...(this.#timeline.get(message.id)?.data ?? message.data),
-          woke: wake.map((target) => target.agentId),
-          joined,
-        };
-        if (Object.keys(joinedReplies).length > 0)
-          nextData.joinedReplies = joinedReplies;
-        else delete nextData.joinedReplies;
-        this.#timeline.setData(message.id, nextData);
-        for (const { agentId, join } of wake)
-          if (join) reserve(message, agentId, true);
-      });
-    if (scheduler && !joined.length) scheduler.pump();
+    if (scheduler && !steered) scheduler.pump();
     const queueText = command ?? message.text;
     for (const reply of replies) {
       const agentId = reply.agentId ?? "";
@@ -1285,59 +1130,7 @@ export class Engine {
     // After the row is written, whichever way the words came (a client's call, or a chat
     // platform's): a chat of one is named after the first thing said in it. Never waited for.
     if (!scheduler) this.#onUserMessage?.(conversation.id, message.id);
-    return this.#sent(this.#timeline.get(message.id) ?? message);
-  }
-
-  /**
-   * Who a message in a free chat wakes, or in an execution chat: as it was. A free chat is with
-   * one agent, and naming anyone else there is refused rather than ignored.
-   */
-  #routeFree(
-    conversation: ConversationRecord,
-    scheduler: ConversationSchedule | undefined,
-    members: readonly string[],
-    mentions: readonly string[] | undefined,
-  ): { targets: string[]; named: string[] } {
-    const asked = [...new Set(mentions ?? [])].filter((id) => id !== "");
-    const routing = routeMessage(conversation.kind, {
-      members,
-      mentions: scheduler?.mentions(asked) ?? asked,
-      steward: conversation.stewardId,
-    });
-    if (scheduler === undefined) {
-      for (const id of asked)
-        if (!members.includes(id))
-          throw new Refusal(
-            "not_addressable_here",
-            `${id} cannot be written to in this chat`,
-            { agentId: id },
-          );
-      for (const id of routing.targets)
-        if (this.#agents.get(id) === undefined)
-          throw new Refusal("unknown_agent", "This chat’s agent is gone.", {
-            id,
-          });
-    }
-    return routing;
-  }
-
-  /** What a send did, read back from the rows it wrote: a retried send answers the same. */
-  #sent(message: MessageRecord): SendResult {
-    const replies = this.#timeline.repliesTo(message.id);
-    const joined = Array.isArray(message.data.joined)
-      ? (message.data.joined as string[])
-      : [];
-    return {
-      message,
-      replies,
-      joined,
-      // A task can be waiting for an earlier run to finish before it
-      // reserves its reply. Its executor was already selected at send time.
-      nobody:
-        replies.length === 0 &&
-        joined.length === 0 &&
-        !(Array.isArray(message.data.woke) && message.data.woke.length),
-    };
+    return this.#steers.result(this.#timeline.get(message.id) ?? message);
   }
 
   /** A submitted report closes the turn to new input, even while the
@@ -1757,7 +1550,9 @@ export class Engine {
     running: Running,
     input: MessageRecord | { text: string },
     agentId: string,
+    tracked = false,
   ) {
+    let sending = false;
     try {
       if (!("conversationId" in input)) return await running.steer(input.text);
       if (!(await running.waitStarted())) return false;
@@ -1767,44 +1562,40 @@ export class Engine {
         sessionId: running.sessionId,
         replyId: running.replyId,
       });
-      if (
-        running !== this.#joinable(conversation.id, agentId) ||
-        !(await running.steer(prepared.text, prepared.images))
-      )
-        return false;
-      this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
-      // A board/tool comment steered into an active turn had no `joined` written at append time;
-      // record it (and the exact reply id it steered) once the steer lands so timelines place it
-      // at its steer boundary instead of the end.
-      const current = this.#timeline.get(input.id) ?? input;
-      const joined = Array.isArray(current.data.joined)
-        ? current.data.joined.filter(
-            (id): id is string => typeof id === "string" && id.length > 0,
-          )
-        : [];
-      const joinedReplies =
-        typeof current.data.joinedReplies === "object" &&
-        current.data.joinedReplies !== null &&
-        !Array.isArray(current.data.joinedReplies)
-          ? { ...(current.data.joinedReplies as Record<string, string>) }
-          : {};
-      const needsJoined = !joined.includes(agentId);
-      const needsReply = joinedReplies[agentId] !== running.replyId;
-      if (needsJoined || needsReply) {
-        joinedReplies[agentId] = running.replyId;
-        this.#timeline.setData(input.id, {
-          ...current.data,
-          joined: needsJoined ? [...joined, agentId] : joined,
-          joinedReplies,
-          woke: Array.isArray(current.data.woke) ? current.data.woke : [],
-        });
-        this.#changed([conversation.id]);
-      }
+      if (running !== this.#joinable(conversation.id, agentId)) return false;
+      // Enter the uncertain interval inside Running's serialized lane, only
+      // when the previous steer has settled and this one is going on the wire.
+      const taken = await running.steer(
+        prepared.text,
+        prepared.images,
+        tracked
+          ? () => {
+              const attempt = this.#steers.sending(
+                input.id,
+                agentId,
+                prepared.seen,
+              );
+              sending = !!attempt;
+              return attempt;
+            }
+          : undefined,
+      );
+      if (!taken) return false;
+      const joined = this.#store.transaction(() => {
+        if (!this.#steers.confirm(input.id, agentId, running.replyId, tracked))
+          return false;
+        this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
+        return true;
+      });
+      if (!joined) return false;
+      this.#changed([conversation.id]);
       return true;
     } catch (error) {
       this.#warn(
         `[conversations] could not steer ${agentId}: ${messageOf(error)}`,
       );
+      if (tracked && sending && "conversationId" in input)
+        return this.#steers.reconcile(input.id, agentId) === "accepted";
       return false;
     }
   }
@@ -2059,7 +1850,7 @@ export class Engine {
         .some((reply) => reply.seq > failed.seq) ||
       scheduler?.retried?.(failed)
     )
-      return this.#sent(source);
+      return this.#steers.result(source);
     if (
       this.#clearing.has(conversationId) ||
       conversation.lastSeq !== failed.seq ||
@@ -2067,7 +1858,7 @@ export class Engine {
       scheduler?.busy?.()
     )
       throw new Refusal("busy", "Only the latest failed reply can be retried.");
-    this.#wakeThere(conversation);
+    this.#recipients.wakeThere(conversation);
     if (scheduler) scheduler.retry(failed, source);
     else {
       const agentId = failed.agentId;
@@ -2080,7 +1871,7 @@ export class Engine {
       this.#schedule(conversationId, agentId, reply.id);
     }
     this.#changed([conversationId]);
-    return this.#sent(source);
+    return this.#steers.result(source);
   }
 
   /**
@@ -2106,38 +1897,14 @@ export class Engine {
         `no user message is ${input.messageId}`,
       );
 
-    this.#wakeThere(conversation);
+    this.#recipients.wakeThere(conversation);
 
     const text = (input.text ?? message.text).trim();
     const carried = filesOfRow(message);
     if (text === "" && carried.length === 0)
       throw new Refusal("empty", "there is nothing in the message to send");
 
-    const members = this.#conversations
-      .participants(conversation.id)
-      .map((one) => one.agentId);
-    // The old row's mentions named the previous wording. A new wording names who it names.
-    const mentions =
-      text === message.text
-        ? message.mentions
-        : mentionedMembers(
-            text,
-            members.map((id) => ({
-              id,
-              name: this.#agents.get(id)?.name ?? id,
-            })),
-          );
-    const project = this.#projects.get(conversation.projectId);
-    const inProject =
-      describeConversation(conversation, project).scope === "project";
-    const routing = inProject
-      ? this.#routeInProject(conversation, project!, mentions)
-      : routeMessage(conversation.kind, {
-          members,
-          mentions,
-          steward: conversation.stewardId,
-        });
-    if (!inProject) for (const id of routing.targets) this.#agents.require(id);
+    const routing = this.#recipients.rewind(conversation, message, text);
     const planned = routing.targets.map((agentId) => ({
       agentId,
       join: undefined,
@@ -2200,7 +1967,7 @@ export class Engine {
     });
 
     this.#changed([conversation.id]);
-    return this.#sent(this.#timeline.get(message.id) ?? message);
+    return this.#steers.result(this.#timeline.get(message.id) ?? message);
   }
 
   /** Aborting a turn can immediately deliver the next held input. Withdraw those first. */
@@ -2337,7 +2104,9 @@ export class Engine {
           );
           this.#running.set(
             key,
-            new Running(this.#sessions, reply.id, sessionId),
+            new Running(this.#sessions, reply.id, sessionId, {
+              withdraw: (id) => this.#steers.withdraw(id),
+            }),
           );
           this.#changed([conversation.id]);
         },
@@ -2847,7 +2616,7 @@ export class Engine {
           "leader_changed",
           "The chat changed. Select the agent again.",
         );
-      this.#addressableIn(here, next);
+      this.#recipients.addressableIn(here, next);
       this.requireIdleProjectChat(id);
     };
     check();
@@ -3500,6 +3269,7 @@ export class Engine {
     }
     const running = new Running(this.#sessions, replyId, session.id, {
       started: work.resumed !== undefined,
+      withdraw: (id) => this.#steers.withdraw(id),
     });
     work.active = running;
     const key = target && laneKey(target.conversation.id, agent.id);
@@ -4149,7 +3919,7 @@ export class Engine {
     const policy = describeConversation(conversation, project);
     const members =
       project !== undefined && policy.scope === "project"
-        ? this.#whoWorksIn(project)
+        ? this.#recipients.whoWorksIn(project)
         : this.#conversations
             .participants(conversation.id)
             .flatMap((member) => {
@@ -4425,12 +4195,16 @@ export class Engine {
       unseen
         .filter(
           (row) =>
-            row.status === "queued" &&
+            (row.status === "queued" ||
+              (row.status === "failed" &&
+                row.data.code === "delivery_unknown")) &&
             row.agentId === me.id &&
             row.replyToId !== trigger.id,
         )
         .map((row) => row.replyToId),
     );
+    for (const id of this.#steers.deferred(conversation.id, me.id))
+      if (id !== trigger.id) deferred.add(id);
     // Messages slated to steer this turn (later pending steers while a cold session opens, or
     // earlier sibling steers already joining the same reply) are delivered by `trySteer`,
     // never replayed as earlier background of this turn.

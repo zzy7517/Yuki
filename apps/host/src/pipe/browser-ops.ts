@@ -106,265 +106,300 @@ export function registerBrowserOps(
   wire: Wire,
   browsers: TaskBrowsers,
 ): () => void {
-  const offs = [
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserNodes",
-      async (args): Promise<TaskWorkspaceResults["browserNodes"]> => {
-        const res = await browsers.nodes(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.optionalBoolean("refresh") === true,
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserList",
-      async (args): Promise<TaskWorkspaceResults["browserList"]> => {
-        const res = await browsers.list(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserOpen",
-      async (args): Promise<TaskWorkspaceResults["browserOpen"]> => {
-        const url = args.optionalString("url");
-        const node = args.optionalString("node");
-        const rawMode = args.raw("mode");
-        const mode =
-          rawMode === undefined
-            ? undefined
-            : unwrap(parseBrowserBackendMode(rawMode));
-        const attachPort = args.optionalInteger("attachPort");
-        if (attachPort !== undefined && !isValidLoopbackPort(attachPort)) {
-          throw new Refusal(
-            "bad_request",
-            `Invalid loopback attach port: ${String(attachPort)}`,
-          );
-        }
-        const rawProfile = args.raw("profile");
-        const profile =
-          rawProfile === undefined
-            ? undefined
-            : unwrap(parseBrowserProfileSpec(rawProfile));
-        const rawViewport = args.raw("viewport");
-        const viewport =
-          rawViewport === undefined
-            ? undefined
-            : unwrap(parseBrowserViewport(rawViewport));
-        const res = await browsers.open(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          {
-            ...(url !== undefined ? { url } : {}),
-            ...(node !== undefined ? { node } : {}),
-            ...(mode !== undefined ? { mode } : {}),
-            ...(attachPort !== undefined ? { attachPort } : {}),
-            ...(profile !== undefined ? { profile } : {}),
-            ...(viewport !== undefined ? { viewport } : {}),
-          },
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserClose",
-      async (args): Promise<TaskWorkspaceResults["browserClose"]> => {
-        const res = await browsers.close(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          "user_closed",
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    // Ordered (not `unordered: true`) so `subscribe` always completes before `browserAttach`
-    // emits frame seq=1 on the same connection.
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserAttach",
-      async (args, context): Promise<TaskWorkspaceResults["browserAttach"]> => {
-        const quality = args.optionalInteger("quality");
-        if (quality !== undefined && (quality < 1 || quality > 100)) {
-          throw new Refusal("bad_request", "quality must be between 1 and 100");
-        }
-        const viewport = unwrap(parseBrowserViewport(args.raw("viewport")));
-        const res = await browsers.attach(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          {
-            browserId: args.string("browserId"),
-            viewerId: args.string("viewerId"),
-            viewport,
-            ...(quality !== undefined ? { quality } : {}),
-            ...(context.socketId !== undefined
-              ? { socketId: context.socketId }
-              : {}),
-          },
-        );
-        return res;
-      },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserDetach",
-      async (args): Promise<TaskWorkspaceResults["browserDetach"]> => {
-        const res = await browsers.detach(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          args.string("viewerId"),
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserFrameAck",
-      async (args): Promise<TaskWorkspaceResults["browserFrameAck"]> => {
-        const res = await browsers.frameAck(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          args.string("viewerId"),
-          args.integer("seq"),
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserNavigate",
-      async (args): Promise<TaskWorkspaceResults["browserNavigate"]> => {
-        const action = unwrap(parseBrowserNavigateAction(args.raw("action")));
-        const res = await browsers.navigate(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          action,
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    // Ordered so `mouseUp` never overtakes `mouseDown`+takeover and `Enter` never overtakes `paste`.
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserInput",
-      async (args): Promise<TaskWorkspaceResults["browserInput"]> => {
-        const event = unwrap(parseBrowserInputEvent(args.raw("event")));
-        const res = await browsers.input(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          event,
-        );
-        return res;
-      },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserConsole",
-      async (args): Promise<TaskWorkspaceResults["browserConsole"]> => {
-        const result = await browsers.executeCommand(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          { kind: "console", level: "error", limit: 20 },
-          { actor: "human" },
-        );
-        if (result.kind !== "console")
-          throw new Refusal("runtime_error", "Invalid browser console reply");
-        return { entries: result.entries };
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "taskWorkspace",
-      "browserControl",
-      async (args): Promise<TaskWorkspaceResults["browserControl"]> => {
-        const action = unwrap(parseBrowserControlAction(args.raw("action")));
-        const res = await browsers.control(
-          readWorkspaceOwner(args),
-          readDirectoryId(args),
-          args.string("browserId"),
-          action,
-        );
-        return res;
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "browserHost",
-      "register",
-      (args, context): BrowserHostResults["register"] => {
-        const registration = unwrap(
-          parseBrowserHostRegisterArgs({
-            nodeId: args.raw("nodeId"),
-            label: args.raw("label"),
-            platform: args.raw("platform"),
-            arch: args.raw("arch"),
-            defaultMode: args.raw("defaultMode"),
-            supportedModes: args.raw("supportedModes"),
-            browserVersion: args.raw("browserVersion"),
-            capabilities: args.raw("capabilities"),
-            diagnostics: args.raw("diagnostics"),
-          }),
-        );
-        return browsers.registerClientHost(registration, context.socketId);
-      },
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "browserHost",
-      "unregister",
-      (args, context): BrowserHostResults["unregister"] =>
-        browsers.unregisterClientHost(args.string("nodeId"), context.socketId),
-      { unordered: true },
-    ),
-    browserOp(
-      wire,
-      "browserHost",
-      "reply",
-      (args, context): BrowserHostResults["reply"] =>
-        browsers.handleClientHostReply(
-          parseClientReply(args),
-          context.socketId,
-        ),
-      { unordered: true },
-    ),
-  ];
-
-  return (): void => {
-    for (const off of offs) {
-      off();
-    }
+  const offs: Array<() => void> = [];
+  const unregister = () => {
+    for (const off of offs.splice(0).reverse()) off();
   };
+  try {
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserNodes",
+        async (args): Promise<TaskWorkspaceResults["browserNodes"]> => {
+          const res = await browsers.nodes(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.optionalBoolean("refresh") === true,
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserList",
+        async (args): Promise<TaskWorkspaceResults["browserList"]> => {
+          const res = await browsers.list(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserOpen",
+        async (args): Promise<TaskWorkspaceResults["browserOpen"]> => {
+          const url = args.optionalString("url");
+          const node = args.optionalString("node");
+          const rawMode = args.raw("mode");
+          const mode =
+            rawMode === undefined
+              ? undefined
+              : unwrap(parseBrowserBackendMode(rawMode));
+          const attachPort = args.optionalInteger("attachPort");
+          if (attachPort !== undefined && !isValidLoopbackPort(attachPort)) {
+            throw new Refusal(
+              "bad_request",
+              `Invalid loopback attach port: ${String(attachPort)}`,
+            );
+          }
+          const rawProfile = args.raw("profile");
+          const profile =
+            rawProfile === undefined
+              ? undefined
+              : unwrap(parseBrowserProfileSpec(rawProfile));
+          const rawViewport = args.raw("viewport");
+          const viewport =
+            rawViewport === undefined
+              ? undefined
+              : unwrap(parseBrowserViewport(rawViewport));
+          const res = await browsers.open(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            {
+              ...(url !== undefined ? { url } : {}),
+              ...(node !== undefined ? { node } : {}),
+              ...(mode !== undefined ? { mode } : {}),
+              ...(attachPort !== undefined ? { attachPort } : {}),
+              ...(profile !== undefined ? { profile } : {}),
+              ...(viewport !== undefined ? { viewport } : {}),
+            },
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserClose",
+        async (args): Promise<TaskWorkspaceResults["browserClose"]> => {
+          const res = await browsers.close(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            "user_closed",
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+      // Ordered (not `unordered: true`) so `subscribe` always completes before `browserAttach`
+      // emits frame seq=1 on the same connection.
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserAttach",
+        async (
+          args,
+          context,
+        ): Promise<TaskWorkspaceResults["browserAttach"]> => {
+          const quality = args.optionalInteger("quality");
+          if (quality !== undefined && (quality < 1 || quality > 100)) {
+            throw new Refusal(
+              "bad_request",
+              "quality must be between 1 and 100",
+            );
+          }
+          const viewport = unwrap(parseBrowserViewport(args.raw("viewport")));
+          const res = await browsers.attach(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            {
+              browserId: args.string("browserId"),
+              viewerId: args.string("viewerId"),
+              viewport,
+              ...(quality !== undefined ? { quality } : {}),
+              ...(context.socketId !== undefined
+                ? { socketId: context.socketId }
+                : {}),
+            },
+          );
+          return res;
+        },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserDetach",
+        async (args): Promise<TaskWorkspaceResults["browserDetach"]> => {
+          const res = await browsers.detach(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            args.string("viewerId"),
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserFrameAck",
+        async (args): Promise<TaskWorkspaceResults["browserFrameAck"]> => {
+          const res = await browsers.frameAck(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            args.string("viewerId"),
+            args.integer("seq"),
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserNavigate",
+        async (args): Promise<TaskWorkspaceResults["browserNavigate"]> => {
+          const action = unwrap(parseBrowserNavigateAction(args.raw("action")));
+          const res = await browsers.navigate(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            action,
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+      // Ordered so `mouseUp` never overtakes `mouseDown`+takeover and `Enter` never overtakes `paste`.
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserInput",
+        async (args): Promise<TaskWorkspaceResults["browserInput"]> => {
+          const event = unwrap(parseBrowserInputEvent(args.raw("event")));
+          const res = await browsers.input(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            event,
+          );
+          return res;
+        },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserConsole",
+        async (args): Promise<TaskWorkspaceResults["browserConsole"]> => {
+          const result = await browsers.executeCommand(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            { kind: "console", level: "error", limit: 20 },
+            { actor: "human" },
+          );
+          if (result.kind !== "console")
+            throw new Refusal("runtime_error", "Invalid browser console reply");
+          return { entries: result.entries };
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "taskWorkspace",
+        "browserControl",
+        async (args): Promise<TaskWorkspaceResults["browserControl"]> => {
+          const action = unwrap(parseBrowserControlAction(args.raw("action")));
+          const res = await browsers.control(
+            readWorkspaceOwner(args),
+            readDirectoryId(args),
+            args.string("browserId"),
+            action,
+          );
+          return res;
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "browserHost",
+        "register",
+        (args, context): BrowserHostResults["register"] => {
+          const registration = unwrap(
+            parseBrowserHostRegisterArgs({
+              nodeId: args.raw("nodeId"),
+              label: args.raw("label"),
+              platform: args.raw("platform"),
+              arch: args.raw("arch"),
+              defaultMode: args.raw("defaultMode"),
+              supportedModes: args.raw("supportedModes"),
+              browserVersion: args.raw("browserVersion"),
+              capabilities: args.raw("capabilities"),
+              diagnostics: args.raw("diagnostics"),
+            }),
+          );
+          return browsers.registerClientHost(registration, context.socketId);
+        },
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "browserHost",
+        "unregister",
+        (args, context): BrowserHostResults["unregister"] =>
+          browsers.unregisterClientHost(
+            args.string("nodeId"),
+            context.socketId,
+          ),
+        { unordered: true },
+      ),
+    );
+    offs.push(
+      browserOp(
+        wire,
+        "browserHost",
+        "reply",
+        (args, context): BrowserHostResults["reply"] =>
+          browsers.handleClientHostReply(
+            parseClientReply(args),
+            context.socketId,
+          ),
+        { unordered: true },
+      ),
+    );
+    return unregister;
+  } catch (error) {
+    unregister();
+    throw error;
+  }
 }

@@ -4,7 +4,7 @@
  * Claude, Codex, Antigravity, Cursor, etc.) outlive host crashes and restarts.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -52,67 +52,59 @@ export function defaultBrokerFingerprint(baseDir = hereDir): string {
   const hash = createHash("sha256");
   const hostRoot = resolve(baseDir, "..", "..");
   const repoRoot = resolve(hostRoot, "..", "..");
-  const inputs: readonly (readonly [string, readonly string[]])[] = [
-    ["broker-main.ts", [join(baseDir, "broker-main.ts")]],
-    ["local-mcp-shim.mjs", [join(baseDir, "local-mcp-shim.mjs")]],
-    [
-      "host/package.json",
-      [
-        join(hostRoot, "package.json"),
-        join(repoRoot, "apps", "host", "package.json"),
-      ],
-    ],
-    [
-      "remote/package.json",
-      [
-        join(hostRoot, "node_modules", "@yuki", "remote", "package.json"),
-        join(repoRoot, "apps", "remote", "package.json"),
-      ],
-    ],
-    [
-      "remote/daemon.ts",
-      [
-        join(
-          hostRoot,
-          "node_modules",
-          "@yuki",
-          "remote",
-          "src",
-          "daemon",
-          "daemon.ts",
-        ),
-        join(repoRoot, "apps", "remote", "src", "daemon", "daemon.ts"),
-      ],
-    ],
-    [
-      "runtimes/package.json",
-      [
-        join(hostRoot, "node_modules", "@yuki", "runtimes", "package.json"),
-        join(repoRoot, "packages", "runtimes", "package.json"),
-      ],
-    ],
-    [
-      "runtimes/offer.ts",
-      [
-        join(hostRoot, "node_modules", "@yuki", "runtimes", "src", "offer.ts"),
-        join(repoRoot, "packages", "runtimes", "src", "offer.ts"),
-      ],
-    ],
-  ];
-  for (const [key, candidates] of inputs) {
-    for (const file of candidates) {
-      try {
-        const bytes = readFileSync(file);
-        hash.update(key);
-        hash.update("\0");
-        hash.update(bytes);
-        hash.update("\0");
-        break;
-      } catch {
-        // Try next candidate path (packaged layout vs monorepo).
-      }
+  // Traverse production workspace dependencies from the broker entry. Hash portable names,
+  // never the symlink destinations or the installation directory. Read each package once.
+  const seen = new Set<string>();
+  const include = (name: string, path: string) => {
+    const bytes = readFileSync(path);
+    hash.update(name).update("\0").update(bytes).update("\0");
+    return bytes;
+  };
+  const sources = (name: string, dir: string) => {
+    for (const file of readdirSync(dir, {
+      recursive: true,
+      encoding: "utf8",
+    }).sort()) {
+      if (file.endsWith(".d.ts") || !/\.(?:[mc]?[jt]s|json|sql)$/u.test(file))
+        continue;
+      include(name + "/" + file.replaceAll("\\", "/"), join(dir, file));
+    }
+  };
+  function dependency(name: string, parent: string) {
+    const folder = name.slice("@yuki/".length);
+    const dir = [
+      join(parent, "node_modules", name),
+      join(hostRoot, "node_modules", name),
+      ...(name.startsWith("@yuki/")
+        ? [join(repoRoot, "apps", folder), join(repoRoot, "packages", folder)]
+        : []),
+    ].find((dir) => existsSync(join(dir, "package.json")));
+    if (!dir) return;
+    const pkg = realpathSync(dir);
+    if (seen.has(pkg)) return;
+    seen.add(pkg);
+    const manifest = JSON.parse(
+      include(name + "/package.json", join(pkg, "package.json")).toString(
+        "utf8",
+      ),
+    );
+    // pnpm may install different adapter code under the same published OAR version.
+    // Hash executable files in the installed distribution, including local patches.
+    if (name === "@botiverse/oar") {
+      if (existsSync(join(pkg, "dist")))
+        sources(name + "/dist", join(pkg, "dist"));
+      return;
+    }
+    if (existsSync(join(pkg, "src"))) sources(name + "/src", join(pkg, "src"));
+    for (const dep of Object.keys(manifest.dependencies ?? {}).sort()) {
+      if (dep.startsWith("@yuki/") || dep === "@botiverse/oar")
+        dependency(dep, pkg);
     }
   }
+  include("host/package.json", join(hostRoot, "package.json"));
+  sources("local-daemon", baseDir);
+  dependency("@yuki/remote", hostRoot);
+  dependency("@yuki/runtimes", hostRoot);
   hash.update(`pi:${process.env.YUKI_PI_IN_PROCESS ?? "subprocess"}`);
   return hash.digest("hex").slice(0, 12);
 }

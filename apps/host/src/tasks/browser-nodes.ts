@@ -59,7 +59,7 @@ import type {
   ExtendedDaemonNotificationName,
   ParamsOf,
   ReplyOf,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
 import type { Wire } from "../pipe/wire-service";

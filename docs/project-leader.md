@@ -130,7 +130,7 @@
 
 #### 运行时边界
 
-- 本机和 SSH 都从 `packages/runtimes/src/leader.ts` 获取启动限制。Leader 只连接主机 `yuki` MCP。对声明拒绝 `mcpServerCredentials` 但支持 `stdio` MCP 的本机运行时（如 Antigravity），主机通过无凭据的本地 `stdio` 桥接（[`bridgeLocalTools`](../apps/host/src/mcp/local-bridge.ts)）转发 `yuki` 工具，Bearer 令牌不离开主机进程；SSH 通过原有远端桥接传输，断连重连或主机重启后 `session.start` 命中同名存活进程（`ErrorCode.already_exists`）时，仅当远端守护进程明确返回 `restricted: true` 且 `runtimeId`、`cwd` 一致时才经 [`RemoteRuntimes.resume`](../apps/host/src/ssh/runtimes.ts) 安全接管（且仍按 `filterLeaderMcpServers` 仅注册 `yuki` 桥接）；非受限进程、运行时/目录不匹配或旧版守护进程缺少验证字段时继续拒绝接管，需关闭旧进程后重试。任务的 SSH 断线重连沿用原流程。
+- 本机和 SSH 都从 `packages/runtimes/src/leader.ts` 获取启动限制。Leader 只连接主机 `yuki` MCP。对声明拒绝 `mcpServerCredentials` 但支持 `stdio` MCP 的本机运行时（如 Antigravity），主机通过无凭据的本地 `stdio` 桥接（[`bridgeLocalTools`](../packages/mcp-bridge/src/local-bridge.ts)）转发 `yuki` 工具，Bearer 令牌不离开主机进程；SSH 通过原有远端桥接传输，断连重连或主机重启后 `session.start` 命中同名存活进程（`ErrorCode.already_exists`）时，仅当远端守护进程明确返回 `restricted: true` 且 `runtimeId`、`cwd` 一致时才经 [`RemoteRuntimes.resume`](../apps/host/src/ssh/runtimes.ts) 安全接管（且仍按 `filterLeaderMcpServers` 仅注册 `yuki` 桥接）；非受限进程、运行时/目录不匹配或旧版守护进程缺少验证字段时继续拒绝接管，需关闭旧进程后重试。任务的 SSH 断线重连沿用原流程。
 - Claude Code 使用 `--restricted`、严格 MCP 配置和内置工具白名单。只有主机能接收问题时才开放 `AskUserQuestion`。技能和命令关闭，原生旁路提问不可用。
 - Codex 使用只读沙箱、禁止联网和提权，关闭 Shell、子代理、应用、插件、钩子等入口。仓库的 OAR 补丁读取有效配置，关闭每个继承的 MCP 服务并核对工具开关和沙箱。与原生 `yuki` 服务重名时拒绝。未打补丁的 OAR 会拒绝专用的 `disallowedTools` 值。
 - Antigravity（`agy acp`）不提供可验证的会话级工具禁用或用户配置隔离通道，但支持 `stdio` MCP 和附加系统提示词；它通过 `env: { YUKI_LEADER: "1" }` 标记 Leader 启动（供 SSH 侧 `isLeaderLaunch` 识别并限制仅挂载 `yuki` 桥接），本机走无凭据 `stdio` 桥接、SSH 走远端桥接，仅依赖提示词约束不直接编辑或执行命令。Leader 长期记忆后台整理（[长期记忆](subsystems/memory.md)）仍仅支持 Claude Code 和 Codex。

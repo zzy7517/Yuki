@@ -6,7 +6,8 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { loadLibraryMigrations } from "@yuki/machine-library/migrations";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export type DB = DatabaseSync;
@@ -14,10 +15,15 @@ export type DB = DatabaseSync;
 /** Open the database: WAL, so reads and one writer do not lock each other out; foreign keys on. */
 export function openDatabase(path: string): DB {
   const db = new DatabaseSync(path);
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA foreign_keys = ON");
-  db.exec("PRAGMA busy_timeout = 5000");
-  return db;
+  try {
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec("PRAGMA busy_timeout = 5000");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 interface Migration {
@@ -44,6 +50,11 @@ export function loadMigrations(dir: string): Migration[] {
       id: `${match[1]}-${match[2]}`,
       sql: readFileSync(join(dir, file), "utf8"),
     });
+  }
+  // The shared migrations keep their original numbers and checksums in the host ledger.
+  if (resolve(dir) === resolve(import.meta.dirname, "migrations")) {
+    for (const { name: id, sql } of loadLibraryMigrations())
+      migrations.push({ id, sql });
   }
   const numbers = new Map<string, string>();
   for (const migration of migrations) {

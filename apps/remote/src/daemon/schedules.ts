@@ -35,7 +35,7 @@ import {
   type Registry,
 } from "@yuki/runtimes";
 import type { LoginShellCapture } from "../login-env";
-import { ErrorCode } from "../protocol";
+import { ErrorCode } from "@yuki/remote-protocol";
 import { badRequest, Refused } from "./errors";
 
 const execFileAsync = promisify(execFile);
@@ -44,7 +44,8 @@ const GIT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_CONCURRENT_RUNS = 2;
 
 interface PersistedState {
-  readonly version: 1;
+  readonly version: 2;
+  readonly owners: Readonly<Record<string, string>>;
   readonly schedules: RemoteScheduleSpec[];
   readonly pendingRuns: RemoteScheduleRun[];
 }
@@ -59,16 +60,29 @@ export interface RemoteSchedulesOptions {
   readonly maxConcurrentRuns?: number;
   readonly statCwd?: (path: string) => Promise<{ isDirectory(): boolean }>;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
-  readonly onRunUpdated: (run: RemoteScheduleRun) => void;
+  readonly onRunUpdated: (
+    run: RemoteScheduleRun,
+    scope: string | undefined,
+  ) => void;
 }
 
 export interface RemoteSchedules {
   init(): Promise<void>;
-  sync(schedules: readonly RemoteScheduleSpec[]): Promise<{ synced: number }>;
-  upsert(schedule: RemoteScheduleSpec): Promise<{ synced: true }>;
-  remove(id: string): Promise<{ deleted: boolean }>;
-  runNow(id: string): Promise<{ run: RemoteScheduleRun }>;
-  pullRuns(ackRunIds?: readonly string[]): Promise<{
+  bind(scope: string, localIds: readonly string[]): Promise<void>;
+  sync(
+    schedules: readonly RemoteScheduleSpec[],
+    scope?: string,
+  ): Promise<{ synced: number }>;
+  upsert(
+    schedule: RemoteScheduleSpec,
+    scope?: string,
+  ): Promise<{ synced: true }>;
+  remove(id: string, scope?: string): Promise<{ deleted: boolean }>;
+  runNow(id: string, scope?: string): Promise<{ run: RemoteScheduleRun }>;
+  pullRuns(
+    ackRunIds?: readonly string[],
+    scope?: string,
+  ): Promise<{
     runs: RemoteScheduleRun[];
     schedules: RemoteScheduleSpec[];
   }>;
@@ -276,6 +290,14 @@ export function createRemoteSchedules(
 
   const schedules = new Map<string, RemoteScheduleSpec>();
   const pendingRuns = new Map<string, RemoteScheduleRun>();
+  // Schedule ids are generated once by the originating host. Keep their owner
+  // through deletion until all receipts (including in-flight runs) are ACKed.
+  const owners = new Map<string, string>();
+  const liveIds = (): Set<string> =>
+    new Set([
+      ...schedules.keys(),
+      ...[...pendingRuns.values()].map((run) => run.scheduleId),
+    ]);
   const claims = new Map<string, AbortController>();
   const activeSessions = new Set<ActiveScheduleSession>();
   const inFlightPromises = new Set<Promise<void>>();
@@ -283,8 +305,13 @@ export function createRemoteSchedules(
   let saveChain: Promise<void> = Promise.resolve();
 
   const persist = async (): Promise<void> => {
+    const active = liveIds();
+    for (const id of owners.keys()) {
+      if (!active.has(id)) owners.delete(id);
+    }
     const snapshot: PersistedState = {
-      version: 1,
+      version: 2,
+      owners: Object.fromEntries(owners),
       schedules: [...schedules.values()],
       pendingRuns: [...pendingRuns.values()],
     };
@@ -332,6 +359,17 @@ export function createRemoteSchedules(
       await rename(stateFile, backup).catch(() => undefined);
       options.log("schedules.corrupt_state", { file: stateFile, backup });
       return;
+    }
+    if (parsed.version === 2) {
+      if (!isObject(parsed.owners))
+        throw new Error("Missing schedule ownership");
+      for (const [id, owner] of Object.entries(parsed.owners)) {
+        if (typeof owner !== "string" || !owner.trim())
+          throw new Error("Invalid schedule owner");
+        owners.set(id, owner);
+      }
+    } else if (parsed.version !== 1 && parsed.version !== undefined) {
+      throw new Error("Unsupported schedule state version");
     }
     let dirty = false;
 
@@ -538,7 +576,7 @@ export function createRemoteSchedules(
         };
         pendingRuns.set(runId, finalRun);
         await persist();
-        options.onRunUpdated(finalRun);
+        options.onRunUpdated(finalRun, owners.get(scheduleId));
         return finalRun;
       };
 
@@ -619,7 +657,7 @@ export function createRemoteSchedules(
         };
         pendingRuns.set(runId, failedRun);
         await persist();
-        options.onRunUpdated(failedRun);
+        options.onRunUpdated(failedRun, owners.get(scheduleId));
         return failedRun;
       }
 
@@ -770,48 +808,84 @@ export function createRemoteSchedules(
     };
   };
 
+  const validateOwner = (
+    id: string,
+    scope: string | undefined,
+    known: Set<string>,
+  ): void => {
+    if (known.has(id) && owners.get(id) !== scope) {
+      throw badRequest(
+        "Schedule belongs to another host or has not been claimed",
+      );
+    }
+  };
+
   return {
     async init() {
       await recoverOnStartup();
     },
 
-    async sync(incoming) {
+    async bind(scope, localIds) {
+      // Pre-upgrade records have no owner. Only a host that already has this
+      // schedule's UUID may adopt it. An empty snapshot never claims anything.
+      const ids = liveIds();
+      let changed = false;
+      for (const id of localIds) {
+        if (ids.has(id) && !owners.has(id)) {
+          owners.set(id, scope);
+          changed = true;
+        }
+      }
+      if (changed) await persist();
+    },
+
+    async sync(incoming, scope) {
+      // Validate the full snapshot before changing any claims or definitions.
+      const known = liveIds();
+      const parsed = incoming.map(parseSpec);
       const seen = new Set<string>();
-      for (const raw of incoming) {
-        const spec = parseSpec(raw);
+      for (const spec of parsed) {
+        validateOwner(spec.id, scope, known);
+        if (seen.has(spec.id)) throw badRequest("Duplicate schedule id");
         seen.add(spec.id);
+      }
+      for (const spec of parsed) {
+        if (scope !== undefined) owners.set(spec.id, scope);
         schedules.set(spec.id, mergeIncomingSpec(schedules.get(spec.id), spec));
       }
       for (const id of [...schedules.keys()]) {
-        if (!seen.has(id)) {
+        if (owners.get(id) === scope && !seen.has(id)) {
           claims.get(id)?.abort();
           schedules.delete(id);
         }
       }
       await persist();
-      return { synced: schedules.size };
+      return { synced: seen.size };
     },
 
-    async upsert(raw) {
+    async upsert(raw, scope) {
       const spec = parseSpec(raw);
+      validateOwner(spec.id, scope, liveIds());
+      if (scope !== undefined) owners.set(spec.id, scope);
       schedules.set(spec.id, mergeIncomingSpec(schedules.get(spec.id), spec));
       await persist();
       return { synced: true };
     },
 
-    async remove(id) {
+    async remove(id, scope) {
       const trimmed = id.trim();
       if (trimmed === "") throw badRequest("schedule id is required");
+      if (owners.get(trimmed) !== scope) return { deleted: false };
       claims.get(trimmed)?.abort();
       const deleted = schedules.delete(trimmed);
       if (deleted) await persist();
       return { deleted };
     },
 
-    async runNow(id) {
+    async runNow(id, scope) {
       const trimmed = id.trim();
       const spec = schedules.get(trimmed);
-      if (!spec)
+      if (!spec || owners.get(trimmed) !== scope)
         throw new Refused(
           ErrorCode.bad_request,
           `Schedule '${trimmed}' is not registered on this remote machine`,
@@ -830,24 +904,30 @@ export function createRemoteSchedules(
       return { run };
     },
 
-    async pullRuns(ackRunIds) {
+    async pullRuns(ackRunIds, scope) {
       let dirty = false;
       if (Array.isArray(ackRunIds)) {
         for (const id of ackRunIds) {
           const existing = pendingRuns.get(id);
-          if (existing && existing.status !== "running") {
+          if (
+            existing &&
+            owners.get(existing.scheduleId) === scope &&
+            existing.status !== "running"
+          ) {
             pendingRuns.delete(id);
             dirty = true;
           }
         }
       }
       if (dirty) await persist();
-      const runs = [...pendingRuns.values()].sort(
-        (left, right) => left.startedAt - right.startedAt,
-      );
+      const runs = [...pendingRuns.values()]
+        .filter((run) => owners.get(run.scheduleId) === scope)
+        .sort((left, right) => left.startedAt - right.startedAt);
       return {
         runs,
-        schedules: [...schedules.values()],
+        schedules: [...schedules.values()].filter(
+          (spec) => owners.get(spec.id) === scope,
+        ),
       };
     },
 

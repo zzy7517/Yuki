@@ -81,12 +81,12 @@ pnpm tla:ts models v1-pipe-filter-events v1-pipe-filter-reply --expect-clean
 
 - `apps/client/src/pages/chat/stick-to-bottom.ts`：逐字节复制。它的 `tsconfig.json` 继承了一个生成的文件，新检出的工作树里没有，检查器读不下去。
 - `apps/host/src/sessions/native-children.ts`：把 `Buffer.byteLength(…)` 换成一个行为相同的本地函数（检查器的运行环境里没有 `Buffer`），另外改了两条相对 import 的路径。`redact.ts` 和 `text.ts` 原样复制。
-- `apps/host/src/plugins/manager.ts`：只把指向 `wire.ts` 的那一条 import 改到 [`mirror/plugins-wire.ts`](mirror/plugins-wire.ts)。那里是 `Args` 和 `Refusal` 两个类，逐字抄自 `apps/host/src/wire.ts`；原件还 import 了 `node:crypto`，检查器加载不了。
+- `apps/host/src/plugins/manager.ts`：只把指向 `wire.ts` 的那一条 import 改到 [`mirror/plugins-wire.ts`](mirror/plugins-wire.ts)。那里是 `Args` 和 `Refusal` 两个类，逐字抄自 `packages/host-core/src/wire.ts`；原件还 import 了 `node:crypto`，检查器加载不了。
 
 原件改了之后，`run.mjs` 会在这两种情况下停下来，说清楚是哪一条：
 
 - `COPIES` 里的某段文字在原件里找不到了。照着现在的代码更新那一条。
-- `mirror/plugins-wire.ts` 里标出的块和 `apps/host/src/wire.ts` 对不上了。把现在的 `Args`、`Refusal` 和 `ArgKey` 抄过去，标记留着。
+- `mirror/plugins-wire.ts` 里标出的块和 `packages/host-core/src/wire.ts` 对不上了。把现在的 `Args`、`Refusal` 和 `ArgKey` 抄过去，标记留着。
 
 ## 变异检查
 

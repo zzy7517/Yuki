@@ -27,7 +27,7 @@ import {
   type PairingOfferV2,
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
-import { startRelayServer, type RelayServer } from "@yuki/relay/src/server";
+import { startRelayServer, type RelayServer } from "@yuki/relay/server";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { startHost, type Host } from "../src/host";
 import { lanDirectOrigins } from "../src/relay/bridge";

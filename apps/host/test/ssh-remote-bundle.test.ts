@@ -114,12 +114,20 @@ describe("packaged and checkout remote bundle resolution", () => {
       mkdirSync(dirname(hostsFile), { recursive: true });
       writeFileSync(hostsFile, "// checkout hosts.ts placeholder\n");
 
+      const inputs = [
+        "packages/host-core/src/json-columns.ts",
+        "packages/machine-library/src/migrations/0062-library-sync-applied.sql",
+      ];
+      for (const path of inputs) {
+        mkdirSync(dirname(join(temp, path)), { recursive: true });
+        writeFileSync(join(temp, path), "initial");
+      }
       const marker = join(temp, "build-invoked");
       mkdirSync(join(temp, "scripts"), { recursive: true });
       writeFileSync(
         join(temp, "scripts", "remote.mjs"),
         `import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -135,6 +143,7 @@ writeFileSync(
   JSON.stringify({
     file: "apps/remote/dist/yuki-remote.cjs",
     sha256: sha(programBody),
+    inputs:Object.fromEntries(${JSON.stringify(inputs)}.map(path=>[path,sha(readFileSync(join(root,path)))])),
     relay: {
       file: "apps/remote/dist/yuki-remote-relay.cjs",
       sha256: sha(relayBody),
@@ -159,8 +168,18 @@ writeFileSync(join(root, "build-invoked"), "1");
         join(temp, "apps", "remote", "dist", "yuki-remote-relay.cjs"),
       );
 
-      // 2) Missing relay file alone also triggers rebuild rather than returning a broken path.
+      const bundle = bundleOf(bundleRoot);
       rmSync(marker);
+      await bundle();
+      expect(existsSync(marker)).toBe(false);
+      for (const path of inputs) {
+        writeFileSync(join(temp, path), "changed");
+        await Promise.all([bundle(), bundle()]);
+        expect(existsSync(marker), path).toBe(true);
+        rmSync(marker);
+      }
+
+      // 2) Missing relay file alone also triggers rebuild rather than returning a broken path.
       rmSync(built.relay);
       const rebuilt = await bundleOf(bundleRoot)();
       expect(existsSync(marker)).toBe(true);

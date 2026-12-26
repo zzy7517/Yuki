@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { RawEvent } from "@botiverse/oar";
-import { MAX_FRAME } from "../protocol";
+import { MAX_FRAME } from "@yuki/remote-protocol";
 
 /**
  * The most a record may take, as JSON, to go over the connection in one frame (`MAX_FRAME`), less

@@ -2,7 +2,7 @@
  * The host's end of the remote program (`apps/remote`): a client of its daemon over the kept
  * connection (`ssh/connection.ts`). One `ssh` over the master runs the relay (`node <relay>
  * connect`); its stdio is the daemon's socket. The relay prints the sentinel line first
- * (`@yuki/remote/protocol`), then frames both ways; this reads them as they come, answers the
+ * (`@yuki/remote-protocol`), then frames both ways; this reads them as they come, answers the
  * daemon's keepalives and sends its own, and ends when nothing has come for `TIMEOUT_MS`.
  *
  * A request is a JSON-RPC message with the next id; its answer is the message of that id. The
@@ -46,7 +46,7 @@ import {
   type ParamsOf,
   type ReplyOf,
   type Started,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import { Refusal } from "../wire";
 import type { SshStream } from "./run";
 
@@ -474,7 +474,7 @@ export class RemoteProgram {
 
   /**
    * A request answered with its result, its name and shapes from the protocol's one catalog
-   * (`@yuki/remote/protocol`, `Methods`); a refusal as the daemon made it; the end of the client
+   * (`@yuki/remote-protocol`, `Methods`); a refusal as the daemon made it; the end of the client
    * otherwise.
    */
   async request<M extends MethodName>(

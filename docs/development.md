@@ -93,12 +93,12 @@ dprint 和 `client:lint` 仍在。
 
 搜了 `node:child_process`、`child_process`、`spawn`、`execFile`、`execFileSync`、`spawnSync`。生产代码里各自起进程的有：
 
-- `apps/host/src/git.ts`（`spawn`）
+- `packages/host-core/src/git.ts`（经 `@yuki/runtimes/process`）
 - `apps/host/src/ssh/run.ts`、`ssh/node-runtime.ts`、`ssh/deploy.ts`
-- `apps/host/src/mcp/backend.ts`
+- `packages/machine-library/src/mcp/backend.ts`
 - `apps/host/src/upgrade/run.ts`、`upgrade/git.ts`
 - `apps/host/src/tasks/workspace.ts`、`tasks/index.ts`
-- `apps/host/src/skills/git-source.ts` 经注入的 `RunGit`，不直接 `spawn`
+- `packages/machine-library/src/skills/git-source.ts` 经注入的 `RunGit`，不直接 `spawn`
 - `apps/remote/src/run.ts`、`login-env.ts`、`main.ts`、`daemon/daemon.ts`
 - `packages/runtimes/src/cursor-cli.ts`
 - `packages/reposcan/src/cleanup.ts`、`deps.ts`
@@ -112,20 +112,35 @@ dprint 和 `client:lint` 仍在。
 
 ### git 环境清洗：不只有 `@yuki/reposcan`，不加守卫
 
-`gitEnv`（`packages/reposcan/src/git.ts`）是任务 worktree、`apps/host/src/git.ts` 和远端 `services.ts` 用的那一条。搜 `GIT_TERMINAL_PROMPT`、`GIT_ASKPASS`、`GIT_OPTIONAL_LOCKS` 还能看到另外几处，策略并不相同：
+`gitEnv`（`packages/reposcan/src/git.ts`）是任务 worktree、`packages/host-core/src/git.ts` 和远端 `services.ts` 用的那一条。搜 `GIT_TERMINAL_PROMPT`、`GIT_ASKPASS`、`GIT_OPTIONAL_LOCKS` 还能看到另外几处，策略并不相同：
 
 - `apps/host/src/upgrade/git.ts` 的 `GIT_ENV`：更新检出时保留用户自己的 `GIT_SSH_COMMAND`。
 - `packages/places/src/clone.ts` 的 `QUIET_ENV`：克隆走 simple-git，并去掉它拒绝转发的键。
-- `apps/host/src/skills/git-source.ts` 的 `fetchEnv`：先调用 `gitEnv`，再补上 batch ssh。
+- `packages/machine-library/src/skills/git-source.ts` 的 `fetchEnv`：先调用 `gitEnv`，再补上 batch ssh。
 - `apps/host/src/ssh/hosts.ts` 里有一条远端 shell 字符串，自己 `unset` 那些 `GIT_*`。
 
 不是所有 git 环境都只走 `gitEnv`。不加扫描守卫。
 
 ### 客户端能力：有唯一入口，有守卫
 
-生产代码里，客户端能调用的操作名单只由 `Wire.hello` 从主机的 hello 帧写入（`packages/client-contracts/src/wire.ts`）。`apps/client/src` 只读 `state.ops` / `host.can`。`apps/host/test/architecture-boundaries.test.ts` 扫 `apps/client/src`，出现赋给 `ops` 的数组字面量就失败。测试夹具在 `apps/client/test`，不在扫描范围内。
+生产代码里，[Wire](../packages/client-contracts/src/wire.ts) 从主机的 `hello.ops` 初始化操作名单，并只在握手完成后接受同一主机发布的完整 `ops` 更新。`apps/client/src` 只读 `state.ops` / `host.can`。`apps/host/test/architecture-boundaries.test.ts` 扫 `apps/client/src`，出现赋给 `ops` 的数组字面量就失败。测试夹具在 `apps/client/test`，不在扫描范围内。
 
 ## 不在这套门禁里的
 
 - 不发布 npm 包。更新是把这份检出快进到上游，见根 README。
 - 不对着活的 `~/.yuki` 跑测试。数据目录默认是 `~/.yuki`，测试用临时目录。
+
+## 主机和远端的模块边界
+
+[架构测试](../apps/host/test/architecture-boundaries.test.ts)扫描应用和共享包的源码，检查静态导入、纯类型、再导出和动态导入。主机通过 Remote 和 Relay 在 `package.json` 中声明的公开入口复用执行能力。共享包不能回引应用。
+
+| 共享包                                                      | 维护范围                                                    |
+| ----------------------------------------------------------- | ----------------------------------------------------------- |
+| [remote-protocol](../packages/remote-protocol/src/index.ts) | RPC 方法名、参数、应答、版本和能力协商                      |
+| [mcp-bridge](../packages/mcp-bridge/src/local-bridge.ts)    | 本地 stdio 代理、随包 shim、JSON-RPC 请求与应答的关联       |
+| [host-core](../packages/host-core/src)                      | 两端共用的 SQLite 访问、Wire 注册与分发、Git 执行和目录选择 |
+| [machine-library](../packages/machine-library/src/index.ts) | 每台机器独立的 MCP 和技能目录、资源操作及数据库升级         |
+
+本机和远端共用的 SQL 放在 [machine-library/src/migrations](../packages/machine-library/src/migrations)，登记在 [library-migrations.json](../packages/machine-library/src/library-migrations.json)。沿用主机全局编号和原始字节。主机把这组迁移合入自己的有序清单，继续检查编号冲突和校验和。远端按名称在事务里升级，独立构建时内嵌同一份 SQL。主机独有的迁移仍在 `apps/host/src/migrations`。
+
+验证时运行 `node scripts/remote.mjs build` 和 `node --test scripts/mac-desktop-host.test.mjs`。后者可在 Linux 上验证迁移后的只读目录与 Node 入口。签名、公证及两种 Mac 架构的原生启动仍需平台验证。

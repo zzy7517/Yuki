@@ -31,8 +31,8 @@ import {
   type SkillsDeps,
   type SkillsService,
   startSkills,
-} from "../src/skills";
-import type { Env, Symlink } from "../src/skills/place";
+} from "@yuki/machine-library/skills";
+import type { Env, Symlink } from "@yuki/machine-library/skills/place";
 import { Store } from "../src/store";
 
 const migrations = fileURLToPath(

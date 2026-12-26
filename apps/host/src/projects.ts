@@ -261,37 +261,8 @@ export function remoteKey(raw: string, os: string | null | undefined): string {
   return os === "darwin" ? path.toLowerCase() : path;
 }
 
-/**
- * Unified active working directories of a project across `local` (`project_directory`) and
- * `git` (`project_repo_checkout`) modes, optionally filtered to a single execution machine.
- */
-export function effectiveDirectoriesOf(
-  project:
-    | Pick<ProjectRecord, "mode" | "directories" | "checkouts">
-    | undefined,
-  machineId?: string | null,
-): DirectoryRecord[] {
-  if (project === undefined) return [];
-  if (project.mode !== "git") {
-    const dirs = project.directories ?? [];
-    if (machineId === undefined || machineId === null) return [...dirs];
-    return dirs.filter((one) => one.machineId === machineId);
-  }
-  const seen = new Set<string>();
-  const out: DirectoryRecord[] = [];
-  for (const checkout of project.checkouts ?? []) {
-    if (
-      machineId !== undefined &&
-      machineId !== null &&
-      checkout.machineId !== machineId
-    )
-      continue;
-    if (seen.has(checkout.directory.id)) continue;
-    seen.add(checkout.directory.id);
-    out.push(checkout.directory);
-  }
-  return out;
-}
+import { effectiveDirectoriesOf } from "@yuki/host-core/directories";
+export { effectiveDirectoriesOf };
 
 /** Unified primary working directory of a project across `local` and `git` modes. */
 export function effectivePrimaryOf(

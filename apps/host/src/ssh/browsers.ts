@@ -25,7 +25,7 @@ import {
   type Hello,
   type ParamsOf,
   type ReplyOf,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import type { SshBrowserRpcClient } from "../tasks/browser-nodes";
 import { Refusal } from "../wire";
 import type { SshHostRecord } from "./hosts";

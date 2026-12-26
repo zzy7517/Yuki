@@ -1,0 +1,26 @@
+{
+  "name": "@yuki/machine-library",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Per-machine MCP and skill libraries and their migrations.",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts",
+    "./migrations": "./src/migrations.ts",
+    "./mcp": "./src/mcp/index.ts",
+    "./skills": "./src/skills/index.ts",
+    "./mcp/*": "./src/mcp/*.ts",
+    "./skills/*": "./src/skills/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.159.1",
+    "@yuki/client-contracts": "*",
+    "@yuki/host-core": "*",
+    "@yuki/reposcan": "*",
+    "@yuki/runtimes": "*"
+  }
+}

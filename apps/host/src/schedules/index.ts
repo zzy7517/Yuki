@@ -39,6 +39,12 @@ import {
   type ScheduleView,
 } from "@yuki/client-contracts";
 import { gitEnv } from "@yuki/reposcan";
+import {
+  SCHEDULE_BIND_METHOD,
+  SCHEDULE_RUN_UPDATED,
+  type ReplyOf,
+  type ScheduleRunUpdated,
+} from "@yuki/remote-protocol";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Wire } from "../pipe/wire-service";
@@ -46,6 +52,7 @@ import { effectiveDirectoriesOf, type Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type { RuntimeProfiles } from "../runtime-profiles";
 import type { SshHosts } from "../ssh/hosts";
+import type { RemoteProgram } from "../ssh/remote";
 import { newId, type Store } from "../store";
 import type { TaskInbox } from "../tasks/inbox";
 import { op, publish, Refusal } from "../wire";
@@ -201,6 +208,7 @@ export class HostSchedules {
   readonly #inFlight = new Set<Promise<void>>();
   readonly #watchedMachines = new Set<string>();
   readonly #watchOffs: (() => void)[] = [];
+  readonly #bindings = new WeakMap<RemoteProgram, Promise<void>>();
   readonly #syncInFlight = new Map<string, Promise<void>>();
   #tickTimer: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
@@ -369,16 +377,33 @@ export class HostSchedules {
               "remote_upgrade_required",
               "Remote daemon needs reconnect/upgrade before running schedules.",
             );
-          await this.#syncSingleRemote(current);
+          if (!(await this.#syncSingleRemote(current, program)))
+            throw new Refusal(
+              "bad_state",
+              "Could not verify the remote schedule before running it.",
+            );
           const reply = await program.request(
             "schedules.runNow",
             { id },
             10 * 60_000,
           );
+          const scoped =
+            program.hello.capabilities.includes(SCHEDULE_BIND_METHOD);
+          const owner = reply.run.definition?.owner;
+          if (
+            reply.run.scheduleId !== id ||
+            (!scoped && owner && !this.#localOwner(current.machineId, owner))
+          )
+            throw new Refusal(
+              "bad_state",
+              "Unexpected remote schedule receipt.",
+            );
           const ingested = this.ingestRemoteRun(current.machineId, reply.run);
-          void program
-            .request("schedules.pullRuns", { ackRunIds: [reply.run.id] })
-            .catch(() => undefined);
+          if (scoped || ingested !== null) {
+            void program
+              .request("schedules.pullRuns", { ackRunIds: [reply.run.id] })
+              .catch(() => undefined);
+          }
           return {
             schedule: this.#viewOf(this.store.get(id) ?? current),
             run: ingested,
@@ -1072,19 +1097,113 @@ export class HostSchedules {
     await work;
   }
 
+  #scope(machineId: string): string {
+    // Machines.seed persists a UUID per host database. Keep SSH aliases distinct.
+    return `${this.#deps.primaryMachineId}:${machineId}`;
+  }
+
+  #localOwner(machineId: string, owner: RemoteScheduleSpec["owner"]): boolean {
+    if (!owner || typeof owner.projectId !== "string") return false;
+    const project = this.#deps.projects.get(owner.projectId);
+    return (
+      !!project &&
+      effectiveDirectoriesOf(project).some(
+        (dir) => dir.machineId === machineId && dir.id === owner.directoryId,
+      )
+    );
+  }
+
+  /** Legacy daemons have no conditional writes. A matching id alone cannot
+   * authorize replacing an existing definition of unknown or foreign origin. */
+  #legacyConflicts(
+    machineId: string,
+    snapshot: ReplyOf<"schedules.pullRuns">,
+  ): Set<string> {
+    const blocked = new Set<string>();
+    const plans = new Map(snapshot.schedules.map((spec) => [spec.id, spec]));
+    for (const spec of snapshot.schedules) {
+      if (!this.#localOwner(machineId, spec.owner)) blocked.add(spec.id);
+    }
+    for (const run of snapshot.runs) {
+      const owner = run.definition?.owner ?? plans.get(run.scheduleId)?.owner;
+      if (!this.#localOwner(machineId, owner)) blocked.add(run.scheduleId);
+    }
+    return blocked;
+  }
+
+  async #checkRemoteWrite(
+    program: RemoteProgram,
+    machineId: string,
+    id: string,
+    blocked?: ReadonlySet<string>,
+  ): Promise<void> {
+    if (program.hello.capabilities.includes(SCHEDULE_BIND_METHOD))
+      return this.#bindRemote(program, machineId, id);
+    if (!program.hello.capabilities.includes("schedules.pullRuns"))
+      throw new Error("Remote daemon cannot verify schedule ownership");
+    const conflicts =
+      blocked ??
+      this.#legacyConflicts(
+        machineId,
+        await program.request("schedules.pullRuns", {}),
+      );
+    if (conflicts.has(id))
+      throw new Error("Cannot verify legacy schedule ownership");
+  }
+
+  async #bindRemote(
+    program: RemoteProgram,
+    machineId: string,
+    deletedId?: string,
+  ): Promise<void> {
+    if (!program.hello.capabilities.includes(SCHEDULE_BIND_METHOD)) return;
+    const binding = this.#bindings.get(program);
+    if (binding) return binding;
+    const localIds = this.store
+      .listByMachine(machineId)
+      .map((record) => record.id);
+    if (deletedId !== undefined && !localIds.includes(deletedId))
+      localIds.push(deletedId);
+    const request = program
+      .request(SCHEDULE_BIND_METHOD, {
+        scope: this.#scope(machineId),
+        localIds,
+      })
+      .then((reply) => {
+        if (reply.bound !== true)
+          throw new Error("Remote schedule binding failed");
+      })
+      .catch((error: unknown) => {
+        this.#bindings.delete(program);
+        throw error;
+      });
+    this.#bindings.set(program, request);
+    return request;
+  }
+
   async #doSyncMachine(machineId: string): Promise<void> {
     const program = this.#deps.ssh.program(machineId);
     if (!program || !program.hello.capabilities.includes("schedules.sync"))
       return;
 
     try {
+      const scoped = program.hello.capabilities.includes(SCHEDULE_BIND_METHOD);
+      await this.#bindRemote(program, machineId);
       // 1. Pull any runs completed while host was offline and ingest them idempotently.
       const pulled = await program.request("schedules.pullRuns", {});
+      const blocked = scoped
+        ? undefined
+        : this.#legacyConflicts(machineId, pulled);
       const ackIds: string[] = [];
       for (const remoteRun of pulled.runs) {
-        if (remoteRun.status === "running") continue;
-        this.ingestRemoteRun(machineId, remoteRun);
-        ackIds.push(remoteRun.id);
+        if (
+          remoteRun.status === "running" ||
+          blocked?.has(remoteRun.scheduleId)
+        )
+          continue;
+        const ingested = this.ingestRemoteRun(machineId, remoteRun);
+        // Only the bound daemon can identify receipts for a schedule deleted offline.
+        if (scoped || ingested !== null) ackIds.push(remoteRun.id);
       }
       if (ackIds.length > 0) {
         await program.request("schedules.pullRuns", { ackRunIds: ackIds });
@@ -1092,6 +1211,12 @@ export class HostSchedules {
 
       // 2. Push authoritative schedule definitions for this machine.
       const records = this.store.listByMachine(machineId);
+      if (!scoped) {
+        // Legacy daemons expose all hosts in one snapshot. Never replace it.
+        for (const record of records)
+          await this.#syncSingleRemote(record, program, blocked);
+        return;
+      }
       const specs: RemoteScheduleSpec[] = [];
       const supportsProfiles = program.hello.capabilities.includes(
         "runtime.profilePrepare",
@@ -1898,15 +2023,33 @@ export class HostSchedules {
     }
   }
 
-  async #syncSingleRemote(requested: ScheduleRecord): Promise<void> {
+  async #syncSingleRemote(
+    requested: ScheduleRecord,
+    program = this.#deps.ssh.program(requested.machineId),
+    blocked?: ReadonlySet<string>,
+  ): Promise<boolean> {
     // Deleting the previous machine's copy may have yielded to a move or delete.
     const schedule = this.store.get(requested.id);
-    if (!schedule || schedule.machineId !== requested.machineId) return;
-    const program = this.#deps.ssh.program(schedule.machineId);
+    if (!schedule || schedule.machineId !== requested.machineId) return false;
     if (!program || !program.hello.capabilities.includes("schedules.upsert"))
-      return;
-    const spec = this.#toRemoteSpec(schedule);
-    if (!spec) return;
+      return false;
+    try {
+      await this.#checkRemoteWrite(
+        program,
+        schedule.machineId,
+        requested.id,
+        blocked,
+      );
+    } catch (error) {
+      this.#deps.warn(
+        `[schedules] binding failed for ${schedule.id}: ${String(error)}`,
+      );
+      return false;
+    }
+    const current = this.store.get(requested.id);
+    if (current?.machineId !== requested.machineId) return false;
+    const spec = this.#toRemoteSpec(current);
+    if (!spec) return false;
     if (
       spec.profile &&
       !program.hello.capabilities.includes("runtime.profilePrepare")
@@ -1914,16 +2057,18 @@ export class HostSchedules {
       this.#deps.warn(
         `[schedules] skipping remote sync for ${schedule.id}: remote daemon lacks isolated account profile support`,
       );
-      return;
+      return false;
     }
     try {
       await program.request("schedules.upsert", { schedule: spec });
       this.#ackRemoteSpec(schedule.machineId, spec, this.#now());
       this.#push();
+      return true;
     } catch (error) {
       this.#deps.warn(
         `[schedules] remote upsert failed for ${schedule.id}: ${error instanceof Error ? error.message : String(error)}`,
       );
+      return false;
     }
   }
 
@@ -1932,6 +2077,8 @@ export class HostSchedules {
     if (!program || !program.hello.capabilities.includes("schedules.delete"))
       return;
     try {
+      await this.#checkRemoteWrite(program, machineId, id);
+      if (this.store.get(id)?.machineId === machineId) return;
       await program.request("schedules.delete", { id });
     } catch (error) {
       this.#deps.warn(
@@ -1949,12 +2096,22 @@ export class HostSchedules {
     }
     try {
       const off = this.#deps.ssh.watch(machineId, (method, params) => {
-        if (method !== "schedules.runUpdated") return;
-        const run = params.run as RemoteScheduleRun | undefined;
+        if (method !== SCHEDULE_RUN_UPDATED) return;
+        const run = params.run as ScheduleRunUpdated["run"] | undefined;
         if (!run || typeof run.id !== "string") return;
         if (run.status === "running") return;
-        this.ingestRemoteRun(machineId, run);
         const program = this.#deps.ssh.program(machineId);
+        const scoped =
+          program?.hello.capabilities.includes(SCHEDULE_BIND_METHOD);
+        if (
+          (scoped || params.scope !== undefined) &&
+          params.scope !== this.#scope(machineId)
+        )
+          return;
+        if (!scoped && !this.#localOwner(machineId, run.definition?.owner))
+          return;
+        const ingested = this.ingestRemoteRun(machineId, run);
+        if (ingested === null && !scoped) return;
         if (program?.hello.capabilities.includes("schedules.pullRuns")) {
           void program
             .request("schedules.pullRuns", { ackRunIds: [run.id] })

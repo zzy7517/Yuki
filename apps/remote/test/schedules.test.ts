@@ -127,6 +127,85 @@ const emptyLogin = {
 };
 
 describe("remote independent schedules", () => {
+  it("partitions snapshots and pending runs by host, including deletion and restart", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-owners-"));
+    dirs.push(root);
+    const clock = Date.parse("2026-06-01T09:00:00Z");
+    const spec: RemoteScheduleSpec = {
+      id: "a",
+      name: "Daily check",
+      prompt: "Check this",
+      cwd: root,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: false,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 0,
+      updatedAt: clock,
+    };
+    const emitted = Promise.withResolvers<RemoteScheduleRun>();
+    const create = () =>
+      createRemoteSchedules({
+        root,
+        registry: makeFakeRegistry("done"),
+        login: emptyLogin,
+        now: () => clock,
+        log: () => undefined,
+        onRunUpdated: emitted.resolve,
+      });
+    const first = create();
+    await first.init();
+    await first.sync([spec], "hostA");
+    await first.tick(clock);
+    const run = await emitted.promise;
+    await first.stop();
+    expect(run.status).toBe("succeeded");
+    const second = create();
+    await second.init();
+    try {
+      expect(await second.pullRuns(undefined, "hostB")).toEqual({
+        schedules: [],
+        runs: [],
+      });
+      expect(await second.sync([], "hostB")).toEqual({ synced: 0 });
+      await second.pullRuns([run.id], "hostB");
+      await expect(second.upsert(spec, "hostB")).rejects.toThrow();
+      await expect(second.runNow(spec.id, "hostB")).rejects.toThrow();
+      expect(await second.remove(spec.id, "hostB")).toEqual({ deleted: false });
+      expect(
+        (await second.pullRuns(undefined, "hostA")).schedules,
+      ).toHaveLength(1);
+      await second.remove(spec.id, "hostA");
+      await second.pullRuns([run.id], "hostB");
+    } finally {
+      await second.stop();
+    }
+    const third = create();
+    await third.init();
+    try {
+      expect((await third.pullRuns(undefined, "hostA")).runs).toEqual([run]);
+      expect((await third.pullRuns([run.id], "hostA")).runs).toEqual([]);
+      await third.upsert(spec);
+      await third.bind("hostB", []);
+      await third.sync([], "hostB");
+      expect((await third.pullRuns()).schedules).toHaveLength(1);
+      await third.bind("hostA", [spec.id]);
+      await third.bind("hostB", [spec.id]);
+      expect((await third.pullRuns(undefined, "hostA")).schedules).toHaveLength(
+        1,
+      );
+      expect((await third.pullRuns(undefined, "hostB")).schedules).toEqual([]);
+    } finally {
+      await third.stop();
+    }
+  });
+
   it("triggers independently while offline, keeps daemon alive, and clears runs only after ack", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-"));
     const cwd = join(root, "repo");

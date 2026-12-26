@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseAddress } from "../src/skills/git-source";
+import { parseAddress } from "@yuki/machine-library/skills/git-source";
 import { Refusal } from "../src/wire";
 import {
   agent,

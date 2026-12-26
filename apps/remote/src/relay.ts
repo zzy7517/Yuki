@@ -20,7 +20,12 @@
  * in a few milliseconds where the daemon's start reads the login shell.
  */
 import { createConnection, type Socket } from "node:net";
-import { encodeFrame, FrameType, SENTINEL, SENTINEL_REFUSED } from "./protocol";
+import {
+  encodeFrame,
+  FrameType,
+  SENTINEL,
+  SENTINEL_REFUSED,
+} from "@yuki/remote-protocol";
 import { paths, ownProcess, safeRead, type Paths } from "./self";
 
 interface RelayOptions {

@@ -1,3 +1,4 @@
+import type { SteerAttempt } from "../sessions";
 import type { AttachmentOwner } from "../attachments";
 import type { MessageRecord } from "./store";
 import type { InputImage } from "@botiverse/oar";
@@ -41,7 +42,10 @@ export class Running {
     private readonly sessions: Pick<Sessions, "steer" | "stop">,
     readonly replyId: string,
     public sessionId: string,
-    options?: { readonly started?: boolean | undefined },
+    private readonly options?: {
+      readonly started?: boolean | undefined;
+      readonly withdraw?: (replyId: string) => void;
+    },
   ) {
     if (options?.started === false) {
       this.#started = Promise.withResolvers<boolean>();
@@ -55,7 +59,9 @@ export class Running {
 
   /** Stop taking input before the runtime can safely be interrupted. */
   markStopping(): void {
-    if (!this.#closed) this.#stopped = true;
+    if (this.#closed || this.#stopped) return;
+    this.options?.withdraw?.(this.replyId);
+    this.#stopped = true;
   }
 
   get #accepting(): boolean {
@@ -78,12 +84,25 @@ export class Running {
     return this.#started.promise.then((ok) => ok && this.#accepting);
   }
 
-  steer(text: string, images?: readonly InputImage[]): Promise<boolean> {
+  steer(
+    text: string,
+    images?: readonly InputImage[],
+    beforeSend?: () => SteerAttempt | undefined,
+  ): Promise<boolean> {
     if (!this.#accepting) return Promise.resolve(false);
-    const send = (): Promise<boolean> | boolean =>
-      this.#accepting
-        ? this.sessions.steer(this.sessionId, text, images)
-        : false;
+    const send = (): Promise<boolean> | boolean => {
+      if (!this.#accepting) return false;
+      if (!beforeSend) return this.sessions.steer(this.sessionId, text, images);
+      const attempt = beforeSend();
+      if (!attempt) return false;
+      return this.sessions.steer(
+        this.sessionId,
+        text,
+        images,
+        undefined,
+        attempt,
+      );
+    };
     const sent = this.#steering.then(() => {
       if (!this.#accepting) return false;
       if (this.#started === undefined) return send();

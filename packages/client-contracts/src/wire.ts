@@ -397,7 +397,7 @@ export class Wire<Store extends WireStore = WireStore> {
     socket?.close();
   }
 
-  /** Whether the host registered `target.action` (as of the last hello). */
+  /** Whether the host registered `target.action` (as of the last hello or ops refresh). */
   can(op: string): boolean {
     return this.store.getState().ops.includes(op);
   }
@@ -529,6 +529,15 @@ export class Wire<Store extends WireStore = WireStore> {
         clearTimeout(this.deadline);
         this.deadline = undefined;
         this.hello(frame);
+        return;
+      case "ops":
+        if (
+          this.greeted &&
+          Array.isArray(frame.ops) &&
+          frame.ops.every((op) => typeof op?.name === "string")
+        ) {
+          this.store.setState({ ops: frame.ops.map((op) => op.name) });
+        }
         return;
       case "state":
         this.state(frame);

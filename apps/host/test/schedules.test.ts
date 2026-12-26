@@ -1313,6 +1313,133 @@ describe("host schedules", () => {
     }
   });
 
+  it.each(["bound", "unowned", "conflicting", "known"])(
+    "writes only schedules identifiable as this host's (%s)",
+    async (kind) => {
+      const calls: { method: string; params: Record<string, unknown> }[] = [];
+      const machineId = "shared";
+      let existing:
+        | { id: string; owner?: { projectId: string; directoryId: string } }
+        | undefined;
+      const program = {
+        hello: {
+          capabilities: [
+            "schedules.sync",
+            "schedules.pullRuns",
+            "schedules.upsert",
+            "schedules.delete",
+            ...(kind === "bound" ? ["schedules.bind"] : []),
+          ],
+        },
+        request: async (method: string, params: Record<string, unknown>) => {
+          calls.push({ method, params });
+          if (method === "schedules.bind") return { bound: true };
+          if (method === "schedules.pullRuns")
+            return { runs: [], schedules: [existing] };
+          return { synced: true, deleted: true };
+        },
+      };
+      const ssh = {
+        list: () => [],
+        onChange: () => () => undefined,
+        program: () => (existing ? program : null),
+      } as unknown as SshHosts;
+      const h = createHarness({ clock: () => 1, sshOverride: ssh });
+      try {
+        h.store.run(
+          "INSERT INTO machine (id, kind, name, status, created_at, last_seen_at) VALUES (?, 'ssh', ?, 'online', 1, 1)",
+          machineId,
+          "Shared SSH",
+        );
+        const project = h.projects.ensure({
+          name: "Shared",
+          path: "/srv/shared",
+          machineId,
+          git: false,
+        }).record;
+        const { id } = h.schedules.store.create({
+          name: "Daily",
+          prompt: "Report",
+          cron: "0 9 * * *",
+          projectId: project.id,
+          runtimeId: "claude",
+          machineId,
+          agentId: null,
+          directoryId: project.directories[0]!.id,
+          timezone: "UTC",
+          isolation: "local",
+          archiveOnFinish: false,
+          model: null,
+          thinkingLevel: null,
+          maxRuns: null,
+          status: "active",
+          nextRunAt: 60000,
+          lastRunAt: null,
+          pausedAt: null,
+          lastError: null,
+          remoteSyncedAt: null,
+          createdAt: 1,
+          updatedAt: 1,
+        });
+        existing = { id };
+        if (kind !== "unowned")
+          existing.owner = {
+            projectId: kind === "conflicting" ? "other" : project.id,
+            directoryId: project.directories[0]!.id,
+          };
+        await h.schedules.syncMachine(machineId);
+        await h.schedules.deleteSchedule(id);
+        const writes = calls.filter(
+          (call) => call.method !== "schedules.pullRuns",
+        );
+        if (kind === "bound") {
+          expect(calls[0]).toEqual({
+            method: "schedules.bind",
+            params: { scope: `${h.primary.id}:${machineId}`, localIds: [id] },
+          });
+          expect(writes.map(({ method }) => method)).toEqual([
+            "schedules.bind",
+            "schedules.sync",
+            "schedules.delete",
+          ]);
+        } else if (kind === "known") {
+          expect(writes.map(({ method }) => method)).toEqual([
+            "schedules.upsert",
+            "schedules.delete",
+          ]);
+        } else expect(writes).toEqual([]);
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it("never replaces an unscoped remote snapshot or ACKs another host's receipt", async () => {
+    const calls: string[] = [];
+    const program = {
+      hello: { capabilities: ["schedules.sync", "schedules.pullRuns"] },
+      request: async (method: string, params: Record<string, unknown>) => {
+        calls.push(params.ackRunIds ? "ack" : method);
+        return {
+          runs: [{ id: "foreign", scheduleId: "foreign", status: "succeeded" }],
+          schedules: [],
+        };
+      },
+    };
+    const ssh = {
+      list: () => [],
+      onChange: () => () => undefined,
+      program: () => program,
+    } as unknown as SshHosts;
+    const h = createHarness({ clock: () => 1, sshOverride: ssh });
+    try {
+      await h.schedules.syncMachine("shared");
+      expect(calls).toEqual(["schedules.pullRuns"]);
+    } finally {
+      h.close();
+    }
+  });
+
   it("acks remote runUpdated events even when the local schedule has already been deleted", () => {
     const clock = Date.parse("2026-06-01T09:00:00.000Z");
     const ackCalls: { method: string; params: Record<string, unknown> }[] = [];
@@ -1333,7 +1460,7 @@ describe("host schedules", () => {
       program: (machineId: string) =>
         machineId === "ssh-deleted-test"
           ? {
-              hello: { capabilities: ["schedules.pullRuns"] },
+              hello: { capabilities: ["schedules.bind", "schedules.pullRuns"] },
               request: async (
                 method: string,
                 params: Record<string, unknown>,
@@ -1375,7 +1502,15 @@ describe("host schedules", () => {
         runCount: 1,
       };
 
-      watcher?.("schedules.runUpdated", { run: orphanRun });
+      watcher?.("schedules.runUpdated", {
+        run: orphanRun,
+        scope: "another-host",
+      });
+      expect(ackCalls).toEqual([]);
+      watcher?.("schedules.runUpdated", {
+        run: orphanRun,
+        scope: `${h.primary.id}:ssh-deleted-test`,
+      });
       expect(ackCalls).toEqual([
         {
           method: "schedules.pullRuns",
