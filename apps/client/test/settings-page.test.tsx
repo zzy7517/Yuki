@@ -176,28 +176,28 @@ for (const width of [1360, 834, 390]) {
       });
       const order = zh ? chinese : english;
       const back = zh ? "label:返回" : "label:Back";
-      const check = () => {
+      const check = (editing: boolean) => {
         const items = app.texts().filter((text) => order.includes(text));
         expect(items.slice(0, order.length)).toEqual(order);
         expect(app.shows(zh ? "label:查看范围" : "label:View hosts")).toBe(
           false,
         );
         expect(app.shows(zh ? "label:编辑目标" : "label:Edit host")).toBe(
-          false,
+          editing,
         );
       };
       await app.waitFor("id:beta-host-chooser");
       if (width === 390) await app.press(back);
-      check();
+      check(width !== 390);
       await app.press(zh ? "label:工作区" : "label:Workspaces");
       await app.waitFor(zh ? "label:查看范围" : "label:View hosts");
       if (width === 390) {
         await app.press(back);
-        check();
+        check(false);
       } else {
         expect(app.count(zh ? "text:工作流" : "text:Workflow")).toBe(2);
         await app.press("label:Toggle machines");
-        check();
+        check(false);
       }
       app.dispose();
     });

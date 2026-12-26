@@ -35,6 +35,7 @@ import {
   type createRovingFocus,
 } from "../../../ui/behaviors";
 import { LibraryGlyph } from "../section";
+import { SettingsPageHeader } from "../layout";
 import {
   type ChipAgent,
   RowShareControl,
@@ -88,7 +89,7 @@ export function LibraryMasterDetail(props: {
   onContainerWidth: (width: number) => void;
   title: string;
   count?: number | undefined;
-  /** Edit target in the list pane or phone header. */
+  /** Host tabs below the page header, spanning both panes on wide screens. */
   picker?: JSX.Element | undefined;
   /** Actions on the right of the list column's title row (Discover, New, Add). */
   listActions?: JSX.Element | undefined;
@@ -118,7 +119,8 @@ export function LibraryMasterDetail(props: {
     onDismiss: props.onCloseDetail,
   });
 
-  return (
+  const wideTabs = () => props.layout !== "phone" && props.picker;
+  const panes = () => (
     <View
       onLayout={(event) => props.onContainerWidth(event.bounds.size.width)}
       style={{
@@ -153,15 +155,29 @@ export function LibraryMasterDetail(props: {
               }
         }
       >
-        <If when={!props.split}>
+        <If when={!props.split && !wideTabs()}>
           <Header
             title={props.title}
+            count={props.picker ? props.count : undefined}
             layout={props.layout}
             onBack={props.layout === "phone" ? props.onBack : undefined}
             backIconSize={icon.md}
-          >
-            {props.picker}
-          </Header>
+          />
+          <If when={props.picker && props.listActions}>
+            <View
+              style={{
+                ...row,
+                justifyContent: "flex-end",
+                gap: space[4],
+                paddingHorizontal: space[16],
+                paddingTop: space[8],
+                flexWrap: "wrap",
+              }}
+            >
+              {props.listActions}
+            </View>
+          </If>
+          {props.picker}
         </If>
         <View
           style={{
@@ -172,31 +188,32 @@ export function LibraryMasterDetail(props: {
             flexShrink: 0,
           }}
         >
-          <If when={props.split}>{props.picker}</If>
-          <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
-            <View
-              style={{
-                ...row,
-                gap: space[8],
-                flex: 1,
-                minWidth: 0,
-              }}
-            >
-              <Label weight={weight.strong} tone="mutedInk" lines={1}>
-                {props.title}
-              </Label>
-              <If when={props.count !== undefined && props.count > 0}>
-                <Label variant="small" tone="muted" lines={1}>
-                  {String(props.count)}
+          <If when={!props.picker}>
+            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+              <View
+                style={{
+                  ...row,
+                  gap: space[8],
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                <Label weight={weight.strong} tone="mutedInk" lines={1}>
+                  {props.title}
                 </Label>
+                <If when={props.count !== undefined && props.count > 0}>
+                  <Label variant="small" tone="muted" lines={1}>
+                    {String(props.count)}
+                  </Label>
+                </If>
+              </View>
+              <If when={props.listActions}>
+                <View style={{ ...row, gap: space[4], flexWrap: "wrap" }}>
+                  {props.listActions}
+                </View>
               </If>
             </View>
-            <If when={props.listActions}>
-              <View style={{ ...row, gap: space[4], flexWrap: "wrap" }}>
-                {props.listActions}
-              </View>
-            </If>
-          </View>
+          </If>
           <If when={props.toolbar}>
             <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
               {props.toolbar}
@@ -253,6 +270,24 @@ export function LibraryMasterDetail(props: {
         </View>
       </If>
     </View>
+  );
+  return (
+    <>
+      <If when={wideTabs()}>
+        {(tabs) => (
+          <View style={{ paddingTop: space[16], flexShrink: 0 }}>
+            <SettingsPageHeader
+              title={props.title}
+              count={props.count}
+              actions={props.listActions}
+              phone={props.layout === "tablet"}
+            />
+            {tabs()}
+          </View>
+        )}
+      </If>
+      {panes()}
+    </>
   );
 }
 

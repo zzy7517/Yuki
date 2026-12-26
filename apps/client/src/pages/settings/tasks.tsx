@@ -20,7 +20,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { space, weight } from "../../components/tokens";
+import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
@@ -33,7 +33,7 @@ import {
 } from "../../ui";
 import { ReviewerMenu } from "../tasks/reviewer-menu";
 import { DispatchTiers } from "./dispatch-tiers";
-import { SettingsHostPicker } from "./host-picker";
+import { HostChoices, SettingsHostTabs } from "./host-picker";
 import { holdHostWhile } from "./host-switch";
 import { SettingsPageContainer } from "./layout";
 import type { useSettingsOverview } from "./overview";
@@ -60,11 +60,11 @@ export function TaskSettings(
     host
       .list<MachineView>("machines")
       .filter((machine) => machine.status !== "pending");
-  const selectedMachine = computed(
-    () =>
-      props.scope?.target() ??
-      machines().find((machine) => machine.kind === "primary") ??
-      machines()[0],
+  const selectedMachine = computed(() =>
+    props.scope?.editId()
+      ? props.scope.target()
+      : (machines().find((machine) => machine.kind === "primary") ??
+        machines()[0]),
   );
   const taskHostScope = props.scope
     ? { ...props.scope, target: selectedMachine }
@@ -72,14 +72,22 @@ export function TaskSettings(
   const perHost = () =>
     settings()?.dispatchTiersByHost !== undefined ||
     settings()?.defaultBugReviewerByHost !== undefined;
-  const activeMachineId = () =>
-    perHost() ? (selectedMachine()?.id ?? host.primaryId()) : undefined;
   const hasDispatch = () =>
     settings()?.dispatchTiers !== undefined ||
     settings()?.dispatchTiersByHost !== undefined;
   const hasReviewerSetting = () =>
     settings()?.defaultBugReviewer !== undefined ||
     settings()?.defaultBugReviewerByHost !== undefined;
+  const routingScope = () =>
+    perHost() &&
+    (hasDispatch() || (hasReviewerSetting() && host.can("tasks.skipBugReview")))
+      ? taskHostScope
+      : undefined;
+  const missingTarget = () => routingScope()?.missingTarget();
+  const activeMachineId = () =>
+    perHost() && !missingTarget()
+      ? (selectedMachine()?.id ?? host.primaryId())
+      : undefined;
   const reviewer = () => {
     const current = settings();
     if (!current || !hasReviewerSetting()) return undefined;
@@ -194,6 +202,37 @@ export function TaskSettings(
           />
         </If>
         <If when={host.can("tasks.setSettings")}>
+          <If when={missingTarget() ? routingScope() : undefined}>
+            {(scope) => <HostChoices scope={scope()} phone={phone()} />}
+          </If>
+          <If
+            when={
+              !missingTarget() && machines().length > 1
+                ? routingScope()
+                : undefined
+            }
+          >
+            {(hostScope) => (
+              <View testID="task-host-scope">
+                <SettingsHostTabs
+                  scope={hostScope()}
+                  edit
+                  phone={phone()}
+                  style={{ marginBottom: space[8] }}
+                />
+                <Label
+                  variant="small"
+                  tone="muted"
+                  style={{
+                    paddingHorizontal: space[16],
+                    marginBottom: space[8],
+                  }}
+                >
+                  {uiText("taskHostRoutingHint")}
+                </Label>
+              </View>
+            )}
+          </If>
           <SettingGroup title={uiText("taskFollowUp")}>
             <SettingRow
               name={uiText("reactToResults")}
@@ -296,49 +335,10 @@ export function TaskSettings(
               </ActionMenu>
             </SettingRow>
           </SettingGroup>
-          <If
-            when={
-              perHost() &&
-              (hasDispatch() ||
-                (hasReviewerSetting() && host.can("tasks.skipBugReview"))) &&
-              taskHostScope &&
-              taskHostScope.choices().length > 1
-                ? taskHostScope
-                : undefined
-            }
+          <Each
+            of={missingTarget() ? [] : [activeMachineId() ?? ""]}
+            key={(id) => id}
           >
-            {(hostScope) => (
-              <View
-                testID="task-host-scope"
-                style={{
-                  ...row,
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: space[12],
-                  flexWrap: "wrap",
-                  paddingHorizontal: space[16],
-                  paddingTop: space[12],
-                  paddingBottom: space[4],
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                  <Label
-                    variant="small"
-                    tone="mutedInk"
-                    weight={weight.medium}
-                    lines={1}
-                  >
-                    {uiText("taskHostRouting")}
-                  </Label>
-                  <Label variant="caption" tone="muted">
-                    {uiText("taskHostRoutingHint")}
-                  </Label>
-                </View>
-                <SettingsHostPicker scope={hostScope()} edit phone={phone()} />
-              </View>
-            )}
-          </If>
-          <Each of={[activeMachineId() ?? ""]} key={(id) => id}>
             {(machine) => (
               <>
                 <DispatchTiers

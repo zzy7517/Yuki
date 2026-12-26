@@ -1,6 +1,6 @@
 import { cleanup, context, effect, type Signal, untracked } from "nsh";
 
-// The picker may be in the phone header, outside the panel doing the work.
+// Host tabs can sit outside the panel doing the work.
 // Each mounted writer releases its own hold, including on forced removal.
 export const HostSwitchLocks = context<Signal<number> | undefined>(undefined);
 

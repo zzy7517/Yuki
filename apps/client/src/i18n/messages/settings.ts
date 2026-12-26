@@ -4,7 +4,6 @@ export const settingsMessages = {
   settingsAllHosts: ["All hosts", "全部主机"],
   settingsViewHosts: ["View hosts", "查看范围"],
   settingsEditHost: ["Edit host", "编辑目标"],
-  settingsView: ["View", "查看"],
   settingsMissingHost: ["Host no longer available", "主机已不可用"],
   settingsViewAll: ["View all hosts", "查看全部主机"],
   settingsExecution: ["Agents and tools", "智能体与工具"],
@@ -354,7 +353,6 @@ export const settingsMessages = {
     "A finished task wakes the agent that made it to review the result.",
     "任务完成后叫醒创建它的负责人去验收结果。",
   ],
-  taskHostRouting: ["Dispatch and review by host", "按机器派单与评审"],
   taskHostRoutingHint: [
     "Difficulty tiers and default reviewer are saved per machine.",
     "按难度派单和默认评审者按所选机器分别保存。",

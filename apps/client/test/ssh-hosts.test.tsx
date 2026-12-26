@@ -111,10 +111,12 @@ test("the settings picker shows SSH status and allows offline selection without 
     ready: "text:studio",
   });
   await app.press("label:Agents");
-  await app.press("label:View hosts");
-  expect(app.texts()).toContain("SSH · Connected · lab@lab");
+  expect(app.accessibility("role:tab[lab]")?.description).toBe(
+    "SSH · Connected · lab@lab",
+  );
   await app.press("label:box");
-  expect(app.shows("label:View hosts >> text:box · Offline")).toBe(true);
+  expect(app.accessibility("role:tab[box]")?.selected).toBe(true);
+  expect(app.shows("role:tab[box] >> text:Offline")).toBe(true);
   expect(count(app, "sshHosts.connect")).toBe(0);
   expect(app.shows("label:Add host")).toBe(false);
   await app.press("label:Machines");
@@ -1192,10 +1194,9 @@ test("Beta waits for LayerFS installation before changing the edit target", asyn
   await app.waitFor("id:layerfs-m-studio >> label:Install and enable");
   expect(count(app, "layerfs.install")).toBe(0);
   await app.press("id:layerfs-m-studio >> label:Install and enable");
-  expect(app.enabled("label:Edit host")).toBe(false);
+  expect(app.enabled("role:tab[lab]")).toBe(false);
   await app.waitFor("id:layerfs-m-studio >> label:Disable LayerFS");
-  await app.press("label:Edit host");
-  await app.press("label:lab");
+  await app.press("role:tab[lab]");
   await app.waitFor("id:layerfs-m-lab >> label:Install and enable");
   expect(args(app, "layerfs.install")).toEqual({ machineId: "m-studio" });
   await app.press("id:layerfs-m-lab >> label:Install and enable");
@@ -1211,10 +1212,12 @@ test("a connected SSH link does not make a failed remote program an online machi
     ready: "text:studio",
   });
   await app.press("label:Agents");
-  await app.press("label:View hosts");
-  expect(app.shows("label:lab >> text:SSH · Offline · lab@lab")).toBe(true);
+  expect(app.accessibility("role:tab[lab]")?.description).toBe(
+    "SSH · Offline · lab@lab",
+  );
   await app.press("label:lab");
-  expect(app.shows("label:View hosts >> text:lab · Offline")).toBe(true);
+  expect(app.accessibility("role:tab[lab]")?.selected).toBe(true);
+  expect(app.shows("role:tab[lab] >> text:Offline")).toBe(true);
   expect(count(app, "sshHosts.connect")).toBe(0);
   app.dispose();
 });

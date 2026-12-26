@@ -102,9 +102,12 @@ test("dispatch options support named agents and installed runtimes per host via 
   for (const tier of ["Simple", "Normal", "Complex", "Ultra"]) {
     expect(app.texts()).toContain(tier);
   }
-  // Local host (MacBook) is selected by default via the reused SettingsHostPicker.
+  // The task tab bar starts on the primary machine, above the global controls.
   expect(app.shows("id:task-host-scope")).toBe(true);
-  expect(app.texts().join(" ")).toContain("MacBook");
+  expect(app.accessibility("role:tab[MacBook]")?.selected).toBe(true);
+  expect(app.layout("role:tab[MacBook]")!.y).toBeLessThan(
+    app.layout("text:Task follow-up")!.y,
+  );
 
   // 1. Add a named agent on MacBook: only MacBook's Ada is shown, not Dev Linux's Bob.
   await app.press("label:Add option to simple");
@@ -135,8 +138,7 @@ test("dispatch options support named agents and installed runtimes per host via 
   );
 
   // 3. Switch host to Dev Linux: MacBook's options do not bleed, and only Dev Linux's Bob is offered.
-  await app.press("label:Edit host");
-  await app.press("label:Dev Linux");
+  await app.press("role:tab[Dev Linux]");
   await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
   expect(
     app.texts().filter((text) => text === "Hidden until you add an option"),
@@ -152,14 +154,29 @@ test("dispatch options support named agents and installed runtimes per host via 
   );
 
   // 4. Switch back to MacBook: both MacBook candidates are intact and removable.
-  await app.press("label:Edit host");
-  await app.press("label:MacBook");
+  await app.press("role:tab[MacBook]");
   await app.waitFor("text:Codex · tiny · low");
   expect(app.texts()).toContain("Ada");
   await app.press("label:Remove option >> nth=0");
   await app.waitUntil(() => !app.texts().includes("Ada"));
   await app.press("label:Remove option");
   await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
+});
+
+test("removing the chosen task host never redirects dispatch or review to the local host", async () => {
+  const app = await openIt();
+  await app.press("role:tab[Dev Linux]");
+  expect(app.accessibility("role:tab[Dev Linux]")?.selected).toBe(true);
+  await app.press("label:Remove Dev Linux");
+  expect(app.shows("label:Add option to simple")).toBe(false);
+  expect(app.shows("label:Default reviewer")).toBe(false);
+  expect(app.shows("text:Host no longer available")).toBe(true);
+  expect(app.shows(enable)).toBe(true);
+  await app.press("role:tab[MacBook]");
+  expect(app.shows("label:Add option to simple")).toBe(true);
+  expect(app.shows("label:Default reviewer")).toBe(true);
+  expect(app.texts()).toContain("Sent: ");
+  app.dispose();
 });
 
 test("the reviewer preference is unified under the selected host and isolated across hosts", async () => {
@@ -189,8 +206,7 @@ test("the reviewer preference is unified under the selected host and isolated ac
   );
 
   // Switch to Dev Linux: its default reviewer is still Automatic and only Dev Linux's agents appear.
-  await app.press("label:Edit host");
-  await app.press("label:Dev Linux");
+  await app.press("role:tab[Dev Linux]");
   await app.waitFor("label:Default reviewer");
   await app.press("label:Default reviewer");
   await app.press("label:Choose an agent or runtime");
@@ -209,8 +225,7 @@ test("the reviewer preference is unified under the selected host and isolated ac
   );
 
   // Switch back to MacBook and reset MacBook's default reviewer to Automatic without affecting Dev Linux.
-  await app.press("label:Edit host");
-  await app.press("label:MacBook");
+  await app.press("role:tab[MacBook]");
   await app.waitFor("label:Default reviewer");
   await app.press("label:Default reviewer");
   await app.press("label:Automatic");
@@ -237,8 +252,7 @@ test("custom tier selection prompt saves globally, survives host switches, and r
     "Use simple for tests, ultra for concurrency.",
   );
   // Switching hosts preserves the unsaved prompt draft.
-  await app.press("label:Edit host");
-  await app.press("label:Dev Linux");
+  await app.press("role:tab[Dev Linux]");
   await app.waitFor("label:Tier selection prompt");
   expect(app.value("label:Tier selection prompt")).toBe(
     "Use simple for tests, ultra for concurrency.",

@@ -28,12 +28,7 @@ import { tokens } from "../setting-row";
 import { reachable } from "./listing";
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { RuntimeWords } from "./runtime-hints";
-import {
-  isInstalledRuntime,
-  reasonText,
-  reasonTone,
-  runtimeReason,
-} from "./status";
+import { reasonText, reasonTone, runtimeReason } from "./status";
 
 /** A runtime's status column: room for "Needs sign-in" and its dot. */
 const runtimeLaneWidth = 152;
@@ -227,19 +222,42 @@ function RuntimeRow(props: {
   );
 }
 
+/** Sits in the page header for a selected host and in each group for All hosts. */
+export function RuntimeRefresh(props: {
+  listing: RuntimeListing;
+  machine: MachineView;
+  phone: boolean;
+}) {
+  const host = useHost();
+  return (
+    <If when={host.can("agents.runtimes") && reachable(props.machine)}>
+      <Button
+        label={uiText("runtimesCheckAgain")}
+        tone="ghost"
+        size={props.phone ? control.md : control.sm}
+        labelTone="mutedInk"
+        icon="refresh"
+        spinIcon
+        iconSize={icon.sm}
+        busy={props.listing.probing(props.machine)}
+        style={{ paddingHorizontal: space[4] }}
+        onPress={() => void props.listing.refresh(props.machine)}
+      />
+    </If>
+  );
+}
+
 /** One machine's runtimes, or why they cannot be shown. */
 function MachineRuntimes(props: {
   listing: RuntimeListing;
   machine: MachineView;
   usage: ReadonlyMap<string, string>;
+  grouped: boolean;
   phone: boolean;
 }) {
   const c = colors();
   const host = useHost();
-  const runtimes = () => {
-    const list = props.listing.runtimes(props.machine);
-    return list ? list.filter(isInstalledRuntime) : list;
-  };
+  const runtimes = () => props.listing.installed(props.machine);
   const online = () => reachable(props.machine);
   const count = () => {
     const list = runtimes();
@@ -271,53 +289,46 @@ function MachineRuntimes(props: {
   );
   return (
     <>
-      <View
-        style={{
-          ...row,
-          paddingHorizontal: space[16],
-          paddingTop: space[12],
-          paddingBottom: space[8],
-          gap: space[8],
-        }}
-      >
+      <If when={props.grouped}>
         <View
           style={{
             ...row,
-            alignItems: "baseline",
-            flex: 1,
-            minWidth: 0,
+            paddingHorizontal: space[16],
+            paddingTop: space[12],
+            paddingBottom: space[8],
             gap: space[8],
           }}
         >
-          <Label
-            variant="small"
-            weight={weight.medium}
-            tone={online() ? "mutedInk" : "muted"}
-            lines={1}
+          <View
+            style={{
+              ...row,
+              alignItems: "baseline",
+              flex: 1,
+              minWidth: 0,
+              gap: space[8],
+            }}
           >
-            {props.machine.name}
-          </Label>
-          <If when={count() !== ""}>
-            <Label variant="caption" tone="muted" lines={1}>
-              {count()}
+            <Label
+              variant="small"
+              weight={weight.medium}
+              tone={online() ? "mutedInk" : "muted"}
+              lines={1}
+            >
+              {props.machine.name}
             </Label>
-          </If>
-        </View>
-        <If when={online()}>
-          <Button
-            label={uiText("runtimesCheckAgain")}
-            tone="ghost"
-            size={props.phone ? control.md : control.sm}
-            labelTone="mutedInk"
-            icon="refresh"
-            spinIcon
-            iconSize={icon.sm}
-            busy={props.listing.probing(props.machine)}
-            style={{ paddingHorizontal: space[4] }}
-            onPress={() => void props.listing.refresh(props.machine)}
+            <If when={count() !== ""}>
+              <Label variant="caption" tone="muted" lines={1}>
+                {count()}
+              </Label>
+            </If>
+          </View>
+          <RuntimeRefresh
+            listing={props.listing}
+            machine={props.machine}
+            phone={props.phone}
           />
-        </If>
-      </View>
+        </View>
+      </If>
       <SettingGroup>
         <If when={props.listing.error(props.machine)}>
           {(error) => notice(problemText(error()))}
@@ -454,6 +465,7 @@ export function RuntimeList(props: {
       <Each of={machines()} key={(machine) => machine.id}>
         {(machine) => (
           <MachineRuntimes
+            grouped={!props.machineId}
             listing={props.listing}
             machine={machine()}
             usage={usage()}

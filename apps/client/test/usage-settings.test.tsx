@@ -152,8 +152,7 @@ for (const width of [1440, 834, 390]) {
     expect(app.shows("label:View hosts")).toBe(true);
     await app.press("label:Ada");
     await app.waitFor("text:Agent: Ada");
-    await app.press("label:View hosts");
-    await app.press("label:devbox");
+    await app.press("role:tab[devbox]");
     await app.waitFor("text:$0.1200+");
     expect(app.texts()).not.toContain("Agent: Ada");
     expect(app.texts()).not.toContain("Ada");
@@ -163,16 +162,14 @@ for (const width of [1440, 834, 390]) {
     await app.press("label:Agents");
     await app.waitFor("label:Bo");
     expect(app.shows("label:Ada")).toBe(false);
-    await app.press("label:View hosts");
-    await app.press("label:studio");
+    await app.press("role:tab[studio]");
     await app.waitFor("label:Ada");
     expect(app.shows("label:Bo")).toBe(false);
     if (width === 390) await app.press("label:Back");
     await app.press("label:Usage");
     await app.waitFor("text:$0.3500");
     expect(app.texts()).not.toContain("local-ft-model");
-    await app.press("label:View hosts");
-    await app.press("label:All hosts");
+    await app.press("role:tab[All hosts]");
     await app.waitFor("text:220.0k");
     app.dispose();
   });
@@ -190,8 +187,7 @@ test("a legacy usage total is never attributed to a single host", async () => {
   expect(app.texts()).toContain(
     "Hourly trend breakdown requires a newer host version",
   );
-  await app.press("label:View hosts");
-  await app.press("label:devbox");
+  await app.press("role:tab[devbox]");
   await app.waitFor("text:Select All hosts to view usage on this version");
   expect(app.texts()).not.toContain("110.0k");
 });
@@ -203,8 +199,7 @@ test("Leader settings stay global when usage is filtered by host", async () => {
     locale: "en-US",
     urlScheme: "yuki://fixture/machines-runtime-mode",
   });
-  await app.press("label:View hosts");
-  await app.press("label:devbox");
+  await app.press("role:tab[devbox]");
   await app.press("label:Back");
   await app.press("label:Leader");
   await app.waitFor("text:Default Leader");
@@ -229,8 +224,7 @@ test("filtered usage writes global prices and only changes the chosen Magpie mac
     urlScheme: "yuki://fixture/machines-writes",
   });
   await app.waitFor("text:Prices apply to all hosts");
-  await app.press("label:View hosts");
-  await app.press("label:devbox");
+  await app.press("role:tab[devbox]");
   expect(app.count("label:Use Magpie")).toBe(1);
   await app.press("label:Use Magpie");
   expect(request(app, "subscription.setMagpie")).toEqual({
@@ -262,18 +256,17 @@ test("the new agent uses Runs on without changing the roster filter", async () =
     urlScheme: "yuki://fixture/machines-writes",
   });
   await app.press("label:Agents");
-  await app.press("label:View hosts");
-  await app.press("label:devbox");
+  await app.press("role:tab[devbox]");
   await app.press("label:New");
   await app.waitFor("label:Runs on >> text:devbox");
   await app.press("label:Runs on");
-  await app.press("label:studio");
+  await app.press("role:menuitemradio[studio]");
   await app.type("label:Name", "New agent");
   await app.press("label:Next");
   await app.press("label:Create");
   await app.waitUntil(() => !app.shows("label:Runs on"));
   expect(request(app, "agents.create").machineId).toBe("local");
-  expect(app.shows("label:View hosts >> text:devbox")).toBe(true);
+  expect(app.accessibility("role:tab[devbox]")?.selected).toBe(true);
   expect(app.shows("label:Bo")).toBe(true);
   app.dispose();
 });

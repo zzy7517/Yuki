@@ -3,7 +3,7 @@
  *
  * Driven by the pure zero-UI view model (`src/usage/model.ts`) over host UTC hourly buckets
  * (`usage.hourly`), with graceful fallback for older hosts:
- * - Compact header with time-window caption, host picker, range capsules (`24h` / `7d` / `14d` /
+ * - Compact header with time-window caption, host tabs, range capsules (`24h` / `7d` / `14d` /
  *   `30d`), and "Include cache reads" switch.
  * - Two-column watermarked Hero KPI cards (Tokens & Estimated Cost) with rolling digit updates.
  * - Adaptive Activity Card with independent `Tokens / Cost` toggle:
@@ -70,7 +70,7 @@ function isHeatmapRange(range: UsageRangeKey): boolean {
 }
 
 export function UsageSettings(
-  props: { phone?: boolean; machineId?: string; picker?: JSX.Element } = {},
+  props: { phone?: boolean; machineId?: string; hostTabs?: JSX.Element } = {},
 ) {
   const host = useHost();
   const c = colors();
@@ -356,7 +356,7 @@ export function UsageSettings(
             gap: space[16],
           }}
         >
-          {/* Compact header: title + window caption + host picker + range capsules & cache toggle */}
+          {/* Compact header: title + window caption + host tabs + range capsules & cache toggle */}
           <View
             style={{
               flexDirection: compact() || phone() ? "column" : "row",
@@ -372,12 +372,9 @@ export function UsageSettings(
                 gap: space[4],
               }}
             >
-              <View style={{ ...row, gap: space[12], flexWrap: "wrap" }}>
-                <Label variant="title" weight={weight.strong}>
-                  {uiText("usageOverview")}
-                </Label>
-                {props.picker}
-              </View>
+              <Label variant="title" weight={weight.strong}>
+                {uiText("usageOverview")}
+              </Label>
               <Label variant="caption" tone="muted">
                 {windowCaption()}
               </Label>
@@ -416,6 +413,7 @@ export function UsageSettings(
             </View>
           </View>
 
+          {props.hostTabs}
           <FilterBar
             items={activeFilters()}
             clear={clearAllFilters}

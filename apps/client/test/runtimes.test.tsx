@@ -116,9 +116,14 @@ for (const [width, height] of sizes) {
       locale: "en-US",
     });
     const texts = app.texts();
-    const after = (heading: string) => texts.slice(texts.indexOf(heading));
-    expect(texts.indexOf("studio")).toBeLessThan(texts.indexOf("gpu-box"));
-    expect(texts.indexOf("gpu-box")).toBeLessThan(texts.indexOf("attic"));
+    // Read the group headings below the host tabs.
+    const after = (heading: string) => texts.slice(texts.lastIndexOf(heading));
+    expect(texts.lastIndexOf("studio")).toBeLessThan(
+      texts.lastIndexOf("gpu-box"),
+    );
+    expect(texts.lastIndexOf("gpu-box")).toBeLessThan(
+      texts.lastIndexOf("attic"),
+    );
     expect(after("studio")).toContain("primary · 5 runtimes");
     expect(after("gpu-box")).toContain("2 runtimes");
     for (const runtime of [
@@ -177,6 +182,23 @@ test("an open runtime shows its sign-in, plan usage, models and token usage", as
     "text:Not signed in. Run codex login in a terminal on studio to sign in.",
   );
   expect(app.texts()).toContain("Sign in again to read usage · not_logged_in");
+});
+
+test("hosts without agents.runtimes never offer a probe in groups or the page header", async () => {
+  const app = await open("./fixtures/beta-settings.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 840,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/multi",
+  });
+  await app.press("label:Runtimes");
+  await app.waitFor("role:tab[MacBook]");
+  expect(app.shows("label:Check again")).toBe(false);
+  await app.press("role:tab[MacBook]");
+  expect(app.texts().join("\n")).toContain("This host can't list runtimes yet");
+  expect(app.shows("label:Check again")).toBe(false);
+  app.dispose();
 });
 
 test("Check again asks that machine with fresh: true", async () => {
@@ -405,8 +427,20 @@ test("host selection limits runtimes and account requests to the selected machin
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:View hosts");
-  await app.press("label:gpu-box");
+  expect(app.accessibility("label:View hosts")?.role).toBe("tablist");
+  expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(true);
+  const local = app.layout("role:tab[studio]")!;
+  const remote = app.layout("role:tab[gpu-box]")!;
+  expect(remote.y).toBe(local.y);
+  expect(remote.x).toBeGreaterThan(local.x);
+  expect(remote.y + remote.height).toBeLessThanOrEqual(
+    app.layout("label:Claude Code, Available >> nth=0")!.y,
+  );
+  await app.press("role:tab[gpu-box]");
+  expect(app.accessibility("role:tab[gpu-box]")?.selected).toBe(true);
+  expect(app.accessibility("role:tab[All hosts]")?.selected).toBe(false);
+  expect(app.count("text:gpu-box")).toBe(1);
+  expect(app.layout("label:Check again")!.y).toBeLessThan(remote.y);
   expect(app.count("label:Claude Code, Available")).toBe(1);
   expect(app.count("label:Pi, Not installed")).toBe(0);
   await app.press("label:Claude Code, Available");
@@ -414,10 +448,32 @@ test("host selection limits runtimes and account requests to the selected machin
     'agents.runtimeAccount {"runtime":"claude","machineId":"m-gpu"}',
   );
   expect(app.texts().join("\n")).not.toContain("every machine together");
-  await app.press("label:View hosts");
-  await app.press("label:attic");
+  await app.press("role:tab[attic]");
   expect(app.texts()).toContain(
     "The runtimes on attic are listed here once it's back online.",
   );
   expect(app.count("label:Claude Code, Available")).toBe(0);
+});
+
+test("returning to a narrow page reveals the selected host beyond the first screen", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 320,
+    height: 720,
+    platform: "ios",
+    locale: "en-US",
+  });
+  const last = "role:tab[gpu-box]";
+  expect(app.layout(last)?.clipped).toBe(true);
+  await app.drag("role:tab[studio]", { x: -100 });
+  await app.press(last);
+  await app.press("label:Back");
+  await app.press("label:Runtimes");
+  expect(app.accessibility(last)?.selected).toBe(true);
+  expect(app.layout(last)?.clipped).toBe(false);
+  expect(app.layout("role:tab[All hosts]")?.clipped).toBe(true);
+  await app.setViewport(520, 720);
+  expect(app.layout("role:tab[All hosts]")?.clipped).toBe(false);
+  await app.setViewport(320, 720);
+  expect(app.layout(last)?.clipped).toBe(false);
+  app.dispose();
 });

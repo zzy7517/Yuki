@@ -40,7 +40,7 @@ import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
 import { PromptShortcutsSettings } from "./prompts";
 import { HostSwitchLocks } from "./host-switch";
-import { HostChoices, SettingsHostPicker } from "./host-picker";
+import { HostChoices, SettingsHostTabs } from "./host-picker";
 import {
   settingsGroup,
   SettingsNavigation,
@@ -49,7 +49,7 @@ import {
 import { NotificationSettings } from "./notifications";
 import { PluginsSettings } from "./plugins";
 import { RemoteAccessSettings } from "./remote-access";
-import { RuntimeList } from "./runtimes/runtime-list";
+import { RuntimeList, RuntimeRefresh } from "./runtimes/runtime-list";
 import { ChannelsSettings } from "./channels/channels";
 import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
@@ -136,16 +136,21 @@ function SettingsSession(props: SettingsProps) {
     const name = section();
     return name && (chooseTarget(name) || missingView(name)) ? name : undefined;
   });
-  const picker = (name: SettingsSection) => (
+  const hostTabs = (name: SettingsSection) => (
     <If
       when={
         scope.choices().length > 1 &&
         (scope.filters(name) || (scope.edits(name) && scope.target()))
       }
     >
-      <SettingsHostPicker
+      <SettingsHostTabs
         scope={scope}
         edit={scope.edits(name)}
+        style={
+          name === "Usage"
+            ? { marginHorizontal: 0, marginBottom: 0 }
+            : undefined
+        }
         phone={phone()}
       />
     </If>
@@ -155,6 +160,10 @@ function SettingsSession(props: SettingsProps) {
     name === "Custom agents" ||
     (name === "Agents" && !host.can("agents.resolveRuntime"));
   const sectionCount = (name: SettingsSection) => {
+    if (name === "Runtimes") {
+      const machine = scope.viewed();
+      return machine ? runtimes.installed(machine)?.length : undefined;
+    }
     return (roster(name) ? people().length : undefined) || undefined;
   };
   const sectionHint = (name: SettingsSection) => {
@@ -183,6 +192,15 @@ function SettingsSession(props: SettingsProps) {
           onPress={() => agent.set("new")}
         />
       </If>
+      <If when={name === "Runtimes" ? scope.viewed() : undefined}>
+        {(machine) => (
+          <RuntimeRefresh
+            listing={runtimes}
+            machine={machine()}
+            phone={phone()}
+          />
+        )}
+      </If>
       {/* Where the checkout stands is the host's to say: asked for, never pushed. */}
       <If when={name === "Update"}>
         <Button
@@ -202,18 +220,16 @@ function SettingsSession(props: SettingsProps) {
     </>
   );
   const pageHeader = (name: SettingsSection) => (
-    <SettingsPageHeader
-      title={sectionTitle(name)}
-      count={sectionCount(name)}
-      description={sectionHint(name)}
-      phone={tall()}
-      actions={
-        <>
-          <If when={!phone()}>{picker(name)}</If>
-          {actions(name)}
-        </>
-      }
-    />
+    <>
+      <SettingsPageHeader
+        title={sectionTitle(name)}
+        count={sectionCount(name)}
+        description={sectionHint(name)}
+        phone={tall()}
+        actions={actions(name)}
+      />
+      {hostTabs(name)}
+    </>
   );
   const content = () => (
     <WindowChrome.Provider value={() => noWindowChrome}>
@@ -291,9 +307,7 @@ function SettingsSession(props: SettingsProps) {
                   layout={props.layout}
                   onBack={() => section.set(undefined)}
                   backIconSize={icon.md}
-                >
-                  {picker(current())}
-                </Header>
+                />
               </If>
               <If
                 when={
@@ -464,7 +478,7 @@ function SettingsSession(props: SettingsProps) {
               </If>
               <If when={current() === "Usage"}>
                 <UsageSettings
-                  picker={<If when={!phone()}>{picker("Usage")}</If>}
+                  hostTabs={hostTabs("Usage")}
                   machineId={scope.viewId()}
                   phone={phone()}
                 />

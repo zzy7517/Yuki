@@ -9,7 +9,7 @@ import { effect, signal } from "nsh";
 import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
-import { askRuntimes, RUNTIMES_TIMEOUT_MS } from "./status";
+import { askRuntimes, isInstalledRuntime, RUNTIMES_TIMEOUT_MS } from "./status";
 
 /** Include SSH runtimes alongside local ones. Keep the primary first. */
 function runtimeMachines(machines: readonly MachineView[]) {
@@ -175,18 +175,28 @@ export function createRuntimeListing() {
         ? all.find((item) => item.kind === "primary")
         : all.find((item) => item.id === id);
     if (!machine || !reachable(machine)) return undefined;
-    if (!(machine.id in lists()) && !asked.has(machine.id)) {
+    if (
+      host.can("agents.runtimes") &&
+      !(machine.id in lists()) &&
+      !asked.has(machine.id)
+    ) {
       asked.add(machine.id);
       void ask(machine, false);
     }
     return machine;
   }
 
+  const runtimes = (machine: MachineView) =>
+    machine.id in lists() ? lists()[machine.id] : undefined;
+
   return {
     machines,
     machineOf,
-    runtimes: (machine: MachineView) =>
-      machine.id in lists() ? lists()[machine.id] : undefined,
+    runtimes,
+    installed: (machine: MachineView) => {
+      const list = runtimes(machine);
+      return list ? list.filter(isInstalledRuntime) : list;
+    },
     probing: (machine: MachineView) => probing()[machine.id] ?? false,
     error: (machine: MachineView) => errors()[machine.id],
     refresh,

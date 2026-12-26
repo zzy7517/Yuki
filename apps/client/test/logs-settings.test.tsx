@@ -54,12 +54,27 @@ async function openLogs(
   );
   if (app.shows(zh ? "label:选择 SSH 主机" : "label:Choose SSH host")) {
     expect(count(app, "sshHosts.details")).toBe(0);
-    await app.press(zh ? "label:选择 SSH 主机" : "label:Choose SSH host");
+    expect(app.accessibility("role:tab[lab]")?.selected).toBe(false);
     expect(app.shows("label:All hosts")).toBe(false);
-    await app.press("label:lab");
+    await app.press("role:tab[lab]");
   }
   return app;
 }
+
+test("tablet log tabs show connection status before selection and have full touch targets", async () => {
+  const app = await open(fixture, {
+    platform: "ios",
+    width: 834,
+    height: 1194,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/initial-logs",
+  });
+  await app.waitFor("role:tab[lab]");
+  expect(app.layout("role:tab[lab]")!.height).toBeGreaterThanOrEqual(44);
+  expect(app.shows("role:tab[box] >> text:Disconnected")).toBe(true);
+  expect(count(app, "sshHosts.details")).toBe(0);
+  app.dispose();
+});
 
 test("Logs section follows host capability gating", async () => {
   const supported = await openSettings();
@@ -127,9 +142,8 @@ test("Logs displays, switches, refreshes, copies, and expands host logs without 
   await app.waitFor("text:/refreshed lab log/");
 
   // Switching host loads that host's log offline without connecting.
-  await app.press("label:Choose SSH host");
   await app.waitFor("label:vault");
-  await app.press("label:vault");
+  await app.press("role:tab[vault]");
   await app.waitUntil(() => count(app, "sshHosts.details") === 3);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
   await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
@@ -140,9 +154,8 @@ test("Logs displays, switches, refreshes, copies, and expands host logs without 
 test("Logs discards stale responses when switching hosts mid-flight", async () => {
   const app = await openLogs({ urlScheme: "yuki://fixture/log-slow-first" });
   await app.waitFor("label:Choose SSH host");
-  await app.press("label:Choose SSH host");
   await app.waitFor("label:vault");
-  await app.press("label:vault");
+  await app.press("role:tab[vault]");
   await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
   // Wait past the 180ms slow response from lab and verify vault's log stays intact.
   await app.wait(260);
@@ -155,9 +168,8 @@ test("Logs discards stale responses when switching hosts mid-flight", async () =
 test("Logs shows empty states for an empty host log and when no SSH hosts exist", async () => {
   const app = await openLogs({ urlScheme: "yuki://fixture/log-blank-box" });
   await app.waitFor("label:Copy log");
-  await app.press("label:Choose SSH host");
   await app.waitFor("label:box");
-  await app.press("label:box");
+  await app.press("role:tab[box]");
   await app.waitFor("text:Nothing is logged for this host yet");
   expect(app.shows("label:Copy log")).toBe(false);
   app.dispose();
@@ -214,9 +226,8 @@ for (const width of [1440, 834, 390]) {
     expect(app.layout("label:Refresh log")?.clipped).toBe(false);
     expect(app.layout("label:Choose SSH host")?.clipped).toBe(false);
     expect(app.layout("label:Copy log")?.clipped).toBe(false);
-    await app.press("label:Choose SSH host");
     await app.waitFor("label:vault");
-    await app.press("label:vault");
+    await app.press("role:tab[vault]");
     await app.waitFor("text:/ssh-keygen -R vault\\.internal/");
     if (width < 600) {
       await app.press("label:Back");
@@ -238,9 +249,8 @@ test("Logs renders complete Chinese copy", async () => {
     "lab 日志",
   ])
     expect(shown).toContain(text);
-  await app.press("label:选择 SSH 主机");
   await app.waitFor("label:vault");
-  await app.press("label:vault");
+  await app.press("role:tab[vault]");
   await app.waitFor("text:vault 日志");
   app.dispose();
 });
@@ -258,16 +268,15 @@ test("same-name logs use the SSH connection ID, independent of the last machine 
     urlScheme: "yuki://fixture/combined-same-name",
   });
   await app.press("label:Usage");
-  await app.press("label:View hosts");
-  await app.press("label:studio");
+  await app.press("role:tab[studio]");
   await app.press("label:SSH logs");
   expect(count(app, "sshHosts.details")).toBe(0);
-  await app.press("label:Choose SSH host");
-  await app.press("label:lab >> nth=1");
+  expect(app.shows("text:/lab · .*vault/")).toBe(true);
+  await app.press("role:tab[lab] >> nth=1");
   await app.waitFor("text:/ssh-keygen -R vault/");
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
   await app.press("label:Usage");
-  await app.waitFor("label:View hosts >> text:studio");
+  expect(app.accessibility("role:tab[studio]")?.selected).toBe(true);
   await app.press("label:SSH logs");
   await app.waitUntil(() => count(app, "sshHosts.details") === 2);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
