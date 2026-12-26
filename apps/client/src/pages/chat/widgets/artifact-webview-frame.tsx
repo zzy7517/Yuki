@@ -6,6 +6,12 @@
  * - Applies an LRU eviction cap to inactive HTML WebViews so keeping many tabs open does not
  *   accumulate unbounded OS WebView processes.
  */
+import {
+  parseArtifactAnchor,
+  type ArtifactAnchor,
+  type ArtifactPageRequest,
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import type { WebViewRef } from "nsh";
 import { cleanup, colorScheme, effect, signal, View, WebView } from "nsh";
 import {
@@ -68,6 +74,9 @@ export function ArtifactWebViewFrame(props: {
   title: string;
   mode: ArtifactWebViewMode;
   code: () => string;
+  version?: () => number;
+  annotating?: () => boolean;
+  onAnchor?: (anchor: ArtifactAnchor | null) => void;
   streaming?: () => boolean;
   svgBackground?: () => SvgBackgroundMode;
   active?: () => boolean;
@@ -79,14 +88,17 @@ export function ArtifactWebViewFrame(props: {
   const fonts = Fonts();
   const screen = useScreen();
   const instanceId = `${props.mode}:${props.artifactId}:${crypto.randomUUID()}`;
-  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  const html =
+  const newToken = () =>
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+  let token = newToken();
+  const html = () =>
     props.mode === "svg"
       ? artifactSvgDocument(token)
-      : artifactHtmlDocument(token);
-
+      : artifactHtmlDocument(token, host.can("artifacts.resource"));
+  let hotState: unknown;
+  let handoffTimer: ReturnType<typeof setTimeout> | undefined;
   const ready = signal(false);
   const problem = signal(false);
   const attempt = signal(0);
@@ -94,7 +106,12 @@ export function ArtifactWebViewFrame(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let startup: ReturnType<typeof setTimeout> | undefined;
   let sent:
-    | { code: string; final: boolean; bg?: SvgBackgroundMode }
+    | {
+        code: string;
+        final: boolean;
+        bg?: SvgBackgroundMode;
+        version?: number | undefined;
+      }
     | undefined;
   let themeSent: string | undefined;
   let configSent: boolean | undefined;
@@ -114,6 +131,7 @@ export function ArtifactWebViewFrame(props: {
   });
   cleanup(() => {
     disposed = true;
+    clearTimeout(handoffTimer);
     clearTimeout(startup);
     clearTimeout(timer);
     if (props.mode === "html") releaseHtmlLru(instanceId);
@@ -132,7 +150,23 @@ export function ArtifactWebViewFrame(props: {
     }, STARTUP_TIMEOUT_MS);
   }
 
+  function reload() {
+    if (handoffTimer !== undefined) return;
+    if (
+      ready() &&
+      sent?.final &&
+      props.mode === "html" &&
+      host.can("artifacts.runtime")
+    ) {
+      handoffTimer = setTimeout(resetInstance, 800);
+      post({ kind: "handoff" });
+    } else resetInstance();
+  }
+
   function resetInstance() {
+    clearTimeout(handoffTimer);
+    handoffTimer = undefined;
+    token = newToken();
     clearTimeout(timer);
     timer = undefined;
     frame = undefined;
@@ -149,7 +183,7 @@ export function ArtifactWebViewFrame(props: {
     const nextReload = props.reloadKey?.() ?? 0;
     if (nextReload !== lastReloadKey) {
       lastReloadKey = nextReload;
-      resetInstance();
+      reload();
     }
   });
 
@@ -167,6 +201,10 @@ export function ArtifactWebViewFrame(props: {
       armTimeout();
     } else if (!now && wasMounted) {
       wasMounted = false;
+      clearTimeout(handoffTimer);
+      handoffTimer = undefined;
+      token = newToken();
+      attempt.update((n) => n + 1);
       clearTimeout(startup);
       clearTimeout(timer);
       timer = undefined;
@@ -196,14 +234,26 @@ export function ArtifactWebViewFrame(props: {
       return;
     }
     const final = !(props.streaming?.() ?? false);
-    if (!reset && sent?.code === code && sent.final === final) return;
+    const version = props.version?.();
+    if (
+      !reset &&
+      sent?.code === code &&
+      sent.final === final &&
+      sent.version === version
+    )
+      return;
     // Remount the WebView on finalized version switches so scripts run in a clean JS realm
     // without const/let redeclaration errors or leaked timers from the previous version.
-    if (!reset && sent !== undefined && sent.final && sent.code !== code) {
-      resetInstance();
+    if (
+      !reset &&
+      sent !== undefined &&
+      sent.final &&
+      (sent.code !== code || sent.version !== version)
+    ) {
+      reload();
       return;
     }
-    sent = { code, final };
+    sent = { code, final, version };
     post({ kind: "content", html: code, final, reset });
   }
 
@@ -213,7 +263,11 @@ export function ArtifactWebViewFrame(props: {
       const canKv = kvEnabled();
       if (configSent !== canKv) {
         configSent = canKv;
-        post({ kind: "config", kvEnabled: canKv });
+        post({
+          kind: "config",
+          kvEnabled: canKv,
+          resources: host.can("artifacts.resource"),
+        });
       }
       const theme = c();
       const sans = fontFamily(fonts().interface);
@@ -261,6 +315,14 @@ export function ArtifactWebViewFrame(props: {
     }
   });
 
+  effect(() => {
+    if (ready() && props.mode === "html")
+      post({
+        kind: "annotate",
+        enabled: host.can("artifacts.comments") && !!props.annotating?.(),
+      });
+  });
+
   async function handleKv(
     reqId: string,
     op: string,
@@ -274,6 +336,20 @@ export function ArtifactWebViewFrame(props: {
     };
     try {
       if (!kvEnabled()) throw new Error("KV storage is unavailable");
+      // Bind writes to the document actually displayed, never the newest props or a page-supplied field.
+      const versioned = host.can("artifacts.page");
+      const expectedVersion = versioned ? sent?.version : undefined;
+      if (
+        versioned &&
+        (!ready() ||
+          expectedVersion === undefined ||
+          handoffTimer !== undefined)
+      )
+        throw new Error("Page is not ready");
+      const writeTarget =
+        expectedVersion === undefined
+          ? { artifactId: props.artifactId }
+          : { artifactId: props.artifactId, expectedVersion };
       if (op === "get") {
         if (typeof key !== "string") throw new Error("Invalid key");
         const res = await host.call("artifacts", "kvGet", {
@@ -288,7 +364,7 @@ export function ArtifactWebViewFrame(props: {
       } else if (op === "set") {
         if (typeof key !== "string") throw new Error("Invalid key");
         await host.call("artifacts", "kvSet", {
-          artifactId: props.artifactId,
+          ...writeTarget,
           key,
           value,
         });
@@ -299,7 +375,7 @@ export function ArtifactWebViewFrame(props: {
           throw new Error("KV delete is unavailable");
         }
         await host.call("artifacts", "kvDelete", {
-          artifactId: props.artifactId,
+          ...writeTarget,
           key,
         });
         reply({ kind: "kv-result", reqId, value: true });
@@ -309,7 +385,7 @@ export function ArtifactWebViewFrame(props: {
         });
         reply({ kind: "kv-result", reqId, value: Object.keys(res.entries) });
       } else if (op === "clear") {
-        await clearArtifactKv(host, props.artifactId);
+        await clearArtifactKv(host, props.artifactId, expectedVersion);
         reply({ kind: "kv-result", reqId, value: true });
       } else {
         throw new Error(`Unsupported KV op: ${op}`);
@@ -319,28 +395,139 @@ export function ArtifactWebViewFrame(props: {
     }
   }
 
+  async function connected() {
+    const current = attempt();
+    const version = props.version?.();
+    const artifactId = props.artifactId;
+    if (props.mode === "html") {
+      const enabled =
+        version !== undefined &&
+        host.can("artifacts.runtime") &&
+        host.can("artifacts.page");
+      try {
+        const config = enabled
+          ? await host.call("artifacts", "runtime", { artifactId, version })
+          : undefined;
+        if (disposed || current !== attempt() || !mounted()) return;
+        if (version !== props.version?.()) {
+          resetInstance();
+          return;
+        }
+        configSent = kvEnabled();
+        post({
+          kind: "config",
+          kvEnabled: configSent,
+          resources: host.can("artifacts.resource"),
+          ...config,
+          hotState,
+        });
+        hotState = undefined;
+      } catch {
+        if (!disposed && current === attempt()) problem.set(true);
+        return;
+      }
+    }
+    clearTimeout(startup);
+    problem.set(false);
+    ready.set(true);
+  }
+
+  async function invoke(
+    kind: "page" | "resource",
+    reqId: string,
+    payload: Record<string, unknown>,
+  ) {
+    const version = sent?.version;
+    if (version === undefined || !ready() || handoffTimer !== undefined) return;
+    const current = attempt();
+    const reply = (answer: object) => {
+      if (!disposed && current === attempt() && sent?.version === version)
+        post({ kind: "rpc-result", reqId, ...answer });
+    };
+    const artifactId = props.artifactId;
+    try {
+      if (
+        kind === "resource" &&
+        host.can("artifacts.resource") &&
+        typeof payload.path === "string" &&
+        typeof payload.offset === "number"
+      ) {
+        reply({
+          value: await host.call("artifacts", "resource", {
+            artifactId,
+            version,
+            path: payload.path,
+            offset: payload.offset,
+            ...(payload.module === true ? { module: true } : {}),
+          }),
+        });
+      } else if (
+        kind === "page" &&
+        host.can("artifacts.page") &&
+        host.can("artifacts.runtime")
+      ) {
+        reply({
+          value: await host.call("artifacts", "page", {
+            artifactId,
+            version,
+            call: payload.call as ArtifactPageRequest,
+          }),
+        });
+      } else {
+        reply({ error: "Unavailable" });
+      }
+    } catch (error) {
+      const code = error instanceof WireError ? error.problem?.code : undefined;
+      reply({ error: code ?? "Artifact operation failed", code });
+    }
+  }
+
   function receive({ data }: { data: string }) {
-    if (disposed || data.length > 100_000) return;
+    if (disposed || data.length > 4 * 1024 * 1024) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
     } catch {
       return;
     }
-    const message = parsed as {
-      token?: unknown;
-      kind?: unknown;
-      text?: unknown;
-      reqId?: unknown;
-      op?: unknown;
-      key?: unknown;
-      value?: unknown;
-    } | null;
+    const message = parsed as
+      | (Record<string, unknown> & {
+          token?: unknown;
+          kind?: unknown;
+          text?: unknown;
+          reqId?: unknown;
+          op?: unknown;
+          key?: unknown;
+          value?: unknown;
+        })
+      | null;
     if (message?.token !== token) return;
     if (message.kind === "ready") {
-      clearTimeout(startup);
-      problem.set(false);
-      ready.set(true);
+      void connected();
+    } else if (message.kind === "handoff" && handoffTimer !== undefined) {
+      if (
+        data.length <= 256 * 1024 &&
+        message.value &&
+        typeof message.value === "object"
+      ) {
+        hotState = {
+          ...message.value,
+          from: { ver: String(sent?.version), seq: sent?.version },
+        };
+      }
+      resetInstance();
+    } else if (
+      message.kind === "anchor" &&
+      props.annotating?.() &&
+      host.can("artifacts.comments") &&
+      sent?.version === props.version?.()
+    ) {
+      props.onAnchor?.(parseArtifactAnchor(message.anchor) ?? null);
+    } else if (
+      (message.kind === "resource" || message.kind === "page") &&
+      typeof message.reqId === "string"
+    ) {
+      void invoke(message.kind, message.reqId, message);
     } else if (
       message.kind === "draft" &&
       typeof message.text === "string" &&
@@ -395,7 +582,7 @@ export function ArtifactWebViewFrame(props: {
           {() => (
             <WebView
               accessibilityLabel={props.title}
-              html={html}
+              html={html()}
               incognito
               style={{ flex: 1, minHeight: 0, alignSelf: "stretch" }}
               ref={(node) => {

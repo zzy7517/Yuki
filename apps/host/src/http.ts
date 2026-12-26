@@ -22,6 +22,8 @@ import type {
 import { isPictureType } from "@yuki/client-contracts";
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
+import type { Artifacts } from "./artifacts";
+import { artifactLibrary } from "./artifacts/libs";
 import { Refusal } from "./wire";
 
 const TYPES: Readonly<Record<string, string>> = {
@@ -114,7 +116,8 @@ interface SiteAttachments {
 }
 
 /** Persistent versioned artifacts served under `/artifacts/<id>/v<N>/<name>`. */
-export interface SiteArtifacts {
+export interface SiteArtifacts
+  extends Partial<Pick<Artifacts, "blob" | "assetOwner">> {
   readFile(
     artifactId: string,
     version?: number,
@@ -288,6 +291,64 @@ export function createSite(options: {
         },
       );
     }
+    const library = /^\/artifacts\/_libs\/([\w.-]+)$/.exec(url.pathname)?.[1];
+    if (library !== undefined) {
+      const file = await artifactLibrary(library);
+      if (!file) return new Response("not found", { status: 404 });
+      return new Response(
+        request.method === "HEAD" ? null : new Uint8Array(file.bytes),
+        {
+          headers: {
+            "content-type": file.contentType,
+            "content-length": String(file.bytes.length),
+            "x-content-type-options": "nosniff",
+            "cache-control": "private, max-age=3600",
+            "cross-origin-resource-policy": "same-origin",
+            "content-security-policy": "default-src 'none'; sandbox",
+          },
+        },
+      );
+    }
+    const blob = /^\/artifacts\/_blob\/([a-f0-9]{32})$/.exec(url.pathname)?.[1];
+    if (blob && options.artifacts?.blob && options.artifacts.assetOwner) {
+      const owner = options.artifacts.assetOwner(blob);
+      if (!owner) return new Response("not found", { status: 404 });
+      try {
+        const asset = await options.artifacts.blob(
+          owner,
+          blob,
+          request.method === "HEAD",
+        );
+        const inline =
+          INLINE_ARTIFACT_IMAGE_TYPES.has(asset.contentType) ||
+          /^(?:audio|video)\//.test(asset.contentType);
+        return new Response(
+          request.method === "HEAD" ? null : new Uint8Array(asset.bytes),
+          {
+            headers: {
+              "content-type": inline
+                ? asset.contentType
+                : "application/octet-stream",
+              ...(!inline
+                ? { "content-disposition": disposition(asset.name) }
+                : {}),
+              "content-length": String(asset.size),
+              "content-security-policy": "default-src 'none'; sandbox",
+              "x-content-type-options": "nosniff",
+              "cross-origin-resource-policy": "same-origin",
+              "referrer-policy": "no-referrer",
+              "cache-control": "private, no-store",
+            },
+          },
+        );
+      } catch (error) {
+        return error instanceof Refusal && error.problem.code === "not_found"
+          ? new Response("not found", { status: 404 })
+          : new Response("could not be read", { status: 500 });
+      }
+    }
+    if (/^\/artifacts\/_(?:blob|libs)\//.test(url.pathname))
+      return new Response("not found", { status: 404 });
     const artifactAsked = ARTIFACT_PATH.exec(url.pathname);
     if (artifactAsked !== null && options.artifacts !== undefined) {
       let id: string;

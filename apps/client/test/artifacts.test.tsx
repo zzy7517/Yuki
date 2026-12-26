@@ -818,3 +818,53 @@ test("Workspace subscribes to live artifacts target on Wire hello when supported
   );
   legacy.dispose();
 });
+
+test("exposes template and LAN controls only on capable hosts, never shares until explicitly started", async () => {
+  for (const variant of ["basic", "interactive-remote", "interactive"]) {
+    const interactive = variant !== "basic";
+    const app = await open(fixture, {
+      platform: "web",
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      urlScheme: "yuki://fixture/" + variant,
+    });
+    try {
+      await app.waitFor("id:desktop-sidebar >> label:Artifacts");
+      await app.press("id:desktop-sidebar >> label:Artifacts");
+      await app.waitFor("id:artifact-library-row-art-dash");
+      expect(app.shows("label:New from template")).toBe(interactive);
+      await app.press(
+        "id:artifact-library-row-art-dash >> label:Artifact actions",
+      );
+      await app.waitFor("text:Delete artifact");
+      expect(app.shows("text:Open in browser")).toBe(variant === "interactive");
+      expect(app.shows("text:Share on local network")).toBe(interactive);
+      if (variant !== "interactive") continue;
+      await app.press("text:Share on local network");
+      await app.waitFor("label:Start sharing");
+      expect(calls(app).some((line) => line.includes('"action":"start"'))).toBe(
+        false,
+      );
+      await app.press("label:Start sharing");
+      await app.waitFor("label:Copy link");
+      await app.press("label:Stop sharing");
+      await app.waitUntil(() =>
+        calls(app).some((line) => line.includes('"action":"stop"')),
+      );
+      await app.press("label:New from template");
+      await app.waitFor("text:Whiteboard");
+      await app.press("text:Whiteboard");
+      await app.waitFor("id:center-artifact-view-art-starter");
+      expect(
+        calls(app).some(
+          (line) =>
+            line.startsWith("artifacts.createFromTemplate ") &&
+            line.includes('"type":"whiteboard"'),
+        ),
+      ).toBe(true);
+    } finally {
+      app.dispose();
+    }
+  }
+});

@@ -367,6 +367,8 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       await waitRun(world, reviewTask.id, "completed", 0);
       await waitRun(world, reviewTask.id, "completed", 1);
       expect(toolSnapshots.reviewer).toEqual([
+        "artifact_data",
+        "check_artifact",
         "comment_task",
         "get_task",
         "list_artifacts",

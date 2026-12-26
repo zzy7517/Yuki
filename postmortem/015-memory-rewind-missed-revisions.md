@@ -1,4 +1,4 @@
-# 010 编辑重跑后历史日志漏掉新问答
+# 015 编辑重跑后历史日志漏掉新问答
 
 2026-12-26 · 主机持久化审查
 
@@ -29,7 +29,7 @@
 
 ## 修复
 
-[迁移 0074](../apps/host/src/migrations/0074-message-history-revisions.sql) 记录删除过的最大行号。
+[迁移 0075](../apps/host/src/migrations/0075-message-history-revisions.sql) 记录删除过的最大行号。
 复用行号时更新新消息所在会话的历史修订号，覆盖另一个会话拿到旧行号的情况。
 同一批回收行号共用修订号，游标跟随缩短后的末尾，后续追加无需反复扫描整段历史。
 已完成消息的正文变化也会更新会话历史修订号。
@@ -42,6 +42,10 @@
 [范围读取](../apps/host/src/plugins/memory-log/index.ts) 在一次同步后读取缓存与目录。
 每次重新检查可见范围，未变化的元数据跳过写入。
 [回归测试](../apps/host/test/memory-log-plugin.test.ts) 覆盖暂停重跑、待完成回复、同步回滚、旧库迁移与读取次数。
+
+沿用[预览版迁移的兼容规则](009-artifact-preview-migration-repeated.md)。
+迁移从 0074 顺延到 0075 时保留 SQL 原文，按完整旧名核对校验和。
+[数据库测试](../apps/host/test/db.test.ts)验证预览库只补产物迁移，主线库只补历史迁移，重启后均无重复操作。
 
 ## 记住什么
 
