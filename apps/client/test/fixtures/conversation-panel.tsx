@@ -202,19 +202,18 @@ function Fixture() {
       ? [proposalRow]
       : []),
   ];
-  const asked: InteractionView[] =
-    scenario === "quiet" || scenario === "proposalonly"
-      ? []
-      : scenario === "crowded"
-        ? Array.from({ length: 5 }, (_, i) =>
-            question(false, null, `q${i + 1}`),
-          )
-        : [
-            question(
-              scenario === "multi",
-              scenario === "onreply" ? "m40" : null,
-            ),
-          ];
+  const asked: InteractionView[] = [];
+  if (scenario === "parked") {
+    asked.push({ ...question(false, null), taskId: "t12" });
+  } else if (scenario === "crowded") {
+    for (let i = 1; i <= 5; i++) {
+      asked.push(question(false, null, `q${i}`));
+    }
+  } else if (scenario !== "quiet" && scenario !== "proposalonly") {
+    asked.push(
+      question(scenario === "multi", scenario === "onreply" ? "m40" : null),
+    );
+  }
   /** Captain's proposal, where one waits: it asks for approval in this group. */
   const operations: CaptainOperationView[] =
     scenario === "proposal" || scenario === "proposalonly" ? [proposal] : [];
@@ -236,13 +235,14 @@ function Fixture() {
     | "createdAt"
     | "updatedAt"
   >;
+  const activeStatus = quiet ? "todo" : "in_review";
   /** The task Lin made, with its page: one run, ended, and the move to review. */
   const t12: Row = {
     id: "t12",
     number: 12,
     title: "Implement the login API",
     conversationId: "group",
-    status: quiet ? "todo" : "in_review",
+    status: scenario === "parked" ? "later" : activeStatus,
     runStatus: "completed",
     comments: 0,
     createdAt: base + minute,
@@ -279,6 +279,7 @@ function Fixture() {
       ...s,
       status: "open",
       ops: [
+        "inbox.answer",
         ...(global ? ["conversations.ensureGlobalLeader"] : []),
         ...(withInboxReview ? ["inbox.review"] : []),
         ...(withFiles
@@ -418,16 +419,17 @@ function Fixture() {
   let proposalsLeft = operations;
   seed(inboxLeft, proposalsLeft);
   host.address.set({ origin: "http://example.invalid" });
-  host.call = async <T,>(
+  async function call(
     target: string,
     op: string,
     input?: unknown,
-  ): Promise<T> => {
+  ): Promise<unknown> {
     if (target === "inbox" && op === "answer") {
       const { id, response } = input as { id: string; response: unknown };
       answered.set(`${id} ${JSON.stringify(response)}`);
       inboxLeft = inboxLeft.filter((one) => one.id !== id);
       seed(inboxLeft, proposalsLeft);
+      return { answered: true };
     }
     if (target === "captain" && op === "decideOperation") {
       const { operationId, decision } = input as {
@@ -438,8 +440,9 @@ function Fixture() {
       proposalsLeft = proposalsLeft.filter((one) => one.id !== operationId);
       seed(inboxLeft, proposalsLeft);
     }
-    return undefined as T;
-  };
+    return undefined;
+  }
+  Object.assign(host, { call });
   const noop = () => {};
   function Chat() {
     return (

@@ -328,6 +328,19 @@ function Fixture() {
               }
             />
             <Button
+              label="228 early question"
+              onPress={() => {
+                inbox.set([
+                  {
+                    ...pendingQuestion219,
+                    taskId: "t228",
+                    sessionId: "sess-228",
+                  },
+                ]);
+                sync();
+              }}
+            />
+            <Button
               label="219 ask question"
               onPress={() => {
                 inbox.set([pendingQuestion219]);

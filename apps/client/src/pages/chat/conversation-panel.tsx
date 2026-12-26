@@ -35,6 +35,7 @@ import { SectionHeading } from "./section-heading";
 import { Tabs } from "../../ui";
 import { NeedsYou, useNeedsYou } from "./needs-you";
 import { LeaderTasks } from "./leader-tasks";
+import { sourceQuestions } from "./question-row";
 import { partitionLeaderTasks } from "./leader-tasks-model";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import {
@@ -61,7 +62,7 @@ export function panelWaitingCount(
   const asks =
     options.captain || !options.pendingEnabled
       ? 0
-      : host.pending().filter((entry) => entry.conversationId === id).length;
+      : sourceQuestions(host, id).length;
   return asks + waitingProposals(host, id).length;
 }
 
@@ -88,21 +89,7 @@ export function panelAttention(
   id: string,
   _leaderProjectId?: string,
 ) {
-  const laterTasks = new Set(
-    host
-      .tasks()
-      .filter((task) => task.status === "later")
-      .map((task) => task.id),
-  );
-  return (
-    host
-      .pending()
-      .filter(
-        (entry) =>
-          entry.conversationId === id &&
-          !(entry.taskId && laterTasks.has(entry.taskId)),
-      ).length + waitingProposals(host, id).length
-  );
+  return sourceQuestions(host, id).length + waitingProposals(host, id).length;
 }
 
 /**
@@ -249,10 +236,9 @@ export function ConversationPanel(props: {
   const docked = () => props.drawer;
   /** The questions waiting in this conversation, oldest first: the first one takes the keys. */
   const questions = () =>
-    host
-      .pending()
-      .filter((entry) => entry.conversationId === props.id)
-      .sort((a, b) => a.createdAt - b.createdAt);
+    sourceQuestions(host, props.id).toSorted(
+      (a, b) => a.createdAt - b.createdAt,
+    );
   const proposals = () => waitingProposals(host, props.id);
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */

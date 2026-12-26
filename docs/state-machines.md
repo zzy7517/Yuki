@@ -263,6 +263,8 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 | archived     | `unarchive`                                                  | —                      | open（读标记保留）                                                                                                            | `inbox.ts` `unarchive`                                                    |
 | pending 问题 | `answer` / `cancel`                                          | 仍 pending             | answered / canceled（并同步收件箱）                                                                                           | `questions.ts` `answer` / `cancelPendingOf`                               |
 
+自定义延后按本机时区填写。客户端[校验日历和时分](../apps/client/src/services/inbox-trail.ts)，拒绝不存在的日期、跳过的本地时间和已过时间。校验失败保留输入并显示错误，不发送 `inbox.snooze`。取消后清空草稿。
+
 **未读数**两处各算一次，规则相同：`archived=0 ∧ unread=1 ∧ (snooze_until IS NULL OR ≤ now)`（主机 inbox.ts:258；客户端 `inbox-trail.ts:56`、`inbox/order.ts:36`）。
 
 ### 门

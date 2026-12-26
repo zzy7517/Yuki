@@ -40,6 +40,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [Tasks](../../apps/host/src/tasks/index.ts) 负责装配。启动时先校正父任务、恢复执行记录和任务页，再由 [TaskInbox](../../apps/host/src/tasks/inbox.ts) 同步任务与待确认草稿。
 
+[任务提问](../../apps/host/src/tasks/questions.ts)只把提问后新提交给执行者的用户消息当作回复。[看板](../../apps/host/src/tasks/board.ts)在写入成功后标记这次通知，相关任务的刷新、仅记录的备注和旧消息不消除问题。见[复盘 047](../../postmortem/047-previous-message-canceled-question.md)。
+
 [收件箱规则](../../apps/host/src/tasks/inbox-rules.ts)从已有活动判断要展示的事件、评审状态和暂缓期间的提醒。[TaskInbox](../../apps/host/src/tasks/inbox.ts)负责读取事实、写回结果并通知订阅者。见[规则测试](../../apps/host/test/inbox.test.ts)与[实时同步测试](../../apps/host/test/inbox-live.test.ts)。
 
 全部操作可用后才启动执行队列。[任务操作](../../apps/host/src/tasks/task-wire.ts)、[收件箱](../../apps/host/src/tasks/inbox-wire.ts)、[工作区](../../apps/host/src/tasks/workspace-wire.ts)、[终端](../../apps/host/src/tasks/terminal-wire.ts)与[浏览器](../../apps/host/src/pipe/browser-ops.ts)各自登记操作。工作区与终端共用[目录定位](../../apps/host/src/tasks/workspace-owner.ts)，SSH 离线时保留远端归属。操作注册中断或正常关闭都由 `Tasks.dispose()` 释放已创建的订阅、定时器与服务，见[生命周期测试](../../apps/host/test/task-wire-lifetime.test.ts)。
@@ -188,7 +190,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [任务页](../../apps/client/src/pages/tasks/tasks.tsx)沿用 `tasks.list` 和 `tasks.archived`，按项目、执行者、父任务限定范围；全局任务页只保留「总览」与「列表」（以及已归档视图），单项目页直接展示「列表」，不再提供看板与计划视图。[overviewOf](../../apps/client/src/pages/tasks/overview-model.ts) 按任务 ID 去重，未归档记录优先。默认列出未归档任务，包括已取消项。输入搜索词时也检索范围内的归档记录。各视图共用 `taskMatcher`，空格分隔的词需全部命中，单独的 `#数字` 只匹配任务本身的编号。
 
-[需求与运行分类](../../apps/client/src/pages/chat/leader-tasks-model.ts)沿用 `classifyLeaderTask`。待回复取自主机 `nextAction`、收件箱问题或执行会话的待答交互。可验收、前置取消待决定和运行失败也排入待我处理。只有启动或运行中的执行任务算运行中。其他未结束项在等待中，已归档项不计入这些队列。
+[需求与运行分类](../../apps/client/src/pages/chat/leader-tasks-model.ts)沿用 `classifyLeaderTask`。待回复取自主机 `nextAction`、收件箱问题或执行会话的待答交互。待答交互按 `taskId` 计入总览并暂停对应的侧栏运行环，旧主机未给任务 ID 时才用活跃 Session 匹配。可验收、前置取消待决定和运行失败也排入待我处理。只有启动或运行中的执行任务算运行中。其他未结束项在等待中，已归档项不计入这些队列。
 
 [BoardTaskView.completedAt](../../packages/client-contracts/src/tasks.ts) 仅在当前状态为 `done` 且有状态记录时提供。[SELECT_TASK](../../apps/host/src/tasks/store.ts) 按写入顺序取最近一条状态记录的时间，[viewOf](../../apps/host/src/tasks/board.ts) 随原列表下发。按客户端本地自然日计数，归档保留，评论不改写，重开移出，再完成按新时间计一次。旧主机缺失时间时不从更新时间推断。仅有时间未知的完成记录时显示未知，有当日记录时只计可证实的数量。
 
@@ -220,8 +222,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 `later` 是仅允许用户手动切入的未结束状态（[`status.ts`](../../apps/host/src/tasks/status.ts) 中 `reviewed: false, workable: false`，数据库迁移 [`0070-task-later-status.sql`](../../apps/host/src/migrations/0070-task-later-status.sql)）：
 
-- **运行与静默**　切入 `later` 不中断正在启动或执行的轮次，也不清理或卸载工作区。即使用户在 `starting` 期间切入，[`TaskBoard.executorStarted`](../../apps/host/src/tasks/board.ts) 也会在写入事务中读取最新状态，保留 `later`。后台运行完成、调用 `finish_task`、附属 Bug Review 结算、发起 `ask_user` 或上游依赖取消时均保持 `later` 状态不变，总结照常写入该任务聊天，但退出收件箱与「待我处理」且不主动唤醒全局 Leader。
-- **用户唤醒**：只有用户手动改状态、在任务聊天发送非 `record` 消息或回答挂起提问时（[`board.ts`](../../apps/host/src/tasks/board.ts) `recordMessage` / [`questions.ts`](../../apps/host/src/tasks/questions.ts) `answer`），才会自动转为 `in_progress` 并恢复执行；其他智能体或系统消息不改变 `later` 状态。
+- **运行与静默**　切入 `later` 不中断正在启动或执行的轮次，也不清理或卸载工作区。即使用户在 `starting` 期间切入，[`TaskBoard.executorStarted`](../../apps/host/src/tasks/board.ts) 也会在写入事务中读取最新状态，保留 `later`。后台运行完成、调用 `finish_task`、附属 Bug Review 结算、发起 `ask_user` 或上游依赖取消时均保持 `later` 状态不变，总结照常写入该任务聊天，但退出收件箱与「待我处理」且不主动唤醒全局 Leader。来源聊天的[提示条](../../apps/client/src/pages/chat/conversation.tsx)和[侧栏](../../apps/client/src/pages/chat/conversation-panel.tsx)也不再显示或接管这些问题的快捷键，在任务本身仍能作答。
+- **用户唤醒**：只有用户手动改状态、在任务聊天发送非 `record` 消息或回答挂起提问（含选择「不回答」，见[复盘 046](../../postmortem/046-parked-question-skip-stalled.md)）时（[`board.ts`](../../apps/host/src/tasks/board.ts) `recordMessage` / [`questions.ts`](../../apps/host/src/tasks/questions.ts) `answer`），才会自动转为 `in_progress` 并恢复执行；其他智能体或系统消息不改变 `later` 状态。
 - **权限与父子关系**：Agent 工具不能将任务设为 `later`；子任务切入 `later` 不改写纯计划父任务的状态（[`board.ts`](../../apps/host/src/tasks/board.ts) `update`、[`graph.ts`](../../apps/host/src/tasks/graph.ts) `derive`）。
 - **排序与时间边界**：纯状态切入 `later`、`done` 或 `cancelled` 时保留原 `updated_at` 且不抬升 `lastActivityAt`（[`store.ts`](../../apps/host/src/tasks/store.ts) `TaskStore.update` 与 `SELECT_TASK`），避免老任务或其所属项目在搁置/关闭时跳到列表顶部；时间线 `task_activity` 记录、`completedAt`、收件箱清理、实时同步及 `archiveStale` 自动归档静默期仍按实际状态变更时间正常生效。离开上述状态或产生真实进展（编辑内容、评论、新运行等）时照常刷新 `updated_at` 与 `lastActivityAt`。
 - **界面呈现**：左侧边栏不隐藏 `later` 任务，后台仍有运行中的轮次时继续显示蓝色运行环，结束后呈现安静的中性时钟图标；左侧栏「任务」视图（[`task-tree.ts`](../../apps/client/src/navigation/task-tree.ts)）默认不再因当前选中态滞留无活跃子任务的 `done` / `cancelled` 任务，标为完成或取消后即从活跃列表移出（勾选「历史」或存在活跃子任务时仍可见且不跳顶）；任务详情顶栏与「待我处理」待验收卡片提供一键切入 `later` 入口。

@@ -1,4 +1,5 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open } from "nsh/test";
+import { test } from "./async-test";
 
 // A conversation's panel (docs/DESIGN.md §2, the conversation page): the group's state on top,
 // the Context tab in the middle, a waiting question answered at the bottom; and the window's keys
@@ -7,6 +8,23 @@ import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/conversation-panel.tsx";
 const question = "id:question-q1";
+
+test("a question on a parked task stays quiet in the source chat with or without the panel", async () => {
+  for (const panel of ["true", "false"]) {
+    const app = await open(fixture, {
+      width: 1440,
+      height: 1000,
+      locale: "en-US",
+      platform: "web",
+      urlScheme: "yuki://fixture/parked",
+      storage: { "yuki.panel.open": panel },
+    });
+    await app.waitFor("text:Website redesign");
+    expect(app.shows("id:panel-waiting")).toBe(false);
+    expect(app.shows("label:Jump to question")).toBe(false);
+    expect(app.shows("id:panel-header-toggle")).toBe(false);
+  }
+});
 
 const openAt = (scenario: string, width = 1440, locale = "en-US") =>
   open(fixture, {

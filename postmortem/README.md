@@ -98,3 +98,8 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 043  | 2026-12-26 | [创建或迁移计划时，刚归档的项目或已删除的智能体仍能被绑定](043-schedule-binding-changed.md)                   | `a79114fa`    |
 | 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                          | `a79114fa`    |
 | 045  | 2026-12-27 | [残缺的定时回执会打断整批同步](045-malformed-schedule-receipts.md)                                            | #409          |
+| 046  | 2026-12-26 | [搁置任务选择「不回答」后没有继续](046-parked-question-skip-stalled.md)                                       | 本地排查      |
+| 047  | 2026-12-26 | [旧消息误消了刚发出的追问](047-previous-message-canceled-question.md)                                         | 本地排查      |
+| 048  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](048-native-question-flattened-in-panel.md)                                 | 本地排查      |
+| 049  | 2026-12-27 | [提问弹层收到失效回执仍按成功关闭](049-stale-question-acknowledgement.md)                                     | 本地排查      |
+| 050  | 2026-12-27 | [部分原生题号导致界面空白或漏答](050-literal-question-ids.md)                                                 | 本地排查      |
