@@ -31,6 +31,7 @@ const previewMigrations = new Map([
   ["0036-project-directories", "0035-project-directories"], // #94
   ["0068-task-bug-review", "0066-task-bug-review"], // #343
   ["0074-interactive-artifacts", "0073-interactive-artifacts"], // #383
+  ["0075-message-history-revisions", "0074-message-history-revisions"], // #384
 ]);
 
 /** The migrations in a directory, in numeric order. A malformed name is an error, never skipped. */

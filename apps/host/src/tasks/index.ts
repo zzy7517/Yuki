@@ -2480,7 +2480,11 @@ export class Tasks {
         const beforeSeq =
           this.#deps.engine.conversations.get(conversationId)?.lastSeq ?? 0;
         const interruptedIds: string[] = [];
-        for (const run of this.#runs.openOf(taskId)) {
+        const open = this.#runs.openOf(taskId);
+        // A dependency pause preserves pending inputs without an open executor run.
+        if (!reviewId && !open.some((run) => run.agentId === null))
+          this.#deps.engine.queue.clear({ taskId, agentId: null });
+        for (const run of open) {
           if (
             run.agentId === null &&
             (run.status === "queued" || run.status === "starting")
@@ -3228,6 +3232,7 @@ export class Tasks {
           args.string("taskId"),
           {
             ...fieldsOf(args),
+            initialAttachments: args.optionalBoolean("initialAttachments"),
             ...(args.raw("expectedCancelledIds") === undefined
               ? {}
               : { expectedCancelledIds: args.strings("expectedCancelledIds") }),

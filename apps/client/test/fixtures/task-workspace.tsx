@@ -1062,6 +1062,13 @@ function Fixture(props: {
     }
     if (action === "pullRequest") {
       if (scenario === "pr-none") return { pullRequest: null };
+      if (scenario === "pr-switch" && scope.branch === "feature/other") {
+        await new Promise<void>((done) => {
+          releasePrLookup = done;
+        });
+        sent.set([...sent(), "PR lookup failed"]);
+        throw new WireError("timeout", "PR lookup failed");
+      }
       if (scenario === "pr-slow") {
         await new Promise<void>((done) => {
           releasePrLookup = done;
@@ -1076,7 +1083,7 @@ function Fixture(props: {
         };
       }
       if (scenario === "pr-error") throw new Error("gh unavailable");
-      if (scenario === "pr-open") {
+      if (scenario === "pr-open" || scenario === "pr-switch") {
         return {
           pullRequest: {
             number: 2591,
@@ -1110,6 +1117,8 @@ function Fixture(props: {
     }
     if (action === "status") {
       if (switched()) return { ...status, branch: "other" };
+      if (scenario === "pr-switch" && stepCounter > 0)
+        return { ...status, branch: "feature/other" };
       // Branches that merged each other's older tips: more than one common ancestor, so nothing
       // is compared. The second is a state a newer host knows and this client does not.
       if (scenario === "crossed" || scenario === "newer-state") {
@@ -1412,7 +1421,11 @@ function Fixture(props: {
                   />
                 </If>
                 <If
-                  when={scenario === "pr-slow" || scenario === "pr-checks-slow"}
+                  when={
+                    scenario === "pr-slow" ||
+                    scenario === "pr-switch" ||
+                    scenario === "pr-checks-slow"
+                  }
                 >
                   <Button
                     label="Finish PR"

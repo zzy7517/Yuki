@@ -147,6 +147,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 侧栏、标题、消息、输入框对齐 Tone UI v1.3 字体栈，使用自托管比例字体 Inter v4.1（Variable）与展示字体 Instrument Sans（Variable）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用自托管 IBM Plex Mono（400、500、600）。整套字体约 223 KB，均为本地打包的 OFL 字体，不外链上游 CDN。
 
+桌面工作区「文件」页签里，[目录名和文件名](../apps/client/src/pages/chat/workspace-list.tsx)使用界面字体（`small`），完整路径仍用等宽字体。每行最小高度和虚拟列表的预估高度同取 `control.sm`。每层缩进 `space[8]`，最多计八层。文件行预留展开箭头的位置，使同层的图标和名称分别对齐。图标用 `icon.md`，与名称相隔 `space[4]`。手机和平板保留等宽名称、单色图标和 `control.md` 行高。
+
 外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 
 - 界面首选用户指定的字体。未指定时，依次尝试 Inter Variable、`-apple-system`、BlinkMacSystemFont、Segoe UI、Roboto、中文屏显栈（MiSans、HarmonyOS Sans SC、OPPO Sans、系统中文）、`system-ui`、`sans-serif`。

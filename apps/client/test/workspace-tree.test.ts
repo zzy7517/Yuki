@@ -7,6 +7,7 @@ import type {
 import { WireError } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
 import { hunkHeading, rowsOfHunk } from "../src/pages/chat/workspace-diff";
+import { workspaceIconSource } from "../src/pages/chat/workspace-icons";
 import {
   branchWords,
   commitFailure,
@@ -52,6 +53,30 @@ const folder = (node: unknown): FolderNode => node as FolderNode;
 /** What each node of one level is called: a folder by its name, a file by its path. */
 const names = (nodes: readonly TreeNode[]): string[] =>
   nodes.map((one) => (isFolder(one) ? one.name : one.path));
+
+test("file tree icons match names before compound and simple extensions", () => {
+  const file = (path: string) => workspaceIconSource("file", path);
+  const dir = (path: string) => workspaceIconSource("folder", path);
+  expect(file("apps\\client\\package.json")).toBe(file("package.json"));
+  expect(file("package.json")).not.toBe(file("config.json"));
+  expect(file("src/main.test.ts")).toBe(file("main.spec.ts"));
+  expect(file("main.test.ts")).not.toBe(file("main.ts"));
+  expect(file("guide.MD")).toBe(file("README.md"));
+  expect(file("guide.MD")).not.toBe(file("main.ts"));
+  expect(dir("project/docs")).toBe(dir("docs"));
+  expect(dir("docs")).not.toBe(dir(".github"));
+  expect(dir("docs")).not.toBe(file("docs"));
+});
+
+test("unknown entries including object property names get the default icon for their kind", () => {
+  for (const kind of ["folder", "file"] as const) {
+    const fallback = workspaceIconSource(kind, "unrecognized");
+    expect(fallback.startsWith("data:image/svg+xml")).toBe(true);
+    for (const path of ["constructor", "__proto__", "entry.constructor"]) {
+      expect(workspaceIconSource(kind, path)).toBe(fallback);
+    }
+  }
+});
 
 test("a change has git's own letter and a colour of its own", () => {
   const kinds = [

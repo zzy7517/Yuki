@@ -256,6 +256,55 @@ export function readStatusOutput(out: string): {
   return { branch, entries };
 }
 
+type LineCounts = Map<string, { plus: number; minus: number }>;
+
+/** Both transports interpret the same status and numstat. Only reading new files differs. */
+export async function statusChanges(
+  entries: readonly StatusEntry[],
+  counted: LineCounts,
+  countNewFiles: (paths: string[]) => Promise<LineCounts>,
+): Promise<
+  Pick<WorkspaceStatusView, "changes" | "plus" | "minus" | "truncated">
+> {
+  const isNewFile = (one: StatusEntry) =>
+    one.change === "untracked" ||
+    (one.change === "added" && !counted.has(one.path));
+  const untrackedPaths = entries
+    .filter(isNewFile)
+    .slice(0, UNCOUNTED_MAX)
+    .map((one) => one.path);
+
+  const newLines: LineCounts =
+    untrackedPaths.length > 0 ? await countNewFiles(untrackedPaths) : new Map();
+  const changes: WorkspaceChangeView[] = entries.slice(0, CHANGES_MAX).map(
+    (one): WorkspaceChangeView => ({
+      path: one.path,
+      from: one.from,
+      change: one.change,
+      staged: one.staged,
+      ...(one.unstaged ? { unstaged: true } : {}),
+      ...(isNewFile(one)
+        ? (newLines.get(one.path) ?? { plus: 0, minus: 0 })
+        : one.change === "renamed"
+          ? {
+              plus: counted.get(one.path)?.plus ?? 0,
+              minus:
+                one.from === null ? 0 : (counted.get(one.from)?.minus ?? 0),
+            }
+          : (counted.get(one.path) ?? { plus: 0, minus: 0 })),
+    }),
+  );
+  const sum = (take: (one: WorkspaceChangeView) => number): number =>
+    changes.reduce((total, one) => total + Math.max(0, take(one)), 0);
+
+  return {
+    changes,
+    plus: sum((one) => one.plus),
+    minus: sum((one) => one.minus),
+    truncated: entries.length > CHANGES_MAX,
+  };
+}
+
 export function readDiffOutput(
   path: string,
   out: string,
@@ -944,14 +993,6 @@ export async function workspaceStatus(
   }
 
   const { branch, entries } = readStatusOutput(statusReply.stdout);
-  const isNewFile = (one: StatusEntry) =>
-    one.change === "untracked" ||
-    (one.change === "added" && !counted.has(one.path));
-  const untrackedPaths = entries
-    .filter(isNewFile)
-    .slice(0, UNCOUNTED_MAX)
-    .map((one) => one.path);
-
   // Wave 2: count untracked files locally via fs IN PARALLEL with branch comparison resolution.
   const comparisonPromise = (async (): Promise<WorkspaceComparison> => {
     const view: WorkspaceComparison = {
@@ -1107,43 +1148,19 @@ export async function workspaceStatus(
     return view;
   })();
 
-  const [newLines, comparison] = await Promise.all([
-    untrackedPaths.length > 0
-      ? countNewFilesLocal(req.root, untrackedPaths)
-      : Promise.resolve(new Map<string, { plus: number; minus: number }>()),
+  const [changes, comparison] = await Promise.all([
+    statusChanges(entries, counted, (paths) =>
+      countNewFilesLocal(req.root, paths),
+    ),
     comparisonPromise,
   ]);
-
-  const changes: WorkspaceChangeView[] = entries.slice(0, CHANGES_MAX).map(
-    (one): WorkspaceChangeView => ({
-      path: one.path,
-      from: one.from,
-      change: one.change,
-      staged: one.staged,
-      ...(one.unstaged ? { unstaged: true } : {}),
-      ...(isNewFile(one)
-        ? (newLines.get(one.path) ?? { plus: 0, minus: 0 })
-        : one.change === "renamed"
-          ? {
-              plus: counted.get(one.path)?.plus ?? 0,
-              minus:
-                one.from === null ? 0 : (counted.get(one.from)?.minus ?? 0),
-            }
-          : (counted.get(one.path) ?? { plus: 0, minus: 0 })),
-    }),
-  );
-  const sum = (take: (one: WorkspaceChangeView) => number): number =>
-    changes.reduce((total, one) => total + Math.max(0, take(one)), 0);
 
   return {
     status: {
       isGit: true,
       branch,
       path: req.root,
-      changes,
-      plus: sum((one) => one.plus),
-      minus: sum((one) => one.minus),
-      truncated: entries.length > CHANGES_MAX,
+      ...changes,
       comparison,
     },
   };

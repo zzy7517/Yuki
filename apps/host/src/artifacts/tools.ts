@@ -1120,10 +1120,11 @@ export function artifactTools(
         } else if (template) {
           const starter = await artifactTemplate(template, title);
           bytes = Buffer.from(starter.html);
-          title ??= existing?.title ?? starter.title;
-          // Template grants are defaults for new artifacts only. Updates inherit
-          // the committed version under the write lock, including an explicit [].
-          if (!existing) capabilities ??= starter.capabilities;
+          // On updates the store inherits the latest title and grants, including an explicit [].
+          if (!existing) {
+            title ??= starter.title;
+            capabilities ??= starter.capabilities;
+          }
           resolvedFilename ??= "index.html";
         } else if (hasSource) {
           const ws = await ctx.workspace();

@@ -109,6 +109,19 @@ export interface SessionMetaInput {
   deleted?: boolean;
 }
 
+type SyncedSession = {
+  id: string;
+  scope: string;
+  project_id: string | null;
+  project_name: string | null;
+  task_id: string | null;
+  title: string;
+  updated_at: number;
+  archived: number;
+  deleted: number;
+  history_revision: number;
+};
+
 export interface AppendEventInput {
   sessionId: string;
   seq?: number;
@@ -127,6 +140,7 @@ export interface AppendEventInput {
   content: string;
   sourceTable?: string | null;
   sourceId?: string | null;
+  sourceRevision?: number;
 }
 
 export interface SessionSummaryRow {
@@ -758,6 +772,7 @@ export class MemoryLogStore {
         started_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         event_count INTEGER NOT NULL DEFAULT 0,
+        history_revision INTEGER NOT NULL DEFAULT 0,
         archived INTEGER NOT NULL DEFAULT 0,
         deleted INTEGER NOT NULL DEFAULT 0
       );
@@ -777,16 +792,13 @@ export class MemoryLogStore {
         content TEXT NOT NULL,
         source_table TEXT,
         source_id TEXT,
+        source_revision INTEGER NOT NULL DEFAULT 0,
         redacted INTEGER NOT NULL DEFAULT 0,
         has_full_text INTEGER NOT NULL DEFAULT 0,
         UNIQUE (session_id, seq)
       );
       CREATE INDEX IF NOT EXISTS events_session_seq
         ON events (session_id, seq);
-      CREATE UNIQUE INDEX IF NOT EXISTS events_source_unique
-        ON events (source_table, source_id)
-        WHERE source_table IS NOT NULL AND source_id IS NOT NULL;
-
       CREATE TABLE IF NOT EXISTS event_blobs (
         event_id INTEGER PRIMARY KEY REFERENCES events (id) ON DELETE CASCADE,
         codec TEXT NOT NULL,
@@ -865,6 +877,11 @@ export class MemoryLogStore {
     if (!sessionCols.has("project_name")) {
       this.#db.exec("ALTER TABLE sessions ADD COLUMN project_name TEXT");
     }
+    if (!sessionCols.has("history_revision")) {
+      this.#db.exec(
+        "ALTER TABLE sessions ADD COLUMN history_revision INTEGER NOT NULL DEFAULT 0",
+      );
+    }
 
     const eventCols = new Set(
       (
@@ -886,7 +903,16 @@ export class MemoryLogStore {
         "ALTER TABLE events ADD COLUMN has_full_text INTEGER NOT NULL DEFAULT 0",
       );
     }
+    if (!eventCols.has("source_revision")) {
+      this.#db.exec(
+        "ALTER TABLE events ADD COLUMN source_revision INTEGER NOT NULL DEFAULT 0",
+      );
+    }
     this.#db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS events_source_revision_unique
+        ON events (source_table, source_id, source_revision)
+        WHERE source_table IS NOT NULL AND source_id IS NOT NULL;
+      DROP INDEX IF EXISTS events_source_unique;
       CREATE INDEX IF NOT EXISTS events_file_path
         ON events (file_path)
         WHERE file_path IS NOT NULL;
@@ -982,9 +1008,11 @@ export class MemoryLogStore {
     if (input.sourceTable && input.sourceId) {
       const existing = this.#db
         .prepare(
-          "SELECT id FROM events WHERE source_table = ? AND source_id = ?",
+          "SELECT id FROM events WHERE source_table = ? AND source_id = ? AND source_revision = ?",
         )
-        .get(input.sourceTable, input.sourceId) as { id: number } | undefined;
+        .get(input.sourceTable, input.sourceId, input.sourceRevision ?? 0) as
+        | { id: number }
+        | undefined;
       if (existing) return existing.id;
     }
 
@@ -1009,8 +1037,8 @@ export class MemoryLogStore {
         .prepare(
           `INSERT INTO events (
             session_id, seq, ts, role, kind, tool_name, file_path, is_error,
-            content, source_table, source_id, redacted, has_full_text
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            content, source_table, source_id, source_revision, redacted, has_full_text
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.sessionId,
@@ -1024,6 +1052,7 @@ export class MemoryLogStore {
           text,
           input.sourceTable ?? null,
           input.sourceId ?? null,
+          input.sourceRevision ?? 0,
           redacted ? 1 : 0,
           hasFullText,
         );
@@ -1290,6 +1319,50 @@ export class MemoryLogStore {
       .run(key, value);
   }
 
+  #syncedSessions(prefix: "conv" | "task"): Map<string, SyncedSession> {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, scope, project_id, project_name, task_id, title, updated_at,
+              archived, deleted, history_revision FROM sessions WHERE id LIKE ?`,
+      )
+      .all(`${prefix}:%`) as SyncedSession[];
+    return new Map(rows.map((row) => [row.id, row]));
+  }
+
+  #syncVisibleSession(
+    prev: SyncedSession | undefined,
+    input: SessionMetaInput,
+  ): void {
+    if (
+      prev &&
+      !prev.archived &&
+      !prev.deleted &&
+      prev.scope === input.scope &&
+      prev.project_id === input.projectId &&
+      prev.project_name === input.projectName &&
+      prev.task_id === input.taskId &&
+      prev.title === input.title &&
+      prev.updated_at >= (input.updatedAt ?? input.startedAt)
+    )
+      return;
+    this.upsertSession(input);
+  }
+
+  #hideSession(
+    prev: SyncedSession | undefined,
+    archived: boolean,
+    deleted: boolean,
+  ): void {
+    if (
+      !prev ||
+      (prev.archived === Number(archived) && prev.deleted === Number(deleted))
+    )
+      return;
+    this.#db
+      .prepare("UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?")
+      .run(Number(archived), Number(deleted), prev.id);
+  }
+
   #enrichHotCache(
     entries: readonly MemoryCacheEntry[],
     scopes: readonly string[],
@@ -1392,7 +1465,11 @@ export class MemoryLogStore {
     const projectNameSelect = hasHostProjectName
       ? "p.name AS project_name,"
       : "NULL AS project_name,";
-
+    // Older sources have neither revision column. Read them with the original cursor.
+    const hasHistoryRevision = hostDb
+      .prepare("PRAGMA table_info(conversation)")
+      .all()
+      .some((column) => column.name === "history_revision");
     const convRows = hostDb
       .prepare(
         `SELECT
@@ -1406,6 +1483,7 @@ export class MemoryLogStore {
           c.deleted_at,
           c.created_at,
           c.updated_at,
+          ${hasHistoryRevision ? "c.history_revision" : "0"} AS history_revision,
           ${projectNameSelect}
           p.kind AS project_kind,
           p.archived AS project_archived,
@@ -1426,6 +1504,7 @@ export class MemoryLogStore {
       deleted_at: number | null;
       created_at: number;
       updated_at: number;
+      history_revision: number;
       project_name: string | null;
       project_kind: string;
       project_archived: number;
@@ -1435,31 +1514,12 @@ export class MemoryLogStore {
 
     const convScopes = new Map<string, string>();
     const backfillConvIds = new Set<string>();
+    const replayMessages = new Set<string>();
     const hostConvSessionIds = new Set<string>();
 
     this.#db.exec("BEGIN");
     try {
-      const localConvs = new Map<
-        string,
-        { scope: string; archived: number; deleted: number }
-      >();
-      const localConvRows = this.#db
-        .prepare(
-          "SELECT id, scope, archived, deleted FROM sessions WHERE id LIKE 'conv:%'",
-        )
-        .all() as {
-        id: string;
-        scope: string;
-        archived: number;
-        deleted: number;
-      }[];
-      for (const row of localConvRows) {
-        localConvs.set(row.id, {
-          scope: row.scope,
-          archived: row.archived,
-          deleted: row.deleted,
-        });
-      }
+      const localConvs = this.#syncedSessions("conv");
 
       for (const c of convRows) {
         const sessionId = `conv:${c.id}`;
@@ -1493,7 +1553,7 @@ export class MemoryLogStore {
           ) {
             backfillConvIds.add(c.id);
           }
-          this.upsertSession({
+          this.#syncVisibleSession(prev, {
             id: sessionId,
             scope,
             projectId: c.project_id,
@@ -1510,20 +1570,19 @@ export class MemoryLogStore {
             archived: false,
             deleted: false,
           });
+          if ((prev?.history_revision ?? 0) !== c.history_revision) {
+            replayMessages.add(c.id);
+            // Committed together with the new events, or rolled back with a failed sync.
+            this.#db
+              .prepare("UPDATE sessions SET history_revision = ? WHERE id = ?")
+              .run(c.history_revision, sessionId);
+          }
         } else {
-          this.#db
-            .prepare(
-              "UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?",
-            )
-            .run(
-              c.archived === 1 || c.project_archived === 1 || taskArchived
-                ? 1
-                : 0,
-              c.deleted_at !== null || c.project_deleted_at !== null || !scope
-                ? 1
-                : 0,
-              sessionId,
-            );
+          this.#hideSession(
+            localConvs.get(sessionId),
+            c.archived === 1 || c.project_archived === 1 || taskArchived,
+            c.deleted_at !== null || c.project_deleted_at !== null || !scope,
+          );
         }
       }
 
@@ -1560,6 +1619,7 @@ export class MemoryLogStore {
       type HostMessageRow = {
         row_id: number;
         id: string;
+        text_revision: number;
         conversation_id: string;
         seq: number;
         kind: string;
@@ -1578,60 +1638,42 @@ export class MemoryLogStore {
       let msgCursor = this.#getMetaNumber(META_MSG_ROWID);
       let prevPendingRowids = this.#getMetaNumberArray(META_MSG_PENDING_ROWIDS);
       if (maxHostMsgRowid < msgCursor) {
-        msgCursor = 0;
-        prevPendingRowids = [];
+        // Revision-aware hosts identify every chat that reused an old rowid.
+        // Keep watching pending replies and continue from the shortened tail.
+        msgCursor = hasHistoryRevision ? maxHostMsgRowid : 0;
+        if (!hasHistoryRevision) prevPendingRowids = [];
       }
 
-      const msgRows: HostMessageRow[] = [];
-      const seenMsgRowids = new Set<number>();
-      if (prevPendingRowids.length > 0) {
-        const pendingPlaceholders = prevPendingRowids.map(() => "?").join(", ");
-        const incRows = hostDb
-          .prepare(
-            `SELECT rowid AS row_id, id, conversation_id, seq, kind, author, text, data, status, created_at
-             FROM message
-             WHERE rowid > ? OR rowid IN (${pendingPlaceholders})
-             ORDER BY rowid ASC`,
-          )
-          .all(msgCursor, ...prevPendingRowids) as HostMessageRow[];
-        for (const r of incRows) {
-          seenMsgRowids.add(r.row_id);
-          msgRows.push(r);
-        }
-      } else {
-        const incRows = hostDb
-          .prepare(
-            `SELECT rowid AS row_id, id, conversation_id, seq, kind, author, text, data, status, created_at
-             FROM message
-             WHERE rowid > ?
-             ORDER BY rowid ASC`,
-          )
-          .all(msgCursor) as HostMessageRow[];
-        for (const r of incRows) {
-          seenMsgRowids.add(r.row_id);
-          msgRows.push(r);
-        }
-      }
+      const revisionColumns = hasHistoryRevision
+        ? "text_revision, CASE WHEN text_revision > 0 THEN updated_at ELSE created_at END AS created_at"
+        : "0 AS text_revision, created_at";
+      const messages = `SELECT rowid AS row_id, id, conversation_id, seq, kind, author,
+                        text, data, status, ${revisionColumns} FROM message`;
+      const pending = prevPendingRowids.length
+        ? ` OR rowid IN (${prevPendingRowids.map(() => "?").join(", ")})`
+        : "";
+      const msgRows = hostDb
+        .prepare(`${messages} WHERE rowid > ?${pending} ORDER BY rowid ASC`)
+        .all(msgCursor, ...prevPendingRowids) as HostMessageRow[];
 
-      if (backfillConvIds.size > 0 && msgCursor > 0) {
-        const convList = [...backfillConvIds];
+      for (const id of backfillConvIds) replayMessages.add(id);
+      if (replayMessages.size > 0 && msgCursor > 0) {
+        // A queued replacement can have an old rowid and no text yet. Track it until done.
+        const seenMsgRowids = new Set(prevPendingRowids);
+        const convList = [...replayMessages];
         const convPlaceholders = convList.map(() => "?").join(", ");
         const backRows = hostDb
           .prepare(
-            `SELECT rowid AS row_id, id, conversation_id, seq, kind, author, text, data, status, created_at
-             FROM message
+            `${messages}
              WHERE conversation_id IN (${convPlaceholders})
                AND rowid <= ?
-               AND status = 'done'
                AND kind IN ('message', 'mention')
                AND author IN ('user', 'agent')
-               AND TRIM(text) <> ''
              ORDER BY rowid ASC`,
           )
           .all(...convList, msgCursor) as HostMessageRow[];
         for (const r of backRows) {
           if (seenMsgRowids.has(r.row_id)) continue;
-          seenMsgRowids.add(r.row_id);
           msgRows.push(r);
         }
       }
@@ -1639,7 +1681,7 @@ export class MemoryLogStore {
       let nextMsgCursor = msgCursor;
       const nextPendingRowids: number[] = [];
       const msgExistsStmt = this.#db.prepare(
-        "SELECT id FROM events WHERE source_table = 'message' AND source_id = ?",
+        "SELECT id FROM events WHERE source_table = 'message' AND source_id = ? AND source_revision = ?",
       );
 
       for (const m of msgRows) {
@@ -1679,7 +1721,8 @@ export class MemoryLogStore {
             continue;
           }
         }
-        if (msgExistsStmt.get(m.id)) continue;
+        // Keep source_id stable so precheck can exclude all revisions of its trigger.
+        if (msgExistsStmt.get(m.id, m.text_revision)) continue;
         const sessionId = `conv:${m.conversation_id}`;
         pushPending(sessionId, {
           ts: m.created_at,
@@ -1694,6 +1737,7 @@ export class MemoryLogStore {
             content: m.text,
             sourceTable: "message",
             sourceId: m.id,
+            sourceRevision: m.text_revision,
           },
         });
       }
@@ -1890,27 +1934,7 @@ export class MemoryLogStore {
         project_deleted_at: number | null;
       }[];
 
-      const localTasks = new Map<
-        string,
-        { scope: string; archived: number; deleted: number }
-      >();
-      const localTaskRows = this.#db
-        .prepare(
-          "SELECT id, scope, archived, deleted FROM sessions WHERE id LIKE 'task:%'",
-        )
-        .all() as {
-        id: string;
-        scope: string;
-        archived: number;
-        deleted: number;
-      }[];
-      for (const row of localTaskRows) {
-        localTasks.set(row.id, {
-          scope: row.scope,
-          archived: row.archived,
-          deleted: row.deleted,
-        });
-      }
+      const localTasks = this.#syncedSessions("task");
 
       const taskScopes = new Map<string, string>();
       const backfillTaskIds = new Set<string>();
@@ -1943,7 +1967,7 @@ export class MemoryLogStore {
           ) {
             backfillTaskIds.add(t.id);
           }
-          this.upsertSession({
+          this.#syncVisibleSession(prev, {
             id: sessionId,
             scope,
             projectId: t.project_id,
@@ -1975,11 +1999,11 @@ export class MemoryLogStore {
             }
           }
         } else {
-          this.#db
-            .prepare(
-              "UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?",
-            )
-            .run(archived ? 1 : 0, deleted || !scope ? 1 : 0, sessionId);
+          this.#hideSession(
+            localTasks.get(sessionId),
+            archived,
+            deleted || !scope,
+          );
         }
       }
 

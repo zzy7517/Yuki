@@ -1,4 +1,6 @@
 import { expect, open, test } from "nsh/test";
+import { monospaceFont, systemFont } from "../src/components/theme";
+import { control, space } from "../src/components/tokens";
 
 // The workspace panel of a task's chat (docs/DESIGN.md §2, the conversation page): beside the
 // chat on a desktop, the branch and the files that changed in the task's workspace; a file
@@ -107,6 +109,26 @@ test("on a desktop the workspace is beside the chat: defaults to project Files w
   transcriptHasRoom(app);
 });
 
+test("desktop Files aligns compact folder and file names in the interface font at every depth", async () => {
+  const app = await openAt("changes");
+  await app.waitFor("label:README.md");
+  const nameX = (path: string, name: string) => {
+    const row = `label:${path}`;
+    const label = `${row} >> text:${name}`;
+    expect(app.layout(row)!.height).toBe(control.sm);
+    const style = app.spanStyle(label);
+    expect(style.fontFamily).toBe(systemFont);
+    expect(style.fontSize).toBe(13);
+    return app.layout(label)!.x;
+  };
+  const root = nameX("src/", "src");
+  expect(nameX("README.md", "README.md")).toBe(root);
+  const child = nameX("src/lib/", "lib");
+  expect(child).toBe(root + space[8]);
+  expect(nameX("src/util.ts", "util.ts")).toBe(child);
+  expect(nameX("src/lib/nested.ts", "nested.ts")).toBe(child + space[8]);
+});
+
 test("the button in the chat's bar closes the workspace and brings it back", async () => {
   const app = await openAt("changes");
   await app.waitFor(panel);
@@ -129,6 +151,9 @@ test("a changed file opens on its diff, numbered, with the lines that arrived an
   // Its name, its path, the hunk as git wrote it, and its lines.
   expect(app.texts()).toContain("login.ts");
   expect(app.texts()).toContain("src/login.ts");
+  expect(app.spanStyle(`${panel} >> text:src/login.ts`).fontFamily).toBe(
+    monospaceFont,
+  );
   expect(app.texts()).toContain("@@ -1,2 +1,3 @@ the handler");
   expect(app.texts()).toContain("+2");
   expect(app.texts()).toContain("−1");
@@ -363,6 +388,10 @@ for (const [layout, width] of [
     expect(last.y).toBeGreaterThanOrEqual(at.y);
     expect(last.y + last.height).toBeLessThanOrEqual(commit.y);
     expect(commit.y + commit.height).toBeLessThanOrEqual(at.y + at.height);
+    await app.press("label:Files");
+    await app.waitFor("label:src/util.ts");
+    expect(app.layout("label:src/")!.height).toBe(control.md);
+    expect(app.layout("label:src/util.ts")!.height).toBe(control.md);
   });
 }
 
@@ -1087,6 +1116,22 @@ test("distinguishes Open, Draft, and Merged PR badges with distinct icons and op
     "https://github.com/acme/portal/pull/2590",
   ]);
   await mergedPr.dispose();
+});
+
+test("a branch switch hides the previous PR while the new lookup waits and after it fails", async () => {
+  const app = await openAt("pr-switch");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
+  await app.waitFor("text:PR #2591");
+  await app.press("label:Finish step");
+  await app.waitFor("text:feature/other");
+  await app.waitUntil(
+    () => sent(app).split("taskWorkspace.pullRequest").length >= 3,
+  );
+  expect(app.shows("id:workspace-pr-link")).toBe(false);
+  await app.press("label:Finish PR");
+  await app.waitUntil(() => sent(app).includes("PR lookup failed"));
+  expect(app.shows("id:workspace-pr-link")).toBe(false);
 });
 
 test("PR status loads asynchronously without blocking Changes and degrades silently on failure", async () => {

@@ -53,7 +53,9 @@ import {
   opensOnDiff,
   syncFailure,
 } from "./workspace-policy";
-import { filterFiles } from "./workspace-tree";
+import { filterFiles, workspaceTargetKey } from "./workspace-tree";
+
+export { workspaceTargetKey };
 
 export type WorkspaceRepo = { target: WorkspaceTarget; label: string };
 
@@ -139,72 +141,6 @@ function anyDrafts(host: object): boolean {
 
 export function content(file: WorkspaceFileView) {
   return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
-}
-
-/** Shared file-draft helpers so right panel and center file tabs share one draft & upgrade-protection store. */
-export type WorkspaceFileDraft = Draft;
-
-export function workspaceDraftVersion(host: object): Signal<number> {
-  return draftVersionOf(host);
-}
-
-export function workspaceDraftScope(
-  address: string | undefined,
-  target: WorkspaceTarget,
-  checkoutPath: string | undefined,
-): string {
-  return JSON.stringify([address, target, checkoutPath]);
-}
-
-export function getWorkspaceFileDraft(
-  host: object,
-  scopeKey: string,
-  path: string,
-): WorkspaceFileDraft | undefined {
-  return sessions.get(host)?.get(scopeKey)?.get(path);
-}
-
-export function setWorkspaceFileDraft(
-  host: object,
-  scopeKey: string,
-  path: string,
-  draft: WorkspaceFileDraft | undefined,
-): void {
-  let hostMap = sessions.get(host);
-  if (!hostMap) {
-    if (!draft) return;
-    hostMap = new Map();
-    sessions.set(host, hostMap);
-  }
-  const entries = hostMap.get(scopeKey) ?? new Map<string, Draft>();
-  if (draft) {
-    entries.set(path, draft);
-    hostMap.set(scopeKey, entries);
-  } else {
-    entries.delete(path);
-    if (!entries.size) hostMap.delete(scopeKey);
-  }
-  touchDrafts(host);
-}
-
-export function getWorkspaceFilePlace(
-  host: object,
-  key: string,
-): number | undefined {
-  const map = places.get(host);
-  return map ? getLru(map, key)?.row : undefined;
-}
-
-export function setWorkspaceFilePlace(
-  host: object,
-  key: string,
-  checkout: string,
-  path: string,
-  row: number,
-): void {
-  const map = mapOf(places, host);
-  if (map.get(key)?.row === row) return;
-  setLru(map, key, { checkout, path, row }, READINGS_MAX);
 }
 
 export type WorkspacePlaceKind = "diff" | "diff-split" | "file";
@@ -337,48 +273,8 @@ function prCacheKey(
   return JSON.stringify([address ?? "", workspaceTargetKey(target), branch]);
 }
 
-function getCachedPullRequest(
-  host: object,
-  address: string | undefined,
-  target: WorkspaceTarget,
-  branch: string,
-) {
-  return prCache.get(host)?.get(prCacheKey(address, target, branch));
-}
-
-function setCachedPullRequest(
-  host: object,
-  address: string | undefined,
-  target: WorkspaceTarget,
-  branch: string,
-  value: TaskWorkspacePullRequestResult,
-): void {
-  let map = prCache.get(host);
-  if (!map) {
-    map = new Map();
-    prCache.set(host, map);
-  }
-  const key = prCacheKey(address, target, branch);
-  map.delete(key);
-  map.set(key, value);
-  while (map.size > PR_CACHE_MAX) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
 type WorkspaceMutation = { targetKey: string; seq: number; source: symbol };
 const mutationSignals = new WeakMap<object, Signal<WorkspaceMutation>>();
-
-export function workspaceTargetKey(target: WorkspaceTarget): string {
-  return JSON.stringify([
-    target.taskId ?? "",
-    target.conversationId ?? "",
-    target.directoryId ?? "",
-    target.projectId ?? "",
-  ]);
-}
 
 export function workspaceMutationSignal(
   host: object,
@@ -507,13 +403,7 @@ function workspaceSnapshotKey(
   address: string | undefined,
   target: WorkspaceTarget,
 ): string {
-  return JSON.stringify([
-    address ?? "",
-    target.taskId ?? "",
-    target.conversationId ?? "",
-    target.directoryId ?? "",
-    target.projectId ?? "",
-  ]);
+  return JSON.stringify([address ?? "", workspaceTargetKey(target)]);
 }
 
 export function getWorkspaceStatusSnapshot(
@@ -591,7 +481,7 @@ function readingCheckoutKey(
   target: WorkspaceTarget,
   dir: string,
 ): string {
-  return JSON.stringify([address, target, dir]);
+  return JSON.stringify([address, workspaceTargetKey(target), dir]);
 }
 
 function readingEntryKey(
@@ -656,7 +546,7 @@ export function createWorkspaceState(
   const scopeRepos =
     repos.length > 1 ? repos : [{ target: defaultTarget, label: "" }];
   const sameTarget = (a: WorkspaceTarget, b: WorkspaceTarget) =>
-    JSON.stringify(a) === JSON.stringify(b);
+    workspaceTargetKey(a) === workspaceTargetKey(b);
   const seededAnswers = scopeRepos.map((repo) => ({
     repo,
     answer: getWorkspaceStatusSnapshot(host, address, repo.target),
@@ -817,15 +707,25 @@ export function createWorkspaceState(
   }
   let seenQuery = "";
   const changesQuery = signal("");
+  const cachedPRs = mapOf(prCache, host);
   const pullRequests = signal<Map<string, TaskWorkspacePullRequestResult>>(
     new Map(),
   );
+  const branchOf = (target: WorkspaceTarget) =>
+    checkouts()
+      .find((one) => sameTarget(one.repo.target, target))
+      ?.answer?.branch?.trim();
   const pullRequest = (
     target: WorkspaceTarget = defaultTarget,
-  ): WorkspacePullRequestView | null =>
-    pullRequests().get(workspaceTargetKey(target))?.pullRequest ?? null;
+  ): WorkspacePullRequestView | null => {
+    const branch = branchOf(target);
+    if (!branch || !host.can("taskWorkspace.pullRequest")) return null;
+    return (
+      pullRequests().get(prCacheKey(address, target, branch))?.pullRequest ??
+      null
+    );
+  };
   const prAsked = new Map<string, { branch: string; at: number }>();
-  const prSeq = new Map<string, number>();
   effect(() => {
     const nextQuery = query();
     if (nextQuery === seenQuery) return;
@@ -870,18 +770,17 @@ export function createWorkspaceState(
     (sameTarget(openedTarget(), defaultTarget)
       ? options.initialRootPath
       : undefined);
-  const scope = () => JSON.stringify([address, openedTarget(), resolvedPath()]);
-  const cache = () => session.get(scope());
+  /** The checkout on disk: host, requested target, and resolved checkout path. */
+  const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
+    readingCheckoutKey(address, checkout, dir);
+  const checkoutKey = () => checkoutOf(openedTarget(), resolvedPath() ?? "");
+  const cache = () => session.get(checkoutKey());
   const drafts = computed(() => {
     draftVersion();
     return [...(cache()?.keys() ?? [])];
   });
   const readCache = mapOf(readings, host);
   const readPlaces = mapOf(places, host);
-  /** The checkout on disk: host, requested target, and resolved checkout path. */
-  const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
-    readingCheckoutKey(address, checkout, dir);
-  const checkoutKey = () => checkoutOf(openedTarget(), resolvedPath() ?? "");
   /** The file exactly: from which checkout, which path, and against which snapshot. */
   const keyOf = readingEntryKey;
   const openedKey = (kind: WorkspacePlaceKind = "file") => {
@@ -953,8 +852,8 @@ export function createWorkspaceState(
     const entries = cache() ?? new Map<string, Draft>();
     if (dirty()) entries.set(base.path, { base, text: value });
     else entries.delete(base.path);
-    if (entries.size) session.set(scope(), entries);
-    else session.delete(scope());
+    if (entries.size) session.set(checkoutKey(), entries);
+    else session.delete(checkoutKey());
     touchDrafts(host);
   }
 
@@ -1150,13 +1049,13 @@ export function createWorkspaceState(
   }
 
   function setPullRequestEntry(
-    targetKey: string,
+    key: string,
     value: TaskWorkspacePullRequestResult,
   ) {
     pullRequests.update((map) => {
-      if (map.get(targetKey) === value && map.has(targetKey)) return map;
+      if (map.get(key) === value) return map;
       const next = new Map(map);
-      next.set(targetKey, value);
+      setLru(next, key, value, PR_CACHE_MAX);
       return next;
     });
   }
@@ -1169,13 +1068,12 @@ export function createWorkspaceState(
   ) {
     const targetKey = workspaceTargetKey(target);
     const cleanBranch = branch?.trim() ?? "";
-    if (!alive || !cleanBranch || !host.can("taskWorkspace.pullRequest")) {
-      setPullRequestEntry(targetKey, { pullRequest: null });
+    if (!alive || !cleanBranch || !host.can("taskWorkspace.pullRequest"))
       return;
-    }
+    const key = prCacheKey(address, target, cleanBranch);
     if (!prOptions?.refresh) {
-      const cached = getCachedPullRequest(host, address, target, cleanBranch);
-      if (cached) setPullRequestEntry(targetKey, cached);
+      const cached = getLru(cachedPRs, key);
+      if (cached) setPullRequestEntry(key, cached);
       const last = prAsked.get(targetKey);
       if (
         last &&
@@ -1184,25 +1082,27 @@ export function createWorkspaceState(
       )
         return;
     }
-    prAsked.set(targetKey, { branch: cleanBranch, at: Date.now() });
-    const seq = (prSeq.get(targetKey) ?? 0) + 1;
-    prSeq.set(targetKey, seq);
+    const request = { branch: cleanBranch, at: Date.now() };
+    prAsked.set(targetKey, request);
     try {
       const answer = await host.call("taskWorkspace", "pullRequest", {
         ...target,
         branch: cleanBranch,
         ...(prOptions?.refresh ? { refresh: true } : {}),
       });
-      if (!alive || prSeq.get(targetKey) !== seq) return;
-      const currentBranch = checkouts().find((one) =>
-        sameTarget(one.repo.target, target),
-      )?.answer?.branch;
-      if (currentBranch && currentBranch !== cleanBranch) return;
+      if (
+        !alive ||
+        prAsked.get(targetKey) !== request ||
+        branchOf(target) !== cleanBranch
+      )
+        return;
       const value = answer ?? { pullRequest: null };
-      setCachedPullRequest(host, address, target, cleanBranch, value);
-      setPullRequestEntry(targetKey, value);
+      setLru(cachedPRs, key, value, PR_CACHE_MAX);
+      setPullRequestEntry(key, value);
     } catch {
-      // Degrade silently: never surface PR lookup failures or block workspace status.
+      if (!alive || prAsked.get(targetKey) !== request) return;
+      cachedPRs.delete(key);
+      setPullRequestEntry(key, { pullRequest: null });
     }
   }
 
@@ -1210,9 +1110,7 @@ export function createWorkspaceState(
     if (!alive || !host.can("taskWorkspace.pullRequest")) return;
     for (const row of checkouts()) {
       if (row.answer?.isGit === false || !row.answer?.branch) {
-        setPullRequestEntry(workspaceTargetKey(row.repo.target), {
-          pullRequest: null,
-        });
+        prAsked.delete(workspaceTargetKey(row.repo.target));
         continue;
       }
       void readPullRequest(row.repo.target, row.answer.branch, {
@@ -1545,7 +1443,7 @@ export function createWorkspaceState(
     const { path } = current;
     const requestId = ++openedRequestId;
     const sent = text();
-    const savedScope = scope();
+    const savedScope = checkoutKey();
     const entries = session.get(savedScope);
     const pending = entries?.get(path);
     saving.set(true);
@@ -1721,7 +1619,7 @@ export function createWorkspaceState(
     return JSON.stringify([
       address,
       taskId,
-      openedTarget(),
+      workspaceTargetKey(openedTarget()),
       Boolean(at.committed),
       at.path,
     ]);
@@ -2039,7 +1937,7 @@ export function createWorkspaceState(
     const entries = cache();
     if (entries) {
       entries.delete(path);
-      if (!entries.size) session.delete(scope());
+      if (!entries.size) session.delete(checkoutKey());
       touchDrafts(host);
     }
     const base = file();

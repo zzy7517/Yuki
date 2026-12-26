@@ -1521,6 +1521,8 @@ export interface TaskFields {
    * Only read when `description` is set.
    */
   attachments?: string[];
+  /** Claim a new task's files only if its backlog description is still untouched. */
+  initialAttachments?: boolean;
   status?: BoardTaskStatus;
   /** Manually pin or unpin this task for priority triage. */
   pinned?: boolean;

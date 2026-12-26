@@ -23,7 +23,7 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { browserTabDisplayTitle } from "./browser-session";
 import type { WorkspaceReviewDraft } from "./workspace-review-draft";
-import { baseName } from "./workspace-tree";
+import { baseName, workspaceTargetKey as targetKey } from "./workspace-tree";
 
 export const MAIN_TAB_ID = "main";
 
@@ -173,15 +173,7 @@ export interface CenterTabsStoreRecord {
 
 const stores = new WeakMap<object, Map<string, CenterTabsStoreRecord>>();
 
-/** Canonical JSON key for a WorkspaceTarget regardless of property order. */
-export function targetKey(target: WorkspaceTarget): string {
-  return JSON.stringify([
-    target.taskId ?? "",
-    target.conversationId ?? "",
-    target.directoryId ?? "",
-    target.projectId ?? "",
-  ]);
-}
+export { targetKey };
 
 export function fileTabId(target: WorkspaceTarget, path: string): string {
   return `file:${targetKey(target)}:${path}`;

@@ -1,0 +1,115 @@
+import { mount, Storage, View } from "nsh";
+import { expect, test } from "nsh/test";
+import { docText, textToNodes } from "@yuki/client-contracts/composer-doc";
+import { openComposerDraft } from "../src/pages/chat/composer-draft";
+
+const origin = "https://saved-draft.invalid";
+const keyOf = (id: string, version = "v2") =>
+  `yuki.composer.${version}.${JSON.stringify([origin, id])}`;
+const doc = (text: string) => ({ type: "doc", content: textToNodes(text) });
+const outgoing = [{ id: "first", text: "Not delivered", attachments: [] }];
+
+function openDraft(id: string) {
+  let draft!: ReturnType<typeof openComposerDraft>;
+  const dispose = mount(() => {
+    draft = openComposerDraft(origin, id);
+    return <View />;
+  });
+  return { draft, dispose };
+}
+
+test("a failed draft read cannot replace saved words and pending sends with an empty outbox", async () => {
+  const key = keyOf("read");
+  const saved = JSON.stringify({
+    doc: doc("Already saved"),
+    uploads: {},
+    outgoing,
+  });
+  await Storage.setItem(key, saved);
+  const read = Storage.getItem.bind(Storage);
+  Storage.getItem = async (id) => {
+    if (id === key) throw new Error("Cannot read");
+    return read(id);
+  };
+  const { draft, dispose } = openDraft("read");
+  try {
+    await draft.loaded;
+    Storage.getItem = read;
+    await draft.edit({ doc: doc("New typing") });
+    await draft.flushed();
+    expect(await read(key)).toBe(saved);
+    expect(draft.ready()).toBe(false);
+    expect(draft.safeToRestart()).toBe(false);
+    await draft.retryLoad();
+    expect(draft.ready()).toBe(true);
+    expect(docText(draft.doc()!)).toBe("Already saved");
+    expect(draft.outgoing()).toEqual(outgoing);
+    await draft.edit({ outgoing: [] });
+  } finally {
+    Storage.getItem = read;
+    dispose();
+    await Storage.removeItem(key);
+  }
+});
+
+test("malformed draft data is preserved until storage can be read again", async () => {
+  const key = keyOf("malformed");
+  await Storage.setItem(key, "{");
+  const { draft, dispose } = openDraft("malformed");
+  try {
+    await draft.loaded;
+    expect(draft.ready()).toBe(false);
+    expect(await Storage.getItem(key)).toBe("{");
+    await Storage.setItem(key, JSON.stringify({ outgoing: {} }));
+    await draft.retryLoad();
+    expect(draft.ready()).toBe(false);
+    await Storage.setItem(
+      key,
+      JSON.stringify({ doc: { type: "doc", content: [null] } }),
+    );
+    await draft.retryLoad();
+    expect(draft.ready()).toBe(false);
+    await Storage.setItem(key, JSON.stringify({ doc: doc("Repaired") }));
+    await draft.retryLoad();
+    expect(docText(draft.doc()!)).toBe("Repaired");
+  } finally {
+    dispose();
+    await Storage.removeItem(key);
+  }
+});
+
+test("v1 survives a failed migration and retires only after the draft and outbox are durable", async () => {
+  const legacy = keyOf("migrate", "v1");
+  const key = keyOf("migrate");
+  const old = JSON.stringify({
+    text: "Earlier draft",
+    attachments: [],
+    outgoing,
+  });
+  await Storage.setItem(legacy, old);
+  const write = Storage.setItem.bind(Storage);
+  Storage.setItem = async (id, value) => {
+    if (id === key) throw new Error("Storage full");
+    await write(id, value);
+  };
+  const { draft, dispose } = openDraft("migrate");
+  try {
+    await draft.loaded;
+    expect(await Storage.getItem(legacy)).toBe(old);
+    expect(await Storage.getItem(key)).toBe(null);
+    expect(draft.safeToRestart()).toBe(false);
+    Storage.setItem = write;
+    await draft.retrySave();
+    expect(await Storage.getItem(legacy)).toBe(null);
+    const saved = JSON.parse((await Storage.getItem(key))!);
+    expect(docText(saved.doc)).toBe("Earlier draft");
+    expect(saved.outgoing).toEqual(outgoing);
+    expect(draft.safeToRestart()).toBe(true);
+    await draft.edit({ outgoing: [] });
+  } finally {
+    Storage.setItem = write;
+    dispose();
+    await Storage.removeItem(key);
+    await Storage.removeItem(legacy);
+  }
+});

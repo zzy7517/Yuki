@@ -18,6 +18,7 @@
  * `missing` is that the file was deleted.
  */
 import type { TaskWorkspaceTreeResult } from "@yuki/client-contracts";
+import { LINE_CHARS_MAX, rowsOf } from "@yuki/reposcan/workspace-ops";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { messageOf } from "../store";
@@ -26,9 +27,7 @@ import {
   gitFailed,
   isRepository,
   knownToGit,
-  LINE_CHARS_MAX,
   readCheckoutEntry,
-  rowsOf,
   type Checkout,
 } from "./workspace-git";
 

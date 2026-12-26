@@ -22,6 +22,16 @@
 
 全局 Leader 的 SQLite 预检会同时查个人和项目历史。如果查询中识别出域名、带扩展名的文件路径或数字任务编号（如 #450、TASK-450），候选记录必须包含其中至少一个完整标识符。HTTP(S) 链接可匹配历史里的裸域名。高频标识符只用来核对其他稀有词召回的记录。片段优先保留该标识符。时间等普通数字表达不强制匹配，普通项目单聊沿用原有预检规则。见[预检回归测试](../../apps/host/test/memory-log-plugin.test.ts)。
 
+## SQLite 日志增量同步
+
+已运行预览版 `0074-message-history-revisions` 的主机按[完整旧名和 SQL 摘要](../../apps/host/src/db.ts)识别此次迁移，保留已有修订号。主线的 `0074-interactive-artifacts` 独立执行。见[两种升级路径的测试](../../apps/host/test/db.test.ts)。
+
+[MemoryLogStore.syncFromHost](../../apps/host/src/plugins/memory-log/store.ts) 按行号追踪新增消息，另记还没完成的回复。编辑重跑会在原问题上改文字，删除旧回复后还可能复用行号。[主库迁移 0075](../../apps/host/src/migrations/0075-message-history-revisions.sql) 记录删除过的最大行号。新消息复用旧行号时递增接收会话的历史修订号，即使消息发往另一个会话也能补齐。修改已完成消息的正文会递增会话历史修订号和该消息的文字修订号。重跑不改正文时，旧问题只记一次。
+
+同一次删尾后，复用旧行号的消息共用修订号。同步游标回到缩短后的末尾，后续追加的消息从新位置读取。下一次同步仅对历史修订号变化的可见会话补扫旧行号范围内的消息，未完成的替换回复跟踪到结束。已同步的问答和来源指针保留，索引按消息 ID 与文字修订号追加新证据。旧日志的修订号为零。补扫结果、游标与修订号在同一事务提交，失败下次重试。暂停期间仍由主库记录修订号，恢复时只补录主库仍保留的正文。
+
+[memory.readScope](../../apps/host/src/memory/product.ts) 通过 [MemoryLogPlugin.readScope](../../apps/host/src/plugins/memory-log/index.ts) 一次读取缓存和会话目录。启用索引时每次请求同步一次，核对当次的全局 Leader、项目、聊天与任务的可见性，跳过未变的会话元数据写入。同步失败向调用方报错。暂停时可读已保存的数据，没有日志库时直接返回空列表。验证见[记忆日志测试](../../apps/host/test/memory-log-plugin.test.ts)。
+
 ## 阅读已保存的记忆
 
 在桌面聊天的[右侧边栏](../../apps/client/src/pages/chat/conversation-panel.tsx)或手机的[聊天信息](../../apps/client/src/pages/chat/conversation-info.tsx)中，展开[个人记忆或项目记忆](../../apps/client/src/pages/chat/memory-panel.tsx)即可阅读和刷新。默认收起，旧主机未提供 `conversations.readMemory` 时隐藏。面板按需请求内容，记忆正文不进入聊天列表、消息记录或通用状态推送。关闭长期记忆后，未提供 `memory.overview` 的旧主机在设置的记忆页仍可展开阅读已保存的个人长期记忆；当长期记忆与 SQLite 原始日志索引同时开启时，全局 Leader 与历史主聊天的记忆面板内提供「长期记忆 / 历史日志」切换器（通过 `conversations.readMemory` 的 `source` 参数分别读取），普通项目单聊直接读取本项目的 SQLite 原始日志与热缓存。重新开启后入口回到全局 Leader 的任务页签。项目记忆仍可在项目聊天阅读。

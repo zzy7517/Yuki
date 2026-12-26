@@ -6,7 +6,7 @@ import {
 } from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
-import type { Execution } from "../conversations/execution";
+import type { Execution, TurnStop } from "../conversations/execution";
 import type { Live, Sessions, StoredTurnContextSources } from "../sessions";
 import {
   INTERRUPTED_TURN_CONTINUATION_TEXT,
@@ -103,7 +103,7 @@ export class TaskConversation {
   remote = false;
   resumedGone = false;
   asked: boolean;
-  stopped?: "interrupt" | "closing" | "failed";
+  stopped?: TurnStop;
   stopError?: string | undefined;
   /** High-water `conversation_input.seq` captured when this run began or was stopped. */
   clearThroughSeq?: number | undefined;
@@ -131,17 +131,13 @@ export class TaskConversation {
   get opened() {
     return !!this.#execution;
   }
-  stop(
-    reason: "interrupt" | "closing" | "failed",
-    error?: string,
-    throughSeq?: number,
-  ) {
+  stop(reason: TurnStop, error?: string, throughSeq?: number) {
     if (this.stopped === undefined && throughSeq !== undefined) {
       this.clearThroughSeq = throughSeq;
     }
     this.stopped ??= reason;
     this.stopError ??= error;
-    this.#execution?.active?.stop();
+    this.#execution?.active?.stop(this.stopped);
   }
   trySteer(input: MessageView | { text: string }) {
     const work = this.#execution;

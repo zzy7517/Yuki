@@ -1248,23 +1248,28 @@ export class Engine {
         joinedReplies[agentId] = running.replyId;
       }
     }
-    const falls = planned.filter(
-      ({ agentId, join }) => join !== undefined && !joined.includes(agentId),
-    );
-    if (falls.length !== 0)
+    if (
+      planned.some(
+        ({ agentId, join }) => join !== undefined && !joined.includes(agentId),
+      )
+    )
       this.#store.transaction(() => {
+        // Stop can precede the runtime's rejection. These steers had no queue row
+        // to withdraw, so honor the original turn's stop before reserving a reply.
+        const wake = planned.filter(
+          ({ agentId, join }) => !joined.includes(agentId) && !join?.stopped,
+        );
         const nextData: Record<string, unknown> = {
           ...(this.#timeline.get(message.id)?.data ?? message.data),
-          woke: planned
-            .filter((target) => !joined.includes(target.agentId))
-            .map((target) => target.agentId),
+          woke: wake.map((target) => target.agentId),
           joined,
         };
         if (Object.keys(joinedReplies).length > 0)
           nextData.joinedReplies = joinedReplies;
         else delete nextData.joinedReplies;
         this.#timeline.setData(message.id, nextData);
-        for (const { agentId } of falls) reserve(message, agentId, true);
+        for (const { agentId, join } of wake)
+          if (join) reserve(message, agentId, true);
       });
     if (scheduler && !joined.length) scheduler.pump();
     const queueText = command ?? message.text;
@@ -1339,7 +1344,7 @@ export class Engine {
    * runtime is finishing its last output. */
   #joinable(conversationId: string, agentId: string): Running | undefined {
     const running = this.#running.get(laneKey(conversationId, agentId));
-    if (!running) return;
+    if (!running || running.stopped) return;
     const reply = this.#timeline.get(running.replyId);
     // Steering a local follow-up into a mirrored reply would send it off the host.
     if (
@@ -2209,8 +2214,12 @@ export class Engine {
       if (row.status === "queued")
         queued.set(row.id, this.#stopRow(row, withdrawals));
     }
-    if (withdrawals.length)
+    if (withdrawals.length) {
+      // A steer can be rejected while the runtime takes back held inputs. The
+      // stop already covers it, even though the session must not be aborted yet.
+      for (const row of rows) this.#runningFor(row)?.markStopping();
       await settlesWithin(Promise.all(withdrawals), this.#stopGraceMs);
+    }
     return rows.flatMap(
       (row) =>
         queued.get(row.id) ?? this.#stopRow(this.#timeline.get(row.id) ?? row),
@@ -2246,9 +2255,14 @@ export class Engine {
       ["working", "waiting_for_input"],
       "stopping",
     );
-    const running = this.#running.get(laneKey(row.conversationId, row.agentId));
-    if (running !== undefined && running.replyId === row.id) running.stop();
+    this.#runningFor(row)?.stop(this.#closing ? "closing" : "interrupt");
     return [this.#timeline.get(row.id) ?? row];
+  }
+
+  #runningFor(row: MessageRecord): Running | undefined {
+    if (row.agentId === null) return;
+    const running = this.#running.get(laneKey(row.conversationId, row.agentId));
+    return running?.replyId === row.id ? running : undefined;
   }
 
   /* ---------------------------------------------------------------- running */

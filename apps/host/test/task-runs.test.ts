@@ -1209,9 +1209,30 @@ describe("a task's execution chat", () => {
       expect((await remove(conversation.id)).removed).toBe(false);
       expect((await remove(id)).removed).toBe(true);
       const first = await upload("first.txt");
+      const finishUpload = {
+        taskId: made.id,
+        description: "Read this file.",
+        attachments: [first.id],
+        status: "todo",
+        initialAttachments: true,
+      };
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        description: "Edited elsewhere",
+      });
+      await expect(
+        world.call("tasks", "update", finishUpload),
+      ).rejects.toMatchObject({
+        problem: { code: "version_conflict" },
+      });
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        description: finishUpload.description,
+      });
       await world.call("tasks", "update", {
         taskId: made.id,
         title: "Read files",
+        initialAttachments: true,
         description: "Read this file.",
         attachments: [first.id],
         status: "todo",
@@ -1788,6 +1809,69 @@ describe("a task's run", () => {
       await world.stop();
     }
   });
+
+  it.each(["direct", "task"])(
+    "does not requeue a rejected steer after stop-all in a %s chat",
+    async (kind) => {
+      const worker = model(holds, says("New answer."));
+      const { world, task, conversation } = await yard({
+        runtimes: [claude(worker.turn)],
+        plain: true,
+      });
+      const peer = connect(`${world.host.url.replace("http://", "ws://")}/ws`);
+      const gate = latch();
+      const steer = vi
+        .spyOn(world.host.product.sessions, "steer")
+        .mockImplementationOnce(async () => {
+          await gate.wait;
+          return false;
+        });
+      try {
+        await peer.greeted;
+        const made =
+          kind === "task" ? await task({ title: "Start" }) : undefined;
+        const conversationId = made
+          ? (await page(world, made.id)).executionConversationId!
+          : conversation.id;
+        if (!made) await world.send({ conversationId, text: "Start" });
+        await until(() => worker.told.length === 1, "the first turn");
+        const pending = world.send({
+          conversationId,
+          text: "Old instruction.",
+        });
+        await until(
+          () => steer.mock.calls.length === 1,
+          "the outstanding steer",
+        );
+        await peer.wire.call("conversations", "stop", { conversationId });
+        const next = { conversationId, text: "New instruction." };
+        // A new task message can arrive while the old steer is still in flight.
+        if (made) await peer.wire.call("conversations", "send", next);
+        gate.open();
+        const result = await pending;
+        expect(result.joined).toEqual([]);
+        expect(result.message.data.joinedReplies).toBeUndefined();
+        expect(result.message.data.woke).toEqual([]);
+        expect(result.replies).toEqual([]);
+        if (made) {
+          await runIs(world, made.id, "interrupted", 0);
+          await runIs(world, made.id, "completed", 1);
+          expect(
+            world.host.product.tasks.board.detail(made.id)?.runs,
+          ).toHaveLength(2);
+        } else await world.send(next);
+        await until(() => worker.told.length === 2, "the new turn");
+        expect(worker.told[1]!.input).toContain("New instruction.");
+        if (made)
+          expect(worker.told[1]!.input).not.toContain("Old instruction.");
+      } finally {
+        gate.open();
+        steer.mockRestore();
+        peer.close();
+        await world.stop();
+      }
+    },
+  );
 
   it("stopping a task chat cancels the active turn once and clears its queued follow-up", async () => {
     const ada = model(holds);
@@ -3156,6 +3240,94 @@ describe("the queue", () => {
       for (const one of made) await runIs(world, one.id, "completed");
     } finally {
       for (const gate of gates) gate.open();
+      await world.stop();
+    }
+  });
+
+  it.each([
+    { when: "before", stop: false },
+    { when: "after", stop: false },
+    { when: "before", stop: true },
+  ])(
+    "delivers input sent $when upstream cancellation exactly once unless stopped (stop: $stop)",
+    async ({ when, stop }) => {
+      const worker = model(holds, says("Understood."));
+      const { world, task } = await yard({
+        runtimes: [claude(worker.turn)],
+        plain: true,
+      });
+      try {
+        const upstream = await task({ title: "Upstream" });
+        await until(() => worker.told.length === 1, "the upstream turn");
+        const downstream = await task({
+          title: "Downstream",
+          dependsOn: [{ task: "#1" }],
+        });
+        const { executionConversationId } = await page(world, downstream.id);
+        expect(runOf(world, downstream.id)?.queueReason).toBe("waiting_deps");
+        const send = () =>
+          world.sendTask(downstream.id, { text: "Do not edit project files." });
+        if (when === "before") await send();
+        await world.call("tasks", "update", {
+          taskId: upstream.id,
+          status: "cancelled",
+        });
+        await runIs(world, downstream.id, "interrupted");
+        if (when === "after") await send();
+        const detail = () =>
+          world.host.product.tasks.board.detail(downstream.id);
+        expect(detail()?.runs).toHaveLength(1);
+        expect(detail()?.status).toBe("blocked");
+        if (stop)
+          await world.call("conversations", "stop", {
+            conversationId: executionConversationId!,
+          });
+        await world.call("tasks", "removeDependency", {
+          taskId: downstream.id,
+          dependsOn: "#1",
+        });
+        await runIs(world, downstream.id, "completed", 1);
+        expect(detail()?.runs).toHaveLength(2);
+        expect(worker.told).toHaveLength(2);
+        expect(
+          worker.told[1]!.input.match(/Do not edit project files\./g) ?? [],
+        ).toHaveLength(stop ? 0 : 1);
+      } finally {
+        await world.stop();
+      }
+    },
+  );
+
+  it("waits for dependencies when a message wakes a never-started task", async () => {
+    const gate = latch();
+    const worker = model(async (turn, tools) => {
+      await holdsUntil(turn, gate);
+      await finishes("Ready.")(turn, tools);
+    }, says("Received."));
+    const { world, task } = await yard({
+      runtimes: [claude(worker.turn)],
+      plain: true,
+    });
+    try {
+      await task({ title: "Upstream" });
+      await until(() => worker.told.length === 1, "the upstream turn");
+      const downstream = await task({
+        title: "Downstream",
+        dependsOn: [{ task: "#1" }],
+      });
+      const first = (await page(world, downstream.id)).runs[0]!;
+      await world.call("tasks", "interrupt", {
+        taskId: downstream.id,
+        runId: first.id,
+      });
+      await world.sendTask(downstream.id, { text: "Include tests." });
+      const detail = world.host.product.tasks.board.detail(downstream.id);
+      expect(detail?.runs[1]?.queueReason).toBe("waiting_deps");
+      gate.open();
+      await runIs(world, downstream.id, "completed", 1);
+      expect(worker.told[1]!.input).toContain("Include tests.");
+    } finally {
+      gate.open();
       await world.stop();
     }
   });
@@ -9681,6 +9853,42 @@ it("keeps an automatic Bug Review draft stable after a preference change", async
 });
 
 describe("later status during execution", () => {
+  it("keeps a task parked during startup silent through finish_task", async () => {
+    const worker = model(finishes("Finished quietly."));
+    const { world, task } = await yard({
+      runtimes: [claude(worker.turn)],
+      plain: true,
+    });
+    const gate = latch();
+    const sessions = world.host.product.sessions;
+    const probe = sessions.refusedOf.bind(sessions);
+    const delayed = vi
+      .spyOn(sessions, "refusedOf")
+      .mockImplementationOnce(async (...args) => {
+        await gate.wait;
+        return probe(...args);
+      });
+    try {
+      const made = await task({ title: "Park during startup" });
+      await page(world, made.id);
+      await runIs(world, made.id, "starting");
+      await world.call("tasks", "update", { taskId: made.id, status: "later" });
+      await taskIs(world, made.id, "later");
+      gate.open();
+      await runIs(world, made.id, "completed");
+      expect(world.host.product.tasks.board.detail(made.id)?.status).toBe(
+        "later",
+      );
+      expect(
+        logOf(world, made.id).filter((entry) => entry.kind === "status"),
+      ).toHaveLength(1);
+    } finally {
+      gate.open();
+      delayed.mockRestore();
+      await world.stop();
+    }
+  });
+
   it("does not interrupt an active run, stays later silently after finish_task, and resumes to in_progress only on user message", async () => {
     const finishGate = latch();
     let turns = 0;

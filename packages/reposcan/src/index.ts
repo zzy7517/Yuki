@@ -41,7 +41,6 @@ export {
   type DepsOutcome,
   DEPS_CACHE_VERSION,
   DEPS_INSTALL_TIMEOUT_MS,
-  DepsTidy,
   depsRoot,
   evictStale,
   findInstallPoints,
@@ -51,6 +50,7 @@ export {
   MAX_KEPT_PER_DIRECTORY,
   prepareDeps,
 } from "./deps";
+export { DepsTidy } from "./deps-tidy";
 export {
   byName,
   MAX_DEPTH,

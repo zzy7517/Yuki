@@ -2,6 +2,7 @@ import type {
   AttachmentView,
   ConversationResults,
   MemberView,
+  MessageView,
   MessageArtifactCitation,
 } from "@yuki/client-contracts";
 import type { DocNode, UploadState } from "@yuki/client-contracts/composer-doc";
@@ -21,11 +22,12 @@ import {
   effect,
   lifecycle,
   signal,
+  type Signal,
   Storage,
   untracked,
 } from "nsh";
 import { showToast } from "../../components/toast";
-import { localizedText, uiText } from "../../i18n";
+import { uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { hostIdentity } from "../../services/host-storage-key";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
@@ -87,14 +89,68 @@ interface Draft {
 }
 const empty = (): Draft => ({ doc: null, uploads: {}, outgoing: [] });
 
+type SavedDraft = Partial<Draft> & Parameters<typeof legacyDraftToDoc>[0];
+
+function validNode(node: DocNode): boolean {
+  return (
+    typeof node?.type === "string" &&
+    (node.text === undefined || typeof node.text === "string") &&
+    (node.content === undefined ||
+      (Array.isArray(node.content) && node.content.every(validNode)))
+  );
+}
+
+function validAttachment(file: AttachmentView) {
+  return typeof file?.id === "string";
+}
+
+/** Missing optional fields are compatible with older versions. Invalid storage is not an empty draft. */
+function parseDraft(raw: string): SavedDraft {
+  const saved = JSON.parse(raw) as SavedDraft;
+  if (!saved || typeof saved !== "object" || Array.isArray(saved))
+    throw new Error("Unreadable composer draft");
+  const { doc, uploads, outgoing, text, prefix, attachments } = saved;
+  if (
+    (doc != null && (doc.type !== "doc" || !validNode(doc))) ||
+    (uploads !== undefined &&
+      (!uploads ||
+        typeof uploads !== "object" ||
+        Array.isArray(uploads) ||
+        !Object.values(uploads).every(validAttachment))) ||
+    (outgoing !== undefined &&
+      (!Array.isArray(outgoing) ||
+        outgoing.some(
+          (item) =>
+            typeof item?.id !== "string" ||
+            typeof item.text !== "string" ||
+            !Array.isArray(item.attachments) ||
+            !item.attachments.every(validAttachment),
+        ))) ||
+    (text !== undefined && typeof text !== "string") ||
+    (prefix !== undefined && !Array.isArray(prefix)) ||
+    (attachments !== undefined &&
+      (!Array.isArray(attachments) || !attachments.every(validAttachment)))
+  )
+    throw new Error("Unreadable composer draft");
+  return saved;
+}
+
 type Host = ReturnType<typeof useHost>;
 
 /** How long doc-only typing edits wait before persisting to `Storage`. */
 const DRAFT_DEBOUNCE_MS = 300;
 
+/** A text-only history edit never shares the normal editor, undo history or upload queue. */
+export interface RewindDraft {
+  message: MessageView;
+  doc?: DocNode;
+  sending: Signal<boolean>;
+}
+
 /** What one draft needs of another to take over what it kept. */
 interface DraftSource {
   loaded: Promise<void>;
+  ready: () => boolean;
   value: () => Draft;
   edit: (patch: Partial<Draft>) => Promise<void>;
   release: () => void;
@@ -172,7 +228,10 @@ function createDraft(
    * A user message of the conversation being edited to rewind from: the next send calls
    * `conversations.rewind` with this id instead of appending a new row.
    */
-  const rewinding = signal<string | undefined>(undefined);
+  const rewinding = signal<RewindDraft | undefined>(undefined);
+  // A queue lock, recall or in-place edit needs the mounted editor and its stashed draft.
+  const queueOwnsEditor = signal<(() => boolean) | undefined>(undefined);
+  const canRewind = () => ready() && !rewinding() && !queueOwnsEditor()?.();
   /**
    * The page asked for the box to be emptied: counted, so each ask is one (a `/clear` agreed to
    * after the host asked what it would reach).
@@ -194,17 +253,21 @@ function createDraft(
   let writeVersion = 0;
   let dirty = false;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-  let failedWrite = false;
+  const failedWrite = signal(false);
+  const readFailed = signal(false);
+  let migrating = false;
+  let hydrated = initial !== undefined;
   const unused = () =>
     !users &&
     !dirty &&
     debounceTimer === undefined &&
-    !failedWrite &&
+    !failedWrite() &&
+    !rewinding() &&
     !busy() &&
     !uploading() &&
     // A failed upload keeps its bytes here for a retry, in this chat, while the app runs.
     (!queue.failed() || (workspace !== undefined && !workspace.accepted)) &&
-    ready() &&
+    (ready() || readFailed()) &&
     !untracked(outgoing).some((item) => !item.failure);
   function release() {
     if (!unused()) return;
@@ -242,55 +305,58 @@ function createDraft(
     adopt({ ...initial, outgoing: initial.outgoing.map(unplaced) });
     ready.set(true);
   }
-  const loading = index;
-  const read = initial ? Promise.resolve(null) : readStored(key);
-  const loaded = read
-    .then(async (raw) => {
-      if (initial) return;
-      if (raw) {
-        const saved = JSON.parse(raw) as Partial<Draft>;
-        adopt({
-          pendingAgentId: saved.pendingAgentId,
-          pendingModel: saved.pendingModel,
-          doc: saved.doc ?? null,
-          uploads: saved.uploads ?? {},
-          sticky: saved.sticky,
-          outgoing: Array.isArray(saved.outgoing)
-            ? saved.outgoing.map(unplaced)
-            : [],
-        });
-        if (loading && loading === index && key.startsWith(loading.prefix))
-          loading.entries.set(key, snapshotDraft());
-        return;
-      }
-      // The composer before the editor kept `{ text, prefix, attachments }`: read it once.
-      const old = await readStored(legacyKey);
-      if (!old) return;
-      const saved = JSON.parse(old) as Record<string, unknown>;
-      const { doc: legacyDoc, uploads: legacyUploads } =
-        legacyDraftToDoc(saved);
+  async function hydrate() {
+    if (initial) return;
+    const loading = index;
+    const raw = await readStored(key);
+    if (raw !== null) {
+      const saved = parseDraft(raw);
       adopt({
-        doc: legacyDoc,
-        uploads: Object.fromEntries(
-          Object.entries(legacyUploads).flatMap(([id, state]) =>
-            state.state === "done" ? [[id, state.attachment]] : [],
-          ),
-        ),
-        sticky: saved.sticky as StickyTarget | undefined,
-        outgoing: Array.isArray(saved.outgoing)
-          ? (saved.outgoing as Outgoing[]).map(unplaced)
-          : [],
+        ...empty(),
+        ...saved,
+        outgoing: (saved.outgoing ?? []).map(unplaced),
       });
-      await edit({});
-      await Storage.removeItem(legacyKey);
-    })
-    .catch(() => {})
-    .then(() => handed)
-    .then(() => undefined)
-    .finally(() => {
-      ready.set(true);
-      release();
+      if (loading && loading === index && key.startsWith(loading.prefix))
+        loading.entries.set(key, snapshotDraft());
+      return;
+    }
+    const old = await readStored(legacyKey);
+    if (old === null) return;
+    const saved = parseDraft(old);
+    const { doc: legacyDoc, uploads: legacyUploads } = legacyDraftToDoc(saved);
+    adopt({
+      doc: legacyDoc,
+      uploads: Object.fromEntries(
+        Object.entries(legacyUploads).flatMap(([id, state]) =>
+          state.state === "done" ? [[id, state.attachment]] : [],
+        ),
+      ),
+      sticky: saved.sticky,
+      outgoing: (saved.outgoing ?? []).map(unplaced),
     });
+    migrating = true;
+    dirty = true;
+    await flush();
+  }
+
+  function load() {
+    readFailed.set(false);
+    return hydrate().then(
+      () => {
+        hydrated = true;
+      },
+      () => readFailed.set(true),
+    );
+  }
+  let reading = load();
+  async function finishLoading() {
+    await reading;
+    await handed;
+    if (!readFailed()) ready.set(true);
+    release();
+  }
+  let loaded = finishLoading();
+
   function flush(): Promise<void> {
     if (debounceTimer !== undefined) {
       clearTimeout(debounceTimer);
@@ -308,6 +374,7 @@ function createDraft(
         if (writeVersion !== version) return;
         const blank = !next.doc || isBlankDoc(next.doc);
         if (
+          migrating ||
           !blank ||
           Object.keys(next.uploads).length ||
           next.sticky ||
@@ -316,21 +383,27 @@ function createDraft(
           next.outgoing.length
         ) {
           await Storage.setItem(key, JSON.stringify(next));
+          // Only this completed write can retire the old key. Retry both operations on failure.
+          if (migrating) {
+            await Storage.removeItem(legacyKey);
+            migrating = false;
+          }
           if (index && key.startsWith(index.prefix))
             index.entries.set(key, next);
         } else {
           await Storage.removeItem(key);
           if (index && key.startsWith(index.prefix)) index.entries.delete(key);
         }
-        failedWrite = false;
+        failedWrite.set(false);
       })
       .catch(() => {
-        failedWrite = true;
+        failedWrite.set(true);
       })
       .finally(() => release());
     return writes;
   }
   function edit(patch: Partial<Draft>) {
+    if (!hydrated) return writes;
     batch(() => {
       if ("pendingAgentId" in patch) pendingAgentId.set(patch.pendingAgentId);
       if ("pendingModel" in patch) pendingModel.set(patch.pendingModel);
@@ -379,8 +452,34 @@ function createDraft(
     rewinding,
     clearing,
     clear,
-    loaded,
+    get loaded() {
+      return loaded;
+    },
     ready,
+    readFailed,
+    failedWrite,
+    retrySave() {
+      if (failedWrite()) dirty = true;
+      return flush();
+    },
+    retryLoad() {
+      if (readFailed()) {
+        reading = load();
+        loaded = finishLoading();
+      }
+      return loaded;
+    },
+    canRewind,
+    guardRewind(ownsEditor: () => boolean) {
+      queueOwnsEditor.set(ownsEditor);
+      cleanup(() => {
+        if (untracked(queueOwnsEditor) === ownsEditor)
+          queueOwnsEditor.set(undefined);
+      });
+    },
+    beginRewind(message: MessageView) {
+      if (canRewind()) rewinding.set({ message, sending: signal(false) });
+    },
     busy,
     uploading,
     states,
@@ -398,7 +497,7 @@ function createDraft(
       )
         return false;
       return (
-        !failedWrite &&
+        !failedWrite() &&
         !dirty &&
         debounceTimer === undefined &&
         ready() &&
@@ -407,6 +506,7 @@ function createDraft(
         !queue.failed() &&
         !editing() &&
         !retracting() &&
+        !queueOwnsEditor()?.() &&
         !rewinding()
       );
     },
@@ -446,7 +546,8 @@ function createDraft(
      */
     takeFrom(other: DraftSource) {
       const move = () =>
-        other.loaded.then(() => {
+        Promise.all([reading, other.loaded]).then(async () => {
+          if (readFailed() || !other.ready()) return;
           const mine = snapshotDraft();
           const theirs = untracked(other.value);
           const failed = theirs.outgoing.filter((item) => item.failure);
@@ -461,20 +562,24 @@ function createDraft(
             !theirs.pendingModel
           )
             return;
-          other.edit({
-            pendingAgentId: undefined,
-            pendingModel: undefined,
-            doc: null,
-            outgoing: theirs.outgoing.filter((item) => !item.failure),
-            sticky: undefined,
-          });
-          edit({
+          await edit({
             doc:
               !mine.doc || isBlankDoc(mine.doc)
                 ? (words ?? mine.doc)
                 : mine.doc,
             outgoing: [...mine.outgoing, ...failed],
             sticky: mine.sticky ?? theirs.sticky,
+          });
+          if (failedWrite()) return;
+          // While the target was saving, another send could have failed on the source.
+          const current = untracked(other.value);
+          other.edit({
+            pendingAgentId: undefined,
+            pendingModel: undefined,
+            doc: current.doc === theirs.doc ? null : current.doc,
+            outgoing: current.outgoing.filter((item) => !failed.includes(item)),
+            sticky:
+              current.sticky === theirs.sticky ? undefined : current.sticky,
           });
           other.release();
         });

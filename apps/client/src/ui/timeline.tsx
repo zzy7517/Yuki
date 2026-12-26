@@ -1,6 +1,6 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
-import { touchScreen } from "../components/menu";
+import { touchScreen } from "../components/pointer";
 import { StatusDot } from "../components/status-dot";
 import { colors, focusRing, row } from "../components/theme";
 import { border, control, space, weight } from "../components/tokens";

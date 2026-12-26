@@ -22,7 +22,7 @@ import type {
 } from "@yuki/client-contracts";
 import { gitEnv } from "@yuki/reposcan";
 import type { Registry } from "@yuki/runtimes";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRemoteSchedules } from "../src/daemon/schedules";
 
 const dirs: string[] = [];
@@ -36,11 +36,15 @@ function makeFakeRegistry(
   replyText: string,
   mode: "ok" | "ask" = "ok",
   onPrompt?: (text: string) => Promise<void> | void,
+  onInstall?: () => Promise<void>,
 ): Registry {
   let seq = 0;
   const runtime = {
     id: "claude",
-    installation: async () => ({ kind: "available", version: "1.0.0" }),
+    installation: async () => {
+      await onInstall?.();
+      return { kind: "available", version: "1.0.0" };
+    },
     session: async () => {
       const observers = new Set<EventObserver>();
       const sessionId = `remote-sess-${++seq}`;
@@ -199,6 +203,11 @@ describe("remote independent schedules", () => {
 
     const pulled = await reloaded.pullRuns();
     expect(pulled.runs).toHaveLength(1);
+    expect(pulled.runs[0]?.definition).toMatchObject({
+      prompt: spec.prompt,
+      cron: spec.cron,
+      maxRuns: 1,
+    });
     expect(pulled.runs[0]?.output).toBe(
       "Repository is clean: 0 failing checks.",
     );
@@ -1484,70 +1493,87 @@ describe("remote independent schedules", () => {
     await manager.stop();
   });
 
-  it("aborts run before spawning runtime session when paused during async statCwd", async () => {
-    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-revoke-"));
-    const cwd = join(root, "repo");
-    mkdirSync(cwd, { recursive: true });
-    dirs.push(root);
+  it.each(["statCwd", "installation", "missingDirectory", "pause-resume"])(
+    "revokes a run paused during %s",
+    async (phase) => {
+      const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-revoke-"));
+      const cwd = join(root, "repo");
+      mkdirSync(cwd, { recursive: true });
+      dirs.push(root);
 
-    const clock = Date.parse("2026-06-01T09:00:00.000Z");
-    let prompted = 0;
-    let releaseStat!: () => void;
-    let statEntered!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      statEntered = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      releaseStat = resolve;
-    });
-    const manager = createRemoteSchedules({
-      root,
-      registry: makeFakeRegistry("ok", "ok", () => {
-        prompted += 1;
-      }),
-      login: emptyLogin,
-      now: () => clock,
-      statCwd: async () => {
-        statEntered();
-        await gate;
-        return { isDirectory: () => true };
-      },
-      log: () => undefined,
-      onRunUpdated: () => undefined,
-    });
-    await manager.init();
+      const clock = Date.parse("2026-06-01T09:00:00.000Z");
+      let prompted = 0;
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const wait = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const manager = createRemoteSchedules({
+        root,
+        registry: makeFakeRegistry(
+          "ok",
+          "ok",
+          () => {
+            prompted += 1;
+          },
+          phase === "installation" ? wait : undefined,
+        ),
+        login: emptyLogin,
+        now: () => clock,
+        statCwd: async () => {
+          if (phase !== "installation") await wait();
+          if (phase === "missingDirectory")
+            throw Object.assign(new Error("gone"), { code: "ENOENT" });
+          return { isDirectory: () => true };
+        },
+        log: () => undefined,
+        onRunUpdated: () => undefined,
+      });
+      await manager.init();
 
-    const spec: RemoteScheduleSpec = {
-      id: "sched-revoke",
-      name: "Revoked mid-setup",
-      prompt: "Check repo",
-      cwd,
-      runtimeId: "claude",
-      model: null,
-      thinkingLevel: null,
-      cron: "0 9 * * *",
-      timezone: "UTC",
-      isolation: "local",
-      archiveOnFinish: true,
-      maxRuns: null,
-      status: "active",
-      nextRunAt: clock,
-      runCount: 0,
-      updatedAt: clock,
-    };
-    await manager.sync([spec]);
-    await manager.tick(clock);
-    await entered;
-    await manager.upsert({
-      ...spec,
-      status: "paused",
-      nextRunAt: null,
-      updatedAt: clock + 1,
-    });
-    releaseStat();
-    await manager.stop();
+      const spec: RemoteScheduleSpec = {
+        id: "sched-revoke",
+        name: "Revoked mid-setup",
+        prompt: "Check repo",
+        cwd,
+        runtimeId: "claude",
+        model: null,
+        thinkingLevel: null,
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        isolation: "local",
+        archiveOnFinish: true,
+        maxRuns: null,
+        status: "active",
+        nextRunAt: clock,
+        runCount: 0,
+        updatedAt: clock,
+      };
+      await manager.sync([spec]);
+      await manager.tick(clock);
+      await entered.promise;
+      await manager.upsert({
+        ...spec,
+        status: "paused",
+        nextRunAt: null,
+        updatedAt: clock + 1,
+      });
+      const nextRunAt = clock + 86400000;
+      if (phase === "pause-resume")
+        await manager.upsert({ ...spec, nextRunAt, updatedAt: clock + 2 });
+      gate.resolve();
+      try {
+        await vi.waitFor(() => expect(manager.hasInFlightRuns()).toBe(false));
+      } finally {
+        await manager.stop();
+      }
 
-    expect(prompted).toBe(0);
-    expect((await manager.pullRuns()).runs).toEqual([]);
-  });
+      expect(prompted).toBe(0);
+      const pulled = await manager.pullRuns();
+      expect(pulled.runs).toEqual([]);
+      if (phase === "pause-resume")
+        expect(pulled.schedules[0]?.nextRunAt).toBe(nextRunAt);
+    },
+  );
 });

@@ -789,7 +789,8 @@ export class Artifacts {
       );
     }
 
-    const title = (input.title?.trim() || existing?.title || "").trim();
+    const requestedTitle = input.title?.trim() || null;
+    const title = requestedTitle ?? existing?.title ?? "";
     if (title === "") {
       throw new Refusal("bad_title", "an artifact needs a non-empty title");
     }
@@ -939,11 +940,13 @@ export class Artifacts {
               { artifactId: id, currentVersion: row.current_version },
             );
           }
+          // A rename can commit while the bytes are staged without changing current_version.
+          // Only an explicit title change may replace the title in the committed row.
           this.#store.run(
             `UPDATE artifact
-             SET title = ?, current_version = ?, updated_at = ?, archived_at = NULL
+             SET title = COALESCE(?, title), current_version = ?, updated_at = ?, archived_at = NULL
              WHERE id = ?`,
-            title,
+            requestedTitle,
             nextVersion,
             now,
             id,
@@ -1550,7 +1553,6 @@ export class Artifacts {
         {
           artifactId: existing.id,
           expectedVersion: existing.currentVersion,
-          title: existing.title,
           filename: source.filename,
           contentType: source.contentType,
           summary: summary?.trim() || `Restored from v${version}`,

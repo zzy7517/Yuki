@@ -18,7 +18,7 @@ import { Selectable } from "../ui/selectable";
 import { Regular } from "./density";
 import { hasVisibleProgress, ProgressStack } from "./progress-notification";
 import { screenInsets } from "./safe-area";
-import { Icon, Label } from "./text";
+import { Icon, Label } from "../ui/text";
 import { colors, fill, row, Screen } from "./theme";
 import { hasToasts, ToastStack } from "./toast";
 import {

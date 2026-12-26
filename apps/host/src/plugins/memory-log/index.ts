@@ -53,7 +53,7 @@ export type {
 export interface MemoryLogPluginDeps {
   dataDir: string;
   hostDb: DB;
-  resolvers: HostSyncResolvers;
+  resolvers: HostSyncResolvers | (() => HostSyncResolvers);
   warn: (line: string) => void;
   refine?: (
     sessionId: string,
@@ -109,9 +109,9 @@ export class MemoryLogPlugin implements HostPlugin {
   activate(ctx: HostPluginContext): void {
     this.#controller = new AbortController();
     this.#active = true;
-    const store = this.#ensureStore();
+    this.#ensureStore();
     try {
-      store.syncFromHost(this.#deps.hostDb, this.#deps.resolvers);
+      this.syncStrict();
     } catch (error) {
       ctx.warn(
         `initial host sync failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -174,9 +174,10 @@ export class MemoryLogPlugin implements HostPlugin {
   /** Sync new host records into L2/L1 and propagate errors to callers tracking sync health. */
   syncStrict(): { syncedEvents: number; touchedSessions: string[] } {
     if (!this.#active) return { syncedEvents: 0, touchedSessions: [] };
+    const { hostDb, resolvers } = this.#deps;
     return this.#ensureStore().syncFromHost(
-      this.#deps.hostDb,
-      this.#deps.resolvers,
+      hostDb,
+      typeof resolvers === "function" ? resolvers() : resolvers,
     );
   }
 
@@ -284,6 +285,23 @@ export class MemoryLogPlugin implements HostPlugin {
     }
     return this.#withExistingReadableStore([], (store) =>
       store.listHotCache(scopes, { includeInactive }),
+    );
+  }
+
+  /** Both parts of the browser page use the same refresh and the same connection. */
+  readScope(
+    scope: string,
+    options: { includeInactive: boolean; sessionLimit: number },
+  ): { entries: MemoryCacheEntry[]; sessions: SessionSummaryRow[] } {
+    if (this.#active) this.syncStrict();
+    return this.#withExistingReadableStore(
+      { entries: [], sessions: [] },
+      (store) => ({
+        entries: store.listHotCache([scope], {
+          includeInactive: options.includeInactive,
+        }),
+        sessions: store.listSessions([scope], { limit: options.sessionLimit }),
+      }),
     );
   }
 
