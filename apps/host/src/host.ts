@@ -48,6 +48,7 @@ import {
   registerProduct,
 } from "./product";
 import type { TaskBrowsersDeps } from "./tasks/browser";
+import type { LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
 import { startMcp, type McpService } from "./mcp";
 import { Sessions } from "./sessions";
 import { type SkillsService, startSkills } from "./skills";
@@ -170,6 +171,8 @@ export interface HostOptions {
         "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
       >
     | undefined;
+  /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
+  leaderReportBatch?: LeaderReportBatchConfig | undefined;
   /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS) to connect outbound to. */
   relay?:
     | {
@@ -508,6 +511,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
     conversationTools,
     browserTools,
     ...(options.browsers === undefined ? {} : { browsers: options.browsers }),
+    ...(options.leaderReportBatch === undefined
+      ? {}
+      : { leaderReportBatch: options.leaderReportBatch }),
     placements,
     usageHook,
     pricing,

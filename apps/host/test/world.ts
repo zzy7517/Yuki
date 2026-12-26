@@ -185,6 +185,8 @@ export interface WorldOptions {
   rustAcceleration?: HostOptions["rustAcceleration"];
   /** Optional embedded browser test overrides forwarded to `startHost`. */
   browsers?: HostOptions["browsers"];
+  /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
+  leaderReportBatch?: HostOptions["leaderReportBatch"];
 }
 
 /** A host on a scratch directory, with one client on it, and what the host said to its log. */
@@ -230,6 +232,9 @@ export class World {
         ? {}
         : { rustAcceleration: options.rustAcceleration }),
       ...(options.browsers === undefined ? {} : { browsers: options.browsers }),
+      ...(options.leaderReportBatch === undefined
+        ? {}
+        : { leaderReportBatch: options.leaderReportBatch }),
     });
     const client = connect(`${host.url.replace("http://", "ws://")}/ws`);
     await client.greeted;

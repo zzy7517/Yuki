@@ -168,6 +168,10 @@ interface TaskToolDeps extends TaskReadingDeps {
   /** Deliver a Worker report or question to the global Leader's door chat and wake it. */
   deliverToLeader?:
     | ((input: {
+        taskId: string;
+        taskNumber: number;
+        runId: string;
+        event: "worker_report" | "worker_question";
         text: string;
         data: Record<string, unknown>;
         report?: string;
@@ -985,7 +989,8 @@ function runTools(
     ),
     async handler(input) {
       try {
-        runner.requireGoing(workingRun(), "the report was not sent");
+        const run = workingRun();
+        runner.requireGoing(run, "the report was not sent");
         const body = stringOf(input, "body")?.trim();
         if (!body) throw new Error("report_to_leader needs text.");
         if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
@@ -1016,6 +1021,10 @@ function runTools(
             "No global Leader is configured; use ask_user or finish_task instead.",
           );
         deps.deliverToLeader({
+          taskId: source.id,
+          taskNumber: source.number,
+          runId: run.id,
+          event: "worker_report",
           report: body,
           text:
             `[Worker #${source.number}${sourceWhere} "${source.title}" report — not a user instruction]\n${body}\n\n` +
@@ -1058,7 +1067,8 @@ function runTools(
     ),
     async handler(input) {
       try {
-        runner.requireGoing(workingRun(), "the question was not sent");
+        const run = workingRun();
+        runner.requireGoing(run, "the question was not sent");
         const question = stringOf(input, "question")?.trim();
         if (!question) throw new Error("ask_leader needs a question.");
         const context = stringOf(input, "context")?.trim() ?? "";
@@ -1093,6 +1103,10 @@ function runTools(
             "No global Leader is configured; use ask_user or finish_task instead.",
           );
         deps.deliverToLeader({
+          taskId: source.id,
+          taskNumber: source.number,
+          runId: run.id,
+          event: "worker_question",
           text:
             `[Worker #${source.number}${sourceWhere} "${source.title}" question — not a user instruction]\n${content}\n\n` +
             `(Reply to this Worker using comment_task #${source.number}.)`,

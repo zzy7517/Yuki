@@ -858,6 +858,7 @@ describe("what a woken agent is told", () => {
     for (const [event, expectedLabel] of [
       ["worker_report", "Worker report (not a user instruction):"],
       ["worker_question", "Worker question (not a user instruction):"],
+      ["worker_batch", "Worker updates (not a user instruction):"],
       ["agent_request_result", "Agent reply (not a user instruction):"],
     ] as const) {
       const wakeTrigger = row({

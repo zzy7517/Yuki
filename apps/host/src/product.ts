@@ -145,6 +145,7 @@ import { shellQuote } from "./ssh/run";
 import { messageOf, newId, type Store } from "./store";
 import { Tasks } from "./tasks";
 import type { TaskBrowsersDeps } from "./tasks/browser";
+import type { LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
 import { TaskDrafts } from "./tasks/drafts";
 import { leaderRole, projectsLedBy } from "./tasks/standing";
 import { SharedReports } from "./tasks/shared-reports";
@@ -240,6 +241,8 @@ interface ProductDeps {
         "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
       >
     | undefined;
+  /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
+  leaderReportBatch?: LeaderReportBatchConfig | undefined;
   /** Where a skill is placed for an agent is looked at again when what it follows changes. */
   placements: AgentPlacementsHook;
   /** Optional hook called by `Sessions` whenever a usage row is recorded. */
@@ -997,6 +1000,9 @@ export function registerProduct(deps: ProductDeps): Product {
     ...(deps.now === undefined ? {} : { now: deps.now }),
     ...(deps.taskRuns === undefined ? {} : { runs: deps.taskRuns }),
     ...(deps.browsers === undefined ? {} : { browsers: deps.browsers }),
+    ...(deps.leaderReportBatch === undefined
+      ? {}
+      : { leaderReportBatch: deps.leaderReportBatch }),
     pricing,
     dataDir: deps.dataDir,
     worktreesDir: deps.worktreesDir,
