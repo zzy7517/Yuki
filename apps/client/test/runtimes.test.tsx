@@ -184,6 +184,23 @@ test("an open runtime shows its sign-in, plan usage, models and token usage", as
   expect(app.texts()).toContain("Sign in again to read usage · not_logged_in");
 });
 
+test("hosts without agents.runtimes never offer a probe in groups or the page header", async () => {
+  const app = await open("./fixtures/beta-settings.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 840,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/multi",
+  });
+  await app.press("label:Runtimes");
+  await app.waitFor("role:tab[MacBook]");
+  expect(app.shows("label:Check again")).toBe(false);
+  await app.press("role:tab[MacBook]");
+  expect(app.texts().join("\n")).toContain("This host can't list runtimes yet");
+  expect(app.shows("label:Check again")).toBe(false);
+  app.dispose();
+});
+
 test("Check again asks that machine with fresh: true", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,

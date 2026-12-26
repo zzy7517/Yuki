@@ -228,8 +228,9 @@ export function RuntimeRefresh(props: {
   machine: MachineView;
   phone: boolean;
 }) {
+  const host = useHost();
   return (
-    <If when={reachable(props.machine)}>
+    <If when={host.can("agents.runtimes") && reachable(props.machine)}>
       <Button
         label={uiText("runtimesCheckAgain")}
         tone="ghost"

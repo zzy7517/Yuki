@@ -175,7 +175,11 @@ export function createRuntimeListing() {
         ? all.find((item) => item.kind === "primary")
         : all.find((item) => item.id === id);
     if (!machine || !reachable(machine)) return undefined;
-    if (!(machine.id in lists()) && !asked.has(machine.id)) {
+    if (
+      host.can("agents.runtimes") &&
+      !(machine.id in lists()) &&
+      !asked.has(machine.id)
+    ) {
       asked.add(machine.id);
       void ask(machine, false);
     }
