@@ -188,7 +188,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [任务页](../../apps/client/src/pages/tasks/tasks.tsx)沿用 `tasks.list` 和 `tasks.archived`，按项目、执行者、父任务限定范围；全局任务页只保留「总览」与「列表」（以及已归档视图），单项目页直接展示「列表」，不再提供看板与计划视图。[overviewOf](../../apps/client/src/pages/tasks/overview-model.ts) 按任务 ID 去重，未归档记录优先。默认列出未归档任务，包括已取消项。输入搜索词时也检索范围内的归档记录。各视图共用 `taskMatcher`，空格分隔的词需全部命中，单独的 `#数字` 只匹配任务本身的编号。
 
-[需求与运行分类](../../apps/client/src/pages/chat/leader-tasks-model.ts)沿用 `classifyLeaderTask`。待回复取自主机 `nextAction`、收件箱问题或执行会话的待答交互。可验收、前置取消待决定和运行失败也排入待我处理。只有启动或运行中的执行任务算运行中。其他未结束项在等待中，已归档项不计入这些队列。
+[需求与运行分类](../../apps/client/src/pages/chat/leader-tasks-model.ts)沿用 `classifyLeaderTask`。待回复取自主机 `nextAction`、收件箱问题或执行会话的待答交互。待答交互按 `taskId` 计入总览并暂停对应的侧栏运行环，旧主机未给任务 ID 时才用活跃 Session 匹配。可验收、前置取消待决定和运行失败也排入待我处理。只有启动或运行中的执行任务算运行中。其他未结束项在等待中，已归档项不计入这些队列。
 
 [BoardTaskView.completedAt](../../packages/client-contracts/src/tasks.ts) 仅在当前状态为 `done` 且有状态记录时提供。[SELECT_TASK](../../apps/host/src/tasks/store.ts) 按写入顺序取最近一条状态记录的时间，[viewOf](../../apps/host/src/tasks/board.ts) 随原列表下发。按客户端本地自然日计数，归档保留，评论不改写，重开移出，再完成按新时间计一次。旧主机缺失时间时不从更新时间推断。仅有时间未知的完成记录时显示未知，有当日记录时只计可证实的数量。
 
