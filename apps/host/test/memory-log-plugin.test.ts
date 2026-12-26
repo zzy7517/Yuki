@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ConversationResults,
+  MemoryResults,
   ProjectResults,
   TaskResults,
 } from "@yuki/client-contracts";
@@ -3867,6 +3868,272 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       await world.stop();
       rmSync(dirA, { recursive: true, force: true });
       rmSync(dirB, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("supports Settings Memory Document Browser (memory.*) with strict scope isolation, storage overview, note lifecycle, long-term reads while disabled, and paginated session transcripts", async () => {
+    const dirs = ["a", "b", "arch", "del"].map((k) =>
+      tempDir(`yuki-mem-browser-${k}-`),
+    );
+    const [dirA, dirB, dirArch, dirDel] = dirs as [
+      string,
+      string,
+      string,
+      string,
+    ];
+    const runtime = runtimeOf("claude", (turn) => {
+      if (turn.input.startsWith("You are a memory processor.")) {
+        const fact = turn.input.includes("alpha-long-term")
+          ? "Alpha prefers strict types"
+          : "User prefers concise Chinese answers";
+        turn.say(`<observations>\n* ${fact}\n</observations>`);
+      } else {
+        turn.say(`ack: ${turn.input.slice(0, 40)}`);
+      }
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const mem = <A extends keyof MemoryResults>(
+        action: A,
+        args: Record<string, unknown> = {},
+      ) => world.call<MemoryResults[A]>("memory", action, args);
+      const sendDone = async (conversationId: string, text: string) => {
+        const sent = await world.send({ conversationId, text });
+        await world.settled(conversationId, sent.replies[0]!.id, "done");
+      };
+
+      expect(world.ops()).toEqual(
+        expect.arrayContaining([
+          "memory.overview",
+          "memory.readScope",
+          "memory.setNote",
+          "memory.removeNote",
+          "memory.restoreNote",
+          "memory.readEvents",
+          "memory.searchSessions",
+          "memory.readSession",
+        ]),
+      );
+
+      const agent = await world.agent("Ada", "claude");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
+      const privateChat = (await world.freeChat("Bob", "claude")).conversation;
+      const mkProj = async (path: string, name: string) =>
+        (
+          await world.call<ProjectResults["create"]>("projects", "create", {
+            path,
+            name,
+          })
+        ).project;
+      const [projA, projB, projArch, projDel] = await Promise.all([
+        mkProj(dirA, "Alpha"),
+        mkProj(dirB, "Beta"),
+        mkProj(dirArch, "Archived"),
+        mkProj(dirDel, "Deleted"),
+      ]);
+      await world.call("projects", "update", {
+        projectId: projArch.id,
+        archived: true,
+      });
+      await world.call("projects", "update", {
+        projectId: projDel.id,
+        archived: true,
+      });
+      await world.call("projects", "delete", { projectId: projDel.id });
+
+      const scopeA = projectScope(projA.id);
+      const scopeB = projectScope(projB.id);
+
+      // Fresh overview does not create an empty memory-log.db and excludes archived/deleted/agent_home
+      const emptyOv = await mem("overview");
+      expect(emptyOv.dbPath.endsWith("memory-log.db")).toBe(true);
+      expect(emptyOv.dbSizeBytes).toBe(0);
+      expect(existsSync(emptyOv.dbPath)).toBe(false);
+      expect(emptyOv.scopes.map((s) => s.scope)).toEqual([
+        PERSONAL,
+        scopeA,
+        scopeB,
+      ]);
+
+      for (const bad of [
+        projectScope(projArch.id),
+        projectScope(projDel.id),
+        projectScope(privateChat.projectId),
+        "project-missing",
+        `conv:${home.id}`,
+        "task:123",
+      ]) {
+        await expect(mem("readScope", { scope: bad })).rejects.toThrow(
+          /personal memory or an active project/iu,
+        );
+      }
+      await expect(mem("readScope", { scope: "" })).rejects.toThrow(
+        /needs scope/iu,
+      );
+
+      // Record real chats under Mastra + SQLite, then disable Mastra to verify offline long-term reads
+      await world.call("conversations", "setMemory", {
+        enabled: true,
+        provider: "mastra",
+        agentId: agent.id,
+        logIndexEnabled: true,
+      });
+      const chatA = (await world.workerChat(projA.id, agent.id)).id;
+      world.host.store.run(
+        "UPDATE conversation SET main = 1 WHERE id = ?",
+        chatA,
+      );
+      await sendDone(home.id, "Personal preference marker: nebula_home_42");
+      await sendDone(chatA, "alpha-long-term: zenith_alpha_99 deploy rule");
+      await sendDone(chatA, "Second alpha turn with extra context");
+      await sendDone(privateChat.id, "Private secret chat should never appear");
+      while (world.host.product.memory.view().pending > 0) {
+        await world.host.product.memory.flush();
+      }
+      await world.call("conversations", "setMemory", { enabled: false });
+
+      const personalData = await mem("readScope", { scope: PERSONAL });
+      const alphaData = await mem("readScope", { scope: scopeA });
+      expect(personalData.longTerm?.enabled).toBe(false);
+      expect(personalData.longTerm?.text).toContain(
+        "User prefers concise Chinese answers",
+      );
+      expect(personalData.longTerm?.text).not.toContain(
+        "Alpha prefers strict types",
+      );
+      expect(alphaData.longTerm?.text).toContain("Alpha prefers strict types");
+      expect(alphaData.longTerm?.text).not.toContain(
+        "User prefers concise Chinese answers",
+      );
+
+      // Search & source evidence strictly isolated per scope
+      const alphaHits = await mem("searchSessions", {
+        scope: scopeA,
+        query: "zenith_alpha_99",
+      });
+      expect(alphaHits.hits.length).toBeGreaterThan(0);
+      expect(
+        (
+          await mem("searchSessions", {
+            scope: scopeB,
+            query: "zenith_alpha_99",
+          })
+        ).hits,
+      ).toEqual([]);
+      expect(
+        (
+          await mem("searchSessions", {
+            scope: PERSONAL,
+            query: "Private secret chat",
+          })
+        ).hits,
+      ).toEqual([]);
+
+      const alphaEvId = alphaHits.hits[0]!.eventId;
+      const { entry: alphaNote } = await mem("setNote", {
+        scope: scopeA,
+        key: "Deploy rule",
+        value: "Always run CI before deploy",
+        sourceEventIds: [alphaEvId],
+      });
+      await mem("setNote", {
+        scope: PERSONAL,
+        key: "Language",
+        value: "Reply in Chinese",
+      });
+      expect(
+        (await mem("readEvents", { scope: scopeA, eventIds: [alphaEvId] }))
+          .events[0]?.text,
+      ).toContain("zenith_alpha_99");
+      expect(
+        (await mem("readEvents", { scope: PERSONAL, eventIds: [alphaEvId] }))
+          .events,
+      ).toEqual([]);
+
+      // Remove & restore lifecycle with cross-scope rejection
+      expect(
+        (await mem("removeNote", { scope: PERSONAL, id: alphaNote.id }))
+          .removed,
+      ).toBe(false);
+      expect(
+        (await mem("removeNote", { scope: scopeA, id: alphaNote.id })).removed,
+      ).toBe(true);
+      expect(
+        (await mem("readScope", { scope: scopeA, includeInactive: false }))
+          .entries,
+      ).toEqual([]);
+      expect(
+        (await mem("readScope", { scope: scopeA, includeInactive: true }))
+          .entries[0]?.status,
+      ).toBe("invalidated");
+      expect(
+        (await mem("restoreNote", { scope: PERSONAL, id: alphaNote.id }))
+          .restored,
+      ).toBe(false);
+      expect(
+        (await mem("restoreNote", { scope: scopeA, id: alphaNote.id })).entry
+          ?.status,
+      ).toBe("active");
+
+      // Paginated transcript + >16KB event_blobs slice reading + cross-scope refusal
+      const sid = alphaData.sessions[0]!.id;
+      const hugeId = world.host.product.memoryLog.store().appendEvent({
+        sessionId: sid,
+        ts: Date.now(),
+        role: "tool",
+        kind: "tool_result",
+        toolName: "shell",
+        content: `HUGE_BEGIN_${"x".repeat(20_000)}_HUGE_END`,
+      });
+      assert.isNumber(hugeId);
+      const p1 = await mem("readSession", {
+        scope: scopeA,
+        sessionId: sid,
+        fromSeq: 1,
+        toSeq: 2,
+      });
+      expect(p1.events).toHaveLength(2);
+      expect(p1.hasMore).toBe(true);
+      const all = [...p1.events];
+      for (let seq = p1.nextFromSeq; seq !== null; ) {
+        const next = await mem("readSession", {
+          scope: scopeA,
+          sessionId: sid,
+          fromSeq: seq,
+          toSeq: seq + 49,
+        });
+        all.push(...next.events);
+        seq = next.nextFromSeq;
+      }
+      expect(all.find((e) => e.id === hugeId)?.hasFullText).toBe(true);
+      const slice = (
+        await mem("readEvents", {
+          scope: scopeA,
+          eventIds: [hugeId],
+          offset: 0,
+          limit: 1000,
+        })
+      ).events[0];
+      expect(slice?.text.startsWith("HUGE_BEGIN_")).toBe(true);
+      expect(slice?.hasMore).toBe(true);
+      await expect(
+        mem("readSession", { scope: scopeB, sessionId: sid }),
+      ).rejects.toThrow(/Session not found/iu);
+
+      const ov = await mem("overview");
+      expect(ov.dbSizeBytes).toBeGreaterThan(0);
+      expect(ov.longTermDbPath?.endsWith("leader-memory.db")).toBe(true);
+      expect(ov.longTermDbSizeBytes).toBeGreaterThan(0);
+      expect(ov.totalNotes).toBe(2);
+      expect(ov.totalSessions).toBeGreaterThanOrEqual(2);
+      expect(ov.scopes.find((s) => s.scope === scopeA)?.notesCount).toBe(1);
+    } finally {
+      await world.stop();
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
 });
