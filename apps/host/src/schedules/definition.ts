@@ -103,6 +103,41 @@ export function scheduleTarget(
   };
 }
 
+/** Recheck after resolving the executor, immediately before writing the plan. */
+export function verifyTarget(
+  deps: Pick<ScheduleContext, "projects" | "agents" | "primaryMachineId">,
+  target: Target,
+  executor: Executor,
+): void {
+  const project = deps.projects.get(target.projectId);
+  if (
+    !project ||
+    project.archived ||
+    !effectiveDirectoriesOf(project).some(
+      (dir) =>
+        dir.id === target.directoryId && dir.machineId === target.machineId,
+    )
+  ) {
+    throw new Refusal(
+      "version_conflict",
+      "Schedule target changed during setup",
+    );
+  }
+  if (executor.agentId === null) return;
+  const agent = deps.agents.get(executor.agentId);
+  if (
+    !agent ||
+    agent.systemRole !== null ||
+    (agent.machineId ?? deps.primaryMachineId) !== target.machineId ||
+    agent.runtime !== executor.runtimeId
+  ) {
+    throw new Refusal(
+      "version_conflict",
+      "Schedule executor changed during setup",
+    );
+  }
+}
+
 export function changedBinding(
   current: ScheduleRecord,
   latest: ScheduleRecord,

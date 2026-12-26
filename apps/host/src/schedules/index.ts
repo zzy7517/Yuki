@@ -21,6 +21,7 @@ import {
   resolveExecutor,
   scheduleTarget,
   scheduleText,
+  verifyTarget,
 } from "./definition";
 import { LocalSchedules } from "./local";
 import { RemoteSchedules } from "./remote";
@@ -212,6 +213,7 @@ export class HostSchedules implements SchedulePlans {
       model: input.model ?? null,
       thinkingLevel: input.thinkingLevel ?? null,
     });
+    verifyTarget(this.#deps, target, executor);
     const now = this.#deps.now();
     const paused = input.initialStatus === "paused";
     const nextRunAt = nextTrigger(text, now);
@@ -265,6 +267,7 @@ export class HostSchedules implements SchedulePlans {
           "version_conflict",
           "Schedule executor or target changed during update",
         );
+      verifyTarget(this.#deps, target, executor);
     }
 
     // Rebase omitted fields on the plan as it stands after resolving the executor.

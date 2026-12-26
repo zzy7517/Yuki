@@ -2306,3 +2306,80 @@ it("merges only supplied schedule fields after resolving an executor", async () 
     h.close();
   }
 });
+
+it.each([
+  ["create", "target project is archived"],
+  ["move", "target project is archived"],
+  ["create", "selected agent is deleted"],
+  ["move", "selected agent is deleted"],
+] as const)(
+  "rejects %s if the %s while the runtime is resolving",
+  async (action, change) => {
+    const h = createHarness({
+      clock: () => Date.parse("2026-06-01T09:00:00Z"),
+    });
+    const resolving = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const origin =
+        action === "move"
+          ? await h.schedules.createSchedule({
+              projectId: h.project.id,
+              agentId: h.agent.id,
+              cron: "0 9 * * *",
+              prompt: "Keep original target",
+            })
+          : undefined;
+      const target = h.projects.ensure({
+        name: "Destination",
+        path: join(h.dir, "destination"),
+        machineId: h.primary.id,
+        git: false,
+      }).record;
+      h.bindings.resolve = async () => {
+        resolving.resolve();
+        await release.promise;
+        return h.agent;
+      };
+      const selected =
+        change === "selected agent is deleted"
+          ? h.agents.create({
+              name: "Destination reviewer",
+              runtime: "claude",
+              machineId: h.primary.id,
+            })
+          : undefined;
+      const executor = {
+        projectId: target.id,
+        agentId: selected?.id ?? null,
+        runtimeId: "claude",
+      };
+      const pending = origin
+        ? h.schedules.updateSchedule({ id: origin.id, ...executor })
+        : h.schedules.createSchedule({
+            ...executor,
+            cron: "0 9 * * *",
+            prompt: "Never start",
+          });
+      if (selected) {
+        // A named agent is resolved synchronously. Delete it before the
+        // awaiting caller resumes and commits the plan.
+        h.agents.delete(selected.id);
+        h.projects.clearDeletedAgent(selected.id);
+        h.schedules.onAgentDeleted(selected.id);
+      } else {
+        await resolving.promise;
+        h.projects.update(target.id, { archived: true });
+        await h.schedules.onProjectArchived(target.id);
+        release.resolve();
+      }
+      await expect(pending).rejects.toMatchObject({
+        problem: { code: "version_conflict" },
+      });
+      expect(h.schedules.listViews()).toEqual(origin ? [origin] : []);
+    } finally {
+      release.resolve();
+      h.close();
+    }
+  },
+);
