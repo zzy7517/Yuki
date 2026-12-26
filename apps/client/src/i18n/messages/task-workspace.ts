@@ -33,6 +33,10 @@ export const taskWorkspaceMessages = {
   workspaceMetadata: ["No text changes", "无文本改动"],
   workspaceWorking: ["Uncommitted", "未提交"],
   workspaceBranchChanges: ["Committed", "已提交"],
+  workspaceChangesAll: ["All", "全部"],
+  workspaceChangesCode: ["Code", "代码"],
+  workspaceChangesDocs: ["Docs", "文档"],
+  workspaceChangesTests: ["Tests", "测试"],
   workspaceFoldContext: ["Fold context", "折叠上下文"],
   workspaceShowContext: ["Show context", "显示上下文"],
   workspaceExpandLines: [
@@ -40,6 +44,7 @@ export const taskWorkspaceMessages = {
     "展开隐藏的 {{count}} 行",
   ],
   workspaceViewAll: ["View all", "查看全部"],
+  workspaceViewDiffs: ["View diffs", "查看差异"],
   workspaceCollapseAllFiles: ["Collapse all files", "折叠全部文件"],
   workspaceExpandAllFiles: ["Expand all files", "展开全部文件"],
   workspacePrevFile: ["Previous file", "上一个文件"],
@@ -282,6 +287,11 @@ export const taskWorkspaceMessages = {
   /** What the message line says while it is empty: a prompt to write one. */
   workspaceCommitPrompt: ["Commit", "提交"],
   workspaceCommitAction: ["Commit changes", "提交更改"],
+  workspaceCommitAll: ["Commit all changes", "提交全部更改"],
+  workspaceCommitRepo: [
+    "Commit all changes in {{repo}}",
+    "提交「{{repo}}」中的全部更改",
+  ],
   // A commit that was not made says so first, then why (DESIGN §13).
   workspaceCommitNothing: [
     "The commit was not made. There is nothing to commit in the workspace",
