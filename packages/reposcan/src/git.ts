@@ -13,6 +13,8 @@
  * ran again, a copy each, before both asked here.
  */
 
+import type { GitRunner } from "./worktree";
+
 /** What an environment says that is not for git: another repository, or a language. */
 const NOT_FOR_GIT =
   /^(?:GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_PREFIX|LANGUAGE|LANG|LC_.*)$/;
@@ -23,6 +25,39 @@ export const CLEANUP_STATUS_ARGS = [
   "--porcelain",
   "--untracked-files=normal",
 ] as const;
+
+/** A tag can shadow a branch, or survive its deletion. Require an explicit tag for cleanup. */
+export async function cleanupBaseRef(
+  runner: GitRunner,
+  cwd: string,
+  base: string,
+): Promise<string | null> {
+  if (base.startsWith("-")) return null;
+  if (
+    base === "HEAD" ||
+    base.startsWith("refs/") ||
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(base)
+  )
+    return base;
+  const answer = await runner.ask(
+    [
+      "-c",
+      "core.warnAmbiguousRefs=true",
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--symbolic-full-name",
+      "--end-of-options",
+      base,
+    ],
+    cwd,
+    "checking the worktree base for an unambiguous branch",
+  );
+  const ref = answer.ok ? answer.stdout.trim() : "";
+  return ref.startsWith("refs/heads/") || ref.startsWith("refs/remotes/")
+    ? ref
+    : null;
+}
 
 /** Non-interactive git overrides shared by worktree and host git commands. */
 export const NON_INTERACTIVE_GIT_ENV = {

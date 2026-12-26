@@ -804,6 +804,60 @@ describe("base branch upstream sync on first-time worktree creation", () => {
     return gitOut(cwd, "rev-parse", "HEAD");
   }
 
+  it("avoids tags at allocation and follows the actual upstream branch when a tag appears later", async () => {
+    const dir = scratch();
+    const projectPath = repository(join(dir, "project"));
+    const runner = runnerOf("remote");
+    const shared = {
+      projectPath,
+      root: join(dir, "worktrees"),
+      projectId: "x",
+    };
+    const branchName = "yuki/add-cache";
+    gitOut(projectPath, "tag", branchName);
+    const first = await prepareWorktree(runner, {
+      ...shared,
+      number: 1,
+      branchName,
+    });
+    expect(first.branch).toBe("yuki/add-cache-2");
+
+    gitOut(projectPath, "tag", first.branch);
+    const tip = commitFile(first.path, "feature", "added", "Upstream");
+    const resumed = await prepareWorktree(runner, {
+      ...shared,
+      number: 1,
+      branchName,
+      place: first.path,
+      known: first.branch,
+    });
+    expect(resumed.branch).toBe(first.branch);
+    gitOut(projectPath, "worktree", "remove", first.path);
+    const restored = await prepareWorktree(runner, {
+      ...shared,
+      number: 1,
+      branchName,
+      known: first.branch,
+    });
+    expect(gitOut(restored.path, "branch", "--show-current")).toBe(
+      first.branch,
+    );
+    expect(gitOut(restored.path, "rev-parse", "HEAD")).toBe(tip);
+    const next = await prepareWorktree(runner, {
+      ...shared,
+      number: 2,
+      branchName: "yuki/test-cache",
+      base: first.branch,
+      baseTaskNumber: 1,
+    });
+    expect(next.baseSync).toMatchObject({
+      status: "fixed",
+      baseRef: first.branch,
+      startCommit: tip,
+    });
+    expect(gitOut(next.path, "rev-parse", "HEAD")).toBe(tip);
+  });
+
   it("uses task identity for a renamed dependency, but refuses a missing explicit branch", async () => {
     const dir = scratch();
     const projectPath = repository(join(dir, "project"));

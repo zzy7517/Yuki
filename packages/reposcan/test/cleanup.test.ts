@@ -622,6 +622,47 @@ describe("taking a worktree away", () => {
     expect(branchesOf(project)).toEqual([]);
   });
 
+  it("keeps an unmerged branch even if its namesake tag has landed via squash", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    const runner = runnerOf("host");
+    const branch = "yuki/add-cache";
+    git(work, "branch", "-m", branch);
+    writeFileSync(join(work, "README.md"), "landed");
+    git(work, "commit", "-qam", "Upstream");
+    git(project, "merge", "-q", "--squash", branch);
+    git(project, "commit", "-qm", "Squash");
+    git(work, "tag", branch);
+    writeFileSync(join(work, "README.md"), "private follow-up");
+    git(work, "commit", "-qam", "Private");
+    const tip = git(work, "rev-parse", "HEAD");
+    const input = { projectPath: project, path: work, branch };
+    const facts = await inspectWorktree(runner, input);
+    expect(
+      await takeAwayWorktree(runner, { ...input, deleteBranch: true }),
+    ).toEqual({
+      result: "removed",
+      branch: "kept",
+    });
+    expect(git(project, "rev-parse", "refs/heads/" + branch)).toBe(tip);
+    expect(facts.branch).toBe(branch);
+  });
+
+  it("does not infer a merge from a tag named like the base branch", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    const runner = runnerOf("remote");
+    writeFileSync(join(work, "README.md"), "private");
+    git(work, "commit", "-qam", "Private");
+    git(work, "tag", "main");
+    const input = { path: work, projectPath: project };
+    expect(
+      (await inspectWorktree(runner, { ...input, base: "main" })).ahead,
+    ).toBeNull();
+    expect(
+      (await inspectWorktree(runner, { ...input, base: "refs/heads/main" }))
+        .ahead,
+    ).toBe(1);
+  });
+
   it("deletes a squash-merged branch when asked, and keeps it when unmerged", async () => {
     const dir = scratch();
     const { project, work } = projectWithWorktree(dir);

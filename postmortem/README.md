@@ -94,3 +94,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 040  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](040-shared-worktree-task-number.md)                                  | —             |
 | 041  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](041-deleted-task-branch-reused.md)                                     | #408          |
 | 042  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](042-shared-layer-workspace-collision.md)                            | #408          |
+| 043  | 2026-12-27 | [同名标签让清理误判任务分支已合入](043-tag-shadowed-task-branch.md)                                           | #408          |

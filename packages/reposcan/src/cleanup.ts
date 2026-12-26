@@ -69,7 +69,7 @@ import {
   parseWorktreeDir,
   taskNumberIn,
 } from "./branches";
-import { CLEANUP_STATUS_ARGS } from "./git";
+import { CLEANUP_STATUS_ARGS, cleanupBaseRef } from "./git";
 import { layerOverlaySizes } from "./layerfs/storage";
 import { byName } from "./scan";
 import {
@@ -188,9 +188,9 @@ export async function inspectWorktree(
       said: said ?? "the directory is not in a work tree",
     };
   const on = await ask(
-    ["rev-parse", "--abbrev-ref", "HEAD"],
+    ["branch", "--show-current"],
     path,
-    "could not read the worktree (rev-parse --abbrev-ref HEAD)",
+    "could not read the current worktree branch",
   );
   const head = await ask(
     ["rev-parse", "HEAD"],
@@ -209,7 +209,7 @@ export async function inspectWorktree(
   const atRisk = await atRiskFiles(runner, { path, checkout }, ask);
   return {
     state: "present",
-    branch: on === null ? null : on.trim() === "HEAD" ? null : on.trim(),
+    branch: on?.trim() || null,
     head: head === null ? null : head.trim(),
     changed: status === null ? null : countChanges(status),
     ahead,
@@ -264,14 +264,17 @@ const baseOf = (
  */
 async function baseThere(
   runner: GitRunner,
-  input: Pick<InspectInput, "base">,
+  input: Pick<InspectInput, "base" | "path">,
   checkout: string | undefined,
 ): Promise<string | null> {
   const base = baseOf(input, checkout);
-  if (base === null || checkout === undefined) return base;
-  if (taskNumberIn(base) === undefined) return base;
+  if (base === null) return null;
+  if (checkout === undefined || taskNumberIn(base) === undefined)
+    return cleanupBaseRef(runner, checkout ?? input.path, base);
   try {
-    return (await taskBranchExists(runner, checkout, base)) ? base : "HEAD";
+    return (await taskBranchExists(runner, checkout, base))
+      ? `refs/heads/${base}`
+      : "HEAD";
   } catch {
     return null;
   }
@@ -840,10 +843,11 @@ export async function takeAwayWorktree(
           "could not read the worktree's base (rev-parse --verify)",
         );
   const baseCommit = commit?.ok === true ? commit.stdout.trim() : "";
+  const branchRef = `refs/heads/${branch}`;
   const ahead =
     baseCommit !== ""
       ? await runner.ask(
-          ["rev-list", "--count", `${baseCommit}..${branch}`],
+          ["rev-list", "--count", `${baseCommit}..${branchRef}`],
           at,
           "could not read the worktree's base (rev-list --count)",
         )
@@ -851,7 +855,7 @@ export async function takeAwayWorktree(
   if (ahead?.ok !== true) return { result: "removed", branch: "kept" };
   const byAncestry = ahead.stdout.trim() === "0";
   if (!byAncestry) {
-    const landed = await landedInBase(runner, at, baseCommit, branch);
+    const landed = await landedInBase(runner, at, baseCommit, branchRef);
     if (!landed) return { result: "removed", branch: "kept" };
     if (await branchCheckedOutElsewhere(runner, at, branch))
       return { result: "removed", branch: "kept" };

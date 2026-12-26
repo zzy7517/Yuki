@@ -170,6 +170,7 @@ it.skipIf(process.platform === "win32")(
       branchName: "yuki/add-cache",
     };
     const first = await prepareWorktree(runner, { ...shared, number: 1 });
+    git(first.path, "tag", first.branch);
     writeFileSync(join(first.path, "f"), "changed");
     git(first.path, "commit", "-qam", "upstream");
     const tip = git(first.path, "rev-parse", "HEAD");
@@ -657,6 +658,12 @@ it.skipIf(process.platform === "win32")(
     expect(git(first.path, "rev-parse", "HEAD")).toBe(tip);
     expect(git(first.path, "status", "--porcelain")).toBe("");
     git(project(), "fetch", first.path, "HEAD:refs/heads/landed");
+    git(project(), "tag", "main", "landed");
+    expect(await takeAwayWorktree(runner, { ...input, base: "main" })).toEqual({
+      result: "removed",
+      branch: "kept",
+    });
+    await make(1);
     expect(
       await takeAwayWorktree(runner, { ...input, base: "landed" }),
     ).toEqual({ result: "removed", branch: "deleted" });

@@ -30,7 +30,7 @@ import {
   lockfileKeyFrom,
   prepareDeps,
 } from "../deps";
-import { CLEANUP_STATUS_ARGS, gitEnv } from "../git";
+import { CLEANUP_STATUS_ARGS, cleanupBaseRef, gitEnv } from "../git";
 import { nonInteractiveRemoteGitArgs } from "../remote-git";
 import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
 import { LayerCli, layerBinary, parseLayerCliError } from "./cli";
@@ -1231,7 +1231,7 @@ export async function prepareLayer(
                 cli,
                 input,
                 source,
-                base,
+                `refs/heads/${base}`,
                 branch,
                 registerTaskRecord,
               ),
@@ -1671,15 +1671,23 @@ export async function takeLayer(
       )) === branchRef &&
       (await git(runner, path, "branch", "--show-current")) === layer.branch;
     // Never drop the only copy of a commit. Verify ancestry in the original project itself.
-    const landed =
+    const base =
       input.deleteBranch &&
       onlyTask &&
       input.branch === layer.branch &&
-      !input.base?.trim().startsWith("-") &&
+      input.projectPath
+        ? await cleanupBaseRef(
+            runner,
+            input.projectPath,
+            input.base?.trim() || "HEAD",
+          )
+        : null;
+    const landed =
+      base &&
       input.projectPath &&
       (
         await runner.ask(
-          ["merge-base", "--is-ancestor", head, input.base?.trim() || "HEAD"],
+          ["merge-base", "--is-ancestor", head, base],
           input.projectPath,
           "checking the task branch",
         )

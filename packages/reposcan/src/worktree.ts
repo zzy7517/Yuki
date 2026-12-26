@@ -986,10 +986,15 @@ async function resolveBaseSync(
     input.baseTaskNumber !== undefined ||
     taskNumberFromBranch(from) !== undefined
   ) {
-    const oid = await resolveCommit(runner, cwd, from);
-    if (oid === undefined) return undefined;
+    // A short ref can resolve to a tag even when a branch exists.
+    const oid = await resolveCommit(runner, cwd, `refs/heads/${from}`);
+    if (oid === undefined)
+      throw new WorktreeFailure(
+        "The upstream task branch could not be read.",
+        from,
+      );
     return {
-      start: from,
+      start: oid,
       sync: {
         status: "fixed",
         baseRef: from,
@@ -1185,9 +1190,9 @@ export async function prepareWorktree(
       if (input.branchName !== undefined && remembered !== path)
         return alternate();
       const on = await ask(
-        ["rev-parse", "--abbrev-ref", "HEAD"],
+        ["branch", "--show-current"],
         path,
-        "could not make the worktree (rev-parse --abbrev-ref HEAD)",
+        "could not read the current worktree branch",
       )
         .then((out) => out.trim())
         .catch(() => "");
@@ -1216,6 +1221,7 @@ export async function prepareWorktree(
       ? branchNames(input.number, input.projectId)
       : [preferred];
   let candidates: Iterable<string> = names;
+  const tags = new Set<string>();
   if (preferred !== undefined) {
     if (!isValidTaskBranchName(preferred))
       throw new WorktreeFailure(
@@ -1231,16 +1237,18 @@ export async function prepareWorktree(
         `refs/heads/${namespace}*/**`,
         `refs/remotes/*/${namespace}*`,
         `refs/remotes/*/${namespace}*/**`,
+        `refs/tags/${namespace}*/**`,
       ],
       input.projectPath,
       "could not list existing task branches",
     );
-    candidates = taskBranchCandidates(preferred, [
-      ...refs
-        .split(/\r?\n/)
-        .map((ref) => ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, "")),
-      ...(input.reservedBranches ?? []),
-    ]);
+    const occupied = [...(input.reservedBranches ?? [])];
+    for (const ref of refs.split(/\r?\n/)) {
+      if (ref.startsWith("refs/tags/"))
+        tags.add(ref.slice("refs/tags/".length));
+      else occupied.push(ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, ""));
+    }
+    candidates = taskBranchCandidates(preferred, occupied);
   }
   if (
     known &&
@@ -1251,6 +1259,7 @@ export async function prepareWorktree(
       known,
     );
   for (const branch of candidates) {
+    if (tags.has(branch)) continue;
     const exists = await taskBranchExists(runner, input.projectPath, branch);
     if (exists && branch !== known) continue;
     // The path comes before the base only once the branch is new (`worktree add -b <branch>
@@ -1283,12 +1292,16 @@ export async function prepareWorktree(
       )
         ? await resolveBaseSync(runner, input.projectPath, from, input)
         : undefined;
-    const startRef = resolved?.start ?? from;
+    const startRef =
+      resolved?.start ??
+      (from && input.baseTaskNumber !== undefined
+        ? `refs/heads/${from}`
+        : from);
     const mounted = await layer(
       branch,
-      exists ? branch : base,
+      exists ? `refs/heads/${branch}` : base,
       baseGone,
-      resolved?.start,
+      exists ? undefined : startRef,
     );
     if (mounted === "occupied") return alternate();
     if (mounted) {
