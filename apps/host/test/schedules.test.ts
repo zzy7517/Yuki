@@ -1315,84 +1315,263 @@ describe("host schedules", () => {
     }
   });
 
-  it.each(["bound", "unowned", "conflicting", "known"])(
+  function remoteReceipt(
+    id: string,
+    scheduleId: string,
+    clock: number,
+  ): RemoteScheduleRun {
+    return {
+      id,
+      scheduleId,
+      trigger: "schedule",
+      scheduledFor: clock,
+      startedAt: clock,
+      finishedAt: clock + 1_000,
+      status: "succeeded",
+      runtimeId: "claude",
+      cwd: "/srv/gone",
+      nativeSessionId: null,
+      output: "done",
+      error: null,
+      targetGone: false,
+      nextRunAt: null,
+      scheduleStatus: "active",
+      runCount: 1,
+    };
+  }
+
+  const ownership = [
+    "bound",
+    "unowned",
+    "conflicting",
+    "different directory",
+    "conflicting receipt",
+    "known",
+  ] as const;
+  function remoteSchedule(
+    kind: (typeof ownership)[number],
+    onSync?: () => Promise<void>,
+  ) {
+    const calls: { method: string; params: Record<string, unknown> }[] = [];
+    const runs: RemoteScheduleRun[] = [];
+    const machineId = "shared";
+    let existing:
+      | { id: string; owner?: { projectId: string; directoryId: string } }
+      | undefined;
+    const program = {
+      hello: {
+        capabilities: [
+          "schedules.sync",
+          "schedules.pullRuns",
+          "schedules.upsert",
+          "schedules.delete",
+          ...(kind === "bound" ? ["schedules.bind"] : []),
+        ],
+      },
+      request: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "schedules.bind") return { bound: true };
+        if (method === "schedules.pullRuns")
+          return { runs, schedules: [existing] };
+        if (method === "schedules.sync") await onSync?.();
+        return { synced: true, deleted: true };
+      },
+    };
+    const connection = {
+      online: true,
+      list: () => [],
+      onChange: () => () => undefined,
+      program: () => (connection.online ? program : null),
+    };
+    const h = createHarness({
+      clock: () => 2,
+      sshOverride: connection as unknown as SshHosts,
+    });
+    try {
+      h.store.run(
+        "INSERT INTO machine (id, kind, name, status, created_at, last_seen_at) VALUES (?, 'ssh', ?, 'online', 1, 1)",
+        machineId,
+        "Shared SSH",
+      );
+      const project = h.projects.ensure({
+        name: "Shared",
+        path: "/srv/shared",
+        machineId,
+        git: false,
+      }).record;
+      const schedule = h.schedules.store.create({
+        name: "Daily",
+        prompt: "Report",
+        cron: "0 9 * * *",
+        projectId: project.id,
+        runtimeId: "claude",
+        machineId,
+        agentId: null,
+        directoryId: project.directories[0]!.id,
+        timezone: "UTC",
+        isolation: "local",
+        archiveOnFinish: false,
+        model: null,
+        thinkingLevel: null,
+        maxRuns: null,
+        status: "active",
+        nextRunAt: 60000,
+        lastRunAt: null,
+        pausedAt: null,
+        lastError: null,
+        remoteSyncedAt: null,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const { id } = schedule;
+      existing = { id };
+      if (kind !== "unowned")
+        existing.owner = {
+          projectId: kind === "conflicting" ? "other" : project.id,
+          directoryId:
+            kind === "different directory"
+              ? "other"
+              : project.directories[0]!.id,
+        };
+      if (kind === "conflicting receipt") {
+        const run = remoteReceipt("foreign", id, 1);
+        run.definition = {
+          name: schedule.name,
+          prompt: schedule.prompt,
+          cron: schedule.cron,
+          timezone: schedule.timezone,
+          maxRuns: schedule.maxRuns,
+          archiveOnFinish: schedule.archiveOnFinish,
+          cwd: run.cwd,
+          owner: { projectId: "other", directoryId: "other", agentId: null },
+        };
+        runs.push(run);
+      }
+      return { h, machineId, project, id, schedule, calls, connection };
+    } catch (error) {
+      h.close();
+      throw error;
+    }
+  }
+
+  it("resends the bound snapshot when a project is archived during sync", async () => {
+    const sent = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { h, machineId, project, id, calls } = remoteSchedule(
+      "bound",
+      async () => {
+        sent.resolve();
+        await release.promise;
+      },
+    );
+    try {
+      const first = h.schedules.syncMachine(machineId);
+      await sent.promise;
+      h.projects.update(project.id, { archived: true });
+      const archived = h.schedules.onProjectArchived(project.id);
+      const repeated = h.schedules.onProjectArchived(project.id);
+      release.resolve();
+      await Promise.all([first, archived, repeated]);
+      expect(
+        calls
+          .filter((c) => c.method === "schedules.sync")
+          .map((c) => c.params.schedules),
+      ).toEqual([[expect.objectContaining({ id, status: "active" })], []]);
+    } finally {
+      release.resolve();
+      h.close();
+    }
+  });
+
+  it("keeps another project's plan when reconnecting after an offline deletion", async () => {
+    const { h, machineId, project, schedule, connection, calls } =
+      remoteSchedule("bound");
+    try {
+      connection.online = false;
+      const other = h.projects.ensure({
+        name: "Other",
+        path: "/srv/other",
+        machineId,
+        git: false,
+      }).record;
+      h.schedules.store.create({
+        ...schedule,
+        id: "other-plan",
+        projectId: other.id,
+        directoryId: other.directories[0]!.id,
+      });
+      h.projects.update(project.id, { archived: true });
+      await h.schedules.onProjectArchived(project.id);
+      await h.schedules.onProjectDeleted(h.projects.delete([project.id]));
+      expect(calls).toEqual([]);
+
+      connection.online = true;
+      await h.schedules.syncMachine(machineId);
+      expect(calls.filter((call) => call.method === "schedules.sync")).toEqual([
+        {
+          method: "schedules.sync",
+          params: {
+            schedules: [
+              expect.objectContaining({ id: "other-plan", status: "active" }),
+            ],
+          },
+        },
+      ]);
+    } finally {
+      h.close();
+    }
+  });
+
+  for (const action of ["archive", "soft-delete"] as const) {
+    it.each(ownership)(
+      `cleans up only owned remote schedules on project ${action} (%s)`,
+      async (kind) => {
+        const { h, project, id, calls, connection } = remoteSchedule(kind);
+        try {
+          // On soft-delete the archive happened offline. The daemon still has its active copy.
+          connection.online = action === "archive";
+          h.projects.update(project.id, { archived: true });
+          await h.schedules.onProjectArchived(project.id);
+          if (action === "soft-delete") {
+            connection.online = true;
+            const deleted = h.projects.delete([project.id]);
+            await h.schedules.onProjectDeleted(deleted);
+          }
+          expect(h.schedules.store.get(id)?.status).toBe("paused");
+          expect(
+            calls.some((call) => call.params.ackRunIds !== undefined),
+          ).toBe(false);
+          expect(h.schedules.store.getRun("foreign")).toBeUndefined();
+          const writes = calls.filter((c) =>
+            ["schedules.sync", "schedules.delete", "schedules.upsert"].includes(
+              c.method,
+            ),
+          );
+          const remove = { method: "schedules.delete", params: { id } };
+          if (kind === "bound") {
+            expect(writes).toEqual([
+              { method: "schedules.sync", params: { schedules: [] } },
+            ]);
+          } else if (kind === "known") expect(writes).toEqual([remove]);
+          else expect(writes).toEqual([]);
+        } finally {
+          h.close();
+        }
+      },
+    );
+  }
+
+  it.each(ownership)(
     "writes only schedules identifiable as this host's (%s)",
     async (kind) => {
-      const calls: { method: string; params: Record<string, unknown> }[] = [];
-      const machineId = "shared";
-      let existing:
-        | { id: string; owner?: { projectId: string; directoryId: string } }
-        | undefined;
-      const program = {
-        hello: {
-          capabilities: [
-            "schedules.sync",
-            "schedules.pullRuns",
-            "schedules.upsert",
-            "schedules.delete",
-            ...(kind === "bound" ? ["schedules.bind"] : []),
-          ],
-        },
-        request: async (method: string, params: Record<string, unknown>) => {
-          calls.push({ method, params });
-          if (method === "schedules.bind") return { bound: true };
-          if (method === "schedules.pullRuns")
-            return { runs: [], schedules: [existing] };
-          return { synced: true, deleted: true };
-        },
-      };
-      const ssh = {
-        list: () => [],
-        onChange: () => () => undefined,
-        program: () => (existing ? program : null),
-      } as unknown as SshHosts;
-      const h = createHarness({ clock: () => 1, sshOverride: ssh });
+      const { h, machineId, id, calls } = remoteSchedule(kind);
       try {
-        h.store.run(
-          "INSERT INTO machine (id, kind, name, status, created_at, last_seen_at) VALUES (?, 'ssh', ?, 'online', 1, 1)",
-          machineId,
-          "Shared SSH",
-        );
-        const project = h.projects.ensure({
-          name: "Shared",
-          path: "/srv/shared",
-          machineId,
-          git: false,
-        }).record;
-        const { id } = h.schedules.store.create({
-          name: "Daily",
-          prompt: "Report",
-          cron: "0 9 * * *",
-          projectId: project.id,
-          runtimeId: "claude",
-          machineId,
-          agentId: null,
-          directoryId: project.directories[0]!.id,
-          timezone: "UTC",
-          isolation: "local",
-          archiveOnFinish: false,
-          model: null,
-          thinkingLevel: null,
-          maxRuns: null,
-          status: "active",
-          nextRunAt: 60000,
-          lastRunAt: null,
-          pausedAt: null,
-          lastError: null,
-          remoteSyncedAt: null,
-          createdAt: 1,
-          updatedAt: 1,
-        });
-        existing = { id };
-        if (kind !== "unowned")
-          existing.owner = {
-            projectId: kind === "conflicting" ? "other" : project.id,
-            directoryId: project.directories[0]!.id,
-          };
         await h.schedules.syncMachine(machineId);
         await h.schedules.deleteSchedule(id);
         const writes = calls.filter(
-          (call) => call.method !== "schedules.pullRuns",
+          (call) =>
+            call.method !== "schedules.pullRuns" ||
+            call.params.ackRunIds !== undefined,
         );
         if (kind === "bound") {
           expect(calls[0]).toEqual({
@@ -1485,24 +1664,11 @@ describe("host schedules", () => {
     });
     try {
       expect(watcher).toBeDefined();
-      const orphanRun: RemoteScheduleRun = {
-        id: "orphan-run-99",
-        scheduleId: "deleted-schedule-id",
-        trigger: "schedule",
-        scheduledFor: clock,
-        startedAt: clock,
-        finishedAt: clock + 1_000,
-        status: "succeeded",
-        runtimeId: "claude",
-        cwd: "/srv/gone",
-        nativeSessionId: null,
-        output: "done",
-        error: null,
-        targetGone: false,
-        nextRunAt: null,
-        scheduleStatus: "active",
-        runCount: 1,
-      };
+      const orphanRun = remoteReceipt(
+        "orphan-run-99",
+        "deleted-schedule-id",
+        clock,
+      );
 
       watcher?.("schedules.runUpdated", {
         run: orphanRun,
