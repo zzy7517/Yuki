@@ -51,32 +51,6 @@ interface Deferred {
   readonly run: (gap?: RefusalShape) => void;
 }
 
-interface HeldMcp {
-  readonly data: string;
-  readonly timer: ReturnType<typeof setTimeout>;
-  readonly why: "disconnected" | "offline";
-}
-
-export interface Bridge {
-  readonly bridgeId: string;
-  readonly name: string;
-  readonly hostId: string;
-  owner: Client | null;
-  shim: Client | null;
-  /** The latest shim went away before its host answered. An ordinary completed probe is fine. */
-  lostPending: boolean;
-  /** True once the current owner has registered its local bridge handlers and is ready to receive traffic. */
-  claimed: boolean;
-  /** Timestamp when the host disconnected; bounds the grace hold window across sequential calls. */
-  disconnectedAt: number | null;
-  /** Request ids forwarded to the host, mapped to their raw JSON-RPC line so they can be replayed if the host drops mid-call. */
-  readonly pending: Map<number | string, string>;
-  /** Requests held during the reconnect grace window (`mcpHoldMs`) waiting for a host to return. */
-  readonly held: Map<number | string, HeldMcp>;
-  /** Notifications (no JSON-RPC id) queued while the host is away. */
-  readonly heldNotifications: string[];
-}
-
 export interface Client {
   scheduleScope?: string;
   readonly id: number;

@@ -36,23 +36,18 @@ import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
  * What a session said that no host has read is kept for the host that comes back, and the daemon
  * with it: before, that was the idle CLI's doing, for as long as it stayed. A session is
  * forgotten, and the daemon may leave, only once all of it has been read.
- *
- * A bridge (the host's tools, `mcp-shim.ts`) is the session's, and not its MCP server process's:
- * a CLI starts such a server more than once in a session (a probe as the session opens, then the
- * one a turn speaks to), and a server that ends takes no bridge with it. What the CLI starts next
- * asks for the same id and is served on it, until the session's end closes it for good.
  */
 import { createRemoteBrowsers } from "./browsers";
 import { machineLibrary } from "./library";
 import { createRemoteSchedules } from "./schedules";
-import type { Bridge, Client, Entry } from "./daemon-state";
+import type { Client, Entry } from "./daemon-state";
+import { hostMcpServers, McpBridges, type McpShim } from "./mcp-bridges";
 import { worktreeHandlers } from "./worktree-rpc";
 import { machineHandlers } from "./machine-rpc";
 import { isRecord, parseRemoteProfileRef, text, type Handling } from "./rpc";
 import { membersOf, sessionHandlers } from "./session-rpc";
 import { scheduleHandlers } from "./schedule-rpc";
 import { bridgeLocalMcpServers } from "@yuki/mcp-bridge";
-import { jsonRpcIdsOf } from "@yuki/mcp-bridge/jsonrpc";
 import {
   applyProfileEnvOverlay,
   isValidProfileId,
@@ -105,6 +100,7 @@ import {
   parseJson,
   UNATTENDED_SESSION_MS,
   VERSION_BUILD_RE,
+  type Attached,
   type JsonRpcMessage,
   type JsonRpcRequest,
   type MethodName,
@@ -129,7 +125,7 @@ import {
   shapeOf,
   type RefusalShape,
 } from "./errors";
-import { machineOptions } from "./permissions";
+import { machineOptions, selectMcpServers } from "./permissions";
 import {
   MachinePresenceResourceSampler,
   resourcesMeaningfullyChanged,
@@ -162,10 +158,7 @@ export interface DaemonOptions {
   /** Optional pre-built runtime registry (used by local daemon tests with scripted runtimes). */
   readonly registry?: import("@yuki/runtimes").Registry;
   /** Custom stdio MCP shim launcher (used by local SessionBroker when running outside the bundled yuki-remote.cjs). */
-  readonly mcpShim?: {
-    readonly command: string;
-    readonly args: (bridgeId: string, paths: Paths) => string[];
-  };
+  readonly mcpShim?: McpShim;
   /** Records in flight (`sent - ack`) a host may have before the pump waits for its ack. 0: no window. */
   readonly ackWindow?: number;
   /** Capture the login shell's environment for the CLIs (default on). */
@@ -450,7 +443,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   });
   await remoteSchedules.init();
   const entries = new Map<string, Entry>();
-  const bridges = new Map<string, Bridge>();
   const clients = new Set<Client>();
   let nextClientId = 1;
   const clientById = (clientId: number): Client | undefined => {
@@ -714,51 +706,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
   };
 
-  const clearHeldBridge = (bridge: Bridge): void => {
-    for (const item of bridge.held.values()) clearTimeout(item.timer);
-    bridge.held.clear();
-    bridge.heldNotifications.length = 0;
-  };
-
-  const detachShim = (bridge: Bridge, reason: string): void => {
-    bridge.lostPending = bridge.pending.size > 0 || bridge.held.size > 0;
-    bridge.shim = null;
-    bridge.pending.clear();
-    clearHeldBridge(bridge);
-    if (bridge.owner !== null && !bridge.owner.closed)
-      notify(bridge.owner, "mcp.close", { bridgeId: bridge.bridgeId, reason });
-  };
-
-  /**
-   * The session's end takes its bridges with it: the host that served the tools is told, and the
-   * CLI's MCP server, when one is still there, is told too and goes. Nothing is served for a
-   * session that can no longer run.
-   */
-  const endBridges = (entry: Entry, reason: string): void => {
-    for (const bridgeId of entry.bridges) {
-      const bridge = bridges.get(bridgeId);
-      if (bridge === undefined) continue;
-      const owner = bridge.owner;
-      const shim = bridge.shim;
-      bridge.owner = null;
-      bridge.shim = null;
-      bridge.claimed = false;
-      bridge.pending.clear();
-      clearHeldBridge(bridge);
-      bridges.delete(bridgeId);
-      owner?.bridges.delete(bridgeId);
-      shim?.bridges.delete(bridgeId);
-      if (owner !== null && !owner.closed)
-        notify(owner, "mcp.close", { bridgeId, reason });
-      if (shim !== null && !shim.closed)
-        notify(shim, "mcp.close", { bridgeId, reason });
-    }
-    const closeLocal = entry.closeLocalMcp;
-    entry.closeLocalMcp = undefined;
-    if (closeLocal !== undefined) {
-      void closeLocal().catch(() => undefined);
-    }
-  };
+  const bridges = new McpBridges(mcpHoldMs, notify, log);
 
   const markDead = (entry: Entry, reason: string): void => {
     if (entry.dead) return;
@@ -775,7 +723,10 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       lastSeq: entry.ring.lastSeq,
       records: entry.ring.length,
     });
-    endBridges(entry, entry.reason);
+    bridges.endSession(entry.bridges, entry.reason);
+    const closeLocal = entry.closeLocalMcp;
+    entry.closeLocalMcp = undefined;
+    if (closeLocal !== undefined) void closeLocal().catch(() => undefined);
     for (const client of hostClients()) {
       if (!client.attached.has(entry.sessionId)) continue;
       const lastSeq = entry.ring.lastSeq;
@@ -955,98 +906,35 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const supportsStdio =
         mcpTransports === undefined || mcpTransports.includes("stdio");
       const hasLoginOverlay = Object.keys(login.overlay).length > 0;
-      const shimMaxLineBytes = login.overlay.YUKI_MCP_SHIM_MAX_LINE_BYTES;
-      const shimEnv =
-        shimMaxLineBytes !== undefined &&
-        refused.mcpServerCredentials === undefined
-          ? { YUKI_MCP_SHIM_MAX_LINE_BYTES: shimMaxLineBytes }
-          : undefined;
       const given = (params.options ?? {}) as SessionOptions;
-      const mcp = (params.mcp ?? []) as { name: string; bridgeId: string }[];
-      // The host's tools come back over the bridge: a stdio MCP server the CLI starts.
-      // It is told the root (or socket) of this daemon so it connects to the right listener.
-      const bridged: import("@botiverse/oar").McpServer[] = mcp.map(
-        (entry) => ({
-          name: entry.name,
-          command: mcpShim?.command ?? process.execPath,
-          args:
-            mcpShim !== undefined
-              ? mcpShim.args(entry.bridgeId, at)
-              : [
-                  selfPath(),
-                  "mcp",
-                  "--bridge",
-                  entry.bridgeId,
-                  "--root",
-                  at.root,
-                ],
-          ...(shimEnv === undefined ? {} : { env: shimEnv }),
-        }),
+      const mcp = (params.mcp ?? []) as Attached["bridges"];
+      const bridged = hostMcpServers(
+        mcp,
+        at,
+        mcpShim,
+        refused.mcpServerCredentials === undefined
+          ? login.overlay.YUKI_MCP_SHIM_MAX_LINE_BYTES
+          : undefined,
       );
       let closeLocalMcp: (() => Promise<void>) | undefined;
       let handedOffLocalMcp = false;
       try {
-        const isCredentialedStdio = (
-          server: import("@botiverse/oar").McpServer,
-        ): boolean =>
-          "command" in server &&
-          server.env !== undefined &&
-          Object.keys(server.env).length > 0;
-        const canBridgeLocalStdio =
-          refused.mcpServers === undefined &&
-          refused.mcpServerCredentials !== undefined &&
-          supportsStdio;
-        const toBridgeLocally: import("@botiverse/oar").McpServer[] = [];
-        let effectiveGiven: SessionOptions = given;
-        if (
-          daemonBuild === "host" &&
-          canBridgeLocalStdio &&
-          !isLeaderLaunch(given) &&
-          Array.isArray(given.mcpServers) &&
-          given.mcpServers.some(isCredentialedStdio)
-        ) {
-          const keptServers: import("@botiverse/oar").McpServer[] = [];
-          for (const server of given.mcpServers) {
-            if (isCredentialedStdio(server)) {
-              toBridgeLocally.push(
-                hasLoginOverlay && "command" in server
-                  ? {
-                      ...server,
-                      env: { ...login.overlay, ...(server.env ?? {}) },
-                    }
-                  : server,
-              );
-            } else {
-              keptServers.push(server);
-            }
-          }
-          const { mcpServers: _droppedMcp, ...restGiven } = given;
-          effectiveGiven = {
-            ...restGiven,
-            ...(keptServers.length === 0 ? {} : { mcpServers: keptServers }),
-          };
-        }
-        if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
-          const rawCatalog = await library.servers(runtimeId);
-          const catalog = hasLoginOverlay
-            ? rawCatalog.map((server) =>
-                "command" in server
-                  ? {
-                      ...server,
-                      env: { ...login.overlay, ...(server.env ?? {}) },
-                    }
-                  : server,
-              )
-            : rawCatalog;
-          if (catalog.length > 0 && canBridgeLocalStdio) {
-            toBridgeLocally.push(...catalog);
-          } else {
-            bridged.push(...catalog);
-          }
-        }
-        if (toBridgeLocally.length > 0) {
+        const catalog =
+          params.runtimeLibrary === true && !isLeaderLaunch(given)
+            ? await library.servers(runtimeId)
+            : [];
+        const selected = selectMcpServers(given, catalog, {
+          hostBuild: daemonBuild === "host",
+          canBridgeLocalStdio:
+            refused.mcpServers === undefined &&
+            refused.mcpServerCredentials !== undefined &&
+            supportsStdio,
+          loginOverlay: login.overlay,
+        });
+        bridged.push(...selected.direct);
+        if (selected.local.length > 0) {
           const localBridged = await bridgeLocalMcpServers(
-            toBridgeLocally,
+            selected.local,
             (message) => {
               void log("mcp", message);
             },
@@ -1065,7 +953,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           bridged.push(...localBridged.servers);
         }
         const uninjectedOptions: SessionOptions = machineOptions(
-          effectiveGiven,
+          selected.given,
           bridged,
         );
         const layerEnv =
@@ -1187,25 +1075,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             env: applyProfileEnvOverlay(options.env, profileEnv),
           };
         }
-        // The bridges are the daemon's from here, before the CLI starts: its MCP server (this program)
-        // may ask for its bridge while the session is still being opened, as one that is resumed waits
-        // for the CLI's own readbacks, and a CLI that starts its servers first waits for theirs.
-        for (const each of mcp) {
-          bridges.set(each.bridgeId, {
-            bridgeId: each.bridgeId,
-            name: each.name,
-            hostId,
-            owner: client,
-            shim: null,
-            lostPending: false,
-            claimed: true,
-            disconnectedAt: null,
-            pending: new Map(),
-            held: new Map(),
-            heldNotifications: [],
-          });
-          client.bridges.add(each.bridgeId);
-        }
+        const bridgeIds = bridges.register(hostId, client, mcp);
         const began = Date.now();
         let session: Session;
         try {
@@ -1246,11 +1116,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           if (
             runtimeId === "antigravity" &&
             isLeaderLaunch(given) &&
-            mcp.some(
-              ({ name, bridgeId }) =>
-                name === YUKI_MCP_BRIDGE_NAME &&
-                bridges.get(bridgeId)?.lostPending,
-            )
+            bridges.lostPending(bridgeIds, YUKI_MCP_BRIDGE_NAME)
           ) {
             await session.dispose();
             throw new Refused(
@@ -1259,22 +1125,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             );
           }
         } catch (error) {
-          // Nothing was opened for the bridges: a server that asked for one already is told so.
-          for (const each of mcp) {
-            const bridge = bridges.get(each.bridgeId);
-            if (
-              bridge !== undefined &&
-              bridge.shim !== null &&
-              !bridge.shim.closed
-            )
-              notify(bridge.shim, "mcp.close", {
-                bridgeId: each.bridgeId,
-                reason:
-                  "the session this server was started for could not be opened",
-              });
-            bridges.delete(each.bridgeId);
-            client.bridges.delete(each.bridgeId);
-          }
+          bridges.endSession(bridgeIds);
           const shaped =
             error instanceof Refused ? error.shape : remoteError(error);
           log("session", "open failed", {
@@ -1345,7 +1196,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           startedAt: began,
           cwd: typeof given.cwd === "string" ? given.cwd : null,
           ops: new Map(),
-          bridges: mcp.map((each) => each.bridgeId),
+          bridges: bridgeIds,
           closeLocalMcp,
           ring,
           pendingRequests,
@@ -1440,15 +1291,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       ageMs: Date.now() - entry.startedAt,
       operations: entry.ops.size,
     })),
-    bridges: [...bridges.values()].map((bridge) => ({
-      bridgeId: bridge.bridgeId,
-      name: bridge.name,
-      hostId: bridge.hostId,
-      connected: bridge.owner !== null && !bridge.owner.closed,
-      shim: bridge.shim !== null && !bridge.shim.closed,
-      pending: bridge.pending.size,
-      held: bridge.held.size,
-    })),
+    bridges: bridges.status(),
     clients: [...clients].map((client) => ({
       id: client.id,
       kind: client.kind,
@@ -1470,90 +1313,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   /* ---------------------------------------------------------------- messages */
 
-  const toShimError = (
-    shim: Client,
-    bridgeId: string,
-    id: number | string | null,
-    message: string,
-  ): void => {
-    notify(shim, "mcp.write", {
-      bridgeId,
-      data: JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        error: { code: ErrorCode.bridge_disconnected, message },
-      }),
-    });
-  };
-
-  const bridgeOfflineMessage = (why: "disconnected" | "offline"): string =>
-    why === "disconnected"
-      ? "the Yuki host disconnected before answering; its tools cannot be reached"
-      : "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects";
-
-  const holdBridgeRequest = (
-    bridge: Bridge,
-    id: number | string,
-    data: string,
-    why: "disconnected" | "offline",
-    allIds: readonly (number | string)[] = [id],
-  ): void => {
-    const existing = bridge.held.get(id);
-    if (existing !== undefined) clearTimeout(existing.timer);
-    if (bridge.disconnectedAt === null) bridge.disconnectedAt = Date.now();
-    const remainingMs = Math.max(
-      0,
-      bridge.disconnectedAt + mcpHoldMs - Date.now(),
-    );
-    if (remainingMs <= 0) {
-      if (bridge.shim !== null && !bridge.shim.closed) {
-        for (const eachId of allIds) {
-          toShimError(
-            bridge.shim,
-            bridge.bridgeId,
-            eachId,
-            bridgeOfflineMessage(why),
-          );
-        }
-      }
-      return;
-    }
-    const timer = setTimeout(() => {
-      bridge.held.delete(id);
-      if (bridge.shim !== null && !bridge.shim.closed) {
-        for (const eachId of allIds) {
-          toShimError(
-            bridge.shim,
-            bridge.bridgeId,
-            eachId,
-            bridgeOfflineMessage(why),
-          );
-        }
-      }
-    }, remainingMs);
-    timer.unref?.();
-    bridge.held.set(id, { data, timer, why });
-  };
-
-  const flushBridge = (bridge: Bridge): void => {
-    const owner = bridge.owner;
-    if (owner === null || owner.closed || !bridge.claimed) return;
-    bridge.disconnectedAt = null;
-    const notes = bridge.heldNotifications.splice(0);
-    for (const data of notes) {
-      notify(owner, "mcp.write", { bridgeId: bridge.bridgeId, data });
-    }
-    const held = [...bridge.held.entries()];
-    bridge.held.clear();
-    for (const [id, item] of held) {
-      clearTimeout(item.timer);
-      bridge.pending.set(id, item.data);
-      notify(owner, "mcp.write", {
-        bridgeId: bridge.bridgeId,
-        data: item.data,
-      });
-    }
-  };
+  function recordProcess(
+    client: Client,
+    params: Record<string, unknown>,
+  ): void {
+    if (typeof params.pid === "number" && Number.isInteger(params.pid))
+      client.pid = params.pid;
+    if (typeof params.ppid === "number" && Number.isInteger(params.ppid))
+      client.ppid = params.ppid;
+  }
 
   /**
    * What the daemon does for each notification of the host's (`Notifications`), by name: one it
@@ -1561,12 +1329,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
    */
   const notified = {
     "client.hello": (client, params) => {
-      if (typeof params.pid === "number" && Number.isInteger(params.pid)) {
-        client.pid = params.pid;
-      }
-      if (typeof params.ppid === "number" && Number.isInteger(params.ppid)) {
-        client.ppid = params.ppid;
-      }
+      recordProcess(client, params);
       void log("client", "hello", {
         client: client.id,
         kind: params.kind,
@@ -1575,131 +1338,21 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       });
     },
     "mcp.open": (client, params) => {
-      const bridgeId = String(params.bridgeId ?? "");
-      if (typeof params.pid === "number" && Number.isInteger(params.pid)) {
-        client.pid = params.pid;
-      }
-      if (typeof params.ppid === "number" && Number.isInteger(params.ppid)) {
-        client.ppid = params.ppid;
-      }
-      const bridge = bridges.get(bridgeId);
-      if (bridge === undefined) {
-        toShimError(
-          client,
-          bridgeId,
-          null,
-          `no bridge ${bridgeId}: the session it was made for is gone`,
-        );
-        log("mcp", "shim asked for an unknown bridge", {
-          bridgeId,
-          client: client.id,
-        });
-        return;
-      }
-      client.kind = "shim";
-      bridge.shim = client;
-      bridge.lostPending = false;
-      // What the server before it was waiting on ended with it: the ids it knew are not the
-      // ones this one will write.
-      bridge.pending.clear();
-      clearHeldBridge(bridge);
-      client.bridges.add(bridgeId);
-      log("mcp", "shim connected", {
-        bridgeId,
-        name: bridge.name,
-        client: client.id,
-        owner: bridge.owner?.id ?? null,
-      });
+      recordProcess(client, params);
+      bridges.openShim(client, String(params.bridgeId ?? ""));
     },
-    "mcp.write": (client, params) => {
-      const bridgeId = String(params.bridgeId ?? "");
-      const bridge = bridges.get(bridgeId);
-      const data = String(params.data ?? "");
-      const ids = jsonRpcIdsOf(data);
-      if (bridge === undefined) {
-        if (client.kind === "shim") {
-          for (const id of ids) {
-            toShimError(client, bridgeId, id, `no bridge ${bridgeId}`);
-          }
-        }
-        return;
-      }
-      if (client.kind === "shim") {
-        if (bridge.owner === null || bridge.owner.closed || !bridge.claimed) {
-          if (ids.length > 0) {
-            holdBridgeRequest(bridge, ids[0]!, data, "offline", ids);
-          } else if (mcpHoldMs > 0 && bridge.heldNotifications.length < 32) {
-            bridge.heldNotifications.push(data);
-          }
-          return;
-        }
-        if (ids.length > 0) bridge.pending.set(ids[0]!, data);
-        notify(bridge.owner, "mcp.write", { bridgeId, data });
-        return;
-      }
-      // The host's answer: the bridge speaks over the connection that last wrote for it.
-      if (bridge.owner !== client) {
-        bridge.owner?.bridges.delete(bridgeId);
-        bridge.owner = client;
-      }
-      bridge.claimed = true;
-      client.bridges.add(bridgeId);
-      for (const id of ids) bridge.pending.delete(id);
-      if (bridge.shim === null || bridge.shim.closed) {
-        notify(client, "mcp.close", {
-          bridgeId,
-          reason: "the CLI's MCP server process is gone",
-        });
-        return;
-      }
-      notify(bridge.shim, "mcp.write", { bridgeId, data });
-    },
+    "mcp.write": (client, params) =>
+      bridges.write(
+        client,
+        String(params.bridgeId ?? ""),
+        String(params.data ?? ""),
+      ),
     "mcp.claim": (client, params) => {
-      const sessionId = String(params.sessionId ?? "");
-      const entry = entries.get(sessionId);
-      if (entry === undefined) return;
-      for (const bridgeId of entry.bridges) {
-        const bridge = bridges.get(bridgeId);
-        if (bridge === undefined) continue;
-        bridge.owner?.bridges.delete(bridge.bridgeId);
-        bridge.owner = client;
-        bridge.claimed = true;
-        client.bridges.add(bridge.bridgeId);
-        flushBridge(bridge);
-      }
+      const entry = entries.get(String(params.sessionId ?? ""));
+      if (entry) bridges.claim(client, entry.bridges);
     },
-    "mcp.close": (client, params) => {
-      const bridgeId = String(params.bridgeId ?? "");
-      const bridge = bridges.get(bridgeId);
-      if (bridge === undefined) return;
-      if (client.kind === "shim") {
-        // The CLI's MCP server process ended (stdin's end or its exit). The bridge stays the
-        // session's: the CLI starts its server again (a probe, a later turn), and that one
-        // asks for the same id and is served on it. Only the session's end closes it.
-        client.bridges.delete(bridgeId);
-        if (bridge.shim !== client) return;
-        log("mcp", "shim closed", {
-          bridgeId,
-          pending: bridge.pending.size,
-          held: bridge.held.size,
-        });
-        detachShim(
-          bridge,
-          String(params.reason ?? "the CLI closed its MCP server"),
-        );
-        return;
-      }
-      client.bridges.delete(bridgeId);
-      if (bridge.owner !== null && bridge.owner !== client) return;
-      bridge.owner = null;
-      bridge.claimed = false;
-      clearHeldBridge(bridge);
-      if (bridge.shim !== null && !bridge.shim.closed)
-        notify(bridge.shim, "mcp.close", {
-          bridgeId,
-          reason: String(params.reason ?? "closed by the host"),
-        });
-    },
+    "mcp.close": (client, params) =>
+      bridges.close(client, String(params.bridgeId ?? ""), params.reason),
     "places.cancel": (_client, params) => {
       services.cancelPlace(String(params.callId ?? ""));
     },
@@ -1732,16 +1385,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     sampler: machineSampler,
     listSessions: () =>
       liveSessions().map((entry) => {
-        let shimPid: number | undefined;
-        let shimPpid: number | undefined;
-        for (const bridgeId of entry.bridges) {
-          const shim = bridges.get(bridgeId)?.shim;
-          if (shim !== null && shim !== undefined && !shim.closed) {
-            if (shim.pid !== undefined) shimPid = shim.pid;
-            if (shim.ppid !== undefined) shimPpid = shim.ppid;
-            if (shimPid !== undefined || shimPpid !== undefined) break;
-          }
-        }
         return {
           sessionId: entry.sessionId,
           hostId: entry.hostId,
@@ -1750,8 +1393,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           running: underWay(entry),
           startedAt: entry.startedAt,
           shared: entry.session.placement === "shared",
-          ...(shimPid === undefined ? {} : { shimPid }),
-          ...(shimPpid === undefined ? {} : { shimPpid }),
+          ...bridges.shimProcess(entry.bridges),
           ...(entry.session.resources === undefined
             ? {}
             : { readOarResources: () => entry.session.resources!() }),
@@ -1830,7 +1472,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       services,
       log,
       startSession,
-      flushBridge,
       markDead,
     }),
     "places.serve": async (client, id, params) => {
@@ -2128,37 +1769,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     clients.delete(client);
     client.attached.clear();
     client.deferred.length = 0;
-    if (client.kind === "shim") {
-      for (const bridgeId of client.bridges) {
-        const bridge = bridges.get(bridgeId);
-        // A server the CLI started after this one speaks for the bridge now: this one's going
-        // says nothing of it.
-        if (bridge === undefined || bridge.shim !== client) continue;
-        detachShim(bridge, "the CLI's MCP server process is gone");
-      }
-    } else {
-      for (const bridgeId of client.bridges) {
-        const bridge = bridges.get(bridgeId);
-        // Another host connection took ownership of this bridge: this one's closing says nothing of it.
-        if (bridge === undefined || bridge.owner !== client) continue;
-        bridge.owner = null;
-        bridge.claimed = false;
-        bridge.disconnectedAt = Date.now();
-        // Hold in-flight calls for the bounded reconnect window (`mcpHoldMs`) so a brief host
-        // restart can replay them seamlessly; when `mcpHoldMs === 0` or the window expires, they
-        // fail cleanly with `bridge_disconnected`.
-        const pending = [...bridge.pending.entries()];
-        bridge.pending.clear();
-        if (bridge.shim !== null && !bridge.shim.closed) {
-          for (const [reqId, data] of pending) {
-            holdBridgeRequest(bridge, reqId, data, "disconnected");
-          }
-          // The shim stays: it is the CLI's MCP server, and the CLI's turn may outlive this connection.
-          notify(bridge.shim, "mcp.hostLost", { bridgeId });
-        }
-      }
-    }
-    client.bridges.clear();
+    bridges.disconnect(client);
     for (const callId of client.places) services.cancelPlace(callId);
     client.places.clear();
     void remoteBrowsers.detachClient(client.id);
@@ -2292,7 +1903,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     await Promise.allSettled(
       liveSessions().map((entry) => entry.session.dispose()),
     );
-    for (const bridge of bridges.values()) clearHeldBridge(bridge);
+    bridges.clearTimers();
     await Promise.allSettled(
       [...entries.values()].flatMap((entry) => {
         const fn = entry.closeLocalMcp;
