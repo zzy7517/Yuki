@@ -461,13 +461,7 @@ export function ConversationTimeline(props: {
   const searchHitIndex = signal(-1);
   const searchFocusSignal = signal(0);
   const searchResults = computed(() => {
-    if (!searchOpen()) {
-      return {
-        query: "",
-        hits: [] as TimelineSearchHit[],
-        byRow: new Map<string, number>(),
-      };
-    }
+    if (!searchOpen()) return { query: "", hits: [] as TimelineSearchHit[] };
     return searchTimelineRows(rows(), searchQuery(), {
       additions: props.additions,
       processInserts: props.processInserts,

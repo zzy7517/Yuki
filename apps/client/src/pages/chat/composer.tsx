@@ -722,6 +722,20 @@ function ComposerBody(
   const toggleDetail = (kind: SessionPillKind) =>
     expandedDetail.set(expandedDetail() === kind ? null : kind);
 
+  const primaryActionDisabled = () => {
+    const editing = outbox.editingQueued();
+    if (!editing) return !sendable();
+    const row = props.held.find((m) => m.id === editing.messageId);
+    const hasAttachments =
+      Array.isArray(row?.data.attachments) && row.data.attachments.length > 0;
+    return (
+      outbox.savingQueuedEdit() ||
+      limits.tooLong() ||
+      (state().blank && !hasAttachments) ||
+      blocked()
+    );
+  };
+
   return (
     <View
       testID="conversation-composer"
@@ -1013,20 +1027,7 @@ function ComposerBody(
             canAttach={takesFiles() && props.canAttach !== false}
             onAttach={pickFiles}
             editingQueued={Boolean(outbox.editingQueued())}
-            disabled={(() => {
-              const editing = outbox.editingQueued();
-              if (!editing) return !sendable();
-              const row = props.held.find((m) => m.id === editing.messageId);
-              const hasAttachments =
-                Array.isArray(row?.data.attachments) &&
-                row.data.attachments.length > 0;
-              return (
-                outbox.savingQueuedEdit() ||
-                limits.tooLong() ||
-                (state().blank && !hasAttachments) ||
-                blocked()
-              );
-            })()}
+            disabled={primaryActionDisabled()}
             onSend={outbox.send}
             onStop={props.writing ? stopConversation : undefined}
           >

@@ -107,10 +107,6 @@ export class QueuedEditLocks {
     this.#leaseMs = Math.max(1, ms);
   }
 
-  leaseMs(): number {
-    return this.#leaseMs;
-  }
-
   /** Active lease metadata if the message is currently locked and unexpired. */
   leaseOf(messageId: string): QueuedEditLease | undefined {
     const entry = this.#entries.get(messageId);
@@ -141,34 +137,21 @@ export class QueuedEditLocks {
     const now = this.#now();
     const expiresAt = now + this.#leaseMs;
     const existing = this.#entries.get(messageId);
-    if (existing !== undefined) {
-      if (existing.timer !== undefined) clearTimeout(existing.timer);
-      existing.expiresAt = expiresAt;
-      if (initialPendingReplies) {
-        for (const id of initialPendingReplies) existing.pendingReplies.add(id);
-      }
-      existing.timer = setTimeout(() => {
-        const current = this.#entries.get(messageId);
-        if (current !== existing) return;
-        const released = this.release(messageId);
-        if (released) onExpire(released);
-      }, this.#leaseMs);
-      return {
-        editingStartedAt: existing.editingStartedAt,
-        expiresAt: existing.expiresAt,
-      };
-    }
-    const entry: QueuedEditEntry = {
+    const entry: QueuedEditEntry = existing ?? {
       conversationId,
       messageId,
       editingStartedAt: now,
       expiresAt,
-      pendingReplies: new Set(initialPendingReplies),
+      pendingReplies: new Set(),
       timer: undefined,
     };
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    entry.expiresAt = expiresAt;
+    if (initialPendingReplies) {
+      for (const id of initialPendingReplies) entry.pendingReplies.add(id);
+    }
     entry.timer = setTimeout(() => {
-      const current = this.#entries.get(messageId);
-      if (current !== entry) return;
+      if (this.#entries.get(messageId) !== entry) return;
       const released = this.release(messageId);
       if (released) onExpire(released);
     }, this.#leaseMs);

@@ -69,14 +69,11 @@ test("searchTimelineRows indexes visible rows and folded additions in timeline o
 
   const result = searchTimelineRows(rows, "alpha", { additions });
   expect(result.hits).toEqual([
-    { messageId: "m1", rowIndex: 0, occurrenceInRow: 0, totalInRow: 1 },
-    { messageId: "m2", rowIndex: 1, occurrenceInRow: 0, totalInRow: 2 },
-    { messageId: "m2", rowIndex: 1, occurrenceInRow: 1, totalInRow: 2 },
-    { messageId: "m3", rowIndex: 2, occurrenceInRow: 0, totalInRow: 1 },
+    { messageId: "m1", rowIndex: 0, occurrenceInRow: 0 },
+    { messageId: "m2", rowIndex: 1, occurrenceInRow: 0 },
+    { messageId: "m2", rowIndex: 1, occurrenceInRow: 1 },
+    { messageId: "m3", rowIndex: 2, occurrenceInRow: 0 },
   ]);
-  expect(result.byRow.get("m1")).toBe(1);
-  expect(result.byRow.get("m2")).toBe(2);
-  expect(result.byRow.get("m3")).toBe(1);
 });
 
 test("stepSearchIndex wraps around cleanly in both directions", () => {
@@ -90,9 +87,9 @@ test("stepSearchIndex wraps around cleanly in both directions", () => {
 
 test("preserveActiveHitIndex retains the same hit across row updates", () => {
   const hits = [
-    { messageId: "m0", rowIndex: 0, occurrenceInRow: 0, totalInRow: 1 },
-    { messageId: "m2", rowIndex: 2, occurrenceInRow: 0, totalInRow: 2 },
-    { messageId: "m2", rowIndex: 2, occurrenceInRow: 1, totalInRow: 2 },
+    { messageId: "m0", rowIndex: 0, occurrenceInRow: 0 },
+    { messageId: "m2", rowIndex: 2, occurrenceInRow: 0 },
+    { messageId: "m2", rowIndex: 2, occurrenceInRow: 1 },
   ];
   expect(
     preserveActiveHitIndex(hits, { messageId: "m2", occurrenceInRow: 1 }),

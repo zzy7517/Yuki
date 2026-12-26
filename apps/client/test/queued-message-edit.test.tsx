@@ -57,7 +57,6 @@ test("shouldRenewQueuedEditLease renews only while editing, visible, and foregro
       editing: true,
       active: true,
       lifecycleState: "active",
-      documentHidden: false,
     }),
   ).toBe(true);
   expect(
@@ -65,7 +64,6 @@ test("shouldRenewQueuedEditLease renews only while editing, visible, and foregro
       editing: false,
       active: true,
       lifecycleState: "active",
-      documentHidden: false,
     }),
   ).toBe(false);
   expect(
@@ -73,7 +71,6 @@ test("shouldRenewQueuedEditLease renews only while editing, visible, and foregro
       editing: true,
       active: false,
       lifecycleState: "active",
-      documentHidden: false,
     }),
   ).toBe(false);
   expect(
@@ -81,15 +78,6 @@ test("shouldRenewQueuedEditLease renews only while editing, visible, and foregro
       editing: true,
       active: true,
       lifecycleState: "background",
-      documentHidden: false,
-    }),
-  ).toBe(false);
-  expect(
-    shouldRenewQueuedEditLease({
-      editing: true,
-      active: true,
-      lifecycleState: "active",
-      documentHidden: true,
     }),
   ).toBe(false);
 });

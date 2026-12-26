@@ -2,9 +2,6 @@ import type { MessageView } from "@yuki/client-contracts";
 import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import type { PasteRange } from "@yuki/client-contracts/composer-draft";
 
-/** Default host lease lifetime (5 minutes). */
-export const QUEUED_EDIT_LEASE_MS = 5 * 60 * 1000;
-
 /** Renewal cadence while the edit is actively visible (2 minutes, well under the 5m lease). */
 export const QUEUED_EDIT_RENEW_INTERVAL_MS = 2 * 60 * 1000;
 
@@ -15,7 +12,6 @@ export interface QueuedEditSession {
   originalBlocks?: PasteRange[] | undefined;
   /** The composer's own unsent draft stashed before loading the queued row. */
   stashedDoc: DocNode | null;
-  expiresAt?: number | undefined;
 }
 
 /** True when the host advertises all three in-place queued-edit lock RPCs. */
@@ -49,14 +45,8 @@ export function shouldRenewQueuedEditLease(input: {
   editing: boolean;
   active: boolean;
   lifecycleState: string;
-  documentHidden?: boolean;
 }): boolean {
-  return (
-    input.editing &&
-    input.active &&
-    input.lifecycleState === "active" &&
-    input.documentHidden !== true
-  );
+  return input.editing && input.active && input.lifecycleState === "active";
 }
 
 function sameBlocks(

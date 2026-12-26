@@ -16,14 +16,11 @@ export interface TimelineSearchHit {
   rowIndex: number;
   /** Zero-based occurrence index inside this row. */
   occurrenceInRow: number;
-  /** Total occurrences matched inside this row. */
-  totalInRow: number;
 }
 
 export interface TimelineSearchResult {
   query: string;
   hits: TimelineSearchHit[];
-  byRow: ReadonlyMap<string, number>;
 }
 
 /** Normalize search query for case-insensitive, Unicode-compatible matching. */
@@ -58,12 +55,7 @@ export function findMatchRanges(text: string, rawQuery: string): MatchRange[] {
 
 /** Fast check used by the highlight plugin to skip non-matching rows on the direct path. */
 export function hasSearchMatch(text: string, rawQuery: string): boolean {
-  const query = normalizeSearchQuery(rawQuery);
-  if (!query || !text) return false;
-  return (
-    text.normalize("NFKC").toLowerCase().includes(query) ||
-    text.toLowerCase().includes(rawQuery.trim().toLowerCase())
-  );
+  return findMatchRanges(text, rawQuery).length > 0;
 }
 
 /** Extract searchable prose belonging to one visible timeline row (including folded inserts/progress). */
@@ -90,7 +82,7 @@ export function searchableTextOfRow(
   return parts;
 }
 
-/** Scan loaded timeline rows and build an ordered list of search hits and per-row counts. */
+/** Scan loaded timeline rows and build an ordered list of search hits. */
 export function searchTimelineRows(
   rows: readonly MessageView[],
   rawQuery: string,
@@ -101,34 +93,23 @@ export function searchTimelineRows(
   },
 ): TimelineSearchResult {
   const query = normalizeSearchQuery(rawQuery);
-  if (!query) {
-    return { query: "", hits: [], byRow: new Map() };
-  }
+  if (!query) return { query: "", hits: [] };
   const hits: TimelineSearchHit[] = [];
-  const byRow = new Map<string, number>();
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     const row = rows[rowIndex]!;
-    const texts = searchableTextOfRow(row, extras);
     let totalInRow = 0;
-    for (const text of texts) {
+    for (const text of searchableTextOfRow(row, extras)) {
       totalInRow += findMatchRanges(text, query).length;
     }
-    if (totalInRow === 0) continue;
-    byRow.set(row.id, totalInRow);
     for (
       let occurrenceInRow = 0;
       occurrenceInRow < totalInRow;
       occurrenceInRow++
     ) {
-      hits.push({
-        messageId: row.id,
-        rowIndex,
-        occurrenceInRow,
-        totalInRow,
-      });
+      hits.push({ messageId: row.id, rowIndex, occurrenceInRow });
     }
   }
-  return { query, hits, byRow };
+  return { query, hits };
 }
 
 /** Wrap-around navigation across matched hits (`delta = 1` for next, `-1` for previous). */

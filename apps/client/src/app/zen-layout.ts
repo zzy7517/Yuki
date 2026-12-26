@@ -60,15 +60,8 @@ export function createZenLayoutState(sidebarCollapsedPref: SidebarPreference) {
     return Boolean(panel && panel.available() && panel.open());
   };
 
-  /** True when the left sidebar is hidden by Zen mode. */
-  const sidebarHidden = (): boolean => zenMode();
-
   /** Effective collapsed state for the desktop navigation sidebar (normal preference). */
   const sidebarCollapsed = (): boolean => sidebarCollapsedPref.open();
-
-  /** True when the desktop navigation sidebar is currently shown in its expanded state. */
-  const sidebarExpandedVisible = (): boolean =>
-    !zenMode() && !sidebarCollapsedPref.open();
 
   function registerRightPanel(panel: ZenRightPanel): () => void {
     rightPanel.set(panel);
@@ -123,23 +116,16 @@ export function createZenLayoutState(sidebarCollapsedPref: SidebarPreference) {
     setPreferredOpen(true);
   }
 
-  function exitZen(): void {
-    zenMode.set(false);
-  }
-
   return {
     zenMode,
     rightPanel,
-    sidebarHidden,
     sidebarCollapsed,
-    sidebarExpandedVisible,
     registerRightPanel,
     toggle,
     showSidebar,
     toggleSidebar,
     toggleRightPanel,
     revealRightPanel,
-    exitZen,
   };
 }
 

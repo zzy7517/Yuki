@@ -38,7 +38,7 @@ type Host = ReturnType<typeof useHost>;
 type DraftStore = ReturnType<typeof openComposerDraft>;
 type ArtifactsList = ReturnType<typeof useArtifactsList>;
 
-export type HeldBusyKind = "pull" | "drop" | "edit" | "save";
+export type HeldBusyKind = "pull" | "drop" | "edit";
 
 export interface HeldQueueController {
   busyKind: (id: string) => HeldBusyKind | undefined;
@@ -247,11 +247,7 @@ export function createComposerOutboxController(options: {
 
   function cloneDoc(doc: DocNode | null | undefined): DocNode | null {
     if (!doc || isBlankDoc(doc)) return null;
-    try {
-      return JSON.parse(JSON.stringify(doc)) as DocNode;
-    } catch {
-      return null;
-    }
+    return JSON.parse(JSON.stringify(doc)) as DocNode;
   }
 
   function restoreStashedDoc(stashed: DocNode | null) {
@@ -308,7 +304,6 @@ export function createComposerOutboxController(options: {
         originalText: message.text,
         originalBlocks: blocks,
         stashedDoc,
-        expiresAt: answer.expiresAt,
       });
       options.setDocProgrammatically(
         chatText.read({

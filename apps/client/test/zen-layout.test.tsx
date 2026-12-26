@@ -32,7 +32,6 @@ test("Zen toggle hides visible sidebars and restores persisted state without ove
   // Both sidebars open -> enter Zen without writing either preference.
   zen.toggle();
   expect(zen.zenMode()).toBe(true);
-  expect(zen.sidebarHidden()).toBe(true);
   expect(sidebarCollapsed.open()).toBe(false);
   expect(rightOpen.open()).toBe(true);
   expect(sidebarCollapsed.writes).toBe(0);
@@ -41,7 +40,6 @@ test("Zen toggle hides visible sidebars and restores persisted state without ove
   // Second press leaves Zen and restores both sidebars intact.
   zen.toggle();
   expect(zen.zenMode()).toBe(false);
-  expect(zen.sidebarHidden()).toBe(false);
   expect(sidebarCollapsed.open()).toBe(false);
   expect(rightOpen.open()).toBe(true);
   expect(sidebarCollapsed.writes).toBe(0);
