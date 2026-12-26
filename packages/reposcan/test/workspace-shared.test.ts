@@ -445,11 +445,10 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
     expect(
       await workspacePullRequest(
         pinned,
-        makeDeps(async () => ({ ok: false, stdout: "", failure: "missing" })),
+        makeDeps(async () => ({ ok: false, stdout: "" })),
       ),
-    ).toEqual({ canCreate: false, pullRequest: null });
+    ).toEqual({ pullRequest: null });
     expect(await workspacePullRequest(pinned, gitlab)).toMatchObject({
-      canCreate: false,
       pullRequest: { number: 10 },
     });
     const missing = await workspacePullRequest(

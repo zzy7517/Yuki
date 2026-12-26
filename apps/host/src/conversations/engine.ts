@@ -194,16 +194,6 @@ interface SendInput {
   /** The chat this is said in. */
   conversationId?: string;
   expectedAgentId?: string | undefined;
-  /** Host-issued approval, never accepted from conversations.send wire arguments. */
-  reviewRequest?: {
-    branch: string;
-    base: string;
-    previewVersion: string;
-    directoryId?: string | undefined;
-    autoCommit: boolean;
-    draft: boolean;
-    executor: string;
-  };
   text: string;
   mentions?: readonly string[] | undefined;
   /**
@@ -1152,9 +1142,6 @@ export class Engine {
           // Activity consumers use the original client correlation id when supplied.
           ...(scheduler && input.clientId ? { clientId: id } : {}),
           ...(scheduler && input.mode === "queue" ? { delivery: "queue" } : {}),
-          ...(scheduler && input.reviewRequest
-            ? { reviewRequest: input.reviewRequest }
-            : {}),
           // Who on a chat platform wrote it, so the reply can be sent back there.
           ...(input.channel === undefined ? {} : { channel: input.channel }),
         },

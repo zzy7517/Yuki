@@ -10,8 +10,6 @@ import {
   type WorkspaceOpError,
 } from "@yuki/reposcan/workspace-ops";
 import type {
-  WorkspacePrOptions,
-  WorkspacePrStage,
   TaskWorkspaceCommitResult,
   TaskWorkspaceDiffBatchEntry,
   TaskWorkspaceDiffBatchItem,
@@ -34,7 +32,6 @@ import {
   refreshComparisonRemote,
   remoteRefs,
 } from "./workspace-comparison";
-import { WorkspaceReview, type ReviewContext } from "./workspace-pr";
 import { syncCheckoutBranch } from "./workspace-sync";
 import type { MachineOf } from "../machine-work";
 import { sanitizeSecretText } from "../redact";
@@ -174,7 +171,6 @@ export interface TaskWorkspaceDeps {
   settings?: Pick<Settings, "get" | "set">;
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
-  reviewContext?: (taskId: string, where: BoundCheckout) => ReviewContext;
   tasks: () => TaskWithWorkspaces[];
   projects: () => ProjectOnMachine[];
   /** The machine a workspace is on, as every rule asks of it. */
@@ -205,7 +201,6 @@ const prCacheKey = (where: BoundCheckout, branch: string) =>
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
   readonly #warn: (message: string) => void;
-  readonly #prProgress = new Map<string, WorkspacePrStage>();
   readonly #busyWorkspaces = new Set<string>();
   readonly #prCache = new Map<
     string,
@@ -285,12 +280,6 @@ export class TaskWorkspace {
     return this.#rememberPr(cacheKey, lookup);
   }
 
-  async pullRequestProgress(taskId: string, directoryId?: string) {
-    if (!this.#prProgress.size) return { stage: null };
-    const where = await this.#where(taskId, directoryId, { probe: false });
-    return { stage: this.#prProgress.get(where.scope) ?? null };
-  }
-
   async #exclusive<T>(where: BoundCheckout, work: () => Promise<T>) {
     const key = JSON.stringify([where.machineId, where.path]);
     if (this.#busyWorkspaces.has(key))
@@ -303,69 +292,7 @@ export class TaskWorkspace {
       return await work();
     } finally {
       this.#busyWorkspaces.delete(key);
-      this.#prProgress.delete(where.scope);
     }
-  }
-
-  async push(taskId: string, directoryId?: string, branch?: string) {
-    const where = await this.#where(taskId, directoryId);
-    return this.#exclusive(where, () =>
-      new WorkspaceReview(where, { branch }).push(),
-    );
-  }
-
-  #review(taskId: string, where: BoundCheckout, options: WorkspacePrOptions) {
-    this.#prProgress.set(where.scope, "checking");
-    return new WorkspaceReview(
-      where,
-      options,
-      this.#deps.reviewContext?.(taskId, where),
-      (stage) => this.#prProgress.set(where.scope, stage),
-    );
-  }
-
-  async previewPullRequest(
-    taskId: string,
-    directoryId: string | undefined,
-    options: WorkspacePrOptions,
-    scopeOnly = false,
-  ) {
-    const where = await this.#where(taskId, directoryId);
-    return this.#exclusive(where, () =>
-      this.#review(taskId, where, options).preview(scopeOnly),
-    );
-  }
-
-  async pullRequestMaterial(
-    taskId: string,
-    directoryId: string | undefined,
-    options: WorkspacePrOptions,
-  ) {
-    const where = await this.#where(taskId, directoryId);
-    return this.#exclusive(where, () =>
-      this.#review(taskId, where, options).material(),
-    );
-  }
-
-  async createPullRequest(
-    taskId: string,
-    directoryId: string | undefined,
-    options: WorkspacePrOptions = {},
-  ) {
-    const where = await this.#where(taskId, directoryId);
-    return this.#exclusive(where, async () => {
-      const result = await this.#review(taskId, where, options).create(
-        async (message, beforeCommit) => {
-          await this.#commit(where, taskId, message, beforeCommit);
-        },
-      );
-      this.#prCache.delete(prCacheKey(where, ""));
-      this.#rememberPr(
-        prCacheKey(where, result.branch),
-        Promise.resolve({ pullRequest: result.pullRequest }),
-      );
-      return result;
-    });
   }
 
   async setComparison(owner: Owner, directoryId?: string, branch?: string) {
@@ -782,13 +709,8 @@ export class TaskWorkspace {
     return this.#exclusive(where, () => this.#commit(where, taskId, words));
   }
 
-  async #commit(
-    where: BoundCheckout,
-    taskId: string,
-    words: string,
-    beforeCommit?: () => Promise<void>,
-  ) {
-    const commit = await commitAll(where, words, beforeCommit);
+  async #commit(where: BoundCheckout, taskId: string, words: string) {
+    const commit = await commitAll(where, words);
     if (
       this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
       "worktree"

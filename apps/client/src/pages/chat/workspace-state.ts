@@ -9,7 +9,6 @@ import type {
   WorkspaceDiffView,
   WorkspaceChangeView,
   WorkspaceFileView,
-  WorkspacePrOptions,
   TaskWorkspacePullRequestResult,
   WorkspacePullRequestView,
   WorkspaceStatusView,
@@ -824,10 +823,6 @@ export function createWorkspaceState(
     target: WorkspaceTarget = defaultTarget,
   ): WorkspacePullRequestView | null =>
     pullRequests().get(workspaceTargetKey(target))?.pullRequest ?? null;
-  const canCreatePullRequest = (target: WorkspaceTarget) => {
-    const result = pullRequests().get(workspaceTargetKey(target));
-    return result !== undefined && result.canCreate !== false;
-  };
   const prAsked = new Map<string, { branch: string; at: number }>();
   const prSeq = new Map<string, number>();
   effect(() => {
@@ -1174,7 +1169,7 @@ export function createWorkspaceState(
     const targetKey = workspaceTargetKey(target);
     const cleanBranch = branch?.trim() ?? "";
     if (!alive || !cleanBranch || !host.can("taskWorkspace.pullRequest")) {
-      setPullRequestEntry(targetKey, { pullRequest: null, canCreate: false });
+      setPullRequestEntry(targetKey, { pullRequest: null });
       return;
     }
     if (!prOptions?.refresh) {
@@ -1216,7 +1211,6 @@ export function createWorkspaceState(
       if (row.answer?.isGit === false || !row.answer?.branch) {
         setPullRequestEntry(workspaceTargetKey(row.repo.target), {
           pullRequest: null,
-          canCreate: false,
         });
         continue;
       }
@@ -1648,50 +1642,6 @@ export function createWorkspaceState(
           : undefined;
         void showDiff(at.path, at.from, committed);
       }
-    }
-  }
-
-  async function createPullRequest(
-    target: WorkspaceTarget,
-    branch: string,
-    options: WorkspacePrOptions,
-  ) {
-    if (!alive || !target.taskId) return;
-    const key = workspaceTargetKey(target);
-    try {
-      const result = await host.call(
-        "taskWorkspace",
-        "createPullRequest",
-        { ...target, ...options, branch },
-        { timeoutMs: 240_000 },
-      );
-      prSeq.set(key, (prSeq.get(key) ?? 0) + 1);
-      setCachedPullRequest(host, address, target, result.branch, {
-        pullRequest: result.pullRequest,
-      });
-      if (
-        alive &&
-        checkouts().find((one) => sameTarget(one.repo.target, target))?.answer
-          ?.branch === result.branch
-      ) {
-        setPullRequestEntry(key, { pullRequest: result.pullRequest });
-        if (result.existing)
-          showToast({ title: uiText("workspacePrExisting") });
-      }
-    } finally {
-      // A commit may have succeeded even when a later push or create failed.
-      clearWorkspaceStatusSnapshot(host, address, target);
-      clearWorkspaceTreeSnapshot(host, address, target);
-      if (alive) {
-        const path = checkouts().find((one) =>
-          sameTarget(one.repo.target, target),
-        )?.answer?.path;
-        forgetCheckout(checkoutOf(target, path ?? ""));
-        forgetCheckout(checkoutOf(target, ""));
-        void read({ target });
-        if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
-      }
-      notifyWorkspaceMutated(host, target, instanceId);
     }
   }
 
@@ -2296,13 +2246,6 @@ export function createWorkspaceState(
     files,
     query,
     changesQuery,
-    refreshReview: (target: WorkspaceTarget, branch: string) => {
-      prAsked.delete(workspaceTargetKey(target));
-      void readPullRequest(target, branch);
-      void read({ target });
-    },
-    canCreatePullRequest,
-    createPullRequest,
     pullRequest,
     words,
     committing,

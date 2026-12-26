@@ -742,7 +742,7 @@ export function registerProduct(deps: ProductDeps): Product {
     warn: deps.warn,
     wire,
   });
-  const { codeReview } = registerBuiltinPlugins(plugins);
+  registerBuiltinPlugins(plugins);
 
   const {
     memory,
@@ -966,8 +966,6 @@ export function registerProduct(deps: ProductDeps): Product {
 
   const pricing = deps.pricing ?? new PriceCatalog();
   const tasks: Tasks = new Tasks({
-    latestReview: (taskId, directoryId) =>
-      codeReview.latestSummary(taskId, directoryId),
     bindings,
     conversationDrafts: drafts,
     hostRuntimes: async (machineId) =>

@@ -490,7 +490,6 @@ async function anythingToCommit(checkout: Checkout): Promise<boolean> {
 export async function commitAll(
   checkout: Checkout,
   message: string,
-  beforeCommit?: () => Promise<void>,
 ): Promise<string> {
   await requireRepository(checkout);
   await askGit(checkout, ["add", "-A"], "staging what changed");
@@ -503,7 +502,6 @@ export async function commitAll(
   // not carry back — least of all from a machine reached over SSH. So it is asked of the
   // status first, and of the status again where the commit failed without a word of its own.
   if (!(await anythingToCommit(checkout))) throw nothing();
-  await beforeCommit?.();
   const made = await checkout.machine.git(
     ["commit", "-m", message],
     checkout.path,

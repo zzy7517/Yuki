@@ -108,11 +108,9 @@ export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
 export interface WorkspaceExecOptions {
   timeoutMs?: number;
   maxBuffer?: number;
-  stdin?: string;
 }
 
 export interface WorkspaceExecResult {
-  readonly failure?: "auth" | "missing" | "failed";
   readonly ok: boolean;
   readonly stdout: string;
 }
