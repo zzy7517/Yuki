@@ -323,9 +323,11 @@ export function textStyle(face: TextFace, leading: "line" | "prose" = "line") {
   return { fontSize: face.size, lineHeight: face[leading] };
 }
 
-/** Grayscale antialiasing in dark mode prevents heavy subpixel stroke dilation on dark grounds. */
-export function textSmoothing(): TextStyle["fontSmoothing"] {
-  return colorScheme() === "dark" ? "antialiased" : "auto";
+/** Keep the platform's stroke weight in prose. Dark controls keep their lighter edges. */
+export function textSmoothing(
+  usage: "ui" | "prose" = "ui",
+): TextStyle["fontSmoothing"] {
+  return usage === "ui" && colorScheme() === "dark" ? "antialiased" : "auto";
 }
 
 /** The text style of a grouped `Select`'s group header. NSH draws its own text there, so without

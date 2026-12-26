@@ -139,7 +139,7 @@ function styles(
       ...parts,
       // Block gaps leave soft line breaks and the first and last lines untouched.
       root: {
-        ...baseText(theme, variant),
+        ...baseText(theme, variant, reading ? "prose" : "ui"),
         gap: reading ? theme.tokens.space[12] : 0,
       },
       paragraph: { marginTop: 0, marginBottom: 0 },

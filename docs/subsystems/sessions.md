@@ -63,7 +63,7 @@
 
 [Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。对 Antigravity 通过 `call_mcp_tool({ ServerName, ToolName, Arguments })` 发起的懒加载 MCP 工具调用，[Fold](../../apps/host/src/sessions/fold.ts)在事件折叠边界将其归一化为 `mcp__<ServerName>__<ToolName>` 与解包后的参数（含延迟到达的 `tool_call_input`；缺少有效 `ServerName`/`ToolName` 或非 Antigravity 运行时保持原样），使 `render_ui`、`show_widget` 及其他 `yuki` / 外部 MCP 工具在实时流式、历史回放、任务折叠视图与产物保存链路中与 Claude/Codex 保持一致。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。
 
-所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。运行中，「查看全部」紧跟带有「停止」的过程段。即使[插话先于会话记录到达](../../apps/client/test/task-steer-timeline.test.tsx)，按钮也留在该段下方。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
+所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。这些说明在运行中、完成后和重载时都沿用[回复正文的字号、行高和字体平滑](../DESIGN.md#5-字阶行高字重)，命令摘要保持紧凑。工具结果、子智能体输出和内部提示不会当作说明。运行中，「查看全部」紧跟带有「停止」的过程段。即使[插话先于会话记录到达](../../apps/client/test/task-steer-timeline.test.tsx)，按钮也留在该段下方。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
 
 ## 草稿读取和历史编辑
 
