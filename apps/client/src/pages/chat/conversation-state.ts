@@ -716,9 +716,11 @@ export function createConversationState(props: {
     pages++;
     untracked(() => void history());
   });
-  // New sends always return to the live tail.
+  // New sends always return to the live tail and supersede any pending scroll restore.
   effect(() => {
-    if (sending().length && detached()) forgetOlder();
+    if (!sending().length) return;
+    if (detached()) forgetOlder();
+    if (restore()) restore.set(undefined);
   });
   return {
     target,
