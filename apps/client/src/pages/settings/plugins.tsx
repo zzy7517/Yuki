@@ -27,7 +27,6 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { pixelOfficeView } from "../../plugins/task-views";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
@@ -37,7 +36,6 @@ import { SettingsPageContainer, SettingsPageHeader } from "./layout";
 import { emptyStyle } from "./section";
 
 function pluginIcon(id: string): IconName {
-  if (id === pixelOfficeView.id) return pixelOfficeView.icon;
   if (id === "yuki.generative-ui") return "panel";
   if (id === "yuki.memory-log") return "database";
   if (id === "yuki.code-review") return "search";
@@ -47,8 +45,6 @@ function pluginIcon(id: string): IconName {
 }
 
 function pluginDescription(plugin: HostPluginView): string {
-  if (plugin.id === pixelOfficeView.id)
-    return uiText(pixelOfficeView.description);
   if (plugin.id === "yuki.generative-ui") {
     return uiText("pluginsGenerativeUiDescription");
   }
@@ -130,10 +126,6 @@ function PluginRow(props: {
   onOpenSection?: (section: SettingsSection) => void;
 }) {
   const c = colors();
-  const name = () =>
-    props.plugin.id === pixelOfficeView.id
-      ? uiText(pixelOfficeView.name)
-      : props.plugin.name;
   const targetSection = () => managedTargetSection(props.plugin.managedBy);
   const canJump = () => Boolean(targetSection() && props.onOpenSection);
   const description = () => pluginDescription(props.plugin);
@@ -192,7 +184,7 @@ function PluginRow(props: {
               tone={props.plugin.enabled ? "ink" : "mutedInk"}
               lines={1}
             >
-              {name()}
+              {props.plugin.name}
             </Label>
             <If when={props.plugin.version !== ""}>
               <Label variant="caption" tone="faint" mono lines={1}>
@@ -252,7 +244,7 @@ function PluginRow(props: {
         <If when={props.plugin.toggleable}>
           <View style={{ paddingTop: space[4], flexShrink: 0 }}>
             <ToggleSwitch
-              label={name()}
+              label={props.plugin.name}
               checked={props.plugin.enabled}
               disabled={props.busy}
               onChange={props.onToggle}
@@ -290,7 +282,12 @@ export function PluginsSettings(props: {
     op: "plugins.setEnabled",
   });
   const busy = signal<Record<string, boolean>>({});
-  const plugins = () => host.list<HostPluginView>("plugins");
+  // An older host may still advertise the retired client-only view.
+  const plugins = computed(() =>
+    host
+      .list<HostPluginView>("plugins")
+      .filter((item) => item.id !== "yuki.pixel-office"),
+  );
   const enabledCount = () => plugins().filter((item) => item.enabled).length;
   const groups = computed(() => {
     const items = plugins();
@@ -298,16 +295,7 @@ export function PluginsSettings(props: {
       {
         id: "plugins-session-group",
         title: uiText("pluginsSessionGroup"),
-        items: items.filter(
-          (item) => item.toggleable && item.id !== pixelOfficeView.id,
-        ),
-      },
-      {
-        id: "plugins-task-views-group",
-        title: uiText("pluginsTaskViewsGroup"),
-        items: items.filter(
-          (item) => item.toggleable && item.id === pixelOfficeView.id,
-        ),
+        items: items.filter((item) => item.toggleable),
       },
       {
         id: "plugins-managed-group",

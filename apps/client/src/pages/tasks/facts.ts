@@ -2,8 +2,22 @@ import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import type { createHost } from "../../services/host";
+import { runtimeName } from "../../services/machine-refusal";
 import { shortMonthDay } from "../../services/time-format";
 import { runStateText } from "./run-state";
+
+export function executorName(
+  id: string | null,
+  agent: (id: string) => { name: string } | undefined,
+): string {
+  if (!id) return uiText("unassigned");
+  return (
+    agent(id)?.name ??
+    (id.startsWith("runtime:")
+      ? runtimeName(id.slice("runtime:".length))
+      : uiText("taskDeletedAgent"))
+  );
+}
 
 /**
  * The runtime the task's executor actually runs. Named agents and runtime-only bindings both

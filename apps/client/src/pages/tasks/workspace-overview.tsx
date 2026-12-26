@@ -37,25 +37,22 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { PixelOffice } from "../../plugins/pixel-office";
-import { pixelOfficeView, usePixelOffice } from "../../plugins/task-views";
 import { justCompleted } from "../../services/completed";
 import { useHost } from "../../services/host";
-import { runtimeName } from "../../services/machine-refusal";
 import { clock24 } from "../../services/time-format";
 import { Empty, hint, SearchField } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
 import {
   buildQuestionIndex,
-  describeLeaderTaskState,
   formatLeaderTaskTime,
-  linearKindOf,
   type ClassifiedLeaderTask,
 } from "../chat/leader-tasks-model";
 import { PhoneRowEnd } from "./list";
+import { executorName } from "./facts";
 import { FilterTrigger, TaskMenu, TaskMenuItem } from "./menu";
 import {
+  describeOverviewTask,
   localDay,
   overviewOf,
   projectNames,
@@ -65,6 +62,8 @@ import {
 } from "./overview-model";
 import { TaskPinMark } from "./priority-badge";
 import { statusName, TaskGlyph } from "./status";
+import { timingStats } from "./timing-model";
+import { TimingBoard, TimingStrip } from "./workspace-timing";
 
 const columnWidth = 1120;
 const compactRow = 60;
@@ -295,23 +294,14 @@ function OverviewRow(props: {
   const host = useHost();
   const task = () => props.entry.task;
   const state = computed(() =>
-    describeLeaderTaskState(props.entry, {
+    describeOverviewTask(props.entry, {
       agent: host.agent,
       machineName: host.names.machine,
     }),
   );
   const project = () =>
     projectNames(task(), props.names) || uiText("dispatchUnassignedSector");
-  const executor = () => {
-    const id = executorOf(task());
-    if (!id) return uiText("unassigned");
-    return (
-      host.agentDisplay(id)?.name ??
-      (id.startsWith("runtime:")
-        ? runtimeName(id.slice("runtime:".length))
-        : uiText("taskDeletedAgent"))
-    );
-  };
+  const executor = () => executorName(executorOf(task()), host.agentDisplay);
   const number = () => `#${task().number}`;
   const time = () => {
     const at = task().completedAt;
@@ -364,18 +354,8 @@ function OverviewRow(props: {
       }}
     >
       <LinearStatusIcon
-        kind={
-          props.entry.kind === "blocked_decision"
-            ? "question"
-            : linearKindOf(props.entry.kind)
-        }
-        color={
-          props.entry.kind === "done"
-            ? c().green
-            : props.entry.kind === "blocked_decision"
-              ? c().warning
-              : c()[state().iconTone]
-        }
+        kind={state().iconKind}
+        color={c()[state().iconTone]}
         size={icon.md}
       />
       <If when={!props.compact}>
@@ -466,11 +446,8 @@ function OverviewRow(props: {
 
 export function TaskWorkspaceOverview(props: {
   filter: Signal<OverviewFilter>;
-  officeLayout?: "stack" | "side" | undefined;
+  statistics: Signal<boolean>;
   hidden: boolean;
-  selected?: string | undefined;
-  onOfficeOpen: (id: string) => void;
-  onExpand?: (() => void) | undefined;
   items: BoardTaskView[];
   archived: BoardTaskView[];
   names: ReadonlyMap<string, string>;
@@ -484,12 +461,11 @@ export function TaskWorkspaceOverview(props: {
   onCreate?: (() => void) | undefined;
 }) {
   const host = useHost();
-  const office = usePixelOffice();
   const phone = () => props.layout === "phone";
-  const compact = () => !!props.officeLayout || props.layout !== "desktop";
+  const compact = () => props.layout !== "desktop";
   const now = signal(Date.now());
   effect(() => {
-    if (lifecycle() === "background") return;
+    if (props.hidden || lifecycle() === "background") return;
     now.set(Date.now());
     const timer = setInterval(() => now.set(Date.now()), 60_000);
     cleanup(() => clearInterval(timer));
@@ -505,6 +481,13 @@ export function TaskWorkspaceOverview(props: {
     overviewOf(props.items, props.archived, questions(), day()),
   );
   const filter = props.filter;
+  const statistics = props.statistics;
+  // A delivery between minute ticks should enter the statistics immediately.
+  const timingNow = computed(() => {
+    props.items;
+    return Math.max(now(), Date.now());
+  });
+  const timings = computed(() => timingStats(summary().board, timingNow()));
   const open = signal(false);
   const rows = computed(() =>
     summary().results(filter(), props.query, props.names),
@@ -525,20 +508,6 @@ export function TaskWorkspaceOverview(props: {
   const scopeKey = computed(() =>
     props.activeFilters.map((item) => item.label).join("\n"),
   );
-  const openEntry = (entry: ClassifiedLeaderTask) =>
-    office.active() && !entry.archived && entry.group !== "history"
-      ? props.onOfficeOpen
-      : props.onOpen;
-  const renderRecord = (entry: () => ClassifiedLeaderTask) => (
-    <OverviewRow
-      entry={entry()}
-      compact={compact() || office.active()}
-      phone={phone()}
-      names={props.names}
-      now={now()}
-      onOpen={openEntry(entry())}
-    />
-  );
   let list: ListRef | undefined;
   effect(() => {
     // Reset only on user filtering, not when a task moves within the current results.
@@ -558,89 +527,97 @@ export function TaskWorkspaceOverview(props: {
         paddingHorizontal: compact() ? space[12] : space[24],
       }}
     >
-      <If when={props.officeLayout !== "stack"}>
-        <ActivityStrip
-          summary={summary()}
-          compact={phone() || !!props.officeLayout}
+      <If
+        when={statistics()}
+        else={
+          <ActivityStrip
+            summary={summary()}
+            compact={phone()}
+            filter={filter()}
+            onChange={filter.set}
+          />
+        }
+      >
+        <TimingStrip
+          stats={timings()}
+          compact={phone()}
           filter={filter()}
           onChange={filter.set}
         />
-        <View
-          style={{
-            ...row,
-            gap: compact() ? space[2] : space[8],
-            paddingVertical: space[12],
-          }}
-        >
-          <SearchField
-            label={uiText("searchTasks")}
-            placeholder={uiText(
-              compact() ? "overviewCompactSearch" : "overviewSearch",
-            )}
-            clearLabel={uiText("clearSearch")}
-            value={props.query}
-            onChange={props.onQuery}
-            onSubmit={() => {
-              const first = rows()[0];
-              if (searching() && first) openEntry(first)(first.task.id);
-            }}
-            style={{ flex: 1 }}
-          />
-          <If when={!compact() && (searching() || narrowed())}>
-            <Label variant="caption" tone="muted">
-              {uiText("overviewResults", { count: rows().length })}
-            </Label>
-          </If>
-          <If when={!props.officeLayout && office.available()}>
-            <Button
-              icon={pixelOfficeView.icon}
-              label={uiText(pixelOfficeView.name)}
-              tooltip={uiText(pixelOfficeView.name)}
-              iconOnly={compact()}
-              selected={office.active()}
-              testID="overview-pixel-toggle"
-              tone="ghost"
-              size={phone() ? control.touch : control.lg}
-              onPress={office.toggle}
-            />
-          </If>
-          <TaskMenu
-            width={statusMenuWidth}
-            open={open()}
-            onOpenChange={open.set}
-            align="end"
-            trigger={
-              <FilterTrigger
-                label={filterName(filter())}
-                tablet={compact()}
-                active={open() || filter() !== "all"}
-              />
-            }
-          >
-            <TaskMenuItem
-              label={filterName("all")}
-              checked={filter() === "all"}
-              onSelect={() => filter.set("all")}
-            />
-            <Each of={TASK_STATUSES}>
-              {(status) => (
-                <TaskMenuItem
-                  label={statusName(status())}
-                  checked={filter() === status()}
-                  leading={<TaskGlyph status={status()} size={icon.sm} />}
-                  onSelect={() => filter.set(status())}
-                />
-              )}
-            </Each>
-          </TaskMenu>
-          <If when={!phone() && !props.officeLayout}>{props.filters()}</If>
-        </View>
-        <FilterBar
-          items={props.activeFilters}
-          clear={props.clearFilters}
-          style={{ paddingBottom: space[8] }}
-        />
       </If>
+      <View
+        style={{
+          ...row,
+          gap: compact() ? space[2] : space[8],
+          paddingVertical: space[12],
+        }}
+      >
+        <SearchField
+          label={uiText("searchTasks")}
+          placeholder={uiText(
+            compact() ? "overviewCompactSearch" : "overviewSearch",
+          )}
+          clearLabel={uiText("clearSearch")}
+          value={props.query}
+          onChange={props.onQuery}
+          onSubmit={() => {
+            const first = rows()[0];
+            if (searching() && first) props.onOpen(first.task.id);
+          }}
+          style={{ flex: 1 }}
+        />
+        <If when={!compact() && (searching() || narrowed())}>
+          <Label variant="caption" tone="muted">
+            {uiText("overviewResults", { count: rows().length })}
+          </Label>
+        </If>
+        <Button
+          icon="clock"
+          label={uiText("timingView")}
+          tooltip={uiText("timingView")}
+          iconOnly={compact()}
+          selected={statistics()}
+          testID="overview-statistics"
+          tone="ghost"
+          size={phone() ? control.touch : control.lg}
+          onPress={() => statistics.set(!statistics())}
+        />
+        <TaskMenu
+          width={statusMenuWidth}
+          open={open()}
+          onOpenChange={open.set}
+          align="end"
+          trigger={
+            <FilterTrigger
+              label={filterName(filter())}
+              tablet={compact()}
+              active={open() || filter() !== "all"}
+            />
+          }
+        >
+          <TaskMenuItem
+            label={filterName("all")}
+            checked={filter() === "all"}
+            onSelect={() => filter.set("all")}
+          />
+          <Each of={TASK_STATUSES}>
+            {(status) => (
+              <TaskMenuItem
+                label={statusName(status())}
+                checked={filter() === status()}
+                leading={<TaskGlyph status={status()} size={icon.sm} />}
+                onSelect={() => filter.set(status())}
+              />
+            )}
+          </Each>
+        </TaskMenu>
+        <If when={!phone()}>{props.filters()}</If>
+      </View>
+      <FilterBar
+        items={props.activeFilters}
+        clear={props.clearFilters}
+        style={{ paddingBottom: space[8] }}
+      />
       <If
         when={rows().length}
         else={
@@ -671,7 +648,7 @@ export function TaskWorkspaceOverview(props: {
         }
       >
         <If
-          when={office.active()}
+          when={statistics()}
           else={
             <List
               style={grow}
@@ -684,23 +661,29 @@ export function TaskWorkspaceOverview(props: {
               maintainVisibleContentPosition={{}}
               estimatedItemSize={compact() ? compactRow : control.touch}
             >
-              {renderRecord}
+              {(entry) => (
+                <OverviewRow
+                  entry={entry()}
+                  compact={compact()}
+                  phone={phone()}
+                  names={props.names}
+                  now={now()}
+                  onOpen={props.onOpen}
+                />
+              )}
             </List>
           }
         >
-          <PixelOffice
+          <TimingBoard
             entries={rows()}
-            recordHeight={compactRow}
+            narrowed={searching() || filter() !== "all"}
+            now={timingNow()}
             names={props.names}
-            selected={props.officeLayout ? props.selected : undefined}
-            hidden={props.hidden}
-            onOpen={props.onOfficeOpen}
-            onRecord={props.onOpen}
-            onExpand={props.onExpand}
+            layout={props.layout}
+            onOpen={props.onOpen}
             listRef={(node) => {
               list = node;
             }}
-            renderRecord={renderRecord}
           />
         </If>
       </If>

@@ -64,13 +64,13 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [工具栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)显示该标签页控制台缓冲区中可查看的网页错误数。主机声明 [taskWorkspace.browserConsole](../../apps/host/src/pipe/browser-ops.ts) 时，点击可查看最近 20 条错误及可用的来源地址，过长的消息和地址会截短。旧主机只显示计数。隐私输入期间隐藏入口并禁止读取，期间产生的记录也不在退出后展示。验证见[标签页测试](../../apps/client/test/center-browser.test.tsx)和[主机端到端测试](../../apps/host/test/browser-mcp-and-wire.test.ts)。
 
-## 任务视图插件
-
-[registerBuiltinPlugins](../../apps/host/src/plugins/index.ts) 默认启用 [yuki.pixel-office](../../apps/host/src/plugins/pixel-office.ts)。它只提供任务视图，不申请宿主权限，不注册工具、动作或命令。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)用现有的 `plugins.setEnabled` 切换，主机[保存选择并推送插件清单](../../apps/host/src/plugins/wire.ts)，重启后沿用。客户端只渲染随应用发布的视图。
-
-[usePixelOffice](../../apps/client/src/plugins/task-views.ts) 同时检查 `hello.ops` 中的 `plugins.setEnabled` 和 `plugins` 目标的 `list` 中对应插件的启用状态。旧主机缺少操作、清单未到或插件停用时，隐藏入口并回到[标准总览](tasks.md#全局任务总览)。设备上的视图偏好只在插件可用时生效，初始为标准总览。验证见[主机启停与重启](../../apps/host/test/host-plugins-suite.test.ts)、[设置开关](../../apps/client/test/plugins-settings.test.tsx)及[总览与会话](../../apps/client/test/task-dispatch-overview.test.tsx)。
-
 [主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
+
+## 任务统计与验收
+
+[内置插件](../../apps/host/src/plugins/index.ts)已移除像素办公室。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)会忽略旧主机仍列出的 `yuki.pixel-office`，启用数与总数也排除它。[任务统计](tasks.md#任务统计)直接使用总览已有的任务数据。
+
+[时间轴旁的验收卡](../../apps/client/src/pages/tasks/workspace-timing.tsx)只在主机声明 `inbox.review` 且[收件箱](../../apps/client/src/pages/chat/needs-you-model.ts)有对应交付事件时提供操作。验收和退回都使用当前交付 ID，重新提交后由主机校验。「晚点」和撤销复用[待我处理](../../apps/client/src/pages/chat/needs-you-item.tsx)的 `tasks.update` 能力。缺少能力或事件时仍可查看已有的计时数据。验证见[主机插件清单](../../apps/host/test/host-plugins-suite.test.ts)、[插件设置](../../apps/client/test/plugins-settings.test.tsx)和[任务统计交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 ## 主要运行路径
 
