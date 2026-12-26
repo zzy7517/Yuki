@@ -66,6 +66,12 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
 
+## 自动建议下一句
+
+[设置 → 聊天](../../apps/client/src/pages/settings/chats.tsx)在主机同时声明 `conversations.setReplySuggestions` 和 `conversations.suggestReply` 时显示开关。每台主机独立保存，默认关闭。只有 `conversations.replySuggestions` 为真且仍有请求能力时才启用。
+
+[输入框](../../apps/client/src/pages/chat/composer.tsx)只使用实时会话的末条消息。当前收件人答完且没有待发消息时，[编辑器插件](../../apps/client/src/pages/chat/composer-suggestion.tsx)等可写的输入框获得焦点并持续为空 250 毫秒，再把会话 ID、回复 ID 和修订号交给主机。手机、历史编辑、非活动标签页和输入法选字期间不发起请求。切换会话或开始输入后忽略迟到的结果。按键行为见[设计](../DESIGN.md#12-交互约定)，生成限制见[会话引擎](sessions.md#下一句建议)。验证见[聊天设置](../../apps/client/test/chats-settings.test.tsx)和[输入框测试](../../apps/client/test/chat-task-navigation.test.tsx)。
+
 ## Tradex 行情插件
 
 在「设置 → 插件 → 工作区工具」启用 [Tradex](../../apps/host/src/plugins/market-watch/index.ts)（`yuki.market-watch`，默认关闭）。主机只读 Bitget 的 [USDT 合约公开行情](https://www.bitget.com/docs/catalog/classic-contract-market/classic-contract-market)，无需密钥，不注册智能体工具或下单操作。客户端在全局 Leader 的[右栏](../../apps/client/src/pages/chat/conversation-panel.tsx)底部显示[行情入口](../../apps/client/src/plugins/market-watch/leader.tsx)，手机从「会话信息」进入。当前连接必须同时声明 `marketWatch.quotes` 和 `marketWatch.candles`。缺少任意一项时，入口和看盘面板一起卸载，聊天草稿不变。

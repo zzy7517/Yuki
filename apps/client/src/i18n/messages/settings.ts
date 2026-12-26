@@ -592,6 +592,11 @@ export const settingsMessages = {
     "记忆暂时不可用，可以继续聊天。",
   ],
   chatNaming: ["Naming a chat", "聊天起名"],
+  chatReplySuggestions: ["Suggest follow-ups", "自动建议下一句"],
+  chatReplySuggestionsHint: [
+    "On desktop and tablet, press {{key}} to fill the draft. Each suggestion uses an extra Codex or Claude Code request with the last exchange.",
+    "在桌面或平板上按 {{key}} 填入草稿。每条建议会把最近一轮对话交给原来的 Codex 或 Claude Code，额外调用一次模型。",
+  ],
   chatNamingMode: ["Name chats automatically", "自动起名"],
   chatNamingModeHint: [
     "By default, a chat uses its first message until the agent reports a session title. Manual names always take priority.",

@@ -15,4 +15,6 @@ export const shortcuts = {
   save: "mod+s",
   /** Sends a form's field, where Enter starts a new line; leaves a code block. */
   modEnter: "mod+enter",
+  /** Fill the empty chat draft with the suggested next message. */
+  acceptSuggestion: "Tab",
 } as const;

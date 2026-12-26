@@ -1603,6 +1603,7 @@ export function Conversation(props: {
                     else invite.set(true);
                   }}
                   writing={runningReplies()}
+                  latest={timeline()?.messages.at(-1)}
                   phone={phone()}
                   tablet={props.layout === "tablet"}
                   held={timeline()?.held ?? []}
