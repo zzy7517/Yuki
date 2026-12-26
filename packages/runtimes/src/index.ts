@@ -102,3 +102,8 @@ export {
   type RuntimeEnv,
 } from "./native-library";
 export { bugReviewRuntimeOptions } from "./bug-review";
+export {
+  runScheduledPrompt,
+  type ActiveScheduleSession,
+  type ScheduledPromptOutcome,
+} from "./scheduled-prompt";

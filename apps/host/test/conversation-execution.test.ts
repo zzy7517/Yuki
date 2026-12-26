@@ -21,6 +21,7 @@ describe("controls for one conversation turn", () => {
     expect(drained).not.toHaveBeenCalled();
     pending.resolve(true);
     await finished;
+    expect(running.stopped).toBe(true);
     expect(await first).toBe(true);
     expect(await queued).toBe(false);
     expect(await running.steer("late")).toBe(false);
@@ -49,7 +50,24 @@ describe("controls for one conversation turn", () => {
     );
     await running.finish();
     running.stop();
+    expect(running.stopped).toBe(false);
     expect(sessions.stop).not.toHaveBeenCalled();
+  });
+
+  it("keeps undelivered input eligible for recovery during host shutdown", async () => {
+    const sessions = {
+      steer: vi.fn(async () => true),
+      stop: vi.fn(async () => {}),
+    };
+    const running = new Running(sessions, "reply", "session", {
+      started: false,
+    });
+    const sent = running.steer("before shutdown");
+    running.stop("closing");
+    await running.finish();
+    expect(await sent).toBe(false);
+    expect(running.stopped).toBe(false);
+    expect(sessions.stop).toHaveBeenCalledExactlyOnceWith("session");
   });
 
   it("holds steers until markStarted updates the live session id", async () => {

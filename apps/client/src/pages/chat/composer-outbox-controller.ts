@@ -237,7 +237,6 @@ export function createComposerOutboxController(options: {
   artifactsList: ArtifactsList;
   controlGoal: (command: string) => boolean;
   onResetContext?: () => (() => Promise<boolean>) | undefined;
-  onRewind?: () => ((messageId: string, text: string) => void) | undefined;
   onSent?: () => ((conversationId: string) => void) | undefined;
 }) {
   const { host, store, origin, conversationId } = options;
@@ -494,13 +493,6 @@ export function createComposerOutboxController(options: {
     editor.focus();
   }
 
-  function cancelRewind() {
-    store.rewinding.set(undefined);
-    options.clearEditorProgrammatically();
-    options.flushDraft(true);
-    flush();
-  }
-
   async function runSlashReset() {
     const editor = options.editor();
     const onResetContext = options.onResetContext?.();
@@ -534,6 +526,7 @@ export function createComposerOutboxController(options: {
   }
 
   function send() {
+    if (store.rewinding()) return;
     if (untracked(editingQueued)) {
       void saveQueuedEdit();
       return;
@@ -541,23 +534,6 @@ export function createComposerOutboxController(options: {
     if (!options.sendable()) return;
     const editor = options.editor();
     options.flushDraft();
-    const rewindId = store.rewinding();
-    const onRewind = options.onRewind?.();
-    if (rewindId && onRewind) {
-      const sent = options.out.read();
-      store.rewinding.set(undefined);
-      store.forget(
-        host,
-        conversationId,
-        sent.attachments.map((file) => file.id),
-      );
-      options.clearEditorProgrammatically();
-      options.flushDraft(true);
-      flush();
-      onRewind(rewindId, sent.text);
-      editor.focus();
-      return;
-    }
     const targetAtSend = options.target();
     const sent = options.out.read();
     const slash =
@@ -697,6 +673,10 @@ export function createComposerOutboxController(options: {
     onSettled: () => options.editor().focus(),
   });
 
+  store.guardRewind(
+    () => heldQueue.isBusy() || Boolean(editingQueued()) || savingQueuedEdit(),
+  );
+
   return {
     outgoing,
     queuing,
@@ -708,7 +688,6 @@ export function createComposerOutboxController(options: {
     flush,
     prepend,
     restore,
-    cancelRewind,
     send,
     handleRetracted,
     retry: (id: string) =>

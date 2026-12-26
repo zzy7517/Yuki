@@ -11,7 +11,6 @@ import type {
   InteractionView,
   MessageView,
   NativeChildView,
-  ProjectView,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
@@ -113,7 +112,6 @@ import { RunPanel } from "./run/run-panel";
 import {
   projectRecipients,
   isProjectChat,
-  leaderOf,
 } from "../../services/conversation-kind";
 import { leaderRefusal } from "../../services/leader-refusal";
 
@@ -504,7 +502,6 @@ export function Conversation(props: {
   const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
   const taskContext = computed((): TaskRoleContext | undefined => {
     if (!props.access || props.access.kind === "temp") return undefined;
-    const taskProject = project();
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",
       "globalLeader",
@@ -710,21 +707,27 @@ export function Conversation(props: {
    * Re-run from a user message: truncate what came after it and start the model again (optionally
    * with new wording once the composer has it).
    */
-  function rewindFrom(message: MessageView, text?: string) {
+  async function rewindFrom(
+    message: MessageView,
+    text?: string,
+  ): Promise<boolean> {
     if (
       !capabilities().edit ||
+      message.conversationId !== props.id ||
       message.author !== "user" ||
       message.kind !== "message"
     )
-      return;
-    forgetOlder();
-    void host.action(() =>
-      host.call("conversations", "rewind", {
-        conversationId: props.id,
+      return false;
+    const ok = await host.action(async () => {
+      await host.call("conversations", "rewind", {
+        conversationId: message.conversationId,
         messageId: message.id,
         ...(text !== undefined ? { text } : {}),
-      }),
-    );
+      });
+      return true;
+    });
+    if (ok) forgetOlder();
+    return ok === true;
   }
   const visiblePendingRun = computed(() => {
     const run = props.pendingTaskRun;
@@ -744,7 +747,7 @@ export function Conversation(props: {
       capabilities: capabilities(),
     });
     if (!action) return;
-    if (action.kind === "rewind") return () => rewindFrom(action.source);
+    if (action.kind === "rewind") return () => void rewindFrom(action.source);
     return () =>
       void host.action(() =>
         host.call("conversations", "retry", {
@@ -752,25 +755,6 @@ export function Conversation(props: {
           messageId: action.messageId,
         }),
       );
-  }
-  /** Put a user message in the composer to edit, then send as a rewind of that row. */
-  function editMessage(message: MessageView) {
-    if (
-      !capabilities().edit ||
-      message.author !== "user" ||
-      message.kind !== "message"
-    )
-      return;
-    outbox.rewinding.set(message.id);
-    outbox.editing.set({
-      id: message.id,
-      text: message.text,
-      attachments: [],
-      blocks: Array.isArray(message.data.blocks)
-        ? (message.data.blocks as [number, number][])
-        : undefined,
-      mentions: message.mentions,
-    });
   }
   const canResetContext = () => capabilities().reset;
   /**
@@ -1443,7 +1427,11 @@ export function Conversation(props: {
                     quote.set({ conversationId, text })
                   }
                   retryFor={retryFor}
-                  onEditMessage={capabilities().edit ? editMessage : undefined}
+                  onEditMessage={
+                    capabilities().edit && outbox.canRewind()
+                      ? outbox.beginRewind
+                      : undefined
+                  }
                   searchActive={
                     !centerShowingOther() &&
                     (!props.embedded || !!props.focusComposer)
@@ -1600,26 +1588,7 @@ export function Conversation(props: {
                   onResetContext={
                     canResetContext() ? resetContextNow : undefined
                   }
-                  onRewind={
-                    capabilities().rewrite
-                      ? (messageId, text) => {
-                          const message = indexed().rows.find(
-                            (row) => row.id === messageId,
-                          );
-                          if (message) rewindFrom(message, text);
-                          else {
-                            forgetOlder();
-                            void host.action(() =>
-                              host.call("conversations", "rewind", {
-                                conversationId: props.id,
-                                messageId,
-                                text,
-                              }),
-                            );
-                          }
-                        }
-                      : undefined
-                  }
+                  onRewind={capabilities().edit ? rewindFrom : undefined}
                 />
               </If>
               <If when={!capabilities().compose}>

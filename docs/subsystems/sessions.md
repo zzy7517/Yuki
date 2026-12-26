@@ -65,9 +65,15 @@
 
 所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。运行中，「查看全部」紧跟带有「停止」的过程段。即使[插话先于会话记录到达](../../apps/client/test/task-steer-timeline.test.tsx)，按钮也留在该段下方。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
 
+## 草稿读取和历史编辑
+
+[草稿控制器](../../apps/client/src/pages/chat/composer-draft.ts)读取失败时保留原始数据，等用户重试成功后再允许写入。迁移先确认新键写入成功，再清除旧键。[历史编辑器](../../apps/client/src/pages/chat/composer-rewind.tsx)只编辑目标消息的正文，原稿和上传队列留在原会话。取消或提交成功后显示原稿，提交失败保留编辑内容。撤回排队消息、申请编辑锁或原位编辑与保存期间，暂停历史编辑入口，避免卸载持有锁和原稿的输入框。验证见[存储故障测试](../../apps/client/test/composer-storage.test.tsx)和[跨聊天交互测试](../../apps/client/test/chat-task-navigation.test.tsx)。
+
 ## 运行中收到排队消息
 
 [Engine](../../apps/host/src/conversations/engine.ts) 把排队消息的正文、文件说明和运行时支持的图片交给下一轮。插话组装上下文时略过仍在等这个智能体处理的用户消息。任务的输入仍由任务调度器逐条投递。
+
+普通聊天与任务聊天都按[收到插话的轮次](../../apps/host/src/conversations/execution.ts)判断拒收后能否排队。用户已经停止该轮时，迟到的拒收结果只修正原消息的插话归属，不再创建回复或唤醒下一轮。停止之后新发的消息正常投递。自然结束或主机关机期间未送达的插话仍可排队恢复。验证见[任务与单聊双连接测试](../../apps/host/test/task-runs.test.ts)和[轮次控制测试](../../apps/host/test/conversation-execution.test.ts)。
 
 [Live.enqueue](../../apps/host/src/sessions/index.ts) 在运行时接受排队输入时返回该轮的完成结果句柄。会话结束后，排队方仍能通过它等到结果。[HeldRecalls](../../apps/host/src/conversations/recall.ts) 按接收者暂留投递顺序，直到所有撤回请求和时间线删除有了结果。
 

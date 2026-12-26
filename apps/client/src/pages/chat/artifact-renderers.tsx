@@ -2,7 +2,8 @@
  * Artifact body renderers: Diff, Source, and Preview modes (Markdown, HTML, Mermaid, SVG,
  * Image, plain text File, and Binary metadata card).
  */
-import { Scroll, View } from "nsh";
+import type { ArtifactReadTextResult } from "@yuki/client-contracts";
+import { cleanup, computed, effect, signal, Scroll, View } from "nsh";
 import {
   Button,
   colors,
@@ -23,7 +24,8 @@ import { downloadArtifactFile } from "../../services/artifacts";
 import { canSaveFiles, type createFileSaver } from "../../services/file-saver";
 import { relativeTime } from "../../services/host";
 import { fileSize } from "../../services/pictures";
-import { Card, LayoutSelect, Segmented } from "../../ui";
+import { problemText } from "../../services/problem-text";
+import { Card, LayoutSelect, Segmented, Tabs } from "../../ui";
 import type { ArtifactViewerState } from "./artifact-viewer-state";
 import { ArtifactWebViewFrame } from "./widgets/artifact-webview-frame";
 import type { SvgBackgroundMode } from "./widgets/artifact-webview";
@@ -127,7 +129,107 @@ export function ArtifactDiffView(props: {
   );
 }
 
-export function ArtifactSourceView(props: { state: ArtifactViewerState }) {
+export function ArtifactSourceView(props: {
+  state: ArtifactViewerState;
+  onText: (text: string | undefined) => void;
+}) {
+  const s = props.state;
+  const selected = signal("");
+  const available = computed(() =>
+    s.host.can("artifacts.readSource")
+      ? (s.activeVersionEntry()?.files ?? [])
+      : [],
+  );
+  const path = computed(() =>
+    available().some((file) => file.path === selected()) ? selected() : "",
+  );
+  const source = signal<ArtifactReadTextResult | undefined>(undefined);
+  const error = signal("");
+  let seq = 0;
+  effect(() => {
+    const current = path() ? source() : s.textData();
+    props.onText(current?.binary ? undefined : current?.text);
+  });
+  cleanup(() => {
+    props.onText(undefined);
+    seq++;
+  });
+  effect(() => {
+    const current = ++seq;
+    const file = path();
+    source.set(undefined);
+    error.set("");
+    if (!file) return;
+    const v = s.activeVersionEntry();
+    if (!v || !s.host.can("artifacts.readSource")) return;
+    void s.host
+      .call("artifacts", "readSource", {
+        artifactId: v.artifactId,
+        version: v.version,
+        path: file,
+      })
+      .then((result) => {
+        if (seq === current) source.set(result);
+      })
+      .catch((reason) => {
+        if (seq === current) error.set(problemText(reason));
+      });
+  });
+  return (
+    <>
+      <If when={available().length > 0}>
+        <Scroll horizontal style={{ height: space[40], flexShrink: 0 }}>
+          <Tabs
+            value={path()}
+            options={[
+              { value: "", label: s.filename() },
+              ...available().map((file) => ({
+                value: file.path,
+                label: file.path,
+              })),
+            ]}
+            onChange={selected.set}
+            labelVariant="caption"
+          />
+        </Scroll>
+      </If>
+      <If
+        when={path() === ""}
+        else={
+          <SmoothScroll style={grow}>
+            <View style={{ padding: space[12] }}>
+              <If
+                when={source() !== undefined}
+                else={
+                  <Label tone={error() ? "red" : "muted"}>
+                    {error() || uiText("artifactLoading")}
+                  </Label>
+                }
+              >
+                <If
+                  when={!source()?.binary}
+                  else={
+                    <Label tone="muted">{uiText("artifactBinaryNotice")}</Label>
+                  }
+                >
+                  <Selectable>
+                    <Label mono variant="small">
+                      {source()?.text ?? ""}
+                    </Label>
+                  </Selectable>
+                </If>
+              </If>
+            </View>
+          </SmoothScroll>
+        }
+      >
+        <EntrySource state={s} />
+      </If>
+    </>
+  );
+}
+
+function EntrySource(props: { state: ArtifactViewerState }) {
   const c = colors();
   const s = props.state;
   return (
@@ -394,6 +496,9 @@ export function ArtifactPreviewView(props: {
               artifactId={props.artifactId}
               title={s.title()}
               mode="html"
+              version={() => s.textData()?.version ?? s.activeVersion()}
+              annotating={s.annotating}
+              onAnchor={s.pickAnchor}
               code={() => s.textData()?.text ?? ""}
               active={props.active}
               reloadKey={s.webReload}

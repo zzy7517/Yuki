@@ -721,7 +721,16 @@ describeWithChrome(
         seq: frames[0]!.seq,
       });
 
-      // On a page with autofocus, the first keystroke takes control without losing text.
+      // A screencast frame can arrive before Chromium applies autofocus on page 2.
+      // Wait for the actual input target without clicking it or taking control.
+      const focused = await callTool("browser_wait", {
+        browserId,
+        selector: "#search:focus",
+        timeoutMs: 5000,
+      });
+      expect(parseJson(focused)).toMatchObject({ matched: true });
+
+      // The first keystroke takes control without losing text.
       for (const event of [
         { kind: "key", action: "down", key: "a", code: "KeyA", text: "a" },
         { kind: "key", action: "up", key: "a", code: "KeyA" },

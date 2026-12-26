@@ -36,7 +36,7 @@ export interface RunRecord extends TaskRunView {
   lastEventAt: number | null;
   /**
    * It starts the work (a task's first run, a rerun), so it waits for the task's dependencies. A
-   * comment's wake and a reviewer's answer do not.
+   * comment continuing an existing executor session and a reviewer's answer do not.
    */
   waitsForDeps: boolean;
   /** It reported on its task (`finish_task`, or a reviewer's answer): kept, as a run on an SSH machine outlives the host that reads it. */

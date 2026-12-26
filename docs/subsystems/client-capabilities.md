@@ -68,6 +68,8 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [usePixelOffice](../../apps/client/src/plugins/task-views.ts) 同时检查 `hello.ops` 中的 `plugins.setEnabled` 和 `plugins` 目标的 `list` 中对应插件的启用状态。旧主机缺少操作、清单未到或插件停用时，隐藏入口并回到[标准总览](tasks.md#全局任务总览)。设备上的视图偏好只在插件可用时生效，初始为标准总览。验证见[主机启停与重启](../../apps/host/test/host-plugins-suite.test.ts)、[设置开关](../../apps/client/test/plugins-settings.test.tsx)及[总览与会话](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
+[主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

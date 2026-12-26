@@ -4,6 +4,7 @@
  * isolated KV persistence (`state.json`).
  */
 import {
+  ARTIFACT_CAPABILITIES,
   ARTIFACT_CHUNK_BYTES,
   buildArtifactDiffView,
   defaultArtifactContentType,
@@ -15,6 +16,11 @@ import {
   MAX_BINARY_ARTIFACT_BYTES,
   MAX_TEXT_ARTIFACT_BYTES,
   type ArtifactActor,
+  type ArtifactAssetRequest,
+  type ArtifactAssetResult,
+  type ArtifactCapability,
+  type ArtifactFile,
+  type ArtifactFileChange,
   type ArtifactDetail,
   type ArtifactDiffResult,
   type ArtifactKind,
@@ -27,8 +33,17 @@ import {
   type ArtifactVersionView,
   type TaskArtifactRef,
 } from "@yuki/client-contracts";
+import {
+  pullWorkspaceArtifactChunk,
+  readWorkspaceArtifactLocal,
+  WorkspaceArtifactError,
+  type WorkspaceArtifactFileStat,
+} from "@yuki/reposcan/workspace-artifact";
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import {
+  link,
+  lstat,
   mkdir,
   open,
   readdir,
@@ -38,10 +53,22 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileSize, storedName } from "../attachments";
 import { newId, type Row, type Store } from "../store";
 import { Refusal } from "../wire";
+import {
+  artifactAssetMime,
+  decodeArtifactBase64,
+  handleAsset,
+  readAssetBytes,
+} from "./assets";
+import {
+  componentLibraries,
+  usesCompanionScripts,
+  wrapArtifactComponent,
+  wrappedComponentPath,
+} from "./jsx";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -111,6 +138,8 @@ function isTextArtifactKind(kind: ArtifactKind): boolean {
 function versionViewOf(row: Row): ArtifactVersionView {
   return {
     artifactId: row.artifact_id as string,
+    files: JSON.parse(String(row.files)) as ArtifactFile[],
+    capabilities: JSON.parse(String(row.capabilities)) as ArtifactCapability[],
     version: Number(row.version),
     filename: row.filename as string,
     contentType: row.content_type as string,
@@ -183,7 +212,9 @@ export interface WriteArtifactInput {
   kind?: ArtifactKind | undefined;
   filename?: string | undefined;
   contentType?: string | undefined;
-  bytes: Buffer;
+  bytes?: Buffer | undefined;
+  files?: ArtifactFileChange[] | undefined;
+  capabilities?: ArtifactCapability[] | undefined;
   summary?: string | undefined;
   actor: ArtifactActor;
   projectId?: string | null | undefined;
@@ -215,12 +246,288 @@ export interface ArtifactListFilter {
   access?: ArtifactAccessFilter | undefined;
 }
 
+const MAX_COMPANIONS = 255;
+const MAX_VERSION_BYTES = 64 * 1024 * 1024;
+
+function digest(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** One portable representation for stored names, HTTP resources and editor tabs. */
+function validatePartPath(path: string): void {
+  if (
+    typeof path !== "string" ||
+    Buffer.byteLength(path) > 512 ||
+    /[\p{Cc}<>:"\\|?*#%\p{Cs}]/u.test(path) ||
+    /^(?:_api|_blob|_libs|(?:artifacts|a)\/(?:_libs|_blob))(?:\/|$)/i.test(
+      path,
+    ) ||
+    path
+      .split("/")
+      .some(
+        (part) =>
+          part === "" ||
+          part.startsWith(".") ||
+          part.trim() !== part ||
+          part.endsWith(".") ||
+          Buffer.byteLength(part) > 255 ||
+          /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part),
+      )
+  ) {
+    throw new Refusal("bad_path", "expected a safe relative artifact path");
+  }
+}
+
+function partMime(path: string): string {
+  if (/\.(?:[cm]?js|jsx|tsx?|mts|cts)$/i.test(path))
+    return "text/javascript; charset=utf-8";
+  if (/\.css$/i.test(path)) return "text/css; charset=utf-8";
+  if (/\.woff2?$/i.test(path))
+    return path.toLowerCase().endsWith("2") ? "font/woff2" : "font/woff";
+  return artifactAssetMime(path) ?? defaultArtifactContentType("file", path);
+}
+
+function validateLayout(entry: string, files: ArtifactFile[]): void {
+  if (files.length > MAX_COMPANIONS) {
+    throw new Refusal("artifact_too_large", "at most 255 companion files");
+  }
+  for (const file of files) validatePartPath(file.path);
+  const names = new Set<string>();
+  const folders = new Set<string>();
+  for (const path of [entry, ...files.map((file) => file.path)]) {
+    const name = path.normalize("NFC").toLowerCase();
+    if (names.has(name) || folders.has(name))
+      throw new Refusal("bad_path", "conflicting artifact paths");
+    for (
+      let index = name.indexOf("/");
+      index >= 0;
+      index = name.indexOf("/", index + 1)
+    ) {
+      const prefix = name.slice(0, index);
+      if (names.has(prefix))
+        throw new Refusal("bad_path", "a file cannot be a folder");
+      folders.add(prefix);
+    }
+    names.add(name);
+  }
+}
+
+function fileBytes(
+  change: ArtifactFileChange,
+  limit: number,
+): Buffer | undefined {
+  const { content, contentBase64, delete: remove } = change;
+  if (remove === true && content === undefined && contentBase64 === undefined)
+    return undefined;
+  if (remove === undefined || remove === false) {
+    if (typeof content === "string" && contentBase64 === undefined) {
+      if (Buffer.byteLength(content) > limit)
+        throw new Refusal("artifact_too_large", "file exceeds size limit");
+      return Buffer.from(content);
+    }
+    if (typeof contentBase64 === "string" && content === undefined)
+      return decodeArtifactBase64(contentBase64, limit);
+  }
+  throw new Refusal(
+    "bad_args",
+    "give exactly one of content, contentBase64 or delete:true",
+  );
+}
+
+async function packageOf(
+  input: WriteArtifactInput,
+  kind: ArtifactKind,
+  title: string,
+  base?: ArtifactVersionView & {
+    read: (
+      file: Pick<ArtifactFile, "path" | "size" | "sha256">,
+    ) => Promise<Buffer>;
+  },
+) {
+  const changes = input.files ?? [];
+  const declared = input.capabilities ?? base?.capabilities ?? [];
+  if (
+    !Array.isArray(changes) ||
+    !Array.isArray(declared) ||
+    declared.some((name) => !ARTIFACT_CAPABILITIES.includes(name)) ||
+    (kind !== "html" && (changes.length > 0 || declared.length > 0))
+  ) {
+    throw new Refusal(
+      "bad_args",
+      "files and supported capabilities require an HTML artifact",
+    );
+  }
+  if (changes.length > MAX_COMPANIONS + 1)
+    throw new Refusal("artifact_too_large", "at most 256 file changes");
+  const capabilities = [...new Set(declared)].sort();
+  let filename = deriveFilename(
+    title,
+    kind,
+    input.filename ??
+      base?.filename ??
+      (changes.length > 0 ? "index.html" : undefined),
+  );
+  let bytes = input.bytes;
+  const limit = isTextArtifactKind(kind)
+    ? MAX_TEXT_ARTIFACT_BYTES
+    : MAX_BINARY_ARTIFACT_BYTES;
+  if (bytes !== undefined && bytes.length > limit) {
+    throw new Refusal(
+      "artifact_too_large",
+      `artifact exceeds maximum size (${fileSize(limit)})`,
+      { size: bytes.length, limit },
+    );
+  }
+
+  const files = new Map((base?.files ?? []).map((file) => [file.path, file]));
+  const changed = new Map<string, Buffer>();
+  const touched = new Set<string>();
+  let supplied = 0;
+  function setFile(path: string, data: Buffer, contentType: string): void {
+    supplied += data.length;
+    if (supplied > MAX_VERSION_BYTES)
+      throw new Refusal("artifact_too_large", "package exceeds 64 MiB");
+    if (
+      (contentType.startsWith("text/") ||
+        contentType === "image/svg+xml" ||
+        contentType === "application/json") &&
+      (!isUtf8(data) || data.includes(0))
+    )
+      throw new Refusal("bad_args", "expected UTF-8 text");
+    const sha256 = digest(data);
+    if (files.get(path)?.sha256 !== sha256) changed.set(path, data);
+    files.set(path, { path, contentType, size: data.length, sha256 });
+  }
+  for (const change of changes) {
+    if (!change || typeof change !== "object")
+      throw new Refusal("bad_args", "invalid file change");
+    const path = change.path;
+    validatePartPath(path);
+    if (touched.has(path))
+      throw new Refusal("bad_args", "duplicate artifact path");
+    touched.add(path);
+    if (path === filename) {
+      if (bytes !== undefined)
+        throw new Refusal("bad_args", "entry was supplied twice");
+      bytes = fileBytes(change, limit);
+      if (!bytes)
+        throw new Refusal("bad_args", "cannot delete the artifact entry");
+      continue;
+    }
+    const type = partMime(path);
+    const text =
+      type.startsWith("text/") ||
+      type === "image/svg+xml" ||
+      type === "application/json";
+    const data = fileBytes(
+      change,
+      text || change.content !== undefined
+        ? MAX_TEXT_ARTIFACT_BYTES
+        : MAX_BINARY_ARTIFACT_BYTES,
+    );
+    if (data === undefined) files.delete(path);
+    else setFile(path, data, type);
+  }
+  const script = /\.[cm]?[jt]sx?$/iu;
+  const scriptEntry =
+    kind === "html" &&
+    /\.(?:[jt]sx|ts)$/iu.test(filename) &&
+    bytes !== undefined;
+  let component =
+    scriptEntry && /\.[jt]sx$/iu.test(filename) ? filename : undefined;
+  if (scriptEntry && bytes !== undefined) {
+    if (touched.has("index.html")) {
+      throw new Refusal("bad_args", "entry was supplied twice");
+    }
+    validatePartPath(filename);
+    setFile(filename, bytes, partMime(filename));
+    bytes =
+      component === undefined
+        ? Buffer.from(
+            `<!doctype html><meta charset="utf-8"><div id="app"></div><script src="${encodeURIComponent(filename)}"></script>`,
+          )
+        : undefined;
+    filename = "index.html";
+  } else if (
+    bytes === undefined &&
+    kind === "html" &&
+    filename === "index.html" &&
+    base?.filename === filename &&
+    base.files?.some((file) => /\.[jt]sx$/iu.test(file.path)) === true &&
+    changes.some(({ path }) => script.test(path))
+  ) {
+    const previous = await base.read({ ...base, path: filename });
+    component = wrappedComponentPath(previous.toString("utf8"));
+  }
+  const manifest = Array.from(files.values()).sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+  validateLayout(filename, manifest);
+  if (component !== undefined) {
+    const entry = files.get(component);
+    if (!entry) {
+      throw new Refusal("bad_args", "cannot delete the component entry");
+    }
+    const source = async (file: ArtifactFile): Promise<string> => {
+      const data = changed.get(file.path) ?? (await base?.read(file));
+      if (!data) {
+        throw new Refusal("bad_args", "missing component source");
+      }
+      return data.toString("utf8");
+    };
+    const main = await source(entry);
+    const libraries = componentLibraries(main);
+    if (usesCompanionScripts(main)) {
+      for (const file of manifest) {
+        if (file !== entry && script.test(file.path)) {
+          componentLibraries(await source(file), libraries);
+        }
+      }
+    }
+    const page = Buffer.from(wrapArtifactComponent(component, libraries));
+    if (base?.filename !== filename || base.sha256 !== digest(page)) {
+      bytes = page;
+    }
+  }
+  if (bytes === undefined && (!base || filename !== base.filename)) {
+    throw new Refusal(
+      "bad_args",
+      "a new artifact or filename requires entry content",
+    );
+  }
+  const size = bytes?.length ?? base?.size ?? 0;
+  if (
+    manifest.reduce((sum, file) => sum + file.size, size) > MAX_VERSION_BYTES
+  ) {
+    throw new Refusal("artifact_too_large", "package exceeds 64 MiB");
+  }
+  const sha256 = bytes === undefined ? base?.sha256 : digest(bytes);
+  if (sha256 === undefined)
+    throw new Refusal("bad_args", "missing artifact entry");
+  const contentType =
+    (scriptEntry ? undefined : input.contentType?.trim()) ||
+    (filename === base?.filename
+      ? base.contentType
+      : defaultArtifactContentType(kind, filename));
+  if (bytes !== undefined) changed.set(filename, bytes);
+  return {
+    filename,
+    contentType,
+    size,
+    sha256,
+    capabilities,
+    manifest,
+    changed,
+  };
+}
+
 export class Artifacts {
   readonly #store: Store;
   readonly #dir: string;
   readonly #now: () => number;
   readonly #listeners = new Set<(event: ArtifactChangeEvent) => void>();
   readonly #locks = new Map<string, Promise<void>>();
+  readonly #verifiedParts = new Map<string, WorkspaceArtifactFileStat>();
 
   constructor(
     store: Store,
@@ -261,13 +568,21 @@ export class Artifacts {
   }
 
   #validateId(id: string): string {
-    if (!ID_RE.test(id)) {
+    if (typeof id !== "string" || !ID_RE.test(id)) {
       throw new Refusal(
         "bad_artifact_id",
         "artifact id must contain only letters, digits, dashes and underscores",
       );
     }
     return id;
+  }
+
+  get directory(): string {
+    return this.#dir;
+  }
+
+  artifactDir(artifactId: string): string {
+    return join(this.#dir, this.#validateId(artifactId));
   }
 
   versionDir(artifactId: string, version: number): string {
@@ -439,7 +754,10 @@ export class Artifacts {
     return await this.#writeUnlocked(input);
   }
 
-  async #writeUnlocked(input: WriteArtifactInput): Promise<{
+  async #writeUnlocked(
+    input: WriteArtifactInput,
+    restore?: ArtifactVersionView,
+  ): Promise<{
     artifact: ArtifactDetail;
     version: ArtifactVersionView;
     unchanged: boolean;
@@ -471,30 +789,38 @@ export class Artifacts {
       );
     }
 
-    const limit = isTextArtifactKind(kind)
-      ? MAX_TEXT_ARTIFACT_BYTES
-      : MAX_BINARY_ARTIFACT_BYTES;
-    if (input.bytes.byteLength > limit) {
-      throw new Refusal(
-        "artifact_too_large",
-        `artifact exceeds maximum size (${fileSize(limit)})`,
-        { size: input.bytes.byteLength, limit },
-      );
-    }
-
-    const title = (input.title?.trim() || existing?.title || "").trim();
+    const requestedTitle = input.title?.trim() || null;
+    const title = requestedTitle ?? existing?.title ?? "";
     if (title === "") {
       throw new Refusal("bad_title", "an artifact needs a non-empty title");
     }
 
-    const filename = deriveFilename(
-      title,
+    const latest = existing?.versions[0];
+    const base = restore ?? latest;
+    const {
+      filename,
+      contentType,
+      size,
+      sha256,
+      changed,
+      capabilities,
+      manifest,
+    } = await packageOf(
+      input,
       kind,
-      input.filename ?? existing?.filename,
+      title,
+      base && {
+        ...base,
+        read: async (file): Promise<Buffer> => {
+          const { bytes } = await this.#checkedPart(
+            base.artifactId,
+            base.version,
+            file,
+          );
+          return bytes;
+        },
+      },
     );
-    const contentType =
-      input.contentType?.trim() || defaultArtifactContentType(kind, filename);
-    const sha256 = createHash("sha256").update(input.bytes).digest("hex");
     const summary = (input.summary ?? "").trim();
 
     if (existing !== undefined) {
@@ -528,9 +854,13 @@ export class Artifacts {
       if (
         existing.sha256 === sha256 &&
         existing.filename === filename &&
-        existing.title === title
+        existing.title === title &&
+        existing.contentType === contentType &&
+        latest !== undefined &&
+        JSON.stringify(latest.files ?? []) === JSON.stringify(manifest) &&
+        JSON.stringify(latest.capabilities ?? []) ===
+          JSON.stringify(capabilities)
       ) {
-        const latest = existing.versions[0]!;
         return { artifact: existing, version: latest, unchanged: true };
       }
     }
@@ -541,15 +871,32 @@ export class Artifacts {
     const stagingDir = join(this.#dir, ".staging");
     const partPath = join(stagingDir, `${id}-v${nextVersion}-${newId()}.part`);
     const targetDir = this.versionDir(id, nextVersion);
-    const targetPath = join(targetDir, filename);
-
-    await mkdir(stagingDir, { recursive: true });
+    // Assemble an entirely fresh tree. Opening an existing path for writing would also
+    // change every historical version that shares its inode.
+    await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+    await mkdir(partPath, { mode: 0o700 });
     try {
-      await writeFile(partPath, input.bytes);
-      await mkdir(targetDir, { recursive: true });
-      await rename(partPath, targetPath);
+      const root = this.artifactDir(id);
+      await mkdir(root, { recursive: true, mode: 0o700 });
+      if (!(await lstat(root)).isDirectory())
+        throw new Refusal("bad_path", "invalid artifact directory");
+      for (const file of [{ path: filename, size, sha256 }, ...manifest]) {
+        const target = join(partPath, file.path);
+        await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+        const content = changed.get(file.path);
+        if (content !== undefined) {
+          await writeFile(target, content, { flag: "wx", mode: 0o600 });
+        } else if (base) {
+          await this.#carry(base, file, target);
+        } else {
+          throw new Refusal("bad_args", "missing artifact content");
+        }
+      }
+      await rename(partPath, targetDir);
     } catch (error) {
-      await rm(partPath, { force: true }).catch(() => undefined);
+      await rm(partPath, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
       throw error;
     }
 
@@ -593,11 +940,13 @@ export class Artifacts {
               { artifactId: id, currentVersion: row.current_version },
             );
           }
+          // A rename can commit while the bytes are staged without changing current_version.
+          // Only an explicit title change may replace the title in the committed row.
           this.#store.run(
             `UPDATE artifact
-             SET title = ?, current_version = ?, updated_at = ?, archived_at = NULL
+             SET title = COALESCE(?, title), current_version = ?, updated_at = ?, archived_at = NULL
              WHERE id = ?`,
-            title,
+            requestedTitle,
             nextVersion,
             now,
             id,
@@ -607,13 +956,13 @@ export class Artifacts {
           `INSERT INTO artifact_version (
             artifact_id, version, filename, content_type, size, sha256, summary,
             created_by_kind, created_by_agent, conversation_id, message_id, run_id,
-            source_path, source_commit, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            source_path, source_commit, created_at, files, capabilities
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           id,
           nextVersion,
           filename,
           contentType,
-          input.bytes.byteLength,
+          size,
           sha256,
           summary,
           input.actor.kind,
@@ -624,6 +973,8 @@ export class Artifacts {
           input.sourcePath ?? null,
           input.sourceCommit ?? null,
           now,
+          JSON.stringify(manifest),
+          JSON.stringify(capabilities),
         );
       });
     } catch (error) {
@@ -657,6 +1008,261 @@ export class Artifacts {
       kind: existing === undefined ? "created" : "updated",
     });
     return { artifact: detail, version, unchanged: false };
+  }
+
+  async #carry(
+    base: ArtifactVersionView,
+    file: Pick<ArtifactFile, "path" | "size" | "sha256">,
+    target: string,
+  ): Promise<void> {
+    const dir = this.versionDir(base.artifactId, base.version);
+    let parent = dir;
+    for (const part of ["", ...file.path.split("/").slice(0, -1)]) {
+      parent = join(parent, part);
+      if (!(await lstat(parent)).isDirectory())
+        throw new Refusal("bad_path", "invalid package folder");
+    }
+    const source = join(dir, file.path);
+    const before = await lstat(source);
+    if (!before.isFile() || before.size !== file.size)
+      throw new Refusal("unreadable", "invalid package file");
+    try {
+      await link(source, target);
+    } catch (error) {
+      // Some filesystems disallow hard links, or limit how many may share one inode.
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+      const { bytes } = await this.#checkedPart(
+        base.artifactId,
+        base.version,
+        file,
+      );
+      await writeFile(target, bytes, { flag: "wx", mode: 0o600 });
+      return;
+    }
+    const after = await lstat(target);
+    if (
+      !after.isFile() ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.size !== before.size
+    ) {
+      throw new Refusal("unreadable", "package file changed while linking");
+    }
+  }
+
+  async #checkedPart(
+    id: string,
+    version: number,
+    file: Pick<ArtifactFile, "path" | "size" | "sha256">,
+  ): Promise<{ bytes: Buffer; stat: WorkspaceArtifactFileStat }> {
+    try {
+      const result = await readWorkspaceArtifactLocal(
+        this.#dir,
+        `${id}/v${version}/${file.path}`,
+        file.size,
+      );
+      const { bytes } = result;
+      if (bytes.length !== file.size || digest(bytes) !== file.sha256)
+        throw new Refusal("unreadable", "package file changed");
+      return result;
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      throw new Refusal("unreadable", "could not read artifact file");
+    }
+  }
+
+  version(
+    id: string,
+    version: number,
+    kind?: ArtifactKind,
+  ): ArtifactVersionView {
+    const row = this.#store.get<Row>(
+      `SELECT v.*, a.kind FROM artifact_version v JOIN artifact a ON v.artifact_id = a.id
+       WHERE v.artifact_id = ? AND v.version = ? AND a.deleted_at IS NULL`,
+      this.#validateId(id),
+      version,
+    );
+    if (!row || (kind !== undefined && row.kind !== kind))
+      throw new Refusal("not_found", "no such artifact version");
+    return versionViewOf(row);
+  }
+
+  #part(view: ArtifactVersionView, path: string): ArtifactFile {
+    if (path === view.filename)
+      return {
+        path,
+        contentType: view.contentType,
+        size: view.size,
+        sha256: view.sha256,
+      };
+    const file = view.files?.find((item) => item.path === path);
+    if (!file) throw new Refusal("not_found", "no such package file");
+    validatePartPath(path);
+    return file;
+  }
+
+  async readPart(
+    artifactId: string,
+    version: number,
+    path: string,
+  ): Promise<{ bytes: Buffer; contentType: string }> {
+    const file = this.#part(this.version(artifactId, version), path);
+    const { bytes } = await this.#checkedPart(artifactId, version, file);
+    return { bytes, contentType: file.contentType };
+  }
+
+  /** Verify the entire file once, then read ranges only while its descriptor still matches. */
+  async readPartChunk(
+    id: string,
+    version: number,
+    path: string,
+    offset: number,
+  ): Promise<ArtifactReadChunkResult> {
+    const file = this.#part(this.version(id, version, "html"), path);
+    const relative = `${id}/v${version}/${path}`;
+    const key = file.sha256 + ":" + relative;
+    const expectedStat = this.#verifiedParts.get(key);
+    const { size, contentType } = file;
+    if (offset > size) throw new Refusal("bad_args", "Invalid resource offset");
+    const nextOffset = Math.min(size, offset + ARTIFACT_CHUNK_BYTES);
+    const meta = {
+      name: path,
+      contentType,
+      size,
+      offset,
+      nextOffset,
+      done: nextOffset >= size,
+    };
+    if (expectedStat) {
+      try {
+        const chunk = await pullWorkspaceArtifactChunk(
+          {
+            root: this.#dir,
+            path: relative,
+            offset,
+            limit: ARTIFACT_CHUNK_BYTES,
+            expectedStat,
+          },
+          size,
+        );
+        if (chunk.nextOffset !== nextOffset)
+          throw new Refusal("unreadable", "incomplete package file");
+        return { ...meta, data: chunk.dataBase64 };
+      } catch (error) {
+        // A new version may have linked the same inode, changing ctime but not the content.
+        if (
+          !(error instanceof WorkspaceArtifactError) ||
+          error.code !== "file_changed"
+        )
+          throw new Refusal("unreadable", "could not read artifact file");
+      }
+    }
+    const { bytes, stat } = await this.#checkedPart(id, version, file);
+    if (size > ARTIFACT_CHUNK_BYTES) {
+      this.#verifiedParts.set(key, stat);
+      if (this.#verifiedParts.size > 256) {
+        const oldest = this.#verifiedParts.keys().next().value;
+        if (oldest !== undefined) this.#verifiedParts.delete(oldest);
+      }
+    }
+    return { ...meta, data: bytes.toString("base64", offset, nextOffset) };
+  }
+
+  async readSource(
+    artifactId: string,
+    version: number,
+    path: string,
+  ): Promise<ArtifactReadTextResult> {
+    const file = this.#part(this.version(artifactId, version), path);
+    const { bytes } = await this.#checkedPart(artifactId, version, file);
+    const binary = bytes.includes(0) || !isUtf8(bytes);
+    const truncated = !binary && file.size > MAX_TEXT_ARTIFACT_BYTES;
+    return {
+      artifactId,
+      version,
+      filename: path,
+      contentType: file.contentType,
+      size: file.size,
+      sha256: file.sha256,
+      binary,
+      truncated,
+      text: binary
+        ? ""
+        : (truncated
+            ? trimIncompleteUtf8(bytes.subarray(0, MAX_TEXT_ARTIFACT_BYTES))
+            : bytes
+          ).toString("utf8"),
+    };
+  }
+
+  assetOwner(assetId: string): string | undefined {
+    return this.#store.value<string>(
+      "SELECT b.artifact_id FROM artifact_asset b JOIN artifact a ON b.artifact_id = a.id WHERE b.id = ? AND a.deleted_at IS NULL",
+      assetId,
+    );
+  }
+
+  async blob(artifactId: string, assetId: string, headOnly = false) {
+    const id = this.#validateId(artifactId);
+    return this.#withLock(`write:${id}`, async () => {
+      if (this.assetOwner(assetId) !== id)
+        throw new Refusal("not_found", "no such asset");
+      const { asset, bytes } = await readAssetBytes(
+        this.#store,
+        this.artifactDir(id),
+        id,
+        assetId,
+        0,
+        headOnly ? 0 : MAX_BINARY_ARTIFACT_BYTES,
+      );
+      return {
+        bytes,
+        size: asset.size,
+        name: asset.filename,
+        contentType: asset.contentType,
+      };
+    });
+  }
+
+  #checkVersion(id: string, expectedVersion?: number): void {
+    const currentVersion = this.#store.value<number>(
+      "SELECT current_version FROM artifact WHERE id = ? AND deleted_at IS NULL",
+      id,
+    );
+    if (currentVersion === undefined)
+      throw new Refusal("not_found", "no such artifact");
+    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+      throw new Refusal("version_conflict", "the artifact has changed", {
+        artifactId: id,
+        currentVersion,
+        expectedVersion,
+      });
+    }
+  }
+
+  async asset(
+    artifactId: string,
+    request: ArtifactAssetRequest,
+    expectedVersion?: number,
+  ): Promise<ArtifactAssetResult> {
+    const id = this.#validateId(artifactId);
+    return await this.#withLock(`write:${id}`, async () => {
+      this.#checkVersion(id, expectedVersion);
+      if (!request || typeof request !== "object")
+        throw new Refusal("bad_args", "invalid asset request");
+      try {
+        return await handleAsset(
+          this.#store,
+          id,
+          this.artifactDir(id),
+          request,
+          this.#now(),
+        );
+      } catch (error) {
+        if (error instanceof Refusal) throw error;
+        throw new Refusal("asset_io", "could not access asset storage");
+      }
+    });
   }
 
   async readFile(
@@ -940,25 +1546,24 @@ export class Artifacts {
     if (existing === undefined) {
       throw new Refusal("not_found", `no such artifact: ${artifactId}`);
     }
-    const source = await this.readBytes(artifactId, version);
-    const result = await this.write({
-      artifactId: existing.id,
-      expectedVersion: existing.currentVersion,
-      title: existing.title,
-      filename: source.version.filename,
-      contentType: source.version.contentType,
-      bytes: source.bytes,
-      summary: summary?.trim() || `Restored from v${version}`,
-      actor,
-      conversationId: existing.conversationId,
-      taskId: existing.taskId,
-      projectId: existing.projectId,
-    });
-    return {
-      artifact: result.artifact,
-      version: result.version,
-      unchanged: result.unchanged,
-    };
+    const source = existing.versions.find((row) => row.version === version);
+    if (!source) throw new Refusal("not_found", "no such artifact version");
+    return await this.#withLock(`write:${existing.id}`, () =>
+      this.#writeUnlocked(
+        {
+          artifactId: existing.id,
+          expectedVersion: existing.currentVersion,
+          filename: source.filename,
+          contentType: source.contentType,
+          summary: summary?.trim() || `Restored from v${version}`,
+          actor,
+          conversationId: existing.conversationId,
+          taskId: existing.taskId,
+          projectId: existing.projectId,
+        },
+        source,
+      ),
+    );
   }
 
   softDelete(artifactId: string): boolean {
@@ -993,13 +1598,14 @@ export class Artifacts {
 
   /* ---------------------------------------------------------------- per-artifact KV (V2) */
 
-  async #readKvMap(artifactId: string): Promise<Record<string, unknown>> {
-    const existing = this.get(artifactId);
-    if (existing === undefined) {
-      throw new Refusal("not_found", `no such artifact: ${artifactId}`);
-    }
+  async #readKvMap(
+    artifactId: string,
+    expectedVersion?: number,
+  ): Promise<Record<string, unknown>> {
+    const id = this.#validateId(artifactId);
+    this.#checkVersion(id, expectedVersion);
     try {
-      const raw = await readFile(this.#statePath(existing.id), "utf8");
+      const raw = await readFile(this.#statePath(id), "utf8");
       const parsed: unknown = JSON.parse(raw);
       if (
         typeof parsed !== "object" ||
@@ -1079,6 +1685,7 @@ export class Artifacts {
     artifactId: string,
     key: string,
     value: unknown,
+    expectedVersion?: number,
   ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
@@ -1092,8 +1699,8 @@ export class Artifacts {
         `KV value exceeds ${fileSize(MAX_ARTIFACT_KV_VALUE_BYTES)}`,
       );
     }
-    return await this.#withLock(`kv:${id}`, async () => {
-      const entries = await this.#readKvMap(id);
+    return await this.#withLock(`write:${id}`, async () => {
+      const entries = await this.#readKvMap(id, expectedVersion);
       entries[checked] = JSON.parse(serialized) as unknown;
       const kvBytes = await this.#writeKvMap(id, entries);
       return { kvBytes };
@@ -1103,11 +1710,12 @@ export class Artifacts {
   async kvDelete(
     artifactId: string,
     key: string,
+    expectedVersion?: number,
   ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
-    return await this.#withLock(`kv:${id}`, async () => {
-      const entries = await this.#readKvMap(id);
+    return await this.#withLock(`write:${id}`, async () => {
+      const entries = await this.#readKvMap(id, expectedVersion);
       if (Object.hasOwn(entries, checked)) {
         delete entries[checked];
       }
@@ -1116,13 +1724,13 @@ export class Artifacts {
     });
   }
 
-  async kvClear(artifactId: string): Promise<ArtifactKvSetResult> {
+  async kvClear(
+    artifactId: string,
+    expectedVersion?: number,
+  ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
-    return await this.#withLock(`kv:${id}`, async () => {
-      const existing = this.get(id);
-      if (existing === undefined) {
-        throw new Refusal("not_found", `no such artifact: ${artifactId}`);
-      }
+    return await this.#withLock(`write:${id}`, async () => {
+      this.#checkVersion(id, expectedVersion);
       const kvBytes = await this.#writeKvMap(id, {});
       return { kvBytes };
     });

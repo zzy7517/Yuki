@@ -1,12 +1,23 @@
 import type {
   WorkspaceChangeKind,
   WorkspaceChangeView,
+  WorkspaceTarget,
 } from "@yuki/client-contracts";
 
 /*
  * What the workspace panel (the conversation page's side panel, in a task's chat) draws from:
  * a status's files folded into a tree, and the marks it gives each. Nothing here asks the host.
  */
+
+/** Logical identity shared by the workspace panel, caches and central tabs. */
+export function workspaceTargetKey(target: WorkspaceTarget): string {
+  return JSON.stringify([
+    target.taskId ?? "",
+    target.conversationId ?? "",
+    target.directoryId ?? "",
+    target.projectId ?? "",
+  ]);
+}
 
 /** The letter of a change, as git's own short status writes it: drawn at the file's left. */
 export function changeLetter(change: WorkspaceChangeKind): string {

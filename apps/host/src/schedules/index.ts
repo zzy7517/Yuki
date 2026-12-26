@@ -14,7 +14,13 @@ import { execFile } from "node:child_process";
 import { mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { Event, Runtime, Session, SessionOptions } from "@botiverse/oar";
+import type { Runtime, SessionOptions } from "@botiverse/oar";
+import {
+  applyProfileEnvOverlay,
+  runScheduledPrompt,
+  type ActiveScheduleSession,
+  type ScheduledPromptOutcome,
+} from "@yuki/runtimes";
 import {
   advanceCronRunPast,
   computeNextCronRunAt,
@@ -39,7 +45,6 @@ import type { Wire } from "../pipe/wire-service";
 import { effectiveDirectoriesOf, type Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type { RuntimeProfiles } from "../runtime-profiles";
-import { applyProfileEnvOverlay } from "@yuki/runtimes";
 import type { SshHosts } from "../ssh/hosts";
 import { newId, type Store } from "../store";
 import type { TaskInbox } from "../tasks/inbox";
@@ -54,9 +59,7 @@ const execFileAsync = promisify(execFile);
 
 const TICK_INTERVAL_MS = 1_000;
 const GIT_TIMEOUT_MS = 60_000;
-const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_MAX_CONCURRENT_RUNS = 2;
-const MAX_OUTPUT_CHARS = 64 * 1024;
 const MAX_DETAIL_CHARS = 240;
 
 export interface HostScheduleCreateInput extends ScheduleCreateInput {
@@ -64,26 +67,6 @@ export interface HostScheduleCreateInput extends ScheduleCreateInput {
   readonly createdByKind?: ScheduleCreatorKind | undefined;
   readonly createdByAgentId?: string | null | undefined;
   readonly createdByConversationId?: string | null | undefined;
-}
-
-interface ActiveScheduleSession {
-  readonly cancel: (reason: string) => void;
-  readonly abort: () => Promise<void>;
-  readonly dispose: () => Promise<void>;
-}
-
-/** The model's own name out of an agent's `runtime:modelId`. */
-function modelIdOf(model: string | null): string | null {
-  if (model === null) return null;
-  const cut = model.indexOf(":");
-  const stripped = (cut <= 0 ? model : model.slice(cut + 1)).trim();
-  return stripped === "" ? null : stripped;
-}
-
-function formatTimeout(timeoutMs: number): string {
-  return timeoutMs >= 1_000
-    ? `${String(Math.round(timeoutMs / 1_000))}s`
-    : `${String(timeoutMs)}ms`;
 }
 
 export interface LocalScheduleRunRequest {
@@ -94,11 +77,7 @@ export interface LocalScheduleRunRequest {
   readonly thinkingLevel: string | null;
 }
 
-export interface LocalScheduleRunOutcome {
-  readonly output: string | null;
-  readonly error: string | null;
-  readonly nativeSessionId: string | null;
-}
+export type LocalScheduleRunOutcome = ScheduledPromptOutcome;
 
 export type LocalScheduleRunner = (
   request: LocalScheduleRunRequest,
@@ -217,7 +196,7 @@ export class HostSchedules {
   readonly #deps: HostSchedulesDeps;
   readonly #now: () => number;
   readonly #maxConcurrentRuns: number;
-  readonly #runningLocalIds = new Set<string>();
+  readonly #localClaims = new Map<string, AbortController>();
   readonly #activeSessions = new Set<ActiveScheduleSession>();
   readonly #inFlight = new Set<Promise<void>>();
   readonly #watchedMachines = new Set<string>();
@@ -367,7 +346,7 @@ export class HostSchedules {
           if (current.status === "completed")
             throw new Refusal("bad_state", "Schedule is already completed");
           if (current.machineId === this.#deps.primaryMachineId) {
-            if (this.#runningLocalIds.has(id))
+            if (this.#localClaims.has(id))
               throw new Refusal("busy", "Schedule is already running");
             const run = await this.#executeLocalRun(
               current,
@@ -566,19 +545,6 @@ export class HostSchedules {
       machineId = directory.machineId;
     }
 
-    const prompt =
-      input.prompt !== undefined ? input.prompt.trim() : current.prompt;
-    if (prompt === "")
-      throw new Refusal("bad_args", "Schedule prompt is required");
-
-    const cron = input.cron !== undefined ? input.cron.trim() : current.cron;
-    const timezone =
-      input.timezone !== undefined ? input.timezone.trim() : current.timezone;
-    const cronErr = validateCronExpression(cron);
-    if (cronErr !== null) throw new Refusal("bad_args", cronErr);
-    const tzErr = validateScheduleTimezone(timezone);
-    if (tzErr !== null) throw new Refusal("bad_args", tzErr);
-
     const executorChanged =
       input.agentId !== undefined ||
       input.runtimeId !== undefined ||
@@ -618,6 +584,35 @@ export class HostSchedules {
     const latest = this.store.get(id);
     if (!latest || this.#deps.projects.isDeleted(latest.projectId))
       throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+
+    // Do not commit an executor resolved against a different machine or binding.
+    if (
+      executorChanged &&
+      (latest.machineId !== current.machineId ||
+        latest.projectId !== current.projectId ||
+        latest.directoryId !== current.directoryId ||
+        latest.agentId !== current.agentId ||
+        latest.runtimeId !== current.runtimeId ||
+        latest.model !== current.model ||
+        latest.thinkingLevel !== current.thinkingLevel)
+    )
+      throw new Refusal(
+        "version_conflict",
+        "Schedule executor or target changed during update",
+      );
+
+    const prompt =
+      input.prompt !== undefined ? input.prompt.trim() : latest.prompt;
+    if (prompt === "")
+      throw new Refusal("bad_args", "Schedule prompt is required");
+
+    const cron = input.cron !== undefined ? input.cron.trim() : latest.cron;
+    const timezone =
+      input.timezone !== undefined ? input.timezone.trim() : latest.timezone;
+    const cronErr = validateCronExpression(cron);
+    if (cronErr !== null) throw new Refusal("bad_args", cronErr);
+    const tzErr = validateScheduleTimezone(timezone);
+    if (tzErr !== null) throw new Refusal("bad_args", tzErr);
 
     const isolation =
       input.isolation !== undefined
@@ -698,6 +693,22 @@ export class HostSchedules {
     return this.#viewOf(this.store.get(id) ?? updated);
   }
 
+  #pause(
+    id: string,
+    now: number,
+    lastError?: string,
+  ): ScheduleRecord | undefined {
+    this.#localClaims.get(id)?.abort();
+    return this.store.update(id, {
+      status: "paused",
+      nextRunAt: null,
+      pausedAt: now,
+      remoteSyncedAt: null,
+      updatedAt: now,
+      ...(lastError ? { lastError } : {}),
+    });
+  }
+
   async pauseSchedule(id: string): Promise<ScheduleView> {
     const current = this.store.get(id);
     if (!current || this.#deps.projects.isDeleted(current.projectId))
@@ -708,13 +719,7 @@ export class HostSchedules {
       return this.#viewOf(current);
     }
     const nowMs = this.#now();
-    const updated = this.store.update(id, {
-      status: "paused",
-      nextRunAt: null,
-      pausedAt: nowMs,
-      remoteSyncedAt: null,
-      updatedAt: nowMs,
-    })!;
+    const updated = this.#pause(id, nowMs)!;
     this.#push();
     if (updated.machineId !== this.#deps.primaryMachineId) {
       await this.#syncSingleRemote(updated);
@@ -824,7 +829,10 @@ export class HostSchedules {
     for (const schedule of this.store.listActiveByMachine(
       this.#deps.primaryMachineId,
     )) {
-      const completed = this.store.countCompletedRuns(schedule.id);
+      const completed =
+        schedule.maxRuns === null
+          ? 0
+          : this.store.countCompletedRuns(schedule.id);
       if (schedule.maxRuns !== null && completed >= schedule.maxRuns) {
         this.store.update(schedule.id, {
           status: "completed",
@@ -889,7 +897,7 @@ export class HostSchedules {
 
   runningLocal(): { id: string; name: string }[] {
     const out: { id: string; name: string }[] = [];
-    for (const id of this.#runningLocalIds) {
+    for (const id of this.#localClaims.keys()) {
       const record = this.store.get(id);
       out.push({
         id,
@@ -922,13 +930,7 @@ export class HostSchedules {
         remoteMachines.add(record.machineId);
       }
       if (record.status === "active") {
-        this.store.update(record.id, {
-          status: "paused",
-          nextRunAt: null,
-          pausedAt: nowMs,
-          remoteSyncedAt: null,
-          updatedAt: nowMs,
-        });
+        this.#pause(record.id, nowMs);
         changed = true;
       }
     }
@@ -949,13 +951,7 @@ export class HostSchedules {
       if (!deletedSet.has(record.projectId)) continue;
       changed = true;
       if (record.status === "active") {
-        this.store.update(record.id, {
-          status: "paused",
-          nextRunAt: null,
-          pausedAt: nowMs,
-          remoteSyncedAt: null,
-          updatedAt: nowMs,
-        });
+        this.#pause(record.id, nowMs);
       }
       if (record.machineId !== this.#deps.primaryMachineId) {
         remoteDeletes.push({ machineId: record.machineId, id: record.id });
@@ -974,14 +970,11 @@ export class HostSchedules {
     let changed = false;
     for (const record of this.store.list()) {
       if (record.agentId !== agentId || record.status !== "active") continue;
-      const updated = this.store.update(record.id, {
-        status: "paused",
-        nextRunAt: null,
-        pausedAt: nowMs,
-        lastError: "Assigned agent was deleted",
-        remoteSyncedAt: null,
-        updatedAt: nowMs,
-      });
+      const updated = this.#pause(
+        record.id,
+        nowMs,
+        "Assigned agent was deleted",
+      );
       changed = true;
       if (updated && updated.machineId !== this.#deps.primaryMachineId) {
         remoteUpdates.push(updated);
@@ -1004,8 +997,11 @@ export class HostSchedules {
         return a.createdAt - b.createdAt;
       });
     for (const schedule of active) {
-      if (this.#runningLocalIds.has(schedule.id)) continue;
-      const completed = this.store.countCompletedRuns(schedule.id);
+      if (this.#localClaims.has(schedule.id)) continue;
+      const completed =
+        schedule.maxRuns === null
+          ? 0
+          : this.store.countCompletedRuns(schedule.id);
       if (schedule.maxRuns !== null && completed >= schedule.maxRuns) {
         this.store.update(schedule.id, {
           status: "completed",
@@ -1019,10 +1015,8 @@ export class HostSchedules {
       // Enforce bounded concurrency so simultaneous schedules (e.g. 09:00 daily)
       // never stampede host resources; remaining due schedules are picked up on
       // subsequent 1s ticks as soon as a slot frees.
-      if (this.#runningLocalIds.size >= this.#maxConcurrentRuns) break;
+      if (this.#localClaims.size >= this.#maxConcurrentRuns) break;
       const scheduledFor = schedule.nextRunAt;
-      // Claim synchronously before spawning so concurrent ticks never double-fire.
-      this.#runningLocalIds.add(schedule.id);
       const isFinal =
         schedule.maxRuns !== null && completed + 1 >= schedule.maxRuns;
       const nextAfterClaim = isFinal
@@ -1041,14 +1035,11 @@ export class HostSchedules {
         nextRunAt: nextAfterClaim,
         updatedAt: nowMs,
       });
-      this.#push();
-
       const promise = this.#executeLocalRun(
         schedule,
         "schedule",
         scheduledFor,
         {
-          alreadyReserved: true,
           nextAfterClaim,
         },
       )
@@ -1102,7 +1093,6 @@ export class HostSchedules {
       // 2. Push authoritative schedule definitions for this machine.
       const records = this.store.listByMachine(machineId);
       const specs: RemoteScheduleSpec[] = [];
-      const syncedIds: string[] = [];
       const supportsProfiles = program.hello.capabilities.includes(
         "runtime.profilePrepare",
       );
@@ -1116,14 +1106,11 @@ export class HostSchedules {
             continue;
           }
           specs.push(spec);
-          syncedIds.push(record.id);
         }
       }
       await program.request("schedules.sync", { schedules: specs });
       const syncedAt = this.#now();
-      for (const id of syncedIds) {
-        this.store.update(id, { remoteSyncedAt: syncedAt });
-      }
+      for (const spec of specs) this.#ackRemoteSpec(machineId, spec, syncedAt);
       this.#push();
     } catch (error) {
       this.#deps.warn(
@@ -1144,14 +1131,48 @@ export class HostSchedules {
     if (existing && existing.status !== "running") return existing;
 
     const finishedAt = remoteRun.finishedAt ?? this.#now();
-    const conversationResult = this.#materializeConversation(schedule, {
-      prompt: schedule.prompt,
-      output: remoteRun.output,
-      error: remoteRun.error,
-      status: remoteRun.status === "succeeded" ? "succeeded" : "failed",
-      startedAt: remoteRun.startedAt,
-      finishedAt,
-    });
+    const definition = remoteRun.definition;
+    const owner = definition?.owner;
+    const agentId = owner ? owner.agentId : schedule.agentId;
+    const agent = agentId ? this.#deps.agents.get(agentId) : undefined;
+    const executed = {
+      ...schedule,
+      projectId: owner?.projectId ?? schedule.projectId,
+      directoryId: owner?.directoryId ?? schedule.directoryId,
+      agentId:
+        agent?.machineId === machineId && agent.systemRole === null
+          ? agent.id
+          : null,
+      prompt:
+        definition?.prompt ??
+        (schedule.updatedAt > remoteRun.startedAt
+          ? "Original prompt unavailable from this remote version."
+          : schedule.prompt),
+      name: definition?.name ?? schedule.name,
+      archiveOnFinish: definition?.archiveOnFinish ?? schedule.archiveOnFinish,
+    };
+    const directory = effectiveDirectoriesOf(
+      this.#deps.projects.get(executed.projectId),
+    ).find((entry) => entry.id === executed.directoryId);
+    // Only attribute a receipt to a known checkout on the reporting machine.
+    const validTarget =
+      directory?.machineId === machineId &&
+      (!definition || directory.path === definition.cwd) &&
+      !this.#deps.projects.isDeleted(executed.projectId);
+    const sameTarget =
+      validTarget &&
+      schedule.projectId === executed.projectId &&
+      schedule.directoryId === executed.directoryId;
+    const conversationResult = validTarget
+      ? this.#materializeConversation(executed, {
+          prompt: executed.prompt,
+          output: remoteRun.output,
+          error: remoteRun.error,
+          status: remoteRun.status === "succeeded" ? "succeeded" : "failed",
+          startedAt: remoteRun.startedAt,
+          finishedAt,
+        })
+      : null;
 
     const record: ScheduleRunRecord = {
       id: remoteRun.id,
@@ -1162,7 +1183,7 @@ export class HostSchedules {
       finishedAt,
       status: remoteRun.status,
       conversationId: conversationResult?.conversationId ?? null,
-      agentId: schedule.agentId,
+      agentId: executed.agentId,
       runtimeId: remoteRun.runtimeId,
       cwd: remoteRun.cwd,
       output: remoteRun.output,
@@ -1176,30 +1197,52 @@ export class HostSchedules {
       this.store.insertRun(record);
     }
 
-    const completedCount = this.store.countCompletedRuns(schedule.id);
-    let nextStatus = schedule.status;
-    let nextRunAt = remoteRun.nextRunAt;
-    if (remoteRun.targetGone || remoteRun.scheduleStatus === "completed") {
-      nextStatus = "completed";
-      nextRunAt = null;
-    } else if (
-      remoteRun.trigger === "schedule" &&
-      schedule.maxRuns !== null &&
-      completedCount >= schedule.maxRuns
-    ) {
-      nextStatus = "completed";
-      nextRunAt = null;
-    } else if (schedule.status === "paused") {
-      nextRunAt = null;
+    // History belongs to the run. Only a current receipt can advance the live plan.
+    const newerRun =
+      schedule.lastRunAt !== null && schedule.lastRunAt > finishedAt;
+    const samePlan = definition
+      ? definition.cron === schedule.cron &&
+        definition.timezone === schedule.timezone &&
+        definition.maxRuns === schedule.maxRuns
+      : schedule.updatedAt <= remoteRun.startedAt;
+    let status = schedule.status;
+    let nextRunAt = schedule.nextRunAt;
+    const currentReceipt = sameTarget && samePlan && !newerRun;
+    if (status === "active") {
+      const scheduled = remoteRun.trigger === "schedule";
+      const reachedLimit =
+        scheduled &&
+        schedule.maxRuns !== null &&
+        this.store.countCompletedRuns(schedule.id) >= schedule.maxRuns;
+      if (reachedLimit || (currentReceipt && remoteRun.targetGone)) {
+        status = "completed";
+        nextRunAt = null;
+      } else if (scheduled && currentReceipt && remoteRun.nextRunAt !== null) {
+        nextRunAt = Math.max(nextRunAt ?? 0, remoteRun.nextRunAt);
+      } else if (
+        scheduled &&
+        sameTarget &&
+        !newerRun &&
+        nextRunAt !== null &&
+        nextRunAt <= finishedAt
+      ) {
+        // A legacy daemon may have stopped at an obsolete limit. Recompute from the
+        // host definition, never clearing or moving a newer trigger backwards.
+        nextRunAt = computeNextCronRunAt(
+          schedule.cron,
+          schedule.timezone,
+          finishedAt,
+        );
+        if (nextRunAt === null) status = "completed";
+      }
     }
-
     this.store.update(schedule.id, {
-      status: nextStatus,
+      status,
       nextRunAt,
-      lastRunAt: finishedAt,
-      lastError: remoteRun.error,
-      remoteSyncedAt: this.#now(),
-      updatedAt: finishedAt,
+      ...(!newerRun
+        ? { lastRunAt: finishedAt, lastError: remoteRun.error }
+        : {}),
+      updatedAt: Math.max(schedule.updatedAt, finishedAt),
     });
 
     this.#deps.inbox.schedule(
@@ -1207,13 +1250,13 @@ export class HostSchedules {
         runId: record.id,
         conversationId: conversationResult?.conversationId ?? null,
         messageId: conversationResult?.replyMessageId ?? null,
-        title: titleFor(schedule),
+        title: titleFor(executed),
         detail:
           remoteRun.status === "succeeded"
             ? summarize(remoteRun.output, "Scheduled run finished")
             : summarize(remoteRun.error, "Scheduled run failed"),
         status: remoteRun.status === "succeeded" ? "succeeded" : "failed",
-        actorAgentId: schedule.agentId,
+        actorAgentId: executed.agentId,
         at: finishedAt,
       },
       finishedAt,
@@ -1228,13 +1271,14 @@ export class HostSchedules {
     trigger: ScheduleRunTrigger,
     scheduledFor: number,
     options?: {
-      alreadyReserved?: boolean;
       nextAfterClaim?: number | null;
     },
   ): Promise<ScheduleRunView> {
-    if (!options?.alreadyReserved) {
-      this.#runningLocalIds.add(schedule.id);
-    }
+    // Claim before yielding. Pausing revokes this attempt even if the user
+    // resumes the schedule before the runtime finishes preparing.
+    const claim = new AbortController();
+    this.#localClaims.set(schedule.id, claim);
+    if (trigger === "schedule") this.#push();
     const runId = newId();
     const startedAt = this.#now();
     const manual = trigger === "manual";
@@ -1264,6 +1308,16 @@ export class HostSchedules {
       error: fields.error,
     });
 
+    const canStart = (): boolean => {
+      const latest = this.store.get(schedule.id);
+      return (
+        latest !== undefined &&
+        latest.machineId === schedule.machineId &&
+        latest.projectId === schedule.projectId &&
+        latest.directoryId === schedule.directoryId &&
+        (manual || (!claim.signal.aborted && latest.status === "active"))
+      );
+    };
     try {
       const projectDeleted = this.#deps.projects.isDeleted(schedule.projectId);
       const project = this.#deps.projects.get(schedule.projectId);
@@ -1298,7 +1352,7 @@ export class HostSchedules {
           !project || projectDeleted || project.archived
             ? "Project no longer exists or is archived"
             : "Working directory no longer exists";
-        if (!this.store.get(schedule.id)) {
+        if (!canStart()) {
           return ephemeralRun({
             finishedAt,
             status: "failed",
@@ -1363,25 +1417,13 @@ export class HostSchedules {
       }
 
       const runtimeId = this.#resolveRuntimeId(schedule);
-      // Pre-spawn revocation fence: re-read authoritative state after async directory/worktree
-      // setup so a schedule deleted or paused while setting up never spawns a stale LLM session.
-      const freshBeforeSpawn = this.store.get(schedule.id);
-      if (!freshBeforeSpawn) {
+      if (!canStart()) {
         return ephemeralRun({
           finishedAt: this.#now(),
           status: "failed",
           runtimeId,
           cwd: effectiveCwd,
-          error: "Schedule was deleted before run started",
-        });
-      }
-      if (!manual && freshBeforeSpawn.status !== "active") {
-        return ephemeralRun({
-          finishedAt: this.#now(),
-          status: "failed",
-          runtimeId,
-          cwd: effectiveCwd,
-          error: "Schedule was paused before run started",
+          error: "Schedule was revoked before run started",
         });
       }
       this.store.insertRun({
@@ -1416,15 +1458,75 @@ export class HostSchedules {
           nativeSessionId: null,
         };
       } else {
-        const runner =
-          this.#deps.localRunner ?? ((req) => this.#runLocalOarPrompt(req));
-        outcome = await runner({
+        const request = {
           schedule,
           cwd: effectiveCwd,
           runtimeId,
           model: schedule.model,
           thinkingLevel: schedule.thinkingLevel,
-        });
+        };
+        let result: LocalScheduleRunOutcome | null;
+        if (this.#deps.localRunner) {
+          result = await this.#deps.localRunner(request);
+        } else {
+          let profileEnv: SessionOptions["env"];
+          let profileError: string | null = null;
+          const agent = schedule.agentId
+            ? this.#deps.agents.get(schedule.agentId)
+            : undefined;
+          if (agent?.profileId) {
+            if (!this.#deps.runtimeProfiles) {
+              profileError =
+                "Isolated account profiles are unavailable on this host.";
+            } else {
+              try {
+                const profile = this.#deps.runtimeProfiles.requireFor(
+                  agent.profileId,
+                  this.#deps.primaryMachineId,
+                  runtimeId,
+                );
+                const prepared =
+                  await this.#deps.runtimeProfiles.prepareLocal(profile);
+                profileEnv = applyProfileEnvOverlay(undefined, prepared.env);
+              } catch (error) {
+                profileError =
+                  error instanceof Error ? error.message : String(error);
+              }
+            }
+          }
+          if (!canStart()) {
+            result = null;
+          } else if (profileError !== null) {
+            result = {
+              output: null,
+              error: profileError,
+              nativeSessionId: null,
+            };
+          } else {
+            result = await runScheduledPrompt({
+              ...request,
+              prompt: schedule.prompt,
+              ...(profileEnv !== undefined ? { env: profileEnv } : {}),
+              runtime: this.#deps.runtimeOf(runtimeId),
+              runTimeoutMs: this.#deps.runTimeoutMs,
+              activeSessions: this.#activeSessions,
+              stopped: () => this.#stopped,
+              canStart,
+            });
+          }
+        }
+        if (!result) {
+          this.store.discardPendingRun(runId);
+          this.#push();
+          return ephemeralRun({
+            finishedAt: this.#now(),
+            status: "failed",
+            runtimeId,
+            cwd: effectiveCwd,
+            error: "Schedule was revoked before run started",
+          });
+        }
+        outcome = result;
       }
 
       const finishedAt = this.#now();
@@ -1523,235 +1625,10 @@ export class HostSchedules {
       this.#push();
       return updatedRun;
     } finally {
-      this.#runningLocalIds.delete(schedule.id);
+      this.#localClaims.delete(schedule.id);
       if (cleanupPath !== null) {
         await cleanupLocalWorktree(repoHintCwd, cleanupPath);
       }
-    }
-  }
-
-  async #runLocalOarPrompt(
-    request: LocalScheduleRunRequest,
-  ): Promise<LocalScheduleRunOutcome> {
-    if (this.#stopped) {
-      return {
-        output: null,
-        error: "Scheduled session aborted on shutdown",
-        nativeSessionId: null,
-      };
-    }
-    const runtime = this.#deps.runtimeOf(request.runtimeId);
-    if (!runtime) {
-      return {
-        output: null,
-        error: `Runtime '${request.runtimeId}' is not available`,
-        nativeSessionId: null,
-      };
-    }
-
-    let session: Session | null = null;
-    let off: (() => void) | null = null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    let activeEntry: ActiveScheduleSession | null = null;
-    let abortPromise: Promise<void> | null = null;
-    const abortSession = (): Promise<void> => {
-      if (abortPromise !== null) return abortPromise;
-      const pending =
-        session === null
-          ? Promise.resolve()
-          : session.abort().then(
-              () => undefined,
-              () => undefined,
-            );
-      abortPromise = pending;
-      return pending;
-    };
-    let disposePromise: Promise<void> | null = null;
-    const disposeSession = (): Promise<void> => {
-      if (disposePromise !== null) return disposePromise;
-      const pending =
-        session === null
-          ? Promise.resolve()
-          : session.dispose().then(
-              () => undefined,
-              () => undefined,
-            );
-      disposePromise = pending;
-      return pending;
-    };
-
-    try {
-      const installation = await runtime.installation?.();
-      if (!installation || installation.kind !== "available") {
-        return {
-          output: null,
-          error: `Runtime '${request.runtimeId}' is not installed`,
-          nativeSessionId: null,
-        };
-      }
-      if (this.#stopped) {
-        return {
-          output: null,
-          error: "Scheduled session aborted on shutdown",
-          nativeSessionId: null,
-        };
-      }
-      let profileEnv: SessionOptions["env"];
-      const agent = request.schedule.agentId
-        ? this.#deps.agents.get(request.schedule.agentId)
-        : undefined;
-      if (agent?.profileId) {
-        if (!this.#deps.runtimeProfiles) {
-          return {
-            output: null,
-            error: "Isolated account profiles are unavailable on this host.",
-            nativeSessionId: null,
-          };
-        }
-        try {
-          const profile = this.#deps.runtimeProfiles.requireFor(
-            agent.profileId,
-            this.#deps.primaryMachineId,
-            request.runtimeId,
-          );
-          const prepared =
-            await this.#deps.runtimeProfiles.prepareLocal(profile);
-          profileEnv = prepared.env;
-        } catch (error) {
-          return {
-            output: null,
-            error: error instanceof Error ? error.message : String(error),
-            nativeSessionId: null,
-          };
-        }
-      }
-      const model = modelIdOf(request.model);
-      const sessionOptions: SessionOptions = {
-        cwd: request.cwd,
-        ...(model !== null ? { model } : {}),
-        ...(request.thinkingLevel !== null
-          ? { effort: request.thinkingLevel }
-          : {}),
-        ...(profileEnv !== undefined
-          ? { env: applyProfileEnvOverlay(undefined, profileEnv) }
-          : {}),
-        ...(request.runtimeId === "claude"
-          ? { disallowedTools: ["AskUserQuestion"] }
-          : {}),
-      };
-      session = await runtime.session(installation, sessionOptions);
-      const rootId = session.id;
-      if (this.#stopped) {
-        await abortSession();
-        return {
-          output: null,
-          error: "Scheduled session aborted on shutdown",
-          nativeSessionId: rootId,
-        };
-      }
-      let textBuffer = "";
-      let settle: ((error: string | null) => void) | undefined;
-      const done = new Promise<string | null>((resolve) => {
-        settle = resolve;
-      });
-      let settled = false;
-      const finish = (error: string | null): void => {
-        if (settled) return;
-        settled = true;
-        if (timeoutTimer !== undefined) {
-          clearTimeout(timeoutTimer);
-          timeoutTimer = undefined;
-        }
-        settle?.(error);
-      };
-
-      activeEntry = {
-        cancel: (reason) => finish(reason),
-        abort: abortSession,
-        dispose: disposeSession,
-      };
-      this.#activeSessions.add(activeEntry);
-
-      const timeoutMs = this.#deps.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
-        timeoutTimer = setTimeout(() => {
-          void abortSession();
-          finish(
-            `Scheduled session timed out after ${formatTimeout(timeoutMs)}`,
-          );
-        }, timeoutMs);
-        timeoutTimer.unref?.();
-      }
-
-      off = session.events((event: Event) => {
-        if (event.sessionId !== rootId || event.agentPath.length > 0) return;
-        if (event.kind === "text_delta") {
-          if (textBuffer.length < MAX_OUTPUT_CHARS) textBuffer += event.text;
-          return;
-        }
-        if (event.kind === "app_request") {
-          void abortSession();
-          finish("Scheduled session requested interactive input");
-          return;
-        }
-        if (event.kind === "turn_ended") {
-          if (event.outcome.kind === "completed") finish(null);
-          else if (event.outcome.kind === "aborted")
-            finish("Scheduled session was aborted");
-          else
-            finish(
-              event.outcome.reason ||
-                `Scheduled session failed (${event.outcome.failure})`,
-            );
-          return;
-        }
-        if (event.kind === "exited") {
-          finish(
-            event.reason
-              ? `Session exited: ${event.reason}`
-              : "Session exited unexpectedly",
-          );
-        }
-      });
-
-      const promptPromise = session
-        .prompt(request.schedule.prompt)
-        .then((outcome) => {
-          if (outcome.kind === "rejected") {
-            finish(
-              `Runtime rejected prompt (${outcome.code}): ${outcome.reason}`,
-            );
-          }
-        })
-        .catch((error: unknown) => {
-          finish(error instanceof Error ? error.message : String(error));
-        });
-      const error = await done;
-      void promptPromise;
-      const trimmed = textBuffer.trim();
-      return {
-        output: trimmed === "" ? null : trimmed.slice(0, MAX_OUTPUT_CHARS),
-        error,
-        nativeSessionId: rootId,
-      };
-    } catch (error) {
-      return {
-        output: null,
-        error: error instanceof Error ? error.message : String(error),
-        nativeSessionId: session?.id ?? null,
-      };
-    } finally {
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-      }
-      off?.();
-      if (activeEntry !== null) {
-        this.#activeSessions.delete(activeEntry);
-      }
-      if (abortPromise !== null) {
-        await abortPromise;
-      }
-      await disposeSession();
     }
   }
 
@@ -1982,6 +1859,11 @@ export class HostSchedules {
       };
     }
     return {
+      owner: {
+        projectId: schedule.projectId,
+        directoryId: schedule.directoryId,
+        agentId: schedule.agentId,
+      },
       id: schedule.id,
       name: schedule.name,
       prompt: schedule.prompt,
@@ -2002,7 +1884,24 @@ export class HostSchedules {
     };
   }
 
-  async #syncSingleRemote(schedule: ScheduleRecord): Promise<void> {
+  #ackRemoteSpec(
+    machineId: string,
+    spec: RemoteScheduleSpec,
+    syncedAt: number,
+  ): void {
+    const latest = this.store.get(spec.id);
+    if (
+      latest?.machineId === machineId &&
+      latest.updatedAt === spec.updatedAt
+    ) {
+      this.store.update(spec.id, { remoteSyncedAt: syncedAt });
+    }
+  }
+
+  async #syncSingleRemote(requested: ScheduleRecord): Promise<void> {
+    // Deleting the previous machine's copy may have yielded to a move or delete.
+    const schedule = this.store.get(requested.id);
+    if (!schedule || schedule.machineId !== requested.machineId) return;
     const program = this.#deps.ssh.program(schedule.machineId);
     if (!program || !program.hello.capabilities.includes("schedules.upsert"))
       return;
@@ -2019,7 +1918,7 @@ export class HostSchedules {
     }
     try {
       await program.request("schedules.upsert", { schedule: spec });
-      this.store.update(schedule.id, { remoteSyncedAt: this.#now() });
+      this.#ackRemoteSpec(schedule.machineId, spec, this.#now());
       this.#push();
     } catch (error) {
       this.#deps.warn(

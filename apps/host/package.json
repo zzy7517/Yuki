@@ -26,6 +26,8 @@
     "@yuki/remote": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*",
+    "esbuild": "0.28.2",
+    "sax": "1.8.1",
     "tsx": "^4.20.0",
     "ws": "^8.18.0"
   },

@@ -3,7 +3,7 @@ import { effect, reduceMotion, signal, untracked, View } from "nsh";
 import { uiText } from "../i18n";
 import { hoverFade, motion, passing } from "./motion";
 import { StatusDot } from "./status-dot";
-import { Label } from "./text";
+import { Label } from "../ui/text";
 import { colors, focusRing, row, textFaces } from "./theme";
 import { radius, shadow, space, weight } from "./tokens";
 

@@ -117,12 +117,10 @@ export interface TaskRuns {
   active: (taskId: string) => boolean;
   /**
    * The executor's runs that have not started are withdrawn: they end interrupted, with no words
-   * of their own, since the board's entry next to them says why. `start` (the default) takes only
-   * the ones that would start the task's work (its first run, a rerun); `executor` takes every one,
-   * the comment wakes too, for a task that will not run itself any more. Runs already going, and
-   * review runs, are left alone.
+   * of their own, since the board's entry next to them says why. A broken dependency pauses
+   * starts and retains their input. A new plan gives up all queued execution.
    */
-  withdraw: (taskId: string, which?: "start" | "executor") => void;
+  withdraw: (taskId: string, reason: "dependency" | "plan") => void;
   /** Something that decides whether a queued run may start has changed: look at the queue again. */
   pump: () => void;
   receive: (
@@ -141,6 +139,7 @@ interface BoardChange {
 /** The fields of a task as a caller sends them; anything that came off the wire is a `string`. */
 export interface FieldsInput {
   expectedCancelledIds?: readonly string[];
+  initialAttachments?: boolean | undefined;
   title?: string | undefined;
   description?: string | undefined;
   /** Files the description carries; only read when `description` is set. */
@@ -880,6 +879,18 @@ export class TaskBoard {
    */
   update(id: string, input: FieldsInput, actor: TaskActor): BoardTaskDetail {
     const before = this.#existing(id);
+    // The form had to create the task before uploading. Another client may have
+    // already edited or moved it while the file chunks were in flight.
+    if (
+      input.initialAttachments &&
+      (before.status !== "backlog" ||
+        before.description !== input.description ||
+        before.descriptionAttachments.length !== 0)
+    )
+      throw new Refusal(
+        "version_conflict",
+        "Task changed during attachment upload",
+      );
     const fields = this.#fieldsOf(input, before);
     if (fields.status === "later" && actor.kind !== "user")
       throw new Error("Only the user can move a task to later.");
@@ -1241,7 +1252,30 @@ export class TaskBoard {
       task.status === "later" ? [] : [task.parentId],
     );
     // The run ends with no words: the `blocked` entry above says why, in the reader's language.
-    this.#runs?.withdraw(taskId);
+    this.#runs?.withdraw(taskId, "dependency");
+  }
+
+  /** Only the board can resume a task it paused for a cancelled dependency. */
+  blockedByDependency(task: TaskRecord): boolean {
+    if (task.status !== "blocked") return false;
+    const last = this.#deps.tasks.lastStatusEntry(task.id);
+    return (
+      last !== undefined &&
+      statusEntry(last.data)?.reason === DEPENDENCY_CANCELLED
+    );
+  }
+
+  /** A user may park the task while its workspace and session are opening. */
+  executorStarted(id: string): void {
+    this.#write(() => {
+      const current = this.#existing(id);
+      if (
+        current.status !== "in_progress" &&
+        current.status !== "later" &&
+        !this.isPlan(id)
+      )
+        this.update(id, { status: "in_progress" }, SYSTEM);
+    });
   }
 
   /**
@@ -1645,12 +1679,7 @@ export class TaskBoard {
       const derived = this.graph().derive(at);
       if (derived === undefined) break;
       if (derived.status === task.status) {
-        const last = this.#deps.tasks.lastStatusEntry(task.id);
-        if (
-          task.status === "blocked" &&
-          last !== undefined &&
-          statusEntry(last.data)?.reason === DEPENDENCY_CANCELLED
-        ) {
+        if (this.blockedByDependency(task)) {
           if (derived.reason === "all_cancelled")
             this.#deps.tasks.record(task.id, "subtask", SYSTEM, {
               data: { action: "all_cancelled" },
@@ -1701,7 +1730,7 @@ export class TaskBoard {
   #adopted(parentId: string): void {
     if (!this.isPlan(parentId)) return;
     // No words of its own: the `subtask` entry next to it says why, in the reader's language.
-    this.#runs?.withdraw(parentId, "executor");
+    this.#runs?.withdraw(parentId, "plan");
   }
 
   /** The graph changed: the system's own blocks that no longer hold are undone, and the queue is looked at again. */
@@ -1741,9 +1770,7 @@ export class TaskBoard {
         if (task.status !== "blocked") continue;
         if (task.archivedAt !== null && task.archivedAt !== undefined) continue;
         if (this.isPlan(task.id)) continue;
-        const last = this.#deps.tasks.lastStatusEntry(task.id);
-        if (last === undefined) continue;
-        if (statusEntry(last.data)?.reason !== DEPENDENCY_CANCELLED) continue;
+        if (!this.blockedByDependency(task)) continue;
         if (this.graph().gate(task.id).state === "broken") continue;
         this.#commit(
           task.id,

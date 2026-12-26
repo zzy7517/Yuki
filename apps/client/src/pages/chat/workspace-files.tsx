@@ -9,9 +9,9 @@ import {
   colors,
   focusRing,
   grow,
-  Icon,
   Label,
   row,
+  Screen,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space, weight } from "../../components/tokens";
@@ -20,7 +20,12 @@ import { SearchField } from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
 import { failedWords, readingWords } from "./workspace-failure";
-import { type ListState, WorkspaceList } from "./workspace-list";
+import {
+  type ListState,
+  TreeEntryName,
+  treeRowStyle,
+  WorkspaceList,
+} from "./workspace-list";
 import type { WorkspaceState } from "./workspace-state";
 import { baseName, treeOf } from "./workspace-tree";
 
@@ -49,6 +54,7 @@ function PathRow(props: {
   onPrefetch?: ((path: string) => void) | undefined;
 }) {
   const c = colors();
+  const layout = Screen();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancelPrefetch = () => {
     if (timer !== undefined) {
@@ -73,44 +79,21 @@ function PathRow(props: {
   cleanup(cancelPrefetch);
   return (
     <View
-      style={{
-        ...row,
-        alignItems: "center",
-        minHeight: control.md,
-        paddingLeft: space[8] + Math.min(props.depth, 8) * space[16],
-        paddingRight: space[4],
-        gap: space[4],
+      role="button"
+      accessibilityLabel={props.path}
+      onPress={() => {
+        cancelPrefetch();
+        props.onOpen(props.path);
       }}
+      onMouseEnter={schedulePrefetch}
+      onMouseLeave={cancelPrefetch}
+      onFocusIn={schedulePrefetch}
+      onFocusOut={cancelPrefetch}
+      hoverStyle={{ backgroundColor: c().selectedSoft }}
+      focusVisibleStyle={focusRing(c(), "inset")}
+      style={treeRowStyle(layout(), props.depth, "file")}
     >
-      <View
-        role="button"
-        accessibilityLabel={props.path}
-        onPress={() => {
-          cancelPrefetch();
-          props.onOpen(props.path);
-        }}
-        onMouseEnter={schedulePrefetch}
-        onMouseLeave={cancelPrefetch}
-        onFocusIn={schedulePrefetch}
-        onFocusOut={cancelPrefetch}
-        hoverStyle={{ backgroundColor: c().selectedSoft }}
-        focusVisibleStyle={focusRing(c(), "inset")}
-        style={{
-          ...row,
-          alignItems: "center",
-          flex: 1,
-          minWidth: 0,
-          minHeight: control.md,
-          gap: space[8],
-          paddingRight: space[4],
-          cursor: "pointer",
-        }}
-      >
-        <Icon name="file" size={icon.md} tone="muted" />
-        <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
-          {baseName(props.path)}
-        </Label>
-      </View>
+      <TreeEntryName kind="file" name={baseName(props.path)} />
     </View>
   );
 }

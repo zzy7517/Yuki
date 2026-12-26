@@ -276,6 +276,13 @@ export class SchedulesStore {
       .map(runOf);
   }
 
+  discardPendingRun(runId: string): void {
+    this.#store.run(
+      "DELETE FROM schedule_run WHERE id = ? AND status = 'running'",
+      runId,
+    );
+  }
+
   insertRun(run: ScheduleRunRecord): ScheduleRunRecord {
     this.#store.run(
       `INSERT INTO schedule_run (

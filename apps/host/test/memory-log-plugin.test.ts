@@ -1040,6 +1040,8 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           content TEXT NOT NULL, source_table TEXT, source_id TEXT, redacted INTEGER NOT NULL DEFAULT 0,
           UNIQUE (session_id, seq)
         );
+        CREATE UNIQUE INDEX events_source_unique ON events (source_table, source_id)
+          WHERE source_table IS NOT NULL AND source_id IS NOT NULL;
         CREATE VIRTUAL TABLE events_fts_u61 USING fts5(content, tool_name, tokenize='unicode61');
         CREATE VIRTUAL TABLE events_fts_tri USING fts5(content, tool_name, tokenize='trigram');
         CREATE TABLE session_index (
@@ -1060,8 +1062,8 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         );
         INSERT INTO sessions (id, scope, title, started_at, updated_at, event_count)
           VALUES ('conv:legacy', 'project-a', 'Legacy Chat', 100, 100, 1);
-        INSERT INTO events (id, session_id, seq, ts, role, kind, content)
-          VALUES (1, 'conv:legacy', 1, 100, 'user', 'user_msg', 'legacy message intact');
+        INSERT INTO events (id, session_id, seq, ts, role, kind, content, source_table, source_id)
+          VALUES (1, 'conv:legacy', 1, 100, 'user', 'user_msg', 'legacy message intact', 'message', 'm1');
       `);
     } finally {
       legacy.close();
@@ -1166,6 +1168,24 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(() => store.readEventFull(["project-a"], longEventId)).toThrow(
         /missing or uses unsupported codec/iu,
       );
+
+      // Legacy source IDs are revision zero; adding a text edit must not overwrite that event.
+      const appendRevision = (sourceRevision: number) =>
+        store.appendEvent({
+          sessionId: "conv:legacy",
+          ts: 250,
+          role: "user",
+          kind: "user_msg",
+          content: "edited message",
+          sourceTable: "message",
+          sourceId: "m1",
+          sourceRevision,
+        });
+      expect(appendRevision(0)).toBe(1);
+      const editId = appendRevision(1);
+      assert.isNotNull(editId);
+      expect(editId).not.toBe(1);
+      expect(appendRevision(1)).toBe(editId);
 
       // Archiving the session immediately blocks full-event reads.
       store.upsertSession({
@@ -2110,6 +2130,238 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 });
 
 describe("Yuki Host SQLite Memory Log Plugin integration", () => {
+  it("indexes an edited question and its replacement reply exactly once across a paused rewind", async () => {
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say(
+        turn.input.includes("revised question")
+          ? "new answer"
+          : "original answer",
+      );
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const agent = await world.agent("Ada");
+      const { project } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: world.dataDir },
+      );
+      const conversationId = (await world.workerChat(project.id, agent.id)).id;
+      const setIndex = (logIndexEnabled: boolean) =>
+        world.call("conversations", "setMemory", { logIndexEnabled });
+      const history = async () => {
+        const { events } = await world.call<MemoryResults["readSession"]>(
+          "memory",
+          "readSession",
+          {
+            scope: projectScope(project.id),
+            sessionId: `conv:${conversationId}`,
+          },
+        );
+        return events
+          .filter(
+            (event) =>
+              event.kind === "user_msg" || event.kind === "assistant_msg",
+          )
+          .map((event) => event.content);
+      };
+      await setIndex(true);
+      const sent = await world.send({
+        conversationId,
+        text: "original question",
+      });
+      assert.isDefined(sent.replies[0]);
+      await world.settled(conversationId, sent.replies[0].id, "done");
+      const original = ["original question", "original answer"];
+      expect(await history()).toEqual(original);
+
+      await setIndex(false);
+      const rewound = await world.call<ConversationResults["rewind"]>(
+        "conversations",
+        "rewind",
+        {
+          conversationId,
+          messageId: sent.message.id,
+          text: "revised question",
+        },
+      );
+      assert.isDefined(rewound.replies[0]);
+      await world.settled(conversationId, rewound.replies[0].id, "done");
+      await setIndex(true);
+      const both = [...original, "revised question", "new answer"];
+      expect(await history()).toEqual(both);
+      expect(await history()).toEqual(both);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("retries a failed history sync and tracks a queued reply with a reused rowid until completion", async () => {
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const { project } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: world.dataDir },
+      );
+      const conversationId = (await world.workerChat(project.id, agent.id)).id;
+      const {
+        engine: { timeline },
+        memoryLog,
+      } = world.host.product;
+      const question = timeline.append({
+        conversationId,
+        kind: "message",
+        author: "user",
+        text: "unchanged",
+      });
+      const first = timeline.reply(conversationId, agent.id, question);
+      timeline.finish(first.id, { status: "done", text: "first" });
+      await world.call("conversations", "setMemory", { logIndexEnabled: true });
+      const next = world.host.store.transaction(() => {
+        timeline.deleteAfter(conversationId, question.seq);
+        timeline.setData(question.id, { woke: [agent.id] });
+        return timeline.reply(conversationId, agent.id, question);
+      });
+      const fail = vi
+        .spyOn(memoryLog.store(), "rebuildSessionIndex")
+        .mockImplementationOnce(() => {
+          throw new Error("index failed");
+        });
+      try {
+        // The first pass sees the new reply queued, with the same question and no new text.
+        expect(memoryLog.syncStrict().syncedEvents).toBe(0);
+        timeline.finish(next.id, { status: "done", text: "second" });
+        expect(() => memoryLog.syncStrict()).toThrow("index failed");
+        expect(memoryLog.syncStrict().syncedEvents).toBe(1);
+      } finally {
+        fail.mockRestore();
+      }
+      const events = memoryLog.readWindow(
+        [projectScope(project.id)],
+        memoryLog.conversationSessionId(conversationId),
+      )?.events;
+      expect(events?.map((event) => event.content)).toEqual([
+        "unchanged",
+        "first",
+        "second",
+      ]);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("indexes a different chat reusing rowids released by a rewind", async () => {
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+    });
+    try {
+      const { project } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: world.dataDir },
+      );
+      const first = await world.workerChat(
+        project.id,
+        (await world.agent("Ada")).id,
+      );
+      const second = await world.workerChat(
+        project.id,
+        (await world.agent("Bob")).id,
+      );
+      const {
+        engine: { timeline },
+        memoryLog,
+      } = world.host.product;
+      const write = (conversationId: string, text: string) =>
+        timeline.append({
+          conversationId,
+          kind: "message",
+          author: "user",
+          text,
+        });
+      write(second.id, "before");
+      const keep = write(first.id, "keep");
+      write(first.id, "old tail");
+      write(first.id, "older tail");
+      await world.call("conversations", "setMemory", { logIndexEnabled: true });
+      timeline.deleteAfter(first.id, keep.seq);
+      write(second.id, "after");
+      memoryLog.syncStrict();
+      // A second append into the freed tail is already above the new cursor. It must
+      // not invalidate this chat's entire history a second time.
+      const revision = () =>
+        world.host.store.value<number>(
+          "SELECT history_revision FROM conversation WHERE id = ?",
+          second.id,
+        );
+      const recovered = revision();
+      write(second.id, "another");
+      memoryLog.syncStrict();
+      expect(revision()).toBe(recovered);
+      const history = memoryLog.readWindow(
+        [projectScope(project.id)],
+        memoryLog.conversationSessionId(second.id),
+      );
+      expect(history?.events.map((event) => event.content)).toEqual([
+        "before",
+        "after",
+        "another",
+      ]);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("refreshes the log only once per memory.readScope and checks project visibility on the next read", async () => {
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+    });
+    try {
+      const { project } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: world.dataDir },
+      );
+      await world.call("conversations", "setMemory", { logIndexEnabled: true });
+      const scope = projectScope(project.id);
+      const read = () =>
+        world.call<MemoryResults["readScope"]>("memory", "readScope", {
+          scope,
+          includeLongTerm: false,
+        });
+      await world.call("memory", "setNote", {
+        scope,
+        key: "note",
+        value: "first",
+      });
+      const refresh = vi.spyOn(
+        world.host.product.memoryLog.store(),
+        "syncFromHost",
+      );
+      try {
+        const data = await read();
+        expect(data.entries.map((entry) => entry.value)).toEqual(["first"]);
+        expect(data.sessions).toEqual([]);
+        expect(refresh).toHaveBeenCalledTimes(1);
+      } finally {
+        refresh.mockRestore();
+      }
+      await world.call("projects", "update", {
+        projectId: project.id,
+        archived: true,
+      });
+      await expect(read()).rejects.toThrow(
+        /personal memory or an active project/iu,
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("enables sqlite without model or key, syncs chats & tasks, enforces scopes, and mounts MCP tools", async () => {
     const prompts: string[] = [];
     const runtime = runtimeOf("claude", (turn) => {

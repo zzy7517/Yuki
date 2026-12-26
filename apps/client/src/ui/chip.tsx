@@ -2,7 +2,7 @@ import type { ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import { View } from "nsh";
 import { uiText } from "../i18n";
-import { touchSlop } from "../components/menu";
+import { touchSlop } from "../components/pointer";
 import { colors, row } from "../components/theme";
 import { icon, radius, space, weight } from "../components/tokens";
 import { createPressable } from "./behaviors";

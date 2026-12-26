@@ -146,6 +146,8 @@ export interface ScheduleSections {
 
 /** Schedule definition synced to an SSH remote daemon for independent triggering. */
 export interface RemoteScheduleSpec {
+  /** Stable host identifiers for attributing a late result, absent on older hosts. */
+  owner?: { projectId: string; directoryId: string; agentId: string | null };
   id: string;
   name: string;
   prompt: string;
@@ -171,6 +173,18 @@ export interface RemoteScheduleSpec {
 
 /** Run record produced independently by an SSH remote daemon and pulled by the host. */
 export interface RemoteScheduleRun {
+  /** Immutable claim-time fields. Older daemons omit the snapshot. */
+  definition?: Pick<
+    RemoteScheduleSpec,
+    | "name"
+    | "prompt"
+    | "cwd"
+    | "cron"
+    | "timezone"
+    | "maxRuns"
+    | "archiveOnFinish"
+    | "owner"
+  >;
   id: string;
   scheduleId: string;
   trigger: ScheduleRunTrigger;

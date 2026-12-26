@@ -12,10 +12,11 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { Event, Session, SessionOptions } from "@botiverse/oar";
+import type { SessionOptions } from "@botiverse/oar";
 import {
   advanceCronRunPast,
   computeNextCronRunAt,
+  isIsolatedProfileRuntime,
   validateCronExpression,
   validateScheduleTimezone,
   type RemoteScheduleRun,
@@ -28,40 +29,19 @@ import {
   isValidProfileId,
   ProfileRemovedError,
   ProfileStorageError,
+  runScheduledPrompt,
+  type ActiveScheduleSession,
   type AgentProfileStore,
   type Registry,
 } from "@yuki/runtimes";
-import { isIsolatedProfileRuntime } from "@yuki/client-contracts";
 import type { LoginShellCapture } from "../login-env";
 import { ErrorCode } from "../protocol";
 import { badRequest, Refused } from "./errors";
 
 const execFileAsync = promisify(execFile);
 
-const MAX_OUTPUT_CHARS = 64 * 1024;
 const GIT_TIMEOUT_MS = 60_000;
-const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_MAX_CONCURRENT_RUNS = 2;
-
-interface ActiveScheduleSession {
-  readonly cancel: (reason: string) => void;
-  readonly abort: () => Promise<void>;
-  readonly dispose: () => Promise<void>;
-}
-
-/** The model's own name out of an agent's `runtime:modelId`. */
-function modelIdOf(model: string | null): string | null {
-  if (model === null) return null;
-  const cut = model.indexOf(":");
-  const stripped = (cut <= 0 ? model : model.slice(cut + 1)).trim();
-  return stripped === "" ? null : stripped;
-}
-
-function formatTimeout(timeoutMs: number): string {
-  return timeoutMs >= 1_000
-    ? `${String(Math.round(timeoutMs / 1_000))}s`
-    : `${String(timeoutMs)}ms`;
-}
 
 interface PersistedState {
   readonly version: 1;
@@ -162,7 +142,20 @@ function parseSpec(raw: unknown): RemoteScheduleSpec {
     };
   }
 
+  const owner = raw.owner;
   return {
+    ...(isObject(owner) &&
+    typeof owner.projectId === "string" &&
+    typeof owner.directoryId === "string" &&
+    (typeof owner.agentId === "string" || owner.agentId === null)
+      ? {
+          owner: {
+            projectId: owner.projectId,
+            directoryId: owner.directoryId,
+            agentId: owner.agentId,
+          },
+        }
+      : {}),
     id,
     name: typeof raw.name === "string" ? raw.name : "",
     prompt,
@@ -283,7 +276,7 @@ export function createRemoteSchedules(
 
   const schedules = new Map<string, RemoteScheduleSpec>();
   const pendingRuns = new Map<string, RemoteScheduleRun>();
-  const runningIds = new Set<string>();
+  const claims = new Map<string, AbortController>();
   const activeSessions = new Set<ActiveScheduleSession>();
   const inFlightPromises = new Set<Promise<void>>();
   let stopped = false;
@@ -396,243 +389,6 @@ export function createRemoteSchedules(
     if (dirty) await persist();
   };
 
-  const runPrompt = async (
-    spec: RemoteScheduleSpec,
-    effectiveCwd: string,
-  ): Promise<{
-    output: string | null;
-    error: string | null;
-    nativeSessionId: string | null;
-  }> => {
-    if (stopped) {
-      return {
-        output: null,
-        error: "Scheduled session aborted on shutdown",
-        nativeSessionId: null,
-      };
-    }
-    const runtime = options.registry.get(spec.runtimeId);
-    if (!runtime) {
-      return {
-        output: null,
-        error: `Runtime '${spec.runtimeId}' is not available on this machine`,
-        nativeSessionId: null,
-      };
-    }
-
-    let env: SessionOptions["env"] =
-      Object.keys(options.login.overlay).length > 0
-        ? options.login.overlay
-        : undefined;
-    if (spec.profile !== undefined && spec.profile !== null) {
-      if (!options.profiles || !isIsolatedProfileRuntime(spec.runtimeId)) {
-        return {
-          output: null,
-          error: `Runtime '${spec.runtimeId}' does not support isolated account profiles on this machine`,
-          nativeSessionId: null,
-        };
-      }
-      try {
-        const prepared = await options.profiles.prepare(
-          spec.runtimeId,
-          spec.profile.id,
-          {
-            sharedHostAssets: spec.profile.sharedHostAssets === true,
-          },
-        );
-        env = applyProfileEnvOverlay(env, prepared.env);
-      } catch (error) {
-        const message =
-          error instanceof ProfileStorageError ||
-          error instanceof ProfileRemovedError
-            ? error.message
-            : error instanceof Error
-              ? error.message
-              : String(error);
-        return {
-          output: null,
-          error: message,
-          nativeSessionId: null,
-        };
-      }
-    }
-
-    const model = modelIdOf(spec.model);
-    const sessionOptions: SessionOptions = {
-      cwd: effectiveCwd,
-      ...(model !== null ? { model } : {}),
-      ...(spec.thinkingLevel !== null ? { effort: spec.thinkingLevel } : {}),
-      ...(env !== undefined ? { env } : {}),
-      ...(spec.runtimeId === "claude"
-        ? { disallowedTools: ["AskUserQuestion"] }
-        : {}),
-    };
-
-    let session: Session | null = null;
-    let off: (() => void) | null = null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    let activeEntry: ActiveScheduleSession | null = null;
-    let abortPromise: Promise<void> | null = null;
-    const abortSession = (): Promise<void> => {
-      if (abortPromise !== null) return abortPromise;
-      const pending =
-        session === null
-          ? Promise.resolve()
-          : session.abort().then(
-              () => undefined,
-              () => undefined,
-            );
-      abortPromise = pending;
-      return pending;
-    };
-    let disposePromise: Promise<void> | null = null;
-    const disposeSession = (): Promise<void> => {
-      if (disposePromise !== null) return disposePromise;
-      const pending =
-        session === null
-          ? Promise.resolve()
-          : session.dispose().then(
-              () => undefined,
-              () => undefined,
-            );
-      disposePromise = pending;
-      return pending;
-    };
-
-    try {
-      const installation = await runtime.installation?.();
-      if (!installation || installation.kind !== "available") {
-        return {
-          output: null,
-          error: `Runtime '${spec.runtimeId}' is not installed on this machine`,
-          nativeSessionId: null,
-        };
-      }
-      if (stopped) {
-        return {
-          output: null,
-          error: "Scheduled session aborted on shutdown",
-          nativeSessionId: null,
-        };
-      }
-      session = await runtime.session(installation, sessionOptions);
-      const rootId = session.id;
-      if (stopped) {
-        await abortSession();
-        return {
-          output: null,
-          error: "Scheduled session aborted on shutdown",
-          nativeSessionId: rootId,
-        };
-      }
-      let textBuffer = "";
-      let settle: ((result: { error: string | null }) => void) | undefined;
-      const done = new Promise<{ error: string | null }>((resolve) => {
-        settle = resolve;
-      });
-      let settled = false;
-      const finish = (error: string | null): void => {
-        if (settled) return;
-        settled = true;
-        if (timeoutTimer !== undefined) {
-          clearTimeout(timeoutTimer);
-          timeoutTimer = undefined;
-        }
-        settle?.({ error });
-      };
-
-      activeEntry = {
-        cancel: (reason) => finish(reason),
-        abort: abortSession,
-        dispose: disposeSession,
-      };
-      activeSessions.add(activeEntry);
-
-      const timeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
-        timeoutTimer = setTimeout(() => {
-          void abortSession();
-          finish(
-            `Scheduled session timed out after ${formatTimeout(timeoutMs)}`,
-          );
-        }, timeoutMs);
-        timeoutTimer.unref?.();
-      }
-
-      off = session.events((event: Event) => {
-        if (event.sessionId !== rootId || event.agentPath.length > 0) return;
-        if (event.kind === "text_delta") {
-          if (textBuffer.length < MAX_OUTPUT_CHARS) {
-            textBuffer += event.text;
-          }
-          return;
-        }
-        if (event.kind === "app_request") {
-          void abortSession();
-          finish("Scheduled session requested interactive input");
-          return;
-        }
-        if (event.kind === "turn_ended") {
-          if (event.outcome.kind === "completed") finish(null);
-          else if (event.outcome.kind === "aborted")
-            finish("Scheduled session was aborted");
-          else
-            finish(
-              event.outcome.reason ||
-                `Scheduled session failed (${event.outcome.failure})`,
-            );
-          return;
-        }
-        if (event.kind === "exited") {
-          finish(
-            event.reason
-              ? `Session exited: ${event.reason}`
-              : "Session exited unexpectedly",
-          );
-        }
-      });
-
-      const promptPromise = session
-        .prompt(spec.prompt)
-        .then((outcome) => {
-          if (outcome.kind === "rejected") {
-            finish(
-              `Runtime rejected prompt (${outcome.code}): ${outcome.reason}`,
-            );
-          }
-        })
-        .catch((error: unknown) => {
-          finish(error instanceof Error ? error.message : String(error));
-        });
-      const result = await done;
-      void promptPromise;
-      const trimmed = textBuffer.trim();
-      return {
-        output: trimmed === "" ? null : trimmed.slice(0, MAX_OUTPUT_CHARS),
-        error: result.error,
-        nativeSessionId: rootId,
-      };
-    } catch (error) {
-      return {
-        output: null,
-        error: error instanceof Error ? error.message : String(error),
-        nativeSessionId: session?.id ?? null,
-      };
-    } finally {
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-      }
-      off?.();
-      if (activeEntry !== null) {
-        activeSessions.delete(activeEntry);
-      }
-      if (abortPromise !== null) {
-        await abortPromise;
-      }
-      await disposeSession();
-    }
-  };
-
   const executeRun = async (
     scheduleId: string,
     trigger: ScheduleRunTrigger,
@@ -656,7 +412,8 @@ export function createRemoteSchedules(
     const startedAt = now();
     let cleanupPath: string | null = null;
 
-    runningIds.add(scheduleId);
+    const claim = new AbortController();
+    claims.set(scheduleId, claim);
     try {
       // Advance nextRunAt immediately on scheduled claim to prevent overlapping ticks.
       let nextAfterClaim: number | null = spec.nextRunAt;
@@ -677,6 +434,16 @@ export function createRemoteSchedules(
       }
 
       const runningRun: RemoteScheduleRun = {
+        definition: {
+          ...(spec.owner ? { owner: spec.owner } : {}),
+          prompt: spec.prompt,
+          name: spec.name,
+          cwd: spec.cwd,
+          cron: spec.cron,
+          timezone: spec.timezone,
+          maxRuns: spec.maxRuns,
+          archiveOnFinish: spec.archiveOnFinish,
+        },
         id: runId,
         scheduleId,
         trigger,
@@ -775,13 +542,41 @@ export function createRemoteSchedules(
         return finalRun;
       };
 
+      let effectiveCwd = spec.cwd;
+      const canStart = (): boolean => {
+        const latest = schedules.get(scheduleId);
+        return (
+          latest !== undefined &&
+          latest.cwd === spec.cwd &&
+          (manual || (!claim.signal.aborted && latest.status === "active"))
+        );
+      };
+      const discardClaim = async (): Promise<RemoteScheduleRun> => {
+        const latest = schedules.get(scheduleId);
+        pendingRuns.delete(runId);
+        await persist();
+        return {
+          ...runningRun,
+          finishedAt: now(),
+          status: "failed",
+          cwd: effectiveCwd,
+          error: !latest
+            ? "Schedule was deleted before run started"
+            : "Schedule was revoked before run started",
+          nextRunAt: latest?.nextRunAt ?? null,
+          scheduleStatus: latest?.status ?? "paused",
+          runCount: latest?.runCount ?? spec.runCount,
+        };
+      };
       let targetGoneReason: string | null = null;
       try {
         const entry = await statCwd(spec.cwd);
+        if (!canStart()) return await discardClaim();
         if (!entry.isDirectory()) {
           targetGoneReason = `Working directory is not a directory: ${spec.cwd}`;
         }
       } catch (error) {
+        if (!canStart()) return await discardClaim();
         if (isPermanentMissingDirectoryError(error)) {
           targetGoneReason = `Working directory no longer exists: ${spec.cwd}`;
         } else {
@@ -828,7 +623,6 @@ export function createRemoteSchedules(
         return failedRun;
       }
 
-      let effectiveCwd = spec.cwd;
       if (spec.isolation === "worktree") {
         try {
           const prepared = await createScheduleWorktree(
@@ -840,6 +634,7 @@ export function createRemoteSchedules(
           effectiveCwd = prepared.cwd;
           cleanupPath = prepared.cleanupPath;
         } catch (error) {
+          if (!canStart()) return await discardClaim();
           // Never fall back to modifying the user's main checkout when worktree isolation was requested.
           return await finalizeOutcome({
             effectiveCwd: spec.cwd,
@@ -850,30 +645,59 @@ export function createRemoteSchedules(
         }
       }
 
-      // Pre-spawn revocation fence: re-read authoritative schedule state after async
-      // stat/worktree setup so a schedule deleted or paused mid-setup never spawns a session.
-      const latestBeforeSpawn = schedules.get(scheduleId);
-      if (
-        !latestBeforeSpawn ||
-        (!manual && latestBeforeSpawn.status !== "active")
-      ) {
-        pendingRuns.delete(runId);
-        await persist();
-        return {
-          ...runningRun,
-          finishedAt: now(),
-          status: "failed",
-          cwd: effectiveCwd,
-          error: !latestBeforeSpawn
-            ? "Schedule was deleted before run started"
-            : "Schedule was paused before run started",
-          nextRunAt: latestBeforeSpawn?.nextRunAt ?? null,
-          scheduleStatus: latestBeforeSpawn?.status ?? "paused",
-          runCount: latestBeforeSpawn?.runCount ?? spec.runCount,
-        };
+      let env: SessionOptions["env"] =
+        Object.keys(options.login.overlay).length > 0
+          ? options.login.overlay
+          : undefined;
+      if (spec.profile !== undefined && spec.profile !== null) {
+        if (!options.profiles || !isIsolatedProfileRuntime(spec.runtimeId)) {
+          return await finalizeOutcome({
+            effectiveCwd,
+            output: null,
+            error: `Runtime '${spec.runtimeId}' does not support isolated account profiles on this machine`,
+            nativeSessionId: null,
+          });
+        }
+        try {
+          const prepared = await options.profiles.prepare(
+            spec.runtimeId,
+            spec.profile.id,
+            {
+              sharedHostAssets: spec.profile.sharedHostAssets === true,
+            },
+          );
+          if (!canStart()) return await discardClaim();
+          env = applyProfileEnvOverlay(env, prepared.env);
+        } catch (error) {
+          if (!canStart()) return await discardClaim();
+          const message =
+            error instanceof ProfileStorageError ||
+            error instanceof ProfileRemovedError
+              ? error.message
+              : error instanceof Error
+                ? error.message
+                : String(error);
+          return await finalizeOutcome({
+            effectiveCwd,
+            output: null,
+            error: message,
+            nativeSessionId: null,
+          });
+        }
       }
 
-      const result = await runPrompt(spec, effectiveCwd);
+      const result = await runScheduledPrompt({
+        ...spec,
+        cwd: effectiveCwd,
+        ...(env !== undefined ? { env } : {}),
+        runtime: options.registry.get(spec.runtimeId),
+        activeSessions,
+        runTimeoutMs: options.runTimeoutMs,
+        stopped: () => stopped,
+        canStart,
+      });
+      if (!result) return await discardClaim();
+
       return await finalizeOutcome({
         effectiveCwd,
         output: result.output,
@@ -881,7 +705,7 @@ export function createRemoteSchedules(
         nativeSessionId: result.nativeSessionId,
       });
     } finally {
-      runningIds.delete(scheduleId);
+      claims.delete(scheduleId);
       if (cleanupPath !== null) {
         await cleanupWorktree(spec.cwd, cleanupPath, {
           ...process.env,
@@ -897,7 +721,9 @@ export function createRemoteSchedules(
   ): RemoteScheduleSpec => {
     if (!existing) return spec;
     const runCount = Math.max(existing.runCount, spec.runCount);
+    const claim = claims.get(spec.id);
     if (spec.status !== "active") {
+      claim?.abort();
       return { ...spec, runCount };
     }
     const sameCadence =
@@ -914,7 +740,8 @@ export function createRemoteSchedules(
     }
     const reopened =
       existing.status === "completed" &&
-      (!sameCadence ||
+      (existing.cwd !== spec.cwd ||
+        !sameCadence ||
         (existing.maxRuns !== null &&
           (spec.maxRuns === null || spec.maxRuns > existing.maxRuns)));
     // Preserve remote progress if the remote already ran ahead while the host was offline/stale.
@@ -937,7 +764,7 @@ export function createRemoteSchedules(
     return {
       ...spec,
       runCount,
-      ...(runningIds.has(spec.id) && sameCadence
+      ...(claim && !claim.signal.aborted && sameCadence
         ? { nextRunAt: existing.nextRunAt }
         : {}),
     };
@@ -956,7 +783,10 @@ export function createRemoteSchedules(
         schedules.set(spec.id, mergeIncomingSpec(schedules.get(spec.id), spec));
       }
       for (const id of [...schedules.keys()]) {
-        if (!seen.has(id)) schedules.delete(id);
+        if (!seen.has(id)) {
+          claims.get(id)?.abort();
+          schedules.delete(id);
+        }
       }
       await persist();
       return { synced: schedules.size };
@@ -972,6 +802,7 @@ export function createRemoteSchedules(
     async remove(id) {
       const trimmed = id.trim();
       if (trimmed === "") throw badRequest("schedule id is required");
+      claims.get(trimmed)?.abort();
       const deleted = schedules.delete(trimmed);
       if (deleted) await persist();
       return { deleted };
@@ -990,7 +821,7 @@ export function createRemoteSchedules(
           ErrorCode.bad_request,
           `Schedule '${trimmed}' is already completed`,
         );
-      if (runningIds.has(trimmed))
+      if (claims.has(trimmed))
         throw new Refused(
           ErrorCode.busy,
           `Schedule '${trimmed}' is already running`,
@@ -1039,7 +870,7 @@ export function createRemoteSchedules(
         const spec = schedules.get(candidate.id);
         if (!spec || spec.status !== "active" || spec.nextRunAt === null)
           continue;
-        if (runningIds.has(spec.id)) continue;
+        if (claims.has(spec.id)) continue;
         if (spec.maxRuns !== null && spec.runCount >= spec.maxRuns) {
           schedules.set(spec.id, {
             ...spec,
@@ -1052,7 +883,7 @@ export function createRemoteSchedules(
         }
         if (spec.nextRunAt > nowMs) continue;
         // Enforce bounded concurrency so simultaneous due schedules do not stampede the remote host.
-        if (runningIds.size >= maxConcurrent) break;
+        if (claims.size >= maxConcurrent) break;
         const scheduledFor = spec.nextRunAt;
         const promise = executeRun(spec.id, "schedule", scheduledFor)
           .then(() => undefined)
@@ -1070,7 +901,7 @@ export function createRemoteSchedules(
     },
 
     hasActiveWork() {
-      if (runningIds.size > 0 || pendingRuns.size > 0) return true;
+      if (claims.size > 0 || pendingRuns.size > 0) return true;
       for (const spec of schedules.values()) {
         if (spec.status === "active") return true;
       }
@@ -1078,7 +909,7 @@ export function createRemoteSchedules(
     },
 
     hasInFlightRuns() {
-      return runningIds.size > 0;
+      return claims.size > 0;
     },
 
     async stop() {

@@ -34,7 +34,8 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { addressedIn, type Addressing } from "./addressing";
 import { ComposerActionBar } from "./composer-action-bar";
-import { openComposerDraft } from "./composer-draft";
+import { drainOutbox, openComposerDraft } from "./composer-draft";
+import { RewindComposer } from "./composer-rewind";
 import {
   ComposerEditorCard,
   editorPad,
@@ -114,7 +115,9 @@ interface ComposerProps {
    * When the composer is editing a prior user message to rewind from: send calls this with the
    * message id and the new wording instead of appending a row.
    */
-  onRewind?: ((messageId: string, text: string) => void) | undefined;
+  onRewind?:
+    | ((message: MessageView, text: string) => Promise<boolean>)
+    | undefined;
   /** Clears the conversation's session context (used by `/clear` and `/new`). */
   onResetContext?: () => Promise<boolean>;
   /**
@@ -141,6 +144,7 @@ export interface AddressableAgent {
 
 /** Quotes already put in a draft: a composer made again (the chat opened again) skips them. */
 const quoted = new WeakSet<object>();
+const appliedWidgets = new WeakSet<object>();
 
 const footHeight = space[40];
 /** Width below which the secondary status row folds cost & cache details into the usage tray. */
@@ -171,11 +175,55 @@ function sameAddressing(
 export function Composer(props: ComposerProps) {
   const host = useHost();
   const origin = hostIdentity(host.address()) ?? host.address()!.origin;
-  const store = props.draft ?? openComposerDraft(origin, props.id);
+  const conversationId = props.id;
+  const store = props.draft ?? openComposerDraft(origin, conversationId);
+  async function retryRead() {
+    await store.retryLoad();
+    await drainOutbox(store, host, origin, conversationId, (answer) =>
+      props.onSent?.(answer.message.conversationId),
+    );
+  }
   return (
-    <If when={store.ready()} else={<ComposerShell phone={props.phone} />}>
-      {() => <ComposerBody {...props} store={store} origin={origin} />}
-    </If>
+    <>
+      <If when={store.readFailed() || store.failedWrite()}>
+        <View style={{ ...row, gap: space[8], padding: space[8] }}>
+          <Label variant="small" tone="red" style={{ flex: 1 }}>
+            {uiText(
+              store.readFailed() ? "composerReadFailed" : "composerSaveFailed",
+            )}
+          </Label>
+          <Button
+            label={uiText("retry")}
+            size={control.sm}
+            onPress={() =>
+              store.readFailed() ? void retryRead() : void store.retrySave()
+            }
+          />
+        </View>
+      </If>
+      <If when={!store.readFailed()}>
+        <If when={store.ready()} else={<ComposerShell phone={props.phone} />}>
+          <If
+            when={store.rewinding()}
+            else={<ComposerBody {...props} store={store} origin={origin} />}
+          >
+            {(entry) => (
+              <RewindComposer
+                entry={entry()}
+                name={props.name}
+                active={props.active !== false && !props.deferFocus}
+                blocked={Boolean(props.blocked || props.missingDirectory)}
+                onRewind={props.onRewind}
+                onClose={() => {
+                  store.rewinding.set(undefined);
+                  store.release();
+                }}
+              />
+            )}
+          </If>
+        </If>
+      </If>
+    </>
   );
 }
 
@@ -363,14 +411,13 @@ function ComposerBody(
     describe,
     onSubmit: () => outboxSignal()?.send(),
     escape: ({ isBlank }) => {
-      // Unified Escape stack: overlays -> open tray/panel -> cancel queued edit -> cancel rewind -> pull latest held -> stop reply.
+      // Overlays and open trays take Escape before a queued edit, recall or stop.
       if (overlayShowing()) return undefined;
       if (expandedDetail()) return () => expandedDetail.set(null);
       if (dictationOpen()) return () => dictationOpen.set(false);
       const currentOutbox = outboxSignal();
       if (currentOutbox?.editingQueued())
         return () => currentOutbox.cancelQueuedEdit();
-      if (store.rewinding()) return () => currentOutbox?.cancelRewind();
       const boxEmpty = isBlank();
       if (boxEmpty && currentOutbox?.heldQueue.isBusy()) {
         // Consume repeat Escape presses while a recall RPC is in flight so they never fall through to Stop.
@@ -621,22 +668,20 @@ function ComposerBody(
     artifactsList,
     controlGoal: slash.controlGoal,
     onResetContext: () => props.onResetContext,
-    onRewind: () => props.onRewind,
     onSent: () => props.onSent,
   });
   outboxSignal.set(outbox);
 
   // External drafts (widget suggestions, quotes, edit/retract triggers).
-  let appliedWidgetDraft: typeof props.widgetDraft;
   effect(() => {
     const suggestion = props.widgetDraft;
     if (
       !suggestion ||
-      suggestion === appliedWidgetDraft ||
+      appliedWidgets.has(suggestion) ||
       suggestion.conversationId !== conversationId
     )
       return;
-    appliedWidgetDraft = suggestion;
+    appliedWidgets.add(suggestion);
     untracked(() => outbox.prepend(suggestion.text));
   });
   effect(() => {
@@ -816,24 +861,6 @@ function ComposerBody(
             size={control.sm}
             labelVariant="caption"
             onPress={() => outbox.cancelQueuedEdit()}
-          />
-        </View>
-      </If>
-      <If when={store.rewinding()}>
-        <View
-          testID="rewind-banner"
-          style={{ ...row, gap: space[8], justifyContent: "space-between" }}
-        >
-          <Label variant="small" tone="muted" style={{ flex: 1, minWidth: 0 }}>
-            {uiText("rewindEditing")}
-          </Label>
-          <Button
-            label={uiText("cancel")}
-            exit
-            tone="ghost"
-            size={control.sm}
-            labelVariant="caption"
-            onPress={outbox.cancelRewind}
           />
         </View>
       </If>

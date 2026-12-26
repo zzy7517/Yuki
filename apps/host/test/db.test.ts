@@ -41,6 +41,86 @@ function at(id: string): number {
 }
 
 describe("migrations", () => {
+  it.each(["main", "preview"])(
+    "applies message history and interactive artifacts once when upgrading the %s database",
+    (build) => {
+      const db = openDatabase(":memory:");
+      try {
+        const artifacts = shipped[at("0074-interactive-artifacts")]!;
+        const history = shipped[at("0075-message-history-revisions")]!;
+        applyMigrations(db, shipped.slice(0, at(artifacts.id)));
+        if (build === "preview") {
+          applyMigrations(db, [
+            { ...history, id: "0074-message-history-revisions" },
+          ]);
+          db.exec("UPDATE message_history_watermark SET revision = 42");
+        } else {
+          applyMigrations(db, [artifacts]);
+        }
+        const target = shipped.slice(0, at(history.id) + 1);
+        expect(applyMigrations(db, target)).toEqual([
+          build === "preview" ? artifacts.id : history.id,
+        ]);
+        expect(applyMigrations(db, target)).toEqual([]);
+        expect(
+          db.prepare("SELECT revision FROM message_history_watermark").get(),
+        ).toEqual({ revision: build === "preview" ? 42 : 0 });
+        expect(() =>
+          applyMigrations(db, [{ ...history, sql: history.sql + " " }]),
+        ).toThrow(/changed after it was applied/);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each(["main", "preview"])(
+    "preserves single-file artifacts when upgrading the %s database",
+    (build) => {
+      const db = openDatabase(":memory:");
+      try {
+        const leader = at("0073-leader-facts-cursor");
+        const interactive = shipped[at("0074-interactive-artifacts")]!;
+        applyMigrations(db, shipped.slice(0, leader));
+        db.exec(`
+          INSERT INTO artifact (id,title,kind,created_by_kind,created_at,updated_at)
+            VALUES ('old','Notes','html','user',1,1);
+          INSERT INTO artifact_version (artifact_id,version,filename,content_type,size,sha256,created_by_kind,created_at)
+            VALUES ('old',1,'notes.html','text/html',7,'original','user',1);
+        `);
+        if (build === "preview") {
+          applyMigrations(db, [
+            { ...interactive, id: "0073-interactive-artifacts" },
+          ]);
+        } else {
+          applyMigrations(db, [shipped[leader]!]);
+        }
+        const target = shipped.slice(0, at(interactive.id) + 1);
+        expect(applyMigrations(db, target)).toEqual([
+          build === "preview" ? "0073-leader-facts-cursor" : interactive.id,
+        ]);
+        expect(applyMigrations(db, target)).toEqual([]);
+        expect(
+          db
+            .prepare(
+              "SELECT filename,sha256,files,capabilities FROM artifact_version WHERE artifact_id='old'",
+            )
+            .get(),
+        ).toEqual({
+          filename: "notes.html",
+          sha256: "original",
+          files: "[]",
+          capabilities: "[]",
+        });
+        expect(() =>
+          applyMigrations(db, [{ ...interactive, sql: interactive.sql + " " }]),
+        ).toThrow(/changed after it was applied/);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   it("are read in numeric order, and a file that is not one is an error", () => {
     const dir = migrations({
       "0002-two.sql": "SELECT 2;",

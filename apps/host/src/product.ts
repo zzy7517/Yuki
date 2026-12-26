@@ -20,8 +20,6 @@ import type {
   AgentFields,
   ConversationArgs,
   GlobalLeaderView,
-  LayerGuide,
-  LayerAction,
   MachineView,
   MemberView,
   MessageArtifactCitation,
@@ -38,24 +36,11 @@ import {
   parseChatAnswer,
 } from "@yuki/client-contracts";
 import { open as openFile } from "node:fs/promises";
-import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { addGitProject, registerProjectGitOps } from "./project-git-ops";
 import { PromptShortcuts } from "./prompts";
-import { createLayerInstallChat } from "./layerfs-chat";
 import { HostSchedules } from "./schedules";
-import { installTask, setLayerLimit } from "./tasks/layerfs";
-import { sendLayerPackage } from "./ssh/deploy";
-import {
-  createLayerGuard,
-  prepareProjectWorkspace,
-  layerGuide,
-  layerPackageDir,
-  layerPackages,
-  manageLayer,
-  manageLayerDetailed,
-  managedLayerBuildDir,
-  managedLayerDir,
-} from "@yuki/reposcan";
+import { registerLayerOps } from "./layerfs-ops";
+import { prepareProjectWorkspace } from "@yuki/reposcan";
 import { PlaceError } from "@yuki/places";
 import { basename, dirname, join } from "node:path";
 import { Agents, scopedModel, type AgentSnapshot } from "./agents";
@@ -68,8 +53,8 @@ import {
   registerChatArchive,
 } from "./conversations/archive";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
-import type { AgentRequestEnd, AgentRequestView } from "@yuki/client-contracts";
-import { AgentCollaboration, type AgentRequest } from "./collab";
+import { AgentCollaboration } from "./collab";
+import { registerCollaborationWire } from "./collab/wire";
 import type { ConversationRecord } from "./conversations/store";
 import { dictate, validRecording } from "@yuki/runtimes";
 import { ThinRuntime } from "./ssh/runtimes";
@@ -1155,35 +1140,6 @@ export function registerProduct(deps: ProductDeps): Product {
     warn: deps.warn,
     changed: () => wire.push("collaboration"),
   });
-  /** A request as the person reads it (`collaboration` target). */
-  const requestView = (one: AgentRequest): AgentRequestView => {
-    const end = (
-      agentId: string,
-      projectId: string | null,
-      conversationId: string | null,
-    ): AgentRequestEnd => ({ agentId, projectId, conversationId });
-    const task =
-      one.taskId === null || one.taskNumber === null
-        ? null
-        : {
-            id: one.taskId,
-            number: one.taskNumber,
-            title: tasks.board.find(one.taskId)?.title ?? "",
-          };
-    return {
-      id: one.id,
-      kind: one.kind,
-      status: one.status,
-      text: one.text,
-      result: one.result,
-      detail: one.detail,
-      from: end(one.fromAgentId, one.fromProjectId, one.fromConversationId),
-      to: end(one.toAgentId, one.toProjectId, one.toConversationId),
-      task,
-      createdAt: one.createdAt,
-      updatedAt: one.updatedAt,
-    };
-  };
   deps.conversationTools.serve = (agentId, conversationId, scope) =>
     tasks.serveConversationTools(agentId, conversationId, scope);
   if (deps.browserTools !== undefined) {
@@ -1625,49 +1581,20 @@ export function registerProduct(deps: ProductDeps): Product {
     publish(wire, "archivedConversations", {
       list: () => views.summaries(true),
     }),
-    // The requests between agents, for a project's page and a chat's information: the host's
-    // record, read-only here. Eager, so a page has it from hello.
-    publish(
+    ...registerCollaborationWire(
       wire,
-      "collaboration",
-      {
-        list: () => collaboration.requests.list().map(requestView),
-      },
-      { eager: true },
+      collaboration,
+      (id) => tasks.board.find(id)?.title,
+    ),
+    op(
+      wire,
+      "machines",
+      "resources",
+      async (args) =>
+        await machineResources.sampleMachine(args.string("machineId")),
+      { unordered: true },
     ),
   );
-  op(
-    wire,
-    "machines",
-    "resources",
-    async (args) =>
-      await machineResources.sampleMachine(args.string("machineId")),
-    { unordered: true },
-  );
-  op(wire, "collaboration", "list", (args) => ({
-    requests: collaboration.requests
-      .list({
-        projectId: args.optionalString("projectId"),
-        conversationId: args.optionalString("conversationId"),
-        taskId: args.optionalString("taskId"),
-      })
-      .map(requestView),
-  }));
-  op(wire, "collaboration", "cancel", (args) => {
-    const asked = collaboration.requests.require(args.string("requestId"));
-    const open = collaboration.requests.open(asked.id);
-    if (open === undefined)
-      throw new Refusal(
-        "request_finished",
-        "That request is finished already: there is nothing to take back.",
-        { requestId: asked.id },
-      );
-    return {
-      request: requestView(
-        collaboration.cancel(open, "cancelled from the project's page", true),
-      ),
-    };
-  });
 
   /** A conversation is a target of its own, from startup or from its creation. */
   const shown = new Map<string, () => void>();
@@ -3998,274 +3925,31 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
   );
 
-  // The client selects a machine, never a binary, a download origin or a path.
-  const installing = new Set<string>();
-  const localLayerGuard = createLayerGuard();
-  const layerDetailed = async (
-    machineId: string,
-    action: LayerAction | "guide",
-  ): Promise<LayerGuide & { detail?: string }> => {
-    if (installing.has(machineId)) return { status: "installing" };
-    if (action === "install") installing.add(machineId);
-    try {
-      const local = machineId === primary.id;
-      if (!local && !ssh.byMachine(machineId))
-        throw new Refusal("unknown_machine", "Unknown machine");
-      if (!local && !ssh.online(machineId)) return { status: "offline" };
-      const program = local ? undefined : ssh.requireProgram(machineId);
-      if (program && !program.hello.capabilities.includes("worktree.layerfs"))
-        return { status: "upgrade" };
-
-      // Check the execution machine before consulting any distribution source.
-      // An installed program (or admin policy) also works with a broken catalog.
-      const inspect = async (): Promise<LayerGuide> => {
-        if (!program)
-          return action === "guide"
-            ? layerGuide(deps.worktreesDir, {}, localLayerGuard)
-            : {
-                status: await manageLayer(
-                  deps.worktreesDir,
-                  "status",
-                  {},
-                  undefined,
-                  undefined,
-                  localLayerGuard,
-                ),
-              };
-        if (
-          action === "guide" &&
-          program.hello.capabilities.includes("worktree.layerGuide")
-        )
-          return program.request(
-            "worktree.layerGuide",
-            { packages: {} },
-            15_000,
-          );
-        return {
-          status: await program.request(
-            "worktree.layerfs",
-            { action: "status", packages: {} },
-            15_000,
-          ),
-        };
-      };
-      const state = action === "disable" ? undefined : await inspect();
-      const target = program
-        ? program.hello.platform + "-" + program.hello.arch
-        : process.platform + "-" + process.arch;
-      const pin =
-        state?.status === "noPackage"
-          ? (await layerPackages(deps.dataDir, releasePackages))[target]
-          : undefined;
-      if (state && pin) state.status = "installable";
-      if (action === "status" || action === "guide")
-        return state ?? { status: "failed" };
-      if (
-        state &&
-        !["automatic", "available", "disabled", "installable"].includes(
-          state.status,
-        )
-      )
-        return state;
-      const packages = pin ? { [target]: pin } : {};
-      if (!program)
-        return manageLayerDetailed(
-          deps.worktreesDir,
-          action,
-          packages,
-          undefined,
-          layerPackageDir(deps.dataDir),
-          localLayerGuard,
-        );
-      const connected = () => ssh.program(machineId) === program;
-      if (!connected()) return { status: "offline" };
-      if (pin?.url === "") {
-        const link = ssh.linkOf(machineId);
-        if (!link) return { status: "offline" };
-        try {
-          await sendLayerPackage(
-            link,
-            layerPackageDir(deps.dataDir),
-            pin.sha256,
-          );
-        } catch {
-          return { status: connected() ? "downloadFailed" : "offline" };
-        }
-        if (!connected()) return { status: "offline" };
-      }
-      return {
-        status: await program.request(
-          "worktree.layerfs",
-          { action, packages },
-          action === "install" ? 30 * 60_000 : 15_000,
-        ),
-      };
-    } catch (error) {
-      if (
-        machineId !== primary.id &&
-        ssh.byMachine(machineId) &&
-        !ssh.online(machineId)
-      )
-        return { status: "offline" };
-      throw error;
-    } finally {
-      if (action === "install") installing.delete(machineId);
-    }
-  };
-  const layer = async (
-    machineId: string,
-    action: LayerAction | "guide",
-  ): Promise<LayerGuide> => {
-    const { detail: _detail, ...guide } = await layerDetailed(
-      machineId,
-      action,
-    );
-    return guide;
-  };
-  const layerMachineLabel = (machineId: string): string =>
-    machineId === primary.id
-      ? primary.name
-      : (ssh.byMachine(machineId)?.label ?? machineId);
-  const layerChat = createLayerInstallChat({
-    primaryId: primary.id,
+  const layer = registerLayerOps({
+    wire,
+    primary,
+    ssh,
     agents,
     projects,
+    sessions,
     settings,
+    store,
     engine,
+    board: tasks.board,
+    worktreesDir: deps.worktreesDir,
+    dataDir: deps.dataDir,
     defaultAgent,
-    globalLeaderAgent: () => globalLeader()?.agentId ?? null,
-    machineLabel: layerMachineLabel,
-    inspectTarget: async (machineId) => {
-      const local = machineId === primary.id;
-      if (!local && !ssh.byMachine(machineId))
-        throw new Refusal("unknown_machine", "Unknown machine");
-      if (local) {
-        if (
-          store.value(
-            "SELECT status FROM machine WHERE id=? AND kind='primary'",
-            machineId,
-          ) !== "online"
-        )
-          throw new Refusal("machine_offline", "The primary is offline.", {
-            machineId,
-          });
-      } else if (!ssh.online(machineId)) {
-        throw new Refusal("machine_offline", "The machine is offline.", {
-          machineId,
-        });
-      }
-      const guide = await layer(machineId, "guide");
-      const program = local ? undefined : ssh.program(machineId);
-      const remoteHome = local
-        ? undefined
-        : store.value<string | null>(
-            "SELECT home FROM machine WHERE id = ?",
-            machineId,
-          );
-      const remoteBase = remoteHome
-        ? `${remoteHome.replace(/\/+$/, "")}/.yuki-remote/worktrees/.layerfs`
-        : "~/.yuki-remote/worktrees/.layerfs";
-      return {
-        machineId,
-        machineName: layerMachineLabel(machineId),
-        platform: program ? program.hello.platform : process.platform,
-        arch: program ? program.hello.arch : process.arch,
-        installDir:
-          guide.installDir ??
-          (local
-            ? managedLayerDir(deps.worktreesDir)
-            : `${remoteBase}/tools/local`),
-        buildDir:
-          guide.buildDir ??
-          (local
-            ? managedLayerBuildDir(deps.worktreesDir)
-            : `${remoteBase}/build`),
-        guide,
-      };
-    },
     createFreeChat,
-    publishConversation: (conversationId) => {
-      engine.publishConversation(conversationId);
-      wire.pushNow(`conversations.${conversationId}`);
-    },
-    checkStatus: async (machineId) => (await layer(machineId, "status")).status,
-    verifyAndEnable: (machineId) => layerDetailed(machineId, "install"),
+    globalLeaderAgent: () => globalLeader()?.agentId ?? null,
     notifyChanged: (conversationId) => moved([conversationId]),
+    updateSlots: (machineId, slots) => tasks.updateLayerSlots(machineId, slots),
     warn: deps.warn,
   });
   onLayerReply = (conversationId) => {
-    void layerChat.onReply(conversationId);
+    void layer.onReply(conversationId);
   };
-  offs.push(
-    op(wire, "layerfs", "installChat", (args) => layerChat.open(args), {
-      unordered: true,
-    }),
-    op(
-      wire,
-      "layerfs",
-      "installTask",
-      (args) =>
-        installTask(
-          {
-            primary,
-            store,
-            agents,
-            projects,
-            sessions,
-            board: tasks.board,
-            defaultAgent,
-            missing: async () =>
-              (await layer(primary.id, "status")).status === "noPackage",
-          },
-          args,
-        ),
-      { unordered: true },
-    ),
-    op(
-      wire,
-      "layerfs",
-      "guide",
-      (args) => layer(args.string("machineId"), "guide"),
-      { unordered: true },
-    ),
-    op(
-      wire,
-      "layerfs",
-      "status",
-      async (args) => (await layer(args.string("machineId"), "status")).status,
-      { unordered: true },
-    ),
-    op(
-      wire,
-      "layerfs",
-      "install",
-      async (args) => (await layer(args.string("machineId"), "install")).status,
-      { unordered: true },
-    ),
-    op(
-      wire,
-      "layerfs",
-      "disable",
-      async (args) => (await layer(args.string("machineId"), "disable")).status,
-      { unordered: true },
-    ),
-    op(
-      wire,
-      "layerfs",
-      "setLimit",
-      async (args) => {
-        const { machineId, result } = await setLayerLimit(
-          { primary, worktreesDir: deps.worktreesDir, ssh },
-          args,
-        );
-        if (result.slots !== undefined) {
-          tasks.updateLayerSlots(machineId, result.slots);
-        }
-        return result;
-      },
-      { unordered: true },
-    ),
-  );
+  offs.push(...layer.offs);
+
   offs.push(
     deps.rustAcceleration.register(),
     op(

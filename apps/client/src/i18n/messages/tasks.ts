@@ -255,12 +255,12 @@ export const tasksMessages = {
     "已放入积压 #{{number}}",
   ],
   taskPictureNotSent: [
-    "1 picture didn't upload. Add it again from the task",
-    "1 张图片没传上，可以打开任务重新添加",
+    "1 picture is missing. Check the task and add it again before starting.",
+    "1 张图片未添加，请在任务中补齐后再开工",
   ],
   taskPicturesNotSent: [
-    "{{count}} pictures didn't upload. Add them again from the task",
-    "{{count}} 张图片没传上，可以打开任务重新添加",
+    "{{count}} pictures are missing. Check the task and add them again before starting.",
+    "{{count}} 张图片未添加，请在任务中补齐后再开工",
   ],
   draftConfirmFailed: [
     "Could not create the task: {{reason}}",

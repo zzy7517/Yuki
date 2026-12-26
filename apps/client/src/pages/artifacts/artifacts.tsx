@@ -3,7 +3,12 @@
  * Search, filter by kind / pinned / project, inspect in-place with `ArtifactViewer`,
  * pin/unpin, and delete with 5s undo toast across desktop, tablet, and phone layouts.
  */
-import type { ArtifactKind, ArtifactSummary } from "@yuki/client-contracts";
+import {
+  ARTIFACT_TEMPLATES,
+  type ArtifactKind,
+  type ArtifactTemplate,
+  type ArtifactSummary,
+} from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { computed, signal, View } from "nsh";
 import {
@@ -26,7 +31,22 @@ import { fileSize } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
 import { LayoutSelect, SearchField } from "../../ui";
 import { ArtifactViewer } from "../chat/center-artifact-tab";
+import {
+  ArtifactSharingActions,
+  ArtifactShareDialog,
+} from "./artifact-sharing";
 import { ArtifactRow } from "./artifact-row";
+
+const starterLabels = {
+  docs: "artifactStarterDocs",
+  slides: "artifactStarterSlides",
+  motion: "artifactStarterMotion",
+  design: "artifactStarterDesign",
+  sheets: "artifactStarterSheets",
+  data: "artifactStarterData",
+  whiteboard: "artifactStarterBoard",
+  "3d": "artifactStarter3d",
+} as const;
 
 type KindFilter = "all" | ArtifactKind;
 
@@ -45,6 +65,31 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
   const projectFilter = signal("");
   const selectedId = signal<string | undefined>(undefined);
 
+  const sharing = signal<string | undefined>(undefined);
+  const creating = signal(false);
+  async function createStarter(type: ArtifactTemplate) {
+    if (creating() || !host.can("artifacts.createFromTemplate")) return;
+    creating.set(true);
+    try {
+      const projectId = projectFilter();
+      const { artifact } = await host.call("artifacts", "createFromTemplate", {
+        type,
+        title: uiText(starterLabels[type]),
+        ...(projectId ? { projectId } : {}),
+      });
+      clearFilters();
+      selectedId.set(artifact.id);
+      if (list.liveList() === undefined) await list.refresh();
+    } catch (error) {
+      showToast({
+        title: uiText("artifactSaveFailed"),
+        body: problemText(error),
+        tone: "red",
+      });
+    } finally {
+      creating.set(false);
+    }
+  }
   const allArtifacts = list.items;
 
   const filtered = computed((): ArtifactSummary[] => {
@@ -169,12 +214,35 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
       testID="artifacts-page"
       style={{ ...grow, minHeight: 0, backgroundColor: c().canvas }}
     >
+      <If when={sharing() !== undefined && host.can("artifacts.lan")}>
+        <ArtifactShareDialog
+          artifactId={sharing()!}
+          onClose={() => sharing.set(undefined)}
+        />
+      </If>
       <If when={!showingPhoneDetail()}>
         <Header
           title={uiText("artifactLibraryTitle")}
           layout={props.layout}
           onBack={props.onBack}
         >
+          <If when={host.can("artifacts.createFromTemplate")}>
+            <ActionMenu
+              label={uiText("artifactFromTemplate")}
+              value={phone() ? undefined : uiText("artifactFromTemplate")}
+              icon="plus"
+              disabled={creating()}
+            >
+              <Each of={[...ARTIFACT_TEMPLATES]} key={(type) => type}>
+                {(type) => (
+                  <ActionItem
+                    label={uiText(starterLabels[type()])}
+                    onSelect={() => void createStarter(type())}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </If>
           <Button
             label={uiText("artifactRefresh")}
             tooltip={uiText("artifactRefresh")}
@@ -322,6 +390,13 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                           onPress={() => selectedId.set(item().id)}
                           trailing={
                             <ActionMenu label={uiText("artifactMoreActions")}>
+                              <If when={item().kind === "html"}>
+                                <ArtifactSharingActions
+                                  artifactId={item().id}
+                                  version={item().currentVersion}
+                                  onShare={sharing.set}
+                                />
+                              </If>
                               <If when={host.can("artifacts.updateMeta")}>
                                 <ActionItem
                                   label={uiText(
