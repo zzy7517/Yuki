@@ -483,6 +483,41 @@ describe("a direct chat", () => {
     }
   });
 
+  it("delivers literal question IDs to the runtime and drops only unasked answers", async () => {
+    let heard: UserQuestionAnswer | undefined;
+    const { runtime } = questioning({
+      questions: ["constructor", "__proto__"],
+      ask: (answer) => {
+        heard = answer;
+      },
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const { conversation } = await world.chat();
+      const conversationId = conversation.id;
+      const sent = await world.send({ conversationId, text: "look at this" });
+      const messageId = sent.replies[0]!.id;
+      await world.settled(conversationId, messageId, "waiting_for_input");
+      const answers = {
+        constructor: { selected: ["Yes"] },
+        ["__proto__"]: { selected: ["No"] },
+      };
+      await world.call("conversations", "answerAsk", {
+        conversationId,
+        messageId,
+        requestId: "q-1",
+        answer: {
+          kind: "answered",
+          answers: { ...answers, extra: { text: "unasked" } },
+        },
+      });
+      await world.settled(conversationId, messageId, "done");
+      expect(heard).toEqual({ kind: "answered", answers });
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("asks a person through the host in a project chat whoever else took part in it", async () => {
     // There is no chat of several any more: whoever is named answers, one turn at a time, and
     // the turn is that agent's own. So it is asked through the host as a chat of one was.
@@ -893,7 +928,10 @@ describe("a direct chat", () => {
  * A Claude that accepts `userQuestions: "host"` and, on its first turn, asks one question
  * through the same event OAR would record. Later turns just answer.
  */
-function questioning(hooks: { ask: (answer: UserQuestionAnswer) => void }): {
+function questioning(hooks: {
+  ask: (answer: UserQuestionAnswer) => void;
+  questions?: string[];
+}): {
   runtime: Runtime;
   opened: SessionOptions[];
 } {
@@ -909,7 +947,13 @@ function questioning(hooks: { ask: (answer: UserQuestionAnswer) => void }): {
         return;
       }
       turn.say("one moment");
-      const answer = await ask(SHIP);
+      const body = structuredClone(SHIP);
+      if (hooks.questions)
+        body.request.input.questions = hooks.questions.map((question) => ({
+          ...SHIP.request.input.questions[0]!,
+          question,
+        }));
+      const answer = await ask(body);
       hooks.ask(answer);
       turn.say(" heard");
     },

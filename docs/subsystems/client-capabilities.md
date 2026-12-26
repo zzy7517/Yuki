@@ -46,6 +46,8 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 跨轮问题依赖 `inbox.answer`。缺少对应操作的主机只显示题面，重连期间按钮和快捷键均不能提交。原生和跨轮问题统一检查 `answered` 回执。另一窗口先处理时提示请求已失效，只有确认作答后才调用完成回调。
 
+原生题号由运行时指定，可以直接是题目原文。[卡片](../../apps/client/src/pages/chat/ask.tsx)、[协议解析](../../packages/client-contracts/src/ask.ts)与[主机交付](../../apps/host/src/conversations/questions.ts)按原文保存键，主机只交付本次请求里出现的题号。
+
 全局 Leader [待我处理](../task-reports.md#全局-leader-右栏的待我处理)以 `inbox.review` 识别按事项展示的主机，各类操作再按 [hello.ops 和来源状态](../../apps/client/src/pages/chat/needs-you-model.ts)过滤。私聊配对同时需要 `channels.confirmPair` 与 `channels.rejectPair`。
 
 主机声明 `taskWorkspace.sessionHistory` 时，顶栏双气泡才显示[跨任务的临时会话列表](../workspace/README.md#找回任务临时会话)。它与各任务自己的 `sessionList`、`sessionCreate` 分开判断。

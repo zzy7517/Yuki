@@ -27,6 +27,7 @@ function Fixture(props: { context?: string }) {
   const host = createHost();
   const scenario = UrlScheme.url()?.split("/").at(-1);
   const native = scenario?.startsWith("native");
+  const literalIds = scenario === "native-literal-panel";
   const item: InteractionView = native
     ? {
         ...question,
@@ -37,7 +38,7 @@ function Fixture(props: { context?: string }) {
           requestId: "c1",
           questions: [
             {
-              id: "database",
+              id: literalIds ? "constructor" : "database",
               question: question.prompt,
               multiSelect: false,
               allowOther: false,
@@ -48,7 +49,7 @@ function Fixture(props: { context?: string }) {
               ],
             },
             {
-              id: "replica",
+              id: literalIds ? "__proto__" : "replica",
               question: "Use a replica?",
               multiSelect: false,
               allowOther: false,

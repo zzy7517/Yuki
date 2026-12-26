@@ -58,8 +58,9 @@ export function AskCard(props: AskCardProps) {
 function AnswerCard(props: AskCardProps) {
   const host = useHost();
   const type = textFaces();
-  const picked = signal<Record<string, string[]>>({});
-  const texts = signal<Record<string, string>>({});
+  // A runtime may use the question text itself as an ID.
+  const picked = signal(new Map<string, string[]>());
+  const texts = signal(new Map<string, string>());
   const cardId = (): string =>
     host
       .pending()
@@ -85,10 +86,10 @@ function AnswerCard(props: AskCardProps) {
   const ready = () =>
     props.ask.questions.every((question) => answered(question));
   function selected(id: string): string[] {
-    return picked()[id] ?? [];
+    return picked().get(id) ?? [];
   }
   function written(id: string): string {
-    return texts()[id] ?? "";
+    return texts().get(id) ?? "";
   }
   function answered(question: ChatAskQuestion): boolean {
     const choice = selected(question.id);
@@ -99,15 +100,19 @@ function AnswerCard(props: AskCardProps) {
     return text !== "";
   }
   function answer(): ChatAnswer {
-    const answers: Record<string, { selected?: string[]; text?: string }> = {};
-    for (const question of props.ask.questions) {
-      const choice = selected(question.id);
-      const text = written(question.id).trim();
-      answers[question.id] = {
-        ...(choice.length === 0 ? {} : { selected: choice }),
-        ...(text === "" ? {} : { text }),
-      };
-    }
+    const answers = Object.fromEntries(
+      props.ask.questions.map((question) => {
+        const choice = selected(question.id);
+        const text = written(question.id).trim();
+        return [
+          question.id,
+          {
+            ...(choice.length === 0 ? {} : { selected: choice }),
+            ...(text === "" ? {} : { text }),
+          },
+        ] as const;
+      }),
+    );
     return { kind: "answered", answers };
   }
   async function send(given: ChatAnswer) {
@@ -134,13 +139,13 @@ function AnswerCard(props: AskCardProps) {
       return;
     }
     picked.update((current) => {
-      const had = current[question.id] ?? [];
+      const had = current.get(question.id) ?? [];
       const next = question.multiSelect
         ? had.includes(label)
           ? had.filter((one) => one !== label)
           : [...had, label]
         : [label];
-      return { ...current, [question.id]: next };
+      return new Map(current).set(question.id, next);
     });
   }
   effect(() => {
@@ -218,10 +223,9 @@ function AnswerCard(props: AskCardProps) {
                 value={written(question().id)}
                 masked={question().secret}
                 onChange={(text) =>
-                  texts.update((current) => ({
-                    ...current,
-                    [question().id]: text,
-                  }))
+                  texts.update((current) =>
+                    new Map(current).set(question().id, text),
+                  )
                 }
                 onSubmit={() => {
                   if (ready()) void send(answer());

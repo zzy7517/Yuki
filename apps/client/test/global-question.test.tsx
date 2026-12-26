@@ -48,6 +48,16 @@ test("a host without inbox.answer offers a read-only task question", async () =>
   expect(app.shows("label:No answer")).toBe(false);
 });
 
+test("runtime question IDs are literal keys even when named like object properties", async () => {
+  const app = await questionWindow("native-literal-panel");
+  await app.press("label:SQLite. Single file");
+  await app.press("label:No");
+  await app.press("label:Send");
+  await app.waitFor(
+    'text:conversations.answerAsk:{"conversationId":"group","messageId":"r","requestId":"c1","answer":{"kind":"answered","answers":{"constructor":{"selected":["SQLite"]},"__proto__":{"selected":["No"]}}}}',
+  );
+});
+
 for (const scenario of ["native-panel", "native-sheet"]) {
   test(`${scenario} keeps all native questions and submits one structured answer`, async () => {
     const app = await open("./fixtures/global-question.tsx", {

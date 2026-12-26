@@ -95,3 +95,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 041  | 2026-12-26 | [旧消息误消了刚发出的追问](041-previous-message-canceled-question.md)                                         | 本地排查      |
 | 042  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](042-native-question-flattened-in-panel.md)                                 | 本地排查      |
 | 043  | 2026-12-27 | [提问弹层收到失效回执仍按成功关闭](043-stale-question-acknowledgement.md)                                     | 本地排查      |
+| 044  | 2026-12-27 | [部分原生题号导致界面空白或漏答](044-literal-question-ids.md)                                                 | 本地排查      |
