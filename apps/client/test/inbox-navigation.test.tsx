@@ -378,3 +378,62 @@ test("opening and revisiting desktop tasks takes keys even with storage reads he
     outgoing: [{ text: "abcde" }],
   });
 });
+
+test("clicking sidebar draft inbox rows opens archived chats, task-execution drafts, workspace free chats, and deleted-chat notices without jumping to unrelated temp chats", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    storage: { draftCases: "true" },
+  });
+  await app.waitFor("text:Unrelated temp chat content.");
+
+  // 1. Draft in an archived chat (absent from conversations.list before archive is subscribed).
+  await app.press("id:desktop-sidebar >> label:Draft in archived chat");
+  await app.waitFor("text:Dec 10 archived chat");
+  expect(app.shows("text:This conversation is archived")).toBe(true);
+  expect(app.shows("label:Edit and confirm")).toBe(true);
+  expect(app.shows("label:Discard")).toBe(true);
+  expect(app.shows("text:Unrelated temp chat content.")).toBe(false);
+
+  // 2. Draft proposed inside a task execution chat (draftTaskId -> opens task page, not random chat).
+  await app.press("id:desktop-sidebar >> label:Draft in task exec");
+  await app.waitUntil(() => showing(app, 481));
+  await app.waitFor("text:Draft in task exec");
+  expect(app.shows("text:Unrelated temp chat content.")).toBe(false);
+
+  // Expand remaining inbox rows to test workspace free chat and deleted chat rows.
+  await app.press("id:desktop-sidebar >> label:Show 2 more");
+
+  // 3. Draft inside a task-workspace free chat routes into that task's center session tab.
+  await app.press("id:desktop-sidebar >> label:Draft in task workspace");
+  await app.waitUntil(() => showing(app, 482));
+  await app.waitFor("role:tab[Workspace scratch]");
+  expect(app.shows("text:Unrelated temp chat content.")).toBe(false);
+
+  // 4. Stale draft pointing to a deleted/missing chat shows the missing-chat notice instead of hijacking to a temp chat.
+  await app.press("id:desktop-sidebar >> label:Draft in deleted chat");
+  await app.waitFor("text:Can't open this conversation");
+  expect(app.shows("text:Unrelated temp chat content.")).toBe(false);
+  expect(app.shows("id:editor")).toBe(false);
+  app.dispose();
+});
+
+test("on a phone, opening an archived-chat draft from Inbox keeps the archived chat open instead of bouncing back", async () => {
+  const app = await open(fixture, {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    storage: { draftCases: "true" },
+  });
+  await app.waitFor("label:Inbox");
+  await app.press("label:Inbox");
+  await app.waitUntil(() => onInbox(app));
+  await app.press("label:Draft in archived chat");
+  await app.waitFor("text:Dec 10 archived chat");
+  expect(app.shows("text:This conversation is archived")).toBe(true);
+  expect(app.shows("label:Edit and confirm")).toBe(true);
+  app.dispose();
+});

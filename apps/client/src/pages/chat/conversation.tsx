@@ -1542,7 +1542,7 @@ export function Conversation(props: {
                   </Label>
                 </View>
               </If>
-              <If when={capabilities().compose}>
+              <If when={capabilities().compose && !host.missing(target())}>
                 <Composer
                   onOpenSubagent={openSubagent()}
                   draft={outbox}

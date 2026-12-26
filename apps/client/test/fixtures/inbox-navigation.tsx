@@ -104,6 +104,7 @@ void Promise.all([
   Storage.getItem("execution"),
   Storage.getItem("direct"),
   Storage.getItem("legacyPRs"),
+  Storage.getItem("draftCases"),
   Storage.getItem("failReadOnce").then((target) => {
     if (!target) return;
     const read = Storage.getItem.bind(Storage);
@@ -123,325 +124,558 @@ void Promise.all([
         ? new Promise(() => {})
         : read(key);
   }),
-]).then(([storedSkin, unread, transcript, execution, direct, legacyPRs]) => {
-  const layer = transcript === "layer";
-  const messages: MessageView[] = JSON.parse(layer ? "[]" : transcript || "[]");
-  const held = messages.filter((message) => message.data.held === true);
-  const board = transcript
-    ? [
-        detail("avatars", 83, "Change avatars"),
-        detail("other", 68, "Other task"),
-      ]
-    : details;
+]).then(
+  ([
+    storedSkin,
+    unread,
+    transcript,
+    execution,
+    direct,
+    legacyPRs,
+    draftCasesFlag,
+  ]) => {
+    const draftCases = draftCasesFlag === "true";
+    const layer = transcript === "layer";
+    const messages: MessageView[] = JSON.parse(
+      layer ? "[]" : transcript || "[]",
+    );
+    const held = messages.filter((message) => message.data.held === true);
+    const board = transcript
+      ? [
+          detail("avatars", 83, "Change avatars"),
+          detail("other", 68, "Other task"),
+        ]
+      : details;
 
-  if (layer)
-    board.push({
-      ...detail("install-37", 37, "Install LayerFS"),
-      projectId: "site",
-      conversationId: null,
-      originConversationId: null,
-    });
-  const archived = transcript ? [detail("archived", 77, "Past task")] : [];
-  for (const task of board)
-    task.executionConversationId =
-      task.id === "avatars" ? "execution" : "chat-" + task.id;
-  if (archived[0]) archived[0].archivedAt = start;
-  const paletteId = signal(storedPalette(storedSkin));
-  const fonts = signal({ interface: "", mono: "" });
-  const initialUnread = unread === "true";
+    if (layer)
+      board.push({
+        ...detail("install-37", 37, "Install LayerFS"),
+        projectId: "site",
+        conversationId: null,
+        originConversationId: null,
+      });
+    const archived = transcript ? [detail("archived", 77, "Past task")] : [];
+    for (const task of board)
+      task.executionConversationId =
+        task.id === "avatars" ? "execution" : "chat-" + task.id;
+    if (archived[0]) archived[0].archivedAt = start;
+    const paletteId = signal(storedPalette(storedSkin));
+    const fonts = signal({ interface: "", mono: "" });
+    const initialUnread = unread === "true";
 
-  function Fixture() {
-    const host = createHost();
-    const grantLock = signal<(() => void) | undefined>(undefined);
-    const target = <T,>(sections: T) => ({
-      sections,
-      revisions: {},
-      version: 0,
-    });
-    host.state.update((state) => ({
-      ...state,
-      status: "open",
-      // A previous host may still advertise the retired list and both scan actions.
-      ops: layer
-        ? [
-            "layerfs.status",
-            "layerfs.installTask",
-            "tasks.create",
-            "projects.add",
-            "conversations.send",
-          ]
-        : legacyPRs
-          ? ["pullRequests.scan", "pullRequests.scanTask"]
-          : held.length
-            ? [
-                "conversations.send",
-                "conversations.rewind",
-                "conversations.editQueuedLock",
-                "conversations.editQueuedUnlock",
-                "conversations.editQueuedSave",
-              ]
-            : state.ops,
-      missing: transcript ? { "tasks.other": true } : state.missing,
-      targets: {
-        ...state.targets,
-        agents: target({ list: [{ id: "ada", name: "Ada" }] }),
-        projects: target({
-          list: layer
-            ? [
-                {
-                  id: "site",
-                  kind: "project",
-                  name: "Website",
-                  path: "/repo",
-                  machineId: "local",
-                  git: true,
-                  archived: false,
-                  directories: [
-                    {
-                      id: "folder",
-                      machineId: "local",
-                      path: "/repo",
-                      git: true,
-                    },
-                  ],
-                },
-              ]
-            : [],
-        }),
-        ...(layer
-          ? {
-              machines: target({
-                list: [
+    function Fixture() {
+      const host = createHost();
+      const grantLock = signal<(() => void) | undefined>(undefined);
+      const target = <T,>(sections: T) => ({
+        sections,
+        revisions: {},
+        version: 0,
+      });
+      const tempChat: ConversationSummary = {
+        ...group,
+        id: "temp-chat",
+        type: "free",
+        name: "Random temp chat",
+      };
+      const wsFreeChat: ConversationSummary = {
+        ...group,
+        id: "ws-free",
+        type: "free",
+        name: "Workspace scratch",
+        workspaceTask: {
+          taskId: "task-b",
+          directoryId: "dir-1",
+          number: 482,
+          title: "Row B",
+          archived: false,
+        },
+      };
+      const draftMessage = (
+        id: string,
+        conversationId: string,
+        title: string,
+      ): MessageView => ({
+        id,
+        conversationId,
+        seq: 1,
+        kind: "task_draft",
+        author: "agent",
+        agentId: "ada",
+        text: title,
+        thinking: "",
+        status: "done",
+        revision: 1,
+        mentions: [],
+        rootMessageId: null,
+        replyToId: null,
+        data: {
+          title,
+          description: `Details for ${title}`,
+          status: "todo",
+          assignee: "ada",
+        },
+        createdAt: start,
+        updatedAt: start,
+      });
+      const draftInboxItems: InboxItemView[] = [
+        {
+          id: "draft:msg-archived",
+          taskId: null,
+          kind: "draft",
+          unread: true,
+          archived: false,
+          snoozeUntil: null,
+          held: 0,
+          woke: null,
+          title: "Draft in archived chat",
+          number: null,
+          detail: "A draft is waiting",
+          status: null,
+          actorAgentId: "ada",
+          conversationId: "archived-old",
+          messageId: "msg-archived",
+          at: start + 40,
+          surfacedAt: start + 40,
+        },
+        {
+          id: "draft:msg-exec",
+          taskId: null,
+          kind: "draft",
+          unread: true,
+          archived: false,
+          snoozeUntil: null,
+          held: 0,
+          woke: null,
+          title: "Draft in task exec",
+          number: null,
+          detail: "A draft is waiting",
+          status: null,
+          actorAgentId: "ada",
+          conversationId: "chat-task-a",
+          messageId: "msg-exec",
+          draftTaskId: "task-a",
+          at: start + 30,
+          surfacedAt: start + 30,
+        },
+        {
+          id: "draft:msg-ws",
+          taskId: null,
+          kind: "draft",
+          unread: true,
+          archived: false,
+          snoozeUntil: null,
+          held: 0,
+          woke: null,
+          title: "Draft in task workspace",
+          number: null,
+          detail: "A draft is waiting",
+          status: null,
+          actorAgentId: "ada",
+          conversationId: "ws-free",
+          messageId: "msg-ws",
+          at: start + 20,
+          surfacedAt: start + 20,
+        },
+        {
+          id: "draft:msg-gone",
+          taskId: null,
+          kind: "draft",
+          unread: true,
+          archived: false,
+          snoozeUntil: null,
+          held: 0,
+          woke: null,
+          title: "Draft in deleted chat",
+          number: null,
+          detail: "A draft is waiting",
+          status: null,
+          actorAgentId: null,
+          conversationId: "gone-chat",
+          messageId: "msg-gone",
+          at: start + 10,
+          surfacedAt: start + 10,
+        },
+      ];
+      host.state.update((state) => ({
+        ...state,
+        status: "open",
+        // A previous host may still advertise the retired list and both scan actions.
+        ops: layer
+          ? [
+              "layerfs.status",
+              "layerfs.installTask",
+              "tasks.create",
+              "projects.add",
+              "conversations.send",
+            ]
+          : legacyPRs
+            ? ["pullRequests.scan", "pullRequests.scanTask"]
+            : held.length
+              ? [
+                  "conversations.send",
+                  "conversations.rewind",
+                  "conversations.editQueuedLock",
+                  "conversations.editQueuedUnlock",
+                  "conversations.editQueuedSave",
+                ]
+              : draftCases
+                ? [
+                    "conversations.send",
+                    "conversations.update",
+                    "tasks.create",
+                    "tasks.confirmDraft",
+                    "tasks.discardDraft",
+                  ]
+                : state.ops,
+        missing: {
+          ...state.missing,
+          ...(transcript ? { "tasks.other": true } : {}),
+          ...(draftCases ? { "conversations.gone-chat": true } : {}),
+        },
+        targets: {
+          ...state.targets,
+          agents: target({ list: [{ id: "ada", name: "Ada" }] }),
+          projects: target({
+            list: layer
+              ? [
                   {
-                    id: "local",
-                    kind: "primary",
-                    name: "Studio",
-                    status: "online",
-                  },
-                ],
-              }),
-            }
-          : {}),
-        conversations: target({ list: [group] }),
-        ...(transcript
-          ? {
-              "conversations.group": target({
-                members: direct
-                  ? group.participants
-                  : [
-                      ...group.participants,
+                    id: "site",
+                    kind: "project",
+                    name: "Website",
+                    path: "/repo",
+                    machineId: "local",
+                    git: true,
+                    archived: false,
+                    directories: [
                       {
-                        agentId: "ben",
-                        sessionId: null,
-                        lastSeq: 1,
-                        status: "idle",
+                        id: "folder",
+                        machineId: "local",
+                        path: "/repo",
+                        git: true,
                       },
                     ],
+                  },
+                ]
+              : [],
+          }),
+          ...(layer
+            ? {
+                machines: target({
+                  list: [
+                    {
+                      id: "local",
+                      kind: "primary",
+                      name: "Studio",
+                      status: "online",
+                    },
+                  ],
+                }),
+              }
+            : {}),
+          conversations: target({
+            list: draftCases ? [tempChat, group, wsFreeChat] : [group],
+          }),
+          ...(draftCases
+            ? {
+                "conversations.temp-chat": target({
+                  info: tempChat,
+                  members: group.participants,
+                  timeline: {
+                    messages: [
+                      {
+                        id: "msg-temp",
+                        conversationId: "temp-chat",
+                        seq: 1,
+                        kind: "message",
+                        author: "agent",
+                        agentId: "ada",
+                        text: "Unrelated temp chat content.",
+                        thinking: "",
+                        status: "done",
+                        revision: 1,
+                        mentions: [],
+                        rootMessageId: null,
+                        replyToId: null,
+                        data: {},
+                        createdAt: start,
+                        updatedAt: start,
+                      },
+                    ],
+                    hasMore: false,
+                    held: [],
+                  },
+                }),
+                "conversations.archived-old": target({
+                  info: {
+                    ...group,
+                    id: "archived-old",
+                    name: "Dec 10 archived chat",
+                    archived: true,
+                  },
+                  members: group.participants,
+                  timeline: {
+                    messages: [
+                      draftMessage(
+                        "msg-archived",
+                        "archived-old",
+                        "Draft in archived chat",
+                      ),
+                    ],
+                    hasMore: false,
+                    held: [],
+                  },
+                }),
+                "conversations.ws-free": target({
+                  info: wsFreeChat,
+                  members: group.participants,
+                  timeline: {
+                    messages: [
+                      draftMessage(
+                        "msg-ws",
+                        "ws-free",
+                        "Draft in task workspace",
+                      ),
+                    ],
+                    hasMore: false,
+                    held: [],
+                  },
+                }),
+              }
+            : {}),
+          ...(transcript
+            ? {
+                "conversations.group": target({
+                  members: direct
+                    ? group.participants
+                    : [
+                        ...group.participants,
+                        {
+                          agentId: "ben",
+                          sessionId: null,
+                          lastSeq: 1,
+                          status: "idle",
+                        },
+                      ],
+                  timeline: {
+                    messages: messages.filter((message) => !message.data.held),
+                    hasMore: false,
+                    held,
+                  },
+                }),
+              }
+            : {}),
+          ...Object.fromEntries(
+            board.map((task) => [
+              `conversations.${task.executionConversationId}`,
+              target({
+                info: {
+                  ...group,
+                  id: task.executionConversationId,
+                  name: `#${task.number} ${task.title}`,
+                },
+                members: group.participants,
                 timeline: {
-                  messages: messages.filter((message) => !message.data.held),
+                  messages:
+                    task.id === "avatars" && execution
+                      ? JSON.parse(execution)
+                      : draftCases && task.id === "task-a"
+                        ? [
+                            draftMessage(
+                              "msg-exec",
+                              task.executionConversationId!,
+                              "Draft in task exec",
+                            ),
+                          ]
+                        : [],
                   hasMore: false,
-                  held,
+                  held: [],
                 },
               }),
-            }
-          : {}),
-        ...Object.fromEntries(
-          board.map((task) => [
-            `conversations.${task.executionConversationId}`,
-            target({
-              info: {
-                ...group,
-                id: task.executionConversationId,
-                name: `#${task.number} ${task.title}`,
-              },
-              members: group.participants,
-              timeline: {
-                messages:
-                  task.id === "avatars" && execution
-                    ? JSON.parse(execution)
-                    : [],
-                hasMore: false,
-                held: [],
-              },
-            }),
-          ]),
-        ),
-        tasks: target({ list: layer ? board.slice(0, -1) : board, archived }),
-        ...Object.fromEntries(
-          [...board, ...archived]
-            .filter((task) => task.id !== "other")
-            .map((task) => [
-              `tasks.${task.id}`,
-              target({
-                task,
-                activity: [],
-                ...(task.executionConversationId
-                  ? {}
-                  : {
-                      timeline: {
-                        messages: [
-                          {
-                            ...messages[0],
-                            id: "old-note",
-                            conversationId: task.id,
-                            author: "user",
-                            agentId: null,
-                            kind: "message",
-                            data: {},
-                            text: "Keep this history.",
-                          },
-                        ],
-                        held: [],
-                        hasMore: false,
-                      },
-                    }),
-              }),
             ]),
-        ),
-        inbox: target({
-          items: transcript
-            ? []
-            : details.map((task, index) => ({
-                ...inboxRow(index, task),
-                unread: initialUnread && index === 0,
-              })),
-        }),
-      },
-    }));
-    host.address.set({ origin: "http://example.invalid" });
-    resumeComposerOutbox(host);
-    if (transcript) {
-      let finishUpload: (() => void) | undefined;
-      host.call = async <T,>(
-        _target: string,
-        action: string,
-        args?: unknown,
-      ) => {
-        if (layer && _target === "taskWorkspace" && action === "status")
-          return {
-            isGit: false,
-            path: "/installation",
-            branch: null,
-            changes: [],
-            plus: 0,
-            minus: 0,
-            truncated: false,
-          } as T;
-        if (_target === "layerfs") {
-          if (action === "installTask") {
-            // The board push can arrive before the reply to the create operation.
-            host.state.update((state) => ({
-              ...state,
-              targets: {
-                ...state.targets,
-                tasks: target({ list: [...board], archived }),
+          ),
+          tasks: target({ list: layer ? board.slice(0, -1) : board, archived }),
+          ...Object.fromEntries(
+            [...board, ...archived]
+              .filter((task) => task.id !== "other")
+              .map((task) => [
+                `tasks.${task.id}`,
+                target({
+                  task,
+                  activity: [],
+                  ...(task.executionConversationId
+                    ? {}
+                    : {
+                        timeline: {
+                          messages: [
+                            {
+                              ...messages[0],
+                              id: "old-note",
+                              conversationId: task.id,
+                              author: "user",
+                              agentId: null,
+                              kind: "message",
+                              data: {},
+                              text: "Keep this history.",
+                            },
+                          ],
+                          held: [],
+                          hasMore: false,
+                        },
+                      }),
+                }),
+              ]),
+          ),
+          inbox: target({
+            items: transcript
+              ? []
+              : draftCases
+                ? draftInboxItems
+                : details.map((task, index) => ({
+                    ...inboxRow(index, task),
+                    unread: initialUnread && index === 0,
+                  })),
+          }),
+        },
+      }));
+      host.address.set({ origin: "http://example.invalid" });
+      resumeComposerOutbox(host);
+      if (transcript) {
+        let finishUpload: (() => void) | undefined;
+        host.call = async <T,>(
+          _target: string,
+          action: string,
+          args?: unknown,
+        ) => {
+          if (layer && _target === "taskWorkspace" && action === "status")
+            return {
+              isGit: false,
+              path: "/installation",
+              branch: null,
+              changes: [],
+              plus: 0,
+              minus: 0,
+              truncated: false,
+            } as T;
+          if (_target === "layerfs") {
+            if (action === "installTask") {
+              // The board push can arrive before the reply to the create operation.
+              host.state.update((state) => ({
+                ...state,
+                targets: {
+                  ...state.targets,
+                  tasks: target({ list: [...board], archived }),
+                },
+              }));
+              await Storage.setItem("install", JSON.stringify(args));
+              return { kind: "task", created: true, taskId: "install-37" } as T;
+            }
+            return "noPackage" as T;
+          }
+          if (action === "ensureGlobalLeader")
+            await Storage.setItem("ensured", "true");
+          if (_target === "pullRequests")
+            await Storage.setItem("prCall", action);
+          if (action === "editQueuedLock") {
+            await new Promise<void>((resolve) => grantLock.set(resolve));
+            grantLock.set(undefined);
+            return { conversationId: "group", locked: true } as T;
+          }
+          if (action === "editQueuedUnlock") {
+            await Storage.setItem("unlocked", JSON.stringify(args));
+            return { conversationId: "group", unlocked: true } as T;
+          }
+          if (_target === "conversations" && action === "attach") {
+            const { uploadId, name } = args as {
+              uploadId: string;
+              name: string;
+            };
+            if (await Storage.getItem("holdUploadUntilRewind")) {
+              const pending = new Promise<void>((resolve) => {
+                finishUpload = resolve;
+              });
+              await Storage.setItem("uploadWaiting", uploadId);
+              await pending;
+            }
+            return {
+              attachment: {
+                id: uploadId,
+                name,
+                size: 1,
+                contentType: "text/plain",
               },
-            }));
-            await Storage.setItem("install", JSON.stringify(args));
-            return { kind: "task", created: true, taskId: "install-37" } as T;
+            } as T;
           }
-          return "noPackage" as T;
-        }
-        if (action === "ensureGlobalLeader")
-          await Storage.setItem("ensured", "true");
-        if (_target === "pullRequests") await Storage.setItem("prCall", action);
-        if (action === "editQueuedLock") {
-          await new Promise<void>((resolve) => grantLock.set(resolve));
-          grantLock.set(undefined);
-          return { conversationId: "group", locked: true } as T;
-        }
-        if (action === "editQueuedUnlock") {
-          await Storage.setItem("unlocked", JSON.stringify(args));
-          return { conversationId: "group", unlocked: true } as T;
-        }
-        if (_target === "conversations" && action === "attach") {
-          const { uploadId, name } = args as { uploadId: string; name: string };
-          if (await Storage.getItem("holdUploadUntilRewind")) {
-            const pending = new Promise<void>((resolve) => {
-              finishUpload = resolve;
-            });
-            await Storage.setItem("uploadWaiting", uploadId);
-            await pending;
+          if (_target === "conversations" && action === "send") {
+            await Storage.setItem("sent", JSON.stringify(args));
+            const { clientId, text } = args as {
+              clientId: string;
+              text: string;
+            };
+            return {
+              message: { id: clientId, text, data: {} },
+              joined: [],
+              replies: [],
+            } as T;
           }
-          return {
-            attachment: {
-              id: uploadId,
-              name,
-              size: 1,
-              contentType: "text/plain",
-            },
-          } as T;
-        }
-        if (_target === "conversations" && action === "send") {
-          await Storage.setItem("sent", JSON.stringify(args));
-          const { clientId, text } = args as {
-            clientId: string;
-            text: string;
-          };
-          return {
-            message: { id: clientId, text, data: {} },
-            joined: [],
-            replies: [],
-          } as T;
-        }
-        if (_target === "conversations" && action === "read")
-          await Storage.setItem("readChat", JSON.stringify(args));
-        if (action === "retry")
-          await Storage.setItem("retry", JSON.stringify(args));
-        if (action === "rewind") {
-          finishUpload?.();
-          if (await Storage.getItem("rejectFirstRewind")) {
-            await Storage.removeItem("rejectFirstRewind");
-            await Storage.setItem("refusedRewind", JSON.stringify(args));
-            throw new Error("Rewind refused");
+          if (_target === "conversations" && action === "read")
+            await Storage.setItem("readChat", JSON.stringify(args));
+          if (action === "retry")
+            await Storage.setItem("retry", JSON.stringify(args));
+          if (action === "rewind") {
+            finishUpload?.();
+            if (await Storage.getItem("rejectFirstRewind")) {
+              await Storage.removeItem("rejectFirstRewind");
+              await Storage.setItem("refusedRewind", JSON.stringify(args));
+              throw new Error("Rewind refused");
+            }
+            await Storage.setItem("rewind", JSON.stringify(args));
           }
-          await Storage.setItem("rewind", JSON.stringify(args));
-        }
-        return undefined as T;
-      };
-    } else answerInbox(host);
-    // The sidebar section's fold state and trail are kept outside the page: each window starts new.
-    inboxSectionFolded.set(false);
-    inboxTrail.set(null);
+          return undefined as T;
+        };
+      } else answerInbox(host);
+      // The sidebar section's fold state and trail are kept outside the page: each window starts new.
+      inboxSectionFolded.set(false);
+      inboxTrail.set(null);
 
-    const layout = (): Layout =>
-      windowSize().width < 600
-        ? "phone"
-        : windowSize().width < 1200
-          ? "tablet"
-          : "desktop";
-    const noop = () => {};
-    const c = () => palette(colorScheme(), paletteId());
-    return (
-      <Host.Provider value={host}>
-        <Palette.Provider value={c}>
-          <Fonts.Provider value={fonts}>
-            <SafeArea style={{ backgroundColor: c().canvas }}>
-              <Workspace
-                layout={layout()}
-                theme="light"
-                onTheme={noop}
-                paletteId={paletteId()}
-                onPalette={noop}
-                chatWidth="wide"
-                onChatWidth={noop}
-                chatRail={false}
-                onChatRail={noop}
-                onFonts={noop}
-              />
-              <If when={grantLock()}>
-                <Button
-                  label="Grant queue lock"
-                  onPress={() => grantLock()?.()}
+      const layout = (): Layout =>
+        windowSize().width < 600
+          ? "phone"
+          : windowSize().width < 1200
+            ? "tablet"
+            : "desktop";
+      const noop = () => {};
+      const c = () => palette(colorScheme(), paletteId());
+      return (
+        <Host.Provider value={host}>
+          <Palette.Provider value={c}>
+            <Fonts.Provider value={fonts}>
+              <SafeArea style={{ backgroundColor: c().canvas }}>
+                <Workspace
+                  layout={layout()}
+                  theme="light"
+                  onTheme={noop}
+                  paletteId={paletteId()}
+                  onPalette={noop}
+                  chatWidth="wide"
+                  onChatWidth={noop}
+                  chatRail={false}
+                  onChatRail={noop}
+                  onFonts={noop}
                 />
-              </If>
-              <NotificationHost />
-            </SafeArea>
-          </Fonts.Provider>
-        </Palette.Provider>
-      </Host.Provider>
-    );
-  }
+                <If when={grantLock()}>
+                  <Button
+                    label="Grant queue lock"
+                    onPress={() => grantLock()?.()}
+                  />
+                </If>
+                <NotificationHost />
+              </SafeArea>
+            </Fonts.Provider>
+          </Palette.Provider>
+        </Host.Provider>
+      );
+    }
 
-  mount(Fixture);
-});
+    mount(Fixture);
+  },
+);

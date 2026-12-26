@@ -268,6 +268,8 @@ export function DesktopSidebar(
       taskId: string;
       /** Opens that task on the existing task page. */
       onOpenInboxTask: (id: string) => void;
+      /** Opens a conversation referenced by an inbox row (draft, schedule, or report). */
+      onOpenInboxConversation?: (id: string) => void;
     },
 ) {
   const text = useText();
@@ -464,7 +466,9 @@ export function DesktopSidebar(
                     taskId={props.taskId}
                     onLocate={(id) => locate.set({ id })}
                     onOpenTask={props.onOpenInboxTask}
-                    onConversation={props.onConversation}
+                    onConversation={
+                      props.onOpenInboxConversation ?? props.onConversation
+                    }
                   />
                 </If>
               }

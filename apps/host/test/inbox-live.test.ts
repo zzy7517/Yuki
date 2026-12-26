@@ -1413,4 +1413,93 @@ describe("inbox rows follow the task they open", () => {
       await world.stop();
     }
   }, 45_000);
+
+  it("keeps archived-chat draft attribution intact and archives draft inbox rows when their archived chat is deleted", async () => {
+    const turn: Turn = async (scripted) => {
+      const tools = await toolsOf(scripted);
+      const said = await tools.call("draft_task", {
+        title: "Old archived draft",
+        goal: "Verify archived and deleted chat draft behavior.",
+        acceptance: "Draft stays open while archived and leaves when deleted.",
+        status: "todo",
+      });
+      scripted.say(said.text);
+    };
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+      taskRuns: false,
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const dir = join(world.dataDir, "repo");
+      mkdirSync(dir, { recursive: true });
+      const { project } = await world.project(dir);
+      const conversation = await world.conversation(project.id, [agent.id]);
+      await world.follow("inbox");
+
+      const { replies } = await world.send({
+        conversationId: conversation.id,
+        text: "Draft an item",
+      });
+      await world.settled(conversation.id, replies[0]!.id, "done");
+      await until(
+        () => openItems(world).some((row) => row.kind === "draft"),
+        "pending draft inbox row",
+      );
+      const draftRow = openItems(world).find((row) => row.kind === "draft")!;
+      expect(draftRow.actorAgentId).toBe(agent.id);
+      expect(draftRow.draft?.title).toBe("Old archived draft");
+
+      // Archiving the chat keeps the conversation openable and preserves actorAgentId on the inbox row.
+      await world.call("conversations", "update", {
+        conversationId: conversation.id,
+        archived: true,
+      });
+      await until(
+        () =>
+          openItems(world).find((row) => row.id === draftRow.id)?.draft ===
+          undefined,
+        "archived chat draft drops active NeedsYou payload",
+      );
+      const whileArchived = openItems(world).find(
+        (row) => row.id === draftRow.id,
+      );
+      expect(whileArchived?.actorAgentId).toBe(agent.id);
+      expect(whileArchived?.conversationId).toBe(conversation.id);
+
+      // Soft-deleting the archived chat archives its orphaned draft inbox row immediately and across restarts.
+      await world.call("conversations", "deleteArchived", {
+        conversationIds: [conversation.id],
+      });
+      await until(
+        () =>
+          items(world).find((row) => row.id === draftRow.id)?.archived === true,
+        "deleted chat draft archived in inbox",
+      );
+      expect(openItems(world)).toEqual([]);
+      expect(world.host.product.tasks.overview()).not.toContain("draft");
+
+      const dataDir = world.dataDir;
+      await world.halt();
+      const again = await World.start({
+        dataDir,
+        runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+        taskRuns: false,
+      });
+      try {
+        await again.follow("inbox");
+        await until(
+          () =>
+            items(again).find((row) => row.id === draftRow.id)?.archived ===
+            true,
+          "deleted chat draft stays archived after restart",
+        );
+        expect(openItems(again)).toEqual([]);
+      } finally {
+        await again.halt();
+      }
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
 });

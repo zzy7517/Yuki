@@ -664,6 +664,7 @@ export function registerConversationWire({
       });
       moved([id]);
       wire.pushNow("channels");
+      if (archived !== undefined) wire.pushNow("inbox");
       return { conversation: views.summary(record) };
     }),
   );
