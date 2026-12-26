@@ -1221,6 +1221,22 @@ export class Artifacts {
     });
   }
 
+  #checkVersion(id: string, expectedVersion?: number): void {
+    const currentVersion = this.#store.value<number>(
+      "SELECT current_version FROM artifact WHERE id = ? AND deleted_at IS NULL",
+      id,
+    );
+    if (currentVersion === undefined)
+      throw new Refusal("not_found", "no such artifact");
+    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+      throw new Refusal("version_conflict", "the artifact has changed", {
+        artifactId: id,
+        currentVersion,
+        expectedVersion,
+      });
+    }
+  }
+
   async asset(
     artifactId: string,
     request: ArtifactAssetRequest,
@@ -1228,19 +1244,7 @@ export class Artifacts {
   ): Promise<ArtifactAssetResult> {
     const id = this.#validateId(artifactId);
     return await this.#withLock(`write:${id}`, async () => {
-      const currentVersion = this.#store.value<number>(
-        "SELECT current_version FROM artifact WHERE id = ? AND deleted_at IS NULL",
-        id,
-      );
-      if (currentVersion === undefined)
-        throw new Refusal("not_found", "no such artifact");
-      if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
-        throw new Refusal("version_conflict", "the artifact has changed", {
-          artifactId: id,
-          currentVersion,
-          expectedVersion,
-        });
-      }
+      this.#checkVersion(id, expectedVersion);
       if (!request || typeof request !== "object")
         throw new Refusal("bad_args", "invalid asset request");
       try {
@@ -1592,13 +1596,14 @@ export class Artifacts {
 
   /* ---------------------------------------------------------------- per-artifact KV (V2) */
 
-  async #readKvMap(artifactId: string): Promise<Record<string, unknown>> {
-    const existing = this.get(artifactId);
-    if (existing === undefined) {
-      throw new Refusal("not_found", `no such artifact: ${artifactId}`);
-    }
+  async #readKvMap(
+    artifactId: string,
+    expectedVersion?: number,
+  ): Promise<Record<string, unknown>> {
+    const id = this.#validateId(artifactId);
+    this.#checkVersion(id, expectedVersion);
     try {
-      const raw = await readFile(this.#statePath(existing.id), "utf8");
+      const raw = await readFile(this.#statePath(id), "utf8");
       const parsed: unknown = JSON.parse(raw);
       if (
         typeof parsed !== "object" ||
@@ -1678,6 +1683,7 @@ export class Artifacts {
     artifactId: string,
     key: string,
     value: unknown,
+    expectedVersion?: number,
   ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
@@ -1691,8 +1697,8 @@ export class Artifacts {
         `KV value exceeds ${fileSize(MAX_ARTIFACT_KV_VALUE_BYTES)}`,
       );
     }
-    return await this.#withLock(`kv:${id}`, async () => {
-      const entries = await this.#readKvMap(id);
+    return await this.#withLock(`write:${id}`, async () => {
+      const entries = await this.#readKvMap(id, expectedVersion);
       entries[checked] = JSON.parse(serialized) as unknown;
       const kvBytes = await this.#writeKvMap(id, entries);
       return { kvBytes };
@@ -1702,11 +1708,12 @@ export class Artifacts {
   async kvDelete(
     artifactId: string,
     key: string,
+    expectedVersion?: number,
   ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
-    return await this.#withLock(`kv:${id}`, async () => {
-      const entries = await this.#readKvMap(id);
+    return await this.#withLock(`write:${id}`, async () => {
+      const entries = await this.#readKvMap(id, expectedVersion);
       if (Object.hasOwn(entries, checked)) {
         delete entries[checked];
       }
@@ -1715,13 +1722,13 @@ export class Artifacts {
     });
   }
 
-  async kvClear(artifactId: string): Promise<ArtifactKvSetResult> {
+  async kvClear(
+    artifactId: string,
+    expectedVersion?: number,
+  ): Promise<ArtifactKvSetResult> {
     const id = this.#validateId(artifactId);
-    return await this.#withLock(`kv:${id}`, async () => {
-      const existing = this.get(id);
-      if (existing === undefined) {
-        throw new Refusal("not_found", `no such artifact: ${artifactId}`);
-      }
+    return await this.#withLock(`write:${id}`, async () => {
+      this.#checkVersion(id, expectedVersion);
       const kvBytes = await this.#writeKvMap(id, {});
       return { kvBytes };
     });

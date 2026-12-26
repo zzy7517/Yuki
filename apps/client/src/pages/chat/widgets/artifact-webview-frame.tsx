@@ -336,6 +336,20 @@ export function ArtifactWebViewFrame(props: {
     };
     try {
       if (!kvEnabled()) throw new Error("KV storage is unavailable");
+      // Bind writes to the document actually displayed, never the newest props or a page-supplied field.
+      const versioned = host.can("artifacts.page");
+      const expectedVersion = versioned ? sent?.version : undefined;
+      if (
+        versioned &&
+        (!ready() ||
+          expectedVersion === undefined ||
+          handoffTimer !== undefined)
+      )
+        throw new Error("Page is not ready");
+      const writeTarget =
+        expectedVersion === undefined
+          ? { artifactId: props.artifactId }
+          : { artifactId: props.artifactId, expectedVersion };
       if (op === "get") {
         if (typeof key !== "string") throw new Error("Invalid key");
         const res = await host.call("artifacts", "kvGet", {
@@ -350,7 +364,7 @@ export function ArtifactWebViewFrame(props: {
       } else if (op === "set") {
         if (typeof key !== "string") throw new Error("Invalid key");
         await host.call("artifacts", "kvSet", {
-          artifactId: props.artifactId,
+          ...writeTarget,
           key,
           value,
         });
@@ -361,7 +375,7 @@ export function ArtifactWebViewFrame(props: {
           throw new Error("KV delete is unavailable");
         }
         await host.call("artifacts", "kvDelete", {
-          artifactId: props.artifactId,
+          ...writeTarget,
           key,
         });
         reply({ kind: "kv-result", reqId, value: true });
@@ -371,7 +385,7 @@ export function ArtifactWebViewFrame(props: {
         });
         reply({ kind: "kv-result", reqId, value: Object.keys(res.entries) });
       } else if (op === "clear") {
-        await clearArtifactKv(host, props.artifactId);
+        await clearArtifactKv(host, props.artifactId, expectedVersion);
         reply({ kind: "kv-result", reqId, value: true });
       } else {
         throw new Error(`Unsupported KV op: ${op}`);

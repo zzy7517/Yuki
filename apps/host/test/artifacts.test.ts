@@ -2290,6 +2290,39 @@ describe("Version-bound artifact page RPC", () => {
     bytes: Buffer.from("<main>v1</main>"),
     actor,
   } as const;
+  it("rejects stale page KV writes and preserves legacy owner operations", async () => {
+    const h = pageHarness();
+    try {
+      const {
+        artifact: { id: artifactId },
+      } = await h.artifacts.write(input);
+      const target = { artifactId, key: "draft" };
+      await h.call("kvSet", { ...target, value: "owner" });
+      await h.artifacts.write({
+        ...input,
+        artifactId,
+        bytes: Buffer.from("v2"),
+      });
+      await h.call("kvSet", {
+        ...target,
+        expectedVersion: 2,
+        value: "current",
+      });
+      for (const op of ["kvSet", "kvDelete", "kvClear"]) {
+        await expect(
+          h.call(op, { ...target, expectedVersion: 1, value: "stale" }),
+        ).rejects.toMatchObject({ problem: { code: "version_conflict" } });
+      }
+      expect(await h.call("kvGet", target)).toEqual({
+        found: true,
+        value: "current",
+      });
+      await h.call("kvClear", { artifactId, expectedVersion: 2 });
+      expect(await h.call("kvGet", target)).toEqual({ found: false });
+    } finally {
+      h.off();
+    }
+  });
   it("binds capabilities to both the loaded and latest version, not to untrusted call fields", async () => {
     const h = pageHarness();
     try {

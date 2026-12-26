@@ -1065,6 +1065,7 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
           artifactId,
           args.string("key"),
           args.raw("value"),
+          args.optionalInteger("expectedVersion"),
         );
       },
     ),
@@ -1076,7 +1077,11 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvDelete"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvDelete(artifactId, args.string("key"));
+        return await artifacts.kvDelete(
+          artifactId,
+          args.string("key"),
+          args.optionalInteger("expectedVersion"),
+        );
       },
     ),
 
@@ -1087,7 +1092,10 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
       async (args): Promise<ArtifactResults["kvClear"]> => {
         const artifactId = args.string("artifactId");
         checkKvRate(artifactId);
-        return await artifacts.kvClear(artifactId);
+        return await artifacts.kvClear(
+          artifactId,
+          args.optionalInteger("expectedVersion"),
+        );
       },
     ),
 

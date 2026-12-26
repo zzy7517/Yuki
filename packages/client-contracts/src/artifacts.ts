@@ -409,9 +409,14 @@ export interface ArtifactArgs {
     toVersion: number;
   };
   kvGet: { artifactId: string; key: string };
-  kvSet: { artifactId: string; key: string; value: unknown };
-  kvDelete: { artifactId: string; key: string };
-  kvClear: { artifactId: string };
+  kvSet: {
+    artifactId: string;
+    key: string;
+    value: unknown;
+    expectedVersion?: number;
+  };
+  kvDelete: { artifactId: string; key: string; expectedVersion?: number };
+  kvClear: { artifactId: string; expectedVersion?: number };
   kvList: { artifactId: string };
 }
 
