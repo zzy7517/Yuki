@@ -405,7 +405,6 @@ export function RuntimePicker(
               ? (choice) => {
                   if (props.disabled) return;
                   props.onSelectRuntime?.(choice);
-                  props.onClose();
                 }
               : undefined
           }

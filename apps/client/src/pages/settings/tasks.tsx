@@ -299,40 +299,44 @@ export function TaskSettings(
           <If
             when={
               perHost() &&
-              taskHostScope &&
-              taskHostScope.choices().length > 1 &&
               (hasDispatch() ||
-                (hasReviewerSetting() && host.can("tasks.skipBugReview")))
+                (hasReviewerSetting() && host.can("tasks.skipBugReview"))) &&
+              taskHostScope &&
+              taskHostScope.choices().length > 1
+                ? taskHostScope
+                : undefined
             }
           >
-            <View
-              testID="task-host-scope"
-              style={{
-                ...row,
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: space[12],
-                flexWrap: "wrap",
-                paddingHorizontal: space[16],
-                paddingTop: space[12],
-                paddingBottom: space[4],
-              }}
-            >
-              <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                <Label
-                  variant="small"
-                  tone="mutedInk"
-                  weight={weight.medium}
-                  lines={1}
-                >
-                  {uiText("taskHostRouting")}
-                </Label>
-                <Label variant="caption" tone="muted">
-                  {uiText("taskHostRoutingHint")}
-                </Label>
+            {(hostScope) => (
+              <View
+                testID="task-host-scope"
+                style={{
+                  ...row,
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: space[12],
+                  flexWrap: "wrap",
+                  paddingHorizontal: space[16],
+                  paddingTop: space[12],
+                  paddingBottom: space[4],
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                  <Label
+                    variant="small"
+                    tone="mutedInk"
+                    weight={weight.medium}
+                    lines={1}
+                  >
+                    {uiText("taskHostRouting")}
+                  </Label>
+                  <Label variant="caption" tone="muted">
+                    {uiText("taskHostRoutingHint")}
+                  </Label>
+                </View>
+                <SettingsHostPicker scope={hostScope()} edit phone={phone()} />
               </View>
-              <SettingsHostPicker scope={taskHostScope!} edit phone={phone()} />
-            </View>
+            )}
           </If>
           <Each of={[activeMachineId() ?? ""]} key={(id) => id}>
             {(machine) => (

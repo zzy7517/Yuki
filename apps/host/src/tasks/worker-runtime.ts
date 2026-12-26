@@ -584,12 +584,8 @@ export function reviewResolver(
           : { ...spec, assignee: agent.id };
       } else {
         const tier = saved && "tier" in saved ? saved.tier : taskTier;
-        if (tier) {
-          if (saved && "tier" in saved) {
-            spec = { ...spec, tier };
-          } else if (routing.read(target)[tier]?.length) {
-            spec = { ...spec, tier };
-          }
+        if (tier && routing.read(target)[tier]?.length) {
+          spec = { ...spec, tier };
         }
       }
     }

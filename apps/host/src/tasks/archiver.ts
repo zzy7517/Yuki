@@ -109,6 +109,34 @@ function tierAgentIds(config: TaskDispatchTiersConfig): Set<string> {
   return ids;
 }
 
+function requireOrdinaryMachineAgent(
+  agents: Pick<Agents, "require">,
+  agentId: string,
+  machineId: string | undefined,
+  primaryMachineId: string | undefined,
+  kind: "dispatch" | "reviewer",
+): void {
+  const agent = agents.require(agentId);
+  if (agent.systemRole) {
+    throw new Error(
+      kind === "reviewer"
+        ? "Choose an ordinary reviewer"
+        : "Choose an ordinary agent for dispatch tiers",
+    );
+  }
+  if (
+    machineId !== undefined &&
+    primaryMachineId !== undefined &&
+    (agent.machineId ?? primaryMachineId) !== machineId
+  ) {
+    throw new Error(
+      kind === "reviewer"
+        ? "Choose an ordinary reviewer on the selected machine"
+        : "Choose an agent on the selected machine",
+    );
+  }
+}
+
 const HOUR = 60 * 60 * 1000;
 
 const DEFAULT_DRAFT_TIMEOUT: TaskDraftTimeout = {
@@ -271,9 +299,13 @@ export function saveBoardSettings(
     const kept = tierAgentIds(currentGlobalTiers);
     for (const id of tierAgentIds(tiers)) {
       if (kept.has(id)) continue;
-      if (agents.require(id).systemRole) {
-        throw new Error("Choose an ordinary agent for dispatch tiers");
-      }
+      requireOrdinaryMachineAgent(
+        agents,
+        id,
+        undefined,
+        primaryMachineId,
+        "dispatch",
+      );
     }
   }
   const tiersByHost = input.dispatchTiersByHost;
@@ -295,16 +327,13 @@ export function saveBoardSettings(
       );
       for (const id of tierAgentIds(hostTiers)) {
         if (kept.has(id)) continue;
-        const agent = agents.require(id);
-        if (agent.systemRole) {
-          throw new Error("Choose an ordinary agent for dispatch tiers");
-        }
-        if (
-          primaryMachineId !== undefined &&
-          (agent.machineId ?? primaryMachineId) !== machineId
-        ) {
-          throw new Error("Choose an agent on the selected machine");
-        }
+        requireOrdinaryMachineAgent(
+          agents,
+          id,
+          machineId,
+          primaryMachineId,
+          "dispatch",
+        );
       }
     }
   }
@@ -317,8 +346,15 @@ export function saveBoardSettings(
   if (reviewer != null) {
     if (!isDefaultBugReviewer(reviewer))
       throw new Error("Choose one default bug reviewer");
-    if ("agentId" in reviewer && agents.require(reviewer.agentId).systemRole)
-      throw new Error("Choose an ordinary reviewer");
+    if ("agentId" in reviewer) {
+      requireOrdinaryMachineAgent(
+        agents,
+        reviewer.agentId,
+        undefined,
+        primaryMachineId,
+        "reviewer",
+      );
+    }
     if ("tier" in reviewer && !nextGlobalTiers[reviewer.tier]?.length)
       throw new Error("Choose a configured review tier");
   }
@@ -332,16 +368,13 @@ export function saveBoardSettings(
     for (const [machineId, hostReviewer] of Object.entries(reviewerByHost)) {
       if (hostReviewer === null) continue;
       if ("agentId" in hostReviewer) {
-        const agent = agents.require(hostReviewer.agentId);
-        if (agent.systemRole) throw new Error("Choose an ordinary reviewer");
-        if (
-          primaryMachineId !== undefined &&
-          (agent.machineId ?? primaryMachineId) !== machineId
-        ) {
-          throw new Error(
-            "Choose an ordinary reviewer on the selected machine",
-          );
-        }
+        requireOrdinaryMachineAgent(
+          agents,
+          hostReviewer.agentId,
+          machineId,
+          primaryMachineId,
+          "reviewer",
+        );
       } else {
         const effective = dispatchTiersForMachine(
           {
