@@ -1,46 +1,23 @@
-# 023 Worker 收到成功回执，重启后 Leader 没收到请示和汇报
+# 023: Worker 收到成功回执，重启后 Leader 没收到请示和汇报
 
 2026-12-26 · 架构审查，主机基线 `218ce6fa`
 
 ## 发生了什么
 
-Worker 连续调用 `ask_leader` 和 `report_to_leader`，两个工具都返回已发送。
-合批定时器触发前关闭主机，再打开同一数据目录。
-全局 Leader 门聊天没有收到消息，也没有对应的收件箱条目。
-
-Leader 正忙或已达到滑动窗口限额时，内存中的等待时间更长。
-如果写聊天时出错，也没有下一次尝试。
-向在办父 Worker 投递的路径独立，不经过这个合批器。
+Worker 调用 `ask_leader` 和 `report_to_leader` 都收到「已发送」。若主机在合批定时器触发前退出，重启后全局 Leader 的聊天里看不到请示和汇报，收件箱也没有汇报记录。
 
 ## 根因
 
-[工具](../apps/host/src/tasks/tools.ts) 将消息交给
-[LeaderReportBatcher](../apps/host/src/tasks/leader-report-batcher.ts) 后立即返回。
-合批器仅保留内存数组。关闭时取消计时并清空数组符合关机静默要求，
-但重开以后没有任何可恢复的记录。
-
-投递时先取走整批，再写门聊天，最后写收件箱。
-任一步骤抛错都只记录日志。直接重放整批还可能重复已经写好的聊天行，
-且原本的限流时间会随进程消失。
+- [工具](../apps/host/src/tasks/tools.ts)把消息交给 [LeaderReportBatcher](../apps/host/src/tasks/leader-report-batcher.ts) 就返回成功。待发消息只存在内存中，Leader 忙碌或触发限流时等待更久，关机就会丢失。
+- 合批器先移除整批消息，再依次写聊天和收件箱。写入失败只记日志，若直接重放整批，又可能重复写入聊天。
 
 ## 修复
 
-[迁移 0078](../apps/host/src/migrations/0078-leader-delivery.sql) 增加待投递事件和投递时间。
-[LeaderDelivery](../apps/host/src/tasks/leader-delivery.ts) 先落库，再返回已排队回执。
-启动时按事件序号恢复，重新检查接收者、执行轮次和任务状态。
-已读、被替代、重复或过期的事件从持久队列一起移除。
-
-[Engine.deliver](../apps/host/src/conversations/engine.ts) 在同一事务写入门聊天行、
-可恢复的排队回复、汇报收件箱、限流时间并消费事件 ID。
-提交后才启动回复和推送更新。事务失败时保留待投递事件，延迟重试。
-关机仍会取消定时器，无须唤醒 Leader 来排空队列。
-
-[回归测试](../apps/host/test/leader-outbox.test.ts) 让两种工具共用一批，
-跨关机重启后用 SQLite 触发器使收件箱写入失败。解除故障后只收到一条合并消息。
-另一条测试覆盖忙碌和限流期间的多次重启，确认等待中的事件没有提前唤醒或消失。
+- [迁移 0078](../apps/host/src/migrations/0078-leader-delivery.sql) 增加待投递事件和投递时间。[LeaderDelivery](../apps/host/src/tasks/leader-delivery.ts) 落库后才返回「已排队」，重启时按序恢复并复核接收者、轮次和任务状态。
+- [Engine.deliver](../apps/host/src/conversations/engine.ts) 在同一事务内写入聊天、待处理回复、汇报收件箱和限流时间，并移除已投递事件。提交后才唤醒 Leader，失败则保留事件重试。
+- [回归测试](../apps/host/test/leader-outbox.test.ts)在重启后让收件箱写入失败，解除故障后只收到一条合并消息。另在忙碌和限流期间多次重启，确认消息不会丢失或提前投递。
 
 ## 记住什么
 
-- 允许调用者结束工作的回执，其含义必须与持久状态一致。
-- 合批和限流只决定何时尝试。写入目标与消费事件必须一起提交。
-- 验证重试时要故意让最后一步失败，检查前面的写入是否一起回滚。
+1. 明确区分「已排队」和「已送达」，每种回执都要有重启后可核对的记录。
+2. 验证重试时让最后一步写入失败，检查前面的写入是否一起回滚、重试后是否只投递一次。
