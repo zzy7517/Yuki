@@ -2849,6 +2849,181 @@ describe("later status", () => {
     }
   });
 
+  it("preserves updatedAt, lastActivityAt, and list order when parking to later or closing to done/cancelled without breaking live sync or archiveStale", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, conversation } = await place(world);
+      const { tasks } = await make(world, {
+        conversationId: conversation.id,
+        tasks: [
+          { title: "Old parked", assignee: agent.id },
+          { title: "Old finished", assignee: agent.id },
+          { title: "Old cancelled", assignee: agent.id },
+          { title: "Old parent", assignee: agent.id },
+          { title: "Old child", assignee: agent.id, under: 3 },
+          { title: "Recent active", assignee: agent.id },
+        ],
+      });
+      const [parked, doneTask, cancelledTask, parentTask, childTask, recent] =
+        tasks;
+      await Promise.all(tasks.map((task) => page(world, task.id)));
+
+      // Age the older tasks by 30 days (both task.updated_at and task_activity.created_at).
+      const oldAt = Date.now() - 30 * DAY;
+      const olderIds = [
+        parked!.id,
+        doneTask!.id,
+        cancelledTask!.id,
+        parentTask!.id,
+        childTask!.id,
+      ];
+      for (const [index, id] of olderIds.entries()) {
+        const at = oldAt + index * 1_000;
+        world.host.store.run(
+          "UPDATE task SET created_at = ?, updated_at = ? WHERE id = ?",
+          at,
+          at,
+          id,
+        );
+        world.host.store.run(
+          "UPDATE task_activity SET created_at = ? WHERE task_id = ?",
+          at,
+          id,
+        );
+      }
+      // Push refreshed snapshot so the client sees the aged timestamps and ordering.
+      await update(world, recent!.id, { title: "Recent active!" });
+      await until(
+        () => listed(world)[0]?.id === recent!.id,
+        "recent task to lead the board",
+      );
+
+      const snapshotOf = (id: string) => {
+        const row = world.host.product.tasks.board
+          .list()
+          .find((item) => item.id === id);
+        expect(row).toBeDefined();
+        return {
+          updatedAt: row!.updatedAt,
+          lastActivityAt: row!.lastActivityAt,
+        };
+      };
+      const parkedBefore = snapshotOf(parked!.id);
+      const doneBefore = snapshotOf(doneTask!.id);
+      const cancelledBefore = snapshotOf(cancelledTask!.id);
+      const parentBefore = snapshotOf(parentTask!.id);
+      const childBefore = snapshotOf(childTask!.id);
+      const orderBefore = listed(world).map((item) => item.id);
+
+      // 1. Moving an old task to later keeps updatedAt & lastActivityAt intact, keeps list order,
+      //    still pushes live wire state with status/nextAction = 'later', and logs status activity.
+      await update(world, parked!.id, { status: "later" });
+      await until(
+        () =>
+          listed(world).find((item) => item.id === parked!.id)?.status ===
+          "later",
+        "live wire sync to deliver later status without updatedAt change",
+      );
+      const parkedAfter = listed(world).find((item) => item.id === parked!.id)!;
+      expect(parkedAfter.status).toBe("later");
+      expect(parkedAfter.nextAction).toBe("later");
+      expect(parkedAfter.updatedAt).toBe(parkedBefore.updatedAt);
+      expect(parkedAfter.lastActivityAt).toBe(parkedBefore.lastActivityAt);
+      expect(listed(world).map((item) => item.id)).toEqual(orderBefore);
+      expect(activity(world, parked!.id).at(-1)).toMatchObject({
+        kind: "status",
+        data: { from: "todo", to: "later" },
+      });
+
+      // 2. Moving a subtask to later leaves both child and parent timestamps & order unchanged.
+      await update(world, childTask!.id, { status: "later" });
+      await until(
+        () =>
+          listed(world).find((item) => item.id === childTask!.id)?.status ===
+          "later",
+        "subtask later status to sync",
+      );
+      expect(snapshotOf(childTask!.id)).toEqual(childBefore);
+      expect(snapshotOf(parentTask!.id)).toEqual(parentBefore);
+      expect(listed(world)[0]?.id).toBe(recent!.id);
+
+      // 3. Moving old tasks to done / cancelled preserves updatedAt & lastActivityAt and does not
+      //    jump them to the top, while recording completedAt and fresh status activity.
+      await update(world, doneTask!.id, { status: "done" });
+      await update(world, cancelledTask!.id, { status: "cancelled" });
+      await until(
+        () =>
+          listed(world).find((item) => item.id === doneTask!.id)?.status ===
+            "done" &&
+          listed(world).find((item) => item.id === cancelledTask!.id)
+            ?.status === "cancelled",
+        "done and cancelled statuses to sync",
+      );
+      const doneAfter = listed(world).find((item) => item.id === doneTask!.id)!;
+      const cancelledAfter = listed(world).find(
+        (item) => item.id === cancelledTask!.id,
+      )!;
+      expect(doneAfter.updatedAt).toBe(doneBefore.updatedAt);
+      expect(doneAfter.lastActivityAt).toBe(doneBefore.lastActivityAt);
+      expect(doneAfter.completedAt).toBeGreaterThan(doneBefore.updatedAt);
+      expect(cancelledAfter.updatedAt).toBe(cancelledBefore.updatedAt);
+      expect(cancelledAfter.lastActivityAt).toBe(
+        cancelledBefore.lastActivityAt,
+      );
+      expect(listed(world).map((item) => item.id)).toEqual(orderBefore);
+
+      // 4. archiveStale MUST NOT immediately archive old tasks that were just marked done/cancelled
+      //    (or parked in later), because task_activity records the status transition timestamp.
+      const now = Date.now();
+      expect(world.host.product.tasks.board.archiveStale(3, now)).toEqual([]);
+      // Four days after closing, done and cancelled tasks archive normally, while later never does.
+      const archivedIds = world.host.product.tasks.board.archiveStale(
+        3,
+        now + 4 * DAY,
+      );
+      expect(archivedIds.sort()).toEqual(
+        [cancelledTask!.id, doneTask!.id].sort(),
+      );
+
+      // 5. Leaving later (manual status change or user comment) DOES refresh updatedAt & lastActivityAt.
+      await update(world, parked!.id, { status: "in_progress" });
+      await until(
+        () => listed(world)[0]?.id === parked!.id,
+        "resumed task to jump to the top",
+      );
+      const resumed = listed(world).find((item) => item.id === parked!.id)!;
+      expect(resumed.updatedAt).toBeGreaterThan(parkedBefore.updatedAt);
+      expect(resumed.lastActivityAt).toBeGreaterThan(
+        parkedBefore.lastActivityAt!,
+      );
+
+      await world.host.product.tasks.board.postMessage(
+        childTask!.id,
+        "Picking this back up",
+        { kind: "user", agentId: null },
+        { deliver: false },
+      );
+      await until(
+        () => listed(world)[0]?.id === childTask!.id,
+        "commented later task to wake and move to top",
+      );
+      const commented = listed(world).find(
+        (item) => item.id === childTask!.id,
+      )!;
+      expect(commented.status).toBe("in_progress");
+      expect(commented.updatedAt).toBeGreaterThan(childBefore.updatedAt);
+      expect(commented.lastActivityAt).toBeGreaterThan(
+        childBefore.lastActivityAt!,
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("migration 0070 preserves existing tasks, foreign keys, and AUTOINCREMENT high-water mark", async () => {
     const { mkdtempSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");

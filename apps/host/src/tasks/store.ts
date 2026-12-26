@@ -451,6 +451,22 @@ const activityOf = (
 };
 
 /**
+ * Statuses whose pure transition parks or closes a task without representing new active work:
+ * entering them keeps `updated_at` intact and is excluded from `last_activity_at` ordering.
+ * The `task_activity` status entry is still written with `Date.now()` for timeline audit,
+ * `completedAt`, inbox clearing, and `archiveStale` quiet-period tracking.
+ */
+const QUIET_TRANSITION_STATUSES = [
+  "later",
+  "done",
+  "cancelled",
+] as const satisfies readonly BoardTaskStatus[];
+
+const QUIET_TRANSITION_SQL = QUIET_TRANSITION_STATUSES.map(
+  (status) => `'${status}'`,
+).join(", ");
+
+/**
  * A task with its comment count and its executor's newest run's status, start and why it waits,
  * which the board and every card show: a mentioned agent answering is not the task running.
  */
@@ -469,7 +485,13 @@ const SELECT_TASK = `
            (SELECT a.created_at FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'status'
              ORDER BY a.rowid DESC LIMIT 1)
          END AS completed_at,
-         (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id) AS last_activity_at,
+         (SELECT MAX(a.created_at) FROM task_activity a
+           WHERE a.task_id = t.id
+             AND NOT (
+               a.kind = 'status'
+               AND json_valid(a.data)
+               AND json_extract(a.data, '$.to') IN (${QUIET_TRANSITION_SQL})
+             )) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
          (SELECT r.id FROM task_run r
            WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
@@ -720,6 +742,12 @@ export class TaskStore {
         }),
       ]);
     if (entries.length === 0 && !pinnedChanged) return before;
+    const quietStatusOnly =
+      entries.length === 1 &&
+      entries[0]?.[0] === "status" &&
+      !pinnedChanged &&
+      next.status !== before.status &&
+      QUIET_TRANSITION_STATUSES.some((status) => status === next.status);
     this.#store.transaction(() => {
       this.#store.run(
         `UPDATE task
@@ -731,7 +759,7 @@ export class TaskStore {
         next.status,
         next.conversationId,
         next.pinned ? 1 : 0,
-        Date.now(),
+        quietStatusOnly ? before.updatedAt : Date.now(),
         id,
       );
       for (const [kind, data] of entries) this.#log(id, kind, actor, { data });
