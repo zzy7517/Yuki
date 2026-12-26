@@ -1354,6 +1354,7 @@ describe("host schedules", () => {
   ) {
     const calls: { method: string; params: Record<string, unknown> }[] = [];
     const runs: RemoteScheduleRun[] = [];
+    let manual: RemoteScheduleRun;
     const machineId = "shared";
     let existing:
       | { id: string; owner?: { projectId: string; directoryId: string } }
@@ -1365,12 +1366,14 @@ describe("host schedules", () => {
           "schedules.pullRuns",
           "schedules.upsert",
           "schedules.delete",
+          "schedules.runNow",
           ...(kind === "bound" ? ["schedules.bind"] : []),
         ],
       },
       request: async (method: string, params: Record<string, unknown>) => {
         calls.push({ method, params });
         if (method === "schedules.bind") return { bound: true };
+        if (method === "schedules.runNow") return { run: manual };
         if (method === "schedules.pullRuns")
           return { runs, schedules: [existing] };
         if (method === "schedules.sync") await onSync?.();
@@ -1433,26 +1436,120 @@ describe("host schedules", () => {
               ? "other"
               : project.directories[0]!.id,
         };
+      manual = {
+        ...remoteReceipt("manual", id, 2),
+        trigger: "manual",
+        cwd: "/srv/shared",
+      };
+      const foreign = {
+        name: schedule.name,
+        prompt: schedule.prompt,
+        cron: schedule.cron,
+        timezone: schedule.timezone,
+        maxRuns: schedule.maxRuns,
+        archiveOnFinish: schedule.archiveOnFinish,
+        cwd: "/srv/gone",
+        owner: { projectId: "other", directoryId: "other", agentId: null },
+      };
       if (kind === "conflicting receipt") {
-        const run = remoteReceipt("foreign", id, 1);
-        run.definition = {
-          name: schedule.name,
-          prompt: schedule.prompt,
-          cron: schedule.cron,
-          timezone: schedule.timezone,
-          maxRuns: schedule.maxRuns,
-          archiveOnFinish: schedule.archiveOnFinish,
-          cwd: run.cwd,
-          owner: { projectId: "other", directoryId: "other", agentId: null },
-        };
-        runs.push(run);
+        runs.push({ ...remoteReceipt("foreign", id, 1), definition: foreign });
       }
-      return { h, machineId, project, id, schedule, calls, connection };
+      return {
+        h,
+        machineId,
+        project,
+        id,
+        schedule,
+        calls,
+        connection,
+        manual,
+        foreign,
+      };
     } catch (error) {
       h.close();
       throw error;
     }
   }
+
+  it.each(["bound", "known"] as const)(
+    "verifies and sends the paused plan before a manual SSH run (%s)",
+    async (kind) => {
+      const { h, id, calls, manual } = remoteSchedule(kind);
+      try {
+        h.schedules.store.update(id, {
+          status: "paused",
+          pausedAt: 2,
+          nextRunAt: null,
+        });
+        const result = await h.schedules.runNow(id);
+        expect(result).toMatchObject({
+          schedule: { id, status: "paused", nextRunAt: null, runCount: 0 },
+          run: { id: manual.id, trigger: "manual" },
+        });
+        expect(calls.map((call) => call.method)).toEqual([
+          kind === "bound" ? "schedules.bind" : "schedules.pullRuns",
+          "schedules.upsert",
+          "schedules.runNow",
+          "schedules.pullRuns",
+        ]);
+        expect(calls[1]?.params.schedule).toMatchObject({
+          id,
+          status: "paused",
+        });
+        expect(calls.at(-1)?.params).toEqual({ ackRunIds: [manual.id] });
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it.each(["bound", "known"] as const)(
+    "does not import or acknowledge a mismatched manual SSH receipt (%s)",
+    async (kind) => {
+      const { h, id, calls, manual, foreign } = remoteSchedule(kind);
+      try {
+        if (kind === "bound") manual.scheduleId = "another-plan";
+        else manual.definition = foreign;
+        await expect(h.schedules.runNow(id)).rejects.toMatchObject({
+          problem: { code: "bad_state" },
+        });
+        expect(calls.at(-1)?.method).toBe("schedules.runNow");
+        expect(h.schedules.store.getRun(manual.id)).toBeUndefined();
+      } finally {
+        h.close();
+      }
+    },
+  );
+
+  it("does not start watching SSH machines again after the scheduler stops", () => {
+    let notify: ((machineId: string) => void) | undefined;
+    const unwatch = vi.fn();
+    const ssh = {
+      list: () => [{ machineId: "shared" }],
+      onChange(handler: (machineId: string) => void) {
+        notify = handler;
+        return () => {
+          notify = undefined;
+        };
+      },
+      watch: vi.fn(() => unwatch),
+      program: () => null,
+    };
+    const h = createHarness({
+      clock: () => 1,
+      sshOverride: ssh as unknown as SshHosts,
+    });
+    try {
+      notify?.("shared");
+      expect(ssh.watch).toHaveBeenCalledTimes(1);
+      h.schedules.stop();
+      notify?.("shared");
+      expect(ssh.watch).toHaveBeenCalledTimes(1);
+    } finally {
+      h.close();
+    }
+    expect(unwatch).toHaveBeenCalledTimes(1);
+  });
 
   it("resends the bound snapshot when a project is archived during sync", async () => {
     const sent = Promise.withResolvers<void>();
@@ -1893,6 +1990,110 @@ describe("host schedules", () => {
       h.close();
     }
   });
+
+  it("allows a paused local plan to run manually just once at a time", async () => {
+    const h = createHarness({
+      clock: () => Date.parse("2026-06-01T09:00:00Z"),
+      runner: async () => ({
+        output: "Checked",
+        error: null,
+        nativeSessionId: null,
+      }),
+    });
+    try {
+      const { id } = await h.schedules.createSchedule({
+        projectId: h.project.id,
+        agentId: h.agent.id,
+        prompt: "Check the repo",
+        cron: "0 9 * * *",
+        initialStatus: "paused",
+        maxRuns: 1,
+      });
+      const [first, duplicate] = await Promise.allSettled([
+        h.schedules.runNow(id),
+        h.schedules.runNow(id),
+      ]);
+      expect(first.status).toBe("fulfilled");
+      expect(duplicate).toMatchObject({
+        status: "rejected",
+        reason: { problem: { code: "busy" } },
+      });
+      expect(h.schedules.runningLocal()).toEqual([]);
+      expect(h.schedules.getView(id)).toMatchObject({
+        status: "paused",
+        nextRunAt: null,
+      });
+      expect(h.schedules.listRuns(id)).toMatchObject([
+        { trigger: "manual", status: "succeeded" },
+      ]);
+      expect(h.schedules.store.countCompletedRuns(id)).toBe(0);
+    } finally {
+      h.close();
+    }
+  });
+
+  it.each([
+    {
+      scenario: "missing directory",
+      status: "completed",
+      error: "Working directory no longer exists",
+    },
+    {
+      scenario: "failed worktree",
+      status: "active",
+      error: expect.stringContaining("Failed to create isolated git worktree"),
+    },
+    { scenario: "pause before stat returns", status: "active", error: null },
+  ])(
+    "does not run in the original checkout on local setup failure ($scenario)",
+    async ({ scenario, status, error }) => {
+      let now = Date.parse("2026-06-01T09:00:00Z");
+      const runner = vi.fn(async () => ({
+        output: "unexpected",
+        error: null,
+        nativeSessionId: null,
+      }));
+      const h = createHarness({ clock: () => now, runner });
+      try {
+        const schedule = await h.schedules.createSchedule({
+          projectId: h.project.id,
+          agentId: h.agent.id,
+          prompt: "Check in isolation",
+          cron: "* * * * *",
+          isolation: "worktree",
+        });
+        if (scenario === "failed worktree") {
+          // A new repository has no HEAD to check out.
+          execFileSync("git", ["init", "-q"], {
+            cwd: h.repoDir,
+            env: gitEnv(process.env),
+          });
+        } else {
+          rmSync(h.repoDir, { recursive: true });
+        }
+        now += 60_000;
+        const tick = h.schedules.tick(now);
+        if (scenario === "pause before stat returns") {
+          await h.schedules.pauseSchedule(schedule.id);
+          await h.schedules.resumeSchedule(schedule.id);
+        }
+        await tick;
+        await h.schedules.waitForIdle();
+        expect(runner).not.toHaveBeenCalled();
+        expect(h.schedules.runningLocal()).toEqual([]);
+        expect(h.schedules.getView(schedule.id)?.status).toBe(status);
+        expect(h.schedules.listRuns(schedule.id)).toMatchObject(
+          error === null ? [] : [{ status: "failed", error }],
+        );
+        expect(h.inbox.list("open")).toMatchObject(
+          error === null ? [] : [{ kind: "schedule", status: "failed" }],
+        );
+      } finally {
+        await h.schedules.waitForIdle();
+        h.close();
+      }
+    },
+  );
 
   it("caps concurrent local scheduled runs in tick() and drains remaining due schedules oldest-first", async () => {
     let clock = Date.parse("2026-06-01T09:00:00.000Z");

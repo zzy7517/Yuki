@@ -3,7 +3,7 @@
  * - `list_schedules`: read-only list in scope, or inspect one schedule (`id`) with full prompt,
  *   creator provenance, next 5 upcoming runs, and recent runs.
  * - `manage_schedule`: `action: "create" | "update" | "pause" | "resume" | "delete"` backed
- *   directly by `HostSchedules` (100% reusing local/SSH scheduling, SQLite store, Inbox, and UI).
+ *   by the same schedule operations as the client.
  */
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import {
@@ -22,7 +22,7 @@ import type { Agents } from "../agents";
 import type { ConversationRecord } from "../conversations/store";
 import { effectiveDirectoriesOf, type ProjectRecord } from "../projects";
 import { resolveCodeProject } from "../tasks/discovery";
-import type { HostSchedules } from "./index";
+import type { SchedulePlans } from "./context";
 
 export const AGENT_MIN_SCHEDULE_INTERVAL_MINUTES = 5;
 export const AGENT_MAX_ACTIVE_SCHEDULES_PER_PROJECT = 10;
@@ -54,17 +54,7 @@ export interface ScheduleGuardrailLimits {
 }
 
 export interface ScheduleToolsDeps {
-  readonly schedules: Pick<
-    HostSchedules,
-    | "listViews"
-    | "getView"
-    | "createSchedule"
-    | "updateSchedule"
-    | "pauseSchedule"
-    | "resumeSchedule"
-    | "deleteSchedule"
-    | "listRuns"
-  >;
+  readonly schedules: SchedulePlans;
   readonly projects: {
     get(id: string): ProjectRecord | undefined;
     list(): ProjectRecord[];
