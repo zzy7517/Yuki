@@ -1,9 +1,12 @@
-import type {
-  BoardTaskStatus,
-  CaptainOperationView,
-  InboxItemView,
-  InteractionView,
-  RoutineSummary,
+import {
+  isTaskPinnable,
+  TASK_STATUSES,
+  type BoardTaskStatus,
+  type BoardTaskView,
+  type CaptainOperationView,
+  type InboxItemView,
+  type InteractionView,
+  type RoutineSummary,
 } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import type { Point } from "nsh";
@@ -252,6 +255,24 @@ export function Pending(props: {
       />
     );
   }
+  const canPinInboxItem = (item: InboxItemView): boolean => {
+    const taskId = inboxTaskId(item);
+    if (!taskId || !host.can("tasks.update")) return false;
+    const active = host.tasks().find((entry) => entry.id === taskId);
+    if (active) return isTaskPinnable(active);
+    const archived = host
+      .section<BoardTaskView[]>("tasks", "archived")
+      ?.find((entry) => entry.id === taskId);
+    if (archived) return isTaskPinnable(archived);
+    return (
+      item.status !== null &&
+      (TASK_STATUSES as readonly string[]).includes(item.status) &&
+      isTaskPinnable({
+        status: item.status as BoardTaskStatus,
+        archivedAt: null,
+      })
+    );
+  };
   const held = () => stored().find((item) => item.id === menu()?.id);
   /** Everything the page's list would hold: the rows, then the list's tail. */
   const listed = () => rows().length + proposals().length + reports().length;
@@ -536,11 +557,11 @@ export function Pending(props: {
             onSnooze={(choice) => void snooze([item().id], snoozeUntil(choice))}
             onCustom={() => customFor.set(item().id)}
             onTogglePin={
-              inboxTaskId(item()) && host.can("tasks.update")
+              canPinInboxItem(item())
                 ? () =>
                     void host.action(() =>
                       host.call("tasks", "update", {
-                        taskId: item().taskId!,
+                        taskId: inboxTaskId(item())!,
                         pinned: !item().pinned,
                       }),
                     )

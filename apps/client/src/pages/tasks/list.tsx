@@ -1,9 +1,10 @@
 import {
+  compareTaskPinned,
   isExecutingRunStatus,
   type BoardTaskView,
 } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { Disclosure } from "../../ui";
 import {
   colors,
@@ -108,7 +109,9 @@ export function PhoneTaskList(props: {
       <Each of={phoneGroups}>
         {(group) => {
           const entries = () =>
-            props.tasks.filter((task) => phoneTaskGroup(task) === group().name);
+            props.tasks
+              .filter((task) => phoneTaskGroup(task) === group().name)
+              .sort(compareTaskPinned);
           const open = () => !group().fold || expanded().includes(group().name);
           const heading = () => (
             <>
@@ -418,9 +421,10 @@ export function TabletTaskList(props: {
     Date.now() - task.updatedAt >= 86_400_000
       ? taskDay(task.updatedAt)
       : relativeTime(task.updatedAt);
+  const ordered = computed(() => [...props.tasks].sort(compareTaskPinned));
   return (
     <SmoothScroll style={grow} scrollbar={false}>
-      <Each of={props.tasks} key={(task) => task.id}>
+      <Each of={ordered()} key={(task) => task.id}>
         {(task) => (
           <View
             role="button"

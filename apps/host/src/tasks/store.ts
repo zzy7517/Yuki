@@ -22,6 +22,7 @@ import type {
 import {
   commentEntry,
   isTaskDispatch,
+  isTaskPinnable,
   conversationData,
   statusData,
   stripTaskActivityMessageData,
@@ -401,7 +402,12 @@ const recordOf = (
   comments: row.comments,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
-  pinned: row.pinned === 1,
+  pinned:
+    row.pinned === 1 &&
+    isTaskPinnable({
+      status: row.status as BoardTaskStatus,
+      archivedAt: row.archived_at,
+    }),
   ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
   lastActivityAt: row.last_activity_at ?? row.created_at,
   archivedAt: row.archived_at,
@@ -704,10 +710,8 @@ export class TaskStore {
         changes.conversationId === undefined
           ? before.conversationId
           : changes.conversationId,
-      pinned:
-        changes.pinned === undefined ? before.pinned === true : changes.pinned,
+      pinned: false,
     };
-    const pinnedChanged = next.pinned !== (before.pinned === true);
     const entries: [TaskActivityKind, Record<string, unknown>][] = [];
     if (next.title !== before.title)
       entries.push([
@@ -741,14 +745,25 @@ export class TaskStore {
           to: next.conversationId,
         }),
       ]);
+    const willRevive = before.archivedAt != null && entries.length > 0;
+    const requestedPinned =
+      changes.pinned === undefined ? before.pinned === true : changes.pinned;
+    next.pinned =
+      requestedPinned &&
+      isTaskPinnable({
+        status: next.status,
+        archivedAt: willRevive ? null : before.archivedAt,
+      });
+    const pinnedChanged = next.pinned !== (before.pinned === true);
     if (entries.length === 0 && !pinnedChanged) return before;
-    const quietStatusOnly =
-      entries.length === 1 &&
-      entries[0]?.[0] === "status" &&
-      !pinnedChanged &&
-      next.status !== before.status &&
-      QUIET_TRANSITION_STATUSES.some((status) => status === next.status);
+    const preserveUpdatedAt =
+      entries.length === 0 ||
+      (entries.length === 1 &&
+        entries[0]?.[0] === "status" &&
+        next.status !== before.status &&
+        QUIET_TRANSITION_STATUSES.some((status) => status === next.status));
     this.#store.transaction(() => {
+      for (const [kind, data] of entries) this.#log(id, kind, actor, { data });
       this.#store.run(
         `UPDATE task
             SET title = ?, description = ?, description_attachments = ?, status = ?, conversation_id = ?, pinned = ?, updated_at = ?
@@ -759,10 +774,9 @@ export class TaskStore {
         next.status,
         next.conversationId,
         next.pinned ? 1 : 0,
-        quietStatusOnly ? before.updatedAt : Date.now(),
+        preserveUpdatedAt ? before.updatedAt : Date.now(),
         id,
       );
-      for (const [kind, data] of entries) this.#log(id, kind, actor, { data });
     });
     return this.get(id);
   }
@@ -989,7 +1003,7 @@ export class TaskStore {
   ): void {
     this.#store.transaction(() => {
       this.#store.run(
-        "UPDATE task SET archived_at = ?, archived_by = ?, updated_at = ? WHERE id = ?",
+        "UPDATE task SET archived_at = ?, archived_by = ?, pinned = 0, updated_at = ? WHERE id = ?",
         at,
         by,
         at,
@@ -1003,7 +1017,7 @@ export class TaskStore {
   unarchive(id: string, actor: TaskActor, data: Record<string, unknown>): void {
     this.#store.transaction(() => {
       this.#store.run(
-        "UPDATE task SET archived_at = NULL, archived_by = NULL, updated_at = ? WHERE id = ?",
+        "UPDATE task SET archived_at = NULL, archived_by = NULL, pinned = 0, updated_at = ? WHERE id = ?",
         Date.now(),
         id,
       );
@@ -1052,7 +1066,7 @@ export class TaskStore {
       if (Array.isArray(stopped) && stopped.includes(runId)) return;
     }
     this.#store.run(
-      "UPDATE task SET archived_at = NULL, archived_by = NULL WHERE id = ?",
+      "UPDATE task SET archived_at = NULL, archived_by = NULL, pinned = 0 WHERE id = ?",
       taskId,
     );
     this.#log(

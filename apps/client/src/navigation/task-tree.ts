@@ -1,5 +1,7 @@
 import {
+  compareTaskPinned,
   isExecutingRunStatus,
+  isTaskPinnable,
   type BoardTaskView,
   type ProjectView,
 } from "@yuki/client-contracts";
@@ -44,7 +46,7 @@ export function taskTree(
       task,
       children: [],
       visible: false,
-      pinned: !!task.pinned,
+      pinned: task.pinned === true && isTaskPinnable(task),
       activity: Math.max(
         task.createdAt,
         task.runStartedAt ?? 0,
@@ -120,7 +122,7 @@ export function taskTree(
     .filter((node) => node.visible)
     .sort(
       (a, b) =>
-        Number(b.pinned) - Number(a.pinned) ||
+        compareTaskPinned(a, b) ||
         (options.sort === "az"
           ? compareGroupNames(a.task.title, b.task.title)
           : b.activity - a.activity) ||

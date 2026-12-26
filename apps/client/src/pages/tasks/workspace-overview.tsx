@@ -21,6 +21,7 @@ import {
   colors,
   focusRing,
   grow,
+  Icon,
   Label,
   row,
   type Layout,
@@ -400,6 +401,16 @@ function OverviewRow(props: {
           >
             {task().title}
           </Label>
+          <If when={task().pinned === true}>
+            <View
+              testID={`overview-pin-mark-${task().id}`}
+              accessibilityLabel={uiText("taskPriorityPinned")}
+              tooltip={hint(uiText("taskPriorityPinned"), c)}
+              style={{ flexShrink: 0 }}
+            >
+              <Icon name="pin" size={icon.sm} tone="muted" />
+            </View>
+          </If>
           <If when={!props.compact && impact()}>
             <Label variant="caption" tone="muted">
               {impact()}

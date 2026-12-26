@@ -133,3 +133,38 @@ test("an unavailable parent cannot hide an unscheduled child or pull it into ano
   const tree = taskTree(tasks, { ...defaults, excluded: new Set(["hidden"]) });
   expect(numbers(tree)).toEqual([3, 2]);
 });
+
+test("pinned tasks and parents with pinned children float to top while ignoring unpinnable stale pins", () => {
+  const tasks = [
+    row(10, { title: "Alpha", updatedAt: 100 }),
+    row(20, { title: "Beta", updatedAt: 50, pinned: true }),
+    row(30, { title: "Gamma parent", updatedAt: 20 }),
+    row(31, {
+      title: "Pinned child",
+      parentId: "30",
+      updatedAt: 10,
+      pinned: true,
+    }),
+    row(40, {
+      title: "Stale later pin",
+      status: "later",
+      updatedAt: 90,
+      pinned: true,
+    }),
+    row(50, {
+      title: "Stale done pin",
+      status: "done",
+      updatedAt: 95,
+      pinned: true,
+    }),
+  ];
+  const recentTree = taskTree(tasks, defaults);
+  expect(numbers(recentTree)).toEqual([20, 30, 31, 10, 40]);
+  // Parent bubbles up because of pinned child, without marking the parent task itself as pinned.
+  expect(recentTree.nodes.get("30")?.pinned).toBe(true);
+  expect(recentTree.nodes.get("30")?.task.pinned).toBeUndefined();
+  expect(recentTree.nodes.get("40")?.pinned).toBe(false);
+
+  const azTree = taskTree(tasks, { ...defaults, sort: "az", history: true });
+  expect(numbers(azTree)).toEqual([20, 30, 31, 10, 50, 40]);
+});

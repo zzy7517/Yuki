@@ -1,6 +1,6 @@
 import type { Layout } from "../../components";
 import { cleanup, computed, signal, View } from "nsh";
-import { colors, Label, row } from "../../components";
+import { colors, Icon, Label, row } from "../../components";
 import { canHover } from "../../components/menu";
 import { hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
@@ -17,7 +17,7 @@ import {
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
-import { Disclosure, Tooltip } from "../../ui";
+import { Disclosure, hint, Tooltip } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { taskExecutorRuntime } from "../tasks/facts";
 import {
@@ -449,6 +449,8 @@ export function LeaderTasks(props: {
                     <View style={{ ...row, gap: space[8], minWidth: 0 }}>
                       <View
                         style={{
+                          ...row,
+                          gap: space[4],
                           flex: 1,
                           minWidth: 0,
                           ...(showAction() ? { paddingRight: space[40] } : {}),
@@ -459,9 +461,20 @@ export function LeaderTasks(props: {
                           tone={titleTone()}
                           weight={titleWeight()}
                           lines={1}
+                          style={{ minWidth: 0, flexShrink: 1 }}
                         >
                           {task().title}
                         </Label>
+                        <If when={task().pinned === true}>
+                          <View
+                            testID={`leader-task-pin-mark-${task().id}`}
+                            accessibilityLabel={uiText("taskPriorityPinned")}
+                            tooltip={hint(uiText("taskPriorityPinned"), c)}
+                            style={{ flexShrink: 0 }}
+                          >
+                            <Icon name="pin" size={icon.sm} tone="muted" />
+                          </View>
+                        </If>
                       </View>
                       <View
                         testID={`leader-task-time-${task().id}`}

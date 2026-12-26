@@ -1,8 +1,9 @@
-import type {
-  CaptainOperationView,
-  BoardTaskView,
-  ConversationSummary,
-  GlobalLeaderView,
+import {
+  compareTaskPinned,
+  type CaptainOperationView,
+  type BoardTaskView,
+  type ConversationSummary,
+  type GlobalLeaderView,
 } from "@yuki/client-contracts";
 import type { JSX, Point, ScrollRef, ViewRef } from "nsh";
 import type { Layout } from "../components";
@@ -342,6 +343,7 @@ export function ChatList(
         tasks.push(task);
         result.set(task.projectId, tasks);
       }
+      for (const tasks of result.values()) tasks.sort(compareTaskPinned);
     }
     return result;
   });

@@ -7,7 +7,11 @@ import type {
   ProjectView,
   ViewCore,
 } from "@yuki/client-contracts";
-import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
+import {
+  executorOf,
+  isExecutingRunStatus,
+  isTaskPinnable,
+} from "@yuki/client-contracts";
 import type { MotionSpec, Point, ViewRef } from "nsh";
 import {
   cleanup,
@@ -492,6 +496,9 @@ interface TaskLayout {
   toggle: (id: string) => void;
 }
 
+const taskMenuWidth = 172;
+const taskSheetHeaderHeight = 36;
+
 function ProjectTask(props: {
   layout?: TaskLayout | undefined;
   task: BoardTaskView;
@@ -505,6 +512,8 @@ function ProjectTask(props: {
   const tabs = () => taskTabs(host, props.task.id);
   const selected = () =>
     props.selectedTask === props.task.id && tabs().activeId() === MAIN_TAB_ID;
+  const menu = signal<Point | undefined>(undefined);
+  const canPin = () => isTaskPinnable(props.task) && host.can("tasks.update");
   const hovered = signal(false);
   const focused = signal(false);
   // Quiet `later` tasks visually recede in the sidebar without folding or reordering,
@@ -599,178 +608,268 @@ function ProjectTask(props: {
             </If>
           </View>
         </If>
-        <View
-          ref={(node) => {
-            target = node;
-          }}
-          testID={`project-task-${props.task.id}`}
-          role="button"
-          accessibilityLabel={title()}
-          accessibilityHint={hintText()}
-          accessibilityState={{ selected: selected() }}
-          tooltip={hint(`${title()} · ${hintText()}`, c)}
-          onPress={() => {
-            tabs().select(MAIN_TAB_ID);
-            props.onPress();
-          }}
-          onMouseEnter={() => setHovered(true)}
-          onMouseLeave={() => setHovered(false)}
-          onFocusIn={() => setFocused(true)}
-          onFocusOut={() => setFocused(false)}
-          focusVisibleStyle={focusRing(c(), "inset")}
-          hoverStyle={{
-            backgroundColor: selected() ? c().selected : c().selectedSoft,
-          }}
-          style={{
-            ...row,
-            ...hoverFade(),
-            flex: 1,
-            minWidth: 0,
-            paddingHorizontal: space[8],
-            gap: space[8],
-            height: metadata() ? space[48] : space[32],
-            cursor: "pointer",
-            borderRadius: radius.md,
-            backgroundColor: selected() ? c().selected : "transparent",
-          }}
-        >
+        <View style={{ ...row, position: "relative", flex: 1, minWidth: 0 }}>
           <View
-            testID={`task-status-${props.task.id}`}
-            style={{
-              width: icon.sm,
-              alignItems: "center",
-              flexShrink: 0,
-              opacity: recededOpacity(),
+            ref={(node) => {
+              target = node;
             }}
-          >
-            <If
-              when={streaming()}
-              else={
-                <If
-                  when={
-                    running(props.task) ||
-                    (props.task.status === "in_progress" && problem(props.task))
+            testID={`project-task-${props.task.id}`}
+            role="button"
+            accessibilityLabel={title()}
+            accessibilityHint={hintText()}
+            accessibilityState={{ selected: selected() }}
+            tooltip={hint(`${title()} · ${hintText()}`, c)}
+            onPress={() => {
+              tabs().select(MAIN_TAB_ID);
+              props.onPress();
+            }}
+            onContextMenu={(event: { position: Point }) => {
+              if (canPin()) menu.set(event.position);
+            }}
+            onLongPress={
+              touchScreen
+                ? (event: { position: Point }) => {
+                    if (canPin()) menu.set(event.position);
                   }
-                  else={
-                    <TaskGlyph
-                      status={props.task.status}
-                      size={icon.sm}
-                      tone={receded() ? "faint" : undefined}
-                      testID={`task-status-glyph-${props.task.id}`}
-                    />
-                  }
-                >
-                  <StatusDot
-                    size={icon.sm}
-                    color={problem(props.task) ? c().red : c().blue}
-                    running={running(props.task)}
-                    failed={problem(props.task)}
-                    testID={`task-status-dot-${props.task.id}`}
-                  />
-                </If>
-              }
-            >
-              <TaskStreamingRing
-                size={icon.sm}
-                color={c().blue}
-                testID={`task-streaming-${props.task.id}`}
-              />
-            </If>
-          </View>
-          <If when={runtime()}>
-            {(id) => (
-              <RuntimeMark
-                runtime={id()}
-                size={avatar.sm}
-                monochrome={receded()}
-                testID={`task-runtime-${props.task.id}-${id()}`}
-              />
-            )}
-          </If>
-          <View
-            testID={`task-title-${props.task.id}`}
+                : undefined
+            }
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
+            onFocusIn={() => setFocused(true)}
+            onFocusOut={() => setFocused(false)}
+            focusVisibleStyle={focusRing(c(), "inset")}
+            hoverStyle={{
+              backgroundColor: selected() ? c().selected : c().selectedSoft,
+            }}
             style={{
+              ...row,
+              ...hoverFade(),
               flex: 1,
               minWidth: 0,
-              opacity: recededOpacity(),
+              paddingHorizontal: space[8],
+              gap: space[8],
+              height: metadata() ? space[48] : space[32],
+              cursor: "pointer",
+              borderRadius: radius.md,
+              backgroundColor: selected() ? c().selected : "transparent",
             }}
           >
-            <Label
-              variant="small"
-              tone={selected() ? "ink" : receded() ? "faint" : "mutedInk"}
-              weight={selected() ? weight.medium : weight.regular}
-              lines={1}
-            >
-              {props.layout ? title() : props.task.title}
-            </Label>
-            <If when={metadata()}>
-              <Label
-                lines={1}
-                variant="caption"
-                tone={receded() ? "faint" : "muted"}
-              >
-                {metadata()}
-              </Label>
-            </If>
-          </View>
-          <If when={count()}>
             <View
-              style={{ ...row, gap: space[4], flexShrink: 0 }}
-              accessibilityLabel={uiText(
-                branch()?.children.some((child) => !child.task.parentId)
-                  ? "sidebarRelatedTasks"
-                  : "sidebarChildren",
-                { count: count() },
-              )}
-            >
-              <If when={folded() && branch()?.active}>
-                <StatusDot color={c().blue} running />
-                <Label variant="caption" tone="muted">
-                  {branch()?.active}
-                </Label>
-              </If>
-              <If when={folded() && branch()?.alerts}>
-                <AlertMark
-                  label={uiText("projectTaskAlerts", {
-                    count: branch()?.alerts ?? 0,
-                  })}
-                  testID={`child-alert-${props.task.id}`}
-                />
-              </If>
-              <If when={!folded() || !branch()?.active}>
-                <Label variant="caption" tone="muted">
-                  {count()}
-                </Label>
-              </If>
-            </View>
-          </If>
-          <If when={problem(props.task) || props.task.status === "in_review"}>
-            <View
-              testID={
-                problem(props.task) ? `task-alert-${props.task.id}` : undefined
-              }
-              style={{ flexShrink: 0 }}
-            >
-              <Label
-                variant="caption"
-                tone={problem(props.task) ? "red" : "warning"}
-              >
-                {state()}
-              </Label>
-            </View>
-          </If>
-          <If when={!props.layout && quietLater()}>
-            <View
-              testID={`task-later-${props.task.id}`}
+              testID={`task-status-${props.task.id}`}
               style={{
+                width: icon.sm,
+                alignItems: "center",
                 flexShrink: 0,
                 opacity: recededOpacity(),
               }}
             >
-              <Label variant="caption" tone={receded() ? "faint" : "muted"}>
-                {state()}
-              </Label>
+              <If
+                when={streaming()}
+                else={
+                  <If
+                    when={
+                      running(props.task) ||
+                      (props.task.status === "in_progress" &&
+                        problem(props.task))
+                    }
+                    else={
+                      <TaskGlyph
+                        status={props.task.status}
+                        size={icon.sm}
+                        tone={receded() ? "faint" : undefined}
+                        testID={`task-status-glyph-${props.task.id}`}
+                      />
+                    }
+                  >
+                    <StatusDot
+                      size={icon.sm}
+                      color={problem(props.task) ? c().red : c().blue}
+                      running={running(props.task)}
+                      failed={problem(props.task)}
+                      testID={`task-status-dot-${props.task.id}`}
+                    />
+                  </If>
+                }
+              >
+                <TaskStreamingRing
+                  size={icon.sm}
+                  color={c().blue}
+                  testID={`task-streaming-${props.task.id}`}
+                />
+              </If>
             </View>
+            <If when={runtime()}>
+              {(id) => (
+                <RuntimeMark
+                  runtime={id()}
+                  size={avatar.sm}
+                  monochrome={receded()}
+                  testID={`task-runtime-${props.task.id}-${id()}`}
+                />
+              )}
+            </If>
+            <View
+              testID={`task-title-${props.task.id}`}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                opacity: recededOpacity(),
+              }}
+            >
+              <Label
+                variant="small"
+                tone={selected() ? "ink" : receded() ? "faint" : "mutedInk"}
+                weight={selected() ? weight.medium : weight.regular}
+                lines={1}
+              >
+                {props.layout ? title() : props.task.title}
+              </Label>
+              <If when={metadata()}>
+                <Label
+                  lines={1}
+                  variant="caption"
+                  tone={receded() ? "faint" : "muted"}
+                >
+                  {metadata()}
+                </Label>
+              </If>
+            </View>
+            <If when={props.task.pinned === true}>
+              <View
+                testID={`task-pin-mark-${props.task.id}`}
+                accessibilityLabel={uiText("taskPriorityPinned")}
+                tooltip={hint(uiText("taskPriorityPinned"), c)}
+                style={{ flexShrink: 0 }}
+              >
+                <Icon
+                  name="pin"
+                  size={icon.sm}
+                  tone={selected() ? "mutedInk" : "muted"}
+                />
+              </View>
+            </If>
+            <If when={count()}>
+              <View
+                style={{ ...row, gap: space[4], flexShrink: 0 }}
+                accessibilityLabel={uiText(
+                  branch()?.children.some((child) => !child.task.parentId)
+                    ? "sidebarRelatedTasks"
+                    : "sidebarChildren",
+                  { count: count() },
+                )}
+              >
+                <If when={folded() && branch()?.active}>
+                  <StatusDot color={c().blue} running />
+                  <Label variant="caption" tone="muted">
+                    {branch()?.active}
+                  </Label>
+                </If>
+                <If when={folded() && branch()?.alerts}>
+                  <AlertMark
+                    label={uiText("projectTaskAlerts", {
+                      count: branch()?.alerts ?? 0,
+                    })}
+                    testID={`child-alert-${props.task.id}`}
+                  />
+                </If>
+                <If when={!folded() || !branch()?.active}>
+                  <Label variant="caption" tone="muted">
+                    {count()}
+                  </Label>
+                </If>
+              </View>
+            </If>
+            <If when={problem(props.task) || props.task.status === "in_review"}>
+              <View
+                testID={
+                  problem(props.task)
+                    ? `task-alert-${props.task.id}`
+                    : undefined
+                }
+                style={{ flexShrink: 0 }}
+              >
+                <Label
+                  variant="caption"
+                  tone={problem(props.task) ? "red" : "warning"}
+                >
+                  {state()}
+                </Label>
+              </View>
+            </If>
+            <If when={!props.layout && quietLater()}>
+              <View
+                testID={`task-later-${props.task.id}`}
+                style={{
+                  flexShrink: 0,
+                  opacity: recededOpacity(),
+                }}
+              >
+                <Label variant="caption" tone={receded() ? "faint" : "muted"}>
+                  {state()}
+                </Label>
+              </View>
+            </If>
+          </View>
+          <If when={canPin() ? menu() : undefined}>
+            {(at) => (
+              <View
+                style={{
+                  position: "absolute",
+                  left: at().x,
+                  top: at().y,
+                  width: 1,
+                  height: 1,
+                }}
+              >
+                <MenuFrame
+                  open
+                  offset={0}
+                  onOpenChange={(open) => {
+                    if (!open) menu.set(undefined);
+                  }}
+                  popupStyle={{
+                    width: taskMenuWidth,
+                    paddingVertical: space[4],
+                  }}
+                  sheetHeader={
+                    <View
+                      style={{
+                        ...row,
+                        height: taskSheetHeaderHeight,
+                        paddingHorizontal: space[16],
+                      }}
+                    >
+                      <Label
+                        variant="small"
+                        tone="muted"
+                        lines={1}
+                        style={{ flex: 1 }}
+                      >
+                        {title()}
+                      </Label>
+                    </View>
+                  }
+                  trigger={<View style={{ width: 1, height: 1 }} />}
+                >
+                  <ActionItem
+                    label={uiText(
+                      props.task.pinned
+                        ? "taskPriorityUnpin"
+                        : "taskPriorityPin",
+                    )}
+                    onSelect={() => {
+                      menu.set(undefined);
+                      void host.action(() =>
+                        host.call("tasks", "update", {
+                          taskId: props.task.id,
+                          pinned: !(props.task.pinned === true),
+                        }),
+                      );
+                    }}
+                  />
+                </MenuFrame>
+              </View>
+            )}
           </If>
         </View>
       </View>

@@ -3083,4 +3083,212 @@ describe("later status", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces pin invariants without touching updatedAt, auto-clears on later/done/cancelled/archive, and self-heals dirty rows", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, conversation } = await place(world);
+      const { tasks } = await make(world, {
+        conversationId: conversation.id,
+        tasks: [
+          { title: "Pin toggle", assignee: agent.id },
+          { title: "To later", assignee: agent.id },
+          { title: "To done", assignee: agent.id },
+          { title: "To cancelled", assignee: agent.id },
+          { title: "To archive", assignee: agent.id },
+          { title: "Newest active", assignee: agent.id },
+        ],
+      });
+      const [
+        toggleTask,
+        laterTask,
+        doneTask,
+        cancelledTask,
+        archiveTask,
+        newestTask,
+      ] = tasks;
+      await Promise.all(tasks.map((task) => page(world, task.id)));
+
+      // Age the first five tasks so newestTask leads the chronological list.
+      const oldAt = Date.now() - 10 * DAY;
+      for (const [index, task] of [
+        toggleTask!,
+        laterTask!,
+        doneTask!,
+        cancelledTask!,
+        archiveTask!,
+      ].entries()) {
+        const at = oldAt + index * 1_000;
+        world.host.store.run(
+          "UPDATE task SET created_at = ?, updated_at = ? WHERE id = ?",
+          at,
+          at,
+          task.id,
+        );
+        world.host.store.run(
+          "UPDATE task_activity SET created_at = ? WHERE task_id = ?",
+          at,
+          task.id,
+        );
+      }
+      await update(world, newestTask!.id, { title: "Newest active!" });
+      await until(
+        () => listed(world)[0]?.id === newestTask!.id,
+        "newest task to lead the board",
+      );
+
+      const snapshotOf = (id: string) => {
+        const row = world.host.product.tasks.board
+          .list()
+          .find((item) => item.id === id);
+        expect(row).toBeDefined();
+        return {
+          updatedAt: row!.updatedAt,
+          lastActivityAt: row!.lastActivityAt,
+          activityCount: activity(world, id).length,
+        };
+      };
+      const orderBefore = listed(world).map((item) => item.id);
+      const toggleBefore = snapshotOf(toggleTask!.id);
+
+      // 1. Pin and unpin keep updatedAt, lastActivityAt, and list order intact, with zero activity noise.
+      await update(world, toggleTask!.id, { pinned: true });
+      await until(
+        () =>
+          listed(world).find((item) => item.id === toggleTask!.id)?.pinned ===
+          true,
+        "pinned: true to sync live without touching updatedAt",
+      );
+      expect(snapshotOf(toggleTask!.id)).toEqual(toggleBefore);
+      expect(listed(world).map((item) => item.id)).toEqual(orderBefore);
+
+      await update(world, toggleTask!.id, { pinned: false });
+      await until(
+        () =>
+          listed(world).find((item) => item.id === toggleTask!.id)?.pinned ===
+          false,
+        "pinned: false to sync live without touching updatedAt",
+      );
+      expect(snapshotOf(toggleTask!.id)).toEqual(toggleBefore);
+      expect(listed(world).map((item) => item.id)).toEqual(orderBefore);
+
+      // 2. Pinning then transitioning to later / done / cancelled clears pinned and preserves updatedAt.
+      for (const [task, nextStatus] of [
+        [laterTask!, "later"],
+        [doneTask!, "done"],
+        [cancelledTask!, "cancelled"],
+      ] as const) {
+        const before = snapshotOf(task.id);
+        await update(world, task.id, { pinned: true });
+        await until(
+          () =>
+            listed(world).find((item) => item.id === task.id)?.pinned === true,
+          `${task.id} to be pinned`,
+        );
+        await update(world, task.id, { status: nextStatus });
+        await until(
+          () =>
+            listed(world).find((item) => item.id === task.id)?.status ===
+              nextStatus &&
+            listed(world).find((item) => item.id === task.id)?.pinned === false,
+          `${task.id} to clear pinned on ${nextStatus}`,
+        );
+        const after = listed(world).find((item) => item.id === task.id)!;
+        expect(after.pinned).toBe(false);
+        expect(after.updatedAt).toBe(before.updatedAt);
+        expect(after.lastActivityAt).toBe(before.lastActivityAt);
+        expect(
+          world.host.store.value<number>(
+            "SELECT pinned FROM task WHERE id = ?",
+            task.id,
+          ),
+        ).toBe(0);
+      }
+
+      // 3. Archiving a pinned task clears pinned in SQLite so unarchiving never resurrects it.
+      await update(world, archiveTask!.id, { pinned: true });
+      await until(
+        () =>
+          listed(world).find((item) => item.id === archiveTask!.id)?.pinned ===
+          true,
+        "archiveTask to be pinned",
+      );
+      await archive(world, archiveTask!.id);
+      await putAway(world, 1);
+      expect(
+        world.host.store.value<number>(
+          "SELECT pinned FROM task WHERE id = ?",
+          archiveTask!.id,
+        ),
+      ).toBe(0);
+      expect(archived(world)[0]?.pinned).toBe(false);
+
+      // Concurrent pinned: true on an archived task silently normalizes to false and does not revive it.
+      const archivedPin = await update(world, archiveTask!.id, {
+        pinned: true,
+      });
+      expect(archivedPin.task.pinned).toBe(false);
+      expect(archivedPin.task.archivedAt).not.toBeNull();
+
+      await world.call<TaskResults["unarchive"]>("tasks", "unarchive", {
+        taskId: archiveTask!.id,
+      });
+      await until(
+        () => listed(world).some((item) => item.id === archiveTask!.id),
+        "unarchived task to return to board",
+      );
+      expect(
+        listed(world).find((item) => item.id === archiveTask!.id)?.pinned,
+      ).toBe(false);
+
+      // 4. Concurrent pinned: true on later / done / cancelled tasks silently normalizes to false without throwing.
+      for (const task of [laterTask!, doneTask!, cancelledTask!]) {
+        const res = await update(world, task.id, { pinned: true });
+        expect(res.task.pinned).toBe(false);
+        expect(
+          world.host.store.value<number>(
+            "SELECT pinned FROM task WHERE id = ?",
+            task.id,
+          ),
+        ).toBe(0);
+      }
+
+      // 5. Historical dirty SQLite rows (pinned = 1 on later/archived) self-heal on read and stay unpinned on unarchive.
+      world.host.store.run(
+        "UPDATE task SET pinned = 1 WHERE id = ?",
+        laterTask!.id,
+      );
+      expect(world.host.product.tasks.board.detail(laterTask!.id)?.pinned).toBe(
+        false,
+      );
+
+      await archive(world, doneTask!.id);
+      await putAway(world, 1);
+      world.host.store.run(
+        "UPDATE task SET pinned = 1 WHERE id = ?",
+        doneTask!.id,
+      );
+      expect(world.host.product.tasks.board.detail(doneTask!.id)?.pinned).toBe(
+        false,
+      );
+      await world.call<TaskResults["unarchive"]>("tasks", "unarchive", {
+        taskId: doneTask!.id,
+      });
+      expect(world.host.product.tasks.board.detail(doneTask!.id)?.pinned).toBe(
+        false,
+      );
+      expect(
+        world.host.store.value<number>(
+          "SELECT pinned FROM task WHERE id = ?",
+          doneTask!.id,
+        ),
+      ).toBe(0);
+    } finally {
+      await world.stop();
+    }
+  });
 });

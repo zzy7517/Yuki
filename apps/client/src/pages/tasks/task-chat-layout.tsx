@@ -1,4 +1,8 @@
-import type { NativeChildView, WorkspaceTarget } from "@yuki/client-contracts";
+import {
+  isTaskPinnable,
+  type NativeChildView,
+  type WorkspaceTarget,
+} from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
@@ -206,6 +210,26 @@ export function TaskChatLayout(props: {
     state.task()?.runs.findLast((run) => run.agentId === null)?.sessionTitle;
   const actionSize = () => (state.phone() ? control.touch : control.md);
   const details = signal(false);
+  const pinning = signal(false);
+  const canPinTask = () => {
+    const item = state.task();
+    return (
+      item !== undefined && isTaskPinnable(item) && host.can("tasks.update")
+    );
+  };
+  const togglePin = () => {
+    const item = state.task();
+    if (!item || !isTaskPinnable(item) || pinning()) return;
+    pinning.set(true);
+    void host
+      .action(() =>
+        host.call("tasks", "update", {
+          taskId: props.id,
+          pinned: !(item.pinned === true),
+        }),
+      )
+      .finally(() => pinning.set(false));
+  };
   const title = () => `#${state.task()?.number} ${state.task()?.title}`;
   const context = (): string => {
     const dispatch = state.task()?.dispatch;
@@ -282,23 +306,22 @@ export function TaskChatLayout(props: {
                   />
                 )}
               </If>
-              <If when={!state.task()?.archivedAt && host.can("tasks.update")}>
+              <If when={compact() && canPinTask()}>
                 <Button
+                  testID="task-pin-popover-button"
                   label={uiText(
                     state.task()?.pinned
                       ? "taskPriorityUnpin"
                       : "taskPriorityPin",
                   )}
+                  icon="pin"
                   tone="ghost"
+                  selected={state.task()?.pinned === true}
                   size={actionSize()}
+                  disabled={pinning()}
                   onPress={() => {
-                    const currentPinned = state.task()?.pinned === true;
-                    void host.action(() =>
-                      host.call("tasks", "update", {
-                        taskId: props.id,
-                        pinned: !currentPinned,
-                      }),
-                    );
+                    details.set(false);
+                    togglePin();
                   }}
                 />
               </If>
@@ -349,6 +372,32 @@ export function TaskChatLayout(props: {
                     compact
                     align="end"
                   />
+                  <If
+                    when={
+                      !compact() &&
+                      isTaskPinnable(item()) &&
+                      host.can("tasks.update")
+                    }
+                  >
+                    <Button
+                      testID="task-pin-button"
+                      label={uiText(
+                        item().pinned ? "taskPriorityUnpin" : "taskPriorityPin",
+                      )}
+                      tooltip={uiText(
+                        item().pinned ? "taskPriorityUnpin" : "taskPriorityPin",
+                      )}
+                      icon="pin"
+                      iconOnly
+                      tone="ghost"
+                      selected={item().pinned === true}
+                      labelTone={item().pinned === true ? "ink" : "muted"}
+                      hoverTone="ink"
+                      size={actionSize()}
+                      disabled={pinning()}
+                      onPress={togglePin}
+                    />
+                  </If>
                   <If
                     when={
                       !compact() &&

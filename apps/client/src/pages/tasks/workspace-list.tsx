@@ -1,4 +1,8 @@
-import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
+import {
+  compareTaskPinned,
+  type BoardTaskStatus,
+  type BoardTaskView,
+} from "@yuki/client-contracts";
 import type { Signal } from "nsh";
 import type { Layout } from "../../components";
 import { computed, View } from "nsh";
@@ -6,6 +10,7 @@ import {
   colors,
   focusRing,
   grow,
+  Icon,
   Label,
   row,
   SmoothScroll,
@@ -13,7 +18,7 @@ import {
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Disclosure } from "../../ui";
+import { Disclosure, hint } from "../../ui";
 import { TaskTableRow } from "./list";
 import { progressColor, statusName, TaskGlyph } from "./status";
 import { UsageLine } from "./usage";
@@ -48,7 +53,9 @@ export function TaskWorkspaceList(props: {
   const c = colors();
   const tablet = () => props.layout === "tablet";
   const column = (status: BoardTaskStatus) =>
-    props.items.filter((task) => task.status === status);
+    props.items
+      .filter((task) => task.status === status)
+      .sort(compareTaskPinned);
   /**
    * The tasks under their topmost parent, as deep as they go: a subtask of a subtask is a row
    * three levels in, not an orphan beside its grandparent's heading. A task whose parent the
@@ -92,14 +99,29 @@ export function TaskWorkspaceList(props: {
       (task) =>
         (!!task.subtasks?.total || children.has(task.id)) && atTop(task),
     );
-    const groups = roots.map((parent) => ({ parent, children: under(parent) }));
+    const groups = roots
+      .map((parent) => ({ parent, children: under(parent) }))
+      .sort((a, b) =>
+        compareTaskPinned(
+          {
+            pinned:
+              a.parent.pinned === true ||
+              a.children.some((one) => one.task.pinned === true),
+          },
+          {
+            pinned:
+              b.parent.pinned === true ||
+              b.children.some((one) => one.task.pinned === true),
+          },
+        ),
+      );
     const headed = new Set(groups.map((group) => group.parent.id));
     return {
       groups,
       // What stands alone: at the top of the page, and the head of no group.
-      orphans: props.items.filter(
-        (task) => atTop(task) && !headed.has(task.id),
-      ),
+      orphans: props.items
+        .filter((task) => atTop(task) && !headed.has(task.id))
+        .sort(compareTaskPinned),
     };
   });
   return (
@@ -172,6 +194,16 @@ export function TaskWorkspaceList(props: {
                         >
                           {group().parent.title}
                         </Label>
+                        <If when={group().parent.pinned === true}>
+                          <View
+                            testID={`task-group-pin-mark-${group().parent.id}`}
+                            accessibilityLabel={uiText("taskPriorityPinned")}
+                            tooltip={hint(uiText("taskPriorityPinned"), c)}
+                            style={{ flexShrink: 0 }}
+                          >
+                            <Icon name="pin" size={icon.sm} tone="muted" />
+                          </View>
+                        </If>
                         <Label
                           variant="caption"
                           tone="muted"

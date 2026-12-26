@@ -75,7 +75,11 @@ export function TaskTriageBadges(props: {
         }}
       >
         <If when={props.pinned === true}>
-          <Badge label={uiText("taskPriorityPinned")} tone="warning" />
+          <Badge
+            label={uiText("taskPriorityPinned")}
+            icon="pin"
+            tone="neutral"
+          />
         </If>
         <If when={(props.downstreamBlockCount ?? 0) > 0}>
           <Badge
