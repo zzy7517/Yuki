@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -36,8 +37,8 @@ jobs:
           key: dprint-${{ runner.os }}-${{ hashFiles('dprint.json') }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      # `pnpm lint` (oxlint) is configured and is not in this gate yet.
-      # See docs/development.md.
+      # Full-tree `pnpm lint` (oxlint) still waits for legacy debt cleanup;
+      # `pnpm lint:changed` enforces zero net-new diagnostics on changed files.
       - name: Typecheck host
         run: pnpm typecheck:host
       - name: Typecheck packages
@@ -48,6 +49,12 @@ jobs:
         run: pnpm format:check
       - name: Client UI lint
         run: pnpm lint:client
+      - name: Test incremental lint gate
+        run: node --test scripts/lint-changed.test.mjs
+      - name: Lint changed files
+        run: pnpm lint:changed
+        env:
+          LINT_CHANGED_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
 
   test-host:
     name: Host & package tests (${{ matrix.shard }}/4)

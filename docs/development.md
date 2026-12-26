@@ -34,11 +34,12 @@ PR 与 `main` 上的 GitHub Actions `Commit gate`（`.github/workflows/check.yml
 1. 类型检查：主机 `tsc`、远端程序和各个包的 `tsc`（它们都继承 `tsconfig.base.json`）、客户端 `nsh check`。
 2. `dprint check`。
 3. 现有的 `lint:client`。
-4. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`，4 分片）。
+4. 增量 `pnpm lint:changed`（仅挡变更与新增文件上的新 `oxlint` 违规，不挡旧债）。
+5. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`，4 分片）。
 
 **已在 `Commit gate` 覆盖的测试不需要在本机重复跑**，直接推上 PR 由 CI `Commit gate` 执行并以其全绿结果为准；本机只需按需跑开发调试用的定向测试以及不在 `Commit gate` 里的检查（如 macOS/Windows 专有路径、真实环境/实验 sshd 或原生 LayerFS 验证）。
 
-`pnpm lint`（`oxlint --type-aware --deny-warnings`）已经装上，但还不在这道门里。验收时这一项写成没跑，不能省略。树清完、`pnpm lint` 退出码为 0 之后，再把它接进 `pnpm run check`。
+全量 `pnpm lint`（`oxlint --type-aware --deny-warnings`）已经装上，现有树还过不了，暂不阻断全仓；由 `pnpm lint:changed` 先在 `Commit gate` 中兜底新增与改动文件（新增文件须零违规，改动文件的新增/修改行须零违规）。树清完、全量 `pnpm lint` 退出码为 0 之后，再切换为全仓门禁。
 
 客户端的 `tsconfig.json` 继承 nsh 生成的配置，不继承 `tsconfig.base.json`。更严的编译选项作用在继承基座的那些工程上。客户端源码在 `pnpm lint` 的路径里。
 
@@ -83,7 +84,7 @@ PR 与 `main` 上的 GitHub Actions `Commit gate`（`.github/workflows/check.yml
 
 dprint 和 `client:lint` 仍在。
 
-现有源码还过不了这道命令。配置留在仓库里，`pnpm run check` 先不跑它。树修到 `pnpm lint` 退出码为 0 之后，再接进提交门。
+现有源码还过不了全量 `pnpm lint`，全仓清零前由 `pnpm lint:changed`（`scripts/lint-changed.mjs`）在 `Commit gate` 中拦截新增文件的全部违规与改动文件新增/修改行的新增违规，并核验实际扫描文件数与变更文件数匹配。规则测试用 `node --test scripts/lint-changed.test.mjs`。树修到全量 `pnpm lint` 退出码为 0 之后，再切换为全仓门禁。
 
 ## 可读性检查
 
@@ -96,7 +97,7 @@ dprint 和 `client:lint` 仍在。
 
 ## 架构守卫搜过什么
 
-守卫扫源码，把违规列出来，期望空数组，并有一条故意放进违规调用就会失败的测试。只给已经有唯一合法入口的接缝加守卫。
+守卫扫源码，把违规列出来，期望空数组，并有一条故意放进违规调用就会失败的测试。守卫须与测试或 CI 入口同提交生效，断言实际扫描文件数大于 0，并用负例或变异测试证明规则生效、不会因空扫描静默报绿。只给已经有唯一合法入口的接缝加守卫。
 
 ### 子进程：没有唯一入口，不加守卫
 
