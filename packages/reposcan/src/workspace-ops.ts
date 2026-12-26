@@ -615,10 +615,15 @@ export function selectAutomaticComparisonTarget(
         [...available.refs].filter(([name]) => name.startsWith(remote + "/")),
       )
     : available.refs;
-  const clean = (raw: string | null | undefined): string | undefined => {
-    const trimmed = raw?.trim();
-    if (!trimmed) return undefined;
-    return trimmed.replace(/^refs\/(heads|remotes)\//, "");
+  const branchOfRef = (name: string) =>
+    available.refs.has(name) ? name.slice(name.indexOf("/") + 1) : name;
+  // An explicit or configured branch may share the task prefix. Legacy task references
+  // still encode a dependency in the branch name.
+  const baseline = (raw: string | null | undefined) => {
+    const name = raw?.trim().replace(/^refs\/(heads|remotes)\//, "");
+    return name && taskNumberFromBranch(branchOfRef(name)) === undefined
+      ? name
+      : undefined;
   };
   const expand = (name: string | undefined): string[] => {
     if (!name) return [];
@@ -633,27 +638,20 @@ export function selectAutomaticComparisonTarget(
     }
     return list;
   };
-  const branchOfRef = (name: string) =>
-    available.refs.has(name) ? name.slice(name.indexOf("/") + 1) : name;
-  const isTaskBranchRefName = (name: string): boolean =>
-    isTaskBranchName(branchOfRef(name), options?.taskBranchPrefix);
-  const configuredRaw = clean(options?.defaultBranch);
-  const configured =
-    configuredRaw &&
-    taskNumberFromBranch(branchOfRef(configuredRaw)) === undefined
-      ? configuredRaw
-      : undefined;
-  const hint = clean(options?.base);
-  const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
-  if (options?.explicitBase && safeHint) {
-    const explicit = available.refs.has(safeHint)
-      ? safeHint
-      : expand(safeHint).find((name) => refs.has(name));
+  const hint = baseline(options?.base);
+  if (options?.explicitBase && hint) {
+    const explicit = available.refs.has(hint)
+      ? hint
+      : expand(hint).find((name) => refs.has(name));
     if (explicit) return explicit;
   }
+  const configured = baseline(options?.defaultBranch);
   if (configured) {
     return expand(configured).find((name) => refs.has(name)) ?? null;
   }
+  const isTaskBranchRefName = (name: string): boolean =>
+    isTaskBranchName(branchOfRef(name), options?.taskBranchPrefix);
+  const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
   const candidates = [
     defaults.get((remote ?? "origin") + "/HEAD"),
     ...defaults.values(),

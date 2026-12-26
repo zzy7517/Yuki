@@ -71,6 +71,24 @@ it("respects the configured baseline even when the task prefix overlaps it", () 
   ).toBe("origin/release/stable");
 });
 
+it("prefers an explicit base over the default even when it shares the task prefix", () => {
+  const refs = new Map([
+    ["origin/main", "1"],
+    ["origin/release/stable", "2"],
+  ]);
+  expect(
+    selectAutomaticComparisonTarget(
+      { refs, defaults: new Map() },
+      {
+        taskBranchPrefix: "release",
+        defaultBranch: "main",
+        base: "origin/release/stable",
+        explicitBase: true,
+      },
+    ),
+  ).toBe("origin/release/stable");
+});
+
 it("keeps automatic comparisons on the bound remote, even with an origin HEAD", () => {
   const available = {
     refs: new Map([

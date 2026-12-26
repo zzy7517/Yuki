@@ -31,7 +31,7 @@ const git = (cwd: string, ...args: string[]) =>
 let root: string, web: string, work: string, api: string;
 let db: ReturnType<typeof openDatabase>;
 const chat = { conversationId: "portal" };
-function start() {
+function start(base?: { baseBranch: string; baseTaskNumber?: number }) {
   db = openDatabase(join(root, "settings.sqlite"));
   applyMigrations(
     db,
@@ -47,6 +47,7 @@ function start() {
       {
         id: "task",
         projectId: "portal",
+        ...base,
         workspaceMode: "worktree",
         workspaces: [{ directoryId: "web", path: work }],
       },
@@ -425,6 +426,14 @@ it("rejects unsafe branch names before refspec interpolation", () => {
   expect(isValidBranchRef("a@{0}")).toBe(false);
   expect(isValidBranchRef("bad branch")).toBe(false);
   expect(isValidBranchRef("")).toBe(false);
+});
+
+it("compares a #N dependency against the project default even after the task prefix changes", async () => {
+  git(web, "branch", "team/fix-login");
+  git(work, "fetch", "-q", "origin");
+  db.close();
+  panel = start({ baseBranch: "team/fix-login", baseTaskNumber: 42 });
+  expect((await status()).target).toBe("origin/main");
 });
 
 it("aligns automatic comparison to project default remote branch even if recorded baseRef is a task branch", async () => {

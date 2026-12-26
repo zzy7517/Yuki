@@ -58,6 +58,7 @@ interface TaskWithWorkspaces {
   createdBy?: { agentId: string | null };
   projectId: string | null;
   baseBranch?: string | null;
+  baseTaskNumber?: number;
   workspaceMode: "worktree" | "local";
   workspaces: readonly {
     directoryId: string;
@@ -104,7 +105,7 @@ export type BoundCheckout = Checkout & {
   base: string | null;
   /** Project/directory configured default branch name, if any. */
   defaultBranch?: string | null;
-  /** Whether `base` came from an explicit user-supplied `task.baseBranch`. */
+  /** Only an explicit Git ref takes priority over the project's comparison branch. */
   explicitBase?: boolean;
   taskBranchPrefix?: string;
   /** The binding's own key: what its terminals are listed and reached by. */
@@ -818,7 +819,7 @@ export class TaskWorkspace {
         throw unavailable();
       if (id === first && task.baseBranch) {
         base = task.baseBranch;
-        explicitBase = true;
+        explicitBase = task.baseTaskNumber === undefined;
       } else if (bound?.baseSync?.upstream) {
         base = bound.baseSync.upstream;
       } else if (bound?.baseRef) {
