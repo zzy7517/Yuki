@@ -106,7 +106,7 @@ esac
         url: "https://github.com/team/demo/pull/47",
         state: "OPEN",
         title: "Remote PR",
-        headRefName: "yuki/task-1",
+        headRefName: "yuki/remote-change",
         isCrossRepository: false,
       };
       const setCheck = (conclusion: "FAILURE" | "SUCCESS") =>
@@ -186,6 +186,7 @@ esac
           tasks: [
             {
               title: "Remote change",
+              branchSlug: "remote-change",
               description: "Greet.",
               assignee: agent.id,
             },
@@ -210,14 +211,14 @@ esac
       expect(
         await world.call("taskWorkspace", "pullRequest", {
           taskId,
-          branch: "yuki/task-1",
+          branch: "yuki/remote-change",
         }),
       ).toEqual({ pullRequest: expectedPr });
       const details = () =>
         world.call<TaskWorkspaceResults["pullRequestDetails"]>(
           "taskWorkspace",
           "pullRequestDetails",
-          { taskId, branch: "yuki/task-1" },
+          { taskId, branch: "yuki/remote-change" },
         );
       expect(await details()).toMatchObject({
         details: {
@@ -236,7 +237,7 @@ esac
         await world.host.ssh.workspacePullRequest(host.machineId, {
           root: checkout,
           scope: "test",
-          branch: "yuki/task-1",
+          branch: "yuki/remote-change",
           remoteName: "origin",
         }),
       ).toEqual({ pullRequest: null });
@@ -244,7 +245,7 @@ esac
       expect(
         await world.call("taskWorkspace", "pullRequest", {
           taskId,
-          branch: "yuki/task-1",
+          branch: "yuki/remote-change",
           refresh: true,
         }),
       ).toEqual({ pullRequest: expectedPr });
@@ -287,7 +288,9 @@ esac
       expect(existsSync(join(world.dataDir, "projects"))).toBe(false);
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
         conversationId: conversation.id,
-        tasks: [{ title: "Both", assignee: far.id }],
+        tasks: [
+          { title: "Both", branchSlug: "update-schema", assignee: far.id },
+        ],
       });
       const task = made.tasks[0]!;
       const at = (directoryId: string) =>
@@ -321,12 +324,12 @@ esac
         {
           directory_id: web.primaryDirectoryId,
           path: at(web.primaryDirectoryId!),
-          branch: "yuki/task-1",
+          branch: "yuki/update-schema",
         },
         {
           directory_id: api.id,
           path: at(api.id),
-          branch: "yuki/task-1",
+          branch: "yuki/update-schema",
         },
       ]);
       // Finished: the remote program is asked for both, and both go.
@@ -363,8 +366,7 @@ esac
       await lab.standing(host.id, "connected");
       const { project } = await addProject(host.machineId, "~/repo");
       const far = await farAgent(world, host.machineId);
-      // Another project's task of the same number, as another host leaves one on a repository
-      // it shares: a worktree of the machine's repository on the name that would be this task's.
+      // The preferred branch belongs to an existing worktree on the remote machine.
       const other = join(
         lab.home,
         ".yuki-remote",
@@ -379,7 +381,7 @@ esac
         "worktree",
         "add",
         "-b",
-        "yuki/task-1",
+        "yuki/add-greeting",
         other,
       ]);
       const { tasks } = await world.call<TaskResults["create"]>(
@@ -387,19 +389,25 @@ esac
         "create",
         {
           projectId: project.id,
-          tasks: [{ title: "First", description: "Greet.", assignee: far.id }],
+          tasks: [
+            {
+              title: "First",
+              description: "Greet.",
+              branchSlug: "add-greeting",
+              assignee: far.id,
+            },
+          ],
         },
       );
       const task = tasks[0]!;
       await runIs(world, task.id, "completed");
-      // The next of its names, with the directory's mark in it; the worktree where it always is.
-      const marked = `yuki/task-1-${project.primaryDirectoryId!.replaceAll("-", "").slice(0, 8)}`;
+      // The suffix is the same as on a local checkout.
       expect(
         world.host.store.value<string>(
           "SELECT worktree_branch FROM task WHERE id = ?",
           task.id,
         ),
-      ).toBe(marked);
+      ).toBe("yuki/add-greeting-2");
       expect(
         existsSync(join(lab.home, ".yuki-remote", "worktrees", "task-1")),
       ).toBe(true);

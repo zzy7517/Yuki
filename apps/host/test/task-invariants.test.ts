@@ -626,6 +626,21 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
     }
   });
 
+  it("keeps a suggested branch for direct or confirmed work until the user overrides it", () => {
+    const draft = {
+      title: "登录报错",
+      description: "Details",
+      branchSlug: "fix-login",
+    };
+    expect(taskFromDraft(draft, "ada").branchSlug).toBe("fix-login");
+    expect(taskFromDraft(draft, "bo", { title: "登录异常" }).branchSlug).toBe(
+      "fix-login",
+    );
+    expect(
+      taskFromDraft(draft, "bo", { branchSlug: "fix-sso" }).branchSlug,
+    ).toBe("fix-sso");
+  });
+
   it("keeps draft defaults on confirmation and scopes model edits to the chosen executor", () => {
     const draft = {
       title: "Fix",

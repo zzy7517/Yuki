@@ -1,4 +1,9 @@
 import { BugReviewPicker } from "../tasks/bug-review-picker";
+import {
+  BranchNameField,
+  createBranchName,
+  gitTarget,
+} from "../tasks/branch-name";
 import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   BoardTaskView,
@@ -81,6 +86,21 @@ export function TaskDraftDetail(props: {
       ? props.message.data.title
       : props.message.text;
   const title = signal(initialTitle.trim());
+  const branch = createBranchName(() => {
+    if (!host.can("tasks.confirmDraft")) {
+      return false;
+    }
+    const parent = host.tasks().find((one) => one.id === data().parentId);
+    const chat = host.conversation(props.message.conversationId);
+    const projectId = data().projectId;
+    const id = projectId ?? parent?.projectId ?? chat?.projectId;
+    const target = host.projects().find((project) => project.id === id);
+    const ids =
+      projectId !== undefined && projectId !== ""
+        ? undefined
+        : (parent?.directoryIds ?? chat?.directoryIds);
+    return gitTarget(target, ids);
+  }, data().branchSlug);
   const status = signal<TaskDraftStatus>(draftStatus(data()));
   // Who does the work, as the draft proposed it: what a reader of a draft may still want to change
   // before it is a task (the executor is not fixed until then).
@@ -170,12 +190,14 @@ export function TaskDraftDetail(props: {
   const canConfirm = () =>
     pending() &&
     Boolean(title().trim()) &&
+    branch.valid() &&
     !description.tooLong() &&
     !busy() &&
     // A host that cannot decide a draft has nothing to confirm it with.
     host.can("tasks.confirmDraft") &&
     host.state().status === "open";
   async function confirm() {
+    branch.reveal();
     if (!canConfirm()) return;
     busy.set(true);
     failure.set("");
@@ -197,6 +219,7 @@ export function TaskDraftDetail(props: {
           messageId: props.message.id,
           edits: {
             title: title().trim(),
+            ...branch.args(),
             description: text,
             status: submission.initialStatus,
             ...(host.can("tasks.skipBugReview") &&
@@ -341,6 +364,7 @@ export function TaskDraftDetail(props: {
                 phone={props.phone}
               />
             </FormField>
+            <BranchNameField branch={branch} />
             <FormField label={uiText("status")}>
               <View style={{ ...row }}>
                 <Segmented

@@ -400,6 +400,16 @@ export const settingsMessages = {
     "派单时 · {{tier}} · {{choice}}",
   ],
   taskDraftTimeout: ["Task drafts", "任务草稿"],
+  taskGitBranches: ["Git branches", "Git 分支"],
+  taskBranchPrefix: ["Branch prefix", "分支前缀"],
+  taskPrefixHint: [
+    "Applies to new branches. Omit the trailing slash",
+    "仅用于新分支，末尾不加斜杠",
+  ],
+  taskPrefixInvalid: [
+    "Choose a lowercase prefix such as yuki or team/app",
+    "请输入小写前缀，例如 yuki 或 team/app",
+  ],
   createTasksDirectly: ["Create tasks directly", "直接创建任务"],
   createTasksDirectlyHint: [
     "Agents skip the draft and create the task directly, starting per its status",

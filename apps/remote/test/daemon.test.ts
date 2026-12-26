@@ -1263,6 +1263,29 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(await client.ask("worktree.list", { projectPath: project })).toEqual(
       { worktrees: expect.arrayContaining([project, made]) },
     );
+    const semantic = await client.ask<{
+      path: string;
+      branch: string;
+      baseGone?: true;
+    }>("worktree.create", {
+      projectPath: project,
+      projectId: "p1",
+      number: 77,
+      branchName: "team/add-login",
+      reservedBranches: ["team/add-login"],
+      base: "team/removed-task",
+      baseTaskNumber: 22,
+    });
+    expect(semantic).toMatchObject({
+      branch: "team/add-login-2",
+      baseGone: true,
+    });
+    expect(
+      await client.ask("worktree.remove", {
+        projectPath: project,
+        path: semantic.path,
+      }),
+    ).toEqual({ result: "removed" });
     // A base that names a task's branch which is gone: the worktree starts from the checkout, as
     // it does on the host's own machine, and says so — the rule is asked of this machine's git.
     const fromCheckout = await client.ask<{

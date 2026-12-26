@@ -1077,7 +1077,7 @@ describe.skipIf(LAB === undefined)(
       }
     });
 
-    it("names a task's branch with the project's mark on a machine whose repository has the first name taken by another host's task, as a host on a second data directory finds it", async () => {
+    it("adds a collision suffix when another host already uses a suggested branch on the same machine", async () => {
       const options = {
         taskRuns: true,
         daemonArgs: [
@@ -1124,6 +1124,7 @@ describe.skipIf(LAB === undefined)(
             tasks: [
               {
                 title: "Long",
+                branchSlug: "long-task",
                 description: "Take your time.",
                 assignee: far.id,
                 ...(base === undefined ? {} : { base }),
@@ -1133,7 +1134,7 @@ describe.skipIf(LAB === undefined)(
         );
         return { host, project, task: made.tasks[0]! };
       };
-      // The first host: a task on the machine's repository, on the name every host would give it.
+      // Both hosts request the same name.
       const first = await station("labnvm", options);
       let firstWorktree = "";
       try {
@@ -1155,7 +1156,7 @@ describe.skipIf(LAB === undefined)(
           120_000,
         );
         expect(madeOf(first, task.id)).toMatchObject({
-          worktree_branch: "yuki/task-1",
+          worktree_branch: "yuki/long-task",
         });
         firstWorktree = madeOf(first, task.id)!.worktree_path;
       } finally {
@@ -1178,8 +1179,8 @@ describe.skipIf(LAB === undefined)(
           120_000,
         );
         expect(madeOf(second, task.id)).toEqual({
-          worktree_path: `/home/labnvm/.yuki-remote/worktrees/task-1`,
-          worktree_branch: `yuki/task-1-${project.id.replaceAll("-", "").slice(0, 8)}`,
+          worktree_path: `/home/labnvm/.yuki-remote/worktrees/task-1-${project.primaryDirectoryId?.replaceAll("-", "").slice(0, 8)}`,
+          worktree_branch: "yuki/long-task-2",
         });
         // The first's is in the repository as it was.
         expect(

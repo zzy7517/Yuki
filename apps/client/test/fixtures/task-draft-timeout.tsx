@@ -149,6 +149,7 @@ const runtimesByMachine: Record<string, AgentRuntimeInfo[]> = {
 function FixtureBody() {
   const host = createHost();
   const kept: TaskBoardSettings = {
+    branchPrefix: "yuki",
     archiveAfterDays: 7,
     autoAnswerAsks: false,
     reactToResults: false,

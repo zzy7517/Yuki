@@ -69,13 +69,25 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task(in_review)` 默认把任务送进待验收，启用[附属 Bug Review](#附属-bug-review) 时先等待评审。`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker（透传 `chainDepth` 与消息子类型），否则经纯内存的 [`LeaderReportBatcher`](../../apps/host/src/tasks/leader-report-batcher.ts) 按目标全局 Leader 会话执行 2 秒合批（透传批次最大 `chainDepth`）、3 次/60 秒滑动窗口限流、忙 Leader 保护（待目标会话本轮结算后再投递）、全局 Leader 调用 `get_task(detail="full")` 完整阅读后自动已读去重（`consumeReports`，仅消费已完成轮次的 `worker_report` 并保留历史汇报与 `worker_question`）与刷新前陈旧旧轮/已归档/已取消丢弃，再单次调用 `Engine.deliver` 投递并唤醒全局 Leader（合批中每条 `report_to_leader` 仍在收件箱保持独立行，主机关闭时清理全部定时器）。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
 
-[执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。
+[执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。
+
+### 任务分支
+
+任务编号用于看板、依赖和工作树目录。Git 分支描述工作内容，例如 `yuki/fix-pr-status`。`local` 模式直接使用项目目录。
+
+- [派单工具](../../apps/host/src/tasks/proposals.ts)在 `draft_task` 和 `create_subtask` 中通过可选的 `branch_slug` 建议 2 到 5 个小写英文单词，用短横线连接。用户可以在新建任务或确认草稿时填写或修改 `branchSlug`，清空会移除建议。没有有效建议时使用任务随机 UUID 的前 8 位。主机不复制标题或提示词，也不为命名单独调用模型。
+- [设置](../../apps/client/src/pages/settings/tasks.tsx)中的「Git 分支」可修改前缀，默认 `yuki`，末尾不加斜杠。旧主机未提供 `branchPrefix` 时隐藏这些输入框。改标题或前缀不会重命名已有分支。
+- 首次创建时，[分配器](../../packages/reposcan/src/branches.ts)避开本地分支、同名标签、已知远端跟踪分支和同一仓库其他任务保留的名字。重名依次试 `-2`、`-3`，若已有分支占用了前缀本身，则试 `yuki-2/…`。同一主机通过 Git 仓库的规范标识（`canonical_key`）识别跨项目、跨协议的同一个仓库，对可能重名的分配串行处理，直到写入[任务记录](../../apps/host/src/tasks/store.ts)。下发到执行机的保留列表只包含可能与候选名冲突的分支。
+- 显式起点 `#N` 保存为 `base_task_number`。主机只在当前项目内查找同目录或同一 Git 仓库在另一台执行机上的实际分支。上游还没有分支记录时，首次运行会提示检查起点。历史 `yuki/task-N` 引用仍可解析。
+- 重跑和清理时核对工作树的实际分支，手动改名后沿用新名。每个目录分别保存当前分支和主机分配的 `allocated_branch`。[清理](../../apps/host/src/tasks/cleanup.ts)只对主机分配、未观察到切换且现场核对一致的分支继续做删除检查。执行机确认删除后清空当前分支，保留原名供重建时优先申请。重建会重新解析起点并避开已被复用的名字。历史记录沿用旧命名校验。验证见[执行测试](../../apps/host/test/task-runs.test.ts)、[清理测试](../../apps/host/test/cleanup-run.test.ts)与[工作树测试](../../packages/reposcan/test/worktree.test.ts)。
+
+### 工作树起点和清理
 
 [新任务](../../apps/host/src/tasks/runner.ts)和[工作区](../../apps/host/src/tasks/task-workspace.ts)共用 [projectDefaultBranch](../../apps/host/src/git-remotes.ts) 读取[项目设置](../project-directories.md)。任务指定的基线和依赖推导的起点仍优先。修改默认值不会移动现有任务的工作树。Git 项目的分支名随仓库共享，远端名按执行机的检出绑定解析。解绑后旧目录关联不能再用来访问该任务工作区。没有远端时，首次创建工作树可从指定本地分支切出。配置的分支不存在时停止创建，远端明确报告分支已删除时也停止。网络不可用时仍可使用同名分支的本地远端跟踪引用。见[任务执行测试](../../apps/host/test/task-runs.test.ts)和[工作树测试](../../packages/reposcan/test/worktree.test.ts)。
 
 [准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到默认起点。分支查询超时或失败会停止创建。首次新建任务 worktree（不涉及复用已有工作树、续跑、重开已有任务分支或 `local` 模式，同时覆盖普通 Git worktree 与 LayerFS）时，本机与 SSH 远端共用 [`prepareWorktree`](../../packages/reposcan/src/worktree.ts) 解析任务起点：未显式指定 `base` 且非同目录上游任务依赖时，优先以项目默认分支的最新远端基准切出（Git 项目只在绑定远端查找配置分支、`HEAD`、`main` 或 `master`，绑定远端消失或多远端下无法确定起点就停止。本地项目依次检查项目配置、`origin/HEAD`、其他远端 `HEAD`、`origin/main`、`origin/master` 和其他远端 `main`/`master`），建工作区前非交互式单分支 `git fetch --quiet` 更新对应 `refs/remotes/...`（绝不改动项目主目录的本地 `HEAD`、工作区脏文件、本地分支指针或分支跟踪设置），离线或远端不可达且本地已有缓存远端跟踪引用时安全回退到该缓存引用（`status: "cached_remote"`），不再受项目主目录停在 detached HEAD 或旧任务分支（如 `yuki/task-245`）污染；无上述默认远端分支的自定义分支或纯本地仓库沿用非任务本地分支的 `pull --ff-only` 等效同步规则；显式指定的提交、标签或 `#任务` 依赖作为固定基线不拉取。遇到无法回退的拉取失败、分叉、超时或鉴权失败时中止创建并给出可读可恢复的提示（不生成合并提交、rebase、强制重置或冒充同步成功），Git 原始输出写入主机日志或 SSH 主机详情。创建后的起点引用、提交哈希与同步结果保存在[任务记录](../../apps/host/src/tasks/store.ts)的 `task_workspace` 与 `run_started` 事件中，供[工作区差异比较](../../apps/host/src/tasks/task-workspace.ts)与[清理](../../apps/host/src/tasks/cleanup.ts)按同一基准对齐。
 
-[清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
+[清理](../../packages/reposcan/src/cleanup.ts)时，用完整分支引用核对合入情况。基线短名有歧义或只剩同名标签时保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
 本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。
 

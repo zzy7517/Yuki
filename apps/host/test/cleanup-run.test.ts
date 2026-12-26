@@ -143,8 +143,10 @@ function yard(over: {
     settled: (taskId) => void asked.push(`settled ${taskId}`),
     hasChildren: () => false,
     letGo: (taskId) => void asked.push(`letGo ${taskId}`),
-    clearWorktree: (taskId, directoryId) =>
-      void asked.push(`clearWorktree ${taskId} ${directoryId}`),
+    clearWorktree: (taskId, directoryId) => {
+      asked.push(`clearWorktree ${taskId} ${directoryId}`);
+      return true;
+    },
     settings: {
       get: () => saved,
       set: (_key: string, value: unknown) => {
@@ -168,6 +170,21 @@ function yard(over: {
 }
 
 describe("the rules at work against a machine", () => {
+  it("does not delete a branch just because its name looks like a task suggestion", async () => {
+    const branch = "yuki/fix-login";
+    const here = machine("here", async () => ({ ...clean, branch }));
+    const setup = yard({
+      machines: [here],
+      tasks: [
+        doneTask({ workspaces: [{ directoryId: "p1", path: PATH, branch }] }),
+      ],
+    });
+    const { rows } = await setup.remove({ deleteBranches: true });
+    expect(rows).toMatchObject([{ outcome: "removed" }]);
+    expect(here.taken).toHaveLength(1);
+    expect(here.taken[0]).not.toHaveProperty("deleteBranch");
+  });
+
   it("takes a finished task's clean worktree away, read twice before it goes", async () => {
     let reads = 0;
     const here = machine("here", async () => {
@@ -506,8 +523,10 @@ describe("the rules at work against a machine", () => {
       settled: (taskId) => void asked.push(`settled ${taskId}`),
       hasChildren: () => false,
       letGo: (taskId) => void asked.push(`letGo ${taskId}`),
-      clearWorktree: (taskId, directoryId) =>
-        void asked.push(`clearWorktree ${taskId} ${directoryId}`),
+      clearWorktree: (taskId, directoryId) => {
+        asked.push(`clearWorktree ${taskId} ${directoryId}`);
+        return true;
+      },
       settings: { get: () => null, set: () => {} },
       store: {
         all: () => [],

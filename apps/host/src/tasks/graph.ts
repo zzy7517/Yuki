@@ -1,16 +1,9 @@
-/*
- * A task's branch is `yuki/task-<number>`, with a name of its own when another task of the
- * repository has that one, since a repository is shared by every host that lists it and numbers
- * are a host's own. The names are `@yuki/reposcan`'s (`branches.ts`), read here, by the board
- * and the tools, and made by git on this machine and on an SSH host. A task that builds on
- * another starts at the branch that one's worktree is on.
- */
+/** Dependencies follow the checkout recorded for each directory. */
 import type {
   BoardTaskStatus,
   TaskDependencyState,
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
-import { branchOf } from "@yuki/reposcan";
 import { reviewedOrDone } from "./status";
 /**
  * The task graph: which task waits for which, which task is part of which, and what follows.
@@ -124,21 +117,18 @@ export function checkNewDependency(
 export const nameOf = (task: Pick<GraphTask, "number" | "title">): string =>
   `#${task.number} "${task.title}"`;
 
-/**
- * The branch a task's worktree is on in one of its directories, or the name it will have when it
- * has none yet. No directory named is the first one's, which `branch` holds.
- */
+/** Before allocation there is no ref to show or check out. */
 export const branchKnown = (
   task: Pick<GraphTask, "number" | "branch"> & {
     workspaces?: readonly GraphWorkspace[] | undefined;
   },
   directoryId?: string | null,
-): string => {
+): string | null => {
   const there =
     directoryId === undefined || directoryId === null
       ? undefined
       : (task.workspaces ?? []).find((one) => one.directoryId === directoryId);
-  return there?.branch ?? task.branch ?? branchOf(task.number);
+  return there ? there.branch : (task.branch ?? null);
 };
 
 /** Why a cycle through the tree is one: said whenever subtasks are part of the question. */
@@ -425,9 +415,13 @@ export class TaskGraph {
       this.derivesStatus(target.id)
     )
       return { kind: "none" };
-    return target.status === "done"
-      ? { kind: "head", task: target }
-      : { kind: "branch", task: target, branch: branchKnown(target, where) };
+    if (target.status === "done") {
+      return { kind: "head", task: target };
+    }
+    const branch = branchKnown(target, where);
+    return branch === null
+      ? { kind: "none" }
+      : { kind: "branch", task: target, branch };
   }
 
   /* ---------------------------------------------------------------- inside */

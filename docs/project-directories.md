@@ -309,8 +309,8 @@ const { tasks } = await call("tasks", "create", {
 
 - 项目描述、技能（`skills.addToProject` 等）、工作区文件（`projects.files`）、
   worktree 清理：都按**路径**工作，路径取自目录（`directory.path`），没有跟着改语义。
-- 任务执行：worktree 目录名不变——任务第一份工作区是 `<worktrees>/task-N`，后面每一份是 `task-N-<目录 id 前 8 位>`；
-  已有任务记住的路径（含迁移前的老路径，如 `<worktrees>/<项目 id>/task-N`）仍然是它的 worktree，不会被搬到新名字下。
+- 任务的第一份工作区通常使用 `<worktrees>/task-N`，后续目录使用 `task-N-<目录 id 前 8 位>`。新任务遇到其他主机已使用的 Git 工作树或 LayerFS 快照时也尝试带目录标记的路径。两个路径都被占用时停止创建。重开已卸载的快照时，即使原目录已释放，也会找回备用路径上的工作。
+  已登记的工作树沿用原路径，包含迁移前的 `<worktrees>/<项目 id>/task-N`。[Git 分支名](subsystems/tasks.md#任务分支)可独立修改。
 - 侧栏/收件箱/统计：按 `task.project_id` 聚合，一个任务只算一次。
 
 ---

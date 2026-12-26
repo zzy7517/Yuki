@@ -139,6 +139,16 @@ export const tasksMessages = {
   newTaskAdd: ["Add", "添加"],
   newTaskCreate: ["Create", "创建"],
   newTaskStart: ["Start", "开始"],
+  taskBranchName: ["Branch name", "分支名"],
+  taskBranchAuto: ["Leave blank for a short ID", "留空使用随机短 ID"],
+  taskBranchHint: [
+    "Branch names can be public. Avoid sensitive details",
+    "分支名可能公开，请勿包含敏感信息",
+  ],
+  taskBranchInvalid: [
+    "Use 2 to 5 lowercase words joined by hyphens",
+    "用短横线连接 2 到 5 个小写英文单词",
+  ],
   whenReady: ["Ready", "就绪"],
   backlogFirst: ["Backlog", "先入待办"],
   notSet: ["Not set", "未设置"],

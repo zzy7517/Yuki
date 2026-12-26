@@ -86,8 +86,10 @@ import type { TaskGraph } from "./graph";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
+import { matchesTaskBranchAllocation } from "@yuki/reposcan";
+import { BranchAllocations } from "./branch-name";
 import { prepareRunWorktree } from "./run-worktree";
-import type { ProjectRecord } from "../projects";
+import type { DirectoryRecord, ProjectRecord } from "../projects";
 
 /** What a run says when the agent that is to execute the task is not in the registry. */
 function executorGoneText(task: {
@@ -154,7 +156,8 @@ interface TaskRunnerDeps extends ReportDelivery {
   reviews: BugReviews;
   engine: Engine;
   board: TaskBoard;
-  tasks: Pick<TaskStore, "find" | "get">;
+  tasks: Pick<TaskStore, "find" | "get" | "reservedBranches">;
+  branchPrefix: () => string;
   /**
    * The worktrees of every machine, and the rules that take them away (`cleanup.ts`); `taking`
    * says whether a worktree of a task is being taken away now, which a run of it waits for, and
@@ -258,6 +261,7 @@ interface TaskRunnerDeps extends ReportDelivery {
  *   run of the task finds it again.
  */
 export class TaskRunner implements TaskRuns {
+  readonly #allocations = new BranchAllocations();
   readonly #deps: TaskRunnerDeps;
   readonly #timeouts = new Map<string, NodeJS.Timeout>();
   readonly #restoring = new Set<string>();
@@ -1733,7 +1737,11 @@ export class TaskRunner implements TaskRuns {
             .map((one) => one.directory)
         : project.directories;
     const paths = new Map(projectDirs.map((d) => [d.id, d]));
-    const where: Where[] = [];
+    const targets: {
+      previous: TaskRecord["workspaces"][number];
+      directory: DirectoryRecord;
+      workspace: Where;
+    }[] = [];
     for (const one of task.workspaces) {
       const directory = paths.get(one.directoryId);
       if (directory === undefined)
@@ -1753,16 +1761,19 @@ export class TaskRunner implements TaskRuns {
             error: `${nameOfDirectory(directory)} is on another machine than this task's execution machine: a task's worktrees are all on one machine.`,
           },
         };
-      where.push({
-        directoryId: directory.id,
-        name: nameOfDirectory(directory),
-        ...(project.description === undefined
-          ? {}
-          : { description: project.description }),
-        cwd: directory.path,
-        branch: null,
+      targets.push({
+        previous: one,
+        directory,
+        workspace: {
+          directoryId: directory.id,
+          name: nameOfDirectory(directory),
+          description: project.description,
+          cwd: directory.path,
+          branch: null,
+        },
       });
     }
+    const where = targets.map((target) => target.workspace);
     if (where.length === 0)
       return {
         ended: {
@@ -1835,22 +1846,77 @@ export class TaskRunner implements TaskRuns {
       // The machine the work is on: this one, or an SSH host, which makes the worktree and fills
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
-      for (const [index, workspace] of where.entries()) {
+      const prefix = this.#deps.branchPrefix();
+      const suggestedName = `${prefix}/${task.branchSlug ?? task.id.slice(0, 8)}`;
+      for (const [
+        index,
+        { directory, workspace, previous },
+      ] of targets.entries()) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
-        const previous = task.workspaces[index];
+        const branchName = previous.allocatedBranch ?? suggestedName;
         const primary = index === 0;
         const description = primary ? undefined : workspace.name;
         const requested = board.baseFor(task, workspace.directoryId);
-        const prepared = await prepareRunWorktree(machine, {
-          project,
-          directory: paths.get(workspace.directoryId)!,
-          number: task.number,
-          primary,
-          base: requested.base,
-          previous,
-          upstreamMachine: (number) => tasks.find(number)?.machineId,
-        });
+        const repoId = project.checkouts.find(
+          (one) => one.directoryId === workspace.directoryId,
+        )?.repoId;
+        const repository =
+          project.repos.find((repo) => repo.id === repoId)?.canonicalKey ??
+          workspace.directoryId;
+        const prepared = await this.#allocations.run(
+          repository,
+          branchName,
+          async () => {
+            if (live.stopped !== undefined) {
+              return null;
+            }
+            const result = await prepareRunWorktree(machine, {
+              project,
+              directory,
+              number: task.number,
+              primary,
+              branchName,
+              ...(previous.path === null
+                ? {
+                    reservedBranches: tasks.reservedBranches(
+                      workspace.directoryId,
+                      task.id,
+                    ),
+                  }
+                : {}),
+              base: requested.base,
+              ...(requested.baseTaskNumber === undefined
+                ? {}
+                : { baseTaskNumber: requested.baseTaskNumber }),
+              previous,
+              upstreamMachine: (number) => tasks.find(`#${number}`)?.machineId,
+            });
+            if (result.kind === "ready") {
+              const { worktree } = result;
+              if (
+                previous.path !== worktree.path ||
+                previous.branch !== worktree.branch ||
+                worktree.baseSync !== undefined
+              ) {
+                board.setWorktree(
+                  task.id,
+                  workspace.directoryId,
+                  worktree.path,
+                  worktree.branch,
+                  worktree.baseSync,
+                  worktree.created &&
+                    previous.branch === null &&
+                    matchesTaskBranchAllocation(branchName, worktree.branch),
+                );
+              }
+            }
+            return result;
+          },
+        );
+        if (prepared === null) {
+          return { ended: { status: "interrupted" } };
+        }
         if (prepared.kind === "fetch_failed")
           return { ended: { status: "failed", error: prepared.message } };
         if (prepared.kind === "worktree_failed")
@@ -1881,29 +1947,15 @@ export class TaskRunner implements TaskRuns {
           });
         workspace.cwd = worktree.cwd;
         workspace.branch = worktree.branch;
-        if (
-          previous?.path !== worktree.path ||
-          previous.branch !== worktree.branch ||
-          worktree.baseSync !== undefined
-        )
-          board.setWorktree(
-            task.id,
-            workspace.directoryId,
-            worktree.path,
-            worktree.branch,
-            worktree.baseSync,
-          );
       }
-      if (live.stopped !== undefined)
-        return { ended: { status: "interrupted" } };
       // The dependencies the project installs, cloned from what an earlier task of the same
       // lockfile left rather than installed over again (`deps.ts`), where the machine does not
       // fill a worktree as it makes it. Nothing of it fails the run — an install that could not be
       // made is a line in the log, and the executor installs what it needs as it always did.
-      for (const one of where) {
-        if (live.stopped !== undefined)
+      for (const { directory, workspace: one } of targets) {
+        if (live.stopped !== undefined) {
           return { ended: { status: "interrupted" } };
-        const directory = paths.get(one.directoryId)!;
+        }
         await machine.deps({
           projectPath: directory.path,
           worktreePath: one.cwd,

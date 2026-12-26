@@ -34,6 +34,7 @@ import {
   queryRemoteBranches,
 } from "../src/git-remotes";
 import { bundleOf } from "../src/ssh/deploy";
+import { TaskStore } from "../src/tasks/store";
 import { gitHere } from "../src/tasks/workspace";
 import { toolsAt } from "./tools";
 import { yard } from "./sshyard";
@@ -128,6 +129,98 @@ describe("Git remote sanitization and canonical identity", () => {
 });
 
 describe("Git projects host operations", () => {
+  it("reserves an unpushed task branch across projects and checkouts of the same repository", async () => {
+    const lab = await yard({});
+    const { world } = lab;
+    try {
+      const { host } = await lab.lab({ name: "dev" });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const repos = ["first", "second"].map((name) => ({
+        remoteUrl: `https://127.0.0.1:1/org/${name}.git`,
+      }));
+      const { project } = await world.call<ProjectResults["createGit"]>(
+        "projects",
+        "createGit",
+        { repos },
+      );
+      const bind = async (
+        index: number,
+        path: string,
+        machineId?: string,
+        owner = project,
+      ): Promise<string> => {
+        const repo = owner.repos?.[index];
+        assert.isDefined(repo);
+        makeRepoWithRemote(path, repo.remoteUrl);
+        const { checkout } = await world.call<ProjectResults["bindCheckout"]>(
+          "projects",
+          "bindCheckout",
+          {
+            projectId: owner.id,
+            repoId: repo.id,
+            path,
+            machineId,
+          },
+        );
+        return checkout.directory.id;
+      };
+      const other = await bind(0, tempDir("yuki-local-first-"));
+      const local = await bind(1, tempDir("yuki-local-repo-"));
+      const remote = await bind(1, join(lab.home, "branches"), host.machineId);
+      const store = new TaskStore(world.host.store);
+      const task = store.create({
+        title: "Login",
+        projectId: project.id,
+        directoryIds: [other, local],
+        workspaceMode: "worktree",
+      });
+      store.setWorktree(
+        task.id,
+        other,
+        join(world.dataDir, "first"),
+        "yuki/fix-login",
+      );
+      store.setWorktree(
+        task.id,
+        local,
+        join(world.dataDir, "tree"),
+        "yuki/fix-login-2",
+      );
+      const child = store.create({
+        title: "Verify",
+        projectId: project.id,
+        baseBranch: task.number,
+        directoryIds: [remote],
+        workspaceMode: "worktree",
+      });
+      expect(child.baseBranch).toBe("yuki/fix-login-2");
+      expect(store.reservedBranches(remote, child.id)).toEqual([
+        "yuki/fix-login-2",
+      ]);
+      expect(store.reservedBranches(local, task.id)).toEqual([]);
+      const { project: another } = await world.call<
+        ProjectResults["createGit"]
+      >("projects", "createGit", {
+        repos: [{ remoteUrl: "ssh://git@127.0.0.1:1/org/second.git" }],
+      });
+      expect(another.repos?.[0]?.canonicalKey).toBe(
+        project.repos?.[1]?.canonicalKey,
+      );
+      const separate = await bind(
+        0,
+        tempDir("yuki-second-project-"),
+        undefined,
+        another,
+      );
+      expect(store.reservedBranches(separate, child.id)).toEqual([
+        "yuki/fix-login-2",
+      ]);
+    } finally {
+      await lab.close();
+    }
+  }, 30_000);
+
   it("checks duplicates on the selected Git machine for tiers, named agents and explicit runtimes", async () => {
     const runtime = "acp.dispatch";
     const lab = await yard({

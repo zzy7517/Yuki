@@ -25,6 +25,7 @@ type Repository = Checkout & {
   remoteName?: string;
   defaultBranch?: string | null;
   explicitBase?: boolean;
+  taskBranchPrefix?: string;
 };
 type RefreshMode = boolean | "fetched" | "failed";
 const prefix = "refs/remotes/";
@@ -137,6 +138,7 @@ export async function refreshComparisonRemote(
     where.scope ?? "",
     where.remoteName,
     where.defaultBranch,
+    where.taskBranchPrefix,
     typeof saved === "string" ? saved : null,
   ]);
   const existing = inFlightFetches.get(key);

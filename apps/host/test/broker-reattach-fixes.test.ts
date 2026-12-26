@@ -1183,6 +1183,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     const runs = new TaskRunStore(store);
 
     const runner = new TaskRunner({
+      branchPrefix: () => "yuki",
       store,
       dataDir: tmpdir(),
       reviews: new BugReviews(store),
@@ -1209,6 +1210,7 @@ describe("SessionBroker and remote-daemon reattach fixes", {
         }),
       } as never,
       tasks: {
+        reservedBranches: () => [],
         find: () => undefined,
         get: (id: string) =>
           id === "task-1"

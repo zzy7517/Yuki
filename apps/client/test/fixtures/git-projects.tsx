@@ -266,7 +266,11 @@ function Fixture() {
         revisions: {},
         sections: { list: currentProjects },
       },
-      tasks: { version: 1, revisions: {}, sections: { list: [] } },
+      tasks: {
+        version: 1,
+        revisions: {},
+        sections: { list: [], settings: { branchPrefix: "feature" } },
+      },
       conversations: { version: 1, revisions: {}, sections: { list: [] } },
       places: {
         version: 1,

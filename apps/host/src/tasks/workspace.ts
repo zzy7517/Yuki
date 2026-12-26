@@ -1,7 +1,5 @@
 /*
- * git run in a child process here (`execFile`), since this host has the one machine the task's
- * project is on; the branch is `yuki/task-<number>`, or the next of the task's names when
- * another task of the repository has that one; and what a failure says is a sentence for a
+ * This machine runs Git in a child process (`execFile`). A failure is a sentence for a
  * task's timeline (`WorktreeFailure`): the project's path and git's own words are for the host's
  * log, since a page shows a failure only when it is a sentence (the client's
  * `services/problem-text.ts`). A git that is not there is said to be that.

@@ -83,6 +83,18 @@ export function worktreeHandlers(
         projectPath,
         projectId,
         number: Number(params.number),
+        ...(typeof params.branchName === "string"
+          ? { branchName: params.branchName }
+          : {}),
+        ...(Array.isArray(params.reservedBranches) &&
+        params.reservedBranches.every((name) => typeof name === "string")
+          ? { reservedBranches: params.reservedBranches }
+          : {}),
+        ...(typeof params.baseTaskNumber === "number" &&
+        Number.isSafeInteger(params.baseTaskNumber) &&
+        params.baseTaskNumber > 0
+          ? { baseTaskNumber: params.baseTaskNumber }
+          : {}),
         root: rootOf(params.root),
         ...(params.base === undefined || params.base === null
           ? {}

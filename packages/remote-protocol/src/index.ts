@@ -1183,6 +1183,9 @@ export type SessionOpening = {
 
 /** What `worktree.create` takes: a task's worktree, under the machine's root unless one is named. */
 export type WorktreeMaking = {
+  readonly branchName?: string;
+  readonly reservedBranches?: readonly string[];
+  readonly baseTaskNumber?: number;
   readonly projectPath: string;
   readonly projectId: string;
   readonly number: number;

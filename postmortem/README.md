@@ -103,3 +103,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 048  | 2026-12-26 | [侧栏和弹层把多题请求合成了一道题](048-native-question-flattened-in-panel.md)                                 | 本地排查      |
 | 049  | 2026-12-27 | [提问弹层收到失效回执仍按成功关闭](049-stale-question-acknowledgement.md)                                     | 本地排查      |
 | 050  | 2026-12-27 | [部分原生题号导致界面空白或漏答](050-literal-question-ids.md)                                                 | 本地排查      |
+| 051  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](051-shared-worktree-task-number.md)                                  | #408          |
+| 052  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](052-deleted-task-branch-reused.md)                                     | #408          |
+| 053  | 2026-12-27 | [同号任务可能打开其他任务的 LayerFS 快照](053-shared-layer-workspace-collision.md)                            | #408          |
+| 054  | 2026-12-27 | [同名标签让清理误判任务分支已合入](054-tag-shadowed-task-branch.md)                                           | #408          |
