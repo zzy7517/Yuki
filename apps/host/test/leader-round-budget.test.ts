@@ -25,7 +25,7 @@ import {
   isGlobalLeaderSurveyTool,
 } from "../src/tasks/leader-round-budget";
 import { until } from "./client";
-import { World, registryOf, runtimeOf } from "./world";
+import { World, puppet, registryOf, runtimeOf } from "./world";
 
 const SIGNAL = { signal: new AbortController().signal };
 
@@ -54,6 +54,32 @@ function findTool(tools: readonly HostTool[], name: string): HostTool {
 }
 
 describe("LeaderRoundBudget unit", () => {
+  it("counts serial MCP handlers from the same Antigravity usage update as one lookup wave", async () => {
+    let seq = 21;
+    const budget = new LeaderRoundBudget({
+      turnId: () => "reply",
+      waveSeq: () => seq,
+    });
+    const tools = budget.wrapTools([
+      fakeTool("list_tasks"),
+      fakeTool("memory_search"),
+    ]);
+    const lookup = (name: string) => findTool(tools, name).handler({}, SIGNAL);
+    for (const name of [
+      "list_tasks",
+      "list_tasks",
+      "memory_search",
+      "list_tasks",
+    ]) {
+      expect(await lookup(name)).toBe("ok:" + name);
+    }
+    for (seq of [33, 46])
+      expect(await lookup("list_tasks")).toBe("ok:list_tasks");
+    seq = 57;
+    expect(await lookup("list_tasks")).toContain(formatSurveyRoundReminder(4));
+    expect(await lookup("memory_search")).toBe("ok:memory_search");
+  });
+
   it("triggers one non-blocking soft reminder only after exceeding 3 survey rounds and resets on a new turn", async () => {
     let currentTurn: string | undefined = "reply-1";
     const budget = new LeaderRoundBudget({ turnId: () => currentTurn });
@@ -441,6 +467,78 @@ describe("Global Leader round budget host integration", () => {
   afterEach(async () => {
     await world?.stop();
     world = undefined;
+  });
+
+  it("groups Antigravity lookups over the real MCP transport by root usage updates", async () => {
+    const p = puppet("antigravity");
+    let servers: ScriptedTurn["options"]["mcpServers"];
+    world = await World.start({
+      runtimes: registryOf({
+        ...p.runtime,
+        session: async (...args) => {
+          servers = args[1]?.mcpServers;
+          return p.runtime.session(...args);
+        },
+      }),
+    });
+    const { agent } = await world.call<{ agent: { id: string } }>(
+      "agents",
+      "create",
+      { name: "Leader", runtime: "antigravity" },
+    );
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+    const conversationId = globalLeader.conversationId;
+    await world.follow(`conversations.${conversationId}`);
+    const results: string[] = [];
+    const done = Promise.withResolvers<void>();
+    p.play(async (emit) => {
+      try {
+        const server = servers?.find((s) => s.name === "yuki");
+        if (!server || !("url" in server))
+          throw new Error("missing yuki HTTP bridge");
+        for (const count of [4, 1, 1, 1]) {
+          emit({
+            kind: "usage",
+            usage: {
+              context: {
+                tokens: 1000 + results.length,
+                contextWindow: 1048576,
+              },
+            },
+          });
+          for (let i = 0; i < count; i++) {
+            const response = await fetch(server.url, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                ...server.headers,
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: results.length + 1,
+                method: "tools/call",
+                params: { name: "list_tasks", arguments: {} },
+              }),
+            });
+            results.push(await response.text());
+          }
+        }
+        done.resolve();
+      } catch (error) {
+        done.reject(error);
+      } finally {
+        emit({ kind: "text_delta", text: "done" });
+        emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+      }
+    });
+    await world.send({ conversationId, text: "survey" });
+    await done.promise;
+    expect(results.every((result) => result.includes('"content"'))).toBe(true);
+    expect(
+      results.map((result) => result.includes("read-only lookup rounds")),
+    ).toEqual([false, false, false, false, false, false, true]);
   });
 
   it("applies across built-in and memory_* tools only for global Leader, never for project chats, free chats, or Worker tasks", async () => {

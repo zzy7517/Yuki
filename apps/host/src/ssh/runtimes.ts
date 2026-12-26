@@ -1290,6 +1290,7 @@ export class RemoteRuntimes {
         readonly includePromptHint?: boolean;
       };
     },
+    retryPreload = true,
   ): Promise<Session> {
     const program = this.require();
     if (
@@ -1349,6 +1350,18 @@ export class RemoteRuntimes {
       );
     } catch (error) {
       for (const { bridgeId } of bridges) this.#bridge.forget(bridgeId);
+      // Only the daemon can attest that the failed open was disposed before
+      // any prompt. Re-register with fresh bridge IDs so late replies are isolated.
+      if (
+        retryPreload &&
+        leader &&
+        runtime.id === "antigravity" &&
+        bridges.some(({ name }) => name === YUKI_MCP_BRIDGE_NAME) &&
+        error instanceof RemoteRefusal &&
+        error.remoteCode === ErrorCode.leader_mcp_preload
+      ) {
+        return this.open(runtime, installation, given, hostId, extra, false);
+      }
       // The machine still has the session this record names (a host that stopped before it could
       // write the id down, or one that let an idle session go on there): it is taken up, not begun.
       const already = parseAlreadyExists(error);

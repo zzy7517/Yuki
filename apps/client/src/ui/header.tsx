@@ -1,7 +1,7 @@
 import type { JSX } from "nsh";
 import type { IconName } from "../components/icons";
 import type { Layout, TextVariant } from "../components/theme";
-import { View } from "nsh";
+import { context, View } from "nsh";
 import { pickerTarget } from "../components/element-picker";
 import { colors, row } from "../components/theme";
 import { control, icon, sizes, space, weight } from "../components/tokens";
@@ -9,6 +9,11 @@ import { StatusDot } from "./badge";
 import { BackButton } from "./button";
 import { WindowChrome } from "./desktop-frame";
 import { Label } from "./text";
+
+/** Optional leading control injected by desktop Zen mode when the navigation sidebar is hidden. */
+export const ZenHeaderLeading = context<() => JSX.Element | undefined>(
+  () => undefined,
+);
 
 export function Header(props: {
   title: string;
@@ -47,6 +52,7 @@ export function Header(props: {
 }) {
   const color = colors();
   const chrome = WindowChrome();
+  const zenLeading = ZenHeaderLeading();
   const picker = pickerTarget("Header", "apps/client/src/ui/header.tsx");
   const phone = () => props.layout === "phone";
   const drag = () => !phone() && !props.dialog && chrome().drag;
@@ -118,7 +124,10 @@ export function Header(props: {
           onPress={() => props.onBack?.()}
         />
       </If>
-      {props.leading}
+      {props.leading ??
+        (!props.dialog && props.layout === "desktop"
+          ? zenLeading()
+          : undefined)}
       <View
         accessibilityLabel={props.titleSlot ? props.title : undefined}
         style={{ minWidth: 0, flexShrink: 1 }}

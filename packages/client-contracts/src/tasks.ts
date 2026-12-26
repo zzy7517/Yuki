@@ -1082,6 +1082,8 @@ export interface TaskMessageMeta {
   sourceTaskNumber: number | null;
 }
 
+export type WorkerMessageKind = "message" | "report" | "question";
+
 /** Serializable task-owned fields written into `MessageView.data`. */
 export type TaskMessageData = {
   taskRole?: TaskRole;
@@ -1096,6 +1098,8 @@ export type TaskMessageData = {
   sourceProjectId?: string;
   sourceProjectName?: string;
   sourceMachineId?: string;
+  workerMessageKind?: WorkerMessageKind;
+  chainDepth?: number;
 };
 
 const nonEmptyString = (value: unknown): string | null =>
@@ -1149,13 +1153,15 @@ export function executorProgressData(runId: string): TaskMessageData {
   return { taskRole: "executor", progressForRunId: runId };
 }
 
-/** Data written for a Worker-to-Worker coordination message (`message_worker`). */
+/** Data written for a Worker-to-Worker coordination message (`message_worker`, `report_to_leader`, `ask_leader`). */
 export function workerMessageData(input: {
   sourceTaskId: string;
   sourceTaskNumber: number;
   sourceProjectId?: string | undefined;
   sourceProjectName?: string | undefined;
   sourceMachineId?: string | undefined;
+  workerMessageKind?: WorkerMessageKind | undefined;
+  chainDepth?: number | undefined;
 }): TaskMessageData {
   return {
     taskRole: "worker",
@@ -1170,12 +1176,21 @@ export function workerMessageData(input: {
     ...(input.sourceMachineId === undefined
       ? {}
       : { sourceMachineId: input.sourceMachineId }),
+    ...(input.workerMessageKind === undefined
+      ? {}
+      : { workerMessageKind: input.workerMessageKind }),
+    ...(input.chainDepth !== undefined && input.chainDepth > 0
+      ? { chainDepth: input.chainDepth }
+      : {}),
   };
 }
 
 /** Data written for a Global Leader comment on a task (`comment_task`). */
-export function leaderCommentData(): TaskMessageData {
-  return { taskRole: "leader" };
+export function leaderCommentData(chainDepth?: number): TaskMessageData {
+  return {
+    taskRole: "leader",
+    ...(chainDepth !== undefined && chainDepth > 0 ? { chainDepth } : {}),
+  };
 }
 
 /** Data written for a task reviewer's comment. */
@@ -1225,6 +1240,8 @@ const INTERNAL_ACTIVITY_MESSAGE_KEYS: ReadonlySet<string> = new Set([
   "progressForRunId",
   "progressForReplyId",
   "sourceTaskNumber",
+  "workerMessageKind",
+  "chainDepth",
 ]);
 
 /**

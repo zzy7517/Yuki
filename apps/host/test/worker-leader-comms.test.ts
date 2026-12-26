@@ -1011,4 +1011,238 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       if (!stopped) await world.stop();
     }
   }, 20_000);
+
+  it("deduplicates pending completed Worker reports when Global Leader reads get_task in full during its turn, while preserving history and summary-mode / question wakes", async () => {
+    let releaseBusyTurn!: () => void;
+    let busyTurnGate = new Promise<void>((resolve) => {
+      releaseBusyTurn = resolve;
+    });
+    let busyTurnStarted!: () => void;
+    let waitBusyTurnStarted = new Promise<void>((resolve) => {
+      busyTurnStarted = resolve;
+    });
+
+    const leaderAutoWakePrompts: string[] = [];
+    let taskANum = 0;
+    let taskBNum = 0;
+    let fullReadA = "";
+    let summaryReadB = "";
+    let rereadHistoryA = "";
+    let mode: "solo" | "mixed" = "solo";
+
+    const turn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said))!;
+      const names = await tools.names();
+      if (!names.includes("finish_task")) {
+        const lastLine = said.input.trimEnd().split("\n").at(-1) ?? "";
+        if (lastLine.includes("LEADER_BUSY_AND_READ")) {
+          busyTurnStarted();
+          await Promise.race([
+            busyTurnGate,
+            new Promise<void>((resolve) =>
+              said.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              }),
+            ),
+          ]);
+          if (mode === "solo") {
+            const read = await tools.call("get_task", {
+              task: `#${taskANum}`,
+            });
+            fullReadA = read.text;
+          } else {
+            // Summary read of #B must NOT consume B's pending report; full read of #A consumes ONLY A.
+            const sumB = await tools.call("get_task", {
+              task: `#${taskBNum}`,
+              detail: "summary",
+            });
+            summaryReadB = sumB.text;
+            const fullA = await tools.call("get_task", {
+              task: `#${taskANum}`,
+              detail: "full",
+            });
+            fullReadA = fullA.text;
+          }
+          said.say("Leader finished reading in-turn.");
+          return;
+        }
+        if (lastLine.includes("REREAD_HISTORY_A")) {
+          const read = await tools.call("get_task", { task: `#${taskANum}` });
+          rereadHistoryA = read.text;
+          said.say("Re-read A history.");
+          return;
+        }
+        leaderAutoWakePrompts.push(said.input);
+        said.say("Leader handled auto wakeup.");
+        return;
+      }
+
+      if (said.input.includes("TASK_A_SOLO")) {
+        await tools.call("report_to_leader", { body: "Alpha solo notice." });
+        await tools.call("finish_task", {
+          summary: "Alpha solo final report.",
+        });
+        said.say("Alpha solo done.");
+        return;
+      }
+      if (said.input.includes("TASK_A_ROUND_2")) {
+        await tools.call("report_to_leader", { body: "Alpha round 2 notice." });
+        await tools.call("finish_task", {
+          summary: "Alpha round 2 final report.",
+        });
+        said.say("Alpha round 2 done.");
+        return;
+      }
+      if (said.input.includes("TASK_B_MIXED")) {
+        await tools.call("report_to_leader", { body: "Beta pending notice." });
+        await tools.call("finish_task", { summary: "Beta final report." });
+        said.say("Beta done.");
+        return;
+      }
+      if (said.input.includes("TASK_C_QUESTION")) {
+        await tools.call("ask_leader", {
+          question: "Gamma needs architectural sign-off?",
+        });
+        said.say("Gamma waiting.");
+        return;
+      }
+      said.say("Worker ack.");
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+      leaderReportBatch: {
+        batchWindowMs: 100,
+        rateLimitWindowMs: 1_000,
+        rateLimitMax: 5,
+      },
+    });
+
+    try {
+      const repoDir = join(world.dataDir, "repo-dedup");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const leader = await world.agent("Leader", "claude");
+      const workerA = await world.agent("WorkerA", "claude");
+      const workerB = await world.agent("WorkerB", "claude");
+      const workerC = await world.agent("WorkerC", "claude");
+
+      const opened = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", { agentId: leader.id });
+      const doorId = opened.globalLeader.conversationId;
+      await world.follow(`conversations.${doorId}`);
+
+      // Scenario 1 (solo): Leader is busy -> Worker A finishes & reports -> Leader reads get_task(#A) in full
+      // -> Leader finishes busy turn -> ZERO redundant auto wakeup!
+      const busy1 = await world.send({
+        conversationId: doorId,
+        text: "LEADER_BUSY_AND_READ",
+      });
+      await waitBusyTurnStarted;
+
+      const madeA = await world.call<TaskResults["create"]>("tasks", "create", {
+        projectId: project.id,
+        tasks: [
+          { title: "Alpha", description: "TASK_A_SOLO", assignee: workerA.id },
+        ],
+      });
+      const taskA = madeA.tasks[0]!;
+      taskANum = taskA.number;
+      await world.follow(`tasks.${taskA.id}`);
+      await waitRun(world, taskA.id, "completed", 0);
+
+      // Let batch window expire while Leader is still busy so the report is queued waiting for settle.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      releaseBusyTurn();
+      await world.settled(doorId, busy1.replies.at(-1)!.id, "done");
+
+      // Wait briefly past batch window: NO redundant wakeup for #A should fire!
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(fullReadA).toContain("Alpha solo final report.");
+      expect(fullReadA).toContain("Alpha solo notice.");
+      expect(leaderAutoWakePrompts).toHaveLength(0);
+
+      // Historical report on #A remains permanently queryable via get_task.
+      const reread = await world.send({
+        conversationId: doorId,
+        text: "REREAD_HISTORY_A",
+      });
+      await world.settled(doorId, reread.replies.at(-1)!.id, "done");
+      expect(rereadHistoryA).toContain("Alpha solo final report.");
+
+      // Scenario 2 (mixed): Leader is busy -> A (round 2), B (report), C (question) enqueue ->
+      // Leader calls get_task(#B, detail="summary") and get_task(#A, detail="full") ->
+      // After Leader settles, ONLY B's report and C's question wake Leader; A round 2 is deduped!
+      mode = "mixed";
+      busyTurnGate = new Promise<void>((resolve) => {
+        releaseBusyTurn = resolve;
+      });
+      waitBusyTurnStarted = new Promise<void>((resolve) => {
+        busyTurnStarted = resolve;
+      });
+
+      const busy2 = await world.send({
+        conversationId: doorId,
+        text: "LEADER_BUSY_AND_READ",
+      });
+      await waitBusyTurnStarted;
+
+      await world.call("tasks", "update", {
+        taskId: taskA.id,
+        status: "in_progress",
+      });
+      await world.send({
+        conversationId: taskDetail(world, taskA.id)!.executionConversationId!,
+        text: "TASK_A_ROUND_2",
+      });
+      const madeBC = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Beta",
+              description: "TASK_B_MIXED",
+              assignee: workerB.id,
+            },
+            {
+              title: "Gamma",
+              description: "TASK_C_QUESTION",
+              assignee: workerC.id,
+            },
+          ],
+        },
+      );
+      const [taskB, taskC] = madeBC.tasks;
+      assert.isDefined(taskB);
+      assert.isDefined(taskC);
+      taskBNum = taskB.number;
+      await world.follow(`tasks.${taskB.id}`);
+      await world.follow(`tasks.${taskC.id}`);
+      await waitRun(world, taskA.id, "completed", 1);
+      await waitRun(world, taskB.id, "completed", 0);
+      await waitRun(world, taskC.id, "completed", 0);
+
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      releaseBusyTurn();
+      await world.settled(doorId, busy2.replies.at(-1)!.id, "done");
+
+      await until(
+        () => leaderAutoWakePrompts.length === 1,
+        "one auto-wakeup carrying only Beta report and Gamma question",
+      );
+      expect(summaryReadB).toContain("[layer: task_summary");
+      expect(fullReadA).toContain("Alpha round 2 final report.");
+      expect(leaderAutoWakePrompts[0]).toContain("Beta pending notice.");
+      expect(leaderAutoWakePrompts[0]).toContain(
+        "Gamma needs architectural sign-off?",
+      );
+      expect(leaderAutoWakePrompts[0]).not.toContain("Alpha round 2 notice.");
+    } finally {
+      releaseBusyTurn();
+      await world.stop();
+    }
+  }, 30_000);
 });

@@ -184,6 +184,8 @@ export const ErrorCode = {
   browser_control_conflict: -32_013,
   browser_limit_reached: -32_014,
   browser_timeout: -32_015,
+  /** The daemon disposed a failed Leader startup before accepting any prompt. */
+  leader_mcp_preload: -32_016,
 } as const;
 
 /** One method of the protocol: what it takes, what it answers, and how it may be refused. */
@@ -351,6 +353,7 @@ export interface Methods extends BrowserMethods {
   readonly "session.start": Method<
     SessionOpening,
     Started,
+    | typeof ErrorCode.leader_mcp_preload
     | typeof ErrorCode.gap
     | typeof ErrorCode.already_exists
     | typeof ErrorCode.unknown_runtime

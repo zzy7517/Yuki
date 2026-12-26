@@ -58,6 +58,8 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 ## MCP 和技能
 
+Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求等待应答时关闭，且没有新连接接管，[守护进程](../../apps/remote/src/daemon/daemon.ts) 会在发布会话前释放它。仅当释放完成并收到明确的 `leader_mcp_preload` 拒绝时，[RemoteRuntimes.open](../../apps/host/src/ssh/runtimes.ts) 才用新的桥接 ID 重试一次。正常结束的探测、普通断连和已经发出的消息不触发重试。
+
 [设置页](../../apps/client/src/pages/settings/library/machine-library.tsx) 按机器 ID 创建独立视图。主机声明 `agents.library` 后，本机继续订阅原有的 `mcp` 和 `skills`。选 SSH 主机时，[主机](../../apps/host/src/product.ts) 通过 `runtime.library` 把操作交给对应的远端程序。断线或远端不支持时不会回退到本机。切换机器会卸载旧视图，远端返回的序号用于丢弃较晚到达的旧快照。
 
 [远端资源库](../../apps/remote/src/daemon/library.ts) 在远端根目录的 `library` 下保存自己的 SQLite 数据库和技能文件。发现、检查、登录、启动 MCP 和放置技能都使用该机器的环境。设置页的运行时选择在原有 `agents` 字段保存为 `runtime:<id>`。已有本机智能体分配保留原范围，取消对应运行时也会清掉旧分配。项目级技能仍由项目页管理。

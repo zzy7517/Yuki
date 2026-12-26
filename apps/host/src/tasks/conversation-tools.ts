@@ -43,7 +43,11 @@ import {
   withSkills,
   type WorkerRuntime,
 } from "./worker-runtime";
-import type { BoardTaskView, TaskDraftData } from "@yuki/client-contracts";
+import type {
+  BoardTaskDetail,
+  BoardTaskView,
+  TaskDraftData,
+} from "@yuki/client-contracts";
 import {
   askedDelivery,
   COMMENT_DELIVERIES,
@@ -109,6 +113,7 @@ import {
   type SessionLocationDeps,
 } from "./locate-session";
 import { readingTool } from "./tools";
+import { checkChainDepthBudget } from "./worker-messages";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
 export interface ConversationToolDeps {
@@ -207,6 +212,17 @@ export interface ConversationToolDeps {
   /** The reply row the agent is writing now, which a proposal's row hangs on. */
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
+    | undefined;
+  /** Automated delegation chain depth of the active conversation turn (0 for human turns). */
+  turnChainDepth?:
+    | ((agentId: string, conversationId: string) => number)
+    | undefined;
+  /**
+   * Invoked when the Global Leader reads a task in full via `get_task` (`detail: "full"`).
+   * Consumes matching pending completed Worker reports and advances delta cursors.
+   */
+  onLeaderReadFullTask?:
+    | ((detail: BoardTaskDetail) => readonly string[] | undefined)
     | undefined;
   /**
    * The tools for asking another agent and answering one (`collab/`): given for the session's
@@ -989,7 +1005,13 @@ export function conversationTools(
     ),
     async handler(input) {
       try {
-        conversation();
+        const currentChat = conversation();
+        const budget =
+          deps.turnChainDepth === undefined
+            ? undefined
+            : checkChainDepthBudget(
+                deps.turnChainDepth(who.agentId, currentChat.id),
+              );
         const title = stringOf(input, "title")?.trim() ?? "";
         if (title === "") throw new Error("a task needs a title");
         const description = withSkills(proposedDescription(input), input);
@@ -1086,6 +1108,7 @@ export function conversationTools(
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
+          ...(budget === undefined ? {} : { chainDepth: budget.nextDepth }),
           beforeCreate: () => {
             if (role() !== leaderAtOpen || conversation().id !== source)
               throw new Error("Leader changed. Retry in a new turn.");
@@ -1097,7 +1120,7 @@ export function conversationTools(
                 turnMessageId: deps.turnOf(who.agentId, conversation().id),
               }),
         });
-        return proposalSaid({
+        const said = proposalSaid({
           written,
           title,
           dispatch: data.dispatch,
@@ -1105,6 +1128,9 @@ export function conversationTools(
           ...(parent === undefined ? {} : { subtaskOf: parent }),
           sayDraftWaits: true,
         });
+        return budget?.reminder === undefined
+          ? said
+          : `${said}\n${budget.reminder}`;
       } catch (error) {
         return failure(error);
       }
@@ -1137,11 +1163,17 @@ export function conversationTools(
     ),
     async handler(input) {
       try {
-        conversation();
+        const currentChat = conversation();
         const task = taskOf(stringOf(input, "task") ?? "");
         const body = stringOf(input, "body") ?? "";
         if (body.trim() === "") throw new Error("a comment needs some text");
         const asked = askedDelivery(stringOf(input, "delivery"));
+        const budget =
+          asked === "record" || deps.turnChainDepth === undefined
+            ? undefined
+            : checkChainDepthBudget(
+                deps.turnChainDepth(who.agentId, currentChat.id),
+              );
         const archived = archivedNotice.before(task.id);
         const isLeader = ledProjects() !== undefined;
         await board.postMessage(
@@ -1150,10 +1182,17 @@ export function conversationTools(
           { kind: "agent", agentId: who.agentId },
           {
             delivery: asked,
-            ...(isLeader ? { data: leaderCommentData() } : {}),
+            ...(isLeader
+              ? { data: leaderCommentData(budget?.nextDepth) }
+              : budget !== undefined && budget.nextDepth > 0
+                ? { data: { chainDepth: budget.nextDepth } }
+                : {}),
           },
         );
-        return `Commented on #${task.number} in your name${asked === "steer" ? "" : ` (${asked})`}.${archived?.after() ?? ""}`;
+        const said = `Commented on #${task.number} in your name${asked === "steer" ? "" : ` (${asked})`}.${archived?.after() ?? ""}`;
+        return budget?.reminder === undefined
+          ? said
+          : `${said}\n${budget.reminder}`;
       } catch (error) {
         return failure(error);
       }
@@ -1379,6 +1418,14 @@ export function conversationTools(
       {
         canLocateSession: canLocate,
         memoryLogSession: deps.memoryLogSession,
+        ...(leaderAtOpen === "global" && deps.onLeaderReadFullTask !== undefined
+          ? {
+              onReadFullTask: (detail: BoardTaskDetail) =>
+                role() === "global"
+                  ? deps.onLeaderReadFullTask?.(detail)
+                  : undefined,
+            }
+          : {}),
       },
     ),
     ...(canLocate

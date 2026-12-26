@@ -316,6 +316,8 @@ export interface RunOutcome {
 }
 
 interface Turn {
+  /** Antigravity emits a root usage update before the tools from a model response. */
+  lookupWaveSeq?: number;
   forkPoint?: RunOutcome["forkPoint"];
   structuredOutput?: unknown;
   /** The run's own id, for as long as it runs. */
@@ -1500,6 +1502,10 @@ export class Live {
     return "rejected";
   }
 
+  get lookupWaveSeq(): number | undefined {
+    return this.#turn?.lookupWaveSeq;
+  }
+
   /** A turn is under way. */
   get running(): boolean {
     return this.#turn !== undefined;
@@ -2042,9 +2048,10 @@ export class Live {
     const openBefore = turn.fold.open;
     // What the runtime says about the conversation itself (a report, a compaction) is not a row:
     // it is the context reading.
-    if (event.kind === "usage")
+    if (event.kind === "usage") {
+      if (this.record.runtime === "antigravity") turn.lookupWaveSeq = event.seq;
       this.#context.sample(event.usage.context, event.receivedAt, event.seq);
-    else if (event.kind === "compaction_started")
+    } else if (event.kind === "compaction_started")
       this.#context.compacted(event.receivedAt, false);
     else if (event.kind === "compaction_ended")
       this.#context.compacted(event.receivedAt, event.outcome === "completed");

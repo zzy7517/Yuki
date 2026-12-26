@@ -5,8 +5,8 @@
  * - Only applies to the global Leader session (`leaderRole(...) === "global"`).
  * - Only counts read-only discovery/lookup tools (board/inbox/artifact/memory queries);
  *   coordination writes, dispatches, and UI renderers are exempt and stay unwrapped.
- * - Overlapping in-flight read-only calls share one wave (1 round); a new wave starts only
- *   after the previous wave's in-flight survey calls finish.
+ * - Overlapping read-only calls share one round. On Antigravity, calls from the same
+ *   model response also share a round when the CLI delivers them one at a time.
  * - Strictly soft and fail-open: after exceeding `maxSurveyRounds` (default 3) in a single turn,
  *   attaches one concise reminder suggesting `draft_task` delegation, never blocks or throws,
  *   preserves non-text and JSON structured tool outputs, and resets automatically on a new turn.
@@ -57,6 +57,8 @@ export function formatSurveyRoundReminder(rounds: number): string {
 export interface LeaderRoundBudgetOptions {
   /** Active turn identifier (e.g. reply message id). Changing values reset the turn budget. */
   readonly turnId: () => string | undefined;
+  /** Stable across one model response even if its MCP calls reach us serially. */
+  readonly waveSeq?: () => number | undefined;
   /** Optional dynamic guard checked on every call (e.g. global Leader role still active). */
   readonly isActive?: () => boolean;
   /** Counted read-only rounds allowed before injecting one soft reminder. Default: 3. */
@@ -67,6 +69,7 @@ export interface LeaderRoundBudgetOptions {
 
 interface TurnBudgetState {
   readonly turnId: string;
+  lastWaveSeq: number | undefined;
   rounds: number;
   inFlight: number;
   reminded: boolean;
@@ -130,6 +133,7 @@ function attachReminder(
  */
 export class LeaderRoundBudget {
   readonly #turnId: () => string | undefined;
+  readonly #waveSeq: LeaderRoundBudgetOptions["waveSeq"];
   readonly #isActive: (() => boolean) | undefined;
   readonly #maxSurveyRounds: number;
   readonly #formatReminder: (rounds: number) => string;
@@ -138,6 +142,7 @@ export class LeaderRoundBudget {
   constructor(options: LeaderRoundBudgetOptions) {
     this.#turnId = options.turnId;
     this.#isActive = options.isActive;
+    this.#waveSeq = options.waveSeq;
     const rawLimit = options.maxSurveyRounds;
     this.#maxSurveyRounds =
       rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 0
@@ -181,15 +186,21 @@ export class LeaderRoundBudget {
       if (this.#state === undefined || this.#state.turnId !== turnId) {
         this.#state = {
           turnId,
+          lastWaveSeq: undefined,
           rounds: 0,
           inFlight: 0,
           reminded: false,
         };
       }
       const state = this.#state;
-      if (state.inFlight === 0) {
+      const seq = this.#waveSeq?.();
+      if (
+        state.inFlight === 0 &&
+        (seq === undefined || state.lastWaveSeq !== seq)
+      ) {
         state.rounds += 1;
       }
+      state.lastWaveSeq = seq;
       state.inFlight += 1;
       return state;
     } catch {

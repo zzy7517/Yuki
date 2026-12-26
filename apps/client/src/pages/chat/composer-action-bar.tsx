@@ -166,6 +166,7 @@ export interface ComposerActionBarProps {
   onMention: () => void;
   onAttach: () => void;
   disabled: boolean;
+  editingQueued?: boolean;
   onSend: () => void;
   onStop?: () => void;
   children?: JSX.Element;
@@ -182,8 +183,10 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
   // Running with a draft: Send stays primary (steer/queue) and a secondary Stop sits beside it.
   // Reserve the inline-stop width budget whenever `writing && onStop` (not gated on `!blank`)
   // so typing the first character never shifts the bar or unmounts an open `+` overflow menu.
-  const primaryStop = () => props.writing && props.blank && !!props.onStop;
-  const inlineStop = () => props.writing && !props.blank && !!props.onStop;
+  const primaryStop = () =>
+    !props.editingQueued && props.writing && props.blank && !!props.onStop;
+  const inlineStop = () =>
+    !props.editingQueued && props.writing && !props.blank && !!props.onStop;
   const layout = computed(() =>
     resolveComposerBarLayout({
       width: props.width,
@@ -394,17 +397,19 @@ export function ComposerActionBar(props: ComposerActionBarProps) {
           when={primaryStop()}
           else={
             <Button
-              label={uiText("send")}
+              label={props.editingQueued ? uiText("save") : uiText("send")}
               tooltip={
-                props.sendMode
-                  ? `${primarySendLabel()} · ${
-                      props.sendMode.value === "queue"
-                        ? uiText("queueModeNextTurn")
-                        : uiText("steerModeImmediate")
-                    }`
-                  : uiText("send")
+                props.editingQueued
+                  ? uiText("save")
+                  : props.sendMode
+                    ? `${primarySendLabel()} · ${
+                        props.sendMode.value === "queue"
+                          ? uiText("queueModeNextTurn")
+                          : uiText("steerModeImmediate")
+                      }`
+                    : uiText("send")
               }
-              icon="arrowUp"
+              icon={props.editingQueued ? "check" : "arrowUp"}
               iconOnly
               size={control.lg}
               iconSize={icon.md}

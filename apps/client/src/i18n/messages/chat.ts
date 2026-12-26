@@ -448,6 +448,22 @@ export const chatMessages = {
   ],
   rewindEdit: ["Edit", "编辑"],
   queuePullBack: ["Pull back to edit", "撤回到输入框"],
+  queueEdit: ["Edit queued message", "编辑排队消息"],
+  queueEditLabel: ["Edit queued message: {{text}}", "编辑排队消息：{{text}}"],
+  queueEditing: ["Editing", "编辑中"],
+  queueEditingBanner: ["Editing queued message", "正在编辑排队消息"],
+  queueEditCannotLock: [
+    "This message has already started sending",
+    "这条排队消息已开始发送",
+  ],
+  queueEditSentKeptDraft: [
+    "The queued message was already sent; your edits were kept as a draft",
+    "该排队消息已发出，编辑内容已保留为草稿",
+  ],
+  queueEditSaveFailed: [
+    "Could not save the queued message: {{reason}}",
+    "没能保存排队消息：{{reason}}",
+  ],
   queuePullBackLabel: [
     "Pull back into the box: {{text}}",
     "撤回到输入框：{{text}}",
@@ -562,6 +578,10 @@ export const chatMessages = {
   paletteTasks: ["Tasks", "任务"],
   paletteCommands: ["Commands", "命令"],
   paletteOpen: ["Search and commands", "搜索和命令"],
+  timelineSearchLabel: ["Find in conversation", "在聊天中查找"],
+  timelineSearchPlaceholder: ["Find in chat…", "查找聊天内容…"],
+  timelineSearchPrev: ["Previous match", "上一个匹配"],
+  timelineSearchNext: ["Next match", "下一个匹配"],
   paletteOpenShortcut: [
     "Search and commands ({{key}})",
     "搜索和命令 ({{key}})",

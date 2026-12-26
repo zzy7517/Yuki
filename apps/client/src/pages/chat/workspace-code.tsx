@@ -15,6 +15,10 @@ import {
   textSmoothing,
 } from "../../components/theme";
 import { uiText } from "../../i18n";
+import {
+  enterCodeEditorFocus,
+  leaveCodeEditorFocus,
+} from "../../ui/behaviors/code-editor-scope";
 import type { FileViewState } from "./workspace-diff";
 import { baseName } from "./workspace-tree";
 
@@ -92,6 +96,10 @@ export function WorkspaceCode(props: {
   let alive = true;
   cleanup(() => {
     alive = false;
+    if (focused) {
+      focused = false;
+      leaveCodeEditorFocus();
+    }
   });
   effect(() => {
     const now = text();
@@ -161,10 +169,16 @@ export function WorkspaceCode(props: {
             });
           }}
           onFocus={() => {
-            focused = true;
+            if (!focused) {
+              focused = true;
+              enterCodeEditorFocus();
+            }
           }}
           onBlur={() => {
-            focused = false;
+            if (focused) {
+              focused = false;
+              leaveCodeEditorFocus();
+            }
           }}
           language={baseName(props.file.path)}
           // A file is read to its last line, not past it: a short one stays put under the

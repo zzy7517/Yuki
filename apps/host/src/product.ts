@@ -155,6 +155,7 @@ import type { LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
 import { TaskDrafts } from "./tasks/drafts";
 import { leaderRole, projectsLedBy } from "./tasks/standing";
 import { SharedReports } from "./tasks/shared-reports";
+import { LeaderFactsDelta } from "./tasks/leader-facts-delta";
 import { registerChannels } from "./channels";
 import { UsageLedger } from "./usage";
 import { PriceCatalog } from "./usage/pricing";
@@ -669,20 +670,17 @@ export function registerProduct(deps: ProductDeps): Product {
     leaderInstructions: () => leaderInstructions(),
     // by the role the agent has in this turn (`tasks/standing.ts`).
     overview: (who) => {
-      const led = projectsLedBy(
-        {
-          agentId: who.agentId,
-          project:
-            who.projectId === null ? undefined : projects.get(who.projectId),
-          conversationId: who.conversationId,
-        },
-        globalLeader(),
-        projects.list(),
-      );
-      if (led === undefined) return undefined;
+      if (!isLeadingTurn(who)) return undefined;
       // Only the global Leader has projects to manage, and it sees every one of them, one
       // project on the host or twenty.
       return tasks.overview() || undefined;
+    },
+    factsDelta: (who) => {
+      if (!isLeadingTurn(who)) return undefined;
+      return leaderFactsDelta.for({
+        conversationId: who.conversationId,
+        upToSeq: who.upToSeq,
+      });
     },
     // The task reports a project shares with its agents (`tasks/shared-reports.ts`), made below.
     reports: {
@@ -735,6 +733,10 @@ export function registerProduct(deps: ProductDeps): Product {
     },
     nameOf: (agentId) => agents.get(agentId)?.name ?? "a deleted agent",
   });
+  const leaderFactsDelta = new LeaderFactsDelta({
+    store,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
   /** A live unbound (`agent_home`) free chat with an ordinary agent. */
   const leaderEntry = (
     chat: ConversationRecord | undefined,
@@ -755,6 +757,21 @@ export function registerProduct(deps: ProductDeps): Product {
       ? leaderEntry(engine.conversations.get(id))
       : null;
   };
+  const isLeadingTurn = (who: {
+    agentId: string;
+    conversationId: string | null;
+    projectId: string | null;
+  }): boolean =>
+    projectsLedBy(
+      {
+        agentId: who.agentId,
+        project:
+          who.projectId === null ? undefined : projects.get(who.projectId),
+        conversationId: who.conversationId,
+      },
+      globalLeader(),
+      projects.list(),
+    ) !== undefined;
 
   const plugins = new HostPluginManager({
     dataDir: deps.dataDir,
@@ -931,6 +948,7 @@ export function registerProduct(deps: ProductDeps): Product {
     workspaceTasks: workspaceTaskMetas,
     pendingMemberStatus: (conversation, agentId) =>
       tasks.pendingMemberStatus(conversation, agentId),
+    queuedEditLease: (messageId) => engine.editLockOf(messageId),
   });
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
@@ -1028,6 +1046,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ...(deps.leaderReportBatch === undefined
       ? {}
       : { leaderReportBatch: deps.leaderReportBatch }),
+    factsDelta: leaderFactsDelta,
     pricing,
     dataDir: deps.dataDir,
     worktreesDir: deps.worktreesDir,
@@ -3047,6 +3066,40 @@ export function registerProduct(deps: ProductDeps): Product {
         args.string("messageId"),
       ),
     })),
+    op(wire, "conversations", "editQueuedLock", async (args) => {
+      const conversationId = args.string("conversationId");
+      const result = await engine.lockQueuedEdit(
+        conversationId,
+        args.string("messageId"),
+      );
+      return { conversationId, ...result };
+    }),
+    op(wire, "conversations", "editQueuedUnlock", (args) => {
+      const conversationId = args.string("conversationId");
+      return {
+        conversationId,
+        unlocked: engine.unlockQueuedEdit(
+          conversationId,
+          args.string("messageId"),
+        ),
+      };
+    }),
+    op(wire, "conversations", "editQueuedSave", (args) => {
+      const conversationId = args.string("conversationId");
+      const rawBlocks = args.raw("blocks");
+      const blocks = Array.isArray(rawBlocks)
+        ? (rawBlocks as [number, number][])
+        : undefined;
+      const result = engine.saveQueuedEdit(
+        conversationId,
+        args.string("messageId"),
+        {
+          text: args.string("text"),
+          ...(blocks !== undefined ? { blocks } : {}),
+        },
+      );
+      return { conversationId, ...result };
+    }),
     // A one-seat chat can take a queued message back and deliver it into the turn under way.
     op(wire, "conversations", "deliverNow", async (args) => {
       const conversationId = args.string("conversationId");
