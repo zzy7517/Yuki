@@ -284,10 +284,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
     }
   }
 
-  function showNeedToast(
-    title: string,
-    undo?: () => Promise<unknown>,
-  ): void {
+  function showNeedToast(title: string, undo?: () => Promise<unknown>): void {
     if (undo) {
       showToast({
         title,
@@ -348,9 +345,8 @@ export function NeedsYou(props: Navigation): JSX.Element {
         host.call("inbox", "markRead", { ids, unread: false }),
       );
       if (result === undefined) return;
-      showNeedToast(
-        uiText("needsToastAllRead", { count: ids.length }),
-        () => host.call("inbox", "markRead", { ids, unread: true }),
+      showNeedToast(uiText("needsToastAllRead", { count: ids.length }), () =>
+        host.call("inbox", "markRead", { ids, unread: true }),
       );
     } finally {
       markingAllRead.set(false);
@@ -593,9 +589,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
                   labelVariant="caption"
                   label={uiText("needsMarkAllReadShort")}
                   accessibilityLabel={uiText("inboxMarkAllRead")}
-                  disabled={
-                    markingAllRead() || host.state().status !== "open"
-                  }
+                  disabled={markingAllRead() || host.state().status !== "open"}
                   busy={markingAllRead()}
                   onPress={() => void markAllReportsRead()}
                 />

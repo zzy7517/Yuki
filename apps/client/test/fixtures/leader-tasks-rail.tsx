@@ -715,7 +715,9 @@ function Fixture() {
         if (taskId && (status === "later" || status === "in_review")) {
           tasks.update((all) =>
             all.map((t) =>
-              t.id === taskId ? { ...t, status: status as BoardTaskView["status"] } : t,
+              t.id === taskId
+                ? { ...t, status: status as BoardTaskView["status"] }
+                : t,
             ),
           );
         }
@@ -830,8 +832,7 @@ function Fixture() {
               <View
                 style={{
                   flex: 1,
-                  width:
-                    needs && layoutMode !== "phone" ? sizes.panel : "100%",
+                  width: needs && layoutMode !== "phone" ? sizes.panel : "100%",
                 }}
               >
                 <ConversationPanel

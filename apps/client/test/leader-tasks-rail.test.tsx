@@ -925,9 +925,9 @@ test("drawer adds Markdown CopyButton, keyboard stepping, mod+enter feedback sub
   const queueRowBefore = app.layout("id:needs-queue-row-rev")!;
   await app.hover("id:needs-queue-row-rev");
   await app.wait(400);
-  expect(
-    app.texts().some((line) => line.includes("验收交付 · orca · ")),
-  ).toBe(true);
+  expect(app.texts().some((line) => line.includes("验收交付 · orca · "))).toBe(
+    true,
+  );
   expect(app.layout("id:needs-queue-row-rev")!.height).toBe(
     queueRowBefore.height,
   );

@@ -26,7 +26,11 @@ import { uiText } from "../../i18n";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { useHost } from "../../services/host";
 import { CopyButton, dialogWidth, Modal } from "../../ui";
-import { createPressable, dismissStackSize, shortcuts } from "../../ui/behaviors";
+import {
+  createPressable,
+  dismissStackSize,
+  shortcuts,
+} from "../../ui/behaviors";
 import { QuestionForm } from "./approvals";
 import { AskCard } from "./ask";
 import {
@@ -208,7 +212,7 @@ export function NeedsYouDrawer(props: NeedsYouDrawerProps): JSX.Element {
       headerActions={
         <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
           <If when={copyableBody(current())}>
-            <Each of={[current().id]}>
+            <Each of={[current().id]} key={(id) => id}>
               {() => (
                 <CopyButton
                   testID="needs-drawer-copy"
@@ -434,10 +438,7 @@ function DrawerContent(props: {
                   {uiText("needsRelatedArtifacts")}
                 </Label>
                 <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
-                  <Each
-                    of={relatedArtifacts()}
-                    key={(artifact) => artifact.id}
-                  >
+                  <Each of={relatedArtifacts()} key={(artifact) => artifact.id}>
                     {(artifact) => (
                       <ArtifactChip
                         artifact={artifact()}

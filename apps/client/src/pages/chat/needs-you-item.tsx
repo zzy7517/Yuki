@@ -207,6 +207,20 @@ export function NeedHeroCard(props: {
     }
   };
 
+  const openButton = (labelKey: "needsMore" | "needsDetails"): JSX.Element => (
+    <Button
+      testID="needs-hero-open"
+      tone="ghost"
+      labelTone="muted"
+      hoverTone="ink"
+      size={control.sm}
+      labelVariant="caption"
+      label={uiText(labelKey)}
+      style={{ marginLeft: -space[8] }}
+      onPress={props.onOpenDrawer}
+    />
+  );
+
   const renderFooter = (): JSX.Element | null => {
     switch (item.kind) {
       case "review": {
@@ -230,17 +244,7 @@ export function NeedHeroCard(props: {
               />
             </If>
             <View style={footerRowStyle()}>
-              <Button
-                testID="needs-hero-open"
-                tone="ghost"
-                labelTone="muted"
-                hoverTone="ink"
-                size={control.sm}
-                labelVariant="caption"
-                label={uiText(info().isLong ? "needsMore" : "needsDetails")}
-                style={{ marginLeft: -space[8] }}
-                onPress={props.onOpenDrawer}
-              />
+              {openButton(info().isLong ? "needsMore" : "needsDetails")}
               <View style={{ flex: 1 }} />
               <If when={host.can("tasks.update")}>
                 <Button
@@ -301,17 +305,7 @@ export function NeedHeroCard(props: {
         const confirmKey = item.backlog ? "needsBacklog" : "needsStart";
         return (
           <View style={{ ...footerDividerStyle(), ...footerRowStyle() }}>
-            <Button
-              testID="needs-hero-open"
-              tone="ghost"
-              labelTone="muted"
-              hoverTone="ink"
-              size={control.sm}
-              labelVariant="caption"
-              label={uiText(info().isLong ? "needsMore" : "needsDetails")}
-              style={{ marginLeft: -space[8] }}
-              onPress={props.onOpenDrawer}
-            />
+            {openButton(info().isLong ? "needsMore" : "needsDetails")}
             <View style={{ flex: 1 }} />
             <Button
               testID="needs-hero-decline"
@@ -368,17 +362,7 @@ export function NeedHeroCard(props: {
           item.at > props.now && item.at > Date.now();
         return (
           <View style={{ ...footerDividerStyle(), ...footerRowStyle() }}>
-            <Button
-              testID="needs-hero-open"
-              tone="ghost"
-              labelTone="muted"
-              hoverTone="ink"
-              size={control.sm}
-              labelVariant="caption"
-              label={uiText("needsDetails")}
-              style={{ marginLeft: -space[8] }}
-              onPress={props.onOpenDrawer}
-            />
+            {openButton("needsDetails")}
             <View style={{ flex: 1 }} />
             <Button
               testID="needs-hero-deny"
