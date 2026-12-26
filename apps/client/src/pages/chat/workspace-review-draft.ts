@@ -9,14 +9,17 @@ import type { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 
 type Host = ReturnType<typeof useHost>;
-type Writer = {
+interface Writer {
   origin: string;
   conversationId: string;
   writable: () => boolean;
   append: (text: string) => boolean;
-};
+}
 
-export type WorkspaceReviewDraft = ReturnType<typeof createReviewDraft>;
+export interface WorkspaceReviewDraft {
+  bind(writer: Writer): void;
+  forTarget(target: WorkspaceTarget): Writer["append"] | undefined;
+}
 
 /** One workspace and its own main composer, even when the same chat is open elsewhere. */
 export function createReviewDraft(
@@ -24,28 +27,36 @@ export function createReviewDraft(
   reveal: () => void,
   conversationFor: (target: WorkspaceTarget) => string | null | undefined = (
     target,
-  ) => target.conversationId,
-) {
+  ): string | undefined => target.conversationId,
+): WorkspaceReviewDraft {
   const current = signal<Writer>();
-  function bind(writer: Writer) {
+  function bind(writer: Writer): void {
     current.set(writer);
-    cleanup(() => current.update((one) => (one === writer ? undefined : one)));
+    cleanup(() => {
+      current.update((one) => (one === writer ? undefined : one));
+    });
   }
 
-  function forTarget(target: WorkspaceTarget) {
+  function forTarget(target: WorkspaceTarget): Writer["append"] | undefined {
     const writer = current();
-    if (!writer) return;
+    if (!writer) {
+      return undefined;
+    }
     // A global Leader can browse a directory bound to another conversation.
-    const available = () =>
+    const available = (): boolean =>
       writer === current() &&
       writer.conversationId === conversationFor(target) &&
       writer.origin === hostIdentity(host.address()) &&
       host.status() === "open" &&
       host.can("conversations.send") &&
       writer.writable();
-    if (!available()) return;
-    return (text: string) => {
-      if (!text.trim() || !available() || !writer.append(text)) return false;
+    if (!available()) {
+      return undefined;
+    }
+    return (text: string): boolean => {
+      if (!text.trim() || !available() || !writer.append(text)) {
+        return false;
+      }
       reveal();
       return true;
     };
@@ -54,25 +65,24 @@ export function createReviewDraft(
 }
 
 /** Insert literal text in one undo step, preserving selected text, mentions and files. */
-export function appendReviewPrompt(editor: EditorHandle, text: string) {
+export function appendReviewPrompt(
+  editor: EditorHandle,
+  text: string,
+): boolean {
   const blocks = editor.doc().content ?? [];
   const end = blocks.reduce((size, node) => size + nodeSize(node), 0);
   const empty =
     blocks.length === 1 &&
     blocks[0]?.type === DOC_NODES.paragraph &&
-    !blocks[0].content?.length;
-  const inserted = editor.session.run(
-    oneStep(
-      chain([
-        insertContentAt(
-          { from: empty ? 0 : end, to: end },
-          textToNodes(empty ? text : `\n${text}`),
-        ),
-        focus("end"),
-        scrollIntoView(),
-      ]),
-    ),
+    (blocks[0].content?.length ?? 0) === 0;
+  const insert = insertContentAt(
+    { from: empty ? 0 : end, to: end },
+    textToNodes(empty ? text : `\n${text}`),
   );
-  if (inserted) editor.focus();
+  const command = chain([insert, focus("end"), scrollIntoView()]);
+  const inserted = editor.session.run(oneStep(command));
+  if (inserted) {
+    editor.focus();
+  }
   return inserted;
 }

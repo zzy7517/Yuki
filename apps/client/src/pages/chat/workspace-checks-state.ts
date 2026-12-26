@@ -1,5 +1,6 @@
 import type {
   TaskWorkspacePullRequestDetailsResult,
+  WorkspacePullRequestCheck,
   WorkspacePullRequestDetails,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
@@ -9,7 +10,18 @@ import type { WorkspaceState } from "./workspace-state";
 
 const POLL_MS = 60_000;
 
-export function activeReview(pr: WorkspacePullRequestDetails) {
+export interface WorkspaceChecks {
+  branch: () => string;
+  snapshot: () => WorkspacePullRequestDetails | null | undefined;
+  busy: () => boolean;
+  unavailable: () => boolean;
+  blocked: () => boolean;
+  failed: () => readonly WorkspacePullRequestCheck[];
+  offline: () => boolean;
+  refresh: () => void;
+}
+
+export function activeReview(pr: WorkspacePullRequestDetails): boolean {
   return pr.state === "open" || pr.state === "draft";
 }
 
@@ -18,15 +30,13 @@ export function createWorkspaceChecks(
   target: WorkspaceTarget,
   state: WorkspaceState,
   visible: () => boolean,
-) {
+): WorkspaceChecks {
   const host = useHost();
-  const branch = () => state.status()?.branch ?? "";
+  const branch = (): string => state.status()?.branch ?? "";
   const scope = computed(() =>
     JSON.stringify([state.status()?.path, branch()]),
   );
-  const snapshot = signal<WorkspacePullRequestDetails | null | undefined>(
-    undefined,
-  );
+  const snapshot = signal<WorkspacePullRequestDetails | null>();
   const busy = signal(false);
   const unavailable = signal(false);
   const failed = computed(
@@ -35,51 +45,69 @@ export function createWorkspaceChecks(
   const blocked = computed(() => {
     const pr = snapshot();
     return (
-      !!pr &&
+      pr !== undefined &&
+      pr !== null &&
       activeReview(pr) &&
       (pr.mergeState === "conflicting" || failed().length > 0)
     );
   });
   let generation = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined = undefined;
   const ready = computed(
     () =>
       visible() && lifecycle() === "active" && host.state().status === "open",
   );
-  function stop() {
+  function stop(): void {
     ++generation;
     clearTimeout(timer);
     busy.set(false);
   }
 
-  async function read() {
-    if (!ready() || busy()) return;
+  function refresh(): void {
+    void read();
+  }
+
+  async function read(): Promise<void> {
+    if (!ready() || busy()) {
+      return;
+    }
     clearTimeout(timer);
     const id = ++generation;
     busy.set(true);
-    const result: TaskWorkspacePullRequestDetailsResult = await host
+    const result = await host
       .call(
         "taskWorkspace",
         "pullRequestDetails",
         { ...target, branch: branch() },
         { timeoutMs: 30_000 },
       )
-      .catch(() => ({ details: null, error: "unavailable" }) as const);
-    if (id !== generation) return;
+      .catch(
+        (): TaskWorkspacePullRequestDetailsResult => ({
+          details: null,
+          error: "unavailable",
+        }),
+      );
+    if (id !== generation) {
+      return;
+    }
     busy.set(false);
-    unavailable.set(!!result.error);
+    unavailable.set(result.error !== undefined);
     if (result.error === "branch_changed") {
       snapshot.set(undefined);
       // Only a different branch needs a new status. The scope effect starts its lookup.
       await state.read({ target });
       return;
     }
-    if (!result.error) snapshot.set(result.details);
+    if (result.error === undefined) {
+      snapshot.set(result.details);
+    }
     const pr = snapshot();
-    if (pr && activeReview(pr)) timer = setTimeout(() => void read(), POLL_MS);
+    if (pr && activeReview(pr)) {
+      timer = setTimeout(refresh, POLL_MS);
+    }
   }
 
-  let previous: string | undefined;
+  let previous: string | null = null;
   effect(() => {
     const key = scope();
     if (key !== previous) {
@@ -88,7 +116,9 @@ export function createWorkspaceChecks(
       unavailable.set(false);
     }
     stop();
-    if (ready()) untracked(() => void read());
+    if (ready()) {
+      untracked(refresh);
+    }
   });
   cleanup(stop);
   return {
@@ -98,7 +128,7 @@ export function createWorkspaceChecks(
     unavailable,
     blocked,
     failed,
-    offline: () => host.state().status !== "open",
-    refresh: () => void read(),
+    offline: (): boolean => host.state().status !== "open",
+    refresh,
   };
 }

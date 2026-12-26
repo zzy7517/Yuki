@@ -1,6 +1,9 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test as registerTest } from "nsh/test";
 
-const fixture = (variant = "") =>
+// nsh awaits async test bodies although its generated signature declares a void callback.
+const test: (name: string, body: () => Promise<void>) => void = registerTest;
+
+const fixture = async (variant = "") =>
   open("./composer-fixture.tsx", {
     platform: "macos",
     width: 720,
@@ -19,7 +22,7 @@ test("a blank composer receives an editable prompt without leading blank lines",
   expect(app.texts().join("\n")).not.toContain("sent [");
   await app.keyboard.press("enter");
   await app.waitFor(
-    'text:sent ["alpha","Please fix #383\\nCheck suite (retry)","steer",[]]',
+    String.raw`text:sent ["alpha","Please fix #383\nCheck suite (retry)","steer",[]]`,
   );
 });
 
@@ -53,7 +56,7 @@ test("a review prompt in a chat can be undone separately from typing", async () 
   expect(app.texts().join("\n")).toContain("Please fix #383");
   await app.keyboard.press("mod+z");
   await app.keyboard.press("enter");
-  await app.waitFor('text:sent ["alpha","keep","steer",[]]');
+  await app.waitFor(String.raw`text:sent ["alpha","keep","steer",[]]`);
 });
 
 test("a second mounted copy of the same conversation cannot receive the prompt", async () => {
@@ -62,7 +65,7 @@ test("a second mounted copy of the same conversation cannot receive the prompt",
   await app.press(action);
   await app.keyboard.press("enter");
   await app.waitFor(
-    'text:sent ["alpha","main\\n\\nPlease fix #383\\nCheck suite","steer",[]]',
+    String.raw`text:sent ["alpha","main\n\nPlease fix #383\nCheck suite","steer",[]]`,
   );
 });
 

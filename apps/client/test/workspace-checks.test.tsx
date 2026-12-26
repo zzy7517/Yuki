@@ -1,6 +1,9 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test as registerTest } from "nsh/test";
 
-const openAt = (scenario: string, width = 1440) =>
+// nsh awaits async test bodies although its generated signature declares a void callback.
+const test: (name: string, body: () => Promise<void>) => void = registerTest;
+
+const openAt = async (scenario: string, width = 1440) =>
   open("./fixtures/task-workspace.tsx", {
     width,
     height: 900,
@@ -21,7 +24,7 @@ test("checks are capability-gated and independent of the lightweight branch badg
   const legacy = await openAt("pr-open");
   await legacy.waitFor("label:Changes");
   expect(legacy.shows(tab)).toBe(false);
-  await legacy.dispose();
+  legacy.dispose();
   const app = await openAt("pr-checks");
   await app.waitFor(tab);
   await app.press("label:Changes");
@@ -54,7 +57,7 @@ test("checks are capability-gated and independent of the lightweight branch badg
   expect(app.shows("text:Check the migration first.")).toBe(false);
   await app.press("label:Comments");
   await app.press("text:Check the migration first.");
-  expect(app.openedUrls().at(-1)).toBe(url + "#issuecomment-12");
+  expect(app.openedUrls().at(-1)).toBe(`${url}#issuecomment-12`);
   await app.press("label:View all comments and inline reviews");
   expect(app.openedUrls().at(-1)).toBe(url);
   await app.press("label:Fix");
