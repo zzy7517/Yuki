@@ -158,6 +158,10 @@ import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
 import { WorkerMessageGuard } from "./worker-messages";
+import {
+  LeaderReportBatcher,
+  type LeaderReportBatchConfig,
+} from "./leader-report-batcher";
 
 const USER: TaskActor = { kind: "user", agentId: null };
 
@@ -580,6 +584,8 @@ interface TasksDeps {
         "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
       >
     | undefined;
+  /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
+  leaderReportBatch?: LeaderReportBatchConfig | undefined;
 }
 
 export class Tasks {
@@ -618,6 +624,9 @@ export class Tasks {
   readonly #dedup: MutationDedup;
   /** Host-level rate and ping-pong loop guardrails for Worker-to-Worker messages. */
   readonly #messageGuard: WorkerMessageGuard;
+  /** Coalescing, rate-limiting, busy-Leader deferral, and stale-run filter for Leader reports. */
+  readonly #leaderReports: LeaderReportBatcher;
+  readonly #offLeaderSettled: () => void;
 
   #workerRuntime() {
     return workerRuntime(
@@ -921,6 +930,80 @@ export class Tasks {
     this.#inbox = new TaskInbox(deps.store, deps.now, () =>
       deps.wire.pushNow("inbox"),
     );
+    this.#leaderReports = new LeaderReportBatcher({
+      ...(deps.leaderReportBatch?.batchWindowMs === undefined
+        ? {}
+        : { batchWindowMs: deps.leaderReportBatch.batchWindowMs }),
+      ...(deps.leaderReportBatch?.rateLimitWindowMs === undefined
+        ? {}
+        : { rateLimitWindowMs: deps.leaderReportBatch.rateLimitWindowMs }),
+      ...(deps.leaderReportBatch?.rateLimitMax === undefined
+        ? {}
+        : { rateLimitMax: deps.leaderReportBatch.rateLimitMax }),
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+      resolveTarget: () => deps.globalLeader?.() ?? null,
+      isBusy: (target) =>
+        deps.engine.isLaneBusy(target.conversationId, target.agentId),
+      isStale: (item) => {
+        const source = this.board.find(item.taskId);
+        if (
+          source === undefined ||
+          source.archivedAt !== null ||
+          source.status === "cancelled"
+        )
+          return true;
+        const executorRuns = this.#runs
+          .ofTask(item.taskId)
+          .filter((run) => run.role === "executor");
+        const index = executorRuns.findIndex((run) => run.id === item.runId);
+        if (index === -1) return true;
+        return executorRuns
+          .slice(index + 1)
+          .some((run) => run.startedAt !== null);
+      },
+      deliver: (target, payload) => {
+        const delivered = deps.engine.deliver(
+          target.conversationId,
+          target.agentId,
+          payload,
+        );
+        return delivered === undefined
+          ? undefined
+          : { id: delivered.row.id, createdAt: delivered.row.createdAt };
+      },
+      onDelivered: (delivered, target, items) => {
+        const seenTaskReports = new Map<string, number>();
+        for (const item of items) {
+          if (item.report === undefined) continue;
+          const source = this.board.find(item.taskId);
+          if (!source) continue;
+          const count = seenTaskReports.get(item.taskId) ?? 0;
+          seenTaskReports.set(item.taskId, count + 1);
+          const id =
+            count === 0
+              ? `report:${item.taskId}:${delivered.id}`
+              : `report:${item.taskId}:${delivered.id}:${count}`;
+          this.#inbox.note({
+            id,
+            sourceId: id,
+            kind: "comment",
+            taskId: item.taskId,
+            title: source.title,
+            number: source.number,
+            detail: item.report,
+            status: source.status,
+            actorAgentId: item.agentId,
+            conversationId: target.conversationId,
+            messageId: delivered.id,
+            at: delivered.createdAt,
+          });
+        }
+      },
+      warn: deps.warn,
+    });
+    this.#offLeaderSettled = deps.engine.onLaneSettled((conversationId) => {
+      this.#leaderReports.notifySettled(conversationId);
+    });
     // The questions tasks ask their user (`questions.ts`): the table, the rules that keep one
     // waiting, and what a page reads.
     this.#questions = new TaskQuestions({
@@ -1792,35 +1875,16 @@ export class Tasks {
                 throw new Error(
                   "No global Leader is configured; use ask_user or finish_task instead.",
                 );
-              const delivered = this.#deps.engine.deliver(
-                door.conversationId,
-                door.agentId,
-                input,
-              );
-              if (delivered === undefined)
+              if (
+                !this.#deps.engine.canDeliver(door.conversationId, door.agentId)
+              )
                 throw new Error(
                   "The global Leader chat is unavailable; use ask_user or finish_task instead.",
                 );
-              if (input.report !== undefined) {
-                const source = this.board.find(taskId);
-                if (source) {
-                  const id = `report:${taskId}:${delivered.row.id}`;
-                  this.#inbox.note({
-                    id,
-                    sourceId: id,
-                    kind: "comment",
-                    taskId,
-                    title: source.title,
-                    number: source.number,
-                    detail: input.report,
-                    status: source.status,
-                    actorAgentId: agentId,
-                    conversationId: door.conversationId,
-                    messageId: delivered.row.id,
-                    at: delivered.row.createdAt,
-                  });
-                }
-              }
+              this.#leaderReports.enqueue(door, {
+                ...input,
+                agentId,
+              });
             },
             proposalConversation: (id, agent, projectId) =>
               this.#proposalConversation(id, agent, projectId),
@@ -1968,6 +2032,7 @@ export class Tasks {
    * Resolves when nothing of the runner is going, or when its grace is over (`TaskRunner.detach`).
    */
   detach(): Promise<void> {
+    this.#leaderReports.close();
     return this.#runner.detach();
   }
 
@@ -3871,6 +3936,8 @@ export class Tasks {
     return () => {
       if (hourly !== undefined) clearInterval(hourly);
       if (inboxClock !== undefined) clearInterval(inboxClock);
+      this.#leaderReports.close();
+      this.#offLeaderSettled();
       this.#deps.conversationDrafts.dispose();
       this.#terminals.dispose();
       this.#offSshBrowsers?.();

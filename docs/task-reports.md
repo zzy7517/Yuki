@@ -10,7 +10,7 @@
 
 ## Worker 如何派活
 
-一个任务对应一个 Worker。同一配置可以同时用于多个任务，各自有独立的执行会话。Worker 可用 `list_projects` 查看未归档项目及所在主机，用 `list_host_runtimes` 按主机查询实际已安装且可用的运行时，用 `list_agents` 查看具名智能体，用 `list_tasks` 查看所有未归档项目的在办 Worker（附项目名和机器标识），用 `message_worker` 按任务编号跨项目、跨主机联系其他在办 Worker，也可用 `report_to_leader` / `ask_leader` 主动向上级汇报或请示（两者仅对 Worker 可见，不对 Leader 或评审暴露：若当前任务是在办父任务的子任务，消息以非打断的 `queue` 方式投递给父任务 Worker；若无父任务或父任务已关闭/归档/为汇总计划，则直接投递并唤醒全局 Leader 门聊天）。`message_worker` 默认以不打断当前轮次的 `queue` 方式投递，消息头标明来源任务、来源项目和机器且带非用户指令标识，并受主机级防重复、频控和防乒乓护栏保护；日常进度保留在自己的任务里即可。
+一个任务对应一个 Worker。同一配置可以同时用于多个任务，各自有独立的执行会话。Worker 可用 `list_projects` 查看未归档项目及所在主机，用 `list_host_runtimes` 按主机查询实际已安装且可用的运行时，用 `list_agents` 查看具名智能体，用 `list_tasks` 查看所有未归档项目的在办 Worker（附项目名和机器标识），用 `message_worker` 按任务编号跨项目、跨主机联系其他在办 Worker，也可用 `report_to_leader` / `ask_leader` 主动向上级汇报或请示（两者仅对 Worker 可见，不对 Leader 或评审暴露：若当前任务是在办父任务的子任务，消息以非打断的 `queue` 方式投递给父任务 Worker；若无父任务或父任务已关闭/归档/为汇总计划，则经 [`LeaderReportBatcher`](../apps/host/src/tasks/leader-report-batcher.ts) 按全局 Leader 会话执行 2 秒合批、3 次/60 秒滑动限流、忙 Leader 顺延结算及旧轮/已归档/已取消丢弃后再唤醒全局 Leader 门聊天）。`message_worker` 默认以不打断当前轮次的 `queue` 方式投递，消息头标明来源任务、来源项目和机器且带非用户指令标识，并受主机级防重复、频控和防乒乓护栏保护；日常进度保留在自己的任务里即可。
 
 Worker 调用 `create_subtask` 或 `draft_task` 后可以继续自己的工作，也可通过可选 `project` 参数派往其他未归档项目或另一台 SSH 主机（由目标机器上的原生 Worker 在目标仓库执行，不跨仓库继承上游分支）。子任务也能继续派活。是否需要人确认草稿沿用现有设置，草稿确认时保持目标项目与执行者所在机器校验一致。从项目页直接创建的任务没有来源聊天，草稿会出现在自己的执行记录里。
 
@@ -35,7 +35,7 @@ Worker 调用 `create_subtask` 或 `draft_task` 后可以继续自己的工作�
 - 任务问题沿用 `inbox.answer`。运行时提问沿用原会话的 `conversations.answerAsk`，用回复和请求 ID 区分同一轮的先后提问。选择、文字、选项说明和保密字段沿用原问题约定。
 - [主机](../apps/host/src/tasks/inbox.ts)从进入待验收的活动和本次交付生成 `inbox.reviews`，重启时从任务记录重建。验收展示正式摘要，缺少摘要时显示任务标题。通过会完成任务，打回须填写修改意见，意见进入原执行会话并继续工作。再次交付后旧按钮失效。汇总计划不参与验收。
 - 待确认的派单草稿沿用原会话的确认和放弃操作。[外部私聊配对](channels/README.md#接入与验证)只在收到有效发送者 ID 后才可授权。当前主机没有运行时工具审批请求。
-- Worker 通过 `report_to_leader` 新投递到全局 Leader 的每条汇报在收件箱里各有一行，按任务和来源消息 ID 标识。阅读、标为已读与任务验收互相独立。取消或归档任务会归档相应汇报。不会从历史聊天补录，也不收集发给父 Worker 的内部汇报或 `ask_leader` 请示。
+- Worker 通过 `report_to_leader` 新投递到全局 Leader 的每条汇报在收件箱里各有一行（即使同一批合并为一条系统消息投递，也各自保留独立收件箱条目并指向该消息）。阅读、标为已读与任务验收互相独立。取消或归档任务会归档相应汇报，尚未刷新投递前被取消、归档或被更新运行替代的陈旧汇报会直接丢弃而不写入收件箱。不会从历史聊天补录，也不收集发给父 Worker 的内部汇报或 `ask_leader` 请示。
 
 右栏跟随主机快照，断线时禁用提交，重连不会重放操作。验证见[右栏交互](../apps/client/test/leader-tasks-rail.test.tsx)、[汇报和验收](../apps/host/test/worker-leader-comms.test.ts)与[私聊授权](../apps/host/test/channel-direct.test.ts)。
 

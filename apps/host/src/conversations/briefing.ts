@@ -237,6 +237,7 @@ function wakeupLabel(row: MessageView): string | undefined {
   const event = row.data.event;
   if (event === "worker_report") return "Worker report";
   if (event === "worker_question") return "Worker question";
+  if (event === "worker_batch") return "Worker updates";
   if (event === "agent_request_result") return "Agent reply";
   return undefined;
 }

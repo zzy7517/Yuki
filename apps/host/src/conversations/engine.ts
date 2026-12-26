@@ -434,6 +434,10 @@ export class Engine {
     | ((reply: MessageRecord, conversation: ConversationRecord) => void)
     | undefined;
   readonly #onEnd: ((reply: MessageRecord) => void) | undefined;
+  /** Subscribers notified once a conversation lane finishes its active work and becomes idle. */
+  readonly #onLaneSettled = new Set<
+    (conversationId: string, agentId?: string) => void
+  >();
   /** The lanes: what each (conversation, agent) still has to run, in order. */
   readonly #chains = new Map<string, Promise<void>>();
   /** What each (project, agent) context still has to run, across the project's chats. */
@@ -749,6 +753,62 @@ export class Engine {
   }
 
   /**
+   * Whether a conversation lane is busy with an active turn, queued reply, stopping turn, or
+   * conversation reset/switch (`#clearing`). Used by non-interrupting delivery batchers.
+   */
+  isLaneBusy(conversationId: string, agentId: string): boolean {
+    const key = laneKey(conversationId, agentId);
+    return (
+      this.#clearing.has(conversationId) ||
+      this.#chains.has(key) ||
+      this.#running.has(key) ||
+      this.#timeline
+        .active(conversationId)
+        .some((row) => row.agentId === agentId)
+    );
+  }
+
+  /** Subscribe to notifications emitted when a conversation lane drains to idle. */
+  onLaneSettled(
+    listener: (conversationId: string, agentId?: string) => void,
+  ): () => void {
+    this.#onLaneSettled.add(listener);
+    return () => {
+      this.#onLaneSettled.delete(listener);
+    };
+  }
+
+  /** Whether `deliver()` can currently write a host system row and wake `agentId` in this chat. */
+  canDeliver(conversationId: string, agentId: string): boolean {
+    if (this.#closing) return false;
+    const conversation = this.#conversations.get(conversationId);
+    const agent = this.#agents.get(agentId);
+    if (
+      conversation === undefined ||
+      agent === undefined ||
+      (conversation.directAgentId !== undefined &&
+        directRecipient(conversation) !== agentId) ||
+      conversation.archived
+    )
+      return false;
+    const project = this.#projects.get(conversation.projectId);
+    return describeConversation(conversation, project).scope !== "task";
+  }
+
+  #notifyLaneSettled(conversationId: string, agentId?: string): void {
+    if (this.#closing || this.#onLaneSettled.size === 0) return;
+    for (const listener of [...this.#onLaneSettled]) {
+      try {
+        listener(conversationId, agentId);
+      } catch (error) {
+        this.#warn(
+          `[conversations] lane settled listener failed: ${messageOf(error)}`,
+        );
+      }
+    }
+  }
+
+  /**
    * A row of the host's in a chat's timeline, folded in a page: something that is none of the
    * user's or an agent's words, as a request from another agent arriving in the chat. Nothing
    * is woken, and nothing is written in a chat that is archived or gone.
@@ -778,19 +838,7 @@ export class Engine {
     agentId: string,
     row: { text: string; data: Record<string, unknown> },
   ): { row: MessageRecord; reply: MessageRecord } | undefined {
-    const conversation = this.#conversations.get(conversationId);
-    const agent = this.#agents.get(agentId);
-    if (
-      conversation === undefined ||
-      agent === undefined ||
-      (conversation.directAgentId !== undefined &&
-        directRecipient(conversation) !== agentId) ||
-      conversation.archived
-    )
-      return undefined;
-    const project = this.#projects.get(conversation.projectId);
-    if (describeConversation(conversation, project).scope === "task")
-      return undefined;
+    if (!this.canDeliver(conversationId, agentId)) return undefined;
     const placed = this.#store.transaction(() => {
       this.#conversations.touch(conversationId, agentId);
       const system = this.#timeline.system(conversationId, row.text, row.data);
@@ -1813,8 +1861,10 @@ export class Engine {
     try {
       return await work();
     } finally {
-      if (this.#clearing.get(conversationId) === done.promise)
+      if (this.#clearing.get(conversationId) === done.promise) {
         this.#clearing.delete(conversationId);
+        this.#notifyLaneSettled(conversationId);
+      }
       done.resolve();
     }
   }
@@ -2418,7 +2468,10 @@ export class Engine {
     );
     this.#chains.set(key, drained);
     void drained.then(() => {
-      if (this.#chains.get(key) === drained) this.#chains.delete(key);
+      if (this.#chains.get(key) === drained) {
+        this.#chains.delete(key);
+        this.#notifyLaneSettled(conversationId, agentId);
+      }
     });
     return next;
   }
@@ -3759,8 +3812,14 @@ export class Engine {
   /** The row has reached an end. A channel takes down whatever it showed while the reply was written. */
   #ended(id: string): void {
     const finished = this.#timeline.get(id);
-    if (finished !== undefined && ENDED.has(finished.status))
+    if (finished !== undefined && ENDED.has(finished.status)) {
       this.#onEnd?.(finished);
+      if (
+        finished.agentId !== null &&
+        !this.isLaneBusy(finished.conversationId, finished.agentId)
+      )
+        this.#notifyLaneSettled(finished.conversationId, finished.agentId);
+    }
   }
 
   /**

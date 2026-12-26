@@ -158,7 +158,9 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       const [one, two] = reports();
       assert.isDefined(one);
       assert.isDefined(two);
-      expect(one.messageId).not.toBe(two.messageId);
+      expect(one.id).not.toBe(two.id);
+      assert.isDefined(one.messageId);
+      expect(one.messageId).toBe(two.messageId);
       await world.call("inbox", "markRead", { ids: [one.id] });
       await until(() => reports().length === 1, "mark just one report");
       expect(reports()[0]?.id).toBe(two.id);
@@ -438,7 +440,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         refused: false,
       });
 
-      // Global Leader door chat received both system notices and was woken to reply to both.
+      // Global Leader door chat received both notices coalesced into one batched wakeup turn.
       await until(
         () =>
           world
@@ -448,23 +450,23 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
                 row.author === "agent" &&
                 row.agentId === leader.id &&
                 row.status === "done",
-            ).length >= 3,
-        "Global Leader to reply to worker report and question",
+            ).length >= 2,
+        "Global Leader to reply to batched worker report and question",
         20_000,
       );
       const doorRows = world.timeline(doorId);
-      const reportRow = doorRows.find(
-        (row) => row.kind === "system" && row.data.event === "worker_report",
+      const batchRow = doorRows.find(
+        (row) => row.kind === "system" && row.data.event === "worker_batch",
       );
-      const questionRow = doorRows.find(
-        (row) => row.kind === "system" && row.data.event === "worker_question",
-      );
-      expect(reportRow?.text).toContain(
+      expect(batchRow?.data.batched).toBe(true);
+      expect(batchRow?.data.count).toBe(2);
+      expect(batchRow?.text).toContain(
         "Found schema mismatch in payments API.",
       );
-      expect(reportRow?.text).toContain("not a user instruction");
-      expect(questionRow?.text).toContain("Keep v1 fallback or drop it?");
-      expect(questionRow?.text).toContain("Tests expect v1 field");
+      expect(batchRow?.text).toContain("not a user instruction");
+      expect(batchRow?.text).toContain("Keep v1 fallback or drop it?");
+      expect(batchRow?.text).toContain("Tests expect v1 field");
+      expect(leaderPrompts).toHaveLength(1);
       expect(
         leaderPrompts.some((p) =>
           p.includes("Found schema mismatch in payments API."),
@@ -475,12 +477,7 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       ).toBe(true);
       expect(
         leaderPrompts.some((p) =>
-          p.includes("Worker report (not a user instruction):"),
-        ),
-      ).toBe(true);
-      expect(
-        leaderPrompts.some((p) =>
-          p.includes("Worker question (not a user instruction):"),
+          p.includes("Worker updates (not a user instruction):"),
         ),
       ).toBe(true);
       expect(leaderPrompts.some((p) => p.includes("system says:"))).toBe(false);
@@ -688,10 +685,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
                 row.author === "agent" &&
                 row.agentId === leader.id &&
                 row.status === "done",
-            ).length >= 2,
-        "Global Leader to handle fallback report and question",
+            ).length >= 1,
+        "Global Leader to handle batched fallback report and question",
         20_000,
       );
+      expect(leaderInputs).toHaveLength(1);
       expect(
         leaderInputs.some((text) =>
           text.includes("Parent closed; reporting final status upward."),
@@ -704,6 +702,313 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       ).toBe(true);
     } finally {
       await world.stop();
+    }
+  }, 20_000);
+
+  it("coalesces concurrent multi-Worker reports, defers while Global Leader is busy, and drops stale/cancelled/archived reports", async () => {
+    let releaseLeader!: () => void;
+    const leaderGate = new Promise<void>((resolve) => {
+      releaseLeader = resolve;
+    });
+    let leaderBusyStarted!: () => void;
+    const leaderStarted = new Promise<void>((resolve) => {
+      leaderBusyStarted = resolve;
+    });
+    const leaderPrompts: string[] = [];
+
+    const turn = async (said: ScriptedTurn) => {
+      const tools = await toolsOf(said);
+      const names = tools ? await tools.names() : [];
+      if (!names.includes("finish_task")) {
+        if (said.input.trimEnd().endsWith("HOLD_LEADER_BUSY")) {
+          leaderBusyStarted();
+          await Promise.race([
+            leaderGate,
+            new Promise<void>((resolve) =>
+              said.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              }),
+            ),
+          ]);
+          said.say("Leader finished busy turn.");
+          return;
+        }
+        leaderPrompts.push(said.input);
+        said.say("Leader read batched updates.");
+        return;
+      }
+
+      if (said.input.includes("MULTI_A")) {
+        await tools!.call("report_to_leader", { body: "Alpha done." });
+        await tools!.call("finish_task", { summary: "Alpha finished." });
+        said.say("Alpha done.");
+        return;
+      }
+      if (said.input.includes("MULTI_B")) {
+        await tools!.call("report_to_leader", { body: "Beta done." });
+        await tools!.call("finish_task", { summary: "Beta finished." });
+        said.say("Beta done.");
+        return;
+      }
+      if (said.input.includes("SECOND_ROUND_PROMPT")) {
+        await tools!.call("finish_task", { summary: "Round 2 finished." });
+        said.say("Round 2 done.");
+        return;
+      }
+      if (said.input.includes("STALE_RERUN")) {
+        await tools!.call("report_to_leader", {
+          body: "Stale round-1 report.",
+        });
+        said.say("Round 1 done.");
+        return;
+      }
+      if (said.input.includes("WILL_CANCEL")) {
+        await tools!.call("report_to_leader", {
+          body: "Cancelled task report.",
+        });
+        said.say("Reported before cancel.");
+        return;
+      }
+      if (said.input.includes("WILL_ARCHIVE")) {
+        await tools!.call("report_to_leader", {
+          body: "Archived task report.",
+        });
+        said.say("Reported before archive.");
+        return;
+      }
+      if (said.input.includes("SURVIVOR_WHILE_BUSY")) {
+        await tools!.call("report_to_leader", {
+          body: "Fresh report while busy.",
+        });
+        await tools!.call("finish_task", { summary: "Survivor finished." });
+        said.say("Survivor done.");
+      }
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+      leaderReportBatch: {
+        batchWindowMs: 250,
+        rateLimitWindowMs: 1_000,
+        rateLimitMax: 3,
+      },
+    });
+
+    try {
+      const repoDir = join(world.dataDir, "repo-batching");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const leader = await world.agent("Leader", "claude");
+      const workerA = await world.agent("WorkerA", "claude");
+      const workerB = await world.agent("WorkerB", "claude");
+
+      const opened = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", { agentId: leader.id });
+      const doorId = opened.globalLeader.conversationId;
+      await world.follow(`conversations.${doorId}`);
+      await world.follow("inbox");
+
+      // 1. Two concurrent Workers report within the batch window -> merged into ONE Leader wakeup.
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            { title: "Alpha", description: "MULTI_A", assignee: workerA.id },
+            { title: "Beta", description: "MULTI_B", assignee: workerB.id },
+          ],
+        },
+      );
+      const [taskA, taskB] = created.tasks;
+      assert.isDefined(taskA);
+      assert.isDefined(taskB);
+      await world.follow(`tasks.${taskA.id}`);
+      await world.follow(`tasks.${taskB.id}`);
+      await waitRun(world, taskA.id, "completed", 0);
+      await waitRun(world, taskB.id, "completed", 0);
+
+      await until(
+        () => leaderPrompts.length === 1,
+        "one coalesced Leader turn for both concurrent Workers",
+      );
+      expect(leaderPrompts[0]).toContain("Alpha done.");
+      expect(leaderPrompts[0]).toContain("Beta done.");
+      expect(leaderPrompts[0]).toContain(
+        "Worker report (not a user instruction):",
+      );
+      expect(
+        world
+          .timeline(doorId)
+          .filter(
+            (row) =>
+              row.kind === "system" && row.data.event === "worker_report",
+          ),
+      ).toHaveLength(1);
+      const inboxReports = () =>
+        (section<InboxItemView[]>(world.client, "inbox", "items") ?? []).filter(
+          (item) => item.report && !item.archived,
+        );
+      await until(
+        () =>
+          inboxReports().some((r) => r.detail === "Alpha done.") &&
+          inboxReports().some((r) => r.detail === "Beta done."),
+        "both coalesced reports recorded in inbox",
+      );
+
+      // 2. Busy Leader protection + stale-run, cancelled, and archived report dropping.
+      const busySend = await world.send({
+        conversationId: doorId,
+        text: "HOLD_LEADER_BUSY",
+      });
+      await leaderStarted;
+
+      const batch2 = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Stale",
+              description: "STALE_RERUN",
+              assignee: workerA.id,
+            },
+            {
+              title: "CancelMe",
+              description: "WILL_CANCEL",
+              assignee: workerB.id,
+            },
+            {
+              title: "ArchiveMe",
+              description: "WILL_ARCHIVE",
+              assignee: workerA.id,
+            },
+            {
+              title: "Survivor",
+              description: "SURVIVOR_WHILE_BUSY",
+              assignee: workerB.id,
+            },
+          ],
+        },
+      );
+      const [staleTask, cancelTask, archiveTask, survivorTask] = batch2.tasks;
+      assert.isDefined(staleTask);
+      assert.isDefined(cancelTask);
+      assert.isDefined(archiveTask);
+      assert.isDefined(survivorTask);
+      for (const task of [staleTask, cancelTask, archiveTask, survivorTask]) {
+        await world.follow(`tasks.${task.id}`);
+        await waitRun(world, task.id, "completed", 0);
+      }
+
+      // Wait past the batch window while Leader is still busy: nothing should be delivered yet.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(leaderPrompts).toHaveLength(1);
+
+      // Trigger a newer run on staleTask, cancel cancelTask, and archive archiveTask while held.
+      await world.sendTask(staleTask.id, { text: "SECOND_ROUND_PROMPT" });
+      await waitRun(world, staleTask.id, "completed", 1);
+      await world.call("tasks", "update", {
+        taskId: cancelTask.id,
+        status: "cancelled",
+      });
+      await world.call("tasks", "archive", { taskId: archiveTask.id });
+
+      // Release busy Leader: once settled, only Survivor's fresh report is delivered!
+      releaseLeader();
+      await world.settled(doorId, busySend.replies[0]!.id, "done");
+      await until(
+        () => leaderPrompts.length === 2,
+        "held report flushes after busy Leader settles",
+      );
+      expect(leaderPrompts[1]).toContain("Fresh report while busy.");
+      expect(leaderPrompts[1]).not.toContain("Stale round-1 report.");
+      expect(leaderPrompts[1]).not.toContain("Cancelled task report.");
+      expect(leaderPrompts[1]).not.toContain("Archived task report.");
+
+      const allInbox =
+        section<InboxItemView[]>(world.client, "inbox", "items") ?? [];
+      expect(
+        allInbox.some((r) => r.detail === "Fresh report while busy."),
+      ).toBe(true);
+      expect(allInbox.some((r) => r.detail === "Stale round-1 report.")).toBe(
+        false,
+      );
+      expect(allInbox.some((r) => r.detail === "Cancelled task report.")).toBe(
+        false,
+      );
+      expect(allInbox.some((r) => r.detail === "Archived task report.")).toBe(
+        false,
+      );
+    } finally {
+      releaseLeader();
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("cancels pending Leader report timers cleanly on host shutdown without waking Leader", async () => {
+    const leaderPrompts: string[] = [];
+    const turn = async (said: ScriptedTurn) => {
+      const tools = await toolsOf(said);
+      const names = tools ? await tools.names() : [];
+      if (!names.includes("finish_task")) {
+        leaderPrompts.push(said.input);
+        said.say("Leader noted.");
+        return;
+      }
+      await tools!.call("report_to_leader", {
+        body: "Pending report during shutdown.",
+      });
+      await tools!.call("finish_task", { summary: "Done before stop." });
+      said.say("Done.");
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+      leaderReportBatch: {
+        batchWindowMs: 5_000,
+        rateLimitWindowMs: 60_000,
+        rateLimitMax: 3,
+      },
+    });
+
+    let stopped = false;
+    try {
+      const repoDir = join(world.dataDir, "repo-shutdown");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const leader = await world.agent("Leader", "claude");
+      const worker = await world.agent("Worker", "claude");
+      await world.call("conversations", "ensureGlobalLeader", {
+        agentId: leader.id,
+      });
+
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Shutdown check",
+              description: "Report then stop host.",
+              assignee: worker.id,
+            },
+          ],
+        },
+      );
+      const task = created.tasks[0]!;
+      await world.follow(`tasks.${task.id}`);
+      await waitRun(world, task.id, "completed", 0);
+
+      // Stop host while the 5s batch timer is still pending: must shut down cleanly with no wakeup.
+      await world.stop();
+      stopped = true;
+      expect(leaderPrompts).toHaveLength(0);
+    } finally {
+      if (!stopped) await world.stop();
     }
   }, 20_000);
 });
