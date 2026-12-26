@@ -1857,16 +1857,23 @@ export class HostSchedules {
           `Invalid thinking level '${thinkingLevel}'`,
         );
       }
+      const rawModel = input.model?.trim() || null;
+      const scopedModel =
+        rawModel === null
+          ? null
+          : rawModel.includes(":")
+            ? rawModel
+            : `${runtime}:${rawModel}`;
       const resolvedAgent = await this.#deps.bindings.resolve({
         runtime,
         machineId,
-        ...(input.model ? { model: input.model.trim() } : {}),
+        ...(scopedModel !== null ? { model: scopedModel } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
       });
       return {
         agentId: resolvedAgent.id,
         runtimeId: runtime,
-        model: input.model?.trim() || resolvedAgent.model || null,
+        model: scopedModel ?? resolvedAgent.model ?? null,
         thinkingLevel: thinkingLevel ?? resolvedAgent.thinkingLevel ?? null,
       };
     }

@@ -1407,14 +1407,29 @@ describe("remote independent schedules", () => {
     let clock = Date.parse("2026-06-01T09:00:00.000Z");
     const started: string[] = [];
     const resolvers = new Map<string, () => void>();
+    const waitFor = async (
+      predicate: () => boolean,
+      label: string,
+      timeoutMs = 3_000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out waiting for: ${label}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    let nextSessionSeq = 0;
     const registry = {
       get: () => ({
         id: "claude",
         installation: async () => ({ kind: "available" as const }),
         session: async () => {
+          const sid = `sess-${++nextSessionSeq}`;
           const observers = new Set<(event: Event) => void>();
           return {
-            id: `sess-${started.length + 1}`,
+            id: sid,
             events: (cb: (event: Event) => void) => {
               observers.add(cb);
               return () => observers.delete(cb);
@@ -1428,7 +1443,7 @@ describe("remote independent schedules", () => {
                   cb({
                     seq: 1,
                     receivedAt: clock,
-                    sessionId: `sess-${started.indexOf(text) + 1}`,
+                    sessionId: sid,
                     agentPath: [],
                     kind: "text_delta",
                     text: `ok:${text}`,
@@ -1436,7 +1451,7 @@ describe("remote independent schedules", () => {
                   cb({
                     seq: 2,
                     receivedAt: clock,
-                    sessionId: `sess-${started.indexOf(text) + 1}`,
+                    sessionId: sid,
                     agentPath: [],
                     kind: "turn_ended",
                     outcome: { kind: "completed" },
@@ -1452,6 +1467,7 @@ describe("remote independent schedules", () => {
       }),
     } as unknown as Registry;
 
+    const completedRuns: string[] = [];
     const manager = createRemoteSchedules({
       root,
       registry,
@@ -1459,7 +1475,9 @@ describe("remote independent schedules", () => {
       now: () => clock,
       maxConcurrentRuns: 2,
       log: () => undefined,
-      onRunUpdated: () => undefined,
+      onRunUpdated: (run) => {
+        if (run.status !== "running") completedRuns.push(run.scheduleId);
+      },
     });
     await manager.init();
 
@@ -1493,14 +1511,17 @@ describe("remote independent schedules", () => {
     ]);
 
     await manager.tick(clock);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitFor(() => started.length === 2, "two runs started");
     expect(started).toEqual(["first", "second"]);
+    // Third due schedule remains unclaimed while 2 runs occupy the cap.
+    const mid = await manager.pullRuns();
+    expect(mid.schedules.find((s) => s.id === "s3")?.nextRunAt).toBe(clock);
 
     resolvers.get("first")!();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitFor(() => completedRuns.includes("s1"), "first run finished");
     clock += 1_000;
     await manager.tick(clock);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitFor(() => started.length === 3, "third run started");
     expect(started).toEqual(["first", "second", "third"]);
 
     resolvers.get("second")!();

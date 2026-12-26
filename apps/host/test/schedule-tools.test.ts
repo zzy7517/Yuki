@@ -395,12 +395,15 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       expect(detail.text).toContain("Recent runs (1):");
       expect(detail.text).toContain("Ran: Check git status");
 
-      // 4. Update schedule cadence, prompt, and switch executor to bare runtime.
+      // 4. Update schedule cadence, prompt, and switch executor to bare runtime + bare model id
+      // (as returned by list_host_runtimes without `<runtime>:` prefix).
       const updated = await callTool(tools, "update_schedule", {
         id,
         name: "Hourly repo patrol",
         cron: "0 * * * *",
         runtime: "codex",
+        model: "gpt-5.4",
+        thinking_level: "medium",
         max_runs: 10,
       });
       expect(updated.isError, updated.text).toBe(false);
@@ -408,6 +411,8 @@ describe("agent MCP schedule tools (unified HostSchedules + safety guardrails)",
       expect(afterUpdate.name).toBe("Hourly repo patrol");
       expect(afterUpdate.cron).toBe("0 * * * *");
       expect(afterUpdate.runtimeId).toBe("codex");
+      expect(afterUpdate.model).toBe("codex:gpt-5.4");
+      expect(afterUpdate.thinkingLevel).toBe("medium");
       expect(afterUpdate.maxRuns).toBe(10);
 
       // 5. Pause and resume.

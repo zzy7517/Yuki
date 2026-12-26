@@ -182,6 +182,43 @@ function nullableMaxRunsOf(
   return value;
 }
 
+function parseName(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") throw new Error("name is required");
+  if (trimmed.length > AGENT_MAX_SCHEDULE_NAME_CHARS) {
+    throw new Error(
+      `name must be at most ${AGENT_MAX_SCHEDULE_NAME_CHARS} characters`,
+    );
+  }
+  return trimmed;
+}
+
+function parsePrompt(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") throw new Error("prompt is required");
+  if (trimmed.length > AGENT_MAX_SCHEDULE_PROMPT_CHARS) {
+    throw new Error(
+      `prompt must be at most ${AGENT_MAX_SCHEDULE_PROMPT_CHARS} characters`,
+    );
+  }
+  return trimmed;
+}
+
+function parseIsolationValue(raw: string): ScheduleIsolation {
+  if (raw !== "local" && raw !== "worktree") {
+    throw new Error("isolation must be 'local' or 'worktree'");
+  }
+  return raw;
+}
+
+function parseThinkingValue(raw: string | null): string | null {
+  const normalized = raw === null || raw.trim() === "" ? null : raw.trim();
+  if (normalized !== null && !isThinkingLevel(normalized)) {
+    throw new Error(`Invalid thinking_level "${normalized}"`);
+  }
+  return normalized;
+}
+
 function defaultHostTimezone(): string {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -854,20 +891,8 @@ export function sessionScheduleTools(
     async handler(input) {
       try {
         const scope = scopeProjects();
-        const name = (stringOf(input, "name") ?? "").trim();
-        if (name === "") throw new Error("name is required");
-        if (name.length > AGENT_MAX_SCHEDULE_NAME_CHARS) {
-          throw new Error(
-            `name must be at most ${AGENT_MAX_SCHEDULE_NAME_CHARS} characters`,
-          );
-        }
-        const prompt = (stringOf(input, "prompt") ?? "").trim();
-        if (prompt === "") throw new Error("prompt is required");
-        if (prompt.length > AGENT_MAX_SCHEDULE_PROMPT_CHARS) {
-          throw new Error(
-            `prompt must be at most ${AGENT_MAX_SCHEDULE_PROMPT_CHARS} characters`,
-          );
-        }
+        const name = parseName(stringOf(input, "name") ?? "");
+        const prompt = parsePrompt(stringOf(input, "prompt") ?? "");
         const cron = (stringOf(input, "cron") ?? "").trim();
         const timezone = (
           stringOf(input, "timezone")?.trim() || defaultHostTimezone()
@@ -912,19 +937,14 @@ export function sessionScheduleTools(
         }
 
         const model = stringOf(input, "model")?.trim() || null;
-        const thinkingLevel = stringOf(input, "thinking_level")?.trim() || null;
-        if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) {
-          throw new Error(`Invalid thinking_level "${thinkingLevel}"`);
-        }
+        const thinkingLevel = parseThinkingValue(
+          stringOf(input, "thinking_level") ?? null,
+        );
         const rawIsolation = stringOf(input, "isolation");
-        if (
-          rawIsolation !== undefined &&
-          rawIsolation !== "local" &&
-          rawIsolation !== "worktree"
-        ) {
-          throw new Error("isolation must be 'local' or 'worktree'");
-        }
-        const isolation: ScheduleIsolation = rawIsolation ?? "local";
+        const isolation: ScheduleIsolation =
+          rawIsolation === undefined
+            ? "local"
+            : parseIsolationValue(rawIsolation);
         const archiveOnFinish = booleanOf(input, "archive_on_finish") ?? true;
         const maxRuns = nullableMaxRunsOf(input, "max_runs") ?? null;
         const paused = booleanOf(input, "paused") === true;
@@ -1052,27 +1072,13 @@ export function sessionScheduleTools(
 
         const nextName = stringOf(input, "name");
         if (nextName !== undefined) {
-          const trimmed = nextName.trim();
-          if (trimmed === "") throw new Error("name cannot be empty");
-          if (trimmed.length > AGENT_MAX_SCHEDULE_NAME_CHARS) {
-            throw new Error(
-              `name must be at most ${AGENT_MAX_SCHEDULE_NAME_CHARS} characters`,
-            );
-          }
-          patch.name = trimmed;
+          patch.name = parseName(nextName);
           changed = true;
         }
 
         const nextPrompt = stringOf(input, "prompt");
         if (nextPrompt !== undefined) {
-          const trimmed = nextPrompt.trim();
-          if (trimmed === "") throw new Error("prompt cannot be empty");
-          if (trimmed.length > AGENT_MAX_SCHEDULE_PROMPT_CHARS) {
-            throw new Error(
-              `prompt must be at most ${AGENT_MAX_SCHEDULE_PROMPT_CHARS} characters`,
-            );
-          }
-          patch.prompt = trimmed;
+          patch.prompt = parsePrompt(nextPrompt);
           changed = true;
         }
 
@@ -1177,23 +1183,13 @@ export function sessionScheduleTools(
         }
         const rawThinking = nullableStringOf(input, "thinking_level");
         if (rawThinking !== undefined) {
-          const normalized =
-            rawThinking === null || rawThinking.trim() === ""
-              ? null
-              : rawThinking.trim();
-          if (normalized !== null && !isThinkingLevel(normalized)) {
-            throw new Error(`Invalid thinking_level "${normalized}"`);
-          }
-          patch.thinkingLevel = normalized;
+          patch.thinkingLevel = parseThinkingValue(rawThinking);
           changed = true;
         }
 
         const rawIsolation = stringOf(input, "isolation");
         if (rawIsolation !== undefined) {
-          if (rawIsolation !== "local" && rawIsolation !== "worktree") {
-            throw new Error("isolation must be 'local' or 'worktree'");
-          }
-          patch.isolation = rawIsolation;
+          patch.isolation = parseIsolationValue(rawIsolation);
           changed = true;
         }
 
