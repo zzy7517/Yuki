@@ -72,7 +72,7 @@ test("SubscriptionBar renders per-profile readings with profile labels and sends
   await app.waitUntil(() =>
     app.texts().join("\n").includes("Claude Code · Work"),
   );
-  await app.press("label:Refresh");
+  await app.press("label:Refresh subscription usage");
   await app.waitUntil(() =>
     app
       .texts()[0]!
