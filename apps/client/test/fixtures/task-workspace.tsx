@@ -350,7 +350,7 @@ function Fixture(props: {
   const canRestart = signal("");
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
-  const task = taskOf(scenario);
+  const task = taskOf(scenario === "same-names" ? "twins" : scenario);
   const switchable =
     scenario === "runtime-handoff" ||
     scenario === "custom-handoff" ||
@@ -424,6 +424,10 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(scenario === "status-only"
+        ? ["taskWorkspace.status"]
+        : ["taskWorkspace.diff"]),
+      ...(chat || scenario === "status-only" ? [] : ["taskWorkspace.commit"]),
       ...(scenario === "bug-review" ? ["tasks.skipBugReview"] : []),
       ...(props.reply && scenario !== "old"
         ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
@@ -466,6 +470,21 @@ function Fixture(props: {
           list: [
             {
               id: "p1",
+              ...(scenario === "same-names"
+                ? {
+                    directories: ["web", "api"].map((id, position) => ({
+                      id,
+                      position,
+                      name: "app",
+                      machineId: "dev",
+                      git: true,
+                      display: `~/${id}/app`,
+                      path: `/projects/${id}/app`,
+                      createdAt: start,
+                      updatedAt: start,
+                    })),
+                  }
+                : {}),
               name:
                 scenario === "long-path"
                   ? "/data/zzy/hahaha/Setsuna"
@@ -1160,7 +1179,11 @@ function Fixture(props: {
           },
         } satisfies WorkspaceStatusView;
       }
-      if (scenario === "two" || scenario === "twins") {
+      if (
+        scenario === "two" ||
+        scenario === "twins" ||
+        scenario === "same-names"
+      ) {
         const second = scope.directoryId === "api";
         const shared = {
           path: "src/login.ts",

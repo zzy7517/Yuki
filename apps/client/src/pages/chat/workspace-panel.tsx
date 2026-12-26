@@ -39,7 +39,7 @@ import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ChangesPane } from "./workspace-changes";
 import { ChecksPane } from "./workspace-checks";
 import { createWorkspaceChecks } from "./workspace-checks-state";
-import { workspaceTargetKey } from "./workspace-tree";
+import { isFilteringChanges, workspaceTargetKey } from "./workspace-tree";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { inWorkspace, type FileReference } from "./workspace-links";
@@ -259,6 +259,18 @@ export function WorkspacePanel(props: {
    */
   function CommitLine() {
     const offline = () => host.state().status !== "open";
+    const commitRepo = (): string | undefined => {
+      if (!state.many()) return;
+      const title = props.repoTitle;
+      return title &&
+        props.repos?.filter((repo) => repo.label === title).length === 1
+        ? title
+        : state.status()?.path;
+    };
+    const filtered = () =>
+      !state.many() &&
+      activeTab() === "changes" &&
+      isFilteringChanges(state.changesFilter());
     return (
       <View
         style={{
@@ -269,11 +281,20 @@ export function WorkspacePanel(props: {
           flexShrink: 0,
         }}
       >
+        <If when={commitRepo()}>
+          {(repo) => (
+            <Label variant="caption" tone="muted">
+              {uiText("workspaceCommitRepo", { repo: repo() })}
+            </Label>
+          )}
+        </If>
         <View style={{ ...row, alignItems: "center", gap: space[8] }}>
           <View style={{ flex: 1 }}>
             <Field
               label={uiText("workspaceCommitMessage")}
-              placeholder={uiText("workspaceCommitPrompt")}
+              placeholder={uiText(
+                filtered() ? "workspaceCommitAll" : "workspaceCommitPrompt",
+              )}
               compact
               value={state.words()}
               onChange={state.words.set}
@@ -282,7 +303,9 @@ export function WorkspacePanel(props: {
           </View>
           <If when={state.words().trim() !== "" && !offline()}>
             <Button
-              label={uiText("workspaceCommitAction")}
+              label={uiText(
+                filtered() ? "workspaceCommitAll" : "workspaceCommitAction",
+              )}
               icon="gitCommit"
               tone="primary"
               size={control.md}
@@ -378,9 +401,10 @@ export function WorkspacePanel(props: {
             }
             onOpenAllCenter={
               canOpenCenter()
-                ? ({ section, committed }) =>
+                ? ({ section, committed, filter }) =>
                     props.center?.openChanges({
                       target: section.repo.target,
+                      filter,
                       committed: committed
                         ? section.answer?.comparison?.committed?.snapshot
                         : undefined,
@@ -500,6 +524,7 @@ export function WorkspacePanel(props: {
           state.listShown() &&
           activeTab() !== "checks" &&
           props.target.taskId &&
+          host.can("taskWorkspace.commit") &&
           commitShown(state.status())
         }
       >

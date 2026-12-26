@@ -53,7 +53,7 @@ import {
   opensOnDiff,
   syncFailure,
 } from "./workspace-policy";
-import { filterFiles, workspaceTargetKey } from "./workspace-tree";
+import { allChanges, filterFiles, workspaceTargetKey } from "./workspace-tree";
 
 export { workspaceTargetKey };
 
@@ -706,7 +706,7 @@ export function createWorkspaceState(
     if (targetMap === folders) persistTreeFolders();
   }
   let seenQuery = "";
-  const changesQuery = signal("");
+  const changesFilter = signal(allChanges);
   const cachedPRs = mapOf(prCache, host);
   const pullRequests = signal<Map<string, TaskWorkspacePullRequestResult>>(
     new Map(),
@@ -2144,7 +2144,7 @@ export function createWorkspaceState(
     syncBranch,
     files,
     query,
-    changesQuery,
+    changesFilter,
     pullRequest,
     words,
     committing,

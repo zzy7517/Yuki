@@ -219,6 +219,67 @@ export function changeFullPath(path: string, repo = ""): string {
   return repo ? `${repo}/${path}` : path;
 }
 
+export const changeCategories = ["code", "docs", "tests"] as const;
+export type ChangeCategory = "all" | (typeof changeCategories)[number];
+export type ChangeFilter = Readonly<{
+  category: ChangeCategory;
+  query: string;
+}>;
+export const allChanges: ChangeFilter = { category: "all", query: "" };
+export type ChangeGroups<T> = Record<ChangeCategory, T[]>;
+
+export function isFilteringChanges(filter: ChangeFilter): boolean {
+  return filter.category !== "all" || filter.query.trim() !== "";
+}
+
+/** Use the current Git path, never the repository label or a rename's old path. */
+export function changeCategory(path: string): Exclude<ChangeCategory, "all"> {
+  const normalized = path.replaceAll("\\", "/");
+  const name = baseName(normalized);
+  // A fixture belongs to its test directory. Elsewhere, a test plan is still a document.
+  if (
+    /(?:^|\/)(?:tests?|specs?|__tests__|__snapshots__|__mocks__|testdata|e2e|cypress)\//iu.test(
+      normalized,
+    )
+  )
+    return "tests";
+  if (
+    /\.(?:md|mdx|markdown|rst|adoc|asciidoc|txt|pdf|docx?)$/iu.test(name) ||
+    /^(?:readme|changelog|contributing|license|authors|notice|copying)$/iu.test(
+      name,
+    )
+  )
+    return "docs";
+  if (
+    /(?:^|[._-])(?:tests?|spec|e2e)\.|^test_|\.snap$/iu.test(name) ||
+    /(?:Tests?|Spec)\.(?:java|kt|scala|swift|cs)$/u.test(name)
+  )
+    return "tests";
+  return /(?:^|\/)(?:docs?|documentation)\//iu.test(normalized)
+    ? "docs"
+    : "code";
+}
+
+/** Keep Git order and count each match once within its checkout and comparison group. */
+export function groupChanges<T extends { path: string }>(
+  changes: readonly T[],
+  query: string,
+  repo = "",
+): ChangeGroups<T> {
+  const words = query.trim().toLowerCase();
+  const groups: ChangeGroups<T> = { all: [], code: [], docs: [], tests: [] };
+  for (const change of changes) {
+    if (
+      words &&
+      !changeFullPath(change.path, repo).toLowerCase().includes(words)
+    )
+      continue;
+    groups.all.push(change);
+    groups[changeCategory(change.path)].push(change);
+  }
+  return groups;
+}
+
 /** The lines added and taken away of one change, as a row shows them; `-` where git counts none. */
 export function countsOf(change: { plus: number; minus: number }): {
   plus: string;

@@ -23,7 +23,11 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { browserTabDisplayTitle } from "./browser-session";
 import type { WorkspaceReviewDraft } from "./workspace-review-draft";
-import { baseName, workspaceTargetKey as targetKey } from "./workspace-tree";
+import {
+  baseName,
+  type ChangeFilter,
+  workspaceTargetKey as targetKey,
+} from "./workspace-tree";
 
 export const MAIN_TAB_ID = "main";
 
@@ -51,9 +55,13 @@ export interface CenterChangesTab {
   baseline?: string | undefined;
   rootPath?: string | undefined;
   repoLabel?: string | undefined;
+  /** The visible subset when this group was last opened from the workspace. */
+  filter?: ChangeFilter | undefined;
   /** Bumped when re-clicking "View all" so an already-open tab reloads its changes. */
   refreshSeq: number;
 }
+
+type OpenChangesInput = Omit<CenterChangesTab, "kind" | "id" | "refreshSeq">;
 
 export interface CenterTerminalTab {
   kind: "terminal";
@@ -140,13 +148,7 @@ export interface CenterOpenActions {
     from?: string | null | undefined;
     committed?: string | undefined;
   }) => void;
-  openChanges: (input: {
-    target: WorkspaceTarget;
-    committed?: string | undefined;
-    baseline?: string | undefined;
-    rootPath?: string | undefined;
-    repoLabel?: string | undefined;
-  }) => void;
+  openChanges: (input: OpenChangesInput) => void;
   openArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   refreshActive: (target: WorkspaceTarget) => void;
   refreshTarget?: (target: WorkspaceTarget) => void;
@@ -354,13 +356,7 @@ export function upsertFileTab(
 /** Pure upsert for opening or refreshing a multi-file changes tab by (target, committed/working). */
 export function upsertChangesTab(
   tabs: readonly CenterTab[],
-  input: {
-    target: WorkspaceTarget;
-    committed?: string | undefined;
-    baseline?: string | undefined;
-    rootPath?: string | undefined;
-    repoLabel?: string | undefined;
-  },
+  input: OpenChangesInput,
 ): { tabs: CenterTab[]; activeId: string; existed: boolean } {
   const id = changesTabId(input.target, Boolean(input.committed));
   const existing = tabs.find((one) => one.id === id);
@@ -369,6 +365,7 @@ export function upsertChangesTab(
       ...existing,
       committed: input.committed,
       baseline: input.baseline,
+      filter: input.filter,
       ...(input.rootPath ? { rootPath: input.rootPath } : {}),
       ...(input.repoLabel !== undefined ? { repoLabel: input.repoLabel } : {}),
       refreshSeq: existing.refreshSeq + 1,
@@ -383,6 +380,7 @@ export function upsertChangesTab(
     kind: "changes",
     id,
     target: input.target,
+    filter: input.filter,
     ...(input.committed ? { committed: input.committed } : {}),
     ...(input.baseline ? { baseline: input.baseline } : {}),
     ...(input.rootPath ? { rootPath: input.rootPath } : {}),
@@ -784,13 +782,7 @@ export function createCenterTabsController(
     return next.activeId;
   }
 
-  function openChanges(input: {
-    target: WorkspaceTarget;
-    committed?: string | undefined;
-    baseline?: string | undefined;
-    rootPath?: string | undefined;
-    repoLabel?: string | undefined;
-  }) {
+  function openChanges(input: OpenChangesInput) {
     const rootPath = input.rootPath ?? knownRootPath(input.target);
     if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
     const next = upsertChangesTab(record.tabs(), { ...input, rootPath });

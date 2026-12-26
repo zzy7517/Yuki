@@ -9,6 +9,7 @@ import type {
   ConversationInfo,
   MemberView,
   MessageView,
+  WorkspaceChangeView,
   WorkspaceDiffView,
   WorkspaceFileView,
   WorkspaceSessionInfo,
@@ -43,27 +44,26 @@ const layoutOf = (width: number): Layout =>
 const t2Path = "/Users/zhongyuanzhang/test/Setsuna";
 const t3Path = "/Users/zhongyuanzhang/test/OtherTask";
 
+const changedFile = (
+  path: string,
+  plus = 1,
+  minus = 0,
+): WorkspaceChangeView => ({
+  path,
+  from: null,
+  staged: false,
+  change: "modified",
+  plus,
+  minus,
+});
+
 const t2Status: WorkspaceStatusView = {
   isGit: true,
   branch: "yuki/task-175",
   path: t2Path,
   changes: [
-    {
-      path: "src/login.ts",
-      from: null,
-      change: "modified",
-      staged: false,
-      plus: 2,
-      minus: 1,
-    },
-    {
-      path: "apps/host/package.json",
-      from: null,
-      change: "modified",
-      staged: false,
-      plus: 1,
-      minus: 0,
-    },
+    changedFile("src/login.ts", 2, 1),
+    changedFile("apps/host/package.json"),
   ],
   plus: 3,
   minus: 1,
@@ -228,6 +228,12 @@ function Fixture(props: {
   let failPackageDiffOnce = props.scenario === "changesCompare";
   let statusCallCount = 0;
   let releaseStatus: (() => void) | undefined;
+  const delayedDiffs =
+    props.scenario === "filterBatch" || props.scenario === "filterQueue";
+  let releaseDiffs: (() => void) | undefined;
+  const diffGate = new Promise<void>((resolve) => {
+    releaseDiffs = resolve;
+  });
   let pauseTerminal = false;
   let releaseTerminal: (() => void) | undefined;
   let fetchedCompare = false;
@@ -576,6 +582,7 @@ function Fixture(props: {
   }
   if (
     props.scenario === "fastBatch" ||
+    props.scenario === "filterBatch" ||
     props.scenario === "batchTerminalError" ||
     props.scenario === "staleCacheRevalidate"
   ) {
@@ -1076,22 +1083,67 @@ function Fixture(props: {
           });
         }
         if (taskId === "t3") return t3Status;
-        if (props.scenario === "staleCacheRevalidate" && statusCallCount >= 2) {
+        if (delayedDiffs) {
+          const paths = [
+            ...Array.from({ length: 17 }, (_, index) => `src/${index}.ts`),
+            "README.md",
+          ];
+          return {
+            ...t2Status,
+            changes: paths.map((path) => changedFile(path)),
+            plus: paths.length,
+            minus: 0,
+          };
+        }
+        if (props.scenario === "emptyCategory" && statusCallCount >= 2)
+          return { ...t2Status, truncated: true };
+        if (
+          props.scenario === "changeCategories" ||
+          props.scenario === "emptyCategory" ||
+          props.scenario === "filterRefresh"
+        ) {
+          if (props.scenario === "filterRefresh" && statusCallCount >= 3) {
+            record("refresh pending");
+            await new Promise<void>((resolve) => {
+              releaseStatus = resolve;
+            });
+            throw new WireError("timeout", "status timed out");
+          }
           return {
             ...t2Status,
             changes: [
-              ...t2Status.changes,
-              {
-                path: "README.md",
-                from: null,
-                change: "modified",
-                staged: false,
-                plus: 1,
-                minus: 0,
-              },
+              changedFile("src/login.ts", 2, 1),
+              changedFile("README.md"),
+              changedFile("tests/login.spec.ts"),
+              changedFile("tests/reset.spec.ts"),
             ],
-            plus: t2Status.plus + 1,
+            plus: 5,
+            comparison: {
+              branches: ["origin/main"],
+              target: "origin/main",
+              custom: false,
+              freshness: "cached",
+              state: "ahead",
+              targetOid: "abc12345",
+              committed: {
+                snapshot: "snap-origin-main",
+                changes: [
+                  changedFile("src/login.ts", 1, 1),
+                  changedFile("docs/login.md"),
+                ],
+                truncated: false,
+              },
+            },
           } satisfies WorkspaceStatusView;
+        }
+        if (props.scenario === "staleCacheRevalidate") {
+          const changes = [...t2Status.changes, changedFile("tests/login.ts")];
+          if (statusCallCount >= 2) changes.push(changedFile("README.md"));
+          return {
+            ...t2Status,
+            changes,
+            plus: t2Status.plus + changes.length - t2Status.changes.length,
+          };
         }
         if (props.scenario === "compare-fetch") {
           if (args.refreshRemote === true) fetchedCompare = true;
@@ -1161,6 +1213,10 @@ function Fixture(props: {
       }
       if (action === "diff") {
         const path = String(args.path);
+        if (delayedDiffs) {
+          record(`requested:${path}`);
+          await diffGate;
+        }
         if (
           props.scenario === "fastBatch" ||
           props.scenario === "batchTerminalError" ||
@@ -1227,10 +1283,46 @@ function Fixture(props: {
           }
           return packageJsonDiff;
         }
+        if (
+          props.scenario === "changeCategories" &&
+          path.startsWith("tests/")
+        ) {
+          return {
+            path,
+            from: null,
+            change: "modified",
+            binary: false,
+            truncated: false,
+            plus: 1,
+            minus: 0,
+            hunks: [
+              {
+                oldStart: 4,
+                oldLines: 0,
+                newStart: 5,
+                newLines: 1,
+                heading: "tests",
+                lines: [
+                  {
+                    kind: "add",
+                    text:
+                      path === "tests/login.spec.ts"
+                        ? 'test("login checks the password", verifyLogin);'
+                        : 'test("reset expires the old token", verifyReset);',
+                  },
+                ],
+              },
+            ],
+          } satisfies WorkspaceDiffView;
+        }
         return { ...loginDiff, path };
       }
       if (action === "diffBatch") {
         const rawItems = Array.isArray(args.items) ? args.items : [];
+        if (delayedDiffs) {
+          for (const item of rawItems) record(`requested:${item.path}`);
+          await diffGate;
+        }
         if (
           props.scenario === "fastBatch" ||
           props.scenario === "batchTerminalError" ||
@@ -1522,7 +1614,18 @@ function Fixture(props: {
                 <If when={props.scenario === "sending"}>
                   <Button label="Accept send" onPress={() => finishSend?.()} />
                 </If>
-                <If when={props.scenario === "coldFileLink"}>
+                <If when={delayedDiffs}>
+                  <Button
+                    label="Finish diffs"
+                    onPress={() => releaseDiffs?.()}
+                  />
+                </If>
+                <If
+                  when={
+                    props.scenario === "coldFileLink" ||
+                    props.scenario === "filterRefresh"
+                  }
+                >
                   <Button
                     label="Finish status"
                     onPress={() => releaseStatus?.()}

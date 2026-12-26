@@ -6,7 +6,7 @@ import type {
   WorkspaceComparison,
   WorkspacePullRequestView,
 } from "@yuki/client-contracts";
-import { cleanup, openUrl, signal, View, windowSize } from "nsh";
+import { cleanup, computed, openUrl, signal, View, windowSize } from "nsh";
 import {
   Button,
   colors,
@@ -32,19 +32,32 @@ import { useHost } from "../../services/host";
 import { LayoutSelect, SearchField } from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
+import {
+  categoryIcons,
+  categoryLabel,
+  categoryOptions,
+  ChangeCategories,
+  NoMatchingChanges,
+} from "./workspace-change-categories";
 import { branchWords, pullRequestState } from "./workspace-policy";
 import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
+  allChanges,
   baseName,
   changeCaption,
+  changeCategory,
+  type ChangeFilter,
   changeFullPath,
+  type ChangeGroups,
   countsOf,
+  groupChanges,
+  isFilteringChanges,
 } from "./workspace-tree";
 
 export type ChangesState = Pick<
   WorkspaceState,
   | "activeStatus"
-  | "changesQuery"
+  | "changesFilter"
   | "expanded"
   | "fetchRemote"
   | "fetching"
@@ -69,18 +82,6 @@ export type ChangesState = Pick<
 const PREFETCH_HOVER_MS = 60;
 /** Comparison branch menu width: fits typical remote branch names without crowding. */
 const branchMenuWidth = 288;
-
-/** Filter a group's changed files by path substring (case-insensitive). */
-function filterChanges(
-  items: readonly ListedChange[],
-  query: string,
-): ListedChange[] {
-  const words = query.trim().toLowerCase();
-  if (words === "") return [...items];
-  return items.filter((one) =>
-    changeFullPath(one.path, one.repo).toLowerCase().includes(words),
-  );
-}
 
 /**
  * Restrained PR/MR status link shown on the right of the branch row.
@@ -150,7 +151,7 @@ function PullRequestBadge(props: { pr: WorkspacePullRequestView | null }) {
 /** One changed file: its name, the muted directory path behind it, and right-aligned diff stats. */
 function ChangeRow(props: {
   change: ListedChange;
-  onOpen: (change: ListedChange) => void;
+  onOpen: ((change: ListedChange) => void) | undefined;
   onPrefetch?: ((change: ListedChange) => void) | undefined;
 }) {
   const c = colors();
@@ -163,14 +164,15 @@ function ChangeRow(props: {
     }
   };
   const schedulePrefetch = () => {
-    if (!props.onPrefetch) return;
+    if (!props.onOpen || !props.onPrefetch) return;
     cancelPrefetch();
     timer = setTimeout(() => {
       timer = undefined;
-      props.onPrefetch?.(change());
+      if (props.onOpen) props.onPrefetch?.(change());
     }, PREFETCH_HOVER_MS);
   };
   cleanup(cancelPrefetch);
+  const category = computed(() => changeCategory(change().path));
   const counts = () => countsOf(change());
   const full = () => changeFullPath(change().path, change().repo);
   const stage = () =>
@@ -208,26 +210,34 @@ function ChangeRow(props: {
       }}
     >
       <View
-        role="button"
+        role={props.onOpen ? "button" : undefined}
         accessibilityLabel={
           change().committed ? stage() + " · " + full() : full()
         }
         tooltip={hint(
-          stage() +
+          categoryLabel(category()) +
+            " · " +
+            stage() +
             " · " +
             (change().from ? change().from + " → " : "") +
             full(),
           c,
         )}
-        onPress={() => {
-          cancelPrefetch();
-          props.onOpen(change());
-        }}
+        onPress={
+          props.onOpen
+            ? () => {
+                cancelPrefetch();
+                props.onOpen?.(change());
+              }
+            : undefined
+        }
         onMouseEnter={schedulePrefetch}
         onMouseLeave={cancelPrefetch}
         onFocusIn={schedulePrefetch}
         onFocusOut={cancelPrefetch}
-        hoverStyle={{ backgroundColor: c().selectedSoft }}
+        hoverStyle={
+          props.onOpen ? { backgroundColor: c().selectedSoft } : undefined
+        }
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
@@ -238,11 +248,11 @@ function ChangeRow(props: {
           gap: space[8],
           paddingLeft: space[12],
           paddingRight: space[4],
-          cursor: "pointer",
+          cursor: props.onOpen ? "pointer" : "default",
         }}
       >
         <Icon
-          name="file"
+          name={categoryIcons[category()]}
           tone={change().staged ? "green" : "muted"}
           size={icon.md}
         />
@@ -355,10 +365,16 @@ function comparisonAlert(
 
 type Section = ReturnType<WorkspaceState["sections"]>[number];
 
+type SectionMatches = {
+  section: Section;
+  working: ChangeGroups<ListedChange>;
+  committed: ChangeGroups<ListedChange>;
+};
+
 export type ChangesGroupOpen = {
   section: Section;
   committed: boolean;
-  items: ListedChange[];
+  filter: ChangeFilter;
 };
 
 function Baseline(props: {
@@ -645,14 +661,14 @@ function Group(props: {
   state: ChangesState;
   section: Section;
   committed: boolean;
-  query: string;
+  items: ListedChange[];
+  filter: ChangeFilter;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
-  const rawItems = () =>
-    props.committed ? props.section.committed : props.section.working;
-  const items = () => filterChanges(rawItems(), props.query);
-  const filtering = () => props.query.trim() !== "";
+  const host = useHost();
+  const canDiff = () => host.can("taskWorkspace.diff");
+  const filtering = () => isFilteringChanges(props.filter);
   const truncated = () =>
     props.committed
       ? props.section.answer?.comparison?.committed?.truncated
@@ -660,13 +676,13 @@ function Group(props: {
   const label = () =>
     uiText(props.committed ? "workspaceBranchChanges" : "workspaceWorking") +
     " " +
-    items().length +
+    props.items.length +
     (!filtering() && truncated() ? "+" : "");
   const key = () =>
-    JSON.stringify([props.section.repo.target, props.committed]);
-  const open = () => filtering() || props.state.expanded(key());
+    JSON.stringify([props.section.repo.target, props.committed, filtering()]);
+  const open = () => props.state.expanded(key());
   return (
-    <If when={!filtering() || items().length > 0}>
+    <If when={!filtering() || props.items.length > 0}>
       <View>
         <View
           style={{
@@ -699,21 +715,23 @@ function Group(props: {
               {label()}
             </Label>
           </View>
-          <If when={items().length > 0}>
+          <If when={props.items.length > 0 && canDiff()}>
             <Button
-              label={uiText("workspaceViewAll")}
+              label={uiText(
+                filtering() ? "workspaceViewDiffs" : "workspaceViewAll",
+              )}
               tone="ghost"
               size={control.sm}
               labelVariant="caption"
               labelTone="muted"
               hoverTone="ink"
               onPress={() => {
-                const list = items();
+                const list = props.items;
                 if (props.onOpenAllCenter) {
                   props.onOpenAllCenter({
                     section: props.section,
                     committed: props.committed,
-                    items: list,
+                    filter: props.filter,
                   });
                 } else if (list[0]) {
                   void props.state.openChange(list[0], {
@@ -727,7 +745,7 @@ function Group(props: {
         </View>
         <If when={open()}>
           <Each
-            of={items()}
+            of={props.items}
             key={(change) =>
               change.path +
               "\0" +
@@ -739,7 +757,11 @@ function Group(props: {
             {(change) => (
               <ChangeRow
                 change={change()}
-                onOpen={props.onOpenCenter ?? props.state.openChange}
+                onOpen={
+                  canDiff()
+                    ? (props.onOpenCenter ?? props.state.openChange)
+                    : undefined
+                }
                 onPrefetch={props.state.prefetchDiff}
               />
             )}
@@ -764,13 +786,13 @@ function Group(props: {
 
 function Repository(props: {
   state: ChangesState;
-  section: Section;
-  query: string;
+  matches: SectionMatches;
+  filter: ChangeFilter;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
   const c = colors();
-  const section = () => props.section;
+  const section = () => props.matches.section;
   const info = () => section().answer?.comparison;
   return (
     <View
@@ -832,7 +854,8 @@ function Repository(props: {
           state={props.state}
           section={section()}
           committed={false}
-          query={props.query}
+          items={props.matches.working[props.filter.category]}
+          filter={props.filter}
           onOpenCenter={props.onOpenCenter}
           onOpenAllCenter={props.onOpenAllCenter}
         />
@@ -841,7 +864,8 @@ function Repository(props: {
             state={props.state}
             section={section()}
             committed
-            query={props.query}
+            items={props.matches.committed[props.filter.category]}
+            filter={props.filter}
             onOpenCenter={props.onOpenCenter}
             onOpenAllCenter={props.onOpenAllCenter}
           />
@@ -878,10 +902,13 @@ export function ChangesPane(props: {
 }) {
   const c = colors();
   const searchOpen = signal(false);
-  const query = () => props.state.changesQuery();
+  const selection = props.state.changesFilter;
+  const query = computed(() => selection().query);
+  const setQuery = (value: string): void =>
+    selection.update((prev) => ({ ...prev, query: value }));
   const searchVisible = () => searchOpen() || query().length > 0;
   const closeSearch = () => {
-    props.state.changesQuery.set("");
+    setQuery("");
     searchOpen.set(false);
   };
   const toggleSearch = () => {
@@ -898,16 +925,41 @@ export function ChangesPane(props: {
   const hasBranchActions = () =>
     (!props.state.plain() && props.state.pullRequest() !== null) ||
     showSearch();
-  const anyMatches = () => {
-    if (query().trim() === "") return true;
-    return props.state
+  // Keep the full section for branch actions, including the dirty-worktree check.
+  const matches = computed(() =>
+    props.state
       .sections()
-      .some(
-        (s) =>
-          filterChanges(s.working, query()).length > 0 ||
-          filterChanges(s.committed, query()).length > 0,
-      );
-  };
+      .filter((s) => s.answer?.isGit !== false)
+      .map((section) => ({
+        section,
+        working: groupChanges(section.working, query(), section.repo.label),
+        committed: groupChanges(section.committed, query(), section.repo.label),
+      })),
+  );
+  const groups = computed(() =>
+    matches().flatMap((m) => [m.working, m.committed]),
+  );
+  const truncated = () =>
+    matches().some(
+      ({ section }) =>
+        section.answer?.truncated ||
+        section.answer?.comparison?.committed?.truncated,
+    );
+  const hasChanges = () =>
+    matches().some(
+      ({ section }) => section.working.length || section.committed.length,
+    );
+  const filter = computed<ChangeFilter>(() =>
+    hasChanges()
+      ? { category: selection().category, query: query().trim() }
+      : allChanges,
+  );
+  const options = computed(() =>
+    categoryOptions(groups(), filter().category, truncated()),
+  );
+  const noMatches = () =>
+    isFilteringChanges(filter()) &&
+    !groups().some((group) => group[filter().category].length > 0);
   return (
     <View style={{ ...grow, minHeight: 0 }}>
       <If when={!props.state.many()}>
@@ -992,64 +1044,82 @@ export function ChangesPane(props: {
             />
           }
         >
-          <If when={props.state.many()}>
+          <If when={options().length > 0 || props.state.many()}>
             <View
               style={{
                 ...row,
                 alignItems: "center",
-                justifyContent: "flex-end",
+                gap: space[4],
                 minHeight: space[32],
-                paddingLeft: space[12],
+                paddingLeft: space[8],
                 paddingRight: space[4],
-                paddingVertical: space[4],
+                paddingVertical: space[2],
                 flexShrink: 0,
               }}
             >
-              <ChangesSearchToggle
-                open={searchVisible()}
-                onToggle={toggleSearch}
-              />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <If when={options().length > 0}>
+                  <ChangeCategories
+                    options={options()}
+                    value={filter().category}
+                    onChange={(category) =>
+                      selection.update((prev) => ({ ...prev, category }))
+                    }
+                  />
+                </If>
+              </View>
+              <If when={props.state.many()}>
+                <ChangesSearchToggle
+                  open={searchVisible()}
+                  onToggle={toggleSearch}
+                />
+              </If>
             </View>
           </If>
           <If when={searchVisible()}>
             <ChangesSearchBar
               value={query()}
-              onChange={props.state.changesQuery.set}
+              onChange={setQuery}
               onClose={closeSearch}
             />
           </If>
           <If
-            when={anyMatches()}
-            else={
-              <EmptyState
-                size="page"
-                status="empty"
-                loading={null}
-                error={null}
-                announce
-                empty={{ title: uiText("workspaceNoChangesMatch") }}
-              />
-            }
+            when={truncated() && isFilteringChanges(filter()) && !noMatches()}
           >
-            <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
-              <Each
-                of={props.state
-                  .sections()
-                  .filter((s) => s.answer?.isGit !== false)}
-                key={(section) => JSON.stringify(section.repo.target)}
-              >
-                {(section) => (
-                  <Repository
-                    state={props.state}
-                    section={section()}
-                    query={query()}
-                    onOpenCenter={props.onOpenCenter}
-                    onOpenAllCenter={props.onOpenAllCenter}
-                  />
-                )}
-              </Each>
-            </SmoothScroll>
+            <Label
+              variant="caption"
+              tone="muted"
+              style={{ paddingHorizontal: space[12] }}
+            >
+              {uiText("workspaceMoreChanges")}
+            </Label>
           </If>
+          <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
+            <If when={noMatches()}>
+              <NoMatchingChanges
+                size="row"
+                truncated={truncated()}
+                clear={() => {
+                  selection.set(allChanges);
+                  searchOpen.set(false);
+                }}
+              />
+            </If>
+            <Each
+              of={matches()}
+              key={(match) => JSON.stringify(match.section.repo.target)}
+            >
+              {(match) => (
+                <Repository
+                  state={props.state}
+                  matches={match()}
+                  filter={filter()}
+                  onOpenCenter={props.onOpenCenter}
+                  onOpenAllCenter={props.onOpenAllCenter}
+                />
+              )}
+            </Each>
+          </SmoothScroll>
         </If>
       </If>
     </View>
