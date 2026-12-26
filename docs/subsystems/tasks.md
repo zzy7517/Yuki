@@ -40,6 +40,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [Tasks](../../apps/host/src/tasks/index.ts) 负责装配。启动时先校正父任务、恢复执行记录和任务页，再由 [TaskInbox](../../apps/host/src/tasks/inbox.ts) 同步任务与待确认草稿。
 
+[任务提问](../../apps/host/src/tasks/questions.ts)只把提问后新提交给执行者的用户消息当作回复。[看板](../../apps/host/src/tasks/board.ts)在写入成功后标记这次通知，相关任务的刷新、仅记录的备注和旧消息不消除问题。见[复盘 041](../../postmortem/041-previous-message-canceled-question.md)。
+
 [收件箱规则](../../apps/host/src/tasks/inbox-rules.ts)从已有活动判断要展示的事件、评审状态和暂缓期间的提醒。[TaskInbox](../../apps/host/src/tasks/inbox.ts)负责读取事实、写回结果并通知订阅者。见[规则测试](../../apps/host/test/inbox.test.ts)与[实时同步测试](../../apps/host/test/inbox-live.test.ts)。
 
 全部操作可用后才启动执行队列。[任务操作](../../apps/host/src/tasks/task-wire.ts)、[收件箱](../../apps/host/src/tasks/inbox-wire.ts)、[工作区](../../apps/host/src/tasks/workspace-wire.ts)、[终端](../../apps/host/src/tasks/terminal-wire.ts)与[浏览器](../../apps/host/src/pipe/browser-ops.ts)各自登记操作。工作区与终端共用[目录定位](../../apps/host/src/tasks/workspace-owner.ts)，SSH 离线时保留远端归属。操作注册中断或正常关闭都由 `Tasks.dispose()` 释放已创建的订阅、定时器与服务，见[生命周期测试](../../apps/host/test/task-wire-lifetime.test.ts)。

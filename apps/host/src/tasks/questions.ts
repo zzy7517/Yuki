@@ -26,17 +26,12 @@ import type {
   InteractionView,
   TaskActor,
 } from "@yuki/client-contracts";
-import {
-  commentEntry,
-  commentForExecutor,
-  taskQuestionData,
-} from "@yuki/client-contracts";
+import { taskQuestionData } from "@yuki/client-contracts";
 import { jsonObject, jsonStrings } from "../json-columns";
 import { type Row, type Store, newId } from "../store";
 import type { TaskBoard } from "./board";
 import type { TaskRunner } from "./runner";
 import { finished } from "./status";
-import { executorOf } from "./store";
 
 /** How long a question that is over stays: a month. */
 const KEEP_SETTLED_MS = 30 * 24 * 60 * 60 * 1000;
@@ -102,7 +97,7 @@ interface TaskQuestionDeps {
   store: Store;
   board: Pick<
     TaskBoard,
-    "find" | "isPlan" | "postMessage" | "update" | "onChange" | "activity"
+    "find" | "isPlan" | "postMessage" | "update" | "onChange"
   >;
   runner: Pick<TaskRunner, "asked" | "answered" | "tell" | "workingRunOf">;
   /** Told when a question is asked, answered or cancelled: what the inbox shows moved. */
@@ -234,7 +229,9 @@ export class TaskQuestions {
     );
     // The board says when a task moved or was commented on; what that means for a question that
     // waits on it is this file's (`#reconsider`).
-    deps.board.onChange(({ taskId }) => this.#reconsider(taskId));
+    deps.board.onChange(({ taskId, executorComment }) =>
+      this.#reconsider(taskId, executorComment),
+    );
   }
 
   /** The question waiting on a task, for the inbox. */
@@ -533,7 +530,7 @@ export class TaskQuestions {
    * archived or gone is the task saying it is not being worked on any more; a comment of the
    * user's after the question that is meant for the executor is their answer, in their own words.
    */
-  #reconsider(taskId: string): void {
+  #reconsider(taskId: string, executorComment = false): void {
     if (!this.#pending.has(taskId)) return;
     const pending = this.#pendingOf(taskId);
     if (pending === undefined) {
@@ -559,21 +556,9 @@ export class TaskQuestions {
       this.cancelPendingOf(taskId, "the task now has subtasks");
       return;
     }
-    // Old events can still name a different agent. Only messages for the executor answer a question.
-    // Check user comment answers before status-move cancellation so replying on a `later` task
-    // records the answer reason accurately even though `recordMessage` moves it to `in_progress`.
-    const executor = executorOf(task);
-    const asked = Number(pending.created_at);
-    const answered = this.#deps.board
-      .activity(taskId)
-      .some(
-        (entry) =>
-          entry.kind === "comment" &&
-          entry.actor.kind === "user" &&
-          entry.createdAt >= asked &&
-          commentForExecutor(commentEntry(entry.data), executor),
-      );
-    if (answered) {
+    // A previous message can share this question's millisecond. Only the
+    // newly committed user comment can answer it, including on a parked task.
+    if (executorComment) {
       this.cancelPendingOf(taskId, "the user answered with a comment");
       return;
     }

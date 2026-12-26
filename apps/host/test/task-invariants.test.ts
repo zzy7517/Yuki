@@ -267,6 +267,64 @@ describe("TaskGraph invariants (V-51, V-58)", () => {
 });
 
 describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-54, V-55, V-56, V-57)", () => {
+  it("distinguishes an earlier comment from a new answer at the same timestamp", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { project } = await world.project(world.dataDir);
+      const agent = await world.agent("Worker", "claude");
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Deploy", assignee: agent.id }],
+        },
+      );
+      const id = tasks[0]?.id ?? "";
+      const board = world.host.product.tasks.board;
+      const user = { kind: "user", agentId: null } as const;
+      board.update(id, { status: "in_progress" }, user);
+      await board.postMessage(id, "Check staging", user, { deliver: false });
+      const at = board.activity(id).at(-1)?.createdAt ?? 0;
+      expect(at).toBeGreaterThan(0);
+      const questions = new TaskQuestions({
+        store: world.host.store,
+        board,
+        now: () => at,
+        runner: {
+          asked: vi.fn(),
+          answered: vi.fn(),
+          tell: async () => undefined,
+          workingRunOf: () => undefined,
+        },
+      });
+      const run = new TaskRunStore(world.host.store).create(
+        id,
+        null,
+        null,
+        null,
+        true,
+      );
+      const question = await questions.ask({
+        taskId: id,
+        runId: run.id,
+        agentId: agent.id,
+        sessionId: "deploy",
+        prompt: "Promote staging?",
+      });
+      expect(question.status).toBe("pending");
+      await board.postMessage(id, "Private note", user, { delivery: "record" });
+      expect(questions.waiting(id)?.id).toBe(question.id);
+      await board.postMessage(id, "Go ahead", user, { deliver: false });
+      expect(questions.waiting(id)).toBeNull();
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("does not resurrect a finished task or latch runner.asked if the task finishes during ask() postMessage (V-52)", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),
@@ -303,7 +361,6 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
         isPlan: board.isPlan.bind(board),
         update: board.update.bind(board),
         onChange: board.onChange.bind(board),
-        activity: board.activity.bind(board),
         postMessage: async (...args: Parameters<typeof board.postMessage>) => {
           await board.postMessage(...args);
           postEntered.open();

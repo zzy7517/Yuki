@@ -44,6 +44,9 @@ import type { Store } from "../store";
 import { Refusal } from "../wire";
 import {
   artifactData,
+  commentEntry,
+  commentForExecutor,
+  executorOf,
   deriveTaskNextAction,
   statusData,
   statusEntry,
@@ -146,6 +149,8 @@ export interface TaskRuns {
 interface BoardChange {
   taskId: string;
   kind: "created" | "changed" | "removed";
+  /** Only the task receiving this new user message, never a related task. */
+  executorComment?: boolean;
 }
 
 /** The fields of a task as a caller sends them; anything that came off the wire is a `string`. */
@@ -1149,10 +1154,9 @@ export class TaskBoard {
     write: () => MessageRecord,
   ): MessageRecord {
     const before = this.#existing(id);
-    let message!: MessageRecord;
     let resumed = false;
-    this.#commit(id, "changed", () => {
-      message = write();
+    const message = this.#write(() => {
+      const message = write();
       this.#deps.tasks.record(id, "comment", actor, {
         messageId: message.id,
         // A restore may finish after the user has archived the task.
@@ -1169,7 +1173,14 @@ export class TaskBoard {
         this.#deps.tasks.update(id, { status: "in_progress" }, actor);
         resumed = true;
       }
+      return message;
     });
+    this.#tellOf(
+      id,
+      "changed",
+      actor.kind === "user" &&
+        commentForExecutor(commentEntry(message.data), executorOf(before)),
+    );
     if (resumed) this.#graphChanged();
     return message;
   }
@@ -1839,8 +1850,12 @@ export class TaskBoard {
    * another is compared before anything is sent, so an announcement that changes nothing is not
    * a frame.
    */
-  #tellOf(id: string, kind: BoardChange["kind"]): void {
-    this.#announce(id, kind);
+  #tellOf(
+    id: string,
+    kind: BoardChange["kind"],
+    executorComment = false,
+  ): void {
+    this.#announce(id, kind, executorComment);
     this.#tellReadersOf(id);
   }
 
@@ -1871,8 +1886,16 @@ export class TaskBoard {
   }
 
   /** The news of a change: now, or when the write going on around it is in. */
-  #announce(taskId: string, kind: BoardChange["kind"]): void {
-    const change = { taskId, kind };
+  #announce(
+    taskId: string,
+    kind: BoardChange["kind"],
+    executorComment = false,
+  ): void {
+    const change = {
+      taskId,
+      kind,
+      ...(executorComment ? { executorComment } : {}),
+    };
     if (this.#writing > 0) this.#news.push(change);
     else this.#tell(change);
   }

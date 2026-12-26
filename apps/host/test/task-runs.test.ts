@@ -9027,6 +9027,11 @@ describe("a task's question to the user", () => {
           text: "hello.txt",
         },
       );
+      // This executor asks again on the next turn. The first answer precedes
+      // the new question, even if the injected question clock has not moved.
+      await runsAre(world, answered.id, 2, "completed");
+      const followUp = pendingIn(world);
+      expect(followUp.taskId).toBe(answered.id);
       const waiting = await task({ title: "Waiting" });
       await page(world, waiting.id);
       await runIs(world, waiting.id, "completed");
@@ -9039,7 +9044,9 @@ describe("a task's question to the user", () => {
         { archiveAfterDays: null },
       );
       expect(settings.settings.archiveAfterDays).toBe(null);
-      expect(questionsOf(world, answered.id)).toEqual([]);
+      expect(questionsOf(world, answered.id)).toEqual([
+        expect.objectContaining({ id: followUp.id, status: "pending" }),
+      ]);
       expect(questionsOf(world, waiting.id)).toEqual([
         expect.objectContaining({ status: "pending" }),
       ]);
