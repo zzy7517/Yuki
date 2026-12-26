@@ -524,6 +524,32 @@ it.skipIf(process.platform === "win32")(
 );
 
 it.skipIf(process.platform === "win32")(
+  "keeps a hidden untracked file added during LayerFS cleanup",
+  async () => {
+    const task = await make(1);
+    git(task.path, "config", "status.showUntrackedFiles", "no");
+    const draft = join(task.path, "notes.txt");
+    const writing: GitRunner = {
+      ...runner,
+      async ask(args, cwd, what) {
+        // The task is clean at first. Write between the two checks around the checkpoint.
+        if (args.includes("for-each-ref")) writeFileSync(draft, "draft\n");
+        return runner.ask(args, cwd, what);
+      },
+    };
+    await expect(
+      takeAwayWorktree(writing, {
+        path: task.path,
+        projectPath: project(),
+        branch: task.branch,
+        deleteBranch: true,
+      }),
+    ).rejects.toThrow("Task changed while saving");
+    expect(readFileSync(draft, "utf8")).toBe("draft\n");
+  },
+);
+
+it.skipIf(process.platform === "win32")(
   "retains unpublished commits on discard and retires only a proven landed task branch",
   async () => {
     const first = await make(1);

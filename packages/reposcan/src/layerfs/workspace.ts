@@ -30,7 +30,7 @@ import {
   lockfileKeyFrom,
   prepareDeps,
 } from "../deps";
-import { gitEnv } from "../git";
+import { CLEANUP_STATUS_ARGS, gitEnv } from "../git";
 import { nonInteractiveRemoteGitArgs } from "../remote-git";
 import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
 import { LayerCli, layerBinary, parseLayerCliError } from "./cli";
@@ -1640,7 +1640,7 @@ export async function takeLayer(
       await openLayer(runner, cli, path, layer);
     }
     await owned(path, layer);
-    const status = await git(runner, path, "status", "--porcelain");
+    const status = await git(runner, path, ...CLEANUP_STATUS_ARGS);
     if (status !== "" && !input.discardChanges)
       return { result: "kept", why: "uncommitted" };
     const head = await git(runner, path, "rev-parse", "HEAD");
@@ -1675,7 +1675,7 @@ export async function takeLayer(
     await save(cli, path, layer);
     if (
       (await git(runner, path, "rev-parse", "HEAD")) !== head ||
-      (await git(runner, path, "status", "--porcelain")) !== status
+      (await git(runner, path, ...CLEANUP_STATUS_ARGS)) !== status
     )
       throw new Error("Task changed while saving");
     let releaseFresh: (() => void) | undefined;

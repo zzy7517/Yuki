@@ -28,6 +28,41 @@ const commit = execFileSync("git", ["rev-parse", "HEAD"], {
   encoding: "utf8",
 }).trim();
 
+test("release preflight rejects untracked sources hidden by git status", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-release-checkout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Tests");
+  git("config", "user.email", "tests@example.invalid");
+  git("config", "status.showUntrackedFiles", "no");
+  writeFileSync(join(dir, ".gitignore"), "*.tmp\n");
+  git("add", ".gitignore");
+  git("commit", "-qm", "Base");
+
+  // Point the real CLI at the fixture. Invalid version data stops a clean build before staging.
+  const preflight = () =>
+    execFileSync(
+      process.execPath,
+      [join(import.meta.dirname, "android-release.mjs"), "--debug"],
+      {
+        stdio: "pipe",
+        env: {
+          ...env,
+          GIT_DIR: join(dir, ".git"),
+          GIT_WORK_TREE: dir,
+          VERSION: "invalid",
+          BUILD: "0",
+        },
+      },
+    );
+  writeFileSync(join(dir, "ignored.tmp"), "output");
+  assert.throws(preflight, /Expected a stable version/);
+  writeFileSync(join(dir, "untracked.ts"), "draft");
+  assert.throws(preflight, /Use a clean release checkout/);
+});
+
 test("androidConfig validates stable version, build number and ABIs", () => {
   for (const invalid of ["../1.0.0", "v1.0.0", "01.0.0", "1.0.0-beta", ""]) {
     assert.throws(() => androidConfig(invalid, 1));

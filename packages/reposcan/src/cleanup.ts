@@ -69,6 +69,7 @@ import {
   parseWorktreeDir,
   taskNumberIn,
 } from "./branches";
+import { CLEANUP_STATUS_ARGS } from "./git";
 import { layerOverlaySizes } from "./layerfs/storage";
 import { byName } from "./scan";
 import {
@@ -197,7 +198,7 @@ export async function inspectWorktree(
     "could not read the worktree (rev-parse HEAD)",
   );
   const status = await ask(
-    ["status", "--porcelain"],
+    CLEANUP_STATUS_ARGS,
     path,
     "could not read the worktree (status --porcelain)",
   );
@@ -802,13 +803,16 @@ export async function takeAwayWorktree(
     ? input.projectPath
     : undefined;
   const at = checkout ?? input.path;
-  const status = await ask(["status", "--porcelain"], input.path);
+  const status = await ask(CLEANUP_STATUS_ARGS, input.path);
   if (status.trim() !== "" && input.discardChanges !== true)
     return { result: "kept", why: "uncommitted" };
   const layer = await takeLayer(runner, input);
   if (layer) return layer;
   await ask(
     [
+      // Git checks again inside worktree remove. Protect files created since our check.
+      "-c",
+      "status.showUntrackedFiles=normal",
       "worktree",
       "remove",
       ...(input.discardChanges === true ? ["--force"] : []),

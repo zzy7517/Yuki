@@ -31,6 +31,7 @@ import {
   rowsOf,
   statusChanges,
   type StatusEntry,
+  workspaceStatusArgs,
 } from "@yuki/reposcan/workspace-ops";
 import { NO_AUTHOR } from "../git";
 import type { Machine } from "../machine-work";
@@ -141,15 +142,7 @@ export async function readCheckoutStatus(
   checkout: Checkout,
 ): Promise<WorkspaceStatusView> {
   const statusPromise = checkout.machine.git(
-    [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--branch",
-      "--untracked-files=all",
-      "--",
-      ".",
-    ],
+    workspaceStatusArgs(),
     checkout.path,
     "reading what changed",
   );
@@ -217,7 +210,7 @@ export async function readCheckoutEntry(
 ): Promise<StatusEntry | undefined> {
   const asked = await askedGit(
     checkout,
-    ["status", "--porcelain=v1", "-z", "--", path],
+    workspaceStatusArgs([path]),
     "reading the file's status",
   );
   if (asked === undefined) return undefined;

@@ -11,6 +11,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -488,6 +489,50 @@ describe("the ignored files a removal would lose", () => {
 });
 
 describe("taking a worktree away", () => {
+  it("counts and keeps untracked work even when git status hides it", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    const input = { projectPath: project, path: work };
+    const runner = runnerOf("host");
+    git(project, "config", "status.showUntrackedFiles", "no");
+    mkdirSync(join(work, "drafts"));
+    const draft = join(work, "drafts", "notes.txt");
+    writeFileSync(draft, "draft\n");
+    expect(git(work, "status", "--porcelain")).toBe("");
+
+    const facts = await inspectWorktree(runner, input);
+    expect
+      .soft(facts.changed)
+      .toEqual({ staged: 0, unstaged: 0, untracked: 1 });
+    expect(await takeAwayWorktree(runner, input)).toEqual({
+      result: "kept",
+      why: "uncommitted",
+    });
+    expect(readFileSync(draft, "utf8")).toBe("draft\n");
+    expect(git(work, "config", "status.showUntrackedFiles")).toBe("no");
+    expect(
+      await takeAwayWorktree(runner, { ...input, discardChanges: true }),
+    ).toEqual({ result: "removed", branch: "none" });
+  });
+
+  it("keeps a hidden untracked file written after the last status check", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    git(project, "config", "status.showUntrackedFiles", "no");
+    const draft = join(work, "late.txt");
+    const runner = runnerOf("remote");
+    const lateWrite: GitRunner = {
+      ...runner,
+      async ask(args, cwd, what) {
+        const reply = await runner.ask(args, cwd, what);
+        if (args.includes("status")) writeFileSync(draft, "late\n");
+        return reply;
+      },
+    };
+    await expect(
+      takeAwayWorktree(lateWrite, { projectPath: project, path: work }),
+    ).rejects.toBeInstanceOf(WorktreeFailure);
+    expect(readFileSync(draft, "utf8")).toBe("late\n");
+  });
+
   it("goes when there is nothing uncommitted, is kept when there is, and goes when the caller says to discard", async () => {
     const dir = scratch();
     const { project, work } = projectWithWorktree(dir);
