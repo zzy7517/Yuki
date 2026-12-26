@@ -1,6 +1,10 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import type { HostTool } from "@botiverse/oar/mcp";
 import type {
   GlobalLeaderView,
+  MemoryProvider,
+  MemoryScopeOverview,
   MemorySettings,
   MemorySource,
 } from "@yuki/client-contracts";
@@ -98,11 +102,33 @@ export function productMemory({
 } {
   const plugins = sharedPlugins ?? new HostPluginManager({ dataDir, warn });
 
+  const activeBrowserProjects = () =>
+    projects.list().filter((p) => p.kind === "project" && !p.archived);
+
   const allActiveProjectScopes = (): string[] =>
-    projects
-      .list()
-      .filter((p) => p.kind === "project" && !p.archived)
-      .map((p) => projectScope(p.id));
+    activeBrowserProjects().map((p) => projectScope(p.id));
+
+  // Settings › Memory document browser strictly restricts access to `personal`
+  // or currently active (unarchived, non-deleted) projects.
+  const resolveBrowserScope = (rawScope: string): string | undefined => {
+    const trimmed = rawScope.trim();
+    if (trimmed === PERSONAL) return PERSONAL;
+    for (const p of activeBrowserProjects()) {
+      if (projectScope(p.id) === trimmed) return trimmed;
+    }
+    return undefined;
+  };
+
+  const requireBrowserScope = (rawScope: string): string => {
+    const resolved = resolveBrowserScope(rawScope);
+    if (resolved === undefined) {
+      throw new Refusal(
+        "memory_scope",
+        "Choose personal memory or an active project.",
+      );
+    }
+    return resolved;
+  };
 
   const memoryLog = new MemoryLogPlugin({
     dataDir,
@@ -520,6 +546,54 @@ export function productMemory({
     };
   }
 
+  const parseSourceIds = (raw: unknown): number[] =>
+    Array.isArray(raw)
+      ? raw.filter(
+          (n): n is number =>
+            typeof n === "number" && Number.isSafeInteger(n) && n > 0,
+        )
+      : [];
+
+  const readEventSlice = (
+    scopes: readonly string[],
+    rawIds: unknown,
+    offset: number | undefined,
+    limit: number | undefined,
+  ) => {
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 5) {
+      throw new Refusal(
+        "invalid_event",
+        "Choose between 1 and 5 valid memory events.",
+      );
+    }
+    const eventIds: number[] = [];
+    for (const item of rawIds) {
+      if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1) {
+        throw new Refusal("invalid_event", "Choose valid memory events.");
+      }
+      eventIds.push(item);
+    }
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
+      throw new Refusal("invalid_range", "Choose a valid memory offset.");
+    }
+    if (
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 48_000)
+    ) {
+      throw new Refusal("invalid_range", "Choose a valid memory limit.");
+    }
+    try {
+      return {
+        events: memoryLog.readEventsFull(scopes, eventIds, {
+          ...(offset === undefined ? {} : { offset }),
+          ...(limit === undefined ? {} : { limit }),
+        }),
+      };
+    } catch {
+      throw new Refusal("memory_unavailable", "Could not read saved memories.");
+    }
+  };
+
   const registerMemory = (): (() => void)[] => [
     op(
       wire,
@@ -573,60 +647,16 @@ export function productMemory({
       "conversations",
       "readMemoryEvents",
       (args) => {
-        const id = args.string("conversationId");
-        const rawIds = args.raw("eventIds");
-        if (
-          !Array.isArray(rawIds) ||
-          rawIds.length === 0 ||
-          rawIds.length > 5
-        ) {
-          throw new Refusal(
-            "invalid_event",
-            "Choose between 1 and 5 valid memory events.",
-          );
-        }
-        const eventIds: number[] = [];
-        for (const item of rawIds) {
-          if (
-            typeof item !== "number" ||
-            !Number.isSafeInteger(item) ||
-            item < 1
-          ) {
-            throw new Refusal("invalid_event", "Choose valid memory events.");
-          }
-          eventIds.push(item);
-        }
-        const offset = args.optionalInteger("offset");
-        const limit = args.optionalInteger("limit");
-        if (
-          offset !== undefined &&
-          (!Number.isSafeInteger(offset) || offset < 0)
-        ) {
-          throw new Refusal("invalid_range", "Choose a valid memory offset.");
-        }
-        if (
-          limit !== undefined &&
-          (!Number.isSafeInteger(limit) || limit < 1 || limit > 48_000)
-        ) {
-          throw new Refusal("invalid_range", "Choose a valid memory limit.");
-        }
-        const scopes = searchScopesFor(id);
+        const scopes = searchScopesFor(args.string("conversationId"));
         if (scopes === undefined) {
           throw new Refusal("memory_scope", "Open a Leader or project chat.");
         }
-        try {
-          return {
-            events: memoryLog.readEventsFull(scopes, eventIds, {
-              ...(offset === undefined ? {} : { offset }),
-              ...(limit === undefined ? {} : { limit }),
-            }),
-          };
-        } catch {
-          throw new Refusal(
-            "memory_unavailable",
-            "Could not read saved memories.",
-          );
-        }
+        return readEventSlice(
+          scopes,
+          args.raw("eventIds"),
+          args.optionalInteger("offset"),
+          args.optionalInteger("limit"),
+        );
       },
       { unordered: true },
     ),
@@ -672,28 +702,22 @@ export function productMemory({
       { unordered: true },
     ),
     op(wire, "conversations", "setMemoryCache", (args) => {
-      const id = args.string("conversationId");
-      const key = args.string("key");
-      const value = args.string("value");
-      const rawIds = args.raw("sourceEventIds");
-      const sourceEventIds = Array.isArray(rawIds)
-        ? rawIds.filter(
-            (n): n is number =>
-              typeof n === "number" && Number.isSafeInteger(n) && n > 0,
-          )
-        : [];
-      const expiresAt = args.nullableInteger("expiresAt");
-      const scope = visibleMemoryScope(id, "log_index");
+      const scope = visibleMemoryScope(
+        args.string("conversationId"),
+        "log_index",
+      );
       if (scope === undefined) {
         throw new Refusal("memory_scope", "Open a Leader or project chat.");
       }
-      const entry = memoryLog.setCache(scope, {
-        key,
-        value,
-        sourceEventIds,
-        ...(expiresAt === undefined ? {} : { expiresAt }),
-      });
-      return { entry };
+      const expiresAt = args.nullableInteger("expiresAt");
+      return {
+        entry: memoryLog.setCache(scope, {
+          key: args.string("key"),
+          value: args.string("value"),
+          sourceEventIds: parseSourceIds(args.raw("sourceEventIds")),
+          ...(expiresAt === undefined ? {} : { expiresAt }),
+        }),
+      };
     }),
     op(wire, "conversations", "invalidateMemoryCache", (args) => {
       const id = args.string("conversationId");
@@ -755,6 +779,216 @@ export function productMemory({
           args.optionalString("apiKey"),
         ),
       }),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "memory",
+      "overview",
+      () => {
+        const activeProjects = activeBrowserProjects();
+        const stats = memoryLog.scopeStats([
+          PERSONAL,
+          ...activeProjects.map((p) => projectScope(p.id)),
+        ]);
+        const statOf = (s: string) =>
+          stats.get(s) ?? { notesCount: 0, sessionsCount: 0, updatedAt: null };
+        const scopes: MemoryScopeOverview[] = [
+          { scope: PERSONAL, kind: "personal", name: "", ...statOf(PERSONAL) },
+          ...activeProjects
+            .map((p) => ({
+              scope: projectScope(p.id),
+              kind: "project" as const,
+              projectId: p.id,
+              name: p.name,
+              ...statOf(projectScope(p.id)),
+            }))
+            .sort(
+              (a, b) =>
+                (b.updatedAt ?? -1) - (a.updatedAt ?? -1) ||
+                a.name.localeCompare(b.name),
+            ),
+        ];
+        const longTermDbPath = join(dataDir, "leader-memory.db");
+        const ltStat = statSync(longTermDbPath, { throwIfNoEntry: false });
+        const ltWal = ltStat
+          ? statSync(`${longTermDbPath}-wal`, { throwIfNoEntry: false })
+          : undefined;
+        return {
+          dbPath: memoryLog.dbPath,
+          dbSizeBytes: memoryLog.storageSizeBytes(),
+          ...(ltStat
+            ? {
+                longTermDbPath,
+                longTermDbSizeBytes: ltStat.size + (ltWal?.size ?? 0),
+              }
+            : {}),
+          totalNotes: scopes.reduce((sum, s) => sum + s.notesCount, 0),
+          totalSessions: scopes.reduce((sum, s) => sum + s.sessionsCount, 0),
+          scopes,
+        };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "memory",
+      "readScope",
+      async (args) => {
+        const scope = requireBrowserScope(args.string("scope"));
+        const includeInactive =
+          args.optionalBoolean("includeInactive") ?? false;
+        const sessionLimit = Math.min(
+          Math.max(args.optionalInteger("sessionLimit") ?? 50, 1),
+          100,
+        );
+        const longTermPage = args.optionalInteger("longTermPage") ?? 1;
+        if (longTermPage < 1 || !Number.isSafeInteger(longTermPage)) {
+          throw new Refusal("invalid_page", "Choose a valid memory page.");
+        }
+        const entries = memoryLog.listCache([scope], includeInactive);
+        const sessions = memoryLog.listSessions([scope], {
+          limit: sessionLimit,
+        });
+        let longTerm:
+          | {
+              provider: MemoryProvider;
+              enabled: boolean;
+              text: string;
+              hasMore: boolean;
+            }
+          | undefined;
+        if (args.optionalBoolean("includeLongTerm") !== false) {
+          const res = await memory
+            .inspect(scope, longTermPage, "long_term")
+            .catch(() => undefined);
+          if (resolveBrowserScope(scope) !== scope) {
+            throw new Refusal(
+              "memory_scope",
+              "Choose personal memory or an active project.",
+            );
+          }
+          if (res) {
+            longTerm = {
+              provider: res.provider === "everos" ? "everos" : "mastra",
+              enabled: res.enabled,
+              text: res.text,
+              hasMore: res.hasMore,
+            };
+          }
+        }
+        return {
+          entries,
+          sessions,
+          ...(longTerm ? { longTerm } : {}),
+        };
+      },
+      { unordered: true },
+    ),
+    op(wire, "memory", "setNote", (args) => {
+      const scope = requireBrowserScope(args.string("scope"));
+      const key = args.string("key").trim();
+      const value = args.string("value").trim();
+      if (!key || !value) {
+        throw new Refusal("invalid_note", "Enter both a title and content.");
+      }
+      const expiresAt = args.nullableInteger("expiresAt");
+      return {
+        entry: memoryLog.setCache(scope, {
+          key,
+          value,
+          sourceEventIds: parseSourceIds(args.raw("sourceEventIds")),
+          ...(expiresAt === undefined ? {} : { expiresAt }),
+        }),
+      };
+    }),
+    op(wire, "memory", "removeNote", (args) => {
+      const scope = requireBrowserScope(args.string("scope"));
+      const noteId = args.string("id").trim();
+      if (!noteId) throw new Refusal("invalid_note", "Choose a valid note.");
+      return { removed: memoryLog.invalidateCache([scope], noteId) };
+    }),
+    op(wire, "memory", "restoreNote", (args) => {
+      const scope = requireBrowserScope(args.string("scope"));
+      const noteId = args.string("id").trim();
+      if (!noteId) throw new Refusal("invalid_note", "Choose a valid note.");
+      const entry = memoryLog.restoreCache([scope], noteId);
+      return { restored: entry !== null, entry };
+    }),
+    op(
+      wire,
+      "memory",
+      "readEvents",
+      (args) =>
+        readEventSlice(
+          [requireBrowserScope(args.string("scope"))],
+          args.raw("eventIds"),
+          args.optionalInteger("offset"),
+          args.optionalInteger("limit"),
+        ),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "memory",
+      "searchSessions",
+      (args) => {
+        const scope = requireBrowserScope(args.string("scope"));
+        const query = args.string("query").trim();
+        const limit = Math.min(
+          Math.max(args.optionalInteger("limit") ?? 25, 1),
+          50,
+        );
+        return { hits: query ? memoryLog.search([scope], query, limit) : [] };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "memory",
+      "readSession",
+      (args) => {
+        const scope = requireBrowserScope(args.string("scope"));
+        const sessionId = args.string("sessionId").trim();
+        if (!sessionId) {
+          throw new Refusal(
+            "memory_session_not_found",
+            "Choose a valid conversation.",
+          );
+        }
+        const fromSeq = args.optionalInteger("fromSeq") ?? 1;
+        const rawTo = args.optionalInteger("toSeq");
+        if (
+          !Number.isSafeInteger(fromSeq) ||
+          fromSeq < 1 ||
+          (rawTo !== undefined &&
+            (!Number.isSafeInteger(rawTo) || rawTo < fromSeq))
+        ) {
+          throw new Refusal("invalid_range", "Choose a valid message range.");
+        }
+        const result = memoryLog.readWindow(
+          [scope],
+          sessionId,
+          fromSeq,
+          rawTo !== undefined ? Math.min(rawTo, fromSeq + 99) : fromSeq + 49,
+        );
+        if (!result) {
+          throw new Refusal(
+            "memory_session_not_found",
+            "Session not found in this scope.",
+          );
+        }
+        return {
+          sessionId: result.sessionId,
+          title: result.title,
+          scope: result.scope,
+          events: result.events,
+          truncated: result.truncated,
+          totalEvents: result.totalEvents,
+          hasMore: result.hasMore,
+          nextFromSeq: result.nextFromSeq,
+        };
+      },
       { unordered: true },
     ),
   ];

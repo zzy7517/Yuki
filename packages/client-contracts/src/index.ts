@@ -19,6 +19,7 @@ export * from "./host-plugins";
 export * from "./inbox";
 export * from "./link";
 export * from "./mcp";
+export * from "./memory";
 export * from "./openui-lang";
 export * from "./operations";
 export * from "./places";

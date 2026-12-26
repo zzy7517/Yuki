@@ -25,6 +25,7 @@ import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { SessionBreakdownResult } from "./context-usage";
 import type { HostPluginsArgs, HostPluginsResults } from "./host-plugins";
 import type { McpArgs, McpResults } from "./mcp";
+import type { MemoryArgs, MemoryResults } from "./memory";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
   AgentArgs,
@@ -199,6 +200,16 @@ export const OPERATION_ACTIONS = {
     "tools",
     "reconnect",
     "market",
+  ],
+  memory: [
+    "overview",
+    "readScope",
+    "setNote",
+    "removeNote",
+    "restoreNote",
+    "readEvents",
+    "searchSessions",
+    "readSession",
   ],
   places: [
     "capabilities",
@@ -449,6 +460,7 @@ export interface OperationResults extends UnknownResults {
   inbox: InboxResults;
   machines: MachinesResults;
   mcp: McpResults;
+  memory: MemoryResults;
   places: PlacesResults;
   plugins: HostPluginsResults;
   projects: ProjectResults;
@@ -548,6 +560,7 @@ export interface OperationArgs extends UnknownArgs {
   inbox: InboxArgs;
   machines: MachinesArgs;
   mcp: McpArgs;
+  memory: MemoryArgs;
   places: PlaceArgs;
   plugins: HostPluginsArgs;
   projects: ProjectArgs;
