@@ -95,3 +95,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 041  | 2026-12-26 | [计划 ID 被复用时，已完成的运行结果可能发给另一台主机](041-schedule-notification-owner.md)                    | `a79114fa`    |
 | 042  | 2026-12-26 | [定时任务停止后，SSH 连接变化会重新挂上监听](042-schedule-watch-after-stop.md)                                | `a79114fa`    |
 | 043  | 2026-12-26 | [创建或迁移计划时，刚归档的项目或已删除的智能体仍能被绑定](043-schedule-binding-changed.md)                   | `a79114fa`    |
+| 044  | 2026-12-26 | [两个智能体同时创建计划可以绕过重复检查和数量限制](044-schedule-agent-quota-race.md)                          | `a79114fa`    |

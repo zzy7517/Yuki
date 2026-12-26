@@ -6,6 +6,7 @@ import type {
 } from "@yuki/client-contracts";
 import { effectiveDirectoriesOf } from "../projects";
 import { Refusal } from "../wire";
+import { type AgentSchedulePolicy, checkAgentPolicy } from "./agent-policy";
 import type {
   HostScheduleCreateInput,
   HostSchedulesDeps,
@@ -196,7 +197,10 @@ export class HostSchedules implements SchedulePlans {
     };
   }
 
-  async createSchedule(input: HostScheduleCreateInput): Promise<ScheduleView> {
+  async createSchedule(
+    input: HostScheduleCreateInput,
+    policy?: AgentSchedulePolicy,
+  ): Promise<ScheduleView> {
     const text = scheduleText(
       input.prompt,
       input.cron,
@@ -217,7 +221,7 @@ export class HostSchedules implements SchedulePlans {
     const now = this.#deps.now();
     const paused = input.initialStatus === "paused";
     const nextRunAt = nextTrigger(text, now);
-    const record = this.store.create({
+    const candidate = {
       ...text,
       ...target,
       ...executor,
@@ -236,11 +240,16 @@ export class HostSchedules implements SchedulePlans {
       createdByConversationId: input.createdByConversationId ?? null,
       createdAt: now,
       updatedAt: now,
-    });
-    return this.#publish(record);
+    } satisfies Parameters<SchedulesStore["create"]>[0];
+    if (policy)
+      checkAgentPolicy(policy, this.store, this.#deps.projects, candidate);
+    return this.#publish(this.store.create(candidate));
   }
 
-  async updateSchedule(input: ScheduleUpdateInput): Promise<ScheduleView> {
+  async updateSchedule(
+    input: ScheduleUpdateInput,
+    policy?: AgentSchedulePolicy,
+  ): Promise<ScheduleView> {
     const { id } = input;
     const current = this.#require(id);
     const target =
@@ -298,7 +307,7 @@ export class HostSchedules implements SchedulePlans {
     )
       nextRunAt = nextTrigger(text, now);
 
-    const updated = this.#update(id, {
+    const patch = {
       ...text,
       ...target,
       ...executor,
@@ -313,8 +322,10 @@ export class HostSchedules implements SchedulePlans {
       nextRunAt,
       ...(status === "active" ? { pausedAt: null } : {}),
       updatedAt: now,
-    });
-    return this.#publish(updated, latest.machineId);
+    };
+    if (policy)
+      checkAgentPolicy(policy, this.store, this.#deps.projects, patch, latest);
+    return this.#publish(this.#update(id, patch), latest.machineId);
   }
 
   #update(
@@ -360,7 +371,10 @@ export class HostSchedules implements SchedulePlans {
     return this.#publish(this.#pause(id, this.#deps.now()));
   }
 
-  async resumeSchedule(id: string): Promise<ScheduleView> {
+  async resumeSchedule(
+    id: string,
+    policy?: AgentSchedulePolicy,
+  ): Promise<ScheduleView> {
     const current = this.#runnable(id);
     const project = this.#deps.projects.get(current.projectId);
     if (!project || project.archived)
@@ -381,6 +395,14 @@ export class HostSchedules implements SchedulePlans {
       return this.#viewOf(current);
     }
 
+    if (policy)
+      checkAgentPolicy(
+        policy,
+        this.store,
+        this.#deps.projects,
+        { ...current, status: "active" },
+        current,
+      );
     const now = this.#deps.now();
     return this.#publish(
       this.#update(id, {

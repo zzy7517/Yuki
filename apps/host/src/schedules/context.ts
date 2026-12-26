@@ -16,6 +16,7 @@ import type { RuntimeProfiles } from "../runtime-profiles";
 import type { SshHosts } from "../ssh/hosts";
 import type { Store } from "../store";
 import type { TaskInbox } from "../tasks/inbox";
+import type { AgentSchedulePolicy } from "./agent-policy";
 import type { ScheduleRecord, SchedulesStore } from "./store";
 
 export interface HostScheduleCreateInput extends ScheduleCreateInput {
@@ -73,10 +74,19 @@ export interface SchedulePlans {
   listViews(): ScheduleView[];
   getView(id: string): ScheduleView | undefined;
   listRuns(id: string, limit?: number): ScheduleRunView[];
-  createSchedule(input: HostScheduleCreateInput): Promise<ScheduleView>;
-  updateSchedule(input: ScheduleUpdateInput): Promise<ScheduleView>;
+  createSchedule(
+    input: HostScheduleCreateInput,
+    policy?: AgentSchedulePolicy,
+  ): Promise<ScheduleView>;
+  updateSchedule(
+    input: ScheduleUpdateInput,
+    policy?: AgentSchedulePolicy,
+  ): Promise<ScheduleView>;
   pauseSchedule(id: string): Promise<ScheduleView>;
-  resumeSchedule(id: string): Promise<ScheduleView>;
+  resumeSchedule(
+    id: string,
+    policy?: AgentSchedulePolicy,
+  ): Promise<ScheduleView>;
   deleteSchedule(id: string): Promise<boolean>;
 }
 
