@@ -21,6 +21,7 @@
  * TOOL, MODEL. A session a host opens gives no environment, and its directory is the test's):
  *   YUKI_SCRIPT_TICK_MS   ms between pieces in a turn (default 300)
  *   YUKI_SCRIPT_COUNT     pieces a turn (default 8)
+ *   YUKI_SCRIPT_MCP       "manual": report the auto-start list for tests that own the sockets
  *   YUKI_SCRIPT_TOOL      "call": every turn calls the first MCP server's first tool
  *   YUKI_SCRIPT_BIG_BYTES with it, the second piece of a turn is a piece of text of so many
  *                            bytes: a record as large as a picture read or a tool's whole output
@@ -265,6 +266,12 @@ process.stdin.on("data", (chunk) => {
     log(`heard ${line.slice(0, 300)}`);
     switch (message.type) {
       case "mcp":
+        if (env.YUKI_SCRIPT_MCP === "manual") {
+          say({
+            n: "mcp-config",
+            servers: message.servers.map((server) => server.name),
+          });
+        }
         for (const server of message.servers ?? []) {
           const slot = servers.length;
           servers.push(undefined);

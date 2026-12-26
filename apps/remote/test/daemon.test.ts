@@ -191,7 +191,6 @@ function manualBridgeSession(one: Daemon, hostId: string, bridgeId: string) {
   return {
     ...sessionStart(one, hostId, {
       YUKI_SCRIPT_MCP: "manual",
-      YUKI_SCRIPT_LOG: join(one.dir, "cli.log"),
     }),
     mcp: [{ name: "yuki", bridgeId }],
   };
@@ -2250,7 +2249,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     const shim = await Client.open(one.paths.socket);
     // The open takes a moment (the scripted CLI is waited for to say it is ready): the server
     // asks right after it began, as one does whose CLI starts its servers first.
-    const starting = host.request(
+    const starting = host.ask<{ sessionId: string }>(
       "session.start",
       manualBridgeSession(one, "task-early-bridge", "bridge-early"),
       30_000,
@@ -2266,8 +2265,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         0,
       ),
     );
-    const started = await starting;
-    expect(started.error).toBeUndefined();
+    const { sessionId } = await starting;
     // Joined to its bridge: what the server writes reaches the host, and nothing turns it away.
     const line = JSON.stringify({
       jsonrpc: "2.0",
@@ -2315,6 +2313,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         shim: true,
       }),
     ]);
+    await host.ask("session.control", { sessionId, op: "dispose" });
     shim.end();
     host.end();
   });
@@ -2322,23 +2321,23 @@ describe("the daemon", { timeout: 90_000 }, () => {
   it("keeps a session's bridge across the CLI's MCP servers: the one it starts after a server ended asks for the same bridge and is served on it, and only the session's end closes it", async () => {
     const one = await daemon();
     const host = await Client.open(one.paths.socket);
-    await host.ask<{ sessionId: string }>(
+    const { sessionId } = await host.ask<{ sessionId: string }>(
       "session.start",
       manualBridgeSession(one, "task-bridge-again", "bridge-again"),
       30_000,
     );
     // Check the actual configuration received by the child before opening the probe.
     // Otherwise a delayed automatic initialize could take over any of the three connections.
-    const trace = join(one.dir, "cli.log");
-    await until(
-      () =>
-        existsSync(trace) &&
-        readFileSync(trace, "utf8").includes('heard {"type":"mcp"'),
-      "the scripted CLI to receive its MCP configuration",
-    );
-    expect(readFileSync(trace, "utf8")).toContain(
-      'heard {"type":"mcp","servers":[]}',
-    );
+    await expect
+      .poll(() => host.records.map(({ record }) => record.body), {
+        timeout: 10_000,
+      })
+      .toContainEqual(
+        expect.objectContaining({
+          type: "scripted/mcp-config",
+          native: { n: "mcp-config", servers: [] },
+        }),
+      );
     /** How many of the CLI's MCP servers have been joined to the bridge. */
     const joined = (): number =>
       one.log().split('[mcp] shim connected {"bridgeId":"bridge-again"')
@@ -2462,6 +2461,10 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "the third server's call to reach the host",
     );
     expect(one.log()).not.toContain("shim asked for an unknown bridge");
+    await host.ask("session.control", { sessionId, op: "dispose" });
+    expect(await bridges()).toEqual([]);
+    probe.end();
+    again.end();
     host.end();
   });
 
@@ -3180,6 +3183,13 @@ describe("the daemon", { timeout: 90_000 }, () => {
         10_000,
       );
       expect(shim.notes.some((n) => n.method === "mcp.hostLost")).toBe(false);
+      await host2.ask("session.control", {
+        sessionId: started.sessionId,
+        op: "dispose",
+      });
+      expect(
+        (await host2.ask<{ bridges: unknown[] }>("daemon.status")).bridges,
+      ).toEqual([]);
     } finally {
       shim.end();
       host1.end();
