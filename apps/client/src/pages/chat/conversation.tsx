@@ -14,6 +14,7 @@ import type {
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
+import { useChatColumn } from "../tasks/reading-column";
 import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
@@ -251,9 +252,6 @@ export function Conversation(props: {
   onAccessLost: () => void;
   /** Opens the Pending page, from Captain's approvals strip on a phone. */
   onPending?: () => void;
-  contentWidth?: number;
-  alignComposer?: boolean;
-  rail?: boolean;
   taskId?: string;
   taskModel?: string | undefined;
   onCloseTask: () => void;
@@ -668,6 +666,7 @@ export function Conversation(props: {
     return () => clearTimeout(timer);
   });
   const phone = () => props.layout === "phone";
+  const column = useChatColumn(() => props.layout);
   const offline = () => phone() && host.disconnected();
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
@@ -1300,9 +1299,7 @@ export function Conversation(props: {
             <View
               style={{
                 ...grow,
-                width: "100%",
-                maxWidth: props.contentWidth,
-                alignSelf: "center",
+                ...column().style,
               }}
             >
               {/* The strip's room stays while questions wait, so the transcript
@@ -1401,9 +1398,9 @@ export function Conversation(props: {
                   hasOlder={hasOlder()}
                   paging={paging()}
                   phone={phone()}
-                  compact={props.layout === "tablet" || props.alignComposer}
+                  compact={column().compact}
                   captain={props.captain}
-                  rail={props.rail}
+                  rail={column().rail}
                   onPending={props.onPending}
                   onPageOlder={() => history()}
                   writable={capabilities().writable}
@@ -1591,7 +1588,7 @@ export function Conversation(props: {
                   writing={runningReplies()}
                   phone={phone()}
                   tablet={props.layout === "tablet"}
-                  alignWithContent={props.alignComposer}
+                  alignWithContent={column().alignComposer}
                   held={timeline()?.held ?? []}
                   kind={
                     info()?.kind ??

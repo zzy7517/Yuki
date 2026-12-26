@@ -71,6 +71,17 @@ function below(
   return Math.abs(a.y - b.y) < 2 ? a.x > b.x : a.y > b.y;
 }
 
+test("the reading column defaults to comfortable and respects a saved width", async () => {
+  for (const stored of [undefined, "standard", "wide", "comfortable"]) {
+    const app = await page(stored ? { "yuki.chat.width": stored } : {});
+    expect(app.texts()).toContain(
+      `Preferences: ${stored ?? "comfortable"} false`,
+    );
+    expect(app.storage()["yuki.chat.width"]).toBe(stored);
+    app.dispose();
+  }
+});
+
 test("changing mode only updates previews that support it", async () => {
   const app = await page({ [storeKey]: JSON.stringify(own) });
   expect(app.shows("label:System")).toBe(true);
@@ -297,7 +308,7 @@ test("the fonts and the chat's settings are each one card under a title, each li
   for (const line of [
     "A font installed on this computer.",
     "For code, paths and branch names.",
-    "In a narrow window, some of these look the same.",
+    "Comfortable adds side margins and limits text to 768 px.",
     "Compact shows the file's name; expanded shows the image.",
     "Marks for recent messages at the chat's right edge; click one to jump.",
   ])

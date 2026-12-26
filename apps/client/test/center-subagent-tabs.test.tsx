@@ -27,6 +27,7 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   await app.waitFor("text:Main task conversation message.");
   expect(app.shows("id:center-tab-bar")).toBe(false);
 
+  const mainWidth = app.layout("id:conversation-messages")!.width;
   // Open the subagents tray from Composer status bar.
   await app.waitFor("role:button[子智能体 · 3 · 2 个运行中]");
   await app.press("role:button[子智能体 · 3 · 2 个运行中]");
@@ -37,6 +38,7 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   await app.waitFor("id:center-tab-bar");
   await app.waitFor("text:Inspecting authentication handlers.");
   expect(app.shows("text:只读")).toBe(true);
+  expect(app.layout("id:center-subagent-timeline")!.width).toBe(mainWidth);
   expect(app.shows("role:tab[Explore]")).toBe(true);
 
   // Strictly read-only redlines: no composer input, no stop button, no sessionCreate or send!

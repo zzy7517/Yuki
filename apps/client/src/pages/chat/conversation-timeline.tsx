@@ -32,6 +32,7 @@ import {
   Icon,
   Label,
   MessagesSkeleton,
+  Screen,
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
@@ -60,6 +61,7 @@ import { rowFocus } from "../../services/inbox-trail";
 import { useLoadState } from "../../services/load-status";
 import { chatViewScope, setChatScrollMemory } from "./chat-view-memory";
 import { taskReplyStart } from "./insert-message";
+import { chatGutters } from "../tasks/reading-column";
 import { Message, SenderIdentity } from "./message";
 import { messageTime } from "./message-time";
 import { questionRowIndex } from "./question-row";
@@ -206,6 +208,8 @@ export function ConversationTimeline(props: {
   // Single-source Stick-to-Bottom state machine: edge-triggered signals only update when
   // boolean state crosses a boundary, never on every scrolled pixel.
   const sticking = signal(!untracked(() => props.restore));
+  const layout = Screen();
+  const contentBelow = signal(false);
   const farFromEnd = signal(false);
   const unseenActivity = signal(false);
   const locatingSignal = signal<string | undefined>(undefined);
@@ -235,6 +239,21 @@ export function ConversationTimeline(props: {
       onFarFromEndChange: (far) => farFromEnd.set(far),
     },
   });
+  // Read the same measurements as follow, without moving the list. The empty footer
+  // leaves one list gap and bottom padding below the final message.
+  const listGap = space[12];
+  const bottomPadding = space[12];
+  const measureTail = () => {
+    const { distanceFromEnd, viewportHeight, contentHeight } =
+      scroller.snapshot();
+    const emptyTail =
+      bottomPadding + (props.detached || props.pendingTaskRun ? 0 : listGap);
+    const below =
+      viewportHeight > 0 &&
+      contentHeight > viewportHeight &&
+      distanceFromEnd > emptyTail + BOTTOM_SLACK_PX;
+    contentBelow.set(below);
+  };
   const runScrollAction = (action: ScrollAction) => {
     if (action.type !== "scrollToEnd") return;
     transcriptList?.scrollToEnd({ animated: action.animated });
@@ -568,6 +587,7 @@ export function ConversationTimeline(props: {
     unseenActivity.set(false);
     seenTail = untracked(tailSignature);
     scroller.reset(!untracked(() => props.restore));
+    contentBelow.set(false);
   });
   // A saved position may be outside the live window. Fetch just the page around the row.
   // An explicit inbox jump wins over the place where the conversation was left.
@@ -835,6 +855,7 @@ export function ConversationTimeline(props: {
             scrollEventThrottle={onWindows ? 16 : undefined}
             onLayout={({ bounds }) => {
               runScrollAction(scroller.onLayout(bounds.size.height));
+              measureTail();
             }}
             onScroll={(event) => {
               // The button was placed against the selection where it was.
@@ -844,6 +865,7 @@ export function ConversationTimeline(props: {
                 contentHeight: event.contentSize.height,
                 viewportHeight: event.size.height,
               });
+              measureTail();
               captureAnchor?.();
               rememberPosition(distance <= BOTTOM_SLACK_PX);
               pageNearEdge(event.offset.y, distance);
@@ -851,6 +873,7 @@ export function ConversationTimeline(props: {
             }}
             onContentSizeChange={({ size }) => {
               runScrollAction(scroller.onContentSizeChange(size.height));
+              measureTail();
             }}
             onScrollEnd={() => {
               runScrollAction(scroller.onScrollEnd());
@@ -862,13 +885,13 @@ export function ConversationTimeline(props: {
               );
             }}
             contentStyle={{
-              paddingLeft: space[16],
-              paddingRight: props.rail ? space[64] : space[16],
+              paddingLeft: chatGutters.left,
+              paddingRight: props.rail ? chatGutters.rail : chatGutters.right,
               // The header's slot stays, empty, with a gap after it: take that
               // gap back while there is nothing older to load.
               paddingTop: (phone() ? 16 : 12) - (props.hasOlder ? 0 : 12),
-              paddingBottom: space[12],
-              gap: space[12],
+              paddingBottom: bottomPadding,
+              gap: listGap,
             }}
             header={() => (
               <If when={props.hasOlder}>
@@ -1032,6 +1055,28 @@ export function ConversationTimeline(props: {
               );
             }}
           </List>
+          <If
+            when={
+              !phone() &&
+              layout() === "desktop" &&
+              !sticking() &&
+              contentBelow()
+            }
+          >
+            <View
+              testID="timeline-bottom-fade"
+              accessibilityElementsHidden
+              style={{
+                position: "absolute",
+                pointerEvents: "none",
+                bottom: 0,
+                left: 0,
+                right: props.rail ? chatGutters.rail : 0,
+                height: space[40],
+                backgroundImage: `linear-gradient(180deg, ${c().canvas}00 0%, ${c().canvas} 100%)`,
+              }}
+            />
+          </If>
           {/* Restrained Tone UI floating capsule above the composer when scrolled up past a
             screen, detached in history, or receiving unseen streaming/new output while detached. */}
           <If when={showBackToBottom()}>
