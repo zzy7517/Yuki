@@ -44,6 +44,12 @@
 
 [任务临时会话](../workspace/README.md#任务临时会话何时保存)在首条消息被接受时保存，后续由聊天引擎在任务当前工作目录中独立运行。
 
+## 下一句建议
+
+开启[自动建议下一句](client-capabilities.md#自动建议下一句)后，[主机](../../apps/host/src/conversations/reply-suggestions.ts)按需读取当前会话末条已完成的答复及其对应的用户消息，截取正文，交给原智能体单独生成一条建议。仅支持能限制工具的 Codex 和 Claude Code。沿用 [Sessions.oneshot](../../apps/host/src/sessions/index.ts) 的 `naming` 用途和计费归属，启用 `restricted`，不挂载主机工具。额外调用的用量计入聊天，建议不会进入聊天时间线或原会话上下文。
+
+模型沿用当前聊天的选择。找不到对应的用户消息时跳过生成。请求不阻塞发送。主机最多缓存 64 个聊天的结果，原会话和模型不变时，同一条回复的同一版本共用一次调用。关闭开关会取消在途请求并清空缓存。超时、失败、没有合适的建议或回复过期时返回空结果。验证见[主机测试](../../apps/host/test/reply-suggestions.test.ts)。
+
 ## 原生会话路径持久化
 
 [迁移 0050](../../apps/host/src/migrations/0050-session-native-file.sql) 在 `session` 表上记录 `native_session_file` 与 `native_file_verified_at`。[Sessions](../../apps/host/src/sessions/index.ts) 在打开、SSH 接回与单轮结束时，对支持 OAR `nativeSessionFile()` 的运行时记录经脱敏和文件校验的路径；会话更换 `native_id` 或退休替换（`#replace`）时清零。[Sessions.probeNativeFile](../../apps/host/src/sessions/index.ts) 只查询已存活进程，从不为查路径唤醒或重启已关闭的 CLI。验证见 [task-session-locate.test.ts](../../apps/host/test/task-session-locate.test.ts)。

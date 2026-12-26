@@ -6,6 +6,7 @@ import {
 import { type HostSchedules } from "./schedules";
 import { type Agents } from "./agents";
 import { chatArchiveSettings } from "./conversations/archive";
+import { replySuggestionsEnabled } from "./conversations/reply-suggestions";
 import { type Engine } from "./conversations/engine";
 import { type AgentCollaboration } from "./collab";
 import { registerCollaborationWire } from "./collab/wire";
@@ -385,6 +386,7 @@ export function registerProductTargets({
         list: () => views.summaries(),
         archiveCounts: () => engine.conversations.archiveCounts(),
         archiveSettings: () => chatArchiveSettings(settings),
+        replySuggestions: () => replySuggestionsEnabled(settings),
         // How chats are named after what is said in them: the settings are the host's own, and
         // every client reads the same ones whatever machine it is on.
         settings: () => namingSettings(settings),

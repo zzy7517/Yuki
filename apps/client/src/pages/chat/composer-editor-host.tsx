@@ -1,3 +1,4 @@
+import type { MessageView } from "@yuki/client-contracts";
 import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import type {
   MenuArtifact,
@@ -11,6 +12,7 @@ import {
   type JSX,
   keyboardFrame,
   platform,
+  signal,
   untracked,
   View,
   windowSize,
@@ -42,6 +44,7 @@ import type { useHost } from "../../services/host";
 import { overlayShowing } from "../../ui/behaviors/dismissable";
 import type { openComposerDraft } from "./composer-draft";
 import { useComposerTypingGuard } from "./composer-typing-guard";
+import { replySuggestion, ReplySuggestion } from "./composer-suggestion";
 
 type Host = ReturnType<typeof useHost>;
 type DraftStore = ReturnType<typeof openComposerDraft>;
@@ -188,6 +191,7 @@ export interface ComposerEditorHostOptions {
   deferFocus: () => boolean;
   autoFocus: () => boolean;
   blocked: () => boolean;
+  suggestionSource: () => MessageView | undefined;
   group: () => boolean;
   tablet: () => boolean;
   hasTaskTabs?: (() => boolean) | undefined;
@@ -226,6 +230,11 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   const limits = limit();
   const out = serialize(uploads);
   const quotes = quote();
+  const canFocus = () =>
+    options.active() && !options.deferFocus() && !options.blocked();
+  const suggestion = replySuggestion(host, () =>
+    canFocus() ? options.suggestionSource() : undefined,
+  );
   const draftPlugin = draft({
     save: (doc) => store.edit({ doc }),
     flush: () => void store.flush(),
@@ -248,6 +257,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     doc: untracked(() => store.doc()),
     plugins: [
       ...(options.slashKeys ? [slashKeyPlugin(options.slashKeys)] : []),
+      suggestion,
       submitKeys({
         onSubmit: options.onSubmit,
         escape: () => options.escape({ isBlank }),
@@ -351,8 +361,6 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
   });
 
   // Central tabs keep their editors mounted. Only the visible one owns the composer stop.
-  const canFocus = () =>
-    options.active() && !options.deferFocus() && !options.blocked();
   effect(() => {
     if (!options.active()) return;
     untracked(() => {
@@ -399,6 +407,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
 
   return {
     editor,
+    suggestion,
     files$,
     limits,
     out,
@@ -415,6 +424,7 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
 /** Floating Tone UI composer box containing the rich editor and its single-row action bar. */
 export function ComposerEditorCard(props: {
   editor: EditorHandle;
+  suggestion?: string | undefined;
   name: string;
   editable: boolean;
   offline: boolean;
@@ -423,6 +433,7 @@ export function ComposerEditorCard(props: {
   actions: JSX.Element;
 }) {
   const c = colors();
+  const hintHeight = signal<number>();
   return (
     <View
       accessibilityState={{ disabled: props.offline }}
@@ -447,7 +458,12 @@ export function ComposerEditorCard(props: {
         <chatText.Editor
           editor={props.editor}
           label={uiText("message")}
-          placeholder={uiText("messageWithCount", { name: props.name })}
+          placeholder={
+            props.suggestion
+              ? ""
+              : uiText("messageWithCount", { name: props.name })
+          }
+          minHeight={props.suggestion ? hintHeight() : undefined}
           editable={props.editable}
           autoFocus={props.initialFocus}
           maxHeight={
@@ -459,6 +475,11 @@ export function ComposerEditorCard(props: {
             right: space[12],
           }}
         />
+        <If when={props.suggestion}>
+          {(text) => (
+            <ReplySuggestion text={text()} onHeight={hintHeight.set} />
+          )}
+        </If>
         {props.actions}
       </View>
     </View>

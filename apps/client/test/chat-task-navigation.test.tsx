@@ -467,3 +467,113 @@ test("history editing waits for the queue lock and queued edit to release the un
   await app.waitFor("text:Unsent draft");
   expect(app.storage().rewind).toBe(undefined);
 });
+
+const suggestion = "#400 请给登录流程补一条回归测试，再检查手机上的表现。";
+const exchange: Partial<MessageView>[] = [
+  { author: "user", text: "排查登录失败" },
+  { text: "已找到复现步骤。", replyToId: "m1" },
+];
+
+test("Tab accepts a suggested follow-up as an editable draft without sending", async () => {
+  const app = await chat(exchange, 1440, "default", false, true, {
+    suggestion,
+  });
+  await app.waitFor("id:editor");
+  await app.type("id:editor", "");
+  await app.waitFor("id:reply-suggestion");
+  expect(app.shows("id:reply-suggestion >> text:⇥")).toBe(true);
+  expect(app.shows("text:" + suggestion)).toBe(true);
+  expect(JSON.parse(app.storage().suggestedFor!)).toEqual({
+    conversationId: "group",
+    messageId: "m2",
+    revision: 1,
+  });
+  expect(app.value("id:editor") ?? "").toBe("");
+  expect(app.storage()[draftKey] ?? "").not.toContain(suggestion);
+  await app.keyboard.press("tab");
+  expect(app.value("id:editor")).toBe(suggestion);
+  expect(app.shows("id:reply-suggestion")).toBe(false);
+  expect(app.storage().sent).toBe(undefined);
+  await app.type("id:editor", "谢谢");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => !!app.storage().sent);
+  expect(JSON.parse(app.storage().sent!)).toMatchObject({
+    text: suggestion + "谢谢",
+  });
+});
+
+test("Escape dismisses the hint, and IME composition owns Tab", async () => {
+  const app = await chat(exchange, 1440, "default", false, true, {
+    suggestion,
+  });
+  await app.waitFor("id:editor");
+  await app.type("id:editor", "");
+  await app.waitFor("id:reply-suggestion");
+  await app.compose("id:editor", "ni");
+  expect(app.shows("id:reply-suggestion")).toBe(false);
+  await app.keyboard.press("tab");
+  expect(app.value("id:editor") ?? "").not.toContain(suggestion);
+  await app.compose("id:editor", "");
+  await app.type("id:editor", "");
+  await app.waitFor("id:reply-suggestion");
+  await app.keyboard.press("escape");
+  expect(app.shows("id:reply-suggestion")).toBe(false);
+  expect(app.storage().sent).toBe(undefined);
+  expect(app.value("id:editor") ?? "").toBe("");
+});
+
+test("typing while a suggestion is in flight leaves only the user's words", async () => {
+  const app = await chat(exchange, 1440, "default", false, true, {
+    suggestion,
+    delaySuggestion: "true",
+  });
+  await app.waitFor("id:editor");
+  await app.type("id:editor", "");
+  await app.waitFor("label:Return suggestion");
+  await app.type("id:editor", "先等一下");
+  await app.press("label:Return suggestion");
+  await app.waitUntil(() => !app.shows("label:Return suggestion"));
+  expect(app.shows("id:reply-suggestion")).toBe(false);
+  expect(app.value("id:editor")).toBe("先等一下");
+  await app.press("label:Send");
+  await app.waitUntil(() => !!app.storage().sent);
+  expect(JSON.parse(app.storage().sent!)).toMatchObject({ text: "先等一下" });
+});
+
+test("starting a draft immediately skips the suggestion request", async () => {
+  const app = await chat(exchange, 1440, "default", false, true, {
+    suggestion,
+  });
+  await app.waitFor("id:editor");
+  await app.type("id:editor", " ");
+  await app.wait(400);
+  expect(app.storage().suggestedFor).toBe(undefined);
+  expect(app.value("id:editor")).toBe(" ");
+});
+
+test("a restored draft and a phone skip suggestion requests", async () => {
+  const app = await chat(exchange, 1440, "default", false, true, {
+    suggestion,
+    [draftKey]: JSON.stringify({
+      doc: {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: "Another question" }],
+          },
+        ],
+      },
+      outgoing: [],
+    }),
+  });
+  await app.waitFor("text:Another question");
+  expect(app.storage().suggestedFor).toBe(undefined);
+  const phone = await chat(exchange, 390, "default", false, true, {
+    suggestion,
+  });
+  await phone.waitFor("id:editor");
+  await phone.type("id:editor", "");
+  await phone.wait(400);
+  expect(phone.storage().suggestedFor).toBe(undefined);
+});

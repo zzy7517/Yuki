@@ -105,6 +105,7 @@ void Promise.all([
   Storage.getItem("direct"),
   Storage.getItem("legacyPRs"),
   Storage.getItem("draftCases"),
+  Storage.getItem("suggestion"),
   Storage.getItem("failReadOnce").then((target) => {
     if (!target) return;
     const read = Storage.getItem.bind(Storage);
@@ -133,6 +134,7 @@ void Promise.all([
     direct,
     legacyPRs,
     draftCasesFlag,
+    suggestion,
   ]) => {
     const draftCases = draftCasesFlag === "true";
     const layer = transcript === "layer";
@@ -166,6 +168,7 @@ void Promise.all([
     function Fixture() {
       const host = createHost();
       const grantLock = signal<(() => void) | undefined>(undefined);
+      const showSuggestion = signal<(() => void) | undefined>(undefined);
       const target = <T,>(sections: T) => ({
         sections,
         revisions: {},
@@ -326,7 +329,9 @@ void Promise.all([
                     "tasks.confirmDraft",
                     "tasks.discardDraft",
                   ]
-                : state.ops,
+                : suggestion
+                  ? ["conversations.send", "conversations.suggestReply"]
+                  : state.ops,
         missing: {
           ...state.missing,
           ...(transcript ? { "tasks.other": true } : {}),
@@ -374,6 +379,7 @@ void Promise.all([
             : {}),
           conversations: target({
             list: draftCases ? [tempChat, group, wsFreeChat] : [group],
+            replySuggestions: !!suggestion,
           }),
           ...(draftCases
             ? {
@@ -605,6 +611,14 @@ void Promise.all([
               },
             } as T;
           }
+          if (_target === "conversations" && action === "suggestReply") {
+            await Storage.setItem("suggestedFor", JSON.stringify(args));
+            if (await Storage.getItem("delaySuggestion")) {
+              await new Promise<void>((done) => showSuggestion.set(done));
+              showSuggestion.set(undefined);
+            }
+            return { text: suggestion } as T;
+          }
           if (_target === "conversations" && action === "send") {
             await Storage.setItem("sent", JSON.stringify(args));
             const { clientId, text } = args as {
@@ -666,6 +680,12 @@ void Promise.all([
                   <Button
                     label="Grant queue lock"
                     onPress={() => grantLock()?.()}
+                  />
+                </If>
+                <If when={showSuggestion()}>
+                  <Button
+                    label="Return suggestion"
+                    onPress={() => showSuggestion()?.()}
                   />
                 </If>
                 <NotificationHost />

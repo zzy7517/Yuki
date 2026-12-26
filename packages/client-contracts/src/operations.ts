@@ -154,6 +154,8 @@ export const OPERATION_ACTIONS = {
     "discardDraft",
     "setSettings",
     "setArchiveSettings",
+    "setReplySuggestions",
+    "suggestReply",
     "deleteArchived",
     "regenerateName",
     "tryTitle",

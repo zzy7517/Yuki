@@ -104,6 +104,7 @@ interface ComposerProps {
   busy?: BusyView | null;
   tablet: boolean;
   writing: boolean;
+  latest?: MessageView | undefined;
   blocked?: "archived" | "empty";
   missingDirectory?: boolean;
   onResolveBlock?: () => void;
@@ -397,6 +398,29 @@ function ComposerBody(
     deferFocus: () => Boolean(props.focus?.deferFocus),
     autoFocus: () => Boolean(props.focus?.autoFocus),
     blocked,
+    suggestionSource: () => {
+      const current = outboxSignal();
+      if (
+        !current ||
+        props.phone ||
+        props.writing ||
+        props.held.length ||
+        dictationOpen() ||
+        expandedDetail() ||
+        store.outgoing().length ||
+        current.editingQueued() ||
+        current.heldQueue.isBusy() ||
+        routingBlocked()
+      )
+        return;
+      const reply = props.latest;
+      if (
+        reply?.conversationId !== conversationId ||
+        reply.agentId !== activeAgentId()
+      )
+        return;
+      return reply;
+    },
     group: () => props.group,
     tablet: () => props.tablet,
     hasTaskTabs: () => Boolean(props.focus?.hasTaskTabs?.()),
@@ -1017,6 +1041,7 @@ function ComposerBody(
       />
       <ComposerEditorCard
         editor={editor}
+        suggestion={editorHost.suggestion.text()}
         name={props.name}
         editable={!props.blocked && !offline()}
         offline={offline()}

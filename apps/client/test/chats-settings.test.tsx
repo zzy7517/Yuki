@@ -20,6 +20,7 @@ const callsOf = (app: Awaited<ReturnType<typeof open>>) =>
 test("a host that keeps nothing follows the session title", async () => {
   const app = await page("empty");
   await app.waitFor("label:Name chats automatically");
+  expect(app.shows("label:Suggest follow-ups")).toBe(false);
   // The default, without anything stored: no error, and no agent chosen.
   await app.waitFor("text:Follow the session title");
   expect(app.shows("text:No agent")).toBe(true);
@@ -28,6 +29,20 @@ test("a host that keeps nothing follows the session title", async () => {
   ).toBe(true);
   // Nothing to try yet.
   expect(app.enabled("label:Try it once")).toBe(false);
+});
+
+test("follow-up suggestions can be enabled and disabled independently of naming", async () => {
+  const app = await page("suggestions", "zh-CN");
+  await app.waitFor("label:自动建议下一句");
+  await app.press("label:自动建议下一句");
+  await app.waitUntil(() =>
+    callsOf(app).includes('setReplySuggestions {"enabled":true}'),
+  );
+  await app.press("label:自动建议下一句");
+  await app.waitUntil(() =>
+    callsOf(app).includes('setReplySuggestions {"enabled":false}'),
+  );
+  expect(callsOf(app)).not.toContain("conversations.setSettings");
 });
 
 test("the four ways are offered, and one is kept", async () => {
