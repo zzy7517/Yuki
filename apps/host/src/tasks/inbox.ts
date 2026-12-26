@@ -505,12 +505,16 @@ export class TaskInbox {
       text: string;
       data: string;
       created_at: number;
+      deleted_at: number | null;
     }>(
-      "SELECT id, conversation_id, text, data, created_at FROM message WHERE kind = 'task_draft'",
+      `SELECT m.id, m.conversation_id, m.text, m.data, m.created_at, c.deleted_at
+         FROM message m
+         LEFT JOIN conversation c ON c.id = m.conversation_id
+        WHERE m.kind = 'task_draft'`,
     );
     for (const row of rows) {
       let title = row.text;
-      let discarded = false;
+      let discarded = row.deleted_at !== null;
       try {
         const data = JSON.parse(row.data) as {
           title?: string;
@@ -518,7 +522,7 @@ export class TaskInbox {
         };
         if (typeof data.title === "string" && data.title !== "")
           title = data.title;
-        discarded = data.discarded === true;
+        discarded = discarded || data.discarded === true;
       } catch {
         // A draft whose data is not JSON still takes a row, under its text.
       }
@@ -530,6 +534,42 @@ export class TaskInbox {
         discarded,
       });
     }
+    // Reconcile open non-task / report rows whose source draft or conversation is no longer live.
+    const stale = this.#store.all<{ id: string }>(
+      `SELECT i.id
+         FROM inbox_item i
+         LEFT JOIN message m ON m.id = i.message_id
+         LEFT JOIN conversation c ON c.id = i.conversation_id
+        WHERE i.archived = 0
+          AND (
+            (i.kind = 'draft' AND (m.id IS NULL OR m.kind != 'task_draft' OR c.id IS NULL OR c.deleted_at IS NOT NULL))
+            OR (i.conversation_id IS NOT NULL AND (i.task_id IS NULL OR i.id GLOB 'report:*') AND (c.id IS NULL OR c.deleted_at IS NOT NULL))
+          )`,
+    );
+    if (stale.length > 0) this.archive(stale.map((row) => row.id));
+  }
+
+  /** Archive open conversation-scoped rows (drafts, schedules, reports) when their chats are hidden. */
+  archiveForConversations(
+    conversationIds: readonly string[],
+    now = this.#now(),
+  ): string[] {
+    const ids = [...new Set(conversationIds)];
+    if (ids.length === 0) return [];
+    const matched: string[] = [];
+    for (let at = 0; at < ids.length; at += 400) {
+      const page = ids.slice(at, at + 400);
+      const rows = this.#store.all<{ id: string }>(
+        `SELECT id
+           FROM inbox_item
+          WHERE archived = 0
+            AND (task_id IS NULL OR id GLOB 'report:*')
+            AND conversation_id IN (${page.map(() => "?").join(", ")})`,
+        ...page,
+      );
+      for (const row of rows) matched.push(row.id);
+    }
+    return matched.length > 0 ? this.archive(matched, now) : [];
   }
 
   /**

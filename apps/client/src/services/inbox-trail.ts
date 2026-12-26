@@ -27,12 +27,25 @@ export function openInboxRow(
   onConversation?: (id: string) => void,
 ): boolean {
   const { kind, conversationId, messageId } = item;
+  if (kind === "draft" && item.draftTaskId) {
+    if (!onTask) return false;
+    if (conversationId && messageId)
+      rowFocus.set({ conversationId, messageId });
+    const ids = rows.map(inboxTaskId).filter((id): id is string => id !== null);
+    openFromInbox(
+      ids.includes(item.draftTaskId) ? ids : [item.draftTaskId, ...ids],
+      item.draftTaskId,
+      onTask,
+    );
+    return true;
+  }
   if (
     conversationId &&
     (kind === "draft" || kind === "schedule" || item.report)
   ) {
+    if (!onConversation) return false;
     if (messageId) rowFocus.set({ conversationId, messageId });
-    onConversation?.(conversationId);
+    onConversation(conversationId);
     return true;
   }
   const taskId = inboxTaskId(item);

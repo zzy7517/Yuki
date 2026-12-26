@@ -94,15 +94,13 @@ export function registerInboxOps(
                 item.messageId,
               );
               const chat = deps.conversations.get(item.conversationId);
-              if (
-                proposal &&
-                chat &&
-                !chat.archived &&
-                typeof proposal.data.description === "string"
-              )
+              if (proposal && chat)
                 return {
                   ...item,
-                  draft: proposal.data,
+                  ...(chat.archived ||
+                  typeof proposal.data.description !== "string"
+                    ? {}
+                    : { draft: proposal.data }),
                   actorAgentId: proposal.row.agentId,
                   ...(chat.taskId ? { draftTaskId: chat.taskId } : {}),
                 };

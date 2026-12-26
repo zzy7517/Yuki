@@ -1,6 +1,7 @@
 import type {
   AgentView,
   ConversationResults,
+  ConversationSummary,
   GlobalLeaderView,
   InboxItemView,
   MachineView,
@@ -329,7 +330,9 @@ export function Workspace(props: {
       areas.focusComposer();
   }
   function openOnTaskPage(id: string) {
-    if (id) changeTask({ type: "inbox", id });
+    if (!id) return;
+    taskTabs(host, id).select(MAIN_TAB_ID);
+    changeTask({ type: "inbox", id });
   }
   function openChatTask(id: string, focusMain = false) {
     if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
@@ -348,7 +351,7 @@ export function Workspace(props: {
     openChatTask(id, true);
   }
   /** Opens a conversation by id, routing task-workspace temp sessions into their task's center tabs. */
-  function openConversationTarget(id: string) {
+  function openConversationTarget(id: string, write = false) {
     const target = host.conversation(id);
     if (target?.workspaceTask) {
       const wt = target.workspaceTask;
@@ -367,7 +370,7 @@ export function Workspace(props: {
       return;
     }
     chatTabs(host, id).select(MAIN_TAB_ID);
-    open(id);
+    open(id, write);
   }
   function openTask(id: string) {
     if (id) changeTask({ type: "current", id });
@@ -965,16 +968,31 @@ export function Workspace(props: {
     onCreated: (agent: AgentView) => void,
   ) => createAgent(machineId, onCreated, true);
   const toProjectSettings = (id: string) => manage({ id, n: Date.now() });
+  function defaultChat(
+    all: readonly ConversationSummary[],
+    exclude = "",
+  ): ConversationSummary | undefined {
+    const leaderId = hasGlobalHome()
+      ? globalLeader()?.conversationId
+      : undefined;
+    if (
+      leaderId &&
+      leaderId !== exclude &&
+      !host.missing(`conversations.${leaderId}`)
+    ) {
+      const home = all.find((item) => item.id === leaderId && !item.archived);
+      if (home) return home;
+    }
+    return all.find(
+      (item) =>
+        item.kind === "group" &&
+        !item.archived &&
+        item.id !== exclude &&
+        !host.missing(`conversations.${item.id}`),
+    );
+  }
   function leaveUnavailableChat() {
-    const next = host
-      .conversations()
-      .find(
-        (item) =>
-          item.kind === "group" &&
-          !item.archived &&
-          item.id !== activeId() &&
-          !host.state().missing[`conversations.${item.id}`],
-      );
+    const next = defaultChat(host.conversations(), activeId());
     if (!phone() && next) {
       open(next.id);
       return;
@@ -1076,27 +1094,22 @@ export function Workspace(props: {
         else if (!conversation()) link("chat");
       }
     }
+    const active = conversation();
+    // Archived chats are not in `conversations.list` until `archivedConversations` is subscribed,
+    // yet their individual `conversations.<id>` target still loads on the host. Only clear a
+    // conversation once the host actually reports its target missing, and never hijack an active
+    // chat view to an unrelated chat (`ConversationTimeline` renders the missing-chat notice).
     if (
-      conversation() &&
+      active &&
       host.hasTarget("conversations") &&
-      !all.some((item) => item.id === conversation()) &&
-      !isKnownConversationDraft(from, conversation()) &&
-      // Archived summaries are only subscribed while the archive is expanded.
-      !host
-        .projects()
-        .some((item) => item.mainConversationId === conversation())
+      !all.some((item) => item.id === active) &&
+      !isKnownConversationDraft(from, active) &&
+      host.missing(`conversations.${active}`) &&
+      (Boolean(settings()) || page() !== "chat")
     ) {
-      const next = phone()
-        ? undefined
-        : all.find(
-            (item) =>
-              item.kind === "group" &&
-              !item.archived &&
-              !host.missing(`conversations.${item.id}`),
-          );
+      const next = phone() ? undefined : defaultChat(all, active);
       conversation.set(next?.id ?? "");
       if (phone()) showConversation(false);
-      if (!settings() && page() === "chat") link("chat", next?.id || undefined);
     }
     if (conversation() || projectChat()) return;
     if (hasGlobalHome()) {
@@ -1303,6 +1316,7 @@ export function Workspace(props: {
                       onToggle={toggleSidebar}
                       taskId={task()}
                       onOpenInboxTask={openOnTaskPage}
+                      onOpenInboxConversation={openConversationTarget}
                     />
                   </If>
                   <If when={props.layout === "tablet" && !sidebar()}>
@@ -1445,7 +1459,7 @@ export function Workspace(props: {
                     <If when={page() === "schedules" && features.schedules()}>
                       <Schedules
                         layout={props.layout}
-                        onOpenConversation={open}
+                        onOpenConversation={openConversationTarget}
                       />
                     </If>
                     <If when={page() === "pending"}>
@@ -1478,7 +1492,7 @@ export function Workspace(props: {
                               desktopSidebarShown() && !collapsed()
                             }
                             onTask={openOnTaskPage}
-                            onConversation={open}
+                            onConversation={openConversationTarget}
                           />
                         </View>
                         <If

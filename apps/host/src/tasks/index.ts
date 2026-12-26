@@ -1107,7 +1107,7 @@ export class Tasks {
     }>(
       `SELECT c.project_id, i.kind, COUNT(*) AS n
          FROM inbox_item i JOIN conversation c ON c.id = i.conversation_id
-        WHERE ${live} AND i.kind IN ('draft', 'schedule') AND i.task_id IS NULL
+        WHERE ${live} AND i.kind IN ('draft', 'schedule') AND i.task_id IS NULL AND c.deleted_at IS NULL
         GROUP BY c.project_id, i.kind`,
       now,
     ))

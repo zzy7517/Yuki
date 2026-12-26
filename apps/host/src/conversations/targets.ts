@@ -25,6 +25,7 @@ interface ConversationTargetsDeps {
   };
   pushChats: () => void;
   sessions: Sessions;
+  onRemovedConversations?: (ids: readonly string[]) => void;
 }
 
 export function registerConversationTargets({
@@ -38,6 +39,7 @@ export function registerConversationTargets({
   deps,
   pushChats,
   sessions,
+  onRemovedConversations,
 }: ConversationTargetsDeps) {
   /** A conversation is a target of its own, from startup or from its creation. */
   const shown = new Map<string, () => void>();
@@ -98,6 +100,7 @@ export function registerConversationTargets({
       warn: deps.warn,
       removed: (ids) => {
         for (const id of ids) hideConversation(id);
+        onRemovedConversations?.(ids);
         pushChats();
         wire.pushNow("projects");
         wire.pushNow("channels");

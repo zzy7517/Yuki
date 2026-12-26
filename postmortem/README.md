@@ -84,3 +84,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                        | `8e7a8b0e`    |
 | 031  | 2026-12-26 | [手动模拟的 MCP 连接被测试进程抢占](031-duplicate-test-mcp-shim.md)                                           | #393          |
 | 032  | 2026-12-26 | [MCP 桥接测试清理目录时模拟 CLI 仍在退出](032-mcp-fixture-teardown.md)                                        | #393          |
+| 033  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](033-inbox-archived-chat-redirect.md)                   | #457          |

@@ -1024,6 +1024,9 @@ function assembleProduct(
       deps,
       pushChats,
       sessions,
+      onRemovedConversations: (ids) => {
+        tasks.inbox.archiveForConversations(ids);
+      },
     });
   const { membersOn } = registerAgentOps({
     agents,
