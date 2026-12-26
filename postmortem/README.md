@@ -73,11 +73,11 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                    | #384          |
 | 020  | 2026-12-26 | [在查询 PR 期间切换分支会留下旧分支的检查结果](020-stale-review-after-branch-switch.md)                       | #386          |
 | 021  | 2026-12-26 | [主线前进后，检查面板漏报冲突文件](021-stale-pr-base-hid-conflicts.md)                                        | #386          |
-| 023  | 2026-12-26 | [Worker 收到成功回执，重启后 Leader 没收到请示和汇报](023-leader-outbox-restart.md)                           | A03           |
-| 024  | 2026-12-26 | [同一 SSH 账号下空库主机清空另一台主机的定时计划](024-ssh-schedule-ownership.md)                              | A02           |
-| 025  | 2026-12-26 | [删除任务后，历史索引漏掉其他任务的工具输出和失败记录](025-reused-log-tail.md)                                | A04、A05      |
-| 026  | 2026-12-26 | [主机重启后，尚未发出的插话显示已加入](026-steer-delivery-restart.md)                                         | A01           |
-| 027  | 2026-12-26 | [切换插件后，当前连接的差异卡片仍沿用旧能力](027-plugin-capabilities-stale.md)                                | A06           |
-| 028  | 2026-12-26 | [主机启动中断后，已启动的服务没有全部退出](028-partial-host-startup.md)                                       | A21           |
-| 029  | 2026-12-26 | [关闭会话后，尚在启动的进程仍能回到会话列表](029-session-open-outlived-close.md)                              | A17           |
-| 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                        | A08、A09      |
+| 023  | 2026-12-26 | [Worker 收到成功回执，重启后 Leader 没收到请示和汇报](023-leader-outbox-restart.md)                           | `8e7a8b0e`    |
+| 024  | 2026-12-26 | [同一 SSH 账号下空库主机清空另一台主机的定时计划](024-ssh-schedule-ownership.md)                              | `8e7a8b0e`    |
+| 025  | 2026-12-26 | [删除任务后，历史索引漏掉其他任务的工具输出和失败记录](025-reused-log-tail.md)                                | `8e7a8b0e`    |
+| 026  | 2026-12-26 | [主机重启后，尚未发出的插话显示已加入](026-steer-delivery-restart.md)                                         | `8e7a8b0e`    |
+| 027  | 2026-12-26 | [切换插件后，当前连接的差异卡片仍沿用旧能力](027-plugin-capabilities-stale.md)                                | `8e7a8b0e`    |
+| 028  | 2026-12-26 | [主机启动中断后，已启动的服务没有全部退出](028-partial-host-startup.md)                                       | `8e7a8b0e`    |
+| 029  | 2026-12-26 | [关闭会话后，尚在启动的进程仍能回到会话列表](029-session-open-outlived-close.md)                              | `8e7a8b0e`    |
+| 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                        | `8e7a8b0e`    |

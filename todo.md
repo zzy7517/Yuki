@@ -1,5 +1,7 @@
 # 待办
 
+[第八节架构治理](#八架构治理)的 22 项已完成本机验收，验证范围见[验收记录](#架构治理验收记录)。
+
 任务聊天接下来从[第四十二步](#七任务聊天后续工作)开始。
 
 第三期（远端机器上跑智能体、群组绑定项目、照 orca 添加项目和 SSH 主机）收尾时剩下的，按优先级排。每条写问题、位置、改法、怎么验。
@@ -194,3 +196,85 @@ PR #48 把客户端升到 nsh 0.9；0.8.0 的发布说明里有这一条（#3719
 
 - [ ] 第四十九步，测量长任务实际传输了什么。用含多轮运行、工具输出和附件的测试库，分别从看板、来源聊天和收件箱打开任务。记录首屏订阅、各段字节数和加载更早消息时的请求，查清 `activity`、`runs` 和 `transcript` 的使用方，作为第 8 条的优化依据。
 - [ ] 第五十步，按第四十九步的结果缩小快照。对没有使用方的数据避免默认订阅，对仍需完整历史的内容先提供分页再限制首屏大小。对照优化前后的同一测试库，验证首屏数据量下降，翻到最早一条无重复或缺失，旧任务快照、附件和汇报仍可读。
+
+## 八、架构治理
+
+依据 2026-12-26 对 `218ce6fa` 的审查。A01–A09 处理已复现的问题，A10–A22 是建议的结构调整和验证。各项保留原始需求、前置关系和验收结果。保留原有任务聊天计划和 [ADR](docs/adr/README.md) 已确认的产品行为。
+
+下列勾选表示已在本地提交并完成定向验证。修复先补能在旧实现上失败的回归测试，使用临时数据目录、无头、离线验证。按[代码规范](docs/code-standards.md)同步更新相关[子系统说明](docs/subsystems/README.md)，P0/P1、跨模块竞态和复发问题在修复提交内补[复盘及索引](postmortem/README.md)。涉及客户端设计值或文案时运行 `pnpm lint:client`。
+
+### 第一批 · P1 消息与远端执行可靠性
+
+- [x] **A01 修复重启后插话被误判为已送达。** 在 [Engine.send](apps/host/src/conversations/engine.ts) 写入消息时，按接收者记录待投递状态，运行时确认后才写 `joined`。验证普通聊天和任务聊天在准备附件期间重启，同一 `clientId` 重试能恢复未发输入。已发送但回执未知时先核对，不能确认时明确显示未知，避免盲目重发。保留[主动停止后不再唤醒](postmortem/011-late-task-callbacks.md)的行为。
+  - `8e7a8b0e` 普通和任务聊天在读取真实附件期间重启均只投递一次，已接受、拒绝、未知和主动停止分别验证。[复盘 026](postmortem/026-steer-delivery-restart.md)
+- [x] **A02 隔离同一 SSH 账号下不同 Host 的定时计划。** 在[主机同步](apps/host/src/schedules/index.ts)和[远端调度](apps/remote/src/daemon/schedules.ts)中按持久的主机标识限定增删、全量同步、运行推送和回执确认。覆盖旧协议和无归属存量计划，归属不明时禁止破坏性覆盖。验证 A 离线执行后空库 B 连接，A 的计划和结果仍在，A 重连只收到一次结果。同一主机主动删除计划后仍可清理迟到回执。
+  - `8e7a8b0e` 两台主机共享账号的离线执行、重连、删除与 ACK 已验证。旧守护进程只能在写入前核对归属，冲突时保留原记录。[复盘 024](postmortem/024-ssh-schedule-ownership.md)
+- [x] **A03 让 Worker 的请示和汇报跨重启可靠投递。** [工具](apps/host/src/tasks/tools.ts)把发往全局 Leader 的 `ask_leader` 和 `report_to_leader` 先落库，再返回排队回执。[合批器](apps/host/src/tasks/leader-report-batcher.ts)按事件 ID 幂等消费。验证合批、Leader 忙碌、限流期间重启和投递抛错后可补投且不重复。保留已读去重、过期过滤、父 Worker 路由及关机时不唤醒的行为。
+  - `8e7a8b0e` 请示和汇报持久排队，事件认领、消息与收件箱在同一事务提交，忙碌、限流和写入失败后可恢复。[复盘 023](postmortem/023-leader-outbox-restart.md)
+
+第一批优先扩展 [聊天并发](apps/host/test/conversation-concurrency.test.ts)、[任务运行](apps/host/test/task-runs.test.ts)、[主机调度](apps/host/test/schedules.test.ts)、[远端调度](apps/remote/test/schedules.test.ts)和 [Worker 通信](apps/host/test/worker-leader-comms.test.ts)用例。验收要检查接收方实际收到的内容和次数。
+
+### 第二批 · P2 索引、客户端和构建正确性
+
+- [x] **A04 修复历史索引漏收工具输出。** 对照[复盘 015](postmortem/015-memory-rewind-missed-revisions.md)，让[日志同步](apps/host/src/plugins/memory-log/store.ts)能识别 `session_entry` 尾部删除和行号复用。先同步 A1、B1，删除任务 B，再写 A2 后同步并追加 A3。确认 A1、A2、A3 均可检索且各出现一次。
+  - `8e7a8b0e` 会话尾行删除、复用及继续追加的工具输出可检索，无重复。[补扫测试](apps/host/test/memory-log-cursors.test.ts)
+- [x] **A05 修复任务活动漏记并补齐旧索引。** 接 A04，对 `task_activity` 验证相同的行号复用，覆盖含正文的失败活动。对两类数据按当前可见范围分批补扫，保留已有证据 ID。验证暂停再开、升级途中重启和重复同步均不漏记、不重复、不恢复已撤销的可见范围。
+  - `8e7a8b0e` 失败正文、暂停、重启、后台重试及可见范围均有回归。10 万行连续替换尾行的实验第 393 批触达最早记录。[复盘 025](postmortem/025-reused-log-tail.md)
+- [x] **A06 让插件开关在当前连接内生效。** 对齐[主机插件注册](apps/host/src/plugins/manager.ts)与[客户端能力](docs/subsystems/client-capabilities.md)，优先使用稳定的调用入口和实时动作声明。验证同一连接内启用、停用、再启用 Generative UI，新的差异卡片只在可用时调用，旧主机正常降级，客户端不自行添加 `ops`。
+  - `8e7a8b0e` 客户端仅接受握手后的主机操作表更新。同一连接连续切换两轮，旧主机握手和差异卡片无头测试通过。[复盘 027](postmortem/027-plugin-capabilities-stale.md)
+- [x] **A07 消除聊天更新触发的任务全表比较。** [客户端 noteDone](apps/client/src/services/rows-moved.ts)在任务列表引用不变时跳过，列表变化时按 ID 建索引。用 1,000 条已完成未归档任务验证无关聊天帧的任务 ID 比较从 500,500 次降至 0，真实完成只提示一次。
+  - `8e7a8b0e` 1,000 条任务收到聊天帧时无 ID 读取，真实变动线性比对，完成只提醒一次。[客户端测试](apps/client/test/rows-moved.test.ts)
+- [x] **A08 让远端产物跟随实际构建输入失效。** 从[构建脚本](scripts/remote.mjs)的 esbuild 输入信息和注入的 SQL、配置生成清单，替换[部署判断](apps/host/src/ssh/deploy.ts)中的手工枚举。验证仅改 `json-columns.ts` 或注入的迁移也会触发重建，未改动时复用产物，[只读安装包](apps/host/test/ssh-remote-bundle.test.ts)仍可启动。
+  - `8e7a8b0e` 构建清单覆盖两个入口与注入的 SQL、配置。单文件改动触发重建，构建中途保存文件会保留上一份产物。[构建测试](scripts/mac-desktop-host.test.mjs)
+- [x] **A09 补全本机 SessionBroker 指纹。** 接 A08，按 Broker 自己的入口追踪传递依赖。单改 `packages/mcp-bridge/src/local-bridge.ts` 或远端记录模块时，[指纹](apps/host/src/local-daemon/broker-main.ts)应变化。同版本搬迁目录不变，切换新版本时保留旧进程正在执行的会话。
+  - `8e7a8b0e` 桥、记录模块和同版本 OAR 代码变化都切换代次，目录搬迁保留原指纹，旧进程可重接。[复盘 030](postmortem/030-remote-build-inputs.md)
+
+### 第三批 · 消除 Host 和 Remote 的双向依赖
+
+- [x] **A10 建立跨应用导入检查。** 在[架构测试](apps/host/test/architecture-boundaries.test.ts)中区分包公开出口、内部源码和纯类型引用。先登记现有例外并阻止新增，验证相对路径、再导出和动态导入都受检查。
+  - `8e7a8b0e` 检查最初报告 8 处跨应用私有引用，迁移后为 0。类型、值、再导出和动态加载均有夹具。
+- [x] **A11 提取共享远端协议。** 接 A10，将 [RPC 契约](packages/remote-protocol/src/index.ts)、协议版本和能力标识放入共享包。验证双方只需依赖契约即可编译协议调用，旧版帧和能力协商保持兼容。
+  - `8e7a8b0e` 共享包已通过类型检查，旧协议帧、能力与未知请求的回归通过。[协议测试](apps/remote/test/protocol.test.ts)
+- [x] **A12 提取共享 MCP 桥。** 接 A10，将 JSON-RPC 转发与本地桥接移出 Host 私有目录，供本机 Broker、远端进程和 MCP shim 复用。验证断线重接、请求关联及关闭清理，更新构建输入测试。
+  - `8e7a8b0e` 本机桥、远端桥、请求 ID、断线重接和清理用例通过。[桥接测试](apps/host/test/local-mcp-bridge.test.ts)
+- [x] **A13 提取机器资源库。** 接 A10、A12，将 [machineLibrary](packages/machine-library/src/index.ts)实际需要的 MCP、技能、存储和迁移能力放进共享模块。验证本机和远端的旧库升级、资源读写、失败回滚和关闭，远端无需构造空的项目与智能体依赖。
+  - `8e7a8b0e` 保留 4 份原 SQL 的编号和内容，旧库升级、冲突回滚、重试和并发关闭用例通过。[资源库测试](apps/remote/test/library.test.ts)
+- [x] **A14 删除跨应用源码例外与打包补丁。** 接 A08–A13，确认 Remote 不再引用 `apps/host/src` 后移除对应软链和例外。验证源码启动、只读桌面包、远端独立构建、本机 Broker 和 SSH 部署。对仍需复用的执行入口保留单向公开依赖。
+  - `8e7a8b0e` 删除宿主源码软链。216 项构建输入中无 Host 私有源码，独立构建、只读搬迁及模拟 SSH 部署通过。[打包说明](docs/mac-updates.md)
+
+### 第四批 · 按职责拆分主机和远端模块
+
+每次迁移一组行为，沿用已有模块和对外接口。拆分前后对比操作名、参数与返回值、错误码、状态推送和资源释放。不要把同一条业务规则留在新旧两处。
+
+- [x] **A15 分离会话路由和投递。** 接 A01，从 [Engine](apps/host/src/conversations/engine.ts) 分离接收者选择与投递状态转换。普通聊天与任务共用插话、排队、停止和重试规则，任务仍检查依赖与工作区。
+  - `8e7a8b0e` 路由与投递分别由 [ConversationRecipients](apps/host/src/conversations/recipients.ts) 和 [SteerDeliveries](apps/host/src/conversations/steers.ts) 负责。并发、插话、排队和停止用例通过。
+- [x] **A16 集中会话持久化。** 从 [Sessions](apps/host/src/sessions/index.ts) 收拢会话记录、转录、远端游标和用量基线读写。验证重放不重复计费、不重复追加转录，旧会话和历史分页可读。
+  - `8e7a8b0e` [SessionStore](apps/host/src/sessions/store.ts) 管理持久状态。旧库 202 条历史分页、游标和用量基线恢复用例通过。
+- [x] **A17 分离运行时生命周期和重接。** 接 A15、A16，集中处理会话启动、空闲释放、主机关机和重连。验证本机直连、Broker 和 SSH 各自的恢复规则，重连不重复启动，关闭单个会话不影响其他任务。
+  - `8e7a8b0e` 本机、Broker 和模拟 SSH 重接、启动取消、落库失败回滚及进程释放用例通过。[复盘 029](postmortem/029-session-open-outlived-close.md)
+- [x] **A18 分离任务调度与监督者通信。** 接 A03、A15，将 [Tasks](apps/host/src/tasks/index.ts) 中的调度、Leader 投递和收件箱更新分别交给现有职责模块。验证并发上限、依赖取消、等待回答、汇报去重及恢复后收件箱一致。
+  - `8e7a8b0e` 任务调度、Leader 投递和收件箱分别维护。任务运行全文件 169 项通过，覆盖并发、依赖、回答和重启。
+- [x] **A19 分离任务工作区与操作注册。** 接 A18，将任务、工作区、浏览器、终端和收件箱的操作注册按所属模块拆开。验证工作区定位、SSH 离线、订阅释放和任务删除时的资源清理。
+  - `8e7a8b0e` 任务、工作区、浏览器、终端及收件箱操作已拆开，验证部分注册失败、订阅释放和任务删除。[生命周期用例](apps/host/test/task-wire-lifetime.test.ts)
+- [x] **A20 拆分远端 RPC 处理。** 接 A11–A14，从 [runDaemon](apps/remote/src/daemon/daemon.ts) 按会话、机器资源和调度分组处理请求，使用共享的参数与返回类型。验证未知操作、无效参数、断线重接和旧协议兼容。
+  - `8e7a8b0e` 会话、机器和定时计划三组处理器共用 [RPC 契约](apps/remote/src/daemon/rpc.ts)。无效参数、未知操作、旧协议和重接用例通过。
+- [x] **A21 收窄主机装配入口。** 接 A17–A19，把 [registerProduct](apps/host/src/product.ts) 中的业务校验和操作注册移回所属模块，参考[产物操作注册](apps/host/src/artifacts/wire.ts)。明确构造、连接依赖、恢复、关闭顺序，验证中途启动失败能释放已创建的资源。
+  - `8e7a8b0e` 领域操作各自注册，恢复前连接会话工具和用量通知。迁移失败、端口冲突、部分注册失败与同目录重启用例通过。[复盘 028](postmortem/028-partial-host-startup.md)
+- [x] **A22 核对回归与维护文档。** 逐条复验前述场景，确认相应的故障恢复、双主机、插件切换、构建输入和性能检查已进入自动化测试。复核[旧问题清单](docs/code-smells.md)对应条目，更新已改变的设计说明。记录 CI 结果和未覆盖的平台验证，区分模拟验证与真实环境结果。
+  - `8e7a8b0e` 已更新子系统说明、复盘索引和代码坏味道清单。下方列出本机验收及尚未验证的平台。
+
+### 架构治理验收记录
+
+2026-12-26，Linux，Node 24。测试使用临时 HOME、临时数据目录和无头夹具。旧代码失败的现象、恢复策略与验证入口见[复盘 023–030](postmortem/README.md#索引)。
+
+| 范围                                     | 结果                                                                                    |
+| ---------------------------------------- | --------------------------------------------------------------------------------------- |
+| 主机与任务                               | 42 个文件，521 项通过。包含启动中断、任务调度、投递恢复和索引补查                       |
+| SSH、远端程序、Relay、协议、资源库与迁移 | 27 个文件，332 项通过。SSH 使用本机模拟环境                                             |
+| 启动事务和重接复核                       | 18 个文件，138 项通过。部分用例与前两组重叠，不累加                                     |
+| 客户端                                   | `nsh check` 通过，任务列表和差异卡片 8 项无头测试通过，`pnpm lint:client` 14 项通过     |
+| 构建和静态检查                           | 远端独立构建及 14 项桌面打包测试通过，冻结锁文件、主机与包类型、格式和 Git 差异检查通过 |
+
+本次未推送，GitHub Actions `Commit gate` 没有运行结果。全量测试留给 CI。额外的严格 Oxlint 检查仍报告问题，涉及拆分代码、类型约束和样式。当前提交门没有纳入该检查。
+
+只读桌面包和重定位在 Linux 上模拟。未实测 macOS、Windows、真实 SSH 实验机和外部模型服务。旧版守护进程缺少原子归属校验，同一账号有多个主机时应一并升级。
