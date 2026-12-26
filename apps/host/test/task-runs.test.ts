@@ -9363,10 +9363,14 @@ describe("attached Bug Review", () => {
     async (verdict) => {
       const names: string[][] = [];
       let nit = false;
+      let reviewPrompt = "";
       const worker = model(
         finishes("first"),
         async (turn, tools) => {
           names.push(await served(tools).names());
+          reviewPrompt = [turn.options.appendSystemPrompt, turn.input].join(
+            "\n",
+          );
           nit = (
             await served(tools).call("submit_bug_review", {
               verdict: "needs_fix",
@@ -9390,6 +9394,7 @@ describe("attached Bug Review", () => {
         others: [{ name: "Lin", runtime: "claude" }],
       });
       try {
+        await world.call("conversations", "setSettings", { adhdMode: true });
         const made = await task({
           title: "repair",
           bugReview: { enabled: true, assignee: "Lin" },
@@ -9416,6 +9421,7 @@ describe("attached Bug Review", () => {
         expect(worker.told[3]?.input).toContain("+repaired");
         expect(worker.told[1]?.disallowed).toContain("Write");
         expect(names).toEqual([["submit_bug_review"]]);
+        expect(reviewPrompt).not.toContain("i-have-adhd");
         expect(nit).toBe(true);
         expect(new Set(worker.told.map((w) => w.cwd)).size).toBe(1);
         expect(worktrees(repo)).toHaveLength(2);

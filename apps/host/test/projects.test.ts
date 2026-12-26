@@ -576,27 +576,33 @@ describe("a new project", () => {
 });
 
 describe("what a project says of itself and of its tasks", () => {
-  it("keeps ADHD mode on the chosen project across unrelated edits", async () => {
-    const { dir, world, add, update, listed, close } = await yard();
+  it("ignores legacy project ADHD edits and leaves the historical column intact", async () => {
+    const { dir, world, add, update, close } = await yard();
     try {
       const { project } = await add(dir);
-      expect(project.adhdMode).toBe(false);
-      const enabled = await update(project.id, { adhdMode: true });
-      expect(enabled.project.adhdMode).toBe(true);
-      await listed(project.id, (row) => row.adhdMode === true);
-      const edited = await update(project.id, { shareReports: true });
-      expect(edited.project.adhdMode).toBe(true);
-      const disabled = await update(project.id, { adhdMode: false });
-      expect(disabled.project).toMatchObject({
+      expect(project).not.toHaveProperty("adhdMode");
+      world.host.store.run(
+        "UPDATE project SET adhd_mode = 1 WHERE id = ?",
+        project.id,
+      );
+      const edited = await update(project.id, {
         adhdMode: false,
         shareReports: true,
       });
-      await listed(project.id, (row) => row.adhdMode === false);
-      const agent = await world.agent("Ada");
-      await refused(
-        update(agent.homeProjectId, { adhdMode: true }),
-        "not_your_home",
-      );
+      expect(edited.project.shareReports).toBe(true);
+      expect(edited.project).not.toHaveProperty("adhdMode");
+      expect(
+        world.host.store.value(
+          "SELECT adhd_mode FROM project WHERE id = ?",
+          project.id,
+        ),
+      ).toBe(1);
+      await update(project.id, { adhdMode: true });
+      expect(
+        world.host.store.value(
+          "SELECT value FROM setting WHERE key = 'reply.adhdMode'",
+        ),
+      ).toBeUndefined();
     } finally {
       await close();
     }

@@ -105,6 +105,7 @@ export {
   type HeldTurn,
   type SteerAttempt,
 } from "./live";
+import { Settings } from "../settings";
 import {
   SessionLauncher,
   type ProjectSessionSettings,
@@ -230,6 +231,7 @@ export class Sessions {
       options.warn,
     );
     this.#launcher = new SessionLauncher({
+      settings: new Settings(store),
       primaryId: options.primary.id,
       isLeader: (record) => this.isLeader(record),
       bugReview: (record) => this.#tools.bugReview(record),
@@ -277,7 +279,7 @@ export class Sessions {
     record: SessionRecord,
   ): Promise<ProjectSessionSettings> {
     if (record.purpose === "naming" || this.#projectSettings === undefined) {
-      return { rust: { desired: false, signature: "off" }, style: "" };
+      return { rust: { desired: false, signature: "off" } };
     }
     return await this.#projectSettings(record);
   }
@@ -2210,7 +2212,7 @@ export class Sessions {
     try {
       signal.throwIfAborted();
       this.#keepLaunchModel(first, agent.model);
-      const { rust, style } = settings;
+      const { rust } = settings;
       const isSshTarget =
         runtime instanceof ThinRuntime &&
         runtime.runtimes.machineId !== this.#primary.id;
@@ -2299,7 +2301,8 @@ export class Sessions {
         resumed: wasResumed,
         leader,
         instructed: started.instructed,
-        fallbackStyle: started.instructed || wasResumed ? "" : style,
+        fallbackStyle:
+          started.instructed || wasResumed ? "" : activeOptions.style,
         tools,
         images: sessionImages(session, activeOptions.images),
         directories,

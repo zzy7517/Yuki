@@ -23,6 +23,7 @@ import type { AgentSnapshot, Agents } from "../agents";
 import type { Projects } from "../projects";
 import type { SessionRecord, Sessions } from "../sessions";
 import type { RunEnd } from "../sessions/fold";
+import { adhdMode, ADHD_MODE_SETTING } from "../reply-style";
 import type { Settings } from "../settings";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
@@ -83,13 +84,21 @@ export function namingSettings(
   };
 }
 
-/**
- * Check and keep what a caller asked for; a value the settings do not offer is refused, and
- * nothing is kept. It is one write of the whole setting, so a refused call changes nothing.
- */
-export function saveNamingSettings(
+/** The conversations.settings section combines two independently stored preferences. */
+export function chatSettings(
+  settings: Pick<Settings, "get">,
+): ChatNamingSettings {
+  return { ...namingSettings(settings), adhdMode: adhdMode(settings) };
+}
+
+export function saveChatSettings(
   settings: Pick<Settings, "get" | "set" | "transaction">,
-  input: { mode?: unknown; agentId?: unknown; model?: unknown },
+  input: {
+    mode?: unknown;
+    agentId?: unknown;
+    model?: unknown;
+    adhdMode?: boolean | undefined;
+  },
 ): ChatNamingSettings {
   if (
     input.mode !== undefined &&
@@ -105,20 +114,28 @@ export function saveNamingSettings(
         `${key} is an id, or null for none, not ${JSON.stringify(value)}`,
       );
   }
-  const current = namingSettings(settings);
   return settings.transaction(() => {
-    settings.set(NAMING_SETTING, {
-      mode: (input.mode as ChatNamingMode | undefined) ?? current.mode,
-      agentId:
-        input.agentId === undefined
-          ? current.agentId
-          : (input.agentId as string | null),
-      model:
-        input.model === undefined
-          ? current.model
-          : (input.model as string | null),
-    });
-    return namingSettings(settings);
+    if (input.adhdMode !== undefined)
+      settings.set(ADHD_MODE_SETTING, input.adhdMode);
+    if (
+      input.mode !== undefined ||
+      input.agentId !== undefined ||
+      input.model !== undefined
+    ) {
+      const current = namingSettings(settings);
+      settings.set(NAMING_SETTING, {
+        mode: (input.mode as ChatNamingMode | undefined) ?? current.mode,
+        agentId:
+          input.agentId === undefined
+            ? current.agentId
+            : (input.agentId as string | null),
+        model:
+          input.model === undefined
+            ? current.model
+            : (input.model as string | null),
+      });
+    }
+    return chatSettings(settings);
   });
 }
 

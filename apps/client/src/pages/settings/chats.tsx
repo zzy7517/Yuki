@@ -3,6 +3,7 @@ import type {
   AgentView,
   ChatNamingMode,
   ChatNamingSettings,
+  ConversationArgs,
   ConversationResults,
   MachineView,
 } from "@yuki/client-contracts";
@@ -29,11 +30,7 @@ import { ToggleSwitch } from "../../ui/selection-controls";
 import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
 
-/**
- * Settings › Chats: how a chat of one is named after what is said in it (`conversations/title.ts`
- * on the host). The title from the first message is free; an agent that tidies it is the user's
- * choice, and the agent it is sent to may not be on this machine at all.
- */
+/** Global reply style and title preferences. The chosen title agent may run on another machine. */
 export function ChatSettings(
   props: { phone?: boolean; header?: JSX.Element } = {},
 ) {
@@ -42,13 +39,13 @@ export function ChatSettings(
   const trying = signal(false);
   const tried = signal<ConversationResults["tryTitle"] | undefined>(undefined);
   const supported = () => host.can("conversations.setSettings");
-  const naming = (): ChatNamingSettings =>
+  const settings = (): ChatNamingSettings =>
     host.section<ChatNamingSettings>("conversations", "settings") ?? {
       mode: "session",
       agentId: null,
       model: null,
     };
-  const mode = () => naming().mode;
+  const mode = () => settings().mode;
   const agents = () => host.people();
   const primaryId = () =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
@@ -62,7 +59,7 @@ export function ChatSettings(
       ? agent.name
       : `${agent.name} · ${machine}`;
   };
-  const chosenAgent = () => host.agent(naming().agentId);
+  const chosenAgent = () => host.agent(settings().agentId);
   const modeLabel = (value: ChatNamingMode): string => {
     switch (value) {
       case "off":
@@ -75,13 +72,10 @@ export function ChatSettings(
         return uiText("chatNamingModeRefined");
     }
   };
-  async function save(change: {
-    mode?: ChatNamingMode;
-    agentId?: string | null;
-  }) {
+  async function save(change: ConversationArgs["setSettings"]) {
     if (saving()) return;
     saving.set(true);
-    tried.set(undefined);
+    if (change.adhdMode === undefined) tried.set(undefined);
     await host.action(() => host.call("conversations", "setSettings", change));
     saving.set(false);
   }
@@ -185,6 +179,21 @@ export function ChatSettings(
           />
         </If>
         <If when={supported()}>
+          <If when={settings().adhdMode !== undefined}>
+            <SettingGroup title={uiText("replyStyle")}>
+              <SettingRow
+                name={uiText("adhdMode")}
+                hint={uiText("adhdModeHint")}
+              >
+                <ToggleSwitch
+                  label={uiText("adhdMode")}
+                  checked={settings().adhdMode === true}
+                  disabled={saving()}
+                  onChange={(adhdMode) => void save({ adhdMode })}
+                />
+              </SettingRow>
+            </SettingGroup>
+          </If>
           <SettingGroup title={uiText("chatNaming")}>
             <SettingRow
               wide
@@ -236,9 +245,9 @@ export function ChatSettings(
                   >
                     <ActionItem
                       label={uiText("chatNamingAgentNone")}
-                      checked={naming().agentId === null}
+                      checked={settings().agentId === null}
                       onSelect={() => {
-                        if (naming().agentId !== null)
+                        if (settings().agentId !== null)
                           void save({ agentId: null });
                       }}
                     />
@@ -246,9 +255,9 @@ export function ChatSettings(
                       {(agent) => (
                         <ActionItem
                           label={agentLabel(agent())}
-                          checked={agent().id === naming().agentId}
+                          checked={agent().id === settings().agentId}
                           onSelect={() => {
-                            if (agent().id !== naming().agentId)
+                            if (agent().id !== settings().agentId)
                               void save({ agentId: agent().id });
                           }}
                         />
@@ -259,12 +268,12 @@ export function ChatSettings(
               >
                 <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
                   <RuntimeButton
-                    current={naming().agentId}
+                    current={settings().agentId}
                     phone={phone()}
                     disabled={saving()}
                     onSelect={(agentId) => void save({ agentId })}
                   />
-                  <If when={naming().agentId}>
+                  <If when={settings().agentId}>
                     <Button
                       tone="ghost"
                       label={uiText("chatNamingAgentNone")}

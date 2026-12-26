@@ -39,6 +39,7 @@ it("only suggests on request for the latest completed reply, once, outside the c
     const agent = await world.agent("Ada");
     const { project } = await world.project();
     const { id } = await world.workerChat(project.id, agent.id);
+    await world.call("conversations", "setSettings", { adhdMode: true });
     const { message, reply, suggest } = await exchange(
       world,
       id,
@@ -65,6 +66,9 @@ it("only suggests on request for the latest completed reply, once, outside the c
     expect(inputs[1]).toContain("排查登录问题");
     expect(inputs[1]).toContain("已找到复现步骤。");
     expect(opened).toHaveLength(2);
+    expect(opened[0]?.appendSystemPrompt).toContain("i-have-adhd");
+    expect(opened[1]?.appendSystemPrompt ?? "").not.toContain("i-have-adhd");
+    expect(inputs[1]).not.toContain("i-have-adhd");
     expect(opened[1]?.model).toBe("chat");
     expect(opened[1]?.disallowedTools).toContain("Bash");
     expect(opened[1]?.mcpServers ?? []).toHaveLength(0);

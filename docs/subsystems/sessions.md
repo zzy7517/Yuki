@@ -76,13 +76,17 @@
 
 [会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
 
-## 项目回复风格
+## 全局回复风格
 
-[项目设置](../../apps/client/src/pages/projects/project-detail.tsx)中的「ADHD 模式」默认关闭。[迁移 0066](../../apps/host/src/migrations/0066-project-adhd-mode.sql) 为新旧项目设置相同的默认值。主机通过 [projects.update](../../apps/host/src/project-update.ts) 保存 `adhdMode`。旧主机没有下发该字段或客户端无更新权限时隐藏开关。
+[设置 › 聊天 › 回复风格](../../apps/client/src/pages/settings/chats.tsx)中的「ADHD 模式」默认关闭。主机通过 [conversations.settings](../../apps/host/src/product-targets.ts) 下发 `adhdMode`。客户端仅在主机提供 `conversations.setSettings` 且下发该字段时显示开关。[saveChatSettings](../../apps/host/src/conversations/title.ts) 把开关单独存在 `setting` 表的 `reply.adhdMode` 键下。只改开关时保留取名设置，只改取名时保留开关。
 
-打开会话时，[主机](../../apps/host/src/host.ts) 按会话所属项目读取设置。开启后，项目聊天（含旧主聊天）、任务 Worker 和任务工作区自由聊天使用[内置规则](../../apps/host/src/project-style.ts)。首页 Leader、无项目聊天、取名和记忆整理不受影响。开关不打断活跃会话，恢复原生会话时沿用运行时已有的指令保留策略。
+[迁移 0066](../../apps/host/src/migrations/0066-project-adhd-mode.sql) 的 `project.adhd_mode` 列原样保留。旧值不会开启全局模式。主机不再下发项目级字段，也忽略旧客户端通过 `projects.update` 发来的 `adhdMode`。
 
-[Sessions.open](../../apps/host/src/sessions/index.ts) 在本机和 SSH 上都将规则追加到智能体指令，通过 `appendSystemPrompt` 传入。不支持该选项时，[Sessions.run](../../apps/host/src/sessions/index.ts) 在新会话首条被接受的普通输入中附上规则，斜杠命令保持原样。不下载技能或修改用户的技能目录。验证见[会话范围](../../apps/host/test/leader-roles.test.ts)、[指令回退](../../apps/host/test/session-resume.test.ts)和 [SSH 启动](../../apps/host/test/ssh-agents.test.ts)。
+[SessionLauncher](../../apps/host/src/sessions/launch.ts) 启动本机或 SSH 会话时，按 [replyStyle](../../apps/host/src/reply-style.ts) 选择内置规则。开启后适用于全局 Leader、自由聊天、项目聊天、任务 Worker（含跨项目子任务）及任务工作区自由聊天。取名、记忆整理等一次性后台会话（`naming`）和附属 Bug Review 跳过这项设置。切换不会打断活跃会话，恢复原生会话时沿用运行时已有的指令保留策略。[上下文报告](../../apps/host/src/sessions/context-report.ts) 优先使用启动快照，缺少快照时按相同规则估算。
+
+支持 `appendSystemPrompt` 的运行时收到追加了规则的智能体指令。否则，[Sessions.run](../../apps/host/src/sessions/index.ts) 在新会话首条被接受的普通输入中附上规则，斜杠命令保持原样。主机不下载技能或修改用户的技能目录。
+
+验证见[设置与取名](../../apps/host/test/chat-title.test.ts)、[会话范围](../../apps/host/test/leader-roles.test.ts)、[跨项目子任务](../../apps/host/test/cross-host-workers.test.ts)、[附属评审](../../apps/host/test/task-runs.test.ts)、[指令回退](../../apps/host/test/session-resume.test.ts)、[SSH 启动](../../apps/host/test/ssh-agents.test.ts)和[聊天设置](../../apps/client/test/chats-settings.test.tsx)。
 
 ## 聊天里的说明和答复
 

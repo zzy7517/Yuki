@@ -7,7 +7,8 @@ import type {
 } from "@yuki/client-contracts";
 import { bugReviewRuntimeOptions } from "@yuki/runtimes";
 import { messageOf, type Store } from "../store";
-import { ADHD_STYLE } from "../project-style";
+import { replyStyle } from "../reply-style";
+import { Settings } from "../settings";
 import {
   buildHostContextSources,
   defaultRuntimeSupportsBreakdown,
@@ -114,16 +115,7 @@ export function baselineContextSources(
         record.taskId,
       ) ?? null;
   }
-  const adhdRow =
-    projectId !== null
-      ? store.get<{ kind: string; adhd_mode: number | null }>(
-          "SELECT kind, adhd_mode FROM project WHERE id = ?",
-          projectId,
-        )
-      : undefined;
-  const hasProjectStyle =
-    adhdRow?.kind === "project" && Number(adhdRow.adhd_mode) === 1;
-  const style = hasProjectStyle ? ADHD_STYLE : "";
+  const style = replyStyle(new Settings(store), record.purpose, bugReview);
   const instructions =
     record.purpose === "naming" || agent === undefined
       ? ""
@@ -155,7 +147,7 @@ export function baselineContextSources(
 
   return {
     instructionsChars: instructions.length,
-    hasProjectStyle,
+    hasReplyStyle: style !== "",
     mcpServers,
     additionalDirectories,
     disallowedTools,

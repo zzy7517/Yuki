@@ -21,6 +21,8 @@ import type { RustSessionActivation } from "@yuki/client-contracts";
 import type { StoredLaunchContextSources } from "./context-sources";
 import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
 import { layerfsSessionEnv } from "@yuki/reposcan";
+import { replyStyle } from "../reply-style";
+import type { Settings } from "../settings";
 import type { ProjectRustResolution } from "../rust-acceleration";
 import type { AgentSnapshot } from "../agents";
 import { ThinRuntime } from "../ssh/runtimes";
@@ -51,7 +53,6 @@ interface Kept {
 
 export interface ProjectSessionSettings {
   rust: ProjectRustResolution;
-  style: string;
 }
 
 /** The session as the runtime's own session list shows it, so a person can tell whose it is. */
@@ -180,7 +181,7 @@ interface LaunchOptions {
   instructed: boolean;
   instructionsChars: number;
   keepsInstructionsOnResume: boolean;
-  hasProjectStyle: boolean;
+  style: string;
   localRustNoteChars: number;
   bugReview: boolean;
   /** Whether a prompt on this runtime may carry images, if declared before open. */
@@ -195,6 +196,7 @@ interface LaunchOptions {
 export class SessionLauncher {
   constructor(
     private readonly policy: {
+      settings: Pick<Settings, "get">;
       primaryId: string;
       isLeader: (record: SessionRecord) => boolean;
       bugReview: (record: SessionRecord) => boolean;
@@ -230,12 +232,13 @@ export class SessionLauncher {
     leader,
     hostQuestions,
     directories,
-    settings: { rust, style },
+    settings: { rust },
     request,
     localProfileEnv,
   }: SessionLaunch): LaunchOptions {
     const refused = refusalsOf(runtime, installation);
     const bugReview = this.policy.bugReview(record);
+    const style = replyStyle(this.policy.settings, record.purpose, bugReview);
     // A task's session that would be opened without its tools could never report: it is not opened.
     if (record.taskId !== null && tools?.server === undefined)
       throw new Unavailable(
@@ -318,7 +321,7 @@ export class SessionLauncher {
       instructed,
       instructionsChars: instructions.length,
       keepsInstructionsOnResume: keeps,
-      hasProjectStyle: style !== "",
+      style,
       localRustNoteChars: localRustNote?.length ?? 0,
       bugReview,
       images: declaredImages(runtime, installation),
@@ -665,7 +668,7 @@ function launchSources(
           instructions: {
             chars: activeOptions.instructionsChars,
             mode: launchInstructionsMode,
-            ...(activeOptions.hasProjectStyle ? { hasProjectStyle: true } : {}),
+            ...(activeOptions.style !== "" ? { hasProjectStyle: true } : {}),
           },
         }
       : {}),

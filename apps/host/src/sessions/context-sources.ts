@@ -22,6 +22,7 @@ export interface StoredLaunchContextSources {
     | {
         readonly chars: number;
         readonly mode: "appendSystemPrompt" | "firstTurn" | "keptOnResume";
+        /** Keep the original snapshot key for sessions opened before reply style became global. */
         readonly hasProjectStyle?: boolean | undefined;
       }
     | undefined;
@@ -67,7 +68,7 @@ export interface StoredSessionContextSources {
 
 export interface BaselineLaunchSources {
   readonly instructionsChars: number;
-  readonly hasProjectStyle: boolean;
+  readonly hasReplyStyle: boolean;
   readonly mcpServers: readonly string[];
   readonly additionalDirectories: readonly string[];
   readonly disallowedTools: readonly string[];
@@ -352,14 +353,14 @@ export function buildHostContextSources(input: {
   const chars =
     launch?.instructions?.chars ?? configured?.instructionsChars ?? 0;
   if (chars > 0) {
-    const hasProjectStyle =
-      launch?.instructions?.hasProjectStyle ?? configured?.hasProjectStyle;
+    const hasReplyStyle =
+      launch?.instructions?.hasProjectStyle ?? configured?.hasReplyStyle;
     sources.push({
       kind: "instructions",
       status: launchStatus,
       chars,
       ...(launch?.instructions ? { mode: launch.instructions.mode } : {}),
-      ...(hasProjectStyle ? { items: [{ name: "Project style (ADHD)" }] } : {}),
+      ...(hasReplyStyle ? { items: [{ name: "Reply style (ADHD)" }] } : {}),
     });
   }
   if (launch?.rustAcceleration && launch.rustAcceleration.chars > 0)

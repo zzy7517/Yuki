@@ -589,6 +589,12 @@ export const settingsMessages = {
     "Memory unavailable. Chats can continue.",
     "记忆暂时不可用，可以继续聊天。",
   ],
+  replyStyle: ["Reply style", "回复风格"],
+  adhdMode: ["ADHD mode", "ADHD 模式"],
+  adhdModeHint: [
+    "All new chats and task sessions use i-have-adhd. Replies start with the answer and use short, numbered steps",
+    "所有新聊天和新任务会话都用 i-have-adhd 风格。先说结论，再用短句分步说明",
+  ],
   chatNaming: ["Naming a chat", "聊天起名"],
   chatReplySuggestions: ["Suggest follow-ups", "自动建议下一句"],
   chatReplySuggestionsHint: [

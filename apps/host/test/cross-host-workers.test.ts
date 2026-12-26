@@ -810,6 +810,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
   it("supports cross-project create_subtask and draft_task in both draft and direct modes without inheriting parent projectId or branch", async () => {
     const toolResults: Record<string, ToolReply> = {};
     let projBId = "";
+    let childPrompt: string | undefined;
     const turn = async (said: ScriptedTurn) => {
       const tools = (await toolsOf(said)) as Tools;
       if (said.input.includes("DELEGATE-DIRECT")) {
@@ -843,6 +844,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         said.say("Drafted both.");
         return;
       }
+      childPrompt = said.options.appendSystemPrompt;
       await tools.call("finish_task", { summary: "Child completed in beta." });
       said.say("Child completed.");
     };
@@ -862,6 +864,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const ada = await world.agent("Ada");
       const lin = await world.agent("Lin");
 
+      await world.call("conversations", "setSettings", { adhdMode: true });
       // 1. Direct mode (`createTasksDirectly: true`).
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
       const parentDirect = (
@@ -890,6 +893,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       await waitRun(world, childDirectInitial.id, "completed");
       const childDirect = taskDetail(world, childDirectInitial.id)!;
 
+      expect(childPrompt).toContain("i-have-adhd");
       expect(childDirect.parentId).toBe(parentDirect.id);
       expect(childDirect.projectId).toBe(projB.id);
       expect(childDirect.assigneeAgentId).toBe(lin.id); // Resolved target project B's default executor.

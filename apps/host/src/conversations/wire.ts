@@ -23,7 +23,7 @@ import {
 import {
   type ChatTitles,
   namingSettings,
-  saveNamingSettings,
+  saveChatSettings,
 } from "../conversations/title";
 import { type Views } from "../conversations/views";
 import { registerReplySuggestions } from "./reply-suggestions";
@@ -577,13 +577,14 @@ export function registerConversationWire({
   );
   offs.push(
     op(wire, "conversations", "setSettings", (args) => {
-      const naming = saveNamingSettings(settings, {
+      const updated = saveChatSettings(settings, {
+        adhdMode: args.optionalBoolean("adhdMode"),
         mode: args.raw("mode"),
         agentId: args.raw("agentId"),
         model: args.raw("model"),
       });
       pushChats();
-      return { settings: naming };
+      return { settings: updated };
     }),
   );
   offs.push(

@@ -13,7 +13,7 @@ import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { describe, expect, it } from "vitest";
 import type { Settings } from "../src/settings";
 import { inboundText, type ChannelMark } from "../src/channels/mark";
-import { namingSettings, saveNamingSettings } from "../src/conversations/title";
+import { namingSettings, saveChatSettings } from "../src/conversations/title";
 import {
   refused,
   registryOf,
@@ -66,6 +66,48 @@ function rows<T extends Record<string, unknown>>(
 }
 
 describe("the naming settings", () => {
+  it("publishes global ADHD mode independently of title settings and skips naming sessions", async () => {
+    const prompts: string[] = [];
+    const runtime = runtimeOf("claude", (turn) => {
+      prompts.push([turn.options.appendSystemPrompt, turn.input].join("\n"));
+      turn.say("A short title");
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const agent = await world.agent("Ada");
+      const patch = (change: Record<string, unknown>) =>
+        world.call<ConversationResults["setSettings"]>(
+          "conversations",
+          "setSettings",
+          change,
+        );
+      const naming = { mode: "refined", agentId: agent.id, model: "saved" };
+      expect((await patch(naming)).settings.adhdMode).toBe(false);
+      expect((await patch({ adhdMode: true })).settings).toEqual({
+        ...naming,
+        adhdMode: true,
+      });
+      await expect(
+        patch({ adhdMode: "false", mode: "session" }),
+      ).rejects.toThrow();
+      await expect(
+        patch({ adhdMode: false, mode: "invalid" }),
+      ).rejects.toThrow();
+      expect((await patch({ mode: "off" })).settings).toEqual({
+        ...naming,
+        mode: "off",
+        adhdMode: true,
+      });
+      expect(settingsOf(world)?.adhdMode).toBe(true);
+      await world.call("conversations", "tryTitle", { agentId: agent.id });
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain(ASKED_FOR_A_TITLE);
+      expect(prompts[0]).not.toContain("i-have-adhd");
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("follow the session when the host was never told otherwise", () => {
     expect(namingSettings({ get: () => undefined })).toEqual({
       mode: "session",
@@ -86,21 +128,23 @@ describe("the naming settings", () => {
       set: (key, value) => void kept.set(key, value),
       transaction: (work) => work(),
     };
-    expect(saveNamingSettings(settings, { mode: "refined" })).toEqual({
+    expect(saveChatSettings(settings, { mode: "refined" })).toEqual({
+      adhdMode: false,
       mode: "refined",
       agentId: null,
       model: null,
     });
     // A field left out keeps what it had.
-    expect(saveNamingSettings(settings, { agentId: "a-1" })).toEqual({
+    expect(saveChatSettings(settings, { agentId: "a-1" })).toEqual({
+      adhdMode: false,
       mode: "refined",
       agentId: "a-1",
       model: null,
     });
-    expect(() => saveNamingSettings(settings, { mode: "loud" })).toThrow(
+    expect(() => saveChatSettings(settings, { mode: "loud" })).toThrow(
       /mode is one of/,
     );
-    expect(() => saveNamingSettings(settings, { agentId: 4 })).toThrow(
+    expect(() => saveChatSettings(settings, { agentId: 4 })).toThrow(
       /agentId is an id/,
     );
     // What was refused changed nothing.

@@ -55,7 +55,9 @@ function Fixture() {
         ? { ...NAMING, mode: "refined", agentId: "a-bob" }
         : page === "deleted-agent"
           ? { ...NAMING, mode: "refined", agentId: "a-gone" }
-          : NAMING,
+          : page === "legacy"
+            ? NAMING
+            : { ...NAMING, adhdMode: false },
   );
   const draw = () => {
     host.state.update((state) => ({
