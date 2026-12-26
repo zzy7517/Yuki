@@ -49,11 +49,12 @@ export function useTextTheme(): () => TextTheme {
 export function baseText(
   theme: TextTheme,
   variant: "body" | "small" = "body",
+  usage: "ui" | "prose" = "ui",
 ): TextStyle {
   return {
     color: theme.colors.ink,
     fontFamily: theme.font,
-    fontSmoothing: textSmoothing(),
+    fontSmoothing: textSmoothing(usage),
     ...textStyle(theme.face(variant), "prose"),
   };
 }

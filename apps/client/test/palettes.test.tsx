@@ -72,11 +72,13 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
   }
 });
 
-test("textSmoothing uses antialiased in dark mode and auto in light mode", () => {
+test("prose keeps system smoothing while dark controls stay antialiased", () => {
   try {
     setColorScheme("dark");
+    expect(textSmoothing("prose")).toBe("auto");
     expect(textSmoothing()).toBe("antialiased");
     setColorScheme("light");
+    expect(textSmoothing("prose")).toBe("auto");
     expect(textSmoothing()).toBe("auto");
   } finally {
     setColorScheme("system");

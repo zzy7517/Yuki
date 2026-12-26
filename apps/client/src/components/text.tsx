@@ -57,9 +57,10 @@ export function Markdown(props: {
   const self = {};
   takeShownCopies(self);
   const code = () => ({ fontFamily: monoFontFamily(fonts()) });
-  const base = props.dense
-    ? { weight: weight.strong, space: 0, after: 0 }
-    : { weight: compact() ? weight.strong : undefined, space: 16, after: 6 };
+  const base =
+    props.dense || props.compactHeadings
+      ? { weight: weight.strong, space: 0, after: 0 }
+      : { weight: compact() ? weight.strong : undefined, space: 16, after: 6 };
   const variant = () =>
     props.variant ?? (props.dense || compact() ? "small" : "body");
   const body = () => type(variant());
@@ -120,7 +121,9 @@ export function Markdown(props: {
           fontFamily: fontFamily(fonts().interface),
           fontSize: body().size,
           lineHeight: props.dense ? body().line : body().prose,
-          fontSmoothing: textSmoothing(),
+          fontSmoothing: textSmoothing(
+            variant() === "body" && !props.dense ? "prose" : "ui",
+          ),
           color: c().ink,
         },
         paragraph: { marginTop: 0, marginBottom: 0 },

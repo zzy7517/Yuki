@@ -860,7 +860,9 @@ function ProcessFlow(props: {
                 {props.renderResumedHeader(headerStamp())}
               </If>
               <If when={segment().note} else={props.segment(segment, ordinal)}>
-                {(text) => <Markdown value={text()} dense />}
+                {(text) => (
+                  <Markdown value={text()} variant="body" compactHeadings />
+                )}
               </If>
             </View>
           );

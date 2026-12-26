@@ -7,6 +7,31 @@ const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 const note = "I'll check config.json first.";
 const answer = "The baseUrl is missing /v1.";
 
+test("dark desktop process notes use the answer's normal reading size during and after a run", async () => {
+  const app = await open("./fixtures/live-reply.tsx", {
+    platform: "macos",
+    colorScheme: "dark",
+    width: 1440,
+    height: 900,
+  });
+  const checkProse = () => {
+    for (const text of [note, answer]) {
+      const style = app.spanStyle(`text:${text}`);
+      expect([style.fontSize, style.lineHeight, style.fontWeight]).toEqual([
+        14, 24, 400,
+      ]);
+    }
+  };
+  await app.waitFor("id:streaming-caret");
+  checkProse();
+  await app.press("Finish");
+  await app.waitFor("label:Copy");
+  checkProse();
+  await app.press("Reload");
+  checkProse();
+  app.dispose();
+});
+
 for (const width of [1440, 390]) {
   test(`a reply streams its answer directly with a caret while steps stay collapsible above (${width}px)`, async () => {
     const app = await open("./fixtures/live-reply.tsx", { width, height: 900 });
