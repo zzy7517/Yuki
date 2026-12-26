@@ -93,6 +93,23 @@ function text(result: HostToolResult): string {
         .join("\n");
 }
 
+it("keeps companion paths in summary and pagination hints", async () => {
+  const { write, id, call } = fixture();
+  await write({
+    kind: "html",
+    title: "Demo",
+    content: '<script src="main.js"></script>',
+    files: [{ path: "main.js", content: "let a = 1;\na++;" }],
+  });
+  const target = { artifact_id: id(), path: "main.js" };
+  expect(
+    text(await call("read_artifact", { ...target, max_lines: 1 })),
+  ).toContain('version=1, path="main.js", start_line=2');
+  expect(
+    text(await call("read_artifact", { ...target, detail: "summary" })),
+  ).toContain('version=1, path="main.js", detail="content"');
+});
+
 it("applies literal sequential edits without rewriting or racing a newer version", async () => {
   const { write, artifacts, id } = fixture();
   await write({ kind: "markdown", title: "Doc", content: "a-b-a\r\nc" });

@@ -1385,6 +1385,7 @@ export function artifactTools(
           );
         if (path !== undefined)
           headerLines.push("Requested source: " + JSON.stringify(path));
+        const readTarget = `artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}${path === undefined ? "" : ", path=" + JSON.stringify(path)}`;
         if (detailMode === "summary") {
           const historyLines = artifact.versions.map(
             (v) =>
@@ -1392,7 +1393,7 @@ export function artifactTools(
           );
           return (
             `${headerLines.join("\n")}\n\nVersions (${artifact.versions.length}):\n${historyLines.join("\n")}\n\n` +
-            `[layer: artifact_summary | content not loaded. Next: call read_artifact(artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}, detail="content") to read content.]`
+            `[layer: artifact_summary | content not loaded. Next: call read_artifact(${readTarget}, detail="content") to read content.]`
           );
         }
 
@@ -1492,7 +1493,7 @@ export function artifactTools(
             : "";
         const capNote = hitByteCap ? " (32 KiB slice cap reached)" : "";
         const nextHint = hasMore
-          ? ` Next: call read_artifact(artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}, start_line=${endLine + 1}) for more.`
+          ? ` Next: call read_artifact(${readTarget}, start_line=${endLine + 1}) for more.`
           : "";
         const footer = `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${capNote}${truncatedNote}.${nextHint}]`;
 
