@@ -156,7 +156,6 @@ function Fixture() {
           target="conversations.fixture"
           loaded
           noCachedMessages={false}
-          hasMessages
           phone={windowSize().width < 600}
           onAccessLost={noop}
           onTask={(id) => opened.update((list) => [...list, id])}

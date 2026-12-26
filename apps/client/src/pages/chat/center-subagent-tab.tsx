@@ -702,20 +702,11 @@ export function CenterSubagentTabView(props: {
                     outline={outline}
                     readOnly
                     title={child()?.name ?? props.tab.name}
-                    accessible
-                    onAccessLost={() => {}}
                     messages={{ rows: projectedMessages() }}
-                    members={[]}
                     target={streamTarget() ?? `sessions.${props.tab.sessionId}`}
                     loaded
                     live={isLive()}
-                    noCachedMessages={false}
-                    hasMessages={projectedMessages().length > 0}
                     phone={phone()}
-                    writable={false}
-                    onTask={() => {}}
-                    onWidgetDraft={() => {}}
-                    onQuote={() => {}}
                     onOpenFile={
                       props.onOpenFileInCenter?.() ?? props.onOpenFile?.()
                     }

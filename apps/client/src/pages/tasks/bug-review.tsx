@@ -50,25 +50,16 @@ function ReviewTimeline(props: { id: string; phone: boolean }) {
     <ConversationTimeline
       readOnly
       title={uiText("bugReview")}
-      accessible
-      onAccessLost={() => {}}
       messages={{ rows: rows() }}
-      members={[]}
       target={target()}
       loaded={!!tail()}
       live={!!tail()}
-      noCachedMessages={false}
-      hasMessages={!!rows().length}
       history={{
         hasOlder: () => more() ?? tail()?.hasMore ?? false,
         paging: busy,
         pageOlder: history,
       }}
       phone={props.phone}
-      writable={false}
-      onTask={() => {}}
-      onWidgetDraft={() => {}}
-      onQuote={() => {}}
     />
   );
 }

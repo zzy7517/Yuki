@@ -1233,6 +1233,9 @@ test("Bug Review keeps findings and its own timeline collapsed until opened", as
   await app.press("id:bug-review-badge");
   await app.waitFor("text:Empty input crashes");
   await app.waitFor("text:Inspecting the parser");
+  await app.press("label:Load earlier messages…");
+  await app.waitFor("text:Reading the input contract");
+  expect(app.shows("label:Load earlier messages…")).toBe(false);
   await app.press("label:Skip Bug Review");
   await app.waitUntil(() => sent(app).includes("tasks.skipBugReview"));
 });
