@@ -95,6 +95,7 @@ import type { ConversationDraft, ForkDraftSpec } from "./drafts";
 
 import { ConversationQuestions } from "./questions";
 import { ConversationQueue } from "./queue";
+import { TurnQueue } from "./turn-queue";
 import { ConversationRecipients } from "./recipients";
 import { joinedReplyOf } from "./joined-replies";
 import { SteerDeliveries } from "./steers";
@@ -398,10 +399,10 @@ export class Engine {
   readonly #onLaneSettled = new Set<
     (conversationId: string, agentId?: string) => void
   >();
-  /** The lanes: what each (conversation, agent) still has to run, in order. */
-  readonly #chains = new Map<string, Promise<void>>();
-  /** Pending collaboration turns per project and agent. */
-  readonly #contexts = new Map<string, Promise<void>>();
+  readonly #chatTurns = new TurnQueue((conversationId, agentId) =>
+    this.#notifyLaneSettled(conversationId, agentId),
+  );
+  readonly #collaborationTurns = new TurnQueue();
   /** The session of each turn that speaks for an agent outside any chat (`speakFor`), by what it answers. */
   readonly #speaking = new Map<string, string>();
   /**
@@ -609,7 +610,7 @@ export class Engine {
     const key = laneKey(conversationId, agentId);
     return (
       this.#clearing.has(conversationId) ||
-      this.#chains.has(key) ||
+      this.#chatTurns.has(conversationId, agentId) ||
       this.#running.has(key) ||
       this.#timeline
         .active(conversationId)
@@ -1590,6 +1591,16 @@ export class Engine {
     };
   }
 
+  #contextBusy(conversation: ConversationRecord): boolean {
+    const { id } = conversation;
+    return (
+      this.#clearing.has(id) ||
+      this.#timeline.active(id).length > 0 ||
+      this.#scheduleFor(conversation)?.busy?.() === true ||
+      this.#chatTurns.has(id)
+    );
+  }
+
   async #whileClearing<T>(
     conversationId: string,
     work: () => Promise<T>,
@@ -1616,13 +1627,7 @@ export class Engine {
     _scope?: "project",
   ): Promise<{ cleared: number; conversations: string[] }> {
     const conversation = this.#conversations.require(conversationId);
-    const lane = `${conversation.id}\u0000`;
-    if (
-      this.#clearing.has(conversation.id) ||
-      this.#timeline.active(conversation.id).length > 0 ||
-      this.#scheduleFor(conversation)?.busy?.() ||
-      [...this.#chains.keys()].some((key) => key.startsWith(lane))
-    )
+    if (this.#contextBusy(conversation))
       throw new Refusal(
         "busy",
         "a reply is still running here; stop it before clearing the context",
@@ -1658,14 +1663,7 @@ export class Engine {
     keepMessage?: boolean | undefined;
   }): { retracted: boolean; message?: MessageView } {
     const conversation = this.#conversations.require(input.conversationId);
-    const lane = `${conversation.id}\u0000`;
-    if (
-      this.#clearing.has(conversation.id) ||
-      this.#timeline.active(conversation.id).length > 0 ||
-      this.#scheduleFor(conversation)?.busy?.() ||
-      [...this.#chains.keys()].some((key) => key.startsWith(lane))
-    )
-      return { retracted: false };
+    if (this.#contextBusy(conversation)) return { retracted: false };
     const message = this.#timeline.get(input.messageId);
     if (
       message === undefined ||
@@ -1805,21 +1803,11 @@ export class Engine {
 
     // Stop what is still running, then wait for its lanes so the rows can be deleted.
     await this.stop(conversation.id);
-    const lane = `${conversation.id}\u0000`;
     await settlesWithin(
-      Promise.all(
-        [...this.#chains]
-          .filter(([key]) => key.startsWith(lane))
-          .map(([, chain]) => chain.catch(() => undefined)),
-      ),
+      this.#chatTurns.drain(conversation.id),
       this.#stopGraceMs,
     );
-    if (
-      this.#clearing.has(conversation.id) ||
-      this.#timeline.active(conversation.id).length > 0 ||
-      this.#scheduleFor(conversation)?.busy?.() ||
-      [...this.#chains.keys()].some((key) => key.startsWith(lane))
-    )
+    if (this.#contextBusy(conversation))
       throw new Refusal(
         "busy",
         "a reply is still running here; stop it before rewinding",
@@ -2399,20 +2387,7 @@ export class Engine {
     agentId: string,
     work: () => Promise<T>,
   ): Promise<T> {
-    const key = laneKey(conversationId, agentId);
-    const next = (this.#chains.get(key) ?? Promise.resolve()).then(work);
-    const drained = next.then(
-      () => {},
-      () => {},
-    );
-    this.#chains.set(key, drained);
-    void drained.then(() => {
-      if (this.#chains.get(key) === drained) {
-        this.#chains.delete(key);
-        this.#notifyLaneSettled(conversationId, agentId);
-      }
-    });
-    return next;
+    return this.#chatTurns.run(conversationId, agentId, work);
   }
 
   /** Serialize collaboration turns for the same project and agent. */
@@ -2421,17 +2396,7 @@ export class Engine {
     agentId: string,
     work: () => Promise<T>,
   ): Promise<T> {
-    const key = contextKey(projectId, agentId);
-    const next = (this.#contexts.get(key) ?? Promise.resolve()).then(work);
-    const drained = next.then(
-      () => {},
-      () => {},
-    );
-    this.#contexts.set(key, drained);
-    void drained.then(() => {
-      if (this.#contexts.get(key) === drained) this.#contexts.delete(key);
-    });
-    return next;
+    return this.#collaborationTurns.run(projectId, agentId, work);
   }
 
   /**
@@ -2584,11 +2549,10 @@ export class Engine {
         nextProject = this.#agents.ensureHome(next);
       if (mode === "idleOnly") {
         // No await between checking the binding, checking the lane and replacing the participant.
-        const lane = `${conversationId}\u0000`;
         if (
           this.#clearing.has(conversationId) ||
           this.#timeline.active(conversationId).length ||
-          [...this.#chains.keys()].some((key) => key.startsWith(lane))
+          this.#chatTurns.has(conversationId)
         )
           throw new Refusal(
             "leader_busy",
@@ -2631,13 +2595,12 @@ export class Engine {
 
   /** Stop an agent's reply in flight and wait until that lane has ended. */
   async #halt(conversationId: string, agentId: string): Promise<void> {
-    const key = laneKey(conversationId, agentId);
     await this.#stopRows(
       this.#timeline
         .active(conversationId)
         .filter((row) => row.agentId === agentId),
     );
-    await (this.#chains.get(key) ?? Promise.resolve());
+    await this.#chatTurns.tail(conversationId, agentId);
   }
 
   async #execute(replyId: string): Promise<void> {
@@ -4106,8 +4069,7 @@ export class Engine {
         continue;
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }
-    const drained = Promise.all([...this.#chains.values()]);
-    await settlesWithin(drained, this.#stopGraceMs);
+    await settlesWithin(this.#chatTurns.drain(), this.#stopGraceMs);
     for (const id of this.#failInterrupted()) touched.add(id);
     if (touched.size > 0) this.#changed([...touched]);
     await this.#sessions.closeAll();
