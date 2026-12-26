@@ -111,7 +111,6 @@ export function GlobalLeaderHome(props: {
         }}
       >
         <View
-          testID="global-leader-home-card"
           style={{ width: "100%", maxWidth: dialogWidth.lg, gap: space[12] }}
         >
           <If

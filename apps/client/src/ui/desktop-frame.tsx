@@ -66,11 +66,7 @@ export const WindowChrome = context<() => WindowChromeState>(
 
 export type WindowBounds = WindowState["bounds"];
 
-/**
- * Clamp any overflowing axis of a normal desktop window into the active display's usable work
- * area (`visibleBounds`). Non-overflowing windows (including user-restored multi-monitor
- * positions) return `null` so startup never overrides saved geometry.
- */
+/** Clamp overflowing axes into `visible`; returns `null` when the window already fits. */
 export function fitWindowBounds(
   bounds: WindowBounds,
   visible: WindowBounds,
@@ -80,9 +76,8 @@ export function fitWindowBounds(
     bounds.size.height <= 0 ||
     visible.size.width <= 0 ||
     visible.size.height <= 0
-  ) {
+  )
     return null;
-  }
   const overflowX = bounds.size.width > visible.size.width;
   const overflowY = bounds.size.height > visible.size.height;
   if (!overflowX && !overflowY) return null;
@@ -98,11 +93,7 @@ export function fitWindowBounds(
   };
 }
 
-/**
- * Clamp the initial desktop window once on startup if it overflows the active display's work area
- * (for example, a 1480×920 default window on a 13" laptop, or bounds restored from a detached
- * larger monitor). Never overrides fitting restored bounds or maximized/full-screen modes.
- */
+/** Clamp an overflowing normal window once on startup without touching fitting or restored bounds. */
 export function useStartupWindowBoundsGuard(
   win: Pick<WindowRef, "state" | "setBounds"> | undefined,
 ) {
@@ -117,9 +108,8 @@ export function useStartupWindowBoundsGuard(
       state.minimized ||
       state.bounds.size.width <= 0 ||
       state.bounds.size.height <= 0
-    ) {
+    )
       return;
-    }
     checked = true;
     if (state.mode !== "normal") return;
     const fitted = fitWindowBounds(state.bounds, state.display.visibleBounds);
