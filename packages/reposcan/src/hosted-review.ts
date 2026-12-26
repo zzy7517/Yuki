@@ -129,14 +129,110 @@ export function detectPullRequestProvider(
 type Exec = NonNullable<WorkspaceOpsDeps["exec"]>;
 type Target = Pick<HostedReviewRequest, "root" | "repo" | "branch">;
 
+const REPO_CACHE_TTL_MS = 10 * 60_000;
+const REPO_CACHE_MISS_TTL_MS = 60_000;
+const REPO_CACHE_MAX = 64;
+const canonicalRepos = new WeakMap<
+  Exec,
+  Map<string, { repo: string | null; expiresAt: number }>
+>();
+
+function repoHost(repo: string): string {
+  const slash = repo.indexOf("/");
+  return (slash > 0 ? repo.slice(0, slash) : repo).toLowerCase();
+}
+
+function parseReviewUrl(url: string, lab: boolean) {
+  if (!isSafeHttpUrl(url)) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (parsed.search || parsed.hash) return;
+  const marker = lab ? "/-/merge_requests/" : "/pull/";
+  const at = parsed.pathname.lastIndexOf(marker);
+  if (at <= 0) return;
+  const repoPath = parsed.pathname.slice(0, at);
+  const id = parsed.pathname.slice(at + marker.length);
+  const validPath = lab
+    ? /^(\/[\w.-]+){2,}$/.test(repoPath)
+    : /^\/[\w.-]+\/[\w.-]+$/.test(repoPath);
+  if (!validPath || !/^[1-9]\d*$/.test(id)) return;
+  const number = Number(id);
+  if (!Number.isSafeInteger(number)) return;
+  return {
+    host: parsed.host.toLowerCase(),
+    repo: (parsed.host + repoPath).toLowerCase(),
+    number,
+  };
+}
+
 function reviewNumber(url: string, repo: string, lab: boolean) {
-  const prefix = repo + (lab ? "/-/merge_requests/" : "/pull/");
-  const path = url.replace(/^https?:\/\//, "");
-  if (!path.toLowerCase().startsWith(prefix.toLowerCase())) return;
-  const id = path.slice(prefix.length);
-  if (/^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)))
-    return Number(id);
-  return undefined;
+  const parsed = parseReviewUrl(url, lab);
+  return parsed?.repo === repo.toLowerCase() ? parsed.number : undefined;
+}
+
+function cachedGithubRepo(exec: Exec, repo: string): string | undefined {
+  const entry = canonicalRepos.get(exec)?.get(repo.toLowerCase());
+  return entry && entry.expiresAt > Date.now() && entry.repo
+    ? entry.repo
+    : undefined;
+}
+
+/** Confirm a same-host GitHub rename/transfer via `gh repo view`, cached per `exec`. */
+async function resolveGithubRepo(
+  root: string,
+  repo: string,
+  exec: Exec,
+): Promise<string | undefined> {
+  const key = repo.toLowerCase();
+  let cache = canonicalRepos.get(exec);
+  const cached = cache?.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.repo ?? undefined;
+  const reply = await exec(
+    "gh",
+    ["repo", "view", repo, "--json", "url"],
+    root,
+    {
+      timeoutMs: PR_CLI_TIMEOUT_MS,
+    },
+  );
+  let resolved: string | undefined;
+  if (reply.ok) {
+    try {
+      const data: unknown = JSON.parse(reply.stdout);
+      const candidate =
+        record(data) && typeof data.url === "string"
+          ? reviewRepo(data.url)
+          : undefined;
+      if (
+        candidate &&
+        repoHost(candidate) === repoHost(repo) &&
+        candidate.toLowerCase() !== key
+      ) {
+        resolved = candidate;
+      }
+    } catch {
+      resolved = undefined;
+    }
+  }
+  if (!cache) {
+    cache = new Map();
+    canonicalRepos.set(exec, cache);
+  }
+  cache.delete(key);
+  cache.set(key, {
+    repo: resolved ?? null,
+    expiresAt:
+      Date.now() + (resolved ? REPO_CACHE_TTL_MS : REPO_CACHE_MISS_TTL_MS),
+  });
+  if (cache.size > REPO_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return resolved;
 }
 
 function positive(value: unknown): value is number {
@@ -159,20 +255,36 @@ function sameProject(row: Record<string, unknown>, lab: boolean) {
 
 const OPEN_LIMIT = 100;
 
+function parseJsonRows(raw: string): unknown[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasRedirectCandidate(rows: readonly unknown[], repo: string): boolean {
+  const host = repoHost(repo);
+  const expected = repo.toLowerCase();
+  let otherSameHost = false;
+  for (const row of rows) {
+    if (!record(row) || typeof row.url !== "string") continue;
+    const parsed = parseReviewUrl(row.url, false);
+    if (!parsed || parsed.host !== host) continue;
+    if (parsed.repo === expected) return false;
+    otherSameHost = true;
+  }
+  return otherSameHost;
+}
+
 // undefined is an invalid response. Only null is evidence of absence.
-function parseReviews(
-  raw: string,
+function parseReviewRows(
+  rows: readonly unknown[],
   lab: boolean,
   target?: Target,
   strict = false,
 ): WorkspacePullRequestView | null | undefined {
-  let rows: unknown;
-  try {
-    rows = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (!Array.isArray(rows)) return;
   let open: WorkspacePullRequestView | null = null;
   let merged: WorkspacePullRequestView | null = null;
   for (const row of rows) {
@@ -216,6 +328,16 @@ function parseReviews(
   return open ?? merged;
 }
 
+function parseReviews(
+  raw: string,
+  lab: boolean,
+  target?: Target,
+  strict = false,
+): WorkspacePullRequestView | null | undefined {
+  const rows = parseJsonRows(raw);
+  return rows ? parseReviewRows(rows, lab, target, strict) : undefined;
+}
+
 export function parseGhPullRequests(raw: string) {
   return parseReviews(raw, false) ?? null;
 }
@@ -238,7 +360,9 @@ async function listReviews(
   exec: Exec,
   mode: "badge" | "open",
 ): Promise<HostedReviewReply> {
-  const { root, repo, branch } = target;
+  const { root, branch } = target;
+  const repo = cachedGithubRepo(exec, target.repo) ?? target.repo;
+  const effective = repo === target.repo ? target : { ...target, repo };
   const strict = mode === "open";
   const args = [
     "pr",
@@ -257,7 +381,20 @@ async function listReviews(
     timeoutMs: strict ? 15_000 : PR_CLI_TIMEOUT_MS,
   });
   if (!result.ok) return failure(result, false);
-  const pullRequest = parseReviews(result.stdout, false, target, strict);
+  const rows = parseJsonRows(result.stdout);
+  if (!rows) return { error: "pr_lookup_failed" };
+  let pullRequest = parseReviewRows(rows, false, effective, strict);
+  if (!pullRequest && hasRedirectCandidate(rows, repo)) {
+    const canonical = await resolveGithubRepo(root, repo, exec);
+    if (canonical) {
+      pullRequest = parseReviewRows(
+        rows,
+        false,
+        { ...effective, repo: canonical },
+        strict,
+      );
+    }
+  }
   return pullRequest === undefined
     ? { error: "pr_lookup_failed" }
     : { pullRequest };
@@ -346,6 +483,7 @@ export async function hostedReview(
     !create.title.trim()
   )
     return { error: "pr_create_failed" };
+  const effectiveRepo = cachedGithubRepo(exec, repo) ?? repo;
   const args = [
     "pr",
     "create",
@@ -358,7 +496,7 @@ export async function hostedReview(
     "--title",
     create.title,
     "--repo",
-    repo,
+    effectiveRepo,
   ];
   if (create.draft) args.push("--draft");
   const result = await exec("gh", args, root, {
@@ -366,18 +504,33 @@ export async function hostedReview(
     stdin: create.body,
   });
   if (!result.ok) return failure(result, true);
-  for (const url of result.stdout.split(/\s+/)) {
-    if (!isSafeHttpUrl(url)) continue;
-    const number = reviewNumber(url, repo, false);
-    if (number)
-      return {
-        pullRequest: {
-          number,
-          url,
-          title: create.title,
-          state: create.draft ? "draft" : "open",
-        },
-      };
+  const tokens = result.stdout.split(/\s+/);
+  const match = (targetRepo: string) => {
+    for (const url of tokens) {
+      const number = reviewNumber(url, targetRepo, false);
+      if (number) return { url, number };
+    }
+    return undefined;
+  };
+  let found = match(effectiveRepo);
+  if (
+    !found &&
+    tokens.some(
+      (t) => parseReviewUrl(t, false)?.host === repoHost(effectiveRepo),
+    )
+  ) {
+    const canonical = await resolveGithubRepo(root, effectiveRepo, exec);
+    if (canonical) found = match(canonical);
+  }
+  if (found) {
+    return {
+      pullRequest: {
+        number: found.number,
+        url: found.url,
+        title: create.title,
+        state: create.draft ? "draft" : "open",
+      },
+    };
   }
   return { error: "pr_create_failed" };
 }

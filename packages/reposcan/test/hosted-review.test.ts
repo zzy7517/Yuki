@@ -260,3 +260,142 @@ it("rejects an ambiguous open result rather than binding the first row", async (
     })),
   ).toEqual({ error: "pr_lookup_failed" });
 });
+
+it("resolves renamed GitHub repos via cached gh repo view while rejecting unconfirmed or cross-host redirects", async () => {
+  let repoViews = 0;
+  let lastRepoArg = "";
+  const exec = async (cmd: string, args: readonly string[]) => {
+    if (cmd === "gh" && args[0] === "repo") {
+      repoViews += 1;
+      return {
+        ok: true,
+        stdout: JSON.stringify({ url: "https://github.com/zzy7517/Yuki" }),
+      };
+    }
+    if (cmd === "gh" && args[0] === "pr" && args[1] === "create") {
+      return { ok: true, stdout: "https://github.com/zzy7517/Yuki/pull/375\n" };
+    }
+    lastRepoArg = args[args.indexOf("--repo") + 1] ?? "";
+    const head = args.find((a) => a.startsWith("--head="));
+    const rows =
+      head === "--head=yuki/task-442"
+        ? [
+            {
+              number: 999,
+              url: "https://github.com/zzy7517/Yuki/pull/999",
+              state: "OPEN",
+              headRefName: "yuki/task-442",
+              isCrossRepository: true,
+            },
+            {
+              number: 374,
+              url: "https://github.com/zzy7517/Yuki/pull/374",
+              state: "OPEN",
+              title: "Memory",
+              headRefName: "yuki/task-442",
+              isCrossRepository: false,
+            },
+          ]
+        : [
+            {
+              number: 370,
+              url: "https://github.com/zzy7517/Yuki/pull/370",
+              state: "MERGED",
+              headRefName: "yuki/task-433",
+              isCrossRepository: false,
+            },
+          ];
+    return { ok: true, stdout: JSON.stringify(rows) };
+  };
+  const deps = {
+    git: async () => ({
+      ok: true,
+      stdout: "git@github.com:zzy7517/Setsuna.git",
+      said: "",
+    }),
+    exec,
+  };
+
+  expect(
+    await workspacePullRequest(
+      { root: input.root, scope: "s", branch: "yuki/task-442" },
+      deps,
+    ),
+  ).toEqual({
+    pullRequest: {
+      number: 374,
+      url: "https://github.com/zzy7517/Yuki/pull/374",
+      state: "open",
+      title: "Memory",
+    },
+  });
+  expect(
+    await workspacePullRequest(
+      { root: input.root, scope: "s", branch: "yuki/task-433" },
+      deps,
+    ),
+  ).toMatchObject({ pullRequest: { number: 370, state: "merged" } });
+  expect(repoViews).toBe(1);
+  expect(lastRepoArg).toBe("github.com/zzy7517/Yuki");
+
+  expect(
+    await hostedReview(
+      {
+        root: input.root,
+        repo: "github.com/zzy7517/Setsuna",
+        branch: "yuki/task-442",
+      },
+      exec,
+    ),
+  ).toMatchObject({ pullRequest: { number: 374 } });
+  expect(
+    await hostedReview(
+      {
+        root: input.root,
+        repo: "github.com/zzy7517/Setsuna",
+        branch: "yuki/task-444",
+        create,
+      },
+      exec,
+    ),
+  ).toMatchObject({ pullRequest: { number: 375, state: "draft" } });
+  expect(repoViews).toBe(1);
+
+  // Reject both cross-host redirects and unconfirmed same-host repo mismatches.
+  for (const [remote, viewUrl, prUrl] of [
+    [
+      "git@github.com:team/demo.git",
+      "https://evil.example/team/demo",
+      "https://evil.example/team/demo/pull/5",
+    ],
+    [
+      "git@github.com:team/another.git",
+      "https://github.com/team/another",
+      "https://github.com/team/demo/pull/47",
+    ],
+  ] as const) {
+    expect(
+      await workspacePullRequest(
+        { root: input.root, scope: "s", branch: "topic" },
+        {
+          git: async () => ({ ok: true, stdout: remote, said: "" }),
+          exec: async (_cmd, args) => ({
+            ok: true,
+            stdout:
+              args[0] === "repo"
+                ? JSON.stringify({ url: viewUrl })
+                : JSON.stringify([
+                    {
+                      number: Number(prUrl.split("/").at(-1)),
+                      url: prUrl,
+                      state: "OPEN",
+                      headRefName: "topic",
+                      isCrossRepository: false,
+                    },
+                  ]),
+          }),
+        },
+      ),
+    ).toEqual({ pullRequest: null });
+  }
+});
