@@ -2093,3 +2093,162 @@ describe("Backend hardening regressions", () => {
     }
   });
 });
+
+describe("Interactive HTML integration", () => {
+  it("serves only manifest libraries and keeps guest content out of the host origin", async () => {
+    const h = createHarness();
+    const site = createSite({ version: "test", artifacts: h.artifacts });
+    const get = async (path: string, method = "GET") =>
+      site(new Request("http://unit.test/artifacts/" + path, { method }));
+    const library = await get("_libs/react.js");
+    expect(library?.status).toBe(200);
+    expect(library?.headers.get("content-type")).toContain("javascript");
+    expect(await library?.text()).toContain("React");
+    expect((await get("_libs/missing.js"))?.status).toBe(404);
+    expect((await get("_libs/%2e%2e%2findex.ts"))?.status).toBe(404);
+    expect(await get("_libs/react.js", "POST")).toBeUndefined();
+    const { artifact } = await h.artifacts.write({
+      title: "Offline",
+      kind: "html",
+      bytes: Buffer.from("hello"),
+      actor: { kind: "user", agentId: null },
+    });
+    const { asset } = await h.artifacts.asset(artifact.id, {
+      action: "put",
+      filename: "data.txt",
+      contentType: "text/plain",
+      contentBase64: Buffer.from("hello").toString("base64"),
+    });
+    const path = "_blob/" + asset?.id;
+    const answer = await get(path);
+    expect(answer?.headers.get("content-security-policy")).toContain("sandbox");
+    expect(answer?.headers.get("content-disposition")).toContain("attachment");
+    expect(await answer?.text()).toBe("hello");
+    expect(await (await get(path, "HEAD"))?.text()).toBe("");
+    h.artifacts.softDelete(artifact.id);
+    expect((await get(path))?.status).toBe(404);
+  });
+
+  it("creates a template from the authenticated client and transports compiled code independently from its source", async () => {
+    const h = createHarness();
+    const off = registerArtifactsWire({
+      wire: h.wire,
+      store: h.store,
+      artifacts: h.artifacts,
+      conversations: h.conversations,
+      timeline: h.timeline,
+      projects: new Projects(h.store),
+      workspaceWhere: async () => {
+        throw new Error("No checkout in a preview");
+      },
+    });
+    const call = async (action: string, args: Record<string, unknown>) =>
+      (
+        await h.wire.dispatch(
+          { op: "call", target: "artifacts", action, args },
+          { reply: () => undefined },
+        )
+      )?.result;
+    try {
+      const created = await call("createFromTemplate", {
+        type: "slides",
+        title: "Talk",
+      });
+      expect(created).toMatchObject({
+        artifact: { kind: "html", title: "Talk", currentVersion: 1 },
+      });
+      const source =
+        "export default function Panel(){ return <section>hello</section> }";
+      const written = await h.artifacts.write({
+        kind: "html",
+        title: "A",
+        actor: { kind: "user", agentId: null },
+        filename: "Panel.tsx",
+        bytes: Buffer.from(source),
+      });
+      const args = {
+        artifactId: written.artifact.id,
+        version: 1,
+        path: "Panel.tsx",
+      };
+      expect(await call("readSource", args)).toMatchObject({ text: source });
+      const result = await call("resource", args);
+      expect(result).toMatchObject({
+        done: true,
+        contentType: expect.stringContaining("javascript"),
+      });
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !("data" in result) ||
+        typeof result.data !== "string"
+      )
+        throw new Error("Missing resource chunk");
+      expect(Buffer.from(result.data, "base64").toString()).toContain(
+        "createElement",
+      );
+    } finally {
+      off();
+    }
+  });
+});
+
+it("scopes the one-use inspection URL to one immutable file set, without parent credentials or cross-artifact assets", async () => {
+  const { openCheckPreview } = await import("../src/artifacts/preview");
+  const h = createHarness();
+  const input = {
+    title: "Demo",
+    kind: "html",
+    filename: "index.html",
+    bytes: Buffer.from(
+      '<script src="/artifacts/_libs/react.js"></script><script src="demo.ts"></script>',
+    ),
+    actor: { kind: "user", agentId: null },
+  } as const;
+  const {
+    artifact: { id },
+  } = await h.artifacts.write({
+    ...input,
+    files: [
+      {
+        path: "demo.ts",
+        content: "const demo: number = 23; window.demo = demo;",
+      },
+    ],
+  });
+  const { artifact: other } = await h.artifacts.write(input);
+  const { asset } = await h.artifacts.asset(other.id, {
+    action: "put",
+    filename: "private.txt",
+    contentType: "text/plain",
+    contentBase64: "eA==",
+  });
+  const inspection = await openCheckPreview(h.artifacts, id, 1);
+  try {
+    const get = (path: string) => fetch(inspection.url + path);
+    const res = await get("");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-security-policy")).toContain(
+      "frame-src about:",
+    );
+    const html = await res.text();
+    expect(html).toContain('sandbox="allow-scripts allow-forms"');
+    expect(html).toContain(inspection.url + "_libs/react.js");
+    expect(html).not.toMatch(
+      /allow-same-origin|access-token|yuki_session|ShellToken/,
+    );
+    expect((await get("")).status).toBe(404);
+    expect((await get("_blob/" + asset?.id)).status).toBe(404);
+    expect((await get("state.json")).status).toBe(404);
+    expect((await get("%2e%2e%2fmeta.json")).status).toBe(404);
+    expect((await get("_libs/react.js")).status).toBe(200);
+    const js = await get("demo.ts");
+    expect(js.headers.get("content-type")).toContain("javascript");
+    expect(await js.text()).toContain("window.demo");
+    expect(
+      (await fetch(inspection.url + "demo.ts", { method: "POST" })).status,
+    ).toBe(404);
+  } finally {
+    await inspection.close();
+  }
+});

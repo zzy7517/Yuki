@@ -4,6 +4,7 @@
  * - Operations: all actions declared in `OPERATION_ACTIONS.artifacts`.
  */
 import {
+  ARTIFACT_TEMPLATES,
   isArtifactKind,
   isShowWidgetTool,
   MAX_BINARY_ARTIFACT_BYTES,
@@ -30,6 +31,8 @@ import type { Store } from "../store";
 import type { BoundCheckout, Owner } from "../tasks/task-workspace";
 import { op, publish, Refusal } from "../wire";
 import type { Artifacts } from "./index";
+import { resourceChunk } from "./preview";
+import { artifactTemplate } from "./templates";
 import { writeLocalArtifact } from "./workspace-io";
 
 const USER_ACTOR: ArtifactActor = { kind: "user", agentId: null };
@@ -406,6 +409,57 @@ export function registerArtifactsWire(deps: ArtifactWireDeps): () => void {
         await artifacts.readChunk(
           args.string("artifactId"),
           args.optionalInteger("version"),
+          args.optionalInteger("offset") ?? 0,
+        ),
+      { unordered: true },
+    ),
+
+    op(
+      wire,
+      "artifacts",
+      "createFromTemplate",
+      async (args): Promise<ArtifactResults["createFromTemplate"]> => {
+        const type = ARTIFACT_TEMPLATES.find(
+          (item) => item === args.string("type"),
+        );
+        if (!type) throw new Refusal("bad_args", "Unknown artifact template");
+        const starter = await artifactTemplate(
+          type,
+          args.optionalString("title"),
+        );
+        return artifacts.write({
+          kind: "html",
+          filename: "index.html",
+          title: starter.title,
+          bytes: Buffer.from(starter.html),
+          capabilities: starter.capabilities,
+          actor: USER_ACTOR,
+          projectId: args.optionalString("projectId"),
+        });
+      },
+    ),
+    op(
+      wire,
+      "artifacts",
+      "readSource",
+      async (args) =>
+        artifacts.readSource(
+          args.string("artifactId"),
+          args.integer("version"),
+          args.string("path"),
+        ),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "artifacts",
+      "resource",
+      async (args) =>
+        resourceChunk(
+          artifacts,
+          args.string("artifactId"),
+          args.integer("version"),
+          args.string("path"),
           args.optionalInteger("offset") ?? 0,
         ),
       { unordered: true },

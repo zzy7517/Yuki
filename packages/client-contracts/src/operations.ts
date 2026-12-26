@@ -118,6 +118,9 @@ export const OPERATION_ACTIONS = {
     "kvDelete",
     "kvClear",
     "kvList",
+    "createFromTemplate",
+    "readSource",
+    "resource",
   ],
   attachments: ["readChunk"],
   channels: [

@@ -34,6 +34,7 @@ export const GLOBAL_LEADER_SURVEY_TOOLS: ReadonlySet<string> = new Set([
   "inbox_unread",
   "list_schedules",
   "read_artifact",
+  "check_artifact",
   "list_artifacts",
   "memory_overview",
   "memory_sessions_list",

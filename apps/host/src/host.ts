@@ -666,9 +666,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     upgradeStatus: () => upgrade.status(),
     // The files messages carry are served by the module that keeps them (`attachments.ts`).
     attachments: { read: (id) => product.attachments.read(id) },
-    artifacts: {
-      readFile: (id, version) => product.artifacts.readFile(id, version),
-    },
+    artifacts: product.artifacts,
     allowedOrigin: access.allowedOrigin,
   });
   let pipe: PipeServer;

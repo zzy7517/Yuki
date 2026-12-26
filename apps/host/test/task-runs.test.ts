@@ -4464,6 +4464,7 @@ describe("the host's tools", () => {
       expect(listed).toEqual([
         "ask_leader",
         "ask_user",
+        "check_artifact",
         "comment_task",
         "create_subtask",
         "draft_task",
@@ -4594,6 +4595,7 @@ describe("the host's tools", () => {
         "answer_request",
         "archive_inbox",
         "cancel_request",
+        "check_artifact",
         "comment_task",
         "draft_task",
         "get_task",
