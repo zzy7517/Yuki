@@ -1,6 +1,5 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import type { HostTool } from "@botiverse/oar/mcp";
 import type {
   GlobalLeaderView,
   MemoryProvider,
@@ -9,19 +8,15 @@ import type {
   MemorySource,
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
-import type { Engine } from "../conversations/engine";
+import type { Conversations, Timeline } from "../conversations/store";
 import { describeConversation, directRecipient } from "../conversations/scope";
 import type { Wire } from "../pipe/wire-service";
 import {
-  HostPluginManager,
+  type HostPluginManager,
   type SessionConversationId,
   type SessionMemoryScope,
 } from "../plugins";
-import {
-  MEMORY_LOG_PLUGIN_ID,
-  MEMORY_LOG_TOOL_INSTRUCTIONS,
-  MemoryLogPlugin,
-} from "../plugins/memory-log";
+import { MEMORY_LOG_PLUGIN_ID, MemoryLogPlugin } from "../plugins/memory-log";
 import type { Projects } from "../projects";
 import type { Sessions } from "../sessions";
 import type { Settings } from "../settings";
@@ -32,7 +27,8 @@ import { LeaderMemory, PERSONAL, preferenceText, projectScope } from "./index";
 
 interface MemoryHost {
   store: Store;
-  engine: Pick<Engine, "timeline" | "conversations">;
+  conversations: Pick<Conversations, "get">;
+  timeline: Pick<Timeline, "get">;
   globalLeader: () => GlobalLeaderView | null;
   settings: Settings;
   projects: Pick<Projects, "get" | "list" | "requirePrimary">;
@@ -42,20 +38,15 @@ interface MemoryHost {
   ssh: Pick<SshHosts, "online">;
   primaryId: string;
   dataDir: string;
-  /** Shared host plugin manager; falls back to a local instance in isolated unit tests. */
-  plugins?: HostPluginManager;
+  plugins: HostPluginManager;
   warn: (line: string) => void;
-}
-
-export interface SessionMemoryToolResult {
-  tools: readonly HostTool[];
-  instructions?: string;
 }
 
 /** Collection, prompt injection, plugin MCP tools and the panel each have their own access rules. */
 export function productMemory({
   store,
-  engine,
+  conversations,
+  timeline,
   globalLeader,
   settings,
   projects,
@@ -65,25 +56,23 @@ export function productMemory({
   ssh,
   primaryId,
   dataDir,
-  plugins: sharedPlugins,
+  plugins,
   warn,
 }: MemoryHost): {
   memory: LeaderMemory;
-  plugins: HostPluginManager;
   memoryLog: MemoryLogPlugin;
-  memoryNote: Engine["memoryNote"];
+  memoryNote(
+    conversationId: string,
+    agentId: string,
+    messageId?: string,
+    options?: { fresh?: boolean },
+  ): Promise<string>;
   sessionMemoryScope: (context: {
     agentId: string;
     conversationId: SessionConversationId;
     projectId?: string;
     taskId?: string;
   }) => SessionMemoryScope | undefined;
-  sessionMemoryTools: (context: {
-    agentId: string;
-    conversationId: SessionConversationId;
-    projectId?: string;
-    taskId?: string;
-  }) => SessionMemoryToolResult;
   executionMemorySession: (
     context: {
       agentId: string;
@@ -100,8 +89,6 @@ export function productMemory({
   registerMemory: () => (() => void)[];
   disposeMemory: () => void;
 } {
-  const plugins = sharedPlugins ?? new HostPluginManager({ dataDir, warn });
-
   const activeBrowserProjects = () =>
     projects.list().filter((p) => p.kind === "project" && !p.archived);
 
@@ -205,7 +192,7 @@ export function productMemory({
     id: string,
     source?: MemorySource,
   ): string | undefined => {
-    const chat = engine.conversations.get(id);
+    const chat = conversations.get(id);
     if (!chat) return undefined;
     const project = projects.get(chat.projectId);
     const policy = describeConversation(chat, project, {
@@ -250,7 +237,7 @@ export function productMemory({
         : context.conversationId;
     const chat =
       resolvedConversationId !== null
-        ? engine.conversations.get(resolvedConversationId)
+        ? conversations.get(resolvedConversationId)
         : undefined;
     if (resolvedConversationId !== null && !chat) {
       return undefined;
@@ -325,7 +312,7 @@ export function productMemory({
     ) {
       return undefined;
     }
-    const execChat = engine.conversations.get(detail.executionConversationId);
+    const execChat = conversations.get(detail.executionConversationId);
     if (!execChat || execChat.archived) return undefined;
     const targetProject = projects.get(detail.projectId);
     if (
@@ -382,7 +369,7 @@ export function productMemory({
       return answer.text;
     },
     entry: (id) => {
-      const row = engine.timeline.get(id);
+      const row = timeline.get(id);
       if (
         !row ||
         row.author !== "user" ||
@@ -392,7 +379,7 @@ export function productMemory({
         !preferenceText(row.text)
       )
         return;
-      const chat = engine.conversations.get(row.conversationId);
+      const chat = conversations.get(row.conversationId);
       if (!chat) return;
       const project = projects.get(chat.projectId);
       const policy = describeConversation(chat, project, {
@@ -442,7 +429,7 @@ export function productMemory({
       view.enabled && (options?.fresh !== false || view.provider === "everos");
     const needLogIndex = view.logIndex?.enabled === true;
     if (!needLongTerm && !needLogIndex) return "";
-    const chat = engine.conversations.get(conversationId);
+    const chat = conversations.get(conversationId);
     if (!chat) return "";
     const project = projects.get(chat.projectId);
     if (!project) return "";
@@ -459,7 +446,7 @@ export function productMemory({
     ) {
       return "";
     }
-    const row = messageId ? engine.timeline.get(messageId) : undefined;
+    const row = messageId ? timeline.get(messageId) : undefined;
     if (
       messageId &&
       (!row ||
@@ -518,36 +505,6 @@ export function productMemory({
             )
           : "";
     }
-  }
-
-  function sessionMemoryTools(context: {
-    agentId: string;
-    conversationId: SessionConversationId;
-    projectId?: string;
-    taskId?: string;
-  }): SessionMemoryToolResult {
-    if (!plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
-      return { tools: [] };
-    }
-    const resolveMemoryScope = (): SessionMemoryScope | undefined =>
-      sessionMemoryScope(context);
-    const initialScope = resolveMemoryScope();
-    if (!initialScope) return { tools: [] };
-    const tools = plugins.sessionTools({
-      agentId: context.agentId,
-      conversationId: context.conversationId,
-      ...(context.projectId === undefined
-        ? {}
-        : { projectId: context.projectId }),
-      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
-      memoryScope: initialScope,
-      resolveMemoryScope,
-    });
-    if (tools.length === 0) return { tools: [] };
-    return {
-      tools,
-      instructions: MEMORY_LOG_TOOL_INSTRUCTIONS,
-    };
   }
 
   const parseSourceIds = (raw: unknown): number[] =>
@@ -617,7 +574,7 @@ export function productMemory({
         ) {
           throw new Refusal("invalid_source", "Choose a valid memory source.");
         }
-        const chat = engine.conversations.get(id);
+        const chat = conversations.get(id);
         const project = chat ? projects.get(chat.projectId) : undefined;
         const policy = chat
           ? describeConversation(chat, project, {
@@ -1003,11 +960,9 @@ export function productMemory({
 
   return {
     memory,
-    plugins,
     memoryLog,
     memoryNote,
     sessionMemoryScope,
-    sessionMemoryTools,
     executionMemorySession,
     registerMemory,
     disposeMemory,

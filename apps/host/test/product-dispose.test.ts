@@ -5,7 +5,8 @@ import { MachineResourceService } from "../src/machine-resources";
 import { RustAccelerationService } from "../src/rust-acceleration";
 import { SshHosts } from "../src/ssh/hosts";
 import { expect, it, vi } from "vitest";
-import { registryOf, World } from "./world";
+import type { TaskResults } from "@yuki/client-contracts";
+import { CLAUDE, registryOf, World } from "./world";
 
 it("releases product operations before the host closes its wire", async () => {
   const world = await World.start({ runtimes: registryOf(), timer: false });
@@ -23,6 +24,9 @@ it("releases product operations before the host closes its wire", async () => {
 
     const { engine } = world.host.product;
     const events = {
+      tasks: world.host.product.tasks,
+      overview: vi.fn(),
+      onCreated: vi.fn(),
       onWorking: vi.fn(),
       onReply: vi.fn(),
       onEnd: vi.fn(),
@@ -37,6 +41,35 @@ it("releases product operations before the host closes its wire", async () => {
         `unknown op: ${target}.${action}`,
       );
     }
+  } finally {
+    await world.stop();
+  }
+});
+
+it("does not route a task chat through a disconnected product", async () => {
+  const world = await World.start({
+    runtimes: registryOf(CLAUDE),
+    timer: false,
+  });
+  try {
+    const { agent, conversation } = await world.chat();
+    const { tasks } = await world.call<TaskResults["create"]>(
+      "tasks",
+      "create",
+      {
+        conversationId: conversation.id,
+        status: "backlog",
+        tasks: [{ title: "Check ownership", assignee: agent.id }],
+      },
+    );
+    const { engine } = world.host.product;
+    const taskId = tasks[0]!.id;
+    const chat = engine.conversations.require(
+      engine.conversations.taskChatId(taskId)!,
+    );
+    expect(engine.attachmentOwner(chat)).toEqual({ kind: "task", id: taskId });
+    world.host.product.dispose();
+    expect(() => engine.attachmentOwner(chat)).toThrow(/not connected/);
   } finally {
     await world.stop();
   }

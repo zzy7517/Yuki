@@ -28,6 +28,32 @@ import {
 import { legacyHistory, taskRequest } from "./history";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
+/** Workspace chat lists need task labels without loading each task and its runs. */
+export function workspaceTaskLabels(store: Store, taskIds: readonly string[]) {
+  const labels = new Map<
+    string,
+    { number: number; title: string; archived: boolean }
+  >();
+  if (!taskIds.length) return labels;
+  const rows = store.all<{
+    id: string;
+    number: number;
+    title: string;
+    archived_at: number | null;
+  }>(
+    "SELECT id, number, title, archived_at FROM task WHERE id IN (SELECT value FROM json_each(?))",
+    JSON.stringify(taskIds),
+  );
+  for (const row of rows) {
+    labels.set(row.id, {
+      number: Number(row.number),
+      title: row.title,
+      archived: row.archived_at !== null,
+    });
+  }
+  return labels;
+}
+
 /** The board schedules work and owns the working directory. The transcript, including
  * live replies, belongs to a private one-member conversation. Opening it never runs a task. */
 export class TaskChats {

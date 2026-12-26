@@ -84,8 +84,6 @@ interface ViewDeps {
   projects: Pick<Projects, "get">;
   /** What can be done in a chat, as the engine decides it. */
   abilities: (conversation: ConversationRecord) => ChatAbilities;
-  /** Task metadata for task-workspace free chats (`workspaceTask` summary projection). */
-  workspaceTask?: (taskId: string) => WorkspaceTaskMeta | undefined;
   /** Batch task metadata lookup for `summaries()` to avoid per-row queries. */
   workspaceTasks?: (
     taskIds: readonly string[],
@@ -109,7 +107,6 @@ export class Views {
   readonly #timeline: Timeline;
   readonly #projects: Pick<Projects, "get">;
   readonly #abilities: ViewDeps["abilities"];
-  readonly #workspaceTask: ViewDeps["workspaceTask"];
   readonly #workspaceTasks: ViewDeps["workspaceTasks"];
   readonly #pendingMemberStatus: ViewDeps["pendingMemberStatus"];
   readonly #queuedEditLease: ViewDeps["queuedEditLease"];
@@ -119,7 +116,6 @@ export class Views {
     this.#timeline = deps.timeline;
     this.#projects = deps.projects;
     this.#abilities = deps.abilities;
-    this.#workspaceTask = deps.workspaceTask;
     this.#workspaceTasks = deps.workspaceTasks;
     this.#pendingMemberStatus = deps.pendingMemberStatus;
     this.#queuedEditLease = deps.queuedEditLease;
@@ -133,7 +129,7 @@ export class Views {
     const policy = describeConversation(conversation, project);
     if (policy.workspace.kind !== "task_workspace") return undefined;
     const { taskId, directoryId } = policy.workspace;
-    const meta = batch?.get(taskId) ?? this.#workspaceTask?.(taskId);
+    const meta = (batch ?? this.#workspaceTasks?.([taskId]))?.get(taskId);
     return {
       taskId,
       directoryId: directoryId ?? conversation.directoryIds[0] ?? "",

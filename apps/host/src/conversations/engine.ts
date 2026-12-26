@@ -24,22 +24,14 @@
  * - What a turn does belongs to the chat of that turn: its tools, its directories, what it
  *   spends and what it posts. Nothing is read off a mutable "current chat".
  */
-import { IN_FLIGHT } from "./message-queries";
+import { ENDED, IN_FLIGHT } from "./message-queries";
 import type { ChatAbilities } from "@yuki/client-contracts";
-import type {
-  InputImage,
-  InputOrigin,
-  UserQuestionAnswer,
-} from "@botiverse/oar";
+import type { InputImage, InputOrigin } from "@botiverse/oar";
 import {
   isPictureType,
   messageArtifactCitationsOf,
-  type ChatAnswer,
   type ChatAsk,
-  type InboxResponse,
-  type InteractionView,
   type MessageArtifactCitation,
-  type MessageStatus,
   type MessageView,
   type SendResult,
 } from "@yuki/client-contracts";
@@ -101,6 +93,7 @@ import { bareCompact, pluginSlash, runtimeSlash } from "./slash";
 import { describeConversation, directRecipient, isSoloChat } from "./scope";
 import type { ConversationDraft, ForkDraftSpec } from "./drafts";
 
+import { ConversationQuestions } from "./questions";
 import { ConversationQueue } from "./queue";
 import { ConversationRecipients } from "./recipients";
 import { joinedReplyOf } from "./joined-replies";
@@ -113,10 +106,10 @@ import {
 import { replyOf } from "./reply";
 import {
   type ConversationRecord,
-  Conversations,
+  type Conversations,
   type MessageRecord,
   RESTART_TEXT,
-  Timeline,
+  type Timeline,
   WAKE_BUDGET,
 } from "./store";
 
@@ -210,7 +203,23 @@ interface SendInput {
   channel?: import("../channels/mark").ChannelMark | undefined;
 }
 
-interface ConversationEvents {
+interface ConversationProduct {
+  tasks: {
+    scheduleFor(
+      conversation: ConversationRecord,
+    ): ConversationSchedule | undefined;
+    workspaceLocation(
+      taskId: string,
+      directoryId: string | undefined,
+      agent: AgentSnapshot,
+    ): Promise<{ cwd: string; machineId: string }>;
+  };
+  overview(who: {
+    agentId: string;
+    conversationId: string | null;
+    projectId: string | null;
+  }): string | undefined;
+  onCreated(conversationId: string): void;
   onWorking(reply: MessageRecord, conversation: ConversationRecord): void;
   onReply(reply: MessageRecord, conversation: ConversationRecord): void;
   onEnd(reply: MessageRecord): void;
@@ -230,14 +239,8 @@ export interface EngineDeps {
     project: ProjectRecord,
     machineId?: string,
   ): Promise<ProjectWorkspace>;
-  workspaceLocation?: (
-    taskId: string,
-    directoryId: string | undefined,
-    agent: AgentSnapshot,
-  ) => Promise<{ cwd: string; machineId: string }>;
-  scheduleFor(
-    conversation: ConversationRecord,
-  ): ConversationSchedule | undefined;
+  conversations: Conversations;
+  timeline: Timeline;
   store: Store;
   agents: Agents;
   projects: Projects;
@@ -280,13 +283,6 @@ export interface EngineDeps {
   /** The inbox moved: a direct chat is waiting on a runtime question, or no longer is. */
   onAsks?: (() => void) | undefined;
   /**
-   * A conversation was made, with the first message that asked for it: it is a target of its own from now
-   * on (`product.ts`). Never waited for.
-   */
-  onCreated?: ((conversationId: string) => void) | undefined;
-  /** Told after the rows a host that stopped left are taken up (`recover`): what is kept elsewhere is taken up too (`collab/`). */
-  onRecover?: (() => void) | undefined;
-  /**
    * The global Leader's free chat, if one is bound (`ADR-0004`, `ADR-0005`): used to tell the
    * agent in that door that it coordinates across projects rather than editing repos directly.
    */
@@ -295,19 +291,6 @@ export interface EngineDeps {
     | undefined;
   /** User-configured global Leader standing instructions (`leader.instructions`), injected statically via `appendSystemPrompt`. */
   leaderInstructions?: (() => string) | undefined;
-  /**
-   * The line a Leader is told at the top of each of its turns (`ADR-0004`, `tasks/standing.ts`):
-   * counts of where the tasks of the projects it leads stand. Asked with the turn's own agent,
-   * chat and project, and it says itself whether the agent is anybody's Leader there. Undefined
-   * for a turn of nobody's Leader.
-   */
-  overview?:
-    | ((who: {
-        agentId: string;
-        conversationId: string | null;
-        projectId: string | null;
-      }) => string | undefined)
-    | undefined;
   /**
    * Bounded incremental task facts delta (`tasks/leader-facts-delta.ts`) injected at the start of
    * a Leader's user-triggered turn, with cursor advancement deferred until the runtime starts the
@@ -352,13 +335,6 @@ function isEmptyStoppedReply(row: MessageRecord): boolean {
   return true;
 }
 
-/** Statuses a reply has left for good. */
-const ENDED: ReadonlySet<MessageStatus> = new Set([
-  "done",
-  "failed",
-  "stopped",
-]);
-
 /** Standing role guidance given to the global Leader in its home door chat. */
 const GLOBAL_LEADER_ROLE = [
   "You are the global Leader across projects. Never edit files, run commands, or read project repository files in this chat—even if your runtime exposes native file or shell tools, or the user asks you to do it here.",
@@ -375,8 +351,6 @@ const CHAT_DISPATCH_ROLE = [
 
 export class Engine {
   readonly #projectWorkspace: EngineDeps["projectWorkspace"];
-  readonly #workspaceLocation: EngineDeps["workspaceLocation"];
-  readonly #scheduleFor: EngineDeps["scheduleFor"];
   readonly #store: Store;
   readonly #conversations: Conversations;
   readonly #recipients: ConversationRecipients;
@@ -419,7 +393,7 @@ export class Engine {
   readonly #clearing = new Map<string, Promise<void>>();
   /** Whether a member's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
   readonly #files: AgentFiles;
-  #events: ConversationEvents | undefined;
+  #product: ConversationProduct | undefined;
   /** Subscribers notified once a conversation lane finishes its active work and becomes idle. */
   readonly #onLaneSettled = new Set<
     (conversationId: string, agentId?: string) => void
@@ -446,22 +420,13 @@ export class Engine {
   readonly #running = new Map<string, Running>();
   /** Native fork anchors carried from a committed fork draft to its first turn. */
   readonly #pendingForks = new Map<string, ForkDraftSpec>();
-  readonly #onAsks: (() => void) | undefined;
-  readonly #onCreated: ((conversationId: string) => void) | undefined;
-  readonly #onRecover: (() => void) | undefined;
   readonly #globalLeader: EngineDeps["globalLeader"];
   readonly #leaderInstructions: EngineDeps["leaderInstructions"];
   readonly #memoryNote: EngineDeps["memoryNote"];
-  readonly #overview: EngineDeps["overview"];
   readonly #factsDelta: EngineDeps["factsDelta"];
   readonly #reports: EngineDeps["reports"];
   readonly #pluginSlashNames: EngineDeps["pluginSlashNames"];
-  readonly #answeringAsks = new Set<string>();
-  /** A direct chat's runtime question, by the reply that was running when it was asked. */
-  readonly #asks = new Map<
-    string,
-    { view: InteractionView; ask: ChatAsk; createdAt: number }
-  >();
+  readonly questions: ConversationQuestions;
   readonly #now: () => number;
   readonly #editLocks: QueuedEditLocks;
   readonly #nativeHeldReplies = new Set<string>();
@@ -476,13 +441,11 @@ export class Engine {
       leaseMs: QUEUED_EDIT_LEASE_MS,
     });
     this.#projectWorkspace = deps.projectWorkspace;
-    this.#workspaceLocation = deps.workspaceLocation;
-    this.#scheduleFor = deps.scheduleFor;
     this.#store = deps.store;
     this.queue = new ConversationQueue(deps.store);
-    this.#conversations = new Conversations(deps.store, deps);
+    this.#conversations = deps.conversations;
     this.#recipients = new ConversationRecipients(deps, this.#conversations);
-    this.#timeline = new Timeline(deps.store, deps);
+    this.#timeline = deps.timeline;
     this.#steers = new SteerDeliveries(
       deps.store,
       this.#timeline,
@@ -507,25 +470,40 @@ export class Engine {
       takesImages: (runtimeId, machineId, sessionId) =>
         deps.sessions.takesImages(runtimeId, machineId, sessionId),
     });
-    this.#onAsks = deps.onAsks;
-    this.#onCreated = deps.onCreated;
-    this.#onRecover = deps.onRecover;
+    this.questions = new ConversationQuestions({
+      timeline: deps.timeline,
+      conversations: deps.conversations,
+      sessions: deps.sessions,
+      sessionId: (chat, agent) =>
+        this.#running.get(laneKey(chat, agent))?.sessionId,
+      changed: deps.changed,
+      onAsks: deps.onAsks,
+    });
     this.#globalLeader = deps.globalLeader;
     this.#leaderInstructions = deps.leaderInstructions;
     this.#memoryNote = deps.memoryNote;
-    this.#overview = deps.overview;
     this.#factsDelta = deps.factsDelta;
     this.#reports = deps.reports;
     this.#pluginSlashNames = deps.pluginSlashNames;
   }
 
-  /** The product connects the consumers together before recovery starts. */
-  connectProduct(events: ConversationEvents): () => void {
-    if (this.#events) throw new Error("Conversation events already connected");
-    this.#events = events;
+  /** Tasks need the engine to construct their scheduler. Connect it before recovery. */
+  connectProduct(product: ConversationProduct): () => void {
+    if (this.#product)
+      throw new Error("Conversation product already connected");
+    this.#product = product;
     return () => {
-      if (this.#events === events) this.#events = undefined;
+      if (this.#product === product) this.#product = undefined;
     };
+  }
+
+  #scheduleFor(conversation: ConversationRecord) {
+    if (
+      !this.#product &&
+      (conversation.taskId || conversation.scope === "task")
+    )
+      throw new Error("Task scheduler not connected");
+    return this.#product?.tasks.scheduleFor(conversation);
   }
 
   attachmentOwner(conversation: ConversationRecord) {
@@ -572,7 +550,7 @@ export class Engine {
 
   /** Publish once the transaction creating (or restoring) the chat has committed. */
   publishConversation(conversationId: string): void {
-    this.#onCreated?.(conversationId);
+    this.#product?.onCreated(conversationId);
   }
 
   /* ---------------------------------------------------------------- send */
@@ -839,7 +817,7 @@ export class Engine {
     project: ProjectRecord,
   ): string {
     try {
-      const note = this.#overview?.({
+      const note = this.#product?.overview({
         agentId: agent.id,
         conversationId,
         projectId: project.id,
@@ -1061,7 +1039,7 @@ export class Engine {
     this.#changed([conversation.id]);
     // After the row is written, whichever way the words came (a client's call, or a chat
     // platform's): a chat of one is named after the first thing said in it. Never waited for.
-    if (!scheduler) this.#events?.onUserMessage(conversation.id, message.id);
+    if (!scheduler) this.#product?.onUserMessage(conversation.id, message.id);
     return this.#steers.result(this.#timeline.get(message.id) ?? message);
   }
 
@@ -1176,7 +1154,6 @@ export class Engine {
     for (const replyId of crashedReplies) {
       this.#maybeContinueInterruptedChat(replyId);
     }
-    this.#onRecover?.();
   }
 
   /** Rejoin any ordinary chat turns left running on `machineId` once its daemon is online. */
@@ -1194,7 +1171,7 @@ export class Engine {
   }
 
   #stopAwayReply(reply: MessageRecord): void {
-    this.#dropAsk(reply.id);
+    this.questions.drop(reply.id);
     if (this.#timeline.transition(reply.id, ["stopping"], "stopped")) {
       this.#ended(reply.id);
       this.#changed([reply.conversationId]);
@@ -1203,7 +1180,7 @@ export class Engine {
 
   #failRestart(reply: MessageRecord): void {
     const current = this.#timeline.get(reply.id);
-    this.#dropAsk(reply.id);
+    this.questions.drop(reply.id);
     if (current === undefined || ENDED.has(current.status)) return;
     const base = { ...current.data };
     delete base.ask;
@@ -2014,7 +1991,7 @@ export class Engine {
           this.#timeline.setData(reply.id, { ...row.data, runFrom });
           this.#timeline.transition(reply.id, ["queued"], "working");
           this.#conversations.setSeen(conversation.id, agentId, trigger.seq);
-          this.#events?.onWorking(
+          this.#product?.onWorking(
             this.#timeline.get(reply.id) ?? reply,
             conversation,
           );
@@ -2026,7 +2003,7 @@ export class Engine {
           );
           this.#changed([conversation.id]);
         },
-        onAsk: (ask) => this.#asked(conversation.id, reply.id, ask),
+        onAsk: (ask) => this.questions.observe(conversation.id, reply.id, ask),
       },
       images,
     );
@@ -2735,12 +2712,12 @@ export class Engine {
       const location =
         ws.kind === "task_workspace"
           ? await (async () => {
-              if (!this.#workspaceLocation)
+              if (!this.#product)
                 throw new Refusal(
                   "no_workspace",
                   "This workspace is unavailable",
                 );
-              const resolved = await this.#workspaceLocation(
+              const resolved = await this.#product.tasks.workspaceLocation(
                 ws.taskId,
                 ws.directoryId,
                 agent,
@@ -3189,7 +3166,7 @@ export class Engine {
       target.onWorking?.();
       this.#changed([target.conversation.id]);
       if (!this.#scheduleFor(target.conversation))
-        this.#events?.onWorking(
+        this.#product?.onWorking(
           this.#timeline.get(running.replyId) ?? target.reply,
           target.conversation,
         );
@@ -3242,7 +3219,11 @@ export class Engine {
         ...(target
           ? {
               onAsk: (ask: ChatAsk | null) =>
-                this.#asked(target.conversation.id, running.replyId, ask),
+                this.questions.observe(
+                  target.conversation.id,
+                  running.replyId,
+                  ask,
+                ),
             }
           : {}),
       };
@@ -3372,200 +3353,6 @@ export class Engine {
     }
   }
 
-  /** Native questions waiting in a direct or task chat, alongside durable task questions. */
-  pendingAsks(): InteractionView[] {
-    return [...this.#asks.values()].map((one) => one.view);
-  }
-
-  /**
-   * Answer one of those, when `id` is one. Undefined when the id is a task's question instead.
-   * The runtime is told with `Session.answerQuestion`, and the turn goes on.
-   */
-  async answerListed(
-    id: string,
-    response: InboxResponse,
-  ): Promise<{ interaction: InteractionView; answered: boolean } | undefined> {
-    const held = [...this.#asks.entries()].find(
-      ([, one]) => one.view.id === id,
-    );
-    if (held === undefined) return undefined;
-    const [messageId, one] = held;
-    const row = this.#timeline.get(messageId);
-    const answered = await this.#answer(
-      row?.conversationId ?? one.view.conversationId ?? "",
-      messageId,
-      inboxAnswer(one.ask, response),
-    );
-    return {
-      interaction: {
-        ...one.view,
-        status: answered
-          ? response.kind === "none"
-            ? "canceled"
-            : "answered"
-          : one.view.status,
-        answer: answered ? response : null,
-        revision: one.view.revision + 1,
-        updatedAt: Date.now(),
-      },
-      answered,
-    };
-  }
-
-  /** Answer the question on a reply. False when that question is no longer waiting. */
-  async answerAsk(input: {
-    conversationId: string;
-    messageId: string;
-    requestId: string;
-    answer: ChatAnswer;
-  }): Promise<{ answered: boolean }> {
-    const held = this.#asks.get(input.messageId);
-    const row = this.#timeline.get(input.messageId);
-    if (
-      held === undefined ||
-      held.ask.requestId !== input.requestId ||
-      row?.conversationId !== input.conversationId
-    )
-      return { answered: false };
-    return {
-      answered: await this.#answer(
-        input.conversationId,
-        input.messageId,
-        runtimeAnswer(held.ask, input.answer),
-      ),
-    };
-  }
-
-  /** The runtime asked something during this reply, or took the question back. */
-  #asked(conversationId: string, replyId: string, ask: ChatAsk | null): void {
-    if (ask === null) {
-      this.#clearWaiting(replyId);
-      return;
-    }
-    const row = this.#timeline.get(replyId);
-    if (row === undefined || ENDED.has(row.status)) return;
-    const previous = this.#asks.get(replyId);
-    const createdAt =
-      previous?.ask.requestId === ask.requestId
-        ? previous.createdAt
-        : Date.now();
-    const revision = (previous?.view.revision ?? 0) + 1;
-    const sessionId =
-      row.agentId === null
-        ? ""
-        : (this.#running.get(laneKey(conversationId, row.agentId))?.sessionId ??
-          "");
-    this.#timeline.setData(replyId, { ...row.data, ask });
-    if (row.status === "working")
-      this.#timeline.transition(replyId, ["working"], "waiting_for_input");
-    this.#asks.set(replyId, {
-      ask,
-      createdAt,
-      view: askView(
-        replyId,
-        conversationId,
-        row.agentId,
-        sessionId,
-        ask,
-        createdAt,
-        revision,
-        this.#conversations.get(conversationId)?.taskId,
-      ),
-    });
-    this.#changed([conversationId]);
-    this.#onAsks?.();
-  }
-
-  /** Give the runtime the person's answer. False when nothing is waiting on it any more. */
-  async #answer(
-    conversationId: string,
-    messageId: string,
-    answer: UserQuestionAnswer,
-  ): Promise<boolean> {
-    const row = this.#timeline.get(messageId);
-    const held = this.#asks.get(messageId);
-    if (
-      row === undefined ||
-      held === undefined ||
-      row.conversationId !== conversationId ||
-      row.status !== "waiting_for_input"
-    )
-      return false;
-    const requestId = held.ask.requestId;
-    const sessionId =
-      row.agentId === null
-        ? undefined
-        : this.#running.get(laneKey(row.conversationId, row.agentId))
-            ?.sessionId;
-    // A fresh snapshot of the same native request can replace held during the await.
-    if (this.#answeringAsks.has(held.view.id)) {
-      return false;
-    }
-    this.#answeringAsks.add(held.view.id);
-    let outcome = null;
-    try {
-      outcome =
-        sessionId === undefined
-          ? null
-          : await this.#sessions.answerQuestion(sessionId, requestId, answer);
-    } finally {
-      this.#answeringAsks.delete(held.view.id);
-    }
-    if (outcome === null)
-      throw new Refusal("unavailable", "the session cannot take an answer now");
-    if (outcome.kind === "rejected") {
-      if (
-        outcome.code === "already_resolved" ||
-        outcome.code === "unknown_request"
-      ) {
-        this.#clearWaiting(messageId, requestId);
-        return false;
-      }
-      throw new Refusal(outcome.code, outcome.reason);
-    }
-    this.#clearWaiting(messageId, requestId);
-    return true;
-  }
-
-  /** The question is over: the reply goes back to working, and the inbox drops it. */
-  #clearWaiting(messageId: string, expectedRequestId?: string): void {
-    const current = this.#asks.get(messageId);
-    if (
-      expectedRequestId !== undefined &&
-      current !== undefined &&
-      current.ask.requestId !== expectedRequestId
-    )
-      return;
-    const row = this.#timeline.get(messageId);
-    if (
-      expectedRequestId !== undefined &&
-      current === undefined &&
-      row?.data.ask !== undefined &&
-      typeof row.data.ask === "object" &&
-      row.data.ask !== null &&
-      "requestId" in row.data.ask &&
-      row.data.ask.requestId !== expectedRequestId
-    )
-      return;
-    const had = this.#asks.delete(messageId);
-    if (row !== undefined && row.data.ask !== undefined) {
-      const data = { ...row.data };
-      delete data.ask;
-      this.#timeline.setData(messageId, data);
-    }
-    if (row?.status === "waiting_for_input")
-      this.#timeline.transition(messageId, ["waiting_for_input"], "working");
-    if (row !== undefined && (had || row.data.ask !== undefined))
-      this.#changed([row.conversationId]);
-    if (had) this.#onAsks?.();
-  }
-
-  /** The turn ended with a question still up: the inbox drops it. The row's own write drops `ask`. */
-  #dropAsk(messageId: string): void {
-    if (!this.#asks.delete(messageId)) return;
-    this.#onAsks?.();
-  }
-
   /** Resolve once per turn so the cwd, prompt and runtime options always agree. */
   #directoriesOf(
     conversation: ConversationRecord,
@@ -3692,7 +3479,7 @@ export class Engine {
     failure?: ReturnType<typeof explain>,
   ): void {
     const current = this.#timeline.get(reply.id);
-    this.#dropAsk(reply.id);
+    this.questions.drop(reply.id);
     // Ended by something else on the way (the host closing): what the run says then is nobody's.
     if (current === undefined || ENDED.has(current.status)) return;
     const base = { ...current.data };
@@ -3753,7 +3540,7 @@ export class Engine {
       if (!scheduler && outcome.end.status === "completed") {
         const finished = this.#timeline.get(reply.id) ?? reply;
         this.#wake(finished, agent, conversation);
-        this.#events?.onReply(finished, conversation);
+        this.#product?.onReply(finished, conversation);
       }
     }
     this.#ended(reply.id);
@@ -3762,7 +3549,7 @@ export class Engine {
   /** The run could not be made at all: the runtime is not there, or would not open the conversation. */
   #failed(reply: MessageRecord, error: unknown): void {
     const current = this.#timeline.get(reply.id);
-    this.#dropAsk(reply.id);
+    this.questions.drop(reply.id);
     if (current === undefined || ENDED.has(current.status)) return;
     const base = { ...current.data };
     delete base.ask;
@@ -3792,7 +3579,7 @@ export class Engine {
   #ended(id: string): void {
     const finished = this.#timeline.get(id);
     if (finished !== undefined && ENDED.has(finished.status)) {
-      this.#events?.onEnd(finished);
+      this.#product?.onEnd(finished);
       if (
         finished.agentId !== null &&
         !this.isLaneBusy(finished.conversationId, finished.agentId)
@@ -4344,91 +4131,4 @@ export async function settlesWithin(
   } finally {
     clearTimeout(timer);
   }
-}
-
-/** The person's answer, limited to the questions the runtime actually asked. */
-function runtimeAnswer(ask: ChatAsk, answer: ChatAnswer): UserQuestionAnswer {
-  if (answer.kind === "declined")
-    return answer.reason === undefined
-      ? { kind: "declined" }
-      : { kind: "declined", reason: answer.reason };
-  const ids = new Set(ask.questions.map((question) => question.id));
-  const answers: Record<
-    string,
-    { selected?: readonly string[]; text?: string }
-  > = {};
-  for (const [id, given] of Object.entries(answer.answers)) {
-    if (!ids.has(id)) continue;
-    answers[id] = {
-      ...(given.selected === undefined ? {} : { selected: given.selected }),
-      ...(given.text === undefined ? {} : { text: given.text }),
-    };
-  }
-  return { kind: "answered", answers };
-}
-
-/** What the inbox's card sends, as the one answer `Session.answerQuestion` takes. */
-function inboxAnswer(
-  ask: ChatAsk,
-  response: InboxResponse,
-): UserQuestionAnswer {
-  if (response.kind === "none") return { kind: "declined" };
-  const target =
-    ask.questions.find((question) => (question.options?.length ?? 0) > 0) ??
-    ask.questions[0];
-  if (target === undefined) return { kind: "declined" };
-  if (response.kind === "freeform")
-    return {
-      kind: "answered",
-      answers: { [target.id]: { text: response.text } },
-    };
-  const comment = response.comment?.trim() ?? "";
-  return {
-    kind: "answered",
-    answers: {
-      [target.id]: {
-        selected: response.selections,
-        ...(comment === "" ? {} : { text: comment }),
-      },
-    },
-  };
-}
-
-/** The question as the inbox already draws one (`InteractionView`). */
-function askView(
-  messageId: string,
-  conversationId: string,
-  agentId: string | null,
-  sessionId: string,
-  ask: ChatAsk,
-  createdAt: number,
-  revision: number,
-  taskId?: string,
-): InteractionView {
-  const only = ask.questions.length === 1 ? ask.questions[0] : undefined;
-  return {
-    id: `ask:${messageId}:${ask.requestId}`,
-    ask,
-    ...(taskId ? { taskId } : {}),
-    sessionId,
-    questionId: ask.requestId,
-    agentId,
-    conversationId,
-    replyId: messageId,
-    prompt: ask.questions
-      .map((question) =>
-        question.header === undefined
-          ? question.question
-          : `${question.header}\n${question.question}`,
-      )
-      .join("\n\n"),
-    ...(only?.header === undefined ? {} : { context: only.header }),
-    options: only?.options?.map((option) => option.label) ?? [],
-    multi: only?.multiSelect === true,
-    status: "pending",
-    answer: null,
-    revision,
-    createdAt,
-    updatedAt: Date.now(),
-  };
 }
