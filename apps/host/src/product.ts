@@ -2771,7 +2771,7 @@ export function registerProduct(deps: ProductDeps): Product {
       return { conversation: conversationNow(id) };
     }),
     // A second window opening the home page must get the same chat. The choice, creation and
-    // binding are a single write. Only setGlobalLeader can point the entry at a different chat.
+    // binding are a single write.
     op(wire, "conversations", "ensureGlobalLeader", (args) => {
       const result = store.transaction(() => {
         const existing = globalLeader();
@@ -2831,22 +2831,6 @@ export function registerProduct(deps: ProductDeps): Product {
       wire.pushNow("channels");
       moved([id]);
       return { globalLeader: { conversationId: id, agentId: next.id } };
-    }),
-    /**
-     * The free chat that is the global Leader's door, or none. The chat is not copied or moved:
-     * it is the one it was, and its agent coordinates across projects from it.
-     */
-    op(wire, "conversations", "setGlobalLeader", (args) => {
-      const asked = args.nullableString("conversationId") ?? null;
-      if (asked !== null && !leaderEntry(engine.conversations.require(asked)))
-        throw new Refusal(
-          "not_a_free_chat",
-          "The global Leader's door must be an unarchived free chat with one ordinary agent.",
-          { conversationId: asked },
-        );
-      settings.set("leader.globalChat", asked);
-      pushChats();
-      return { globalLeader: globalLeader() };
     }),
     op(wire, "conversations", "send", (args) => send(args)),
     // A message the runtime is still holding for a later turn (`Session.queue`) can be taken

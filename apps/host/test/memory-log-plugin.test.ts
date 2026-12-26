@@ -2050,13 +2050,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
-      const { agent, conversation: home } = await world.freeChat(
-        "Ada",
-        "claude",
-      );
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: home.id,
+      const agent = await world.agent("Ada", "claude");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
 
       expect(world.ops()).toContain("conversations.searchMemory");
       expect(world.ops()).toContain("conversations.readMemoryEvents");
@@ -2319,13 +2320,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
     const dirA = tempDir("yuki-dyn-a-");
     const dirB = tempDir("yuki-dyn-b-");
     try {
-      const { agent, conversation: home } = await world.freeChat(
-        "Ada",
-        "claude",
-      );
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: home.id,
+      const agent = await world.agent("Ada", "claude");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
       await world.call("conversations", "setMemory", {
         logIndexEnabled: true,
       });
@@ -2508,13 +2510,12 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         };
         expect(afterArchiveProj.hits).toHaveLength(0);
 
-        // Revoking Global Leader from home immediately denies stale mounted leader tools
-        const { conversation: otherHome } = await world.freeChat(
-          "Bob",
-          "claude",
-        );
-        await world.call("conversations", "setGlobalLeader", {
-          conversationId: otherHome.id,
+        // Switching Global Leader away from Ada immediately denies stale mounted leader tools
+        const bob = await world.agent("Bob", "claude");
+        await world.call("conversations", "switchGlobalLeader", {
+          conversationId: home.id,
+          previousAgentId: agent.id,
+          agentId: bob.id,
         });
         const afterRevoke = await callMcp(
           leaderServer.server,
@@ -2603,13 +2604,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       };
     };
     try {
-      const { agent, conversation: home } = await world.freeChat(
-        "Leader",
-        "claude",
-      );
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: home.id,
+      const agent = await world.agent("Leader", "claude");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
       const { project: projA } = await world.call<ProjectResults["create"]>(
         "projects",
         "create",
@@ -2963,13 +2965,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
     const dirA = tempDir("yuki-dual-a-");
     const dirB = tempDir("yuki-dual-b-");
     try {
-      const { agent, conversation: home } = await world.freeChat(
-        "Ada",
-        "claude",
-      );
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: home.id,
+      const agent = await world.agent("Ada", "claude");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
 
       // Enable BOTH Mastra long-term memory AND SQLite raw log index
       const { memory } = await world.call<ConversationResults["setMemory"]>(
@@ -3198,13 +3201,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       return origFetch(url, init);
     }) as typeof fetch;
     try {
-      const { agent, conversation: home } = await world.freeChat(
-        "Leader",
-        "claude",
-      );
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: home.id,
+      const agent = await world.agent("Leader", "claude");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
       await world.call("conversations", "setMemory", {
         provider: "everos",
         apiKey: "cloud-key",
@@ -3751,11 +3755,12 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       expect(MEMORY_LOG_TOOL_INSTRUCTIONS).toContain("Cross-project rule:");
       expect(world.ops()).toContain("conversations.restoreMemoryCache");
 
-      const { agent, conversation: home } = await world.freeChat(
-        "Ada",
-        "claude",
-      );
-      await call("setGlobalLeader", { conversationId: home.id });
+      const agent = await world.agent("Ada", "claude");
+      const { globalLeader } = await call("ensureGlobalLeader", {
+        agentId: agent.id,
+      });
+      const home = { id: globalLeader.conversationId };
+      await world.follow(`conversations.${home.id}`);
       await call("setMemory", { logIndexEnabled: true });
 
       const { project: projA } = await world.call<ProjectResults["create"]>(

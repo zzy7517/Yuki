@@ -68,12 +68,14 @@ export function WorkspacePanel(props: {
   repoTitle?: string | undefined;
   repoPicker?: JSX.Element | undefined;
   center?: CenterOpenActions | undefined;
+  /** Suppresses the inner Artifacts tab when an outer panel (e.g. ConversationPanel) already hosts one. */
+  hideArtifacts?: boolean | undefined;
 }) {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
   const artifactsTabOpen = signal(false);
-  const canArtifacts = () => host.can("artifacts.list");
+  const canArtifacts = () => !props.hideArtifacts && host.can("artifacts.list");
   const artifactCount = computed(() =>
     countScopedArtifacts(host, {
       taskId: props.target.taskId,

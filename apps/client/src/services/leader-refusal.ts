@@ -14,7 +14,6 @@ export type LeaderRefusal =
   | { code: "leader_is_project_wide" }
   | { code: "leader_busy" | "leader_changed" }
   | { code: "global_leader_chat"; conversationId?: string }
-  | { code: "not_a_free_chat"; conversationId?: string }
   | {
       code: "agent_in_use";
       reason?: "busy" | "settings" | "channel" | "system";
@@ -79,11 +78,6 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
     case "global_leader_chat":
       return {
         code: "global_leader_chat",
-        conversationId: named(params, "conversationId"),
-      };
-    case "not_a_free_chat":
-      return {
-        code: "not_a_free_chat",
         conversationId: named(params, "conversationId"),
       };
     case "agent_in_use": {
@@ -175,8 +169,6 @@ export function leaderRefusalText(
       return uiText("leaderSwitchChanged");
     case "global_leader_chat":
       return uiText("globalLeaderChatRefused");
-    case "not_a_free_chat":
-      return uiText("notAFreeChat");
     case "agent_in_use": {
       if (refused.reason === "busy")
         return localizedText(

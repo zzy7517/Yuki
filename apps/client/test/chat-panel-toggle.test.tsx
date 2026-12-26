@@ -12,24 +12,27 @@ const chat = (scenario: string, width = 1440, locale = "en-US") =>
     storage: { scenario },
   });
 
-test("desktop chat keeps one header switch while opening files, collapsing and resizing", async () => {
+test("desktop chat keeps one header switch while opening files directly, collapsing and resizing", async () => {
   const app = await chat("home");
   await app.waitFor("id:panel-header-toggle");
   expect(app.shows("id:chat-workspace-toggle")).toBe(false);
   expect(app.shows("id:panel-edge")).toBe(false);
   expect(app.count("label:Hide panel")).toBe(1);
   expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
-  const toggle = app.layout("id:panel-header-toggle")!;
-  await app.press("label:Files");
+  // Single-tab ordinary chat opens Files directly without a redundant Context or outer Files tab bar.
   await app.waitFor("text:Agent directory");
-  expect(app.shows("id:group-status")).toBe(true);
+  expect(app.shows("label:Context")).toBe(false);
+  expect(app.shows("text:Files")).toBe(false);
+  expect(app.shows("id:workspace-tab-files")).toBe(true);
+  expect(app.shows("id:workspace-tab-artifacts")).toBe(false);
+  expect(app.shows("id:group-status")).toBe(false);
+  const toggle = app.layout("id:panel-header-toggle")!;
   expect(app.count("label:Hide panel")).toBe(1);
   expect(app.layout("id:panel-header-toggle")!.x).toBe(toggle.x);
   expect(app.layout("id:panel-header-toggle")!.y).toBe(toggle.y);
   await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
   expect(app.shows("text:Agent directory")).toBe(false);
-  expect(app.shows("id:group-status")).toBe(false);
   expect(app.layout("id:panel-header-toggle")!.y).toBe(toggle.y);
   expect(app.accessibility("label:Show panel")?.expanded).toBe(false);
   await app.press("label:Show panel");

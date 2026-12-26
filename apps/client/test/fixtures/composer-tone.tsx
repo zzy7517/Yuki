@@ -332,9 +332,15 @@ function Fixture() {
           : []),
         "sessions.setGoal",
         "sessions.clearGoal",
+        "artifacts.list",
       ],
       targets: {
         ...state.targets,
+        artifacts: {
+          version: 1,
+          revisions: {},
+          sections: { list: [] },
+        },
         agents: {
           version: 1,
           revisions: {},

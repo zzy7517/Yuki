@@ -1,10 +1,5 @@
 import { RuntimeButton } from "../settings/agents/runtime";
-import type {
-  AgentView,
-  ConversationInfo,
-  GlobalLeaderView,
-} from "@yuki/client-contracts";
-import { showToast } from "../../components/toast";
+import type { AgentView } from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import { effect, signal, untracked, View } from "nsh";
@@ -21,7 +16,6 @@ import { control, icon, space } from "../../components/tokens";
 import { localizedText, uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { useHost } from "../../services/host";
-import { unsupportedLeader } from "../../services/leader";
 import { leaderRefusal } from "../../services/leader-refusal";
 import { problemText } from "../../services/problem-text";
 import { WarningLine } from "../../ui";
@@ -176,86 +170,6 @@ export function GlobalLeaderHome(props: {
           </If>
         </View>
       </View>
-    </View>
-  );
-}
-
-/** Only another free chat may offer to become the global entry. */
-export function canSetLeader(
-  host: ReturnType<typeof useHost>,
-  info?: ConversationInfo,
-) {
-  return (
-    !!info &&
-    !info.archived &&
-    host.can("conversations.setGlobalLeader") &&
-    host.section<GlobalLeaderView | null>("conversations", "globalLeader")
-      ?.conversationId !== info.id
-  );
-}
-
-/**
- * Make this free chat the global entry: its own agent would be the Leader. One the host says
- * cannot be (the host's `canLead`) is not offered, the reason said under the button, and nothing
- * is chosen for the person.
- */
-export function SetLeaderButton(props: {
-  info?: ConversationInfo;
-  phone?: boolean;
-}) {
-  const host = useHost();
-  const busy = signal(false);
-  // The agent the entry would have is the one this chat is with (its steward, as the host reads it).
-  const noLeader = () =>
-    unsupportedLeader(host.agent(props.info?.stewardId ?? undefined));
-  function set() {
-    const conversationId = props.info?.id;
-    if (
-      !conversationId ||
-      busy() ||
-      noLeader() ||
-      !canSetLeader(host, props.info)
-    )
-      return;
-    busy.set(true);
-    void host
-      .call("conversations", "setGlobalLeader", { conversationId })
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("globalLeaderFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      })
-      .finally(() => busy.set(false));
-  }
-  return (
-    <View
-      style={{
-        paddingHorizontal: props.phone ? space[16] : space[12],
-        paddingVertical: space[8],
-        gap: space[4],
-      }}
-    >
-      <Button
-        label={uiText("globalLeaderSet")}
-        tone="ghost"
-        labelTone="muted"
-        size={props.phone ? control.touch : control.sm}
-        busy={busy()}
-        disabled={
-          !host.conversation(props.info?.id) || noLeader() !== undefined
-        }
-        onPress={set}
-      />
-      <If when={noLeader()}>
-        {(one) => (
-          <WarningLine
-            outline
-            text={uiText("leaderUnsupportedDoor", { name: one().name })}
-          />
-        )}
-      </If>
     </View>
   );
 }

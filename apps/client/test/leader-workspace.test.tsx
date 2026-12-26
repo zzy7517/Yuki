@@ -394,7 +394,7 @@ test("/clear in a main chat asks the same question: cancelled the command stays 
   expect(app.value(input)).toBe("");
 });
 
-test("a free chat keeps its agent switch, offers nobody to `@`, and says whether it is the global Leader's door", async () => {
+test("a free chat keeps its agent switch, offers nobody to `@`, and never exposes a Set-as-Leader button or Context tab", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Free chats`);
@@ -412,19 +412,10 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
   expect(app.shows("label:Mention Ben")).toBe(false);
   await app.clear(input);
 
-  // Not the door: a way to make it one.
-  expect(app.texts()).not.toContain(
-    "“Ada” is the Leader chat for coordinating projects.",
-  );
-  await app.press("label:Use this chat for Leader");
-  await app.waitUntil(() => !app.shows("label:Use this chat for Leader"));
-  expect(
-    called(
-      app,
-      'call:conversations.setGlobalLeader {"conversationId":"free-ada"}',
-    ),
-  ).toBe(true);
+  // Neither a "Use this chat for Leader" entry nor a Context tab is shown on free chats.
+  expect(app.shows("label:Use this chat for Leader")).toBe(false);
   expect(app.shows("label:Unset Leader chat")).toBe(false);
+  expect(app.shows("label:Context")).toBe(false);
   expect(app.shows("text:Hi.")).toBe(true);
 });
 
@@ -757,20 +748,10 @@ test("a topic the host would not make, for one of its folders, says why in the d
 });
 
 test("the global Leader's door is marked in the list, and opens from the command palette", async () => {
-  const app = await workspace();
+  const app = await workspace({ address: "leader-bound" });
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Free chats`);
-  await app.waitFor("id:free-chats-popover >> label:Ada free");
-  expect(
-    app.shows("id:free-chats-popover >> label:Ada free >> text:Leader"),
-  ).toBe(false);
-  await app.press("id:free-chats-popover >> label:Ada free");
-  await app.waitFor("text:Hi.");
-  await app.press("label:Use this chat for Leader");
-  await app.press(`${side}label:Free chats`);
-  await app.waitUntil(() =>
-    app.shows("id:free-chats-popover >> label:Ada free >> text:Leader"),
-  );
+  await app.waitFor("id:free-chats-popover >> label:Ada free >> text:Leader");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:free-chats-popover"));
   // The way to it from anywhere.
@@ -783,13 +764,14 @@ test("the global Leader's door is marked in the list, and opens from the command
   await app.waitFor("text:Hi.");
 });
 
-test("a topic nobody answered in shows the quiet panel empty state and hides empty composer metrics", async () => {
+test("a topic nobody answered in hides the empty right panel and empty composer metrics", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Expand duo`);
   await app.press(`${side}label:On B only`);
   await app.waitFor("text:Only B here.");
-  expect(app.texts()).toContain("Nothing is waiting for you");
+  expect(app.shows("id:panel-header-toggle")).toBe(false);
+  expect(app.shows("label:Context")).toBe(false);
   expect(app.shows("id:composer-status-bar")).toBe(false);
   expect(app.texts()).not.toContain("No members yet");
 });

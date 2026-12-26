@@ -70,11 +70,6 @@ export const leaderMessages = {
     "{{name}} cannot be a Leader. Choose another",
     "{{name}} 不能担任 Leader，请更换",
   ],
-  // Under "Use this chat for Leader", for the agent the chat is with.
-  leaderUnsupportedDoor: [
-    "{{name}} cannot be a Leader: its tools cannot be limited",
-    "{{name}} 不能担任 Leader：无法限制它的工具",
-  ],
   // First setup: the agent the host would have seated as the Leader, passed over.
   leaderPassedOver: [
     "{{name}} cannot be a Leader: its tools cannot be limited. Choose another agent, or make a new one.",
@@ -306,17 +301,8 @@ export const leaderMessages = {
     "请先打开有工作目录的项目聊天",
   ],
   globalLeaderEntry: ["Leader chat", "Leader 会话"],
-  globalLeaderSet: ["Use this chat for Leader", "设为 Leader 会话"],
-  globalLeaderFailed: [
-    "Could not change the Leader chat",
-    "未能更改 Leader 会话",
-  ],
   globalLeaderChatRefused: [
     "Change the Leader in Settings first.",
     "请先在设置里更换 Leader。",
-  ],
-  notAFreeChat: [
-    "Choose a free chat with one agent for the Leader.",
-    "Leader 的入口是一位智能体的自由聊天。",
   ],
 };

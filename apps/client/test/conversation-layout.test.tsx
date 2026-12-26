@@ -217,7 +217,7 @@ test("the desktop panel remembers both positions and never marks its button with
   const again = await open(fixture, { ...options, storage: folded });
   await again.waitUntil(() => !again.shows("label:Resize panel"));
   await again.press("label:Show panel");
-  expect(again.shows("id:group-status")).toBe(true);
+  expect(again.shows("id:panel-waiting")).toBe(true);
   const expanded = again.storage();
   expect(expanded["yuki.panel.open"]).toBe("true");
   again.dispose();
@@ -253,9 +253,9 @@ for (const [width, button] of [
       storage: { "yuki.panel.open": "false" },
     });
     await app.press(`label:${button}`);
-    expect(app.shows(width === 834 ? "id:group-status" : "label:Close")).toBe(
-      true,
-    );
+    expect(
+      app.shows(width === 834 ? "id:artifact-list-panel" : "label:Close"),
+    ).toBe(true);
     expect(app.shows("label:Resize panel")).toBe(false);
     expect(app.storage()["yuki.panel.open"]).toBe("false");
   });

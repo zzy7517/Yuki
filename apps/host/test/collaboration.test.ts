@@ -742,15 +742,18 @@ describe("the global Leader asking agents of its projects", () => {
     async (kind) => {
       world = await World.start({ runtimes: registryOf(model.runtime) });
       model.attach(world);
-      const door = await world.freeChat("Grace");
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: door.conversation.id,
+      const grace = await world.agent("Grace");
+      const { globalLeader } = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", {
+        agentId: grace.id,
       });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
       const bob = await world.agent("Bob");
       const cal = await world.agent("Cal");
       const q = await configuredProject(world, bob.id);
       const qChat = await chatIn(world, q.id, bob.id, "hello");
-      const id = door.conversation.id;
+      const id = globalLeader.conversationId;
       const sent = await world.send({
         conversationId: id,
         text: `ASK Cal ${kind} ${q.id} : direct TOKEN WX`,
@@ -770,7 +773,7 @@ describe("the global Leader asking agents of its projects", () => {
         kind,
         status: "answered",
         result: "ANSWERED WX",
-        from: { conversationId: id, agentId: door.agent.id, projectId: null },
+        from: { conversationId: id, agentId: grace.id, projectId: null },
         to: { projectId: q.id, agentId: cal.id },
       });
       expect(model.restrictedAnswers).toEqual([false]);

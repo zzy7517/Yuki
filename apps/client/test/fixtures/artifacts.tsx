@@ -758,6 +758,7 @@ function Fixture() {
             "taskWorkspace.status",
             "taskWorkspace.tree",
             "taskWorkspace.file",
+            "taskWorkspace.save",
             "artifacts.list",
             "artifacts.get",
             "artifacts.readText",

@@ -192,9 +192,14 @@ function Fixture() {
   host.state.update((s) => ({
     ...s,
     status: scenario === "offline" ? "reconnecting" : "open",
-    ...(scenario === "machine-link" ? { ops: [...s.ops, "sshHosts.add"] } : {}),
+    ops: [
+      ...s.ops,
+      "artifacts.list",
+      ...(scenario === "machine-link" ? ["sshHosts.add"] : []),
+    ],
     targets: {
       ...s.targets,
+      artifacts: { sections: { list: [] }, revisions: {}, version: 0 },
       ...(scenario === "machine-link"
         ? {
             projects: {

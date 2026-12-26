@@ -117,7 +117,8 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
     const makeObservedRuntime = (id: "claude" | "codex"): Runtime =>
       runtimeOf(id, async (turn) => {
         const key =
-          tokens.find((tok) => turn.input.includes(tok)) ?? turn.input.trim();
+          tokens.findLast((tok) => turn.input.includes(tok)) ??
+          turn.input.trim();
         observed.set(key, turn.options.mcpServers ?? []);
         observedOptions.set(key, turn.options);
         const browserServer = findBrowserMcp(turn);
@@ -225,15 +226,13 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
     );
 
     // 5. Global Leader (Codex) NEVER receives `yuki-browser`.
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: null,
-    });
     const { globalLeader: codexLeader } = await world.call<{
       globalLeader: { conversationId: string; agentId: string };
-    }>("conversations", "ensureGlobalLeader", {
+    }>("conversations", "switchGlobalLeader", {
+      conversationId: claudeLeader.conversationId,
+      previousAgentId: claudeLeader.agentId,
       agentId: codexAgent.id,
     });
-    await world.follow(`conversations.${codexLeader.conversationId}`);
     const l2 = await world.send({
       conversationId: codexLeader.conversationId,
       text: "LEADER_CODEX",

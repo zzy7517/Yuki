@@ -17,43 +17,69 @@ const openAt = (scenario: string, width = 1440, locale = "en-US") =>
     urlScheme: `yuki://fixture/${scenario}`,
   });
 
-test("the panel opens on the group's state, with no task list and what waits at the bottom", async () => {
+test("an ordinary chat panel shows what waits without a Context tab, task list, or duplicate status line", async () => {
   const app = await openAt("single");
-  await app.waitFor("id:group-status");
+  await app.waitFor("id:panel-waiting");
+  expect(app.shows("id:group-status")).toBe(false);
   expect(app.shows("label:Tasks")).toBe(false);
   expect(app.shows("label:Context")).toBe(false);
   expect(app.count("label:Pending")).toBe(0);
-  // The group's state is read instead of a run of lines: there is no Activity tab to open.
   expect(app.count("label:Activity")).toBe(0);
-  const status = app.layout("id:group-status")!;
   const waiting = app.layout("id:panel-waiting")!;
-  expect(status.y).toBeLessThan(waiting.y);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
-  // A question waits. Tasks are not counted or listed here.
-  expect(app.texts()).toContain("1 waiting for you");
-  expect(app.accessibility("id:group-status")?.name).toBe("1 waiting for you");
   expect(app.shows("label:Tasks to check")).toBe(false);
   // The panel lists what waits: the strip above the transcript does not point at it again.
   expect(app.count("label:Jump to question")).toBe(0);
 });
 
-test("in Chinese the panel's line says who is running, and it has no task tab", async () => {
+test("in Chinese a quiet ordinary chat with no files, artifacts, or waiting items hides the right panel and toggle", async () => {
   const app = await openAt("quiet", 1440, "zh-CN");
-  await app.waitFor("text:Ada 和 Grace 在跑");
+  await app.waitFor("text:Website redesign");
   expect(app.shows("label:上下文")).toBe(false);
   expect(app.shows("label:任务")).toBe(false);
   expect(app.count("label:动态")).toBe(0);
   expect(app.count("label:Activity")).toBe(0);
-  // Nothing waits: who is working. Ada is; Grace waits for input, which is still a turn.
-  expect(app.texts()).toContain("Ada 和 Grace 在跑");
+  expect(app.shows("id:group-status")).toBe(false);
   expect(app.shows("id:panel-waiting")).toBe(false);
+  expect(app.shows("id:panel-header-toggle")).toBe(false);
+});
+
+test("an ordinary chat with Files and Artifacts shows only those two tabs (defaulting to Files), and single-tab Artifacts hides the outer tab bar", async () => {
+  const both = await openAt("files-artifacts");
+  await both.waitFor("id:panel-header-toggle");
+  expect(both.shows("label:Context")).toBe(false);
+  expect(both.shows("id:group-status")).toBe(false);
+  expect(both.shows("label:Files")).toBe(true);
+  expect(both.shows("label:Artifacts")).toBe(true);
+  expect(both.shows("id:artifact-list-panel")).toBe(false);
+  await both.press("label:Artifacts");
+  await both.waitFor("id:artifact-list-panel");
+  both.dispose();
+
+  const onlyArtifacts = await openAt("artifacts-only");
+  await onlyArtifacts.waitFor("id:artifact-list-panel");
+  expect(onlyArtifacts.shows("label:Context")).toBe(false);
+  expect(onlyArtifacts.shows("id:group-status")).toBe(false);
+  expect(onlyArtifacts.shows("label:Files")).toBe(false);
+  expect(onlyArtifacts.shows("label:Artifacts")).toBe(false);
+  onlyArtifacts.dispose();
+});
+
+test("when the open panel does not render panel-waiting (Leader inbox.review), transcript question cards still take keys", async () => {
+  const app = await openAt("leader-inbox");
+  await app.waitFor(question);
+  expect(app.shows("id:panel-waiting")).toBe(false);
+  await app.keyboard.press("2");
+  await app.waitFor(
+    'text:Answered q1 {"kind":"selection","selections":["SQLite"]}',
+  );
 });
 
 test("the tablet's drawer shows the same panel, and its close button puts it away", async () => {
   const app = await openAt("single", 834);
   await app.press("label:Panel");
   await app.waitFor(question);
-  expect(app.shows("id:group-status")).toBe(true);
+  expect(app.shows("id:group-status")).toBe(false);
   await app.press("label:Close");
   await app.waitUntil(() => !app.shows(question));
 });
@@ -239,12 +265,8 @@ test("however much waits, the bottom of the panel takes no more than half of it"
   expect(app.count("id:panel-waiting >> id:question-q1")).toBe(1);
   expect(app.texts()).not.toContain("Tasks to check 6");
   const waiting = app.layout("id:panel-waiting")!;
-  const status = app.layout("id:group-status")!;
-  // The panel runs from its status line to the bottom of the window.
-  expect(waiting.height).toBeLessThanOrEqual((1000 - status.y) / 2 + 1);
+  expect(waiting.height).toBeLessThanOrEqual(501);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
-  // The middle keeps the rest, and the first question is whole inside the bottom.
-  expect(status.y + status.height).toBeLessThan(waiting.y);
   const first = app.layout("id:panel-waiting >> id:question-q1")!;
   expect(first.y).toBeGreaterThanOrEqual(waiting.y);
   expect(first.y + first.height).toBeLessThanOrEqual(
@@ -272,12 +294,12 @@ test("the desktop header switch folds and expands the panel", async () => {
   await app.waitFor("label:Show panel");
   const folded = app.layout("id:panel-header-toggle")!;
   expect(Math.abs(folded.y - y)).toBeLessThanOrEqual(1);
-  expect(app.shows("id:group-status")).toBe(false);
+  expect(app.shows("id:panel-waiting")).toBe(false);
   expect(app.shows("label:Resize panel")).toBe(false);
   expect(app.accessibility("label:Show panel")?.expanded).toBe(false);
   expect(app.storage()["yuki.panel.open"]).toBe("false");
   await app.press("label:Show panel");
-  await app.waitFor("id:group-status");
+  await app.waitFor("id:panel-waiting");
   expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
   await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
@@ -285,18 +307,19 @@ test("the desktop header switch folds and expands the panel", async () => {
   app.dispose();
   const again = await open(fixture, { ...options, storage: stored });
   await again.waitFor("label:Show panel");
-  expect(again.shows("id:group-status")).toBe(false);
+  expect(again.shows("id:panel-waiting")).toBe(false);
   await again.press("label:Show panel");
-  await again.waitFor("id:group-status");
+  await again.waitFor("id:panel-waiting");
   expect(again.storage()["yuki.panel.open"]).toBe("true");
 });
 
 test("in Chinese the header switch reads 收起面板", async () => {
-  const app = await openAt("quiet", 1440, "zh-CN");
+  const app = await openAt("single", 1440, "zh-CN");
   await app.waitFor("id:panel-header-toggle");
   expect(app.accessibility("label:收起面板")?.expanded).toBe(true);
   expect(app.layout("id:panel-header-toggle")!.clipped).toBe(false);
   expect(app.shows("label:任务")).toBe(false);
+  expect(app.shows("label:上下文")).toBe(false);
   expect(app.shows("id:panel-edge")).toBe(false);
 });
 
@@ -307,10 +330,10 @@ test("a tablet drawer and a phone info page do not gain the panel edge button", 
   await tablet.press("label:Panel");
   await tablet.waitFor("label:Close");
   expect(tablet.shows("id:panel-edge")).toBe(false);
-  expect(tablet.shows("id:group-status")).toBe(true);
+  expect(tablet.shows("id:panel-waiting")).toBe(true);
   expect(tablet.shows("label:Tasks")).toBe(false);
   await tablet.press("label:Close");
-  await tablet.waitUntil(() => !tablet.shows("id:group-status"));
+  await tablet.waitUntil(() => !tablet.shows("id:panel-waiting"));
 
   const phone = await openAt("single", 390);
   expect(phone.shows("id:panel-edge")).toBe(false);

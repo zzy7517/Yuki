@@ -54,6 +54,7 @@ type DockProps = {
   pending: Signal<FileReference | undefined>;
   close?: () => void;
   center?: CenterOpenActions | undefined;
+  hideArtifacts?: boolean | undefined;
 };
 
 /** Files of one chat, drawn inside the conversation panel rather than as a second column. */
@@ -77,6 +78,7 @@ export function ChatFiles(props: {
         layout={props.layout}
         pending={props.pending}
         center={props.center}
+        hideArtifacts
       />
     </Compact>
   );
@@ -181,7 +183,7 @@ function Projects(props: DockProps) {
     <>
       <If when={!id()}>
         <If
-          when={host.can("artifacts.list")}
+          when={host.can("artifacts.list") && !props.hideArtifacts}
           else={
             <Label style={{ padding: space[12] }}>
               {uiText("workspaceBind")}
@@ -220,6 +222,7 @@ function Projects(props: DockProps) {
               select={chosen.set}
               transparent={props.layout === "desktop"}
               center={props.center}
+              hideArtifacts={props.hideArtifacts}
               repoTitle={shortRepoName(name(id() ?? ""))}
               repoPicker={
                 props.ids.length > 1 ? (

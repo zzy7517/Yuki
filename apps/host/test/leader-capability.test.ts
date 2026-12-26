@@ -214,10 +214,10 @@ describe("an agent says whether it can be a Leader", () => {
     await world.call("agents", "setDefault", { agentId: ada.id });
     expect((await ensure()).globalLeader.agentId).toBe(ada.id);
 
-    // An entry deliberately cleared stays cleared: nobody is seated, and nobody is named.
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: null,
-    });
+    // An entry deliberately cleared in storage stays cleared: nobody is seated, and nobody is named.
+    world.host.store.run(
+      "UPDATE setting SET value = 'null' WHERE key = 'leader.globalChat'",
+    );
     await expect(ensure()).rejects.toMatchObject({
       problem: { code: "global_leader_required" },
     });

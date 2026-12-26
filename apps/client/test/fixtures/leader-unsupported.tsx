@@ -1,14 +1,11 @@
 import type {
   AgentRuntimeInfo,
   AgentView,
-  ConversationInfo,
-  ConversationSummary,
   MachineView,
   ProjectView,
 } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
-import { SetLeaderButton } from "../../src/pages/chat/global-leader-home";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { RuntimeButton } from "../../src/pages/settings/agents/runtime";
 import { LeaderSettings } from "../../src/pages/settings/leader-settings";
@@ -20,8 +17,7 @@ import { createHost, Host } from "../../src/services/host";
 // (Codex) can be Leaders; Vibe Worker (Mistral Vibe) and Pi cannot. The address says what is
 // shown: `project` a project's settings whose configured runtime is Vibe Worker, `home` the
 // home chat and the Leader settings with the same Leader, `picker` the Leader's and a Worker's
-// pickers, `form` a Leader's runtime configuration opened on Mistral Vibe, `door` two free
-// chats that may be made the Leader's chat, one with Vibe Worker and one with Ada. With `-all`
+// pickers, `form` a Leader's runtime configuration opened on Mistral Vibe. With `-all`
 // every agent is one that cannot be a Leader. Every call is written out as
 // `call:<target>.<action> <args>`.
 
@@ -125,24 +121,6 @@ const machines = [
     status: "online",
   },
 ] as unknown as MachineView[];
-/** A free chat with one agent, as the host may take as the Leader's chat. */
-const freeChat = (id: string, stewardId: string): ConversationInfo =>
-  ({
-    id,
-    projectId: "",
-    kind: "group",
-    type: "free",
-    name: id,
-    goal: "",
-    decided: "",
-    archived: false,
-    stewardId,
-    readSeq: 0,
-    lastSeq: 0,
-    createdAt: 0,
-    updatedAt: 0,
-  }) as ConversationInfo;
-const doors = [freeChat("free-vibe", "vibe"), freeChat("free-ada", "ada")];
 const list = <T,>(items: T[]) => ({
   sections: { list: items },
   revisions: {},
@@ -170,7 +148,6 @@ function Fixture() {
         "agents.create",
         "conversations.ensureGlobalLeader",
         "conversations.switchGlobalLeader",
-        "conversations.setGlobalLeader",
         "conversations.setLeaderInstructions",
         "conversations.setModelOverride",
       ],
@@ -182,11 +159,7 @@ function Fixture() {
         tasks: list([]),
         conversations: {
           sections: {
-            // A chat's row is looked up by its id alone.
-            list:
-              at() === "door"
-                ? (doors as unknown as ConversationSummary[])
-                : [],
+            list: [],
             globalLeader: globalLeader(),
           },
           revisions: {},
@@ -233,8 +206,6 @@ function Fixture() {
       sync();
       return { globalLeader: globalLeader() };
     }
-    if (name === "conversations" && action === "setGlobalLeader")
-      return { globalLeader: null };
     return {};
   }) as typeof host.call;
   const picked = signal("");
@@ -265,11 +236,6 @@ function Fixture() {
             initialRuntime="vibe"
             onClose={noop}
           />
-        </If>
-        <If when={shown === "door"}>
-          {/* The one with Vibe Worker first, the one with Ada after it. */}
-          <SetLeaderButton info={doors[0]} />
-          <SetLeaderButton info={doors[1]} />
         </If>
       </View>
       <NotificationHost />

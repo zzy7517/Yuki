@@ -175,8 +175,19 @@ function fixtureRequest() {
 
 function Fixture() {
   const host = createHost();
-  const global = fixtureRequest() === "leader";
-  const scenario = global ? "proposal" : fixtureRequest();
+  const req = fixtureRequest();
+  const global = req === "leader" || req === "leader-inbox";
+  const withFiles = req === "files-artifacts";
+  const withArtifacts = req === "files-artifacts" || req === "artifacts-only";
+  const withInboxReview = req === "leader-inbox";
+  const scenario =
+    req === "leader"
+      ? "proposal"
+      : req === "leader-inbox"
+        ? "onreply"
+        : withArtifacts
+          ? "quiet"
+          : req;
   const messages = [
     ...Array.from({ length: 41 }, (_, i) => message(i)).map((row) =>
       row.id === "m4"
@@ -267,9 +278,30 @@ function Fixture() {
     host.state.update((s) => ({
       ...s,
       status: "open",
-      ...(global ? { ops: ["conversations.ensureGlobalLeader"] } : {}),
+      ops: [
+        ...(global ? ["conversations.ensureGlobalLeader"] : []),
+        ...(withInboxReview ? ["inbox.review"] : []),
+        ...(withFiles
+          ? [
+              "taskWorkspace.status",
+              "taskWorkspace.tree",
+              "taskWorkspace.file",
+              "taskWorkspace.save",
+            ]
+          : []),
+        ...(withArtifacts ? ["artifacts.list"] : []),
+      ],
       targets: {
         ...s.targets,
+        ...(withArtifacts
+          ? {
+              artifacts: {
+                version: 1,
+                revisions: {},
+                sections: { list: [] },
+              },
+            }
+          : {}),
         agents: list([
           { id: "ada", name: "Ada" },
           { id: "lin", name: "Lin" },

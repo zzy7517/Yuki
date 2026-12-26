@@ -161,7 +161,6 @@ export const OPERATION_ACTIONS = {
     "switchTaskAgent",
     "setLeaderInstructions",
     "switchGlobalLeader",
-    "setGlobalLeader",
     "answerAsk",
     "retry",
     "rewind",

@@ -431,9 +431,11 @@ describe("Leader launch policy", () => {
           "writer",
         );
         into.seen.length = 0;
-        await world.call("conversations", "setGlobalLeader", {
-          conversationId: conversation.id,
-        });
+        // Legacy binding in storage pointing to an existing free chat still enforces restrictions.
+        world.host.store.run(
+          "INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('leader.globalChat', ?, 0)",
+          JSON.stringify(conversation.id),
+        );
         await said(world, conversation.id, "edit this yourself");
         const session = await world.session(conversation.id, agent.id);
         await world.host.product.sessions.letGo(session);
@@ -482,16 +484,19 @@ describe("Leader launch policy", () => {
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
       // The door is the one restricted seat: its session opens with the Leader's options.
-      const { conversation } = await world.freeChat("Ada", id);
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: conversation.id,
+      const agent = await world.agent("Ada", id);
+      const { globalLeader } = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
       const sent = await world.send({
-        conversationId: conversation.id,
+        conversationId: globalLeader.conversationId,
         text: "hello",
       });
       const result = await world.settled(
-        conversation.id,
+        globalLeader.conversationId,
         sent.replies[0]!.id,
         "failed",
       );
@@ -511,16 +516,19 @@ describe("Leader launch policy", () => {
     try {
       // The door's seat is the one that needs the restrictions; a runtime that cannot take
       // them is refused before the prompt is written.
-      const { conversation } = await world.freeChat("Ada", "pi");
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: conversation.id,
+      const agent = await world.agent("Ada", "pi");
+      const { globalLeader } = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", {
+        agentId: agent.id,
       });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
       const sent = await world.send({
-        conversationId: conversation.id,
+        conversationId: globalLeader.conversationId,
         text: "hello",
       });
       const result = await world.settled(
-        conversation.id,
+        globalLeader.conversationId,
         sent.replies[0]!.id,
         "failed",
       );

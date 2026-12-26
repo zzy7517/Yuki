@@ -220,8 +220,10 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
+    ops: ["artifacts.list"],
     targets: {
       ...state.targets,
+      artifacts: { sections: { list: [] }, revisions: {}, version: 0 },
       agents: { sections: { list: [agent] }, revisions: {}, version: 0 },
       ...(folders
         ? {

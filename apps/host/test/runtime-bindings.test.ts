@@ -92,7 +92,9 @@ it("projects carry no default runtime and switching the home Leader leaves proje
 it("keeps an earlier participant of the project's chats protected from deletion", async () => {
   world = await World.start({ runtimes: registryOf(CLAUDE) });
   const a = await world.agent("Ada");
-  await world.call("conversations", "ensureGlobalLeader", { agentId: a.id });
+  const { globalLeader } = await world.call<{
+    globalLeader: { conversationId: string; agentId: string };
+  }>("conversations", "ensureGlobalLeader", { agentId: a.id });
   const { project } = await world.call<ProjectResults["create"]>(
     "projects",
     "create",
@@ -101,8 +103,11 @@ it("keeps an earlier participant of the project's chats protected from deletion"
   const chat = await world.workerChat(project.id, a.id);
   const first = await world.send({ conversationId: chat.id, text: "first" });
   await world.settled(chat.id, first.replies[0]!.id, "done");
-  await world.call("conversations", "setGlobalLeader", {
-    conversationId: null,
+  const backup = await world.agent("Backup");
+  await world.call("conversations", "switchGlobalLeader", {
+    conversationId: globalLeader.conversationId,
+    previousAgentId: a.id,
+    agentId: backup.id,
   });
   await world.call("agents", "delete", { agentId: a.id });
   expect(world.agents().some((agent) => agent.id === a.id)).toBe(false);

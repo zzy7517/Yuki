@@ -27,7 +27,6 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
 import { Proposal, Question } from "./approvals";
-import { ConversationMembers } from "./member-list";
 import { MemoryPanel, memoryScope } from "./memory-panel";
 import { GroupStatus, LeaderStatusStrip } from "./panel-status";
 import { SectionHeading } from "./section-heading";
@@ -42,10 +41,28 @@ import {
   type OpenArtifactInput,
 } from "../../services/artifacts";
 
-export type PanelTab = "NeedsYou" | "Tasks" | "Files" | "Artifacts" | "Context";
+export type PanelTab = "NeedsYou" | "Tasks" | "Files" | "Artifacts";
 
 /** How much of the panel what waits for the user may take at most; the rest stays the middle's. */
 const waitingMaxHeight = "50%";
+
+/** How many waiting items `ConversationPanel` renders in `panel-waiting`. */
+export function panelWaitingCount(
+  host: ReturnType<typeof useHost>,
+  id: string,
+  options: {
+    global?: boolean | undefined;
+    captain?: boolean | undefined;
+    pendingEnabled: boolean;
+  },
+): number {
+  if (options.global && host.can("inbox.review")) return 0;
+  const asks =
+    options.captain || !options.pendingEnabled
+      ? 0
+      : host.pending().filter((entry) => entry.conversationId === id).length;
+  return asks + waitingProposals(host, id).length;
+}
 
 /** Captain's proposals that wait for the user in a conversation, oldest first. */
 export function waitingProposals(
@@ -88,9 +105,11 @@ export function panelAttention(
 }
 
 /**
- * The conversation's panel (docs/DESIGN.md §2, the conversation page): the group's state in one
- * line on top; a tabbed middle (the context and its members, the tasks); what waits for the user
- * at the bottom, a question with its options where it is answered.
+ * The conversation's panel (docs/DESIGN.md §2, the conversation page):
+ * global Leader shows NeedsYou / Tasks / Files and personal memory; ordinary non-global chats
+ * show only workspace Files and Artifacts (hiding the outer tab bar when at most one is available);
+ * legacy Captain keeps its model controls and status line; pending questions/approvals stay docked
+ * at the bottom when active.
  */
 export function ConversationPanel(props: {
   id: string;
@@ -100,7 +119,7 @@ export function ConversationPanel(props: {
   drawer: boolean;
   tab: Signal<PanelTab>;
   global?: boolean;
-  /** Desktop ordinary chats: Context and Files share this panel. */
+  /** Desktop ordinary chats: Files tab is hosted inside this panel. */
   chatFiles?: boolean;
   files?: () => JSX.Element;
   inspect?: JSX.Element;
@@ -159,63 +178,66 @@ export function ConversationPanel(props: {
         })
       : undefined,
   );
-  const hasArtifacts = () => !props.global && host.can("artifacts.list");
+  const hasArtifacts = () =>
+    !props.global && !props.captain && host.can("artifacts.list");
   const artifactCount = computed(() =>
     hasArtifacts()
       ? countScopedArtifacts(host, { conversationId: props.id })
       : 0,
   );
   const tabs = () => {
-    const base: { value: PanelTab; label: string; count?: number }[] =
-      props.global
-        ? [
-            {
-              value: "Tasks",
-              label: uiText("tasks2"),
-              count: leaderPartitions()?.active ?? 0,
-            },
-            { value: "Files", label: uiText("workspaceFilesTab") },
-          ]
-        : [
-            { value: "Context", label: uiText("chatContext") },
-            ...(props.chatFiles
-              ? [
-                  {
-                    value: "Files" as const,
-                    label: uiText("workspaceFilesTab"),
-                  },
-                ]
-              : []),
-          ];
-    if (hasNeeds()) {
-      const count = items().actions.length;
-      base.unshift({
-        value: "NeedsYou",
-        label: uiText("leaderTasksGroupAttention"),
-        ...(count > 0 ? { count } : {}),
-      });
-    }
-    if (hasArtifacts()) {
-      const count = artifactCount();
-      base.push({
-        value: "Artifacts",
-        label: uiText("artifactTabLabel"),
-        ...(count > 0 ? { count } : {}),
-      });
+    const base: { value: PanelTab; label: string; count?: number }[] = [];
+    if (props.global) {
+      if (hasNeeds()) {
+        const count = items().actions.length;
+        base.push({
+          value: "NeedsYou",
+          label: uiText("leaderTasksGroupAttention"),
+          ...(count > 0 ? { count } : {}),
+        });
+      }
+      base.push(
+        {
+          value: "Tasks",
+          label: uiText("tasks2"),
+          count: leaderPartitions()?.active ?? 0,
+        },
+        { value: "Files", label: uiText("workspaceFilesTab") },
+      );
+    } else if (!props.captain) {
+      if (props.chatFiles) {
+        base.push({
+          value: "Files",
+          label: uiText("workspaceFilesTab"),
+        });
+      }
+      if (hasArtifacts()) {
+        const count = artifactCount();
+        base.push({
+          value: "Artifacts",
+          label: uiText("artifactTabLabel"),
+          ...(count > 0 ? { count } : {}),
+        });
+      }
     }
     return base;
   };
-  const tabbed = () => !!props.global || !!props.chatFiles || hasArtifacts();
-  const currentTab = (): PanelTab => {
+  const showTabs = () => tabs().length > 1;
+  const currentTab = (): PanelTab | undefined => {
     const val = props.tab();
-    if (val === "Artifacts" && hasArtifacts()) return "Artifacts";
     if (props.global) {
       if (val === "NeedsYou" && hasNeeds()) return val;
       return val === "Files" ? val : "Tasks";
     }
-    if (props.chatFiles && val === "Files") return "Files";
-    return "Context";
+    if (props.captain) return undefined;
+    if (val === "Files" && props.chatFiles) return "Files";
+    if (val === "Artifacts" && hasArtifacts()) return "Artifacts";
+    if (props.chatFiles) return "Files";
+    if (hasArtifacts()) return "Artifacts";
+    return undefined;
   };
+  const hasMiddle = () =>
+    Boolean(props.global || props.captain || currentTab() !== undefined);
   const showTaskTools = (): boolean => !byItem() || currentTab() === "Tasks";
   const panel = props.tab;
   const model = props.model;
@@ -265,10 +287,10 @@ export function ConversationPanel(props: {
             backgroundColor: chromeSurface(c(), !props.drawer),
           }}
         >
-          <If when={!props.global}>
+          <If when={props.captain}>
             <GroupStatus waiting={waiting()} members={props.members} />
           </If>
-          <If when={docked() || tabbed()}>
+          <If when={docked() || showTabs()}>
             <View
               testID={props.global ? "leader-panel-tabs" : undefined}
               style={{
@@ -284,10 +306,10 @@ export function ConversationPanel(props: {
                 borderColor: c().border,
               }}
             >
-              <If when={tabbed()}>
+              <If when={showTabs()}>
                 <Tabs<PanelTab>
                   options={tabs()}
-                  value={currentTab()}
+                  value={currentTab()!}
                   stretch={!props.global}
                   labelVariant="small"
                   style={{
@@ -298,6 +320,16 @@ export function ConversationPanel(props: {
                   }}
                   onChange={panel.set}
                 />
+              </If>
+              <If when={docked() && !showTabs()}>
+                <Label
+                  variant="small"
+                  tone="muted"
+                  lines={1}
+                  style={{ flex: 1 }}
+                >
+                  {tabs()[0]?.label ?? uiText("panel")}
+                </Label>
               </If>
               <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
                 <If
@@ -361,21 +393,15 @@ export function ConversationPanel(props: {
               </SmoothScroll>
             </View>
           </If>
-          <If when={tabbed() && currentTab() === "Files"}>
-            {() => props.files?.()}
-          </If>
-          <If when={tabbed() && currentTab() === "Artifacts"}>
+          <If when={currentTab() === "Files"}>{() => props.files?.()}</If>
+          <If when={currentTab() === "Artifacts"}>
             <ArtifactListPanel
               conversationId={props.global ? undefined : props.id}
               onOpen={props.onOpenArtifact}
             />
           </If>
           <If
-            when={
-              props.global
-                ? currentTab() === "Tasks"
-                : currentTab() !== "Files" && currentTab() !== "Artifacts"
-            }
+            when={(props.global && currentTab() === "Tasks") || props.captain}
           >
             <SmoothScroll style={grow} scrollbar={false}>
               <If when={props.global}>
@@ -440,37 +466,6 @@ export function ConversationPanel(props: {
                   </Label>
                 </View>
               </If>
-              <If when={!props.global}>
-                <If when={memory()}>
-                  {(scope) => (
-                    <MemoryPanel
-                      id={props.id}
-                      scope={scope()}
-                      source={
-                        props.info?.type === "project" &&
-                        props.info.isMain !== true
-                          ? "log_index"
-                          : undefined
-                      }
-                      phone={false}
-                    />
-                  )}
-                </If>
-                <ConversationMembers
-                  members={props.members}
-                  group={props.group}
-                  info={props.info}
-                  leaderId={props.leaderId}
-                  onManageProject={props.onManageProject}
-                  expandedSession={props.memberSteps}
-                  onToggleSteps={props.onToggleSteps}
-                  onInvite={props.onInvite}
-                  onRemove={props.onRemove}
-                  hasOtherContent={Boolean(
-                    props.captain || waiting() > 0 || memory(),
-                  )}
-                />
-              </If>
             </SmoothScroll>
           </If>
           {/* At most half the panel, so the middle keeps its room however much waits. */}
@@ -480,7 +475,7 @@ export function ConversationPanel(props: {
               style={{
                 flexShrink: 0,
                 maxHeight: waitingMaxHeight,
-                borderTopWidth: 1,
+                borderTopWidth: hasMiddle() ? 1 : 0,
                 borderColor: c().border,
                 backgroundColor: c().canvas,
               }}
