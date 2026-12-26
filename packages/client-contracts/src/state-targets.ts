@@ -44,6 +44,7 @@ import type {
   SshHostView,
   TimelineSection,
 } from "./product";
+import type { PromptShortcutSections } from "./prompt-shortcuts";
 import type {
   ChildView,
   NativeChildDetailMeta,
@@ -101,6 +102,7 @@ export const STATE_TARGET_SECTIONS = {
   places: ["recent", "clones"],
   plugins: ["list", "actions"],
   projects: ["singleLeader", "list", "deleted"],
+  prompts: ["list"],
   relay: ["status", "devices"],
   rustAcceleration: ["hosts"],
   schedules: ["list"],
@@ -266,6 +268,7 @@ export interface StaticStateSectionPayloads {
     list: ProjectView[];
     deleted: DeletedProjectView[];
   };
+  prompts: PromptShortcutSections;
   relay: {
     status: RelayStatusView;
     devices: RelayDeviceView[];

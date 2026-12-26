@@ -19,6 +19,7 @@ const messages = {
   channels: ["Messaging", "外部聊天"],
   remoteAccess: ["Remote access", "手机远程连接"],
   chats: ["Chats", "聊天"],
+  prompts: ["Prompts", "提示词"],
   memoryTitle: ["Memory", "记忆"],
   mcpServers: ["MCP servers", "MCP 服务器"],
   skills: ["Skills", "技能"],

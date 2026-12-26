@@ -117,6 +117,7 @@ const english = [
   "Plugins",
   "Workflow",
   "Chats",
+  "Prompts",
   "Memory",
   "Tasks",
   "Workspaces",
@@ -144,6 +145,7 @@ const chinese = [
   "插件",
   "工作流",
   "聊天",
+  "提示词",
   "记忆",
   "任务",
   "工作区",
@@ -165,7 +167,7 @@ const chinese = [
 for (const width of [1360, 834, 390]) {
   for (const zh of [false, true]) {
     const locale = zh ? "zh-CN" : "en-US";
-    test(`the five groups keep all 20 entries in order at ${width} in ${locale}`, async () => {
+    test(`the five groups keep all 21 entries in order at ${width} in ${locale}`, async () => {
       const app = await open("./fixtures/beta-settings.tsx", {
         width,
         height: 960,

@@ -40,6 +40,7 @@ import {
 import { open as openFile } from "node:fs/promises";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { addGitProject, registerProjectGitOps } from "./project-git-ops";
+import { PromptShortcuts } from "./prompts";
 import { createLayerInstallChat } from "./layerfs-chat";
 import { HostSchedules } from "./schedules";
 import { installTask, setLayerLimit } from "./tasks/layerfs";
@@ -73,7 +74,11 @@ import type { ConversationRecord } from "./conversations/store";
 import { dictate, validRecording } from "@yuki/runtimes";
 import { ThinRuntime } from "./ssh/runtimes";
 import type { DictationInput, UpgradeBusy } from "@yuki/client-contracts";
-import { readList, readSlash } from "./conversations/inventory";
+import {
+  observedCommandList,
+  readList,
+  readSlash,
+} from "./conversations/inventory";
 import {
   ChatTitles,
   namingSettings,
@@ -274,6 +279,8 @@ export interface Product {
   tasks: Tasks;
   /** User-configured recurring independent sessions landing in the Inbox. */
   schedules: HostSchedules;
+  /** User-configured reusable prompt shortcuts triggered via `/` in composers. */
+  prompts: PromptShortcuts;
   /** Aggregated token and cost ledger (`usage` target + conversation totals). */
   usage: UsageLedger;
   /** End the replies a process that went away left in flight, and say so where they were. */
@@ -482,7 +489,7 @@ export function registerProduct(deps: ProductDeps): Product {
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(machineId).get(agent.runtime);
     if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
-    return { runtime, cwd };
+    return { runtime, cwd, machineId };
   }
   async function conversationRuntime(
     agentId: string,
@@ -506,7 +513,7 @@ export function registerProduct(deps: ProductDeps): Product {
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(resolved.machineId).get(agent.runtime);
     if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
-    return { runtime, cwd: resolved.cwd };
+    return { runtime, cwd: resolved.cwd, machineId: resolved.machineId };
   }
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
     agents.get(agentId);
@@ -1086,6 +1093,12 @@ export function registerProduct(deps: ProductDeps): Product {
     now: deps.now,
     timer: deps.timer,
     warn: deps.warn,
+  });
+
+  const prompts = new PromptShortcuts({
+    store,
+    wire,
+    now: deps.now,
   });
 
   /**
@@ -2935,11 +2948,26 @@ export function registerProduct(deps: ProductDeps): Product {
           kind !== "tools"
         )
           throw new Refusal("bad_inventory", "Unknown inventory");
-        const { runtime, cwd } = workspaceRuntime(
+        const { runtime, cwd, machineId } = workspaceRuntime(
           args.string("agentId"),
           args.string("projectId"),
         );
-        return readList(runtime, cwd, kind);
+        const result = await readList(runtime, cwd, kind);
+        if (kind === "commands" && result.kind !== "ok") {
+          const observed = sessions.observedCommands({
+            machineId,
+            runtime: runtime.id,
+            cwd,
+          });
+          if (observed !== undefined) {
+            return observedCommandList(
+              observed.commands,
+              observed.observedAt,
+              result.kind === "unavailable",
+            );
+          }
+        }
+        return result;
       },
       { unordered: true },
     ),
@@ -2949,18 +2977,28 @@ export function registerProduct(deps: ProductDeps): Product {
       "commands",
       async (args) => {
         const id = args.string("conversationId");
-        const conversation =
-          drafts.get(id)?.chat ?? engine.conversations.require(id);
+        const draft = drafts.get(id);
+        const conversation = draft?.chat ?? engine.conversations.require(id);
         const project = projects.get(conversation.projectId);
         const leader = leaderOf(conversation, project);
         // The commands of the agent a slash command would go to: who a message that names
         // nobody wakes. A chat whose agent is not there yet has none to list.
         if (leader === null) return { commands: [] };
-        const { runtime, cwd } = await conversationRuntime(
+        const { runtime, cwd, machineId } = await conversationRuntime(
           leader,
           conversation,
         );
-        return readSlash(runtime, cwd);
+        const sessionId = draft
+          ? null
+          : (engine.conversations.participant(conversation.id, leader)
+              ?.sessionId ?? null);
+        const observed = sessions.observedCommands({
+          sessionId,
+          machineId,
+          runtime: runtime.id,
+          cwd,
+        });
+        return readSlash(runtime, cwd, [], observed?.commands);
       },
       { unordered: true },
     ),
@@ -3973,6 +4011,7 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks.register(),
     ssh.register(),
     schedules.register(),
+    prompts.register(),
     registerPluginsWire({
       wire,
       plugins,
@@ -4078,6 +4117,7 @@ export function registerProduct(deps: ProductDeps): Product {
     sessions,
     tasks,
     schedules,
+    prompts,
     usage,
     recover(): void {
       engine.recover();

@@ -36,6 +36,10 @@
 
 [迁移 0050](../../apps/host/src/migrations/0050-session-native-file.sql) 在 `session` 表上记录 `native_session_file` 与 `native_file_verified_at`。[Sessions](../../apps/host/src/sessions/index.ts) 在打开、SSH 接回与单轮结束时，对支持 OAR `nativeSessionFile()` 的运行时记录经脱敏和文件校验的路径；会话更换 `native_id` 或退休替换（`#replace`）时清零。[Sessions.probeNativeFile](../../apps/host/src/sessions/index.ts) 只查询已存活进程，从不为查路径唤醒或重启已关闭的 CLI。验证见 [task-session-locate.test.ts](../../apps/host/test/task-session-locate.test.ts)。
 
+## 会话级可执行命令采集与工作目录缓存
+
+[sessionCommands](../../apps/host/src/sessions/commands.ts) 与原生标题提取同构，在 [Live](../../apps/host/src/sessions/index.ts) 的 `rawEvents` 帧订阅上从根会话原始帧中提取运行态上报的可执行斜杠命令（ACP `available_commands_update` 与 `session/new|resume|load` 的 `availableCommands`，以及 Claude `system/init` 的 `slash_commands`；Broker/SSH 重连时额外前扫 `skipBefore` 之前的已保留记录；非法格式视为未知，显式空数组 `[]` 表示该会话无命令）。[Sessions](../../apps/host/src/sessions/index.ts) 在内存中按 `(machineId, runtime, cwd)` 维护有界 LRU 缓存（上限 128 项，零数据库迁移、跨项目与跨机器严格隔离）；[Sessions.observedCommands](../../apps/host/src/sessions/index.ts) 优先返回目标活会话的权威上报（含 `[]`），尚未打开或未上报时回退读同目录缓存。`conversations.commands` 通过 [readSlash](../../apps/host/src/conversations/inventory.ts) 将其与 `runtime.commands()`（更完整元数据优先）及 `skills()` 合并，并在独立命令查询不支持时提升状态；`conversations.inventory(kind: "commands")` 在独立查询不可用/不支持时回退返回 `view: "context"`。本机进程、本机 `SessionBroker` 与 SSH 远端共用同一条 `RawEvent` 流。验证见 [session-commands.test.ts](../../apps/host/test/session-commands.test.ts)。
+
 ## 主要运行路径
 
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。

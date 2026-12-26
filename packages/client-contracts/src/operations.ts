@@ -25,6 +25,7 @@ import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { SessionBreakdownResult } from "./context-usage";
 import type { HostPluginsArgs, HostPluginsResults } from "./host-plugins";
 import type { McpArgs, McpResults } from "./mcp";
+import type { MemoryArgs, MemoryResults } from "./memory";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
   AgentArgs,
@@ -42,6 +43,10 @@ import type {
   UpgradeResults,
 } from "./product";
 import type { PlacesResults } from "./places";
+import type {
+  PromptShortcutArgs,
+  PromptShortcutResults,
+} from "./prompt-shortcuts";
 import type { MachinesArgs, MachinesResults } from "./resources";
 import type {
   RustAccelerationArgs,
@@ -196,6 +201,16 @@ export const OPERATION_ACTIONS = {
     "reconnect",
     "market",
   ],
+  memory: [
+    "overview",
+    "readScope",
+    "setNote",
+    "removeNote",
+    "restoreNote",
+    "readEvents",
+    "searchSessions",
+    "readSession",
+  ],
   places: [
     "capabilities",
     "resolve",
@@ -234,6 +249,7 @@ export const OPERATION_ACTIONS = {
     "setMachineConfig",
     "convertToGit",
   ],
+  prompts: ["create", "update", "delete"],
   layerfs: [
     "status",
     "guide",
@@ -439,9 +455,11 @@ export interface OperationResults extends UnknownResults {
   inbox: InboxResults;
   machines: MachinesResults;
   mcp: McpResults;
+  memory: MemoryResults;
   places: PlacesResults;
   plugins: HostPluginsResults;
   projects: ProjectResults;
+  prompts: PromptShortcutResults;
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
     setLimit: LayerUpdateLimitResult;
@@ -537,9 +555,11 @@ export interface OperationArgs extends UnknownArgs {
   inbox: InboxArgs;
   machines: MachinesArgs;
   mcp: McpArgs;
+  memory: MemoryArgs;
   places: PlaceArgs;
   plugins: HostPluginsArgs;
   projects: ProjectArgs;
+  prompts: PromptShortcutArgs;
   layerfs: Record<LayerAction | "guide", { machineId: string }> & {
     setLimit: {
       machineId: string;

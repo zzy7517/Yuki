@@ -3,6 +3,7 @@ import { uiText } from "../i18n";
 import { machineRefusal, machineRefusalText } from "./machine-refusal";
 import type { RefusalNames } from "./machine-refusal";
 import { leaderRefusal, leaderRefusalText } from "./leader-refusal";
+import { promptRefusalCode, promptRefusalText } from "./prompt-refusal";
 import { skillRefusal, skillRefusalText } from "./skill-refusal";
 
 // What the user reads when something fails (#378): never the raw message ("connection closed",
@@ -76,6 +77,8 @@ export function problemText(
   if (refused !== undefined) return refused;
   const ofLeader = leaderRefusalText(problem, names);
   if (ofLeader !== undefined) return ofLeader;
+  const ofPrompts = promptRefusalText(problem);
+  if (ofPrompts !== undefined) return ofPrompts;
   const ofSkills = skillRefusalText(problem);
   if (ofSkills !== undefined) return ofSkills;
   if (offlineProblem(problem)) return uiText("problemOffline");
@@ -90,6 +93,7 @@ export function problemHasDetail(problem: unknown): boolean {
     raw !== "" &&
     (machineRefusal(problem) !== undefined ||
       leaderRefusal(problem) !== undefined ||
+      promptRefusalCode(problem) !== undefined ||
       skillRefusal(problem) !== undefined ||
       offlineProblem(problem) ||
       timeoutProblem(problem) ||
@@ -126,6 +130,11 @@ export function problemReason(
   if (ofLeader !== undefined) {
     logProblem(problem);
     return ofLeader;
+  }
+  const ofPrompts = promptRefusalText(problem);
+  if (ofPrompts !== undefined) {
+    logProblem(problem);
+    return ofPrompts;
   }
   logProblem(problem);
   const raw = problemDetail(problem);

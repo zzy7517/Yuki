@@ -235,6 +235,9 @@ function Fixture() {
           "plugins.setEnabled",
           "conversations.setMemory",
           "conversations.testMemory",
+          "prompts.create",
+          "prompts.update",
+          "prompts.delete",
           "channels.add",
           "relay.configure",
           "tasks.list",
@@ -384,30 +387,36 @@ function Fixture() {
             onTask={noop}
             onClose={noop}
           />
-          <If when={url.includes("dynamic") || slowRust}>
-            <View style={{ flexDirection: "row" }}>
-              <Button
-                label="Toggle machines"
-                onPress={() => {
-                  single = !single;
-                  sync();
-                }}
-              />
-              <Button
-                label="Change service"
-                onPress={() =>
-                  host.address.set({ origin: "http://second.invalid" })
-                }
-              />
-            </View>
-          </If>
-          <Button
-            testID="release-slow"
-            label="Release slow"
-            onPress={() => releaseSlow?.()}
-          />
-          <Text>{`SlowReleased: ${slowReleased()}`}</Text>
-          <Text>{`Calls: ${calls().join(" | ")}`}</Text>
+          <View style={{ paddingTop: 12 }}>
+            <If when={url.includes("dynamic") || slowRust}>
+              <View style={{ flexDirection: "row" }}>
+                <Button
+                  label="Toggle machines"
+                  onPress={() => {
+                    single = !single;
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Change service"
+                  onPress={() =>
+                    host.address.set({ origin: "http://second.invalid" })
+                  }
+                />
+                <If when={slowRust}>
+                  <Button
+                    testID="release-slow"
+                    label="Release slow"
+                    onPress={() => releaseSlow?.()}
+                  />
+                </If>
+              </View>
+            </If>
+            <If when={slowRust}>
+              <Text>{`SlowReleased: ${slowReleased()}`}</Text>
+            </If>
+            <Text>{`Calls: ${calls().join(" | ")}`}</Text>
+          </View>
         </View>
         <NotificationHost />
       </Screen.Provider>

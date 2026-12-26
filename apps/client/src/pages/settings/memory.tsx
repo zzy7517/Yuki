@@ -1,5 +1,6 @@
 import { MemoryPanel } from "../chat/memory-panel";
 import { RuntimeButton } from "./agents/runtime";
+import { MemoryDocumentBrowser } from "./memory/browser";
 import type {
   AgentView,
   GlobalLeaderView,
@@ -162,7 +163,10 @@ export function MemoryPage(props: {
   };
   return (
     <SmoothScroll style={grow} scrollbar={false}>
-      <SettingsPageContainer phone={props.phone}>
+      <SettingsPageContainer
+        phone={props.phone}
+        wide={host.can("memory.overview")}
+      >
         {props.header}
         <SettingGroup
           title={uiText("memoryConfigGroup")}
@@ -397,25 +401,33 @@ export function MemoryPage(props: {
           </SettingGroup>
         </If>
         <If
-          when={
-            current()?.enabled === false && host.can("conversations.readMemory")
-              ? host.section<GlobalLeaderView | null>(
-                  "conversations",
-                  "globalLeader",
-                )?.conversationId
-              : undefined
+          when={host.can("memory.overview")}
+          else={
+            <If
+              when={
+                current()?.enabled === false &&
+                host.can("conversations.readMemory")
+                  ? host.section<GlobalLeaderView | null>(
+                      "conversations",
+                      "globalLeader",
+                    )?.conversationId
+                  : undefined
+              }
+            >
+              {(id) => (
+                <View style={{ paddingHorizontal: space[16] }}>
+                  <MemoryPanel
+                    id={id()}
+                    scope="personal"
+                    source="long_term"
+                    phone={!!props.phone}
+                  />
+                </View>
+              )}
+            </If>
           }
         >
-          {(id) => (
-            <View style={{ paddingHorizontal: space[16] }}>
-              <MemoryPanel
-                id={id()}
-                scope="personal"
-                source="long_term"
-                phone={!!props.phone}
-              />
-            </View>
-          )}
+          <MemoryDocumentBrowser phone={props.phone} />
         </If>
       </SettingsPageContainer>
     </SmoothScroll>

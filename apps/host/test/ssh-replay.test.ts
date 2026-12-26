@@ -43,6 +43,43 @@ it("accepts a replay starting at the daemon's first retained seq", async () => {
   }
 });
 
+it("replays shifted records accurately after Mirror.resync across a gap", () => {
+  const mirror = new Mirror("s", null);
+  const base = {
+    sessionId: "s",
+    seq: 0,
+    agentPath: [],
+    receivedAt: 100,
+    kind: "frame",
+    body: { type: "demo", native: {}, events: [] },
+  } as RawEvent;
+  expect(mirror.apply(base)).toBe(true);
+  mirror.resync(10);
+  expect(mirror.apply({ ...base, seq: 10 })).toBe(true);
+  expect(mirror.apply({ ...base, seq: 11 })).toBe(true);
+
+  const seenAfter0: number[] = [];
+  const off0 = mirror.kernel.rawEvents((event) => seenAfter0.push(event.seq), {
+    sessionId: "s",
+    afterSeq: 0,
+  });
+  const seenAfter10: number[] = [];
+  const off10 = mirror.kernel.rawEvents(
+    (event) => seenAfter10.push(event.seq),
+    {
+      sessionId: "s",
+      afterSeq: 10,
+    },
+  );
+  try {
+    expect(seenAfter0).toEqual([10, 11]);
+    expect(seenAfter10).toEqual([11]);
+  } finally {
+    off0();
+    off10();
+  }
+});
+
 it("does not expose an incomplete replay when the remote stream stalls", async () => {
   const mirror = new Mirror("s", 5);
   await expect(mirror.until(5, 1)).rejects.toThrow(/timed out/);

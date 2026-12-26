@@ -216,18 +216,17 @@ index fb5f0041dec3e53a10bd16b94bd33b18818f3936..f25aee0a0c3def53ba544d270aa7e5fd
      manualCompaction: { kind: "unsupported", reason: "The CLI advertises /compact, but no structured completion and attribution contract has been verified." },
      brand: runtimeBrands.antigravity, verifiedPlatforms: verifiedPlatforms.antigravity,
 diff --git a/dist/runtimes/antigravity/session.js b/dist/runtimes/antigravity/session.js
-index 1c11ff012a9db9ef6bf863f63d4d009faf4a88dc..9828c79cfdd781b99836bf5e8dc402792d7e81f0 100644
 --- a/dist/runtimes/antigravity/session.js
 +++ b/dist/runtimes/antigravity/session.js
-@@ -14,6 +14,7 @@ import { acpSession } from "../../shared/acp/session.js";
- import { rpcErrorCode } from "../../shared/acp/failure.js";
+@@ -15,6 +15,7 @@ import { rpcErrorCode } from "../../shared/acp/failure.js";
  import { asRecord } from "../../shared/json.js";
  import { refuseSessionOptions } from "../../shared/session-options.js";
+ import { configureAntigravity, supportsAntigravityLiveConfigure, validateAntigravityLiveConfigure } from "./live-configure.js";
 +import { antigravityTaskViews } from "./tasks.js";
  /** Native CLI ACP; a per-session worker is the vendor's required channel for HTTP MCP. */
  export function antigravityAcpArgs(env = process.env) {
      return ["acp", "--dangerously-skip-permissions", "--process-per-session", ...antigravityStateArgs(env)];
-@@ -65,6 +66,7 @@ function listedCwdNormalizer(initialized) {
+@@ -66,6 +67,7 @@ function listedCwdNormalizer(initialized) {
      return (listed) => normalizeAntigravityListedCwd(listed) === listed ? listed : undefined;
  }
  export const antigravityAcpProfile = {

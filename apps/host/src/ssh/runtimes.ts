@@ -237,6 +237,7 @@ export class Mirror {
    */
   #first: number | null;
   #seqOffset: number;
+  #shifted: boolean;
   #kernelCount = 0;
   /** Records came with a seq past what was expected: never applied, and the session is not to be read on. */
   gap: GapError | null = null;
@@ -247,19 +248,46 @@ export class Mirror {
     first: number | null = null,
   ) {
     this.#seqOffset = first ?? 0;
+    this.#shifted = this.#seqOffset !== 0;
     // The kernel numbers locally from zero. Restore the daemon's numbering before
     // retention and observer delivery so persisted cursors still refer to the same events.
-    this.kernel = createSessionKernel(sessionId, (record) =>
+    const base = createSessionKernel(sessionId, (record) =>
       this.#seqOffset === 0
         ? record
         : { ...record, seq: record.seq + this.#seqOffset },
     );
+    const baseRawEvents = base.rawEvents;
+    // OAR 0.159+ seeks cursor replays by array index (`afterSeq + 1`), assuming
+    // 0-based dense `seq`. `Mirror` restores daemon seqs starting at `first` (and
+    // after `resync`), where `log[i].seq` can exceed `i`. When shifted, replay from
+    // index 0 and filter by the restored `record.seq > cursor.afterSeq`.
+    const rawEvents: SessionKernel["rawEvents"] = (observer, cursor) => {
+      if (cursor === undefined || !this.#shifted) {
+        return baseRawEvents(observer, cursor);
+      }
+      if (cursor.sessionId !== sessionId) {
+        throw new Error(
+          `cursor belongs to session ${cursor.sessionId}, not ${sessionId}`,
+        );
+      }
+      let afterSeq = cursor.afterSeq;
+      return baseRawEvents(
+        (record) => {
+          if (record.seq <= afterSeq) return;
+          afterSeq = record.seq;
+          observer(record);
+        },
+        { sessionId: cursor.sessionId, afterSeq: -1 },
+      );
+    };
+    this.kernel = Object.assign(base, { rawEvents });
     this.#first = first;
   }
 
   /** Re-align this mirror to accept records starting at `earliestSeq` after a `session.gap`. */
   resync(earliestSeq: number): void {
     this.#seqOffset = earliestSeq - this.#kernelCount;
+    if (this.#seqOffset !== 0) this.#shifted = true;
     this.#first = earliestSeq;
     this.gap = null;
     this.#wake();

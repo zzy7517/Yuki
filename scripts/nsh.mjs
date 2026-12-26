@@ -40,7 +40,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 
 /** The nsh the client is built and tested with. */
-export const VERSION = "0.10.1";
+export const VERSION = "0.11.0";
 /**
  * The release archives of that version, where the checksum of one is known (it is the digest
  * the release publishes for the archive): it is what a new checkout is fetched, and what it is
@@ -51,15 +51,15 @@ export const VERSION = "0.10.1";
 export const RELEASES = {
   "darwin-arm64": {
     archive: "nsh-macos-arm64.tar.gz",
-    sha256: "cc5d47a2b914517ccf87d1077562daf8c4f1849ae2bd5a885290642f1aa50678",
+    sha256: "0a226c02f5fed9f2259394f8aabd0ffb5bbdbdf226711ea4be429639ca91761c",
   },
   "darwin-x64": {
     archive: "nsh-macos-x86_64.tar.gz",
-    sha256: "c30785be36c32b79ab788fd0aa60a2b316a4bb188a43daf3311490b36f7835e3",
+    sha256: "dea350654299c81bfbaf2bfbad4a9bbc870e565da49b327f8e489cd38c0370b2",
   },
   "linux-x64": {
     archive: "nsh-linux-x86_64.tar.gz",
-    sha256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6",
+    sha256: "518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287",
   },
 };
 /**
@@ -268,11 +268,13 @@ function onPath(name) {
 
 /**
  * Options of `nsh` heavy commands that consume a separate following value when not written
- * `--flag=value`. Taken from `nsh <cmd> --help` in nsh 0.10.1 (`--attach` uses
- * `require_equals = true`).
+ * `--flag=value`. Taken from `nsh <cmd> --help` in nsh 0.11.0 (`--attach` uses
+ * `require_equals = true`; `--bail` and `--changed` take optional values).
  */
 const TEST_VALUE_FLAGS = new Set([
   "--filter",
+  "--retry",
+  "--reporter",
   "--junit",
   "-j",
   "--jobs",

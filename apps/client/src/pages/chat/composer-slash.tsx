@@ -1,34 +1,85 @@
-import type { ConversationResults, MemberView } from "@yuki/client-contracts";
+import {
+  hasDistinctPromptName,
+  parseLeadingSlashTrigger,
+  selectPromptShortcutCandidates,
+  type ConversationResults,
+  type MemberView,
+  type PromptShortcutScope,
+  type PromptShortcutView,
+} from "@yuki/client-contracts";
 import { computed, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
-import { control, space } from "../../components/tokens";
-import { localizedText as t, uiText } from "../../i18n";
+import {
+  control,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { showToast } from "../../components/toast";
+import { localizedText as t, uiText } from "../../i18n";
 import { isTaskOnlyPluginAction, pluginActionsOf } from "../../plugins";
-import { followSession, useHost } from "../../services/host";
+import { useFeatures } from "../../services/features";
+import { follow, followSession, useHost } from "../../services/host";
+import { Badge } from "../../ui";
+import { formatPromptUnavailableReason } from "../settings/prompts";
 import { changeGoal, goalDetail, type Goal } from "./native-goal";
 
 type CommandEntry = ConversationResults["commands"]["commands"][number];
 
+const PAGE_SIZE = 6;
+/** Built-in and core runtime commands that Enter on `/` must never hijack before commands load. */
+const RESERVED_BUILTIN_COMMANDS = new Set(["clear", "new", "goal", "compact"]);
+
+export type SlashEntry =
+  | {
+      readonly kind: "command";
+      readonly key: string;
+      readonly name: string;
+      readonly source: "plugin" | "runtime";
+      readonly argumentHint?: string | undefined;
+      readonly description?: string | undefined;
+      readonly uncertain?: boolean | undefined;
+    }
+  | {
+      readonly kind: "prompt";
+      readonly key: string;
+      readonly shortcut: PromptShortcutView;
+      readonly disabled: boolean;
+      readonly disabledReason?: string | undefined;
+    };
+
 export interface ComposerSlashState {
   slashHint: () => boolean;
+  showCommandBar: () => boolean;
+  showCommandHint: () => boolean;
   goalUnavailable: () => boolean;
   controlGoal: (command: string) => boolean;
   statusLabel: () => string;
   page: () => number;
   setPage: (next: number) => void;
   totalFiltered: () => number;
-  matches: () => CommandEntry[];
+  matches: () => SlashEntry[];
+  highlightedKey: () => string | undefined;
+  setHighlightedKey: (key: string | undefined) => void;
+  activeEntry: () => SlashEntry | undefined;
+  canNavigate: () => boolean;
+  canInterceptEnter: () => boolean;
+  canInterceptTab: () => boolean;
+  canDismiss: () => boolean;
+  moveSelection: (delta: -1 | 1) => void;
+  dismiss: () => void;
   refresh: () => void;
 }
 
 /**
- * Discovers runtime and plugin slash commands, manages pagination, and handles
- * direct `/goal` control commands for the active composer session.
+ * Discovers runtime commands, plugin slash commands, and context-matched Prompt Shortcuts,
+ * manages keyboard highlight and pagination, and handles direct `/goal` control commands.
  */
 export function useComposerSlash(options: {
   conversationId: string;
   projectId: () => string | undefined;
+  scope: () => PromptShortcutScope;
   commandsEnabled: () => boolean | undefined;
   membersCount: () => number;
   isTaskChat: () => boolean;
@@ -38,49 +89,67 @@ export function useComposerSlash(options: {
   onClear: () => void;
 }): ComposerSlashState {
   const host = useHost();
+  const features = useFeatures();
 
-  const pluginSlashEntries = computed<CommandEntry[]>(() =>
-    host.can("plugins.runSlash")
-      ? pluginActionsOf(host)
-          .filter(
-            (action) =>
-              Boolean(action.slash) &&
-              (options.isTaskChat() || !isTaskOnlyPluginAction(action)),
-          )
-          .map((action) => ({
-            name: action.slash!,
-            ...(action.description === undefined
-              ? { description: action.label }
-              : { description: action.description }),
-            ...(action.slashHint === undefined
-              ? {}
-              : { argumentHint: action.slashHint }),
-          }))
-      : [],
+  follow(() => (features.prompts() ? "prompts" : undefined));
+
+  const pluginSlashEntries = computed<(CommandEntry & { source: "plugin" })[]>(
+    () =>
+      host.can("plugins.runSlash")
+        ? pluginActionsOf(host)
+            .filter(
+              (action) =>
+                Boolean(action.slash) &&
+                (options.isTaskChat() || !isTaskOnlyPluginAction(action)),
+            )
+            .map((action) => ({
+              name: action.slash!,
+              source: "plugin" as const,
+              ...(action.description === undefined
+                ? { description: action.label }
+                : { description: action.description }),
+              ...(action.slashHint === undefined
+                ? {}
+                : { argumentHint: action.slashHint }),
+            }))
+        : [],
   );
 
-  const slashHint = () =>
-    ((options.commandsEnabled() ?? options.membersCount() === 1) ||
-      pluginSlashEntries().length > 0) &&
-    !options.text().includes("\n") &&
-    options.text().trim().startsWith("/");
+  const commandsAllowed = () =>
+    options.commandsEnabled() ?? options.membersCount() === 1;
+
+  const trigger = computed(() => parseLeadingSlashTrigger(options.text()));
+  const dismissedFor = signal<string | undefined>(undefined);
+  const dismissed = () =>
+    dismissedFor() !== undefined && dismissedFor() === options.text();
+
+  const showCommandHint = () =>
+    !dismissed() &&
+    trigger()?.trigger === "/" &&
+    (commandsAllowed() || pluginSlashEntries().length > 0);
 
   const menu = signal<ConversationResults["commands"] | undefined>(undefined);
   const page = signal(0);
   const reload = signal(0);
+  const activeKey = signal<string | undefined>(undefined);
+  const userNavigated = signal(false);
   let sequence = 0;
   let previous = "";
 
+  // Fetch runtime commands only for leading `/`, preserving cached results across Esc dismissal.
   effect(() => {
     const id = options.answering()?.agentId;
     const agent = id ? host.agent(id) : undefined;
     const enabled =
-      slashHint() && (!host.ops().length || host.can("conversations.commands"));
+      trigger()?.trigger === "/" &&
+      commandsAllowed() &&
+      (!host.ops().length || host.can("conversations.commands"));
     const key = enabled
       ? JSON.stringify([
           options.conversationId,
           options.projectId(),
           id,
+          options.answering()?.sessionId ?? null,
           agent?.runtime,
           agent?.machineId,
           reload(),
@@ -109,7 +178,7 @@ export function useComposerSlash(options: {
   });
 
   const goalSession = () =>
-    slashHint() && /^\/goal(?:\s|$)/i.test(options.text().trim())
+    trigger()?.trigger === "/" && /^\/goal(?:\s|$)/i.test(options.text().trim())
       ? (options.answering()?.sessionId ?? undefined)
       : undefined;
   followSession(goalSession);
@@ -155,12 +224,19 @@ export function useComposerSlash(options: {
   }
 
   // Structured goal controls and host-intercepted plugin commands may exist even when the CLI has no slash catalog.
-  const commandList = computed<CommandEntry[]>(() => {
+  const commandList = computed<
+    (CommandEntry & { source: "plugin" | "runtime" })[]
+  >(() => {
     const plugins = pluginSlashEntries();
     const rawEntries =
-      options.commandsEnabled() === false ? [] : (menu()?.commands ?? []);
+      options.commandsEnabled() === false
+        ? []
+        : (menu()?.commands ?? []).map((entry) => ({
+            ...entry,
+            source: "runtime" as const,
+          }));
     const seen = new Set(plugins.map((entry) => entry.name.toLowerCase()));
-    const entries = [
+    const entries: (CommandEntry & { source: "plugin" | "runtime" })[] = [
       ...plugins,
       ...rawEntries.filter((entry) => !seen.has(entry.name.toLowerCase())),
     ];
@@ -182,6 +258,7 @@ export function useComposerSlash(options: {
     return [
       {
         name: "goal",
+        source: "runtime",
         argumentHint: t(
           "<objective> | pause | resume | clear",
           "<目标> | pause | resume | clear",
@@ -198,6 +275,82 @@ export function useComposerSlash(options: {
     ];
   });
 
+  const promptShortcuts = () =>
+    features.prompts() ? host.list<PromptShortcutView>("prompts") : [];
+
+  const filtered = computed<SlashEntry[]>(() => {
+    const current = trigger();
+    if (!current || dismissed()) return [];
+
+    const query = current.query;
+    const matchedCommands: Extract<SlashEntry, { kind: "command" }>[] =
+      commandList()
+        .filter((command) => command.name.toLowerCase().startsWith(query))
+        .map((command) => ({
+          kind: "command",
+          key: `cmd:${command.source}:${command.name.toLowerCase()}`,
+          name: command.name,
+          source: command.source,
+          argumentHint: command.argumentHint,
+          description: command.description,
+          uncertain: command.uncertain,
+        }));
+
+    const matchedPrompts: Extract<SlashEntry, { kind: "prompt" }>[] =
+      !current.hasArgs && features.prompts()
+        ? selectPromptShortcutCandidates(
+            promptShortcuts(),
+            options.scope(),
+            query,
+          ).map((candidate) => ({
+            kind: "prompt",
+            key: `prompt:${candidate.shortcut.id}`,
+            shortcut: candidate.shortcut,
+            disabled: candidate.availability.kind !== "available",
+            disabledReason: formatPromptUnavailableReason(
+              host,
+              candidate.availability,
+            ),
+          }))
+        : [];
+
+    if (query === "") {
+      return current.trigger === "、"
+        ? [...matchedPrompts, ...matchedCommands]
+        : [...matchedCommands, ...matchedPrompts];
+    }
+
+    const exactCommands = matchedCommands.filter(
+      (entry) => entry.name.toLowerCase() === query,
+    );
+    const otherCommands = matchedCommands.filter(
+      (entry) => entry.name.toLowerCase() !== query,
+    );
+    const exactAvailablePrompts = matchedPrompts.filter(
+      (entry) => !entry.disabled && entry.shortcut.slug.toLowerCase() === query,
+    );
+    const otherAvailablePrompts = matchedPrompts.filter(
+      (entry) => !entry.disabled && entry.shortcut.slug.toLowerCase() !== query,
+    );
+    const unavailablePrompts = matchedPrompts.filter((entry) => entry.disabled);
+
+    // Exact native/plugin commands always win first so `/compact`, `/goal`, `/review` are never hijacked.
+    return [
+      ...exactCommands,
+      ...exactAvailablePrompts,
+      ...otherCommands,
+      ...otherAvailablePrompts,
+      ...unavailablePrompts,
+    ];
+  });
+
+  const slashHint = () =>
+    !dismissed() &&
+    trigger() !== null &&
+    (showCommandHint() || filtered().length > 0);
+
+  const showCommandBar = () => showCommandHint() && commandsAllowed();
+
   const statusLabel = () => {
     const value = menu();
     if (!value) return t("Reading commands…", "读取命令中…");
@@ -207,27 +360,89 @@ export function useComposerSlash(options: {
       return t("Command discovery unavailable", "不支持命令查询");
     if (value.status === "partial")
       return t("Incomplete results", "结果不完整");
-    return commandList().length === 0
+    return commandList().length === 0 && filtered().length === 0
       ? t("No commands found", "没有发现命令")
       : "";
   };
 
-  const slashName = () =>
-    options.text().trim().slice(1).split(/\s/, 1)[0]?.toLowerCase() ?? "";
   effect(() => {
-    slashName();
+    options.text();
     page.set(0);
+    activeKey.set(undefined);
+    userNavigated.set(false);
   });
 
-  const filtered = computed(() =>
-    commandList().filter((command) =>
-      command.name.toLowerCase().startsWith(slashName()),
-    ),
+  const enabledEntries = computed(() =>
+    filtered().filter((entry) => entry.kind === "command" || !entry.disabled),
   );
-  const matches = () => filtered().slice(page(), page() + 6);
+
+  const highlightedKey = (): string | undefined => {
+    const enabled = enabledEntries();
+    if (enabled.length === 0) return undefined;
+    const current = activeKey();
+    if (current !== undefined && enabled.some((entry) => entry.key === current))
+      return current;
+    return enabled[0]?.key;
+  };
+
+  const activeEntry = (): SlashEntry | undefined => {
+    const key = highlightedKey();
+    if (key === undefined) return undefined;
+    return filtered().find((entry) => entry.key === key);
+  };
+
+  function moveSelection(delta: -1 | 1) {
+    const enabled = enabledEntries();
+    if (enabled.length === 0) return;
+    const currentKey = highlightedKey();
+    const currentIndex = enabled.findIndex((entry) => entry.key === currentKey);
+    const nextIndex =
+      currentIndex < 0
+        ? 0
+        : (currentIndex + delta + enabled.length) % enabled.length;
+    const next = enabled[nextIndex]!;
+    activeKey.set(next.key);
+    userNavigated.set(true);
+    const fullIndex = filtered().findIndex((entry) => entry.key === next.key);
+    if (fullIndex >= 0) {
+      const targetPage = Math.floor(fullIndex / PAGE_SIZE) * PAGE_SIZE;
+      if (targetPage !== page()) page.set(targetPage);
+    }
+  }
+
+  const singleTokenOpen = () => {
+    const current = trigger();
+    return Boolean(slashHint() && current && !current.hasArgs);
+  };
+
+  const canNavigate = () => singleTokenOpen() && enabledEntries().length > 0;
+
+  const canInterceptEnter = () => {
+    const current = trigger();
+    if (!singleTokenOpen() || !current) return false;
+    const entry = activeEntry();
+    if (!entry || entry.kind !== "prompt" || entry.disabled) return false;
+    if (
+      !userNavigated() &&
+      current.trigger === "/" &&
+      RESERVED_BUILTIN_COMMANDS.has(current.query)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const canInterceptTab = () =>
+    singleTokenOpen() && activeEntry() !== undefined;
+
+  const canDismiss = () => slashHint();
+
+  const matches = () => filtered().slice(page(), page() + PAGE_SIZE);
 
   return {
     slashHint,
+    showCommandBar,
+    showCommandHint,
     goalUnavailable,
     controlGoal,
     statusLabel,
@@ -235,86 +450,219 @@ export function useComposerSlash(options: {
     setPage: (next) => page.set(next),
     totalFiltered: () => filtered().length,
     matches,
+    highlightedKey,
+    setHighlightedKey: (key) => activeKey.set(key),
+    activeEntry,
+    canNavigate,
+    canInterceptEnter,
+    canInterceptTab,
+    canDismiss,
+    moveSelection,
+    dismiss: () => dismissedFor.set(options.text()),
     refresh: () => reload.set(reload() + 1),
   };
 }
 
-/** Compact slash command hint and completion list rendered above the composer card. */
+function SlashOptionRow(props: {
+  entry: SlashEntry;
+  selected: boolean;
+  onHover: () => void;
+  onSelect: () => void;
+}) {
+  const c = colors();
+  const isPrompt = () => props.entry.kind === "prompt";
+  const disabled = () =>
+    props.entry.kind === "prompt" ? props.entry.disabled : false;
+  const slug = () =>
+    props.entry.kind === "prompt"
+      ? props.entry.shortcut.slug
+      : props.entry.name;
+  const primaryText = () =>
+    props.entry.kind === "prompt"
+      ? `/${props.entry.shortcut.slug}`
+      : [
+          "/" + props.entry.name,
+          props.entry.argumentHint,
+          props.entry.uncertain
+            ? t("Manual invocation unknown", "手动调用权限未知")
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+  const distinctName = () =>
+    props.entry.kind === "prompt" &&
+    hasDistinctPromptName(props.entry.shortcut.name, props.entry.shortcut.slug)
+      ? props.entry.shortcut.name
+      : undefined;
+  const detail = () =>
+    props.entry.kind === "prompt"
+      ? props.entry.disabled
+        ? props.entry.disabledReason
+        : props.entry.shortcut.description
+      : props.entry.description;
+  const badgeLabel = () =>
+    props.entry.kind === "prompt"
+      ? uiText("slashKindPrompt")
+      : uiText(
+          props.entry.source === "plugin"
+            ? "slashKindPlugin"
+            : "slashKindCommand",
+        );
+
+  return (
+    <View
+      role="button"
+      testID={isPrompt() ? `slash-prompt-${slug()}` : undefined}
+      accessibilityLabel={`/${slug()}`}
+      accessibilityState={{
+        disabled: disabled(),
+        selected: !disabled() && props.selected,
+      }}
+      onMouseEnter={() => {
+        if (!disabled()) props.onHover();
+      }}
+      onPress={() => {
+        if (!disabled()) props.onSelect();
+      }}
+      hoverStyle={disabled() ? undefined : { backgroundColor: c().selected }}
+      style={{
+        paddingHorizontal: space[8],
+        paddingVertical: space[4],
+        borderRadius: radius.sm,
+        gap: space[2],
+        opacity: disabled() ? opacity.disabled : 1,
+        backgroundColor:
+          !disabled() && props.selected ? c().selected : undefined,
+        cursor: disabled() ? undefined : "pointer",
+      }}
+    >
+      <View
+        style={{
+          ...row,
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: space[8],
+          minWidth: 0,
+        }}
+      >
+        <View
+          style={{
+            ...row,
+            alignItems: "baseline",
+            gap: space[8],
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          <Label
+            variant="small"
+            mono={isPrompt()}
+            weight={isPrompt() ? weight.medium : undefined}
+            lines={1}
+          >
+            {primaryText()}
+          </Label>
+          <If when={distinctName()}>
+            {(name) => (
+              <Label
+                variant="caption"
+                tone="mutedInk"
+                lines={1}
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {name()}
+              </Label>
+            )}
+          </If>
+        </View>
+        <Badge size="caption" tone="neutral" label={badgeLabel()} />
+      </View>
+      <If when={detail()}>
+        {(text) => (
+          <Label variant="caption" tone="muted" lines={1}>
+            {text()}
+          </Label>
+        )}
+      </If>
+    </View>
+  );
+}
+
+/** Compact slash command and prompt shortcut completion panel rendered above the composer card. */
 export function ComposerSlashPanel(props: {
   slash: ComposerSlashState;
   canListCommands: boolean;
-  onSelectCommand: (name: string) => void;
+  onSelect: (entry: SlashEntry) => void;
 }) {
-  const c = colors();
   return (
     <>
       <If when={props.slash.slashHint()}>
-        <Label variant="small" tone="muted">
-          {uiText("slashHint")}
-        </Label>
-        <If when={props.canListCommands}>
+        <If when={props.slash.showCommandHint()}>
+          <Label variant="small" tone="muted">
+            {uiText("slashHint")}
+          </Label>
+        </If>
+        <If
+          when={
+            (props.canListCommands && props.slash.showCommandBar()) ||
+            props.slash.totalFiltered() > PAGE_SIZE
+          }
+        >
           <View style={{ ...row, gap: space[4] }}>
             <Label variant="caption" tone="muted" style={{ flex: 1 }}>
-              {props.slash.statusLabel()}
+              {props.canListCommands && props.slash.showCommandBar()
+                ? props.slash.statusLabel()
+                : ""}
             </Label>
             <If when={props.slash.page() > 0}>
               <Button
                 tone="ghost"
                 size={control.sm}
                 label={t("Previous", "上一页")}
-                onPress={() => props.slash.setPage(props.slash.page() - 6)}
+                onPress={() =>
+                  props.slash.setPage(props.slash.page() - PAGE_SIZE)
+                }
               />
             </If>
-            <If when={props.slash.totalFiltered() > props.slash.page() + 6}>
+            <If
+              when={
+                props.slash.totalFiltered() > props.slash.page() + PAGE_SIZE
+              }
+            >
               <Button
                 tone="ghost"
                 size={control.sm}
                 label={t("Next", "下一页")}
-                onPress={() => props.slash.setPage(props.slash.page() + 6)}
+                onPress={() =>
+                  props.slash.setPage(props.slash.page() + PAGE_SIZE)
+                }
               />
             </If>
-            <Button
-              tone="ghost"
-              size={control.sm}
-              label={t("Refresh", "刷新")}
-              onPress={() => props.slash.refresh()}
-            />
+            <If when={props.canListCommands && props.slash.showCommandBar()}>
+              <Button
+                tone="ghost"
+                size={control.sm}
+                label={t("Refresh", "刷新")}
+                onPress={() => props.slash.refresh()}
+              />
+            </If>
           </View>
         </If>
       </If>
       <If when={props.slash.slashHint() && props.slash.matches().length > 0}>
-        <View style={{ gap: space[2] }}>
-          <Each of={props.slash.matches()}>
-            {(command) => (
-              <View
-                role="button"
-                accessibilityLabel={`/${command().name}`}
-                onPress={() => props.onSelectCommand(command().name)}
-                hoverStyle={{ backgroundColor: c().selected }}
-                style={{
-                  paddingHorizontal: space[8],
-                  paddingVertical: space[4],
-                }}
-              >
-                <Label variant="small">
-                  {[
-                    "/" + command().name,
-                    command().argumentHint,
-                    command().uncertain
-                      ? t("Manual invocation unknown", "手动调用权限未知")
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                </Label>
-                <If when={command().description}>
-                  {(description) => (
-                    <Label variant="caption" tone="muted" lines={1}>
-                      {description()}
-                    </Label>
-                  )}
-                </If>
-              </View>
+        <View
+          role="listbox"
+          testID="composer-slash-list"
+          style={{ gap: space[2] }}
+        >
+          <Each of={props.slash.matches()} key={(entry) => entry.key}>
+            {(entry) => (
+              <SlashOptionRow
+                entry={entry()}
+                selected={props.slash.highlightedKey() === entry().key}
+                onHover={() => props.slash.setHighlightedKey(entry().key)}
+                onSelect={() => props.onSelect(entry())}
+              />
             )}
           </Each>
         </View>

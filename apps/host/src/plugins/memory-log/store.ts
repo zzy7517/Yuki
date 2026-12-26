@@ -197,7 +197,15 @@ export interface ReadWindowResult {
   events: StoredEventRow[];
   truncated: boolean;
   totalEvents: number;
+  hasMore: boolean;
+  nextFromSeq: number | null;
   anchorSeq?: number;
+}
+
+export interface ScopeStatsRow {
+  notesCount: number;
+  sessionsCount: number;
+  updatedAt: number | null;
 }
 
 export type EventFullSliceResult = MemoryEventEvidence;
@@ -2488,6 +2496,16 @@ export class MemoryLogStore {
       usedChars += row.content.length;
     }
 
+    const lastSeq = events.length > 0 ? events[events.length - 1]!.seq : end;
+    const hasMore =
+      truncated ||
+      this.#db
+        .prepare(
+          "SELECT 1 FROM events WHERE session_id = ? AND seq > ? LIMIT 1",
+        )
+        .get(sessionId, lastSeq) !== undefined;
+    const nextFromSeq = hasMore ? lastSeq + 1 : null;
+
     return {
       sessionId: session.id,
       title: session.title,
@@ -2495,6 +2513,8 @@ export class MemoryLogStore {
       events,
       truncated,
       totalEvents: session.event_count,
+      hasMore,
+      nextFromSeq,
     };
   }
 
@@ -2927,6 +2947,73 @@ export class MemoryLogStore {
     } finally {
       reader.close();
     }
+  }
+
+  scopeStats(
+    scopes: readonly string[],
+    now = Date.now(),
+  ): Map<string, ScopeStatsRow> {
+    const out = new Map<string, ScopeStatsRow>();
+    if (scopes.length === 0) return out;
+    for (const scope of scopes) {
+      out.set(scope, { notesCount: 0, sessionsCount: 0, updatedAt: null });
+    }
+    const placeholders = scopes.map(() => "?").join(", ");
+
+    const noteRows = this.#db
+      .prepare(
+        `SELECT scope, COUNT(*) AS cnt, MAX(updated_at) AS latest
+         FROM hot_cache
+         WHERE scope IN (${placeholders})
+           AND status = 'active'
+           AND (expires_at IS NULL OR expires_at > ?)
+         GROUP BY scope`,
+      )
+      .all(...scopes, now) as {
+      scope: string;
+      cnt: number;
+      latest: number | null;
+    }[];
+    for (const row of noteRows) {
+      const entry = out.get(row.scope);
+      if (!entry) continue;
+      entry.notesCount = Number(row.cnt);
+      if (row.latest !== null) {
+        entry.updatedAt =
+          entry.updatedAt === null
+            ? Number(row.latest)
+            : Math.max(entry.updatedAt, Number(row.latest));
+      }
+    }
+
+    const sessionRows = this.#db
+      .prepare(
+        `SELECT scope, COUNT(*) AS cnt, MAX(updated_at) AS latest
+         FROM sessions
+         WHERE scope IN (${placeholders})
+           AND archived = 0
+           AND deleted = 0
+           AND event_count > 0
+         GROUP BY scope`,
+      )
+      .all(...scopes) as {
+      scope: string;
+      cnt: number;
+      latest: number | null;
+    }[];
+    for (const row of sessionRows) {
+      const entry = out.get(row.scope);
+      if (!entry) continue;
+      entry.sessionsCount = Number(row.cnt);
+      if (row.latest !== null) {
+        entry.updatedAt =
+          entry.updatedAt === null
+            ? Number(row.latest)
+            : Math.max(entry.updatedAt, Number(row.latest));
+      }
+    }
+
+    return out;
   }
 
   listHotCache(

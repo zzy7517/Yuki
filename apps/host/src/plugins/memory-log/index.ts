@@ -1,3 +1,4 @@
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { MemoryCacheEntry, MemorySearchHit } from "@yuki/client-contracts";
 import type { DB } from "../../db";
@@ -16,6 +17,7 @@ import {
   type PromptNoteOptions,
   type ReadOnlyQueryResult,
   type ReadWindowResult,
+  type ScopeStatsRow,
   type SessionSummaryRow,
 } from "./store";
 import { buildMemoryLogTools, MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
@@ -44,6 +46,7 @@ export type {
   PromptNoteOptions,
   ReadOnlyQueryResult,
   ReadWindowResult,
+  ScopeStatsRow,
   SessionSummaryRow,
 } from "./store";
 
@@ -84,6 +87,18 @@ export class MemoryLogPlugin implements HostPlugin {
 
   get active(): boolean {
     return this.#active;
+  }
+
+  get dbPath(): string {
+    return this.#dbPath;
+  }
+
+  /** Total on-disk size of `memory-log.db` (plus active WAL file, if any) in bytes. */
+  storageSizeBytes(): number {
+    const mainStat = statSync(this.#dbPath, { throwIfNoEntry: false });
+    if (!mainStat) return 0;
+    const walStat = statSync(`${this.#dbPath}-wal`, { throwIfNoEntry: false });
+    return mainStat.size + (walStat?.size ?? 0);
   }
 
   /** Format the canonical memory-log session identifier for a host conversation without leaking key conventions. */
@@ -218,6 +233,20 @@ export class MemoryLogPlugin implements HostPlugin {
     );
   }
 
+  /** Per-scope counts of active notes and visible sessions (read-only, never creates an empty DB). */
+  scopeStats(scopes: readonly string[]): Map<string, ScopeStatsRow> {
+    if (this.#active) {
+      this.sync();
+    }
+    const empty = new Map<string, ScopeStatsRow>();
+    for (const scope of scopes) {
+      empty.set(scope, { notesCount: 0, sessionsCount: 0, updatedAt: null });
+    }
+    return this.#withExistingReadableStore(empty, (store) =>
+      store.scopeStats(scopes),
+    );
+  }
+
   /** Read saved L0 + L1 view for the UI memory panel (works even while paused). */
   inspect(
     scopes: readonly string[],
@@ -226,8 +255,9 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
-      store.formatInspect(scopes, page),
+    return this.#withExistingReadableStore(
+      { text: "", hasMore: false },
+      (store) => store.formatInspect(scopes, page),
     );
   }
 
@@ -240,7 +270,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore([], (store) =>
       store.search(scopes, query, { limit }),
     );
   }
@@ -252,7 +282,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore([], (store) =>
       store.listHotCache(scopes, { includeInactive }),
     );
   }
@@ -270,23 +300,32 @@ export class MemoryLogPlugin implements HostPlugin {
   }
 
   invalidateCache(scopes: readonly string[], id: string): boolean {
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore(false, (store) =>
       store.invalidateHotCache(scopes, id),
     );
   }
 
   restoreCache(scopes: readonly string[], id: string): MemoryCacheEntry | null {
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore(null, (store) =>
       store.restoreHotCache(scopes, id),
     );
   }
 
-  listSessions(scopes: readonly string[], limit = 30): SessionSummaryRow[] {
+  listSessions(
+    scopes: readonly string[],
+    limitOrOptions?:
+      | number
+      | { limit?: number; sinceTs?: number; query?: string },
+  ): SessionSummaryRow[] {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
-      store.listSessions(scopes, { limit }),
+    const options =
+      typeof limitOrOptions === "number"
+        ? { limit: limitOrOptions }
+        : (limitOrOptions ?? { limit: 30 });
+    return this.#withExistingReadableStore([], (store) =>
+      store.listSessions(scopes, options),
     );
   }
 
@@ -299,7 +338,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore(null, (store) =>
       store.readWindow(scopes, sessionId, fromSeq, toSeq),
     );
   }
@@ -313,7 +352,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore(null, (store) =>
       store.readAround(scopes, sessionId, aroundSeq, options),
     );
   }
@@ -326,7 +365,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore([], (store) =>
       store.readEventsFull(scopes, eventIds, options),
     );
   }
@@ -339,7 +378,7 @@ export class MemoryLogPlugin implements HostPlugin {
     if (this.#active) {
       this.sync();
     }
-    return this.#withReadableStore((store) =>
+    return this.#withExistingReadableStore(null, (store) =>
       store.readEventFull(scopes, eventId, options),
     );
   }
@@ -405,6 +444,19 @@ export class MemoryLogPlugin implements HostPlugin {
       this.#store = new MemoryLogStore(this.#dbPath);
     }
     return this.#store;
+  }
+
+  #withExistingReadableStore<T>(
+    fallback: T,
+    fn: (store: MemoryLogStore) => T,
+  ): T {
+    if (this.#store) {
+      return fn(this.#store);
+    }
+    if (!existsSync(this.#dbPath)) {
+      return fallback;
+    }
+    return this.#withReadableStore(fn);
   }
 
   #withReadableStore<T>(fn: (store: MemoryLogStore) => T): T {
