@@ -8244,6 +8244,39 @@ const answer = (
   world.call<InboxResults["answer"]>("inbox", "answer", { id, response });
 
 describe("a task's question to the user", () => {
+  it("keeps two paused questions from the same source chat tied to their own tasks", async () => {
+    const ada = model(asks("First choice?"), asks("Second choice?"));
+    const { world, task, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      await world.follow("inbox");
+      const first = await task({ title: "First" });
+      await page(world, first.id);
+      await runIs(world, first.id, "completed");
+      const second = await task({ title: "Second" });
+      await page(world, second.id);
+      await runIs(world, second.id, "completed");
+      const waiting = inboxOf(world).filter(
+        (item) => item.status === "pending",
+      );
+      expect(waiting).toHaveLength(2);
+      for (const [id, prompt] of [
+        [first.id, "First choice?"],
+        [second.id, "Second choice?"],
+      ]) {
+        expect(waiting.find((item) => item.taskId === id)).toMatchObject({
+          prompt,
+          conversationId: conversation.id,
+          replyId: null,
+        });
+      }
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("answers a native question from the shared inbox without ending the task run", async () => {
     let ask: ReturnType<typeof hostQuestions>["ask"];
     let heard: UserQuestionAnswer | undefined;

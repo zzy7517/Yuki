@@ -221,6 +221,7 @@ export function Conversation(props: {
   focusComposer?: boolean;
   /** Execution chats and historical task notes share the same header and run state. */
   taskSession?: {
+    taskId: string;
     header: () => JSX.Element;
     title: () => string;
     runStarts: () => ReadonlyMap<string, number>;
@@ -579,6 +580,7 @@ export function Conversation(props: {
       host.pending(),
       props.id,
       props.taskSession?.questionRuns(),
+      props.taskSession?.taskId,
     ),
   );
   const asking = () => questions().strip;
@@ -646,16 +648,19 @@ export function Conversation(props: {
       ? card.id === firstAsk()?.id
       : !firstAsk() && card.id === firstProposal()?.id);
   const question = () => asking().find((entry) => entry.id === questionId());
-  // The board list does not carry a task's runs, so the tasks that could have asked (running, in
-  // this conversation) are followed while the strip shows their question and matched by session.
+  // Only legacy questions need candidate subscriptions. ask_user may have ended its run.
   const askingTasks = (item: InteractionView) =>
-    host
-      .tasks()
-      .filter(
-        (task) =>
-          task.conversationId === item.conversationId &&
-          isActiveRunStatus(task.runStatus),
-      );
+    item.taskId || !item.sessionId
+      ? []
+      : host
+          .tasks()
+          .filter(
+            (task) =>
+              (task.originConversationId === undefined
+                ? task.conversationId
+                : task.originConversationId) === item.conversationId &&
+              (isActiveRunStatus(task.runStatus) || task.status === "blocked"),
+          );
   const questionSourceOf = (item: InteractionView) =>
     questionSource(
       item,
