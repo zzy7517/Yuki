@@ -1,7 +1,4 @@
-/**
- * The inbox rules (`tasks/inbox.ts`): which events open a row, how several fold into one, when a
- * snooze comes back early, and when accepting a task archives it.
- */
+/** Inbox decisions and their effect on persisted rows. */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,12 +6,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
+import { TaskInbox } from "../src/tasks/inbox";
 import {
   eventFromTask,
-  TaskInbox,
   type InboxActivity,
   type InboxTaskFacts,
-} from "../src/tasks/inbox";
+} from "../src/tasks/inbox-rules";
 
 function open(
   onChange?: () => void,

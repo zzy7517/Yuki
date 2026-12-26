@@ -610,7 +610,6 @@ function Fixture() {
             target={`conversations.${CHAT}`}
             loaded={true}
             noCachedMessages={false}
-            hasMessages={messages().length > 0}
             phone={windowSize().width < 600}
             insert={{ open: () => {}, close: () => {}, panel: () => <View /> }}
             onTask={() => {}}

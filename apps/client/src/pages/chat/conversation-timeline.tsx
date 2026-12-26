@@ -126,18 +126,28 @@ interface TimelineHistory {
   };
 }
 
-export function ConversationTimeline(props: {
-  globalLeader?: boolean;
+interface TimelineView {
+  title: string;
+  messages: TimelineMessages;
+  /** The host state target that supplies this timeline. */
+  target: string;
+  loaded: boolean;
+  phone: boolean;
+  outline?: ReturnType<typeof createConversationOutline>;
+  live?: boolean;
+  history?: TimelineHistory;
   onOpenFile?: OpenReference;
   onOpenFileInCenter?: OpenReference;
+}
+
+interface ChatOptions {
+  globalLeader?: boolean;
   directory?: string;
-  /** Every project the group is bound to, the first first, for the form that confirms a draft. */
+  /** The group's projects in binding order, for the draft confirmation form. */
   projectNames?: string[];
-  title: string;
   accessible: boolean;
   onAccessLost: () => void;
   onReadDraft?: () => void;
-  messages: TimelineMessages;
   taskRunStarts?: ReadonlyMap<string, number>;
   /** An open queued/starting task run shown at the tail until its real reply row opens. */
   pendingTaskRun?: PendingTaskRun | undefined;
@@ -152,21 +162,10 @@ export function ConversationTimeline(props: {
    */
   sendingId?: string;
   members: MemberView[];
-  /** The conversation's target (`conversations.<id>`), whose state the timeline waits for. */
-  target: string;
-  loaded: boolean;
   noCachedMessages: boolean;
-  hasMessages: boolean;
-  phone: boolean;
   /** Captain's own conversation: its replies need no name row. */
   captain?: boolean;
-  /** Pure read-only snapshot (e.g. native subagent timeline). */
-  readOnly?: boolean;
-  /** Custom empty-state title for read-only snapshot timelines. */
-  emptyTitle?: string;
-  outline?: ReturnType<typeof createConversationOutline>;
-  live?: boolean;
-  history?: TimelineHistory;
+  /** A regular chat can temporarily lose write access. */
   writable?: boolean;
   insert?: {
     open: (message: MessageView) => void;
@@ -196,7 +195,18 @@ export function ConversationTimeline(props: {
   answering?: string | undefined;
   /** Whether this timeline owns the `Cmd/Ctrl+F` in-conversation find shortcut. */
   searchActive?: boolean;
-}) {
+}
+
+type ReadOnlyTimeline = {
+  readOnly: true;
+  emptyTitle?: string;
+} & { [K in keyof ChatOptions]?: never };
+
+type ChatTimeline = ChatOptions & { readOnly?: false };
+
+export function ConversationTimeline(
+  props: TimelineView & (ReadOnlyTimeline | ChatTimeline),
+) {
   const host = useHost();
   const load = useLoadState({
     targets: () => [props.target],
@@ -206,6 +216,8 @@ export function ConversationTimeline(props: {
   let transcriptList: ListRef | undefined;
   const firstVisibleId = signal<string>();
   const phone = () => props.phone;
+  const accessible = () => props.readOnly || props.accessible;
+  const writable = () => !props.readOnly && props.writable !== false;
   const paging = () => props.history?.paging() ?? false;
   const hasOlder = () => props.history?.hasOlder() ?? false;
   const navigation = () => props.history?.navigation;
@@ -218,7 +230,7 @@ export function ConversationTimeline(props: {
   const greetingOf = () =>
     props.answering !== undefined
       ? props.answering
-      : props.members.length === 1
+      : props.members?.length === 1
         ? props.members[0]?.agentId
         : undefined;
   // Single-source Stick-to-Bottom state machine: edge-triggered signals only update when
@@ -366,17 +378,16 @@ export function ConversationTimeline(props: {
   const reading = signal<string>();
   const selected = () => {
     const id = reading();
-    return id && props.accessible
+    return id && accessible()
       ? rows().find((row) => row.id === id && row.kind === "task_draft")
       : undefined;
   };
   const actions = new Map<string, () => void>();
   // The reply text the reader selected, and where: a Quote button floats above it.
-  const quoteSelection = createQuoteSelection({
-    phone,
-    onQuote: (conversationId, text) => props.onQuote(conversationId, text),
-  });
-  cleanup(() => quoteSelection.dispose());
+  const quoteSelection = props.readOnly
+    ? undefined
+    : createQuoteSelection({ phone, onQuote: props.onQuote });
+  cleanup(() => quoteSelection?.dispose());
   // On Windows the wheel scrolls the list itself, so mouse notches can glide;
   // elsewhere the system already scrolls smoothly and the list keeps it.
   const glide = wheelScroll((offset, animated) =>
@@ -463,7 +474,7 @@ export function ConversationTimeline(props: {
   }
   effect(() => {
     if (!reading()) return;
-    if (!props.accessible) {
+    if (!props.readOnly && !props.accessible) {
       reading.set(undefined);
       props.onAccessLost();
     } else if (!selected()) closeDraft();
@@ -471,7 +482,7 @@ export function ConversationTimeline(props: {
   const loaded = settled(() => props.loaded);
   props.outline?.connect({
     rows: () =>
-      loaded() && props.accessible && !props.noCachedMessages ? rows() : [],
+      loaded() && accessible() && !props.noCachedMessages ? rows() : [],
     reading: () => (sticking() && !detached() ? undefined : firstVisibleId()),
     jump: (id) => {
       const index = rows().findIndex((row) => row.id === id);
@@ -804,13 +815,15 @@ export function ConversationTimeline(props: {
               ? {
                   title: uiText("conversationCannotOpen"),
                   description: uiText("conversationCannotOpenHint"),
-                  actions: [
-                    {
-                      label: uiText("back"),
-                      icon: "arrowLeft",
-                      onPress: props.onAccessLost,
-                    },
-                  ],
+                  actions: props.onAccessLost
+                    ? [
+                        {
+                          label: uiText("back"),
+                          icon: "arrowLeft",
+                          onPress: props.onAccessLost,
+                        },
+                      ]
+                    : undefined,
                 }
               : props.noCachedMessages || load.failure() === "offline"
                 ? {
@@ -887,7 +900,7 @@ export function ConversationTimeline(props: {
             }}
             onScroll={(event) => {
               // The button was placed against the selection where it was.
-              quoteSelection.dismiss();
+              quoteSelection?.dismiss();
               const { distance } = scroller.onScroll({
                 scrollTop: event.offset.y,
                 contentHeight: event.contentSize.height,
@@ -1035,7 +1048,7 @@ export function ConversationTimeline(props: {
                     taskContext={taskContext()}
                     canInsert={
                       host.status() === "open" &&
-                      props.writable !== false &&
+                      writable() &&
                       !!props.insert &&
                       !!props.messages.recipients?.has(message().id)
                     }
@@ -1048,17 +1061,19 @@ export function ConversationTimeline(props: {
                     phone={phone()}
                     captain={props.captain}
                     readOnly={props.readOnly}
-                    members={props.members}
+                    members={props.members ?? []}
                     onTask={props.onTask}
                     onPending={props.onPending}
-                    onWidgetDraft={(text) =>
-                      props.onWidgetDraft(message().conversationId, text)
+                    onWidgetDraft={
+                      props.readOnly
+                        ? undefined
+                        : (text) =>
+                            props.onWidgetDraft(message().conversationId, text)
                     }
                     onOpenArtifact={props.onOpenArtifact}
                     onSelectionChange={(event, reply) =>
-                      !props.readOnly &&
-                      props.writable !== false &&
-                      quoteSelection.select(message(), event, reply)
+                      writable() &&
+                      quoteSelection?.select(message(), event, reply)
                     }
                     onRetry={
                       props.readOnly ? undefined : props.retryFor?.(message())
@@ -1165,7 +1180,9 @@ export function ConversationTimeline(props: {
               </View>
             </View>
           </If>
-          <QuoteSelectionOverlay controller={quoteSelection} />
+          {quoteSelection && (
+            <QuoteSelectionOverlay controller={quoteSelection} />
+          )}
           <If when={selected()}>
             {(message) => (
               <TaskDraftDetail

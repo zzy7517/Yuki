@@ -1431,7 +1431,6 @@ export function Conversation(props: {
                     },
                   }}
                   noCachedMessages={noCachedMessages()}
-                  hasMessages={messages().length > 0}
                   phone={phone()}
                   captain={props.captain}
                   outline={outline}
