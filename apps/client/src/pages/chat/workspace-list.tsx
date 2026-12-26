@@ -2,18 +2,21 @@ import {
   cleanup,
   computed,
   effect,
+  Image,
   type JSX,
   List,
   type ListRef,
   untracked,
   View,
+  type ViewStyle,
 } from "nsh";
 import { onWindows } from "../../app/platform";
-import { grow, Icon, Label, row } from "../../components";
+import { grow, Icon, Label, type Layout, row, Screen } from "../../components";
 import { wheelScroll } from "../../components/scroll-follow";
 import { control, icon, space } from "../../components/tokens";
 import { DisclosureMark } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
+import { workspaceIconSource } from "./workspace-icons";
 import {
   flattenVisibleTree,
   type TreeNode,
@@ -47,10 +50,63 @@ function fileOf<T extends { path: string }>(
   return entry.kind === "file" ? entry : undefined;
 }
 
+function treeRowHeight(layout: Layout): number {
+  return layout === "desktop" ? control.sm : control.md;
+}
+
+type EntryKind = "file" | "folder";
+
+export function treeRowStyle(
+  layout: Layout,
+  depth: number,
+  kind: EntryKind,
+): ViewStyle {
+  const desktop = layout === "desktop";
+  const indent = Math.min(depth, 8) * (desktop ? space[8] : space[16]);
+  // Reserve the disclosure mark and its gap so sibling icons share one column.
+  const inset = desktop && kind === "file" ? icon.sm + space[4] : 0;
+  return {
+    ...row,
+    cursor: "pointer",
+    gap: desktop || kind === "folder" ? space[4] : space[8],
+    paddingLeft: space[8] + indent + inset,
+    paddingRight: kind === "folder" ? space[12] : space[8],
+    minHeight: treeRowHeight(layout),
+  };
+}
+
+export function TreeEntryName(props: { kind: EntryKind; name: string }) {
+  const layout = Screen();
+  return (
+    <>
+      <If
+        when={layout() === "desktop"}
+        else={<Icon name={props.kind} size={icon.md} tone="muted" />}
+      >
+        <Image
+          src={workspaceIconSource(props.kind, props.name)}
+          fadeDuration={0}
+          accessibilityElementsHidden
+          style={{ width: icon.md, height: icon.md, flexShrink: 0 }}
+        />
+      </If>
+      <Label
+        variant="small"
+        mono={layout() !== "desktop"}
+        lines={1}
+        style={{ flex: 1, minWidth: 0 }}
+      >
+        {props.name}
+      </Label>
+    </>
+  );
+}
+
 function FolderRow<T extends { path: string }>(props: {
   row: FolderRowData<T>;
   onToggle: (path: string, open: boolean) => void;
 }) {
+  const layout = Screen();
   const press = createPressable({
     label: () => props.row.path + "/",
     expanded: () => props.row.open,
@@ -68,21 +124,12 @@ function FolderRow<T extends { path: string }>(props: {
       hoverStyle={press.hoverStyle()}
       focusVisibleStyle={press.focusVisibleStyle()}
       style={{
-        ...row,
-        alignItems: "center",
-        gap: space[4],
-        cursor: "pointer",
-        paddingLeft: space[8] + Math.min(props.row.depth, 8) * space[16],
-        paddingRight: space[12],
-        minHeight: control.md,
+        ...treeRowStyle(layout(), props.row.depth, "folder"),
         ...press.fade(),
       }}
     >
       <DisclosureMark open={props.row.open} />
-      <Icon name="folder" size={icon.md} tone="muted" />
-      <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
-        {props.row.name}
-      </Label>
+      <TreeEntryName kind="folder" name={props.row.name} />
     </View>
   );
 }
@@ -96,6 +143,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
   render: (node: () => T, depth: () => number) => JSX.Element;
 }) {
   const { state, tab } = props;
+  const layout = Screen();
   const rows = computed(() =>
     flattenVisibleTree(props.nodes, (path) => state.expanded(path)),
   );
@@ -127,7 +175,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
       each={rows()}
       keyExtractor={(entry) => entry.key}
       initialScrollIndex={startIndex}
-      estimatedItemSize={control.md}
+      estimatedItemSize={treeRowHeight(layout())}
       scrollbar={false}
       testID="workspace-files-list"
       ref={(node) => {
