@@ -4073,6 +4073,41 @@ describe("the queue", () => {
 /* ---------------------------------------------------------------- the worktree */
 
 describe("the worktree", () => {
+  it("never takes back a name reused after deleting a merged task branch", async () => {
+    const { world, repo, project, task } = await yard({
+      runtimes: [claude(model(finishes("Done.")).turn)],
+    });
+    try {
+      const made = await task({ title: "Login", branchSlug: "fix-login" });
+      await page(world, made.id);
+      await runIs(world, made.id, "completed");
+      const remove = () =>
+        world.call("workspaces", "remove", {
+          keys: [`task:${made.id}:${project.primaryDirectoryId}`],
+          deleteBranches: true,
+        });
+      expect(await remove()).toMatchObject({ rows: [{ branch: "deleted" }] });
+      const original = "yuki/fix-login";
+      const base = git(repo, "rev-parse", "HEAD");
+      git(repo, "switch", "-qc", original);
+      git(repo, "commit", "--allow-empty", "-qm", "Unrelated work");
+      const userTip = git(repo, "rev-parse", "HEAD");
+      git(repo, "switch", "-q", "main");
+      await world.call("tasks", "setSettings", { branchPrefix: "team" });
+      await world.call("tasks", "rerun", { taskId: made.id });
+      const again = await runIs(world, made.id, "completed", 1);
+      expect(git(again.workspace!, "branch", "--show-current")).toBe(
+        original + "-2",
+      );
+      expect(git(again.workspace!, "rev-parse", "HEAD")).toBe(base);
+      git(repo, "merge", "--ff-only", original);
+      expect(await remove()).toMatchObject({ rows: [{ branch: "deleted" }] });
+      expect(git(repo, "rev-parse", original)).toBe(userTip);
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
   it("keeps the allocated branch across title and prefix edits and deletes only that task's merged branch", async () => {
     const { world, repo, project, task } = await yard({
       runtimes: [claude(model(finishes("Done.")).turn)],

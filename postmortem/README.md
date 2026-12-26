@@ -92,3 +92,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                            | `c3622aa8`    |
 | 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                | 本地排查      |
 | 040  | 2026-12-26 | [两台主机的同号任务可能进入同一份工作树](040-shared-worktree-task-number.md)                                  | —             |
+| 041  | 2026-12-27 | [任务重跑接管了用户后来创建的同名分支](041-deleted-task-branch-reused.md)                                     | #408          |

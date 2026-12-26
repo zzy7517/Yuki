@@ -54,7 +54,7 @@ interface TaskWorkspaceRecord {
   directoryId: string;
   /** The worktree's directory, once a run has made it; cleared when it is taken away. */
   path: string | null;
-  /** The original allocation, unchanged when the user changes the checkout. */
+  /** Last managed name. After confirmed deletion this is only a preference. */
   allocatedBranch?: string;
   /** Latest observed checkout. */
   branch: string | null;
@@ -713,8 +713,8 @@ export class TaskStore {
   reservedBranches(directoryId: string, taskId: string): string[] {
     return this.#store
       .all<{ branch: string }>(
-        `SELECT DISTINCT branch FROM task_workspace
-       WHERE task_id <> ? AND branch IS NOT NULL AND directory_id IN (
+        `SELECT DISTINCT COALESCE(branch, allocated_branch) AS branch FROM task_workspace
+       WHERE task_id <> ? AND (branch IS NOT NULL OR allocated_branch IS NOT NULL) AND directory_id IN (
          SELECT ? UNION
          SELECT sibling.directory_id FROM project_repo_checkout mine
          JOIN project_repo_checkout sibling ON sibling.repo_id = mine.repo_id
@@ -957,39 +957,25 @@ export class TaskStore {
   ): void {
     const now = Date.now();
     this.#store.transaction(() => {
-      if (allocated) {
-        this.#store.run(
-          "UPDATE task_workspace SET allocated_branch = ? WHERE task_id = ? AND directory_id = ? AND branch IS NULL AND allocated_branch IS NULL",
-          branch,
-          id,
-          directoryId,
-        );
-      }
-      if (baseSync !== undefined) {
-        this.#store.run(
-          `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
-            path = ?, branch = ?, base_ref = ?, base_commit = ?, base_sync = ?
-            WHERE task_id = ? AND directory_id = ?`,
-          branch,
-          path,
-          branch,
-          baseSync.baseRef,
-          baseSync.startCommit,
-          JSON.stringify(baseSync),
-          id,
-          directoryId,
-        );
-      } else {
-        this.#store.run(
-          `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
-            path = ?, branch = ? WHERE task_id = ? AND directory_id = ?`,
-          branch,
-          path,
-          branch,
-          id,
-          directoryId,
-        );
-      }
+      const sync = baseSync
+        ? ", base_ref = ?, base_commit = ?, base_sync = ?"
+        : "";
+      this.#store.run(
+        `UPDATE task_workspace SET
+            allocated_branch = CASE WHEN branch IS NULL THEN ? ELSE allocated_branch END,
+            branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
+            path = ?, branch = ?${sync}
+          WHERE task_id = ? AND directory_id = ?`,
+        allocated ? branch : null,
+        branch,
+        path,
+        branch,
+        ...(baseSync
+          ? [baseSync.baseRef, baseSync.startCommit, JSON.stringify(baseSync)]
+          : []),
+        id,
+        directoryId,
+      );
       this.#store.run(
         `UPDATE task SET worktree_path = ?, worktree_branch = ?, updated_at = ?
           WHERE id = ? AND EXISTS (
@@ -1010,16 +996,15 @@ export class TaskStore {
     id: string,
     directoryId: string,
     previous: { path: string; branch: string | null },
-    observed?: string,
+    branch: string | null = previous.branch,
   ): boolean {
-    const branch = observed ?? previous.branch;
     return this.#store.transaction(() => {
       const position = this.#store.value<number>(
         `UPDATE task_workspace
             SET path = NULL, branch_changed = branch_changed OR (branch IS NOT ?), branch = ?
           WHERE task_id = ? AND directory_id = ? AND path = ? AND branch IS ?
           RETURNING position`,
-        branch,
+        branch ?? previous.branch,
         branch,
         id,
         directoryId,

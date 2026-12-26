@@ -77,7 +77,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - [设置](../../apps/client/src/pages/settings/tasks.tsx)中的「Git 分支」可修改前缀，默认 `yuki`，末尾不加斜杠。旧主机未提供 `branchPrefix` 时隐藏这些输入框。改标题或前缀不会重命名已有分支。
 - 首次创建时，[分配器](../../packages/reposcan/src/branches.ts)避开本地分支、已知远端跟踪分支和同一仓库其他任务保留的名字。重名依次试 `-2`、`-3`，若已有分支占用了前缀本身，则试 `yuki-2/…`。同一主机对同仓库可能重名的分配串行处理，直到写入[任务记录](../../apps/host/src/tasks/store.ts)。
 - 显式起点 `#N` 保存为 `base_task_number`。主机查找同目录或同一 Git 仓库在另一台执行机上的实际分支。上游还没有分支记录时，首次运行会提示检查起点。历史 `yuki/task-N` 引用仍可解析。
-- 重跑和清理时核对工作树的实际分支，手动改名后沿用新名。每个目录分别保存当前分支和首次分配的 `allocated_branch`。[清理](../../apps/host/src/tasks/cleanup.ts)只对首次分配、未观察到切换且现场核对一致的分支继续做删除检查。历史记录沿用旧命名校验。验证见[执行测试](../../apps/host/test/task-runs.test.ts)、[清理测试](../../apps/host/test/cleanup-run.test.ts)与[工作树测试](../../packages/reposcan/test/worktree.test.ts)。
+- 重跑和清理时核对工作树的实际分支，手动改名后沿用新名。每个目录分别保存当前分支和主机分配的 `allocated_branch`。[清理](../../apps/host/src/tasks/cleanup.ts)只对主机分配、未观察到切换且现场核对一致的分支继续做删除检查。执行机确认删除后清空当前分支，保留原名供重建时优先申请。重建会重新解析起点并避开已被复用的名字。历史记录沿用旧命名校验。验证见[执行测试](../../apps/host/test/task-runs.test.ts)、[清理测试](../../apps/host/test/cleanup-run.test.ts)与[工作树测试](../../packages/reposcan/test/worktree.test.ts)。
 
 ### 工作树起点和清理
 

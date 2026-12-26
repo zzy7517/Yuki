@@ -1127,14 +1127,18 @@ export class WorkspaceCleanup {
           cause: "uncommitted",
           ...(rule === undefined ? {} : { rule }),
         };
-      const observed =
-        took.result === "removed" &&
-        facts.branch &&
-        facts.branch !== "HEAD" &&
-        isValidBranchRef(facts.branch)
-          ? facts.branch
-          : undefined;
-      this.#forget(one, nowhere, observed);
+      // A deleted name may be taken by someone else before this task reopens.
+      let remaining = one.branch;
+      if (took.result === "removed") {
+        if (took.branch === "deleted") remaining = null;
+        else if (
+          facts.branch &&
+          facts.branch !== "HEAD" &&
+          isValidBranchRef(facts.branch)
+        )
+          remaining = facts.branch;
+      }
+      this.#forget(one, nowhere, remaining);
       return {
         key,
         outcome: "removed",
@@ -1172,9 +1176,9 @@ export class WorkspaceCleanup {
   }
 
   /** What the bookkeeping of a worktree that is gone: its path, its facts, its sessions. */
-  #forget(one: Claimed, nowhere: boolean, observed?: string): void {
+  #forget(one: Claimed, nowhere: boolean, remaining: string | null): void {
     const key = taskKey(one.task.id, one.directoryId);
-    if (!this.#deps.clearWorktree(one.task.id, one.directoryId, one, observed))
+    if (!this.#deps.clearWorktree(one.task.id, one.directoryId, one, remaining))
       return;
     this.#facts.delete(key);
     this.#layerMounted.delete(key);
@@ -1253,7 +1257,7 @@ export class WorkspaceCleanup {
           }
           const result = await machine.unmountLayer(one.path);
           if (result.outcome === "unmounted") {
-            this.#forget(one, nowhere);
+            this.#forget(one, nowhere, one.branch);
             touched = true;
             rows.push({ key, machineId: machine.id, outcome: "unmounted" });
           } else if (result.outcome === "skipped") {

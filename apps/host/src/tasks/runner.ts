@@ -1840,12 +1840,13 @@ export class TaskRunner implements TaskRuns {
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
       const prefix = this.#deps.branchPrefix();
-      const branchName =
+      const suggestedName =
         prefix + "/" + (task.branchSlug ?? task.id.slice(0, 8));
       for (const [index, workspace] of where.entries()) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
         const previous = task.workspaces[index];
+        const branchName = previous?.allocatedBranch ?? suggestedName;
         const primary = index === 0;
         const description = primary ? undefined : workspace.name;
         const requested = board.baseFor(task, workspace.directoryId);

@@ -1,7 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { join } from "node:path";
+import { assert, describe, expect, it, vi } from "vitest";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { Store } from "../src/store";
 import { BranchAllocations } from "../src/tasks/branch-name";
 import type { AskGit } from "../src/git";
 import { prepareRunWorktree } from "../src/tasks/run-worktree";
+import { TaskStore } from "../src/tasks/store";
+import { projectRows } from "./project-rows";
 
 const directory = {
   id: "dir",
@@ -114,6 +119,69 @@ describe("per-directory worktree base", () => {
     expect(target.worktree.mock.calls[0]).not.toEqual([
       expect.objectContaining({ baseTaskNumber: 42 }),
     ]);
+  });
+
+  it("fetches the upstream task again after cleanup deleted the downstream branch", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      applyMigrations(
+        db,
+        loadMigrations(join(import.meta.dirname, "../src/migrations")),
+      );
+      db.exec(
+        "INSERT INTO machine (id, kind, name, created_at) VALUES ('target', 'primary', 'Local', 0)",
+      );
+      projectRows(db, { ...directory, git: 1 });
+      const tasks = new TaskStore(new Store(db));
+      const task = tasks.create({
+        title: "Verify login",
+        workspaceMode: "worktree",
+        projectId: directory.id,
+        directoryIds: [directory.id],
+        baseBranch: 42,
+      });
+      const first = { path: "/tree", branch: "yuki/verify-login" };
+      tasks.setWorktree(
+        task.id,
+        directory.id,
+        first.path,
+        first.branch,
+        undefined,
+        true,
+      );
+      expect(tasks.clearWorktree(task.id, directory.id, first, null)).toBe(
+        true,
+      );
+
+      const reloaded = tasks.get(task.id);
+      assert.isDefined(reloaded);
+      assert.isDefined(reloaded.baseTaskNumber);
+      const previous = reloaded.workspaces[0];
+      assert.isDefined(previous);
+      assert.isDefined(previous.allocatedBranch);
+      const target = machine();
+      await prepareRunWorktree(target, {
+        ...request,
+        number: task.number,
+        base: "yuki/add-login",
+        baseTaskNumber: reloaded.baseTaskNumber,
+        branchName: previous.allocatedBranch,
+        previous,
+      });
+      expect(
+        target.git.mock.calls.filter(([args]) => args.includes("fetch")),
+      ).toHaveLength(1);
+      expect(target.worktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          base: "team/yuki/add-login",
+          branchName: first.branch,
+          known: null,
+          place: null,
+        }),
+      );
+    } finally {
+      db.close();
+    }
   });
 
   it.each([
