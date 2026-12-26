@@ -148,6 +148,49 @@ describe("remote independent schedules", () => {
     };
   }
 
+  it("keeps an in-flight notification with its owner when another host reuses the schedule ID after ACK", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-rebind-"));
+    dirs.push(root);
+    const clock = Date.parse("2026-06-01T09:00:00Z");
+    const spec = hostSchedule(root, clock);
+    const finishing = Promise.withResolvers<void>();
+    const notify = vi.fn();
+    let prompted = false;
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("private result", "ok", async () => {
+        await manager.remove(spec.id, "hostA");
+        prompted = true;
+      }),
+      login: emptyLogin,
+      now: () => {
+        // The finishing timestamp marks the start of the receipt's save.
+        if (prompted) finishing.resolve();
+        return clock;
+      },
+      log: () => undefined,
+      onRunUpdated: notify,
+    });
+    await manager.init();
+    try {
+      await manager.upsert(spec, "hostA");
+      const running = manager.runNow(spec.id, "hostA");
+      await finishing.promise;
+      const { runs } = await manager.pullRuns(undefined, "hostA");
+      const [receipt] = runs;
+      if (!receipt) throw new Error("Expected a pending receipt");
+      expect(receipt.status).toBe("succeeded");
+      await Promise.all([
+        manager.pullRuns([receipt.id], "hostA"),
+        manager.upsert(spec, "hostB"),
+        running,
+      ]);
+      expect(notify).toHaveBeenCalledExactlyOnceWith(receipt, "hostA");
+    } finally {
+      await manager.stop();
+    }
+  });
+
   it("partitions snapshots and pending runs by host, including deletion and restart", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-schedule-owners-"));
     dirs.push(root);

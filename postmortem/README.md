@@ -92,3 +92,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                            | `c3622aa8`    |
 | 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                | 本地排查      |
 | 040  | 2026-12-26 | [定时任务创建工作树失败时会删除同名目录中的文件](040-schedule-worktree-collision.md)                          | `a79114fa`    |
+| 041  | 2026-12-26 | [计划 ID 被复用时，已完成的运行结果可能发给另一台主机](041-schedule-notification-owner.md)                    | `a79114fa`    |

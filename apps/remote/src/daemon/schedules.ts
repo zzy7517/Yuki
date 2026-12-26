@@ -663,8 +663,10 @@ class ScheduleStore {
       runCount,
     };
     this.#pendingRuns.set(run.id, receipt);
+    // An ACK can release a deleted schedule's ID to another host during the save.
+    const scope = this.#owners.get(spec.id);
     await this.#persist();
-    this.options.onRunUpdated(receipt, this.#owners.get(spec.id));
+    this.options.onRunUpdated(receipt, scope);
     return receipt;
   }
 }
