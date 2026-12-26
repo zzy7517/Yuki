@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
+import { loadLibraryMigrations } from "@yuki/machine-library/migrations";
 import { machineLibrary } from "../src/daemon/library";
 import {
   Client,
@@ -21,6 +22,53 @@ import {
   startDaemon,
   until,
 } from "./yard";
+
+it("rolls back the entire upgrade and retries on the same library after a schema conflict", async () => {
+  const root = mkdtempSync(join(tmpdir(), "yuki-library-rollback-"));
+  const home = join(root, "home");
+  mkdirSync(home);
+  mkdirSync(join(root, "library"));
+  const file = join(root, "library/catalog.sqlite");
+  const setup = new DatabaseSync(file);
+  setup.exec("CREATE TABLE skill (id TEXT)");
+  setup.close();
+  const lib = machineLibrary(root, () => {}, home, { HOME: home });
+  try {
+    await expect(lib.servers("codex")).rejects.toThrow(/skill already exists/);
+    const db = new DatabaseSync(file);
+    try {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all(),
+      ).toEqual([{ name: "skill" }]);
+      db.exec("DROP TABLE skill");
+    } finally {
+      db.close();
+    }
+    expect(await lib.servers("codex")).toEqual([]);
+    await lib.stop();
+  } finally {
+    await lib.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("drains accepted library calls and refuses to reopen a database while closing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "library-drain-"));
+  const library = machineLibrary(root, () => {}, root, { HOME: root });
+  try {
+    const opening = library.request({ target: "mcp", machineId: "local" });
+    const closing = library.stop();
+    const repeated = library.stop();
+    const late = library.request({ target: "mcp", machineId: "local" });
+    await expect(late).rejects.toThrow(/closed/);
+    expect((await opening).sequence).toBe(1);
+    await Promise.all([closing, repeated]);
+    await expect(library.servers("codex")).rejects.toThrow(/closed/);
+  } finally {
+    await library.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("isolates same-name servers and skill placements across machines, including after restart", async () => {
   const root = mkdtempSync(join(tmpdir(), "machine-library-"));
@@ -100,12 +148,7 @@ it("upgrades a legacy v1 remote catalog without losing records or secrets, and s
     "0026-skill-library",
     "0034-mcp-about",
   ]) {
-    legacyDb.exec(
-      readFileSync(
-        new URL(`../../host/src/migrations/${name}.sql`, import.meta.url),
-        "utf8",
-      ),
-    );
+    legacyDb.exec(loadLibraryMigrations().find((m) => m.name === name)!.sql);
   }
   legacyDb
     .prepare(

@@ -1,8 +1,8 @@
 /**
  * The client paints only what the host lists.
  *
- * `Wire.hello` in `packages/client-contracts/src/wire.ts` is the production
- * writer: `ops` becomes `frame.ops.map((op) => op.name)`. Before hello,
+ * `Wire` in `packages/client-contracts/src/wire.ts` only accepts the initial
+ * operation list and subsequent replacements from the host. Before hello,
  * `initialWireState` holds an empty list. A page asks `createHost`'s `can`,
  * which is `state().ops.includes`. An array literal assigned to `ops` under
  * `apps/client/src` would be the client inventing a capability.
@@ -12,7 +12,7 @@
  * Searches that did not find a single legal entry, and therefore have no
  * scan, are written in `docs/development.md`.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { expect, test } from "vitest";
@@ -93,4 +93,127 @@ test("the guard accepts a read of the host list and a mapped hello", () => {
       "hello.tsx",
     ),
   ).toEqual([]);
+});
+
+/** Cross-app dependencies go through a published entry. Shared packages never import an app. */
+function appImports(file: string, contents: string): string[] {
+  const violations: string[] = [];
+  const source = ts.createSourceFile(file, contents, ts.ScriptTarget.Latest);
+  const app = /^apps\/([^/]+)\//u.exec(file)?.[1];
+  const check = (spec: ts.Expression | undefined, types: boolean) => {
+    if (!spec || !ts.isStringLiteralLike(spec)) return;
+    const name = spec.text;
+    const target = name.startsWith(".")
+      ? path.posix.normalize(path.posix.join(path.posix.dirname(file), name))
+      : name.replace(/^@yuki\//u, "apps/");
+    const dest = /^apps\/([^/]+)/u.exec(target)?.[1];
+    if (dest === undefined || dest === app || !apps.has(dest)) {
+      return;
+    }
+    if (app === "host" && publicEntries.has(name)) {
+      return;
+    }
+    const line =
+      source.getLineAndCharacterOfPosition(spec.getStart(source)).line + 1;
+    violations.push(`${file}:${line} ${types ? "type" : "value"} ${name}`);
+  };
+  function visit(n: ts.Node): void {
+    if (ts.isImportDeclaration(n)) {
+      const clause = n.importClause;
+      const bindings = clause?.namedBindings;
+      check(
+        n.moduleSpecifier,
+        clause?.isTypeOnly === true ||
+          (!clause?.name &&
+            bindings !== undefined &&
+            ts.isNamedImports(bindings) &&
+            bindings.elements.length > 0 &&
+            bindings.elements.every((item) => item.isTypeOnly)),
+      );
+    } else if (ts.isExportDeclaration(n)) {
+      const clause = n.exportClause;
+      check(
+        n.moduleSpecifier,
+        n.isTypeOnly ||
+          (clause !== undefined &&
+            ts.isNamedExports(clause) &&
+            clause.elements.length > 0 &&
+            clause.elements.every((item) => item.isTypeOnly)),
+      );
+    } else if (
+      ts.isImportEqualsDeclaration(n) &&
+      ts.isExternalModuleReference(n.moduleReference)
+    ) {
+      check(n.moduleReference.expression, n.isTypeOnly);
+    } else if (
+      ts.isCallExpression(n) &&
+      (n.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(n.expression) && n.expression.text === "require"))
+    ) {
+      check(n.arguments[0], false);
+    } else if (ts.isImportTypeNode(n) && ts.isLiteralTypeNode(n.argument)) {
+      check(n.argument.literal, true);
+    }
+    ts.forEachChild(n, visit);
+  }
+  visit(source);
+  return violations;
+}
+
+const apps = new Set(readdirSync("apps"));
+const publicEntries = new Set(
+  ["remote", "relay"].flatMap((dir) => {
+    const { name, exports }: { name: string; exports: Record<string, string> } =
+      JSON.parse(readFileSync(`apps/${dir}/package.json`, "utf8"));
+    return Object.keys(exports).map((key) => name + key.slice(1));
+  }),
+);
+
+test("cross-app guard checks type imports, re-exports and lazy imports", () => {
+  expect(
+    appImports(
+      "apps/remote/src/test.ts",
+      `
+    import type { X } from "../../host/src/product";
+    export { x } from "../../host/src/store";
+    const load = () => import("../../host/src/wire");
+    type T = import("@yuki/host").Store;
+    export {type T} from "../../host/src/wire";
+    import legacy = require("@yuki/host/src/wire");`,
+    ).map((x) => x.split(" ")[1]),
+  ).toEqual(["type", "value", "value", "type", "type", "value"]);
+  expect(
+    appImports(
+      "apps/host/src/test.ts",
+      'import { runDaemon } from "@yuki/remote/daemon"',
+    ),
+  ).toEqual([]);
+  expect(
+    appImports(
+      "apps/host/src/test.ts",
+      'import "@yuki/remote/src/daemon/daemon"',
+    ),
+  ).toHaveLength(1);
+  expect(
+    appImports("packages/runtimes/src/test.ts", 'import "@yuki/remote/daemon"'),
+  ).toHaveLength(1);
+});
+
+test("applications do not import other applications' private sources", () => {
+  const violations: string[] = [];
+  for (const root of ["apps", "packages"]) {
+    for (const one of readdirSync(root)) {
+      const src = path.posix.join(root, one, "src");
+      if (!existsSync(src)) continue;
+      for (const name of readdirSync(src, {
+        recursive: true,
+        encoding: "utf8",
+      })) {
+        if (!/\.[cm]?[jt]sx?$/u.test(name)) continue;
+        const file = path.posix.join(src, name.replaceAll("\\", "/"));
+        violations.push(...appImports(file, readFileSync(file, "utf8")));
+      }
+    }
+  }
+  expect(violations).toEqual([]);
 });

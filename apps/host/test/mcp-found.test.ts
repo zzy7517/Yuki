@@ -14,13 +14,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import type { McpRow } from "../src/mcp/catalog";
-import { foundServers, toml } from "../src/mcp/found";
+import type { McpRow } from "@yuki/machine-library/mcp/catalog";
+import { foundServers, toml } from "@yuki/machine-library/mcp/found";
 import {
   McpAppliedStore,
   removeServerNative,
   syncServerNative,
-} from "../src/mcp/native-sync";
+} from "@yuki/machine-library/mcp/native-sync";
 import { Store } from "../src/store";
 
 const migrations = fileURLToPath(

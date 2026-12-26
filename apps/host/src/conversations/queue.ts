@@ -14,7 +14,7 @@ export class ConversationQueue {
 
   add(message: MessageRecord, reply?: MessageRecord) {
     this.store.run(
-      "INSERT INTO conversation_input(conversation_id,message_id,reply_id) VALUES(?,?,?) ON CONFLICT(message_id) DO NOTHING",
+      "INSERT INTO conversation_input(conversation_id,message_id,reply_id) VALUES(?,?,?) ON CONFLICT DO NOTHING",
       message.conversationId,
       message.id,
       reply?.id ?? null,
@@ -46,7 +46,7 @@ export class ConversationQueue {
   ) {
     this.store.run(
       `INSERT INTO conversation_input(conversation_id,reviewer_id,message_id,note,fresh)
-       SELECT id,?,?,?,? FROM conversation WHERE task_id=? ON CONFLICT(message_id) DO NOTHING`,
+       SELECT id,?,?,?,? FROM conversation WHERE task_id=? ON CONFLICT DO NOTHING`,
       lane.agentId,
       "messageId" in input ? input.messageId : null,
       "text" in input ? input.text : null,

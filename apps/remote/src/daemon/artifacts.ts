@@ -14,7 +14,7 @@ import {
   type ArtifactPullChunkRequest,
   type ArtifactWriteWorkspaceReply,
   type ArtifactWriteWorkspaceRequest,
-} from "../protocol";
+} from "@yuki/remote-protocol";
 import { badRequest, Refused } from "./errors";
 
 function toRefused(error: unknown, path?: string): never {

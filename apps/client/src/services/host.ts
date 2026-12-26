@@ -48,7 +48,7 @@ import { setLru } from "./bounded-lru";
 import { createChatCache } from "./chat-cache";
 import { completed } from "./completed";
 import { hostIdentity, sameHostIdentity } from "./host-storage-key";
-import { rowId, rowsMoved } from "./rows-moved";
+import { noteDone, rowsMoved } from "./rows-moved";
 import { uiText } from "../i18n";
 import { machineOfAgent } from "./agent-machine";
 import { machineRefusal, type RefusalNames } from "./machine-refusal";
@@ -633,7 +633,7 @@ export function createHost(options: HostOptions = {}) {
           // What the host says decides which rows a list has, so rows come and go as its
           // answer lands: they do it as a list does in this app (`reflow`), not with a jump.
           if (rowsMoved(previous, next)) reflow();
-          noteDone(previous, next);
+          noteDone(previous, next, completed);
           state.set(next);
         },
       },
@@ -1137,25 +1137,6 @@ function dropKept(wire: Wire): void {
       pool.clear();
     }
   });
-}
-
-/** The tasks that came to be done in `next`: their rows light once (`services/completed`). */
-function noteDone(previous: WireState, next: WireState) {
-  const before = previous.targets?.tasks?.sections?.list;
-  const after = next.targets?.tasks?.sections?.list;
-  if (!Array.isArray(before) || !Array.isArray(after)) return;
-  for (const task of after) {
-    const row = task as {
-      id?: unknown;
-      status?: unknown;
-      archivedAt?: unknown;
-    };
-    if (typeof row.id !== "string" || row.status !== "done") continue;
-    const was = before.find((one) => rowId(one) === row.id) as
-      | { status?: unknown; archivedAt?: unknown }
-      | undefined;
-    if (was?.status !== "done" && !row.archivedAt) completed(row.id);
-  }
 }
 
 /**

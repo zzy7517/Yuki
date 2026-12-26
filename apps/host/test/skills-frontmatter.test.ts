@@ -8,7 +8,7 @@ import {
   type Identity,
   identityOf,
   readFrontMatter,
-} from "../src/skills/frontmatter";
+} from "@yuki/machine-library/skills/frontmatter";
 
 /** What a `SKILL.md` makes of the skill in a folder called `folder`. */
 const of = (body: string): Identity | undefined =>

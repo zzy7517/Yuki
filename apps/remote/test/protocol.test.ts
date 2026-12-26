@@ -34,12 +34,24 @@ import {
   type JsonRpcMessage,
   type ParamsOf,
   type ReplyOf,
-} from "../src/protocol";
+} from "@yuki/remote-protocol";
+import * as legacy from "../src/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
   encodeFrame(type, id, ack, text);
 
 describe("frames", () => {
+  it("keeps the original daemon entry point on the shared wire format", () => {
+    expect(legacy.PROTOCOL).toBe(PROTOCOL);
+    expect(
+      new legacy.FrameDecoder().feed(
+        encodeFrame(FrameType.Regular, 1, 0, "hello"),
+      ),
+    ).toEqual([
+      { type: FrameType.Regular, id: 1, ack: 0, payload: Buffer.from("hello") },
+    ]);
+  });
+
   it("are a 13-byte header and the payload: type, the sender's count, its ack, the length", () => {
     const bytes = frame(FrameType.Regular, 7, 42, "hello");
     expect(bytes.length).toBe(HEADER + 5);

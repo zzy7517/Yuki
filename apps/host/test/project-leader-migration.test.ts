@@ -275,6 +275,8 @@ describe("the migration that gives a project one Leader and an agent one context
         "0074-interactive-artifacts",
         "0075-message-history-revisions",
         "0076-agent-account-profiles",
+        "0077-steer-delivery",
+        "0078-leader-delivery",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

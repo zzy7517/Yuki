@@ -1,5 +1,5 @@
 // The host plugin platform's manager — REAL code: apps/host/src/plugins/manager.ts
-// (`HostPluginManager`), with `Args` and `Refusal` from apps/host/src/wire.ts. The manager is loaded
+// (`HostPluginManager`), with `Args` and `Refusal` from packages/host-core/src/wire.ts. The manager is loaded
 // from `.scratch/plugins/`, which run.mjs builds from the current source before every run: a copy that
 // differs from the original in one import path, beside mirror/plugins-wire.ts (the two classes, copied
 // verbatim; run.mjs refuses to run if they no longer match the original). The real wire.ts also imports

@@ -2,13 +2,7 @@
  * The database and its migrations (`db.ts`): brought up to date once, in order, and never under
  * a migration that changed after it was applied.
  */
-import {
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -150,9 +144,9 @@ describe("migrations", () => {
     // Two branches that add a migration in the same week collide, and `loadMigrations` refuses
     // the pair by name. A number below the newest is free only where a number was skipped, so
     // the numbers running 0001 up with no hole leaves a collision as the only way to take one.
-    // Read off the directory: a new migration is a file, and no list here to keep in step.
-    const numbers = readdirSync(shippedDir)
-      .map((file) => Number(file.slice(0, 4)))
+    // Check the combined host and machine library ledger.
+    const numbers = shipped
+      .map(({ id }) => Number(id.slice(0, 4)))
       .sort((left, right) => left - right);
     expect(numbers).toEqual(numbers.map((_, index) => index + 1));
   });

@@ -2,7 +2,7 @@
  * `tasks` is eager, the whole board as one list; every task is a target of its own (`tasks.<id>`)
  * with its detail and its activity, made when the task is and taken away when it is deleted. What
  * the actions do is the board's (`board.ts`), what runs a task is the runner's (`runner.ts`), and
- * this file reads the arguments and publishes. Every action here is the user's.
+ * the wire modules own client actions. This module connects them and manages their lifetime.
  *
  * The board registers with this host's wire. Task descriptions use the task attachment
  * methods. Follow-ups use the execution conversation, with the same task as file owner.
@@ -17,45 +17,26 @@ import { BugReviews, reviewTool } from "./bug-review";
 import {
   dispatchToolsFor,
   reviewResolver,
-  usesDefaultReviewer,
-  bugReviewSpec,
   workerRuntime,
 } from "./worker-runtime";
 import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
   InboxResponse,
-  InboxResults,
   InteractionView,
-  InboxSections,
   MemberStatus,
-  TaskActor,
-  TaskArchivedFilter,
-  TaskArgs,
   TaskDispatchTier,
   TaskDispatchTiersByHost,
   TaskDispatchTiersConfig,
-  TaskDraftEdits,
-  TaskFields,
-  TaskResults,
   TaskWorkspaceMode,
-  TaskWorkspaceResults,
   LayerMountSlots,
-  WorkspaceCleanupSettings,
   WorkspaceSessionInfo,
-  WorkspaceSections,
-  WorkspacesRemoveResult,
-  WorkspacesRunNowResult,
-  WorkspacesScanResult,
-  WorkspacesSetSettingsResult,
-  WorkspacesUnmountFinishedResult,
 } from "@yuki/client-contracts";
 import {
   configuredTiers,
   defaultBugReviewerForMachine,
   dispatchTiersForMachine,
   isExecutingRunStatus,
-  TASK_ARCHIVED_FILTERS,
   TASK_DISPATCH_TIERS,
   TASK_OUTPUT_EVENT,
   taskMessageMeta,
@@ -73,9 +54,9 @@ import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { ASK_MS, runGit } from "../git";
 import { messageOf } from "../store";
-import { type Agents, type AgentSnapshot, scopedModel } from "../agents";
+import { type Agents, type AgentSnapshot } from "../agents";
 import { onThisHost } from "../agent-files";
-import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
+import { DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Artifacts } from "../artifacts";
 import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
@@ -91,7 +72,6 @@ import {
   deliverCompletion,
   selectCompletionDelivery,
 } from "./report";
-import { workable } from "./status";
 import type { ConversationRecord, Conversations } from "../conversations/store";
 import type { ConversationSchedule } from "../conversations/execution";
 import type { MachineOf } from "../machine-work";
@@ -108,22 +88,16 @@ import type { Sessions, TaskToolServer } from "../sessions";
 import type { LocalDaemon } from "../local-daemon";
 import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
-import type { Row, Store } from "../store";
+import type { Store } from "../store";
 import type { PriceCatalog } from "../usage/pricing";
 import { MutationDedup } from "../relay/devices";
-import { Args, op, publish, Refusal } from "../wire";
+import { publish, Refusal } from "../wire";
 import {
   computeTaskUsage,
   computeTaskUsageBrief,
   taskAncestorIds,
-  taskTreeIds,
 } from "./usage";
-import {
-  TaskBoard,
-  type DependencyInput,
-  type FieldsInput,
-  type NewTaskInput,
-} from "./board";
+import { TaskBoard, type NewTaskInput } from "./board";
 import {
   boardSettings,
   createTasksDirectly,
@@ -134,7 +108,7 @@ import {
   TaskArchiver,
 } from "./archiver";
 import { resolveAssignee } from "./assignee";
-import { landingStatus, TaskDrafts } from "./drafts";
+import { TaskDrafts } from "./drafts";
 import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
 import {
   type ConversationToolDeps,
@@ -152,15 +126,14 @@ import {
   type Owner,
 } from "./task-workspace";
 import { TaskTerminals } from "./terminal";
-import { registerBrowserOps } from "../pipe/browser-ops";
 import { serveBrowserMcpTools } from "../mcp/browser";
 import { attachSshBrowserNodes } from "../ssh/browsers";
-import { ptyBackend } from "../terminal/pty";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
 import { FINISHED_SQL } from "./status";
 import { executorOf, type TaskRecord, TaskStore } from "./store";
-import { TaskRunStore, viewOf as runViewOf } from "./runs";
+import { TaskRunStore } from "./runs";
+import { TaskSchedule } from "./schedule";
 import { TaskRunner } from "./runner";
 import { TaskOutputTracker } from "./output";
 import type { RunSessions } from "./conversation";
@@ -172,38 +145,13 @@ import {
   WorkerMessageGuard,
 } from "./worker-messages";
 import type { LeaderFactsDelta } from "./leader-facts-delta";
-import {
-  LeaderReportBatcher,
-  type LeaderReportBatchConfig,
-} from "./leader-report-batcher";
+import { type LeaderReportBatchConfig } from "./leader-report-batcher";
 
-const USER: TaskActor = { kind: "user", agentId: null };
+import { LeaderDelivery } from "./leader-delivery";
 
-/**
- * What a `workspaces.setSettings` call changes, as sent: a field left out is one left as it is.
- * Whether a day count is one of the offered ones is `cleanup.ts`'s to say, since the same check
- * guards what a site sets.
- */
-const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
-  const patch: Partial<WorkspaceCleanupSettings> = {};
-  const finished = args.optionalBoolean("finished");
-  if (finished !== undefined) patch.finished = finished;
-  const merged = args.nullableInteger("merged");
-  if (merged !== undefined)
-    patch.merged = merged as WorkspaceCleanupSettings["merged"];
-  const idle = args.nullableInteger("idle");
-  if (idle !== undefined) patch.idle = idle as WorkspaceCleanupSettings["idle"];
-  const keepIgnoredFiles = args.optionalBoolean("keepIgnoredFiles");
-  if (keepIgnoredFiles !== undefined) patch.keepIgnoredFiles = keepIgnoredFiles;
-  const deleteMergedBranch = args.optionalBoolean("deleteMergedBranch");
-  if (deleteMergedBranch !== undefined)
-    patch.deleteMergedBranch = deleteMergedBranch;
-  return patch;
-};
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
+import { registerTaskOps } from "./task-wire";
+import { registerInboxOps } from "./inbox-wire";
+import { registerWorkspaceOps } from "./workspace-wire";
 /** The git program the host runs, where nothing says otherwise. */
 const GIT = "git";
 
@@ -244,191 +192,7 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
   return true;
 }
 
-/** `archived` as a call sends it: absent is the board without the archived tasks. */
-function archivedFilterOf(value: unknown): TaskArchivedFilter | undefined {
-  if (value === undefined) return undefined;
-  if (!(TASK_ARCHIVED_FILTERS as readonly unknown[]).includes(value))
-    throw new TypeError(
-      `tasks.list: archived is ${TASK_ARCHIVED_FILTERS.join(" or ")}`,
-    );
-  return value as TaskArchivedFilter;
-}
-
-/** `inbox.answer`'s response, as the contract has it; a shape it does not have is refused. */
-function responseOf(value: unknown): InboxResponse {
-  if (!isObject(value))
-    throw new TypeError("inbox.answer: response must be an object");
-  if (value.kind === "none") return { kind: "none" };
-  if (value.kind === "freeform") {
-    if (typeof value.text !== "string")
-      throw new TypeError("inbox.answer: response.text must be a string");
-    return { kind: "freeform", text: value.text };
-  }
-  if (value.kind !== "selection")
-    throw new TypeError(
-      "inbox.answer: response.kind is selection, freeform or none",
-    );
-  const selections = value.selections;
-  if (
-    !Array.isArray(selections) ||
-    !selections.every((one) => typeof one === "string")
-  )
-    throw new TypeError(
-      "inbox.answer: response.selections must be a list of strings",
-    );
-  const comment = value.comment;
-  if (comment !== undefined && typeof comment !== "string")
-    throw new TypeError("inbox.answer: response.comment must be a string");
-  return {
-    kind: "selection",
-    selections: selections as string[],
-    ...(comment === undefined ? {} : { comment }),
-  };
-}
-
-/** The fields a call may carry, as strings: the board says which are valid. */
-function fieldsOf(args: Args<TaskFields>): FieldsInput {
-  // Absent `attachments` leaves the description's files as they are; `[]` clears them.
-  const attachments = args.raw("attachments");
-  return {
-    title: args.optionalString("title"),
-    description: args.optionalString("description"),
-    ...(attachments === undefined
-      ? {}
-      : { attachments: args.strings("attachments") }),
-    status: args.optionalString("status"),
-    pinned: args.optionalBoolean("pinned"),
-  };
-}
-
-/** Validate that a deprecated `workspace` wire argument is either absent or a known mode string. */
-function requireValidWorkspaceArg(
-  where: string,
-  asked: string | undefined,
-): TaskWorkspaceMode | undefined {
-  if (asked === undefined) return undefined;
-  if (asked !== "worktree" && asked !== "local")
-    throw new TypeError(
-      `${where} is not configurable, got ${JSON.stringify(asked)}`,
-    );
-  return asked;
-}
-
-/**
- * Enforce that callers cannot override the host-determined workspace mode: Git repositories always
- * use `"worktree"` (isolated worktree / LayerFS) and non-Git directories always use `"local"`.
- * Absent is the standard path; a legacy caller sending the exact matching mode stays compatible.
- */
-function requireHostWorkspace(
-  where: string,
-  asked: string | undefined,
-  resolved: TaskWorkspaceMode,
-): void {
-  const mode = requireValidWorkspaceArg(where, asked);
-  if (mode === undefined || mode === resolved) return;
-  throw new TypeError(
-    resolved === "worktree"
-      ? `${where} cannot be "local"; Git repositories always use an isolated worktree`
-      : `${where} cannot be "worktree"; non-Git directories always use local`,
-  );
-}
-
-/**
- * What a call edits on its way to the board: the fields a draft's user may change, and who does the
- * work and which project it targets (`TaskDraftEdits`). Older clients may still send
- * `edits.workspace`; it is checked against the host-determined mode for the target directory.
- */
-function draftEditsOf(args: Args): FieldsInput & {
-  assignee?: string | undefined;
-  modelOverride?: string | null | undefined;
-  bugReview?: TaskDraftEdits["bugReview"];
-  requestedWorkspace?: TaskWorkspaceMode | undefined;
-  projectId?: string | undefined;
-} {
-  const raw = args.raw("edits");
-  if (raw === undefined || raw === null) return {};
-  if (!isObject(raw))
-    throw new TypeError("tasks.confirmDraft: edits must be an object");
-  const edits = new Args<TaskDraftEdits>({
-    op: "call",
-    target: "tasks",
-    action: "confirmDraft",
-    args: raw,
-  });
-  const requestedWorkspace = requireValidWorkspaceArg(
-    "tasks.confirmDraft: edits.workspace",
-    edits.legacyString("workspace"),
-  );
-  const projectId = edits.optionalString("projectId");
-  return {
-    ...fieldsOf(edits),
-    bugReview: raw.bugReview === null ? null : bugReviewSpec(raw.bugReview),
-    assignee: edits.optionalString("assignee"),
-    modelOverride: edits.nullableString("modelOverride"),
-    ...(requestedWorkspace === undefined ? {} : { requestedWorkspace }),
-    ...(projectId === undefined ? {} : { projectId }),
-  };
-}
-
-/** A string of `tasks.create`: `tasks.create: <what> must be a string`. */
-function stringOf(value: unknown, what: string): string {
-  if (typeof value !== "string")
-    throw new TypeError(`tasks.create: ${what} must be a string`);
-  return value;
-}
-
-/** `create`'s `tasks`: what each one is, as the board reads it (`NewTaskInput`). */
-function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
-  const raw = args.raw("tasks");
-  if (!Array.isArray(raw) || raw.length === 0)
-    throw new TypeError("tasks.create: tasks must be a list of at least one");
-  return raw.map((entry, i) => {
-    if (!isObject(entry))
-      throw new TypeError(`tasks.create: tasks[${i}] must be an object`);
-    const one = new Args<NewTaskInput>({
-      op: "call",
-      target: "tasks",
-      action: "create",
-      args: entry,
-    });
-    const dependsOn = entry.dependsOn ?? [];
-    if (!Array.isArray(dependsOn))
-      throw new TypeError(`tasks.create: tasks[${i}].dependsOn must be a list`);
-    return {
-      bugReview: bugReviewSpec(entry.bugReview),
-      title: one.string("title"),
-      description: one.optionalString("description"),
-      assignee: one.string("assignee"),
-      modelOverride: one.optionalString("modelOverride"),
-      dependsOn: dependsOn.map((edge, j): DependencyInput => {
-        if (!isObject(edge) || typeof edge.task !== "string")
-          throw new TypeError(
-            `tasks.create: tasks[${i}].dependsOn[${j}] needs a task`,
-          );
-        return { task: edge.task, requireDone: edge.requireDone === true };
-      }),
-      after: indexesOf(entry.after, `tasks[${i}].after`),
-      under: one.optionalInteger("under"),
-      base:
-        entry.base === undefined || entry.base === null
-          ? undefined
-          : stringOf(entry.base, `tasks[${i}].base`),
-    };
-  });
-}
-
-/** A list of batch indexes; absent is none. */
-function indexesOf(value: unknown, what: string): number[] | undefined {
-  if (value === undefined) return undefined;
-  if (
-    !Array.isArray(value) ||
-    !value.every((n) => typeof n === "number" && Number.isInteger(n))
-  )
-    throw new TypeError(`tasks.create: ${what} must be a list of integers`);
-  return value as number[];
-}
-
-interface TasksDeps {
+export interface TasksDeps {
   bindings: RuntimeBindings;
   hostRuntimes: HostRuntimesReader;
   engine: Engine;
@@ -606,6 +370,10 @@ interface TasksDeps {
 
 export class Tasks {
   readonly board: TaskBoard;
+  readonly #offs: Array<() => void> = [];
+  #disposed = false;
+  #detaching?: Promise<void>;
+  #registered = false;
   readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
   #dispatchTiers: TaskDispatchTiersConfig;
@@ -617,6 +385,7 @@ export class Tasks {
   readonly #reviews: BugReviews;
   readonly #resolveReview;
   readonly #runner: TaskRunner;
+  readonly #schedule: TaskSchedule;
   readonly #runs: TaskRunStore;
   /** What a proposal becomes: a draft, or, with the setting on, the task itself (`proposals.ts`). */
   readonly #proposals: TaskProposals;
@@ -642,8 +411,7 @@ export class Tasks {
   /** Host-level rate and ping-pong loop guardrails for Worker-to-Worker messages. */
   readonly #messageGuard: WorkerMessageGuard;
   /** Coalescing, rate-limiting, busy-Leader deferral, and stale-run filter for Leader reports. */
-  readonly #leaderReports: LeaderReportBatcher;
-  readonly #offLeaderSettled: () => void;
+  readonly #leaderReports: LeaderDelivery;
 
   #dispatchTiersFor(machineId?: string): TaskDispatchTiersConfig {
     return dispatchTiersForMachine(
@@ -931,83 +699,19 @@ export class Tasks {
             };
           })()),
     });
+    this.#schedule = new TaskSchedule(
+      deps.engine,
+      this.board,
+      this.#reviews,
+      this.#runs,
+      this.#runner,
+    );
     this.#inbox = new TaskInbox(deps.store, deps.now, () =>
       deps.wire.pushNow("inbox"),
     );
-    this.#leaderReports = new LeaderReportBatcher({
-      ...(deps.leaderReportBatch?.batchWindowMs === undefined
-        ? {}
-        : { batchWindowMs: deps.leaderReportBatch.batchWindowMs }),
-      ...(deps.leaderReportBatch?.rateLimitWindowMs === undefined
-        ? {}
-        : { rateLimitWindowMs: deps.leaderReportBatch.rateLimitWindowMs }),
-      ...(deps.leaderReportBatch?.rateLimitMax === undefined
-        ? {}
-        : { rateLimitMax: deps.leaderReportBatch.rateLimitMax }),
-      ...(deps.now === undefined ? {} : { now: deps.now }),
-      resolveTarget: () => deps.globalLeader?.() ?? null,
-      isBusy: (target) =>
-        deps.engine.isLaneBusy(target.conversationId, target.agentId),
-      isStale: (item) => {
-        const source = this.board.find(item.taskId);
-        if (
-          source === undefined ||
-          source.archivedAt !== null ||
-          source.status === "cancelled"
-        )
-          return true;
-        const executorRuns = this.#runs
-          .ofTask(item.taskId)
-          .filter((run) => run.role === "executor");
-        const index = executorRuns.findIndex((run) => run.id === item.runId);
-        if (index === -1) return true;
-        return executorRuns
-          .slice(index + 1)
-          .some((run) => run.startedAt !== null);
-      },
-      deliver: (target, payload) => {
-        const delivered = deps.engine.deliver(
-          target.conversationId,
-          target.agentId,
-          payload,
-        );
-        return delivered === undefined
-          ? undefined
-          : { id: delivered.row.id, createdAt: delivered.row.createdAt };
-      },
-      onDelivered: (delivered, target, items) => {
-        const seenTaskReports = new Map<string, number>();
-        for (const item of items) {
-          if (item.report === undefined) continue;
-          const source = this.board.find(item.taskId);
-          if (!source) continue;
-          const count = seenTaskReports.get(item.taskId) ?? 0;
-          seenTaskReports.set(item.taskId, count + 1);
-          const id =
-            count === 0
-              ? `report:${item.taskId}:${delivered.id}`
-              : `report:${item.taskId}:${delivered.id}:${count}`;
-          this.#inbox.note({
-            id,
-            sourceId: id,
-            kind: "comment",
-            taskId: item.taskId,
-            title: source.title,
-            number: source.number,
-            detail: item.report,
-            status: source.status,
-            actorAgentId: item.agentId,
-            conversationId: target.conversationId,
-            messageId: delivered.id,
-            at: delivered.createdAt,
-          });
-        }
-      },
-      warn: deps.warn,
-    });
-    this.#offLeaderSettled = deps.engine.onLaneSettled((conversationId) => {
-      this.#leaderReports.notifySettled(conversationId);
-    });
+    this.#leaderReports = new LeaderDelivery(deps, this.board, this.#runs, () =>
+      deps.wire.pushNow("inbox"),
+    );
     // The questions tasks ask their user (`questions.ts`): the table, the rules that keep one
     // waiting, and what a page reads.
     this.#questions = new TaskQuestions({
@@ -1017,11 +721,12 @@ export class Tasks {
       warn: deps.warn,
       ...(deps.now === undefined ? {} : { now: deps.now }),
       onChange: (taskId) => {
-        if (taskId !== undefined) this.#syncInbox(taskId);
+        if (taskId !== undefined)
+          this.#inbox.syncTask(taskId, this.board, this.#questions);
         deps.wire.pushNow("inbox");
       },
     });
-    deps.drafts.listen((event) => this.#inbox.draft(event));
+    this.#offs.push(deps.drafts.listen((event) => this.#inbox.draft(event)));
     this.#archiver = new TaskArchiver({
       board: this.board,
       questions: this.#questions,
@@ -1078,23 +783,6 @@ export class Tasks {
     return this.#deps.agents.get(resolved)?.machineId ?? this.#deps.primary.id;
   }
 
-  /** Return the existing confirmation result when a draft row has already been turned into a card. */
-  #confirmedDraftResult(
-    conversationId: string,
-    messageId: string,
-  ): TaskResults["confirmDraft"] | undefined {
-    const already = this.#deps.drafts.madeBy(conversationId, messageId);
-    if (already === undefined) return undefined;
-    const made = this.board.detail(already.taskId);
-    if (made === undefined)
-      throw new Refusal(
-        "unknown_task",
-        `the task this draft made is gone: ${already.taskId}`,
-        { id: already.taskId },
-      );
-    return { task: made, message: already.row };
-  }
-
   /**
    * Whether a machine is this host's own (`agent-files.ts`): where a project's files are read,
    * where its worktrees are made, and the one machine that is there for as long as this host is.
@@ -1114,12 +802,6 @@ export class Tasks {
     const machineId = targetMachineId ?? project?.machineId ?? null;
     if (machineId !== null && !this.#onThisHost(machineId))
       this.#deps.ssh?.requireRuntimes(machineId);
-  }
-
-  /** A task a call names, before anything is read or written: a refusal when there is none. */
-  #knownTask(taskId: string): void {
-    if (this.board.find(taskId) === undefined)
-      throw new Refusal("unknown_task", `no task is ${taskId}`, { id: taskId });
   }
 
   /**
@@ -1356,115 +1038,11 @@ export class Tasks {
     return conversationId;
   }
 
-  /** What a task's timeline means for its inbox row, and tell whoever is looking. */
-  #syncInbox(taskId: string): void {
-    const task = this.board.detail(taskId);
-    if (task === undefined) {
-      this.#inbox.forget(taskId);
-      return;
-    }
-    const waiting = this.#questions.waiting(taskId);
-    const reviewRuns = new Set(
-      task.runs.filter((run) => run.role === "bug_review").map((r) => r.id),
-    );
-    this.#inbox.sync({
-      id: task.id,
-      number: task.number,
-      title: task.title,
-      status: task.status,
-      archived: task.archivedAt != null,
-      plan: task.status === "in_review" && this.board.isPlan(taskId),
-      conversationId: task.conversationId,
-      executorAgentId: executorOf(task),
-      question: waiting,
-      activities: this.board
-        .inboxActivities(taskId)
-        .filter((entry) => !entry.runId || !reviewRuns.has(entry.runId))
-        .map((entry) => ({
-          id: entry.id,
-          kind: entry.kind,
-          runId: entry.runId,
-          actor: entry.actor.kind,
-          agentId: entry.actor.agentId,
-          body: entry.body,
-          data: entry.data,
-          commentKind: entry.commentKind,
-          at: entry.createdAt,
-        })),
-    });
-  }
-
-  /** Drafts already waiting when the host starts. Later ones arrive through `drafts.listen`. */
-  #scanDrafts(): void {
-    const rows = this.#deps.store.all<{
-      id: string;
-      conversation_id: string;
-      text: string;
-      data: string;
-      created_at: number;
-    }>(
-      "SELECT id, conversation_id, text, data, created_at FROM message WHERE kind = 'task_draft'",
-    );
-    for (const row of rows) {
-      let title = row.text;
-      let discarded = false;
-      try {
-        const data = JSON.parse(row.data) as {
-          title?: string;
-          discarded?: boolean;
-        };
-        if (typeof data.title === "string" && data.title !== "")
-          title = data.title;
-        discarded = data.discarded === true;
-      } catch {
-        // A draft whose data is not JSON still takes a row, under its text.
-      }
-      this.#inbox.draft({
-        messageId: row.id,
-        conversationId: row.conversation_id,
-        title,
-        at: row.created_at,
-        discarded,
-      });
-    }
-  }
-
-  /**
-   * What the person's inbox says waits on them, by task: a question, an acceptance, why a task is
-   * blocked, a run to decide about. For the lines a task list says. Read only: no snooze is woken
-   * and no row is marked.
-   */
   waitingOnUser(
     taskIds: readonly string[],
-    now: number = this.#deps.now?.() ?? Date.now(),
+    now?: number,
   ): Map<string, { kind: string; detail: string }[]> {
-    const waiting = new Map<string, { kind: string; detail: string }[]>();
-    const ids = [...new Set(taskIds)];
-    // A list's page is small; the join is still written for any number of ids.
-    for (let at = 0; at < ids.length; at += 400) {
-      const page = ids.slice(at, at + 400);
-      const rows = this.#deps.store.all<{
-        task_id: string;
-        kind: string;
-        detail: string;
-      }>(
-        `SELECT i.task_id, i.kind, i.detail
-           FROM inbox_item i
-          WHERE i.archived = 0
-            AND (i.snooze_until IS NULL OR i.snooze_until <= ?)
-            AND i.kind IN ('question', 'review', 'blocked', 'failed')
-            AND i.task_id IN (${page.map(() => "?").join(", ")})
-          ORDER BY i.surfaced_at DESC, i.rowid DESC`,
-        now,
-        ...page,
-      );
-      for (const row of rows) {
-        const listed = waiting.get(row.task_id) ?? [];
-        listed.push({ kind: row.kind, detail: row.detail });
-        waiting.set(row.task_id, listed);
-      }
-    }
-    return waiting;
+    return this.#inbox.waitingOnUser(taskIds, now);
   }
 
   /**
@@ -1883,23 +1461,8 @@ export class Tasks {
                 runId,
               ),
             replyMessageOf: (a, c) => this.#deps.engine.writingIn(c, a),
-            deliverToLeader: (input) => {
-              const door = this.#deps.globalLeader?.();
-              if (door === null || door === undefined)
-                throw new Error(
-                  "No global Leader is configured; use ask_user or finish_task instead.",
-                );
-              if (
-                !this.#deps.engine.canDeliver(door.conversationId, door.agentId)
-              )
-                throw new Error(
-                  "The global Leader chat is unavailable; use ask_user or finish_task instead.",
-                );
-              this.#leaderReports.enqueue(door, {
-                ...input,
-                agentId,
-              });
-            },
+            deliverToLeader: (input) =>
+              this.#leaderReports.enqueue({ ...input, agentId }),
             proposalConversation: (id, agent, projectId) =>
               this.#proposalConversation(id, agent, projectId),
           },
@@ -1951,7 +1514,7 @@ export class Tasks {
                 c,
               ),
             onLeaderReadFullTask: (detail) =>
-              this.#onLeaderReadFullTask(detail),
+              this.#leaderReports.onRead(detail),
             ...(this.#deps.collaboration === undefined
               ? {}
               : { collab: this.#deps.collaboration }),
@@ -2109,7 +1672,7 @@ export class Tasks {
    */
   detach(): Promise<void> {
     this.#leaderReports.close();
-    return this.#runner.detach();
+    return (this.#detaching ??= this.#runner.detach());
   }
 
   /**
@@ -2158,25 +1721,6 @@ export class Tasks {
       wire.push(`tasks.${task.id}`);
     }
     wire.push("tasks");
-  }
-
-  /** The task scheduler owns the worktree and the MCP report. A message must
-   * wake that session exactly once, never a second session in the project root. */
-  #requireExecutor(taskId: string) {
-    const task = this.board.detail(taskId);
-    if (
-      !task ||
-      (!workable(task.status) && task.status !== "later") ||
-      task.archivedAt ||
-      (task.children?.length && !task.runsWithChildren) ||
-      !task.executionConversationId ||
-      !this.#deps.engine.conversations.require(task.executionConversationId)
-        .stewardId
-    )
-      throw new Refusal(
-        "task_unavailable",
-        "This task has no available executor.",
-      );
   }
 
   /** Read-only facade of workspace status/diff/file for host plugins (local and SSH). */
@@ -2414,153 +1958,86 @@ export class Tasks {
       .map((chat) => this.#workspaceSessionView(chat, taskId));
   }
 
-  /** Report `queued` on the execution chat member while an executor run waits
-   * to start, without persisting a premature reply row in `message`. */
   pendingMemberStatus(
     conversation: ConversationRecord,
     agentId: string,
   ): MemberStatus | undefined {
-    if (!conversation.taskId || conversation.stewardId !== agentId)
-      return undefined;
-    const open = this.#runs
-      .openOf(conversation.taskId)
-      .find(
-        (run) =>
-          run.agentId === null &&
-          (run.status === "queued" || run.status === "starting"),
-      );
-    return open ? "queued" : undefined;
+    return this.#schedule.pendingMemberStatus(conversation, agentId);
   }
 
-  /** Bind board rules to the execution conversation only. The source
-   * chat remains independent even when it dispatches several tasks. */
   scheduleFor(
     conversation: ConversationRecord,
   ): ConversationSchedule | undefined {
-    const { stewardId, id: conversationId } = conversation;
-    const reviewId =
-      conversation.scope === "task" && !conversation.taskId
-        ? this.#reviews.owner(conversation.id)
-        : undefined;
-    const taskId = conversation.taskId ?? reviewId;
-    if (!taskId) return;
-    return {
-      owner: { kind: "task", id: taskId },
-      mentions: (requested) => {
-        if (requested.some((id) => id !== stewardId))
-          throw new Refusal(
-            "task_executor_only",
-            "Only the task executor can answer here.",
-          );
-        return [];
-      },
-      record: (write) => {
-        if (reviewId)
-          throw new Refusal(
-            "task_executor_only",
-            "Send messages to the main task.",
-          );
-        this.#requireExecutor(taskId);
-        const message = this.board.recordMessage(taskId, USER, write);
-        if (message.data.delivery !== "queue")
-          this.#runner.preemptReview(taskId);
-        return message;
-      },
-      pump: () => this.#runner.pump(),
-      stop: (reply) => {
-        const runId = taskMessageMeta(reply.data).taskRunId;
-        if (runId !== null) this.#runner.interrupt(taskId, runId);
-      },
-      reported: (reply) => taskMessageMeta(reply.data).taskReport,
-      recovers: (reply) => {
-        const runId = taskMessageMeta(reply.data).taskRunId;
-        return runId !== null && this.#runs.isOpen(taskId, runId);
-      },
-      stopPending: async () => {
-        const beforeSeq =
-          this.#deps.engine.conversations.get(conversationId)?.lastSeq ?? 0;
-        const interruptedIds: string[] = [];
-        const open = this.#runs.openOf(taskId);
-        // A dependency pause preserves pending inputs without an open executor run.
-        if (!reviewId && !open.some((run) => run.agentId === null))
-          this.#deps.engine.queue.clear({ taskId, agentId: null });
-        for (const run of open) {
-          if (
-            run.agentId === null &&
-            (run.status === "queued" || run.status === "starting")
-          ) {
-            this.#runner.interrupt(taskId, run.id);
-            interruptedIds.push(run.id);
-          }
-        }
-        if (interruptedIds.length > 0) {
-          await Promise.all(
-            interruptedIds.map((runId) => this.#runner.settled(runId)),
-          );
-        }
-        return this.#deps.engine.timeline
-          .after(conversationId, beforeSeq)
-          .filter((row) => row.author === "agent" && row.status === "stopped");
-      },
-      busy: () => this.#runs.openOf(taskId).some((run) => run.agentId === null),
-      retried: (failed) => {
-        const failedRunId = taskMessageMeta(failed.data).taskRunId;
-        if (failedRunId === null) return false;
-        const runs = this.#runs
-          .ofTask(taskId)
-          .filter((run) => run.agentId === null);
-        const at = runs.findIndex((run) => run.id === failedRunId);
-        return at >= 0 && at < runs.length - 1;
-      },
-      retry: (failed, source) => {
-        if (reviewId)
-          throw new Refusal("task_executor_only", "Retry the main task.");
-        this.#requireExecutor(taskId);
-        const meta = taskMessageMeta(failed.data);
-        if (meta.taskRunId === null)
-          throw new Refusal("task_unavailable", "The task is unavailable.");
-        const inputs =
-          meta.inputIds.length > 0
-            ? meta.inputIds.map((id) => {
-                const row = this.#deps.engine.timeline.get(id);
-                if (
-                  !row ||
-                  row.conversationId !== conversationId ||
-                  row.kind !== "message"
-                )
-                  throw new Refusal(
-                    "unknown_message",
-                    "An input of this turn is missing.",
-                  );
-                return row;
-              })
-            : [source];
+    return this.#schedule.scheduleFor(conversation);
+  }
 
-        this.#runner.rerun(taskId, inputs);
+  #updateDispatch(settings: ReturnType<typeof saveBoardSettings>): void {
+    const before = this.#advertisedTiers();
+    const beforePrompt = this.#dispatchPrompt;
+    this.#dispatchTiers = settings.dispatchTiers ?? {};
+    this.#dispatchTiersByHost = settings.dispatchTiersByHost ?? {};
+    this.#dispatchPrompt = settings.dispatchPrompt ?? "";
+    const after = this.#advertisedTiers();
+    // Candidate details never appear in the schema; tier visibility and custom guidance do.
+    if (
+      before.join(",") !== after.join(",") ||
+      (after.length > 0 && beforePrompt !== this.#dispatchPrompt)
+    ) {
+      for (const refresh of this.#refreshTools) {
+        refresh();
+      }
+    }
+  }
+
+  /** Safe even if product assembly failed before or halfway through registration. */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    const warn = (error: unknown) =>
+      this.#deps.warn(
+        `[tasks] failed to release resource: ${messageOf(error)}`,
+      );
+    const close = [
+      () => this.#leaderReports.close(),
+      () => this.#deps.conversationDrafts.dispose(),
+      () => this.#terminals.dispose(),
+      () => this.#offSshBrowsers?.(),
+      () => {
+        void this.#browsers.dispose().catch(warn);
       },
-    };
+      () => this.#cleanup.stop(),
+      () => this.#archiver.stop(),
+      () => {
+        void this.detach().catch(warn);
+      },
+      ...this.#offs.splice(0).reverse(),
+    ];
+    for (const off of close) {
+      try {
+        off();
+      } catch (error) {
+        warn(error);
+      }
+    }
   }
 
   register(): () => void {
+    if (this.#registered || this.#disposed)
+      throw new Error("Tasks already registered or disposed");
+    this.#registered = true;
+    try {
+      this.#register();
+      return () => this.dispose();
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
+  }
+
+  #register(): void {
+    const offs = this.#offs;
     const { wire } = this.#deps;
     const board = this.board;
-    // Old clients send the owning project. Follow the saved cwd even after a primary
-    // change. An explicit secondary project still has to pass the panel's scope checks.
-    const panelDirectory = (args: Args) => {
-      const requested = args.optionalString("directoryId");
-      const legacy = args.optionalString("projectId");
-      if (requested !== undefined || legacy === undefined) return requested;
-      const owner = workspaceOwner(args);
-      const projectId =
-        typeof owner === "string"
-          ? board.find(owner)?.projectId
-          : this.#deps.conversations.get(owner.conversationId)?.projectId;
-      if (legacy === projectId) return undefined;
-      const primary = this.#deps.projects.get(legacy)?.directories[0];
-      if (!primary)
-        throw new Refusal("no_workspace", "This workspace is unavailable");
-      return primary.id;
-    };
     // A parent's status is a copy of what its subtasks make: one the last process left stale is
     // made again now, before anything is shown.
     const corrected = board.reconcile();
@@ -2578,8 +2055,6 @@ export class Tasks {
     // its own. (A machine's link asks for a look too, and the runner asks it — once, after the
     // last of the link's moves.) A look that fails is a line in the log: nothing here is needed
     // to run.
-    let hourly: ReturnType<typeof setInterval> | undefined;
-    let inboxClock: ReturnType<typeof setInterval> | undefined;
     if (this.#deps.timer !== false) {
       void this.#cleanup.run("startup").catch((error: unknown) => {
         this.#deps.warn(
@@ -2591,7 +2066,7 @@ export class Tasks {
           `[workspaces] the startup LayerFS slot probe failed: ${messageOf(error)}`,
         );
       });
-      hourly = setInterval(
+      const hourly = setInterval(
         () => {
           this.#dedup.sweep();
           // A crashed client cannot release its in-memory draft targets.
@@ -2611,15 +2086,23 @@ export class Tasks {
         60 * 60 * 1000,
       );
       hourly.unref();
-      inboxClock = setInterval(() => {
+      offs.push(() => clearInterval(hourly));
+      const inboxClock = setInterval(() => {
         this.#inbox.wakeDue();
       }, 30_000);
       inboxClock.unref();
+      offs.push(() => clearInterval(inboxClock));
     }
 
     /** A task's page, from its creation (or the startup) until it is deleted. */
     const shown = new Map<string, () => void>();
     const reviews = new Map<string, () => void>();
+    offs.push(() => {
+      for (const off of shown.values()) off();
+      shown.clear();
+      for (const off of reviews.values()) off();
+      reviews.clear();
+    });
     const showReview = (id: string) => {
       if (reviews.has(id)) return;
       const chat = this.#reviews.row(id)?.conversation_id;
@@ -2630,26 +2113,28 @@ export class Tasks {
       const chatId = this.#chats.ensure(id, mode);
       showReview(id);
       const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
-      const closeTask = publish(wire, `tasks.${id}`, {
+      // A failure publishing the task must not keep its chat subscribed.
+      let closeTask: (() => void) | undefined;
+      shown.set(id, () => {
+        closeTask?.();
+        closeChat?.();
+        reviews.get(id)?.();
+        reviews.delete(id);
+      });
+      closeTask = publish(wire, `tasks.${id}`, {
         task: () => board.detail(id)!,
         ...(chatId ? {} : { timeline: () => this.#chats.snapshot(id) }),
         activity: () => board.activity(id),
         usage: () =>
           computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
       });
-      shown.set(id, () => {
-        closeTask();
-        closeChat?.();
-        reviews.get(id)?.();
-        reviews.delete(id);
-      });
     };
     // Every task has its page, archived or not.
     for (const task of board.list({ archived: "include" }))
       show(task.id, "restore");
     for (const task of board.list({ archived: "include" }))
-      this.#syncInbox(task.id);
-    this.#scanDrafts();
+      this.#inbox.syncTask(task.id, this.board, this.#questions);
+    this.#inbox.scanDrafts();
 
     const outputTracker = new TaskOutputTracker({
       emit: (event) => wire.event("tasks", TASK_OUTPUT_EVENT, event, false),
@@ -2674,88 +2159,11 @@ export class Tasks {
     });
 
     const lastTaskStatus = new Map<string, string>();
-    const offs = [
+    offs.push(() => outputTracker.dispose());
+    offs.push(
       this.#deps.sessions.onTaskOutput((signal) => outputTracker.note(signal)),
-      () => outputTracker.dispose(),
-      publish(
-        wire,
-        "tasks",
-        {
-          list: () => board.list(),
-          archived: () => board.list({ archived: "only" }),
-          settings: () => boardSettings(this.#deps.settings),
-        },
-        { eager: true },
-      ),
-      // The questions the tasks ask their user, in one place (`questions.ts`): what waits for an
-      // answer, and what became of the ones that were answered. Eager, so a client draws the
-      // count from `hello`. Nothing asks for approval here, so that section is empty for good.
-      publish(
-        wire,
-        "inbox",
-        {
-          list: (): InboxSections["list"] => [
-            ...(this.#deps.chatQuestions?.() ?? []),
-            ...this.#questions.list(),
-          ],
-          reviews: (): InboxSections["reviews"] => this.#inbox.reviews(),
-          approvals: (): InboxSections["approvals"] => ({ tools: [] }),
-          items: (): InboxSections["items"] => {
-            const items = this.#inbox.list("all");
-            const taskViews = new Map(
-              board.list({ usage: false }).map((t) => [t.id, t]),
-            );
-            return items.map((item) => {
-              if (
-                item.kind === "draft" &&
-                !item.archived &&
-                item.messageId &&
-                item.conversationId
-              ) {
-                const proposal = this.#deps.drafts.pending(
-                  item.conversationId,
-                  item.messageId,
-                );
-                const chat = this.#deps.conversations.get(item.conversationId);
-                if (
-                  proposal &&
-                  chat &&
-                  !chat.archived &&
-                  typeof proposal.data.description === "string"
-                )
-                  return {
-                    ...item,
-                    draft: proposal.data,
-                    actorAgentId: proposal.row.agentId,
-                    ...(chat.taskId ? { draftTaskId: chat.taskId } : {}),
-                  };
-              }
-              if (!item.taskId) return item;
-              const task = taskViews.get(item.taskId);
-              if (!task) return item;
-              if (item.report)
-                return { ...item, title: task.title, status: task.status };
-              const nextAction =
-                item.kind === "question"
-                  ? "answer_question"
-                  : item.kind === "failed"
-                    ? "fix_failure"
-                    : item.kind === "review"
-                      ? "review"
-                      : item.kind === "blocked"
-                        ? "unblock"
-                        : task.nextAction;
-              return {
-                ...item,
-                pinned: task.pinned === true,
-                downstreamBlockCount: task.downstreamBlockCount ?? 0,
-                ...(nextAction === undefined ? {} : { nextAction }),
-              };
-            });
-          },
-        },
-        { eager: true },
-      ),
+    );
+    offs.push(
       board.onChange(({ taskId, kind }) => {
         if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
@@ -2806,7 +2214,7 @@ export class Tasks {
               );
             }
           }
-          this.#syncInbox(taskId);
+          this.#inbox.syncTask(taskId, this.board, this.#questions);
         }
         wire.pushNow("tasks");
         wire.pushNow("inbox");
@@ -2816,1156 +2224,37 @@ export class Tasks {
           if (id) wire.pushNow(`conversations.${id}`);
         }
       }),
-      () => {
-        for (const off of shown.values()) off();
-        shown.clear();
-      },
-
-      op(
-        wire,
-        "tasks",
-        "usage",
-        async (args): Promise<TaskResults["usage"]> => {
-          const taskId = args.string("taskId");
-          const includeSubtasks =
-            args.optionalBoolean("includeSubtasks") ?? false;
-          if (board.detail(taskId) === undefined) {
-            throw new Refusal("unknown_task", `no task is ${taskId}`, {
-              id: taskId,
-            });
-          }
-          // Explicit history requests may recover late native records. The board's
-          // reactive reads remain synchronous and never initiate filesystem I/O.
-          for (const id of taskTreeIds(
-            this.#deps.store,
-            taskId,
-            includeSubtasks,
-          )) {
-            const sessions = this.#deps.store.all<{
-              session_id: string;
-              machine_id: string | null;
-            }>(
-              "SELECT DISTINCT session_id,machine_id FROM task_run WHERE task_id=? AND session_id IS NOT NULL",
-              id,
-            );
-            for (const run of sessions)
-              await this.#deps.sessions.recoverUsage?.(
-                run.session_id,
-                null,
-                run.machine_id,
-              );
-          }
-          return {
-            usage: computeTaskUsage(
-              this.#deps.store,
-              taskId,
-              includeSubtasks,
-              this.#deps.pricing,
-            ),
-          };
-        },
-      ),
-
-      op(
-        wire,
-        "tasks",
-        "create",
-        async (args): Promise<TaskResults["create"]> => {
-          const clientMutationId = args.optionalString("clientMutationId");
-          return await this.#dedup.runAsync(
-            clientMutationId,
-            "tasks.create",
-            {
-              tasks: args.raw("tasks"),
-              projectId: args.optionalString("projectId"),
-              directoryIds: args.raw("directoryIds"),
-              projectIds: args.raw("projectIds"),
-              machineId: args.optionalString("machineId"),
-              repoIds: args.raw("repoIds"),
-              conversationId: args.optionalString("conversationId"),
-              parent: args.optionalString("parent"),
-              status: args.optionalString("status"),
-              workspace: args.legacyString("workspace"),
-            },
-            async () => {
-              const tasks = newTasksOf(args);
-              const parent = args.optionalString("parent");
-              const conversationId = args.optionalString("conversationId");
-              const asked = requireValidWorkspaceArg(
-                "tasks.create: workspace",
-                args.legacyString("workspace"),
-              );
-              // A task made from a project's page belongs to the project it names; under a parent or
-              // in a project chat the project is theirs. A free chat supplies only the source.
-              const named = args.optionalString("projectId");
-              const project =
-                named === undefined
-                  ? undefined
-                  : this.#deps.projects.get(named);
-              if (named !== undefined && project === undefined)
-                throw new Refusal("unknown_project", `no project is ${named}`, {
-                  id: named,
-                });
-              const source =
-                conversationId && this.#deps.conversations.get(conversationId);
-              const free =
-                source &&
-                this.#deps.projects.get(source.projectId)?.kind ===
-                  "agent_home";
-              if (
-                parent === undefined &&
-                ((free && !project) ||
-                  project?.kind === "agent_home" ||
-                  project?.archived)
-              )
-                throw new Refusal(
-                  "project_required",
-                  "Choose an active code project on the agent's machine. The free chat stays the source.",
-                );
-              const owns =
-                project !== undefined &&
-                parent === undefined &&
-                (conversationId === undefined || free);
-              const askedDirectories = args.strings("directoryIds");
-              const legacy = args.strings("projectIds");
-              const askedMachineId = args.optionalString("machineId");
-              const askedRepoIds = args.strings("repoIds");
-              const inferredMachineId =
-                askedMachineId ?? this.#machineForAgent(tasks[0]?.assignee);
-              const places = board.whereTheyWork({
-                parent,
-                conversationId,
-                projectId: owns ? named : undefined,
-                directoryIds: askedDirectories.length
-                  ? askedDirectories
-                  : this.#deps.projects
-                      .legacyDirectories(legacy)
-                      .map((one) => one.id),
-                machineId: inferredMachineId,
-                ...(askedRepoIds.length > 0 ? { repoIds: askedRepoIds } : {}),
-              });
-              for (const task of tasks)
-                if (task.bugReview)
-                  task.review = await this.#resolveReview(
-                    task.bugReview,
-                    task.assignee,
-                    task.modelOverride,
-                  );
-              this.#executorsOn(tasks, places.projectId, places.machineId);
-              this.#onThisMachine(
-                this.#deps.projects.get(places.projectId),
-                places.machineId,
-              );
-              const workspace = await this.workspaceFor(
-                places.projectId,
-                places.directoryIds,
-              );
-              requireHostWorkspace("tasks.create: workspace", asked, workspace);
-              return {
-                tasks: board.make(
-                  {
-                    tasks,
-                    parent,
-                    conversationId,
-                    ...(owns ? { projectId: project.id } : {}),
-                    directoryIds: places.directoryIds,
-                    machineId: places.machineId,
-                    ...(askedRepoIds.length > 0
-                      ? { repoIds: askedRepoIds }
-                      : {}),
-                    status: args.optionalString("status"),
-                    workspace,
-                  },
-                  USER,
-                ),
-              };
-            },
-          );
-        },
-      ),
-
-      // An agent's proposal becomes a task: the call is the user pressing "Confirm", and the
-      // board still makes it as the user's (`board.make`), in the proposing agent's name. A
-      // second confirm of the same row returns the same task, since a second click must not make
-      // a second one; a row already discarded is refused (`drafts.ts`).
-      op(
-        wire,
-        "tasks",
-        "confirmDraft",
-        async (args): Promise<TaskResults["confirmDraft"]> => {
-          const conversationId = args.string("conversationId");
-          const messageId = args.string("messageId");
-          const edits = draftEditsOf(args);
-          // A click that arrived twice confirms the same row again: it returns the task the first
-          // one made, rather than a second task from one proposal.
-          const already = this.#confirmedDraftResult(conversationId, messageId);
-          if (already !== undefined) return already;
-          const { row, data } = this.#deps.drafts.require(
-            conversationId,
-            messageId,
-          );
-          // Who does it: the user's own choice in the form, else the draft's, else the agent that
-          // proposed it, which does the work itself.
-          const assignee = edits.assignee ?? data.assignee ?? row.agentId ?? "";
-          if (assignee === "")
-            throw new Refusal(
-              "draft_no_executor",
-              "this draft names no executor",
-              {
-                id: messageId,
-              },
-            );
-          const targetProjectId = edits.projectId ?? data.projectId;
-          const checkTargetProject = (parentId: string | undefined): void => {
-            if (targetProjectId !== undefined) {
-              const targetProject = this.#deps.projects.get(targetProjectId);
-              if (targetProject === undefined)
-                throw new Refusal(
-                  "unknown_project",
-                  `no project is ${targetProjectId}`,
-                  { id: targetProjectId },
-                );
-              if (targetProject.kind === "agent_home" || targetProject.archived)
-                throw new Refusal(
-                  "invalid_project",
-                  "Choose an active code project outside the agent home directory.",
-                  { id: targetProjectId },
-                );
-            } else if (parentId === undefined) {
-              const conv = this.#deps.conversations.get(conversationId);
-              const first =
-                conv === undefined
-                  ? undefined
-                  : this.#deps.projects.get(conv.projectId);
-              if (first?.kind === "agent_home")
-                throw new Refusal(
-                  "project_required",
-                  "this chat is not bound to a project; choose a target project before creating a task",
-                  { id: messageId },
-                );
-            }
-          };
-          checkTargetProject(data.parentId);
-          const inferredMachineId = this.#machineForAgent(assignee);
-          const places = this.board.whereTheyWork({
-            ...(data.parentId === undefined ? {} : { parent: data.parentId }),
-            conversationId,
-            ...(targetProjectId === undefined
-              ? {}
-              : { projectId: targetProjectId }),
-            machineId: inferredMachineId,
-          });
-          const workspace = await this.workspaceFor(
-            places.projectId,
-            places.directoryIds,
-          );
-          requireHostWorkspace(
-            "tasks.confirmDraft: edits.workspace",
-            edits.requestedWorkspace,
-            workspace,
-          );
-          // Re-check after awaiting directory probing so concurrent clicks never duplicate the task
-          // and a project archived in the meantime cannot accept a new task.
-          const spec =
-            edits.bugReview === undefined ? data.bugReview : edits.bugReview;
-          const review = spec
-            ? await this.#resolveReview(
-                spec,
-                assignee,
-                edits.modelOverride === undefined && assignee === data.assignee
-                  ? data.modelOverride
-                  : (edits.modelOverride ?? undefined),
-                {
-                  frozen: data.bugReviewDispatch,
-                  taskTier: data.dispatch?.tier,
-                  keepChoice:
-                    !!data.bugReview && usesDefaultReviewer(data.bugReview),
-                },
-              )
-            : undefined;
-          const raceMade = this.#confirmedDraftResult(
-            conversationId,
-            messageId,
-          );
-          if (raceMade !== undefined) return raceMade;
-          const latest = this.#deps.drafts.require(conversationId, messageId);
-          checkTargetProject(latest.data.parentId);
-          const [task] = this.board.make(
-            {
-              tasks: [
-                {
-                  review,
-                  title: edits.title ?? latest.data.title,
-                  description: edits.description ?? latest.data.description,
-                  dispatch: latest.data.dispatch,
-                  assignee,
-                  modelOverride:
-                    edits.modelOverride === undefined
-                      ? assignee === latest.data.assignee
-                        ? latest.data.modelOverride
-                        : undefined
-                      : (edits.modelOverride ?? undefined),
-                  ...(latest.data.base === undefined
-                    ? {}
-                    : { base: latest.data.base }),
-                  ...(latest.data.dependsOn === undefined
-                    ? {}
-                    : {
-                        dependsOn: latest.data.dependsOn.map(
-                          (edge): DependencyInput => ({
-                            task: edge.taskId,
-                            requireDone: edge.requireDone,
-                          }),
-                        ),
-                      }),
-                },
-              ],
-              conversationId,
-              ...(latest.data.parentId === undefined
-                ? {}
-                : {
-                    parent: latest.data.parentId,
-                    delegated: latest.data.delegated,
-                  }),
-              ...(targetProjectId === undefined
-                ? {}
-                : { projectId: targetProjectId }),
-              // A task starts in todo or backlog; the draft says which, and the user may say.
-              status: landingStatus(
-                latest.data,
-                edits.status === "backlog" || edits.status === "todo"
-                  ? edits.status
-                  : undefined,
-              ),
-              workspace,
-              ...(latest.row.agentId === null
-                ? {}
-                : { madeBy: latest.row.agentId }),
-            },
-            USER,
-          );
-          if (task === undefined)
-            throw new Refusal("draft_no_task", "the draft made no task", {
-              id: messageId,
-            });
-          const message = this.#deps.drafts.confirmed(latest.row, task);
-          wire.pushNow(`conversations.${conversationId}`);
-          return { task, message };
-        },
-      ),
-
-      // The user said no: the row stays on the timeline, saying it makes no task.
-      op(wire, "tasks", "discardDraft", (args): TaskResults["discardDraft"] => {
-        const conversationId = args.string("conversationId");
-        const messageId = args.string("messageId");
-        const { row } = this.#deps.drafts.require(conversationId, messageId);
-        const message = this.#deps.drafts.discarded(row);
-        wire.pushNow(`conversations.${conversationId}`);
-        return { message };
-      }),
-
-      op(wire, "conversations", "switchTaskAgent", (args) => {
-        const id = args.string("conversationId");
-        const previous = args.string("previousAgentId");
-        const next = args.string("agentId");
-        const { engine, agents, projects, store } = this.#deps;
-        const chat = engine.conversations.require(id);
-        const task = chat.taskId ? board.find(chat.taskId) : undefined;
-        const project = task?.projectId
-          ? projects.get(task.projectId)
-          : undefined;
-        if (
-          !task ||
-          !project ||
-          project.kind !== "project" ||
-          project.archived ||
-          chat.archived ||
-          task.archivedAt ||
-          board.isPlan(task.id) ||
-          project.id !== chat.projectId
-        )
-          throw new Refusal(
-            "task_unavailable",
-            "Choose a task with an executor.",
-          );
-        if (executorOf(task) !== previous || chat.stewardId !== previous)
-          throw new Refusal(
-            "leader_changed",
-            "The executor changed. Select the agent again.",
-          );
-        if (
-          this.#runs.openOf(task.id).length ||
-          engine.timeline.active(id).length ||
-          this.#questions.waiting(task.id) ||
-          engine.queue.inputs(id, null).length
-        )
-          throw new Refusal(
-            "leader_busy",
-            "Finish the pending work before switching agents.",
-          );
-        if (agents.require(next).systemRole)
-          throw new Refusal("unknown_agent", "Choose a project agent.");
-        const override = args.nullableString("modelOverride");
-        if (previous !== next || override !== undefined) {
-          const model = scopedModel(agents.require(next), override);
-          this.#executorOn(next, project.id, task.machineId ?? undefined);
-          store.transaction(() => {
-            store.run(
-              "UPDATE task SET assignee_agent = ?, model_override = ?, updated_at = ? WHERE id = ?",
-              next,
-              model ?? null,
-              this.#deps.now?.() ?? Date.now(),
-              task.id,
-            );
-            if (previous !== next)
-              engine.conversations.switchProjectAgent(id, next);
-          });
-          wire.pushNow("tasks");
-          wire.pushNow(`tasks.${task.id}`);
-          wire.pushNow(`conversations.${id}`);
-        }
-        return { taskId: task.id };
-      }),
-
-      op(wire, "tasks", "update", (args): TaskResults["update"] => ({
-        task: board.update(
-          args.string("taskId"),
-          {
-            ...fieldsOf(args),
-            initialAttachments: args.optionalBoolean("initialAttachments"),
-            ...(args.raw("expectedCancelledIds") === undefined
-              ? {}
-              : { expectedCancelledIds: args.strings("expectedCancelledIds") }),
-          },
-          USER,
-        ),
-      })),
-
-      /*
-       * A comment's files arrive a chunk at a time, as a message's do (`attachments.ts`): the task
-       * is asked for first, so a file is never uploaded for a task that is not there.
-       */
-      op(wire, "tasks", "attach", async (args) => {
-        const taskId = args.string("taskId");
-        this.#knownTask(taskId);
-        return {
-          attachment: await this.#attachments.put(
-            { kind: "task", id: taskId },
-            {
-              uploadId: args.string("uploadId"),
-              name: args.string("name"),
-              contentType: args.optionalString("contentType"),
-              index: args.integer("index"),
-              last: args.optionalBoolean("last"),
-              data: args.string("data"),
-            },
-          ),
-        };
-      }),
-      op(wire, "tasks", "unattach", async (args) => {
-        const taskId = args.string("taskId");
-        this.#knownTask(taskId);
-        return {
-          removed: await this.#attachments.drop(
-            { kind: "task", id: taskId },
-            args.string("attachmentId"),
-          ),
-        };
-      }),
-      op(
-        wire,
-        "tasks",
-        "attachment",
-        async (args) => {
-          this.#knownTask(args.string("taskId"));
-          const file = await this.#attachments.read(
-            args.string("attachmentId"),
-          );
-          if (file === undefined)
-            throw new Refusal("not_found", "there is no such file");
-          return {
-            contentType: file.attachment.contentType,
-            data: (await attachmentBytes(file.path)).toString("base64"),
-          };
-        },
-        { unordered: true },
-      ),
-
-      op(wire, "tasks", "delete", (args): TaskResults["delete"] => {
-        const taskId = args.string("taskId");
-        board.remove(taskId);
-        // The task's sessions went with it: what is still open for one is let go, and clients
-        // stop following them.
-        this.#deps.sessions.forgetTask(taskId);
-        return { taskId };
-      }),
-
-      op(wire, "tasks", "link", (args): TaskResults["link"] => {
-        const conversationId = args.nullableString("conversationId");
-        if (conversationId === undefined)
-          throw new Error("tasks.link needs conversationId (or null)");
-        return {
-          task: board.link(args.string("taskId"), conversationId, USER),
-        };
-      }),
-
-      op(wire, "tasks", "setParent", (args): TaskResults["setParent"] => {
-        const parent = args.nullableString("parent");
-        if (parent === undefined)
-          throw new Error("tasks.setParent needs parent (or null)");
-        return { task: board.setParent(args.string("taskId"), parent, USER) };
-      }),
-
-      op(wire, "tasks", "list", (args): TaskResults["list"] => ({
-        tasks: board.list({ archived: archivedFilterOf(args.raw("archived")) }),
-      })),
-
-      // A task with a run that has not ended is refused unless `stopRuns` is set, which stops
-      // them first.
-      op(wire, "tasks", "archive", (args): TaskResults["archive"] => ({
-        task: board.archive(args.string("taskId"), USER, {
-          stopRuns: args.optionalBoolean("stopRuns"),
-        }),
-      })),
-
-      // Stop a run: one that waits never starts, and one that works is told to stop.
-      op(
-        wire,
-        "tasks",
-        "skipBugReview",
-        async (args): Promise<TaskResults["skipBugReview"]> => ({
-          task: await this.#runner.skipBugReview(args.string("taskId")),
-        }),
-      ),
-      op(wire, "tasks", "interrupt", (args): TaskResults["interrupt"] => ({
-        task: this.#runner.interrupt(
-          args.string("taskId"),
-          args.string("runId"),
-        ),
-      })),
-
-      // A new run, in a session that remembers nothing, on the worktree the task already has.
-      op(wire, "tasks", "rerun", (args): TaskResults["rerun"] => {
-        const taskId = args.string("taskId");
-        return this.#dedup.runSync(
-          args.optionalString("clientMutationId"),
-          "tasks.rerun",
-          { taskId },
-          () => {
-            const { task, run } = this.#runner.rerun(taskId);
-            // A fresh session does not keep waiting on the question the previous run asked.
-            this.#questions.cancelPendingOf(
-              task.id,
-              "the task was started over",
-            );
-            return { task, run: runViewOf(run) };
-          },
-        );
-      }),
-
-      op(wire, "tasks", "unarchive", (args): TaskResults["unarchive"] => {
-        const one = args.optionalString("taskId");
-        const ids = [
-          ...(one === undefined ? [] : [one]),
-          ...args.strings("taskIds"),
-        ];
-        if (ids.length === 0)
-          throw new Error("tasks.unarchive needs taskId or taskIds");
-        return { tasks: board.unarchive(ids, USER) };
-      }),
-
-      op(
-        wire,
-        "tasks",
-        "addDependency",
-        (args): TaskResults["addDependency"] => ({
-          task: board.addDependency(
-            args.string("taskId"),
-            args.string("dependsOn"),
-            { requireDone: args.optionalBoolean("requireDone") },
-            USER,
-          ),
-        }),
-      ),
-
-      op(
-        wire,
-        "tasks",
-        "removeDependency",
-        (args): TaskResults["removeDependency"] => ({
-          task: board.removeDependency(
-            args.string("taskId"),
-            args.string("dependsOn"),
-            USER,
-          ),
-        }),
-      ),
-
-      op(wire, "tasks", "setSettings", (args): TaskResults["setSettings"] => {
-        const before = this.#advertisedTiers();
-        const beforePrompt = this.#dispatchPrompt;
-        const settings = saveBoardSettings(
-          this.#deps.settings,
-          this.#deps.agents,
-          {
-            defaultBugReviewer: args.raw("defaultBugReviewer"),
-            defaultBugReviewerByHost: args.raw("defaultBugReviewerByHost"),
-            archiveAfterDays: args.raw("archiveAfterDays"),
-            reactToResults: args.raw("reactToResults"),
-            autoAnswerAsks: args.raw("autoAnswerAsks"),
-            createTasksDirectly: args.raw("createTasksDirectly"),
-            draftTimeout: args.raw("draftTimeout"),
-            dispatchTiers: args.raw("dispatchTiers"),
-            dispatchTiersByHost: args.raw("dispatchTiersByHost"),
-            dispatchPrompt: args.raw("dispatchPrompt"),
-          },
-          this.#deps.primary.id,
-        );
-        if (
-          args.raw("dispatchTiers") !== undefined ||
-          args.raw("dispatchTiersByHost") !== undefined ||
-          args.raw("dispatchPrompt") !== undefined
-        ) {
-          this.#dispatchTiers = settings.dispatchTiers ?? {};
-          this.#dispatchTiersByHost = settings.dispatchTiersByHost ?? {};
-          this.#dispatchPrompt = settings.dispatchPrompt ?? "";
-          const after = this.#advertisedTiers();
-          // Candidate details never appear in the schema; tier visibility and custom guidance do.
-          if (
-            before.join(",") !== after.join(",") ||
-            (after.length > 0 && beforePrompt !== this.#dispatchPrompt)
-          ) {
-            for (const refresh of this.#refreshTools) {
-              refresh();
-            }
-          }
-        }
-        wire.pushNow("tasks");
-        // What is due under the new setting is put away now, not at the next hour: the archive
-        // says so itself on the board and on each timeline.
-        this.#archiver.sweep();
-        return { settings };
-      }),
-
-      op(
-        wire,
-        "tasks",
-        "workspaceFor",
-        async (args): Promise<TaskResults["workspaceFor"]> => {
-          const parent = args.optionalString("parent");
-          if (parent !== undefined && parent.trim() !== "") {
-            const task = board.find(parent);
-            if (task?.projectId && task.workspaces.length > 0) {
-              return {
-                mode: await this.workspaceFor(
-                  task.projectId,
-                  task.workspaces.map((one) => one.directoryId),
-                ),
-              };
-            }
-            return { mode: board.workspaceOf(parent) };
-          }
-          const conversationId = args.optionalString("conversationId");
-          if (conversationId === undefined)
-            throw new TypeError(
-              "tasks.workspaceFor needs a parent or a conversationId",
-            );
-          const conversation = this.#deps.conversations.get(conversationId);
-          if (conversation === undefined)
-            throw new Error("this conversation is gone");
-          return {
-            mode: await this.workspaceFor(
-              conversation.projectId,
-              conversation.directoryIds,
-            ),
-          };
-        },
-      ),
-
-      // The worktrees of every machine and the rules that take them away (`cleanup.ts`). Eager, so
-      // a page draws the list and the settings from `hello`; what a worktree holds is asked by a
-      // scan (`workspaces.scan`), which pushes the list as each machine answers.
-      publish(
-        wire,
-        "workspaces",
-        {
-          list: (): WorkspaceSections["list"] => this.#cleanup.list(),
-          settings: (): WorkspaceSections["settings"] =>
-            this.#cleanup.settings(),
-          report: (): WorkspaceSections["report"] => this.#cleanup.report(),
-        },
-        { eager: true },
-      ),
-
-      op(
-        wire,
-        "workspaces",
-        "scan",
-        (): Promise<WorkspacesScanResult> => this.#cleanup.scan(),
-      ),
-
-      op(
-        wire,
-        "workspaces",
-        "setSettings",
-        (args): WorkspacesSetSettingsResult => {
-          const settings = this.#cleanup.setSettings(workspaceSettingsOf(args));
-          wire.pushNow("workspaces");
-          return { settings };
-        },
-      ),
-
-      op(
-        wire,
-        "workspaces",
-        "runNow",
-        (): Promise<WorkspacesRunNowResult> => this.#cleanup.runNow(),
-      ),
-
-      // The worktrees the user picked out of the list: each is read again, and judged again,
-      // before it goes (`cleanup.ts`).
-      op(
-        wire,
-        "workspaces",
-        "remove",
-        (args): Promise<WorkspacesRemoveResult> =>
-          this.#cleanup.remove(args.strings("keys"), {
-            ...(args.optionalBoolean("discardChanges") === true
-              ? { discardChanges: true }
-              : {}),
-            ...(args.optionalBoolean("discardIgnoredFiles") === true
-              ? { discardIgnoredFiles: true }
-              : {}),
-            ...(args.optionalBoolean("deleteBranches") === true
-              ? { deleteBranches: true }
-              : {}),
-          }),
-      ),
-
-      // Safely checkpoint and unmount finished tasks' LayerFS mounts without deleting snapshots.
-      op(
-        wire,
-        "workspaces",
-        "unmountFinished",
-        (args): Promise<WorkspacesUnmountFinishedResult> =>
-          this.#cleanup.unmountFinished(args.optionalString("machineId")),
-      ),
-
-      // A task's workspace as its chat's panel reads it (`task-workspace.ts`): the branch and
-      // the changes, one file's diff, one file's words, the files walked, and a commit.
-      // Read-only lookups are unordered so slow SSH reads never stall other calls on the socket.
-      op(
-        wire,
-        "taskWorkspace",
-        "status",
-        (args): Promise<TaskWorkspaceResults["status"]> =>
-          this.#workspacePanel.status(
-            workspaceOwner(args),
-            panelDirectory(args),
-            args.optionalBoolean("refreshRemote"),
-          ),
-        { unordered: true },
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "pullRequest",
-        (args): Promise<TaskWorkspaceResults["pullRequest"]> => {
-          const branch = args.optionalString("branch");
-          const refresh = args.optionalBoolean("refresh");
-          return this.#workspacePanel.pullRequest(
-            workspaceOwner(args),
-            panelDirectory(args),
-            {
-              ...(branch !== undefined ? { branch } : {}),
-              ...(refresh !== undefined ? { refresh } : {}),
-            },
-          );
-        },
-        { unordered: true },
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "pullRequestDetails",
-        (args): Promise<TaskWorkspaceResults["pullRequestDetails"]> =>
-          this.#workspacePanel.pullRequestDetails(
-            workspaceOwner(args),
-            args.string("branch"),
-            panelDirectory(args),
-          ),
-        { unordered: true },
-      ),
-
-      op(wire, "taskWorkspace", "setComparison", (args) =>
-        this.#workspacePanel.setComparison(
-          workspaceOwner(args),
-          panelDirectory(args),
-          args.optionalString("branch"),
-        ),
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "syncBranch",
-        (args): Promise<TaskWorkspaceResults["syncBranch"]> => {
-          const strategy = args.string("strategy");
-          if (strategy !== "rebase" && strategy !== "merge") {
-            throw new Refusal(
-              "bad_args",
-              "strategy must be 'rebase' or 'merge'",
-            );
-          }
-          return this.#workspacePanel.syncBranch(
-            workspaceOwner(args),
-            strategy,
-            {
-              directoryId: panelDirectory(args),
-              target: args.optionalString("target"),
-              fetchRemote: args.optionalBoolean("fetchRemote"),
-            },
-          );
-        },
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "diff",
-        (args): Promise<TaskWorkspaceResults["diff"]> =>
-          this.#workspacePanel.diff(
-            workspaceOwner(args),
-            args.string("path"),
-            args.optionalString("from"),
-            panelDirectory(args),
-            args.optionalString("committed"),
-          ),
-        { unordered: true },
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "diffBatch",
-        (args): Promise<TaskWorkspaceResults["diffBatch"]> => {
-          const rawValue = args.raw("items");
-          if (!Array.isArray(rawValue))
-            throw new Refusal("bad_args", "items must be an array");
-          const items = rawValue.flatMap((one: unknown) => {
-            if (typeof one !== "object" || one === null) return [];
-            const record = one as Record<string, unknown>;
-            if (typeof record.path !== "string") return [];
-            return [
-              {
-                path: record.path,
-                ...(typeof record.from === "string"
-                  ? { from: record.from }
-                  : {}),
-              },
-            ];
-          });
-          return this.#workspacePanel.diffBatch(
-            workspaceOwner(args),
-            items,
-            panelDirectory(args),
-            args.optionalString("committed"),
-          );
-        },
-        { unordered: true },
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "file",
-        (args): Promise<TaskWorkspaceResults["file"]> =>
-          this.#workspacePanel.file(
-            workspaceOwner(args),
-            args.string("path"),
-            panelDirectory(args),
-            args.optionalBoolean("image"),
-          ),
-        { unordered: true },
-      ),
-
-      op(
-        wire,
-        "taskWorkspace",
-        "tree",
-        (args): Promise<TaskWorkspaceResults["tree"]> =>
-          this.#workspacePanel.tree(workspaceOwner(args), panelDirectory(args)),
-        { unordered: true },
-      ),
-
-      op(wire, "taskWorkspace", "save", (args) => {
-        const text = args.optionalString("text");
-        if (text === undefined) throw new Refusal("bad_args", "Missing text");
-        return this.#workspacePanel.save(
-          workspaceOwner(args),
-          args.string("path"),
-          args.string("version"),
-          text,
-          panelDirectory(args),
-        );
-      }),
-      op(
-        wire,
-        "taskWorkspace",
-        "commit",
-        (args): Promise<TaskWorkspaceResults["commit"]> =>
-          this.#workspacePanel.commit(
-            args.string("taskId"),
-            args.string("message"),
-            panelDirectory(args),
-          ),
-      ),
-
-      // The workspaces' interactive terminals (`terminal.ts`): a person at a keyboard, not a
-      // session tool. Declared only when this machine can open a PTY (`pty.ts`); a host that
-      // cannot declares nothing, and the client draws no terminal entry. Every op names the
-      // workspace like the panel's others — the host resolves the machine and the directory —
-      // and is unordered, so a key does not wait behind the calls around it.
-      ...(ptyBackend()
-        ? [
-            op(
-              wire,
-              "taskWorkspace",
-              "terminalOpen",
-              (args): Promise<TaskWorkspaceResults["terminalOpen"]> =>
-                this.#terminals.open(
-                  workspaceOwner(args),
-                  panelDirectory(args),
-                  args.optionalInteger("cols"),
-                  args.optionalInteger("rows"),
-                ),
-              { unordered: true },
-            ),
-            op(
-              wire,
-              "taskWorkspace",
-              "terminalList",
-              (args): Promise<TaskWorkspaceResults["terminalList"]> =>
-                this.#terminals.list(
-                  workspaceOwner(args),
-                  panelDirectory(args),
-                ),
-              { unordered: true },
-            ),
-            op(
-              wire,
-              "taskWorkspace",
-              "terminalAttach",
-              (args): Promise<TaskWorkspaceResults["terminalAttach"]> =>
-                this.#terminals.attach(
-                  workspaceOwner(args),
-                  panelDirectory(args),
-                  args.string("terminalId"),
-                ),
-              { unordered: true },
-            ),
-            op(
-              wire,
-              "taskWorkspace",
-              "terminalInput",
-              (args): Promise<TaskWorkspaceResults["terminalInput"]> =>
-                this.#terminals.input(
-                  workspaceOwner(args),
-                  panelDirectory(args),
-                  args.string("terminalId"),
-                  args.optionalString("data") ?? "",
-                ),
-              { unordered: true },
-            ),
-            op(
-              wire,
-              "taskWorkspace",
-              "terminalResize",
-              (args): Promise<TaskWorkspaceResults["terminalResize"]> =>
-                this.#terminals.resize(
-                  workspaceOwner(args),
-                  panelDirectory(args),
-                  args.string("terminalId"),
-                  args.integer("cols"),
-                  args.integer("rows"),
-                ),
-              { unordered: true },
-            ),
-            op(
-              wire,
-              "taskWorkspace",
-              "terminalClose",
-              (args): Promise<TaskWorkspaceResults["terminalClose"]> =>
-                this.#terminals.close(
-                  workspaceOwner(args),
-                  panelDirectory(args),
-                  args.string("terminalId"),
-                ),
-              { unordered: true },
-            ),
-          ]
-        : []),
-
-      // Embedded workspace browser ops (`taskWorkspace.browser*` and `browserHost.*`).
-      registerBrowserOps(wire, this.#browsers),
-
-      // Independent temporary sessions in a task's real working directory.
-      op(
-        wire,
-        "taskWorkspace",
-        "sessionCreate",
-        async (args): Promise<TaskWorkspaceResults["sessionCreate"]> => ({
-          session: await this.#createWorkspaceSession(
-            args.string("taskId"),
-            panelDirectory(args),
-            args.optionalString("agentId"),
-            args.optionalString("name"),
-            args.optionalString("resumeId"),
-          ),
-        }),
-      ),
-      op(wire, "taskWorkspace", "sessionDiscard", (args) => ({
-        discarded: this.#deps.conversationDrafts.discard(
-          args.string("conversationId"),
-          { taskId: args.string("taskId") },
-        ),
-      })),
-      // Thin compatibility shim for older clients: reads persisted task-workspace free chats
-      // via `workspace_directory_id` (no longer `conversation_directory`), excluding deleted rows.
-      op(
-        wire,
-        "taskWorkspace",
-        "sessionHistory",
-        (): TaskWorkspaceResults["sessionHistory"] => ({
-          sessions: this.#deps.store.all<WorkspaceSessionInfo & Row>(
-            `SELECT c.id AS conversationId, c.workspace_task_id AS taskId,
-                  d.id AS directoryId, d.machine_id AS machineId, c.steward_id AS agentId,
-                  c.name, c.name_source AS nameSource, c.created_at AS createdAt,
-                  c.updated_at AS updatedAt
-             FROM conversation c
-             JOIN directory d ON d.id = c.workspace_directory_id
-            WHERE c.workspace_task_id IS NOT NULL AND c.archived = 0 AND c.deleted_at IS NULL
-              AND EXISTS (SELECT 1 FROM message m WHERE m.conversation_id = c.id AND m.author = 'user')
-            ORDER BY c.updated_at DESC, c.rowid DESC`,
-          ),
-        }),
-      ),
-      op(
-        wire,
-        "taskWorkspace",
-        "sessionList",
-        (args): TaskWorkspaceResults["sessionList"] => ({
-          sessions: this.#listWorkspaceSessions(
-            args.string("taskId"),
-            panelDirectory(args),
-          ),
-        }),
-      ),
-
-      // The user answers a question a task's executor asked. What it means for the task and for
-      // the run that asked is `questions.ts`; answering one that is over changes nothing, says so.
-      op(
-        wire,
-        "inbox",
-        "answer",
-        async (args): Promise<InboxResults["answer"]> => {
-          const id = args.string("id");
-          const response = responseOf(args.raw("response"));
-          const chat = await this.#deps.answerChat?.(id, response);
-          if (chat !== undefined) return chat;
-          return await this.#questions.answer(id, response);
-        },
-      ),
-      op(
-        wire,
-        "inbox",
-        "review",
-        async (args): Promise<InboxResults["review"]> => {
-          const taskId = args.string("taskId");
-          const id = args.string("id");
-          const task = board.find(taskId);
-          if (
-            !task ||
-            task.id !== taskId ||
-            task.archivedAt != null ||
-            task.status !== "in_review" ||
-            (task.projectId !== null &&
-              !this.#deps.projects
-                .list()
-                .some((p) => p.id === task.projectId && !p.archived)) ||
-            this.#inbox.review(taskId)?.id !== id
-          )
-            throw new Refusal(
-              "expired",
-              "This delivery is no longer awaiting review.",
-            );
-          const decision = args.string("decision");
-          if (decision === "accept")
-            board.update(taskId, { status: "done" }, USER);
-          else if (decision === "return") {
-            const feedback = args.string("feedback").trim();
-            if (!feedback) throw new Error("Describe the changes needed.");
-            await board.returnForChanges(taskId, feedback, USER);
-          } else throw new Error("Expected accept or return.");
-          return { taskId };
-        },
-      ),
-      op(wire, "inbox", "markRead", (args): InboxResults["markRead"] => ({
-        ids: this.#inbox.markRead(
-          args.strings("ids"),
-          args.optionalBoolean("unread") === true,
-        ),
-      })),
-      op(wire, "inbox", "archive", (args): InboxResults["archive"] => ({
-        ids: this.#inbox.archive(args.strings("ids")),
-      })),
-      op(wire, "inbox", "unarchive", (args): InboxResults["unarchive"] => ({
-        ids: this.#inbox.unarchive(args.strings("ids")),
-      })),
-      op(wire, "inbox", "snooze", (args): InboxResults["snooze"] => ({
-        ids: this.#inbox.snooze(args.strings("ids"), args.integer("until")),
-      })),
-      op(wire, "inbox", "wake", (args): InboxResults["wake"] => ({
-        ids: this.#inbox.wake(args.strings("ids")),
-      })),
-      op(wire, "inbox", "markAllRead", (): InboxResults["markAllRead"] => ({
-        ids: this.#inbox.markAllRead(),
-      })),
-      op(wire, "inbox", "archiveRead", (): InboxResults["archiveRead"] => ({
-        ids: this.#inbox.archiveRead(),
-      })),
-      op(
-        wire,
-        "inbox",
-        "archiveCompleted",
-        (): InboxResults["archiveCompleted"] => ({
-          ids: this.#inbox.archiveCompleted(),
-        }),
-      ),
-      op(wire, "inbox", "archiveAll", (): InboxResults["archiveAll"] => ({
-        ids: this.#inbox.archiveAll(),
-      })),
-    ];
+    );
+    registerTaskOps(offs, this.#deps, {
+      board,
+      runner: this.#runner,
+      runs: this.#runs,
+      questions: this.#questions,
+      attachments: this.#attachments,
+      dedup: this.#dedup,
+      archiver: this.#archiver,
+      workspaceFor: this.workspaceFor.bind(this),
+      resolveReview: this.#resolveReview,
+      machineForAgent: this.#machineForAgent.bind(this),
+      executorOn: this.#executorOn.bind(this),
+      executorsOn: this.#executorsOn.bind(this),
+      onThisMachine: this.#onThisMachine.bind(this),
+      updateDispatch: this.#updateDispatch.bind(this),
+    });
+    registerWorkspaceOps(offs, this.#deps, {
+      board,
+      cleanup: this.#cleanup,
+      workspacePanel: this.#workspacePanel,
+      browsers: this.#browsers,
+      terminals: this.#terminals,
+      workspaceFor: this.workspaceFor.bind(this),
+      createWorkspaceSession: this.#createWorkspaceSession.bind(this),
+      listWorkspaceSessions: this.#listWorkspaceSessions.bind(this),
+    });
+    registerInboxOps(offs, this.#deps, board, this.#inbox, this.#questions);
 
     // Runs are taken once everything a run tells is there to be told.
     if (this.#deps.runs !== false) this.#runner.attach();
-
-    return () => {
-      if (hourly !== undefined) clearInterval(hourly);
-      if (inboxClock !== undefined) clearInterval(inboxClock);
-      this.#leaderReports.close();
-      this.#offLeaderSettled();
-      this.#deps.conversationDrafts.dispose();
-      this.#terminals.dispose();
-      this.#offSshBrowsers?.();
-      void this.#browsers.dispose();
-      this.#cleanup.stop();
-      this.#archiver.stop();
-      this.#runner.detach();
-      for (const off of offs.reverse()) off();
-    };
   }
 
   /** Post one completion notice to the Global Leader chat when a task it originated is marked `done`. */
@@ -4097,31 +2386,4 @@ export class Tasks {
           },
     );
   }
-
-  #onLeaderReadFullTask(detail: { id: string }): readonly string[] | undefined {
-    const door = this.#deps.globalLeader?.();
-    if (door === null || door === undefined) return undefined;
-    const consumed = this.#leaderReports.consumeReports(
-      door.conversationId,
-      detail.id,
-      (item) => {
-        const run = this.#runs.get(item.runId);
-        return run === undefined || run.reported || run.status === "completed";
-      },
-    );
-    this.#deps.factsDelta?.markTaskRead(door.conversationId, detail.id);
-    if (consumed.length === 0) return undefined;
-    return consumed.flatMap((item) => {
-      const text = item.report?.trim();
-      return text ? [text] : [];
-    });
-  }
-}
-
-function workspaceOwner(args: Args) {
-  const task = args.optionalString("taskId");
-  const conversationId = args.optionalString("conversationId");
-  if (task && conversationId === undefined) return task;
-  if (conversationId && task === undefined) return { conversationId };
-  throw new Refusal("bad_args", "Specify one task or conversation");
 }

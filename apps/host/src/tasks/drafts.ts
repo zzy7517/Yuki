@@ -76,8 +76,11 @@ export class TaskDrafts {
       at: number;
       discarded: boolean;
     }) => void,
-  ): void {
+  ): () => void {
     this.#heard = heard;
+    return () => {
+      if (this.#heard === heard) this.#heard = undefined;
+    };
   }
   /**
    * Said with the conversation's id when a proposal is written: it moved, as it does when

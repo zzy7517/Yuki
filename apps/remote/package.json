@@ -28,7 +28,10 @@
     "@botiverse/oar": "0.159.1",
     "@yuki/browser-engine": "*",
     "@yuki/client-contracts": "*",
+    "@yuki/machine-library": "*",
+    "@yuki/mcp-bridge": "*",
     "@yuki/places": "*",
+    "@yuki/remote-protocol": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*"
   },

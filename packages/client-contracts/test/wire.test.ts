@@ -98,6 +98,33 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("accepts a replacement operation list only from a greeted connection and resets it on reconnect", () => {
+  const { last, wire, seen } = setup();
+  const update = {
+    type: "ops",
+    ops: [{ name: "p.show", target: "p", action: "show" }],
+  };
+  last().events.open();
+  last().receive(update);
+  expect(wire.can("p.show")).toBe(false);
+  last().receive(hello());
+  expect(wire.can("a.go")).toBe(true);
+  last().receive(update);
+  expect(wire.can("a.go")).toBe(false);
+  expect(wire.can("p.show")).toBe(true);
+  expect(seen).toEqual(["hello"]);
+  last().receive({ type: "ops", ops: [] });
+  expect(wire.can("p.show")).toBe(false);
+  last().receive(update);
+  last().events.close();
+  vi.advanceTimersByTime(100);
+  last().events.open();
+  last().receive(hello());
+  expect(wire.can("a.go")).toBe(true);
+  expect(wire.can("p.show")).toBe(false);
+  wire.close();
+});
+
 describe("a dropped connection", () => {
   it("subscribes again to what still has users, and keeps it on screen until the snapshot", () => {
     const { wire, sockets, last, state } = setup();

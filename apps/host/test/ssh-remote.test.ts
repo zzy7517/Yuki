@@ -308,7 +308,7 @@ const put = (name) => {
 };
 const program = put("yuki-remote.cjs");
 const relay = put("yuki-remote-relay.cjs");
-writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
+writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ inputs: { "scripts/remote.mjs": createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex") }, file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
 console.log(program.file + ": sha256 " + program.sha256);
 `,
   );

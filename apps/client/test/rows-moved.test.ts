@@ -1,6 +1,6 @@
 import type { WireState } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
-import { rowsMoved } from "../src/services/rows-moved";
+import { noteDone, rowsMoved } from "../src/services/rows-moved";
 
 function state(targets: Record<string, Record<string, unknown>>): WireState {
   const shaped = Object.fromEntries(
@@ -74,4 +74,37 @@ test("a collection appearing for the first time is a change", () => {
   expect(rowsMoved(state({}), state({ inbox: { items: [row("t1")] } }))).toBe(
     true,
   );
+});
+
+test("chat frames skip task rows, changed tasks are compared once by id", () => {
+  let reads = 0;
+  const list = Array.from({ length: 1000 }, (_, i) => ({
+    get id() {
+      reads++;
+      return String(i);
+    },
+    status: i === 999 ? "in_progress" : "done",
+  }));
+  const before = state({ tasks: { list } });
+  const chatOnly = state({ tasks: { list }, "conversations.c1": chat([1]) });
+  const done: string[] = [];
+  const notify = (id: string) => {
+    done.push(id);
+  };
+  noteDone(before, chatOnly, notify);
+  expect(rowsMoved(before, chatOnly)).toBe(false);
+  expect(reads).toBe(0);
+  const after = state({
+    tasks: {
+      list: [
+        ...list.slice(0, -1),
+        { id: "999", status: "done" },
+        { id: "archived", status: "done", archivedAt: 42 },
+      ],
+    },
+  });
+  noteDone(before, after, notify);
+  noteDone(after, after, notify);
+  expect(done).toEqual(["999"]);
+  expect(reads <= 3000).toBe(true);
 });

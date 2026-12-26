@@ -18,7 +18,7 @@ import {
   jsonRpcErrorLines,
   jsonRpcIdsOf,
   MAX_STDIO_LINE_BYTES,
-} from "../../host/src/mcp/jsonrpc-bridge";
+} from "@yuki/mcp-bridge/jsonrpc";
 import {
   decodeAllFrames,
   encodeJson,
@@ -27,7 +27,7 @@ import {
   FrameDecoder,
   isJsonFrame,
   parseJson,
-} from "./protocol";
+} from "@yuki/remote-protocol";
 import { paths as defaultPaths, type Paths } from "./self";
 
 interface ShimOptions {

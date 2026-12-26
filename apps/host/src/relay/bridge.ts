@@ -10,7 +10,7 @@ import {
   type NetworkInterfaceInfo,
 } from "node:os";
 import { join } from "node:path";
-import { startRelayServer, type RelayServer } from "@yuki/relay/src/server";
+import { startRelayServer, type RelayServer } from "@yuki/relay/server";
 import { WebSocket } from "ws";
 import {
   buildDeviceAuthMessage,

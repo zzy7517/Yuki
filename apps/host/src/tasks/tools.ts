@@ -1095,7 +1095,7 @@ function runTools(
             taskNumber: source.number,
           },
         });
-        return "Report sent to the global Leader.";
+        return "Report queued for the global Leader.";
       } catch (error) {
         return failure(error);
       }
@@ -1181,7 +1181,7 @@ function runTools(
             taskNumber: source.number,
           },
         });
-        return "Question sent to the global Leader. End your turn if you are waiting for their reply.";
+        return "Question queued for the global Leader. End your turn if you are waiting for their reply.";
       } catch (error) {
         return failure(error);
       }

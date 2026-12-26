@@ -83,8 +83,7 @@ const ALLOWED_SQL_FUNCTIONS = new Set([
 
 const META_MSG_ROWID = "sync_cursor:message_rowid";
 const META_MSG_PENDING_ROWIDS = "sync_cursor:message_pending_rowids";
-const META_ENTRY_ROWID = "sync_cursor:session_entry_rowid";
-const META_ACTIVITY_ROWID = "sync_cursor:task_activity_rowid";
+const REPAIR_PAGE_ROWS = 256;
 const META_L1_NATURAL_MIGRATION = "migration:l1_natural_msg_v1";
 const MAX_PENDING_MSG_ROWIDS = 500;
 const INFLIGHT_MESSAGE_STATUSES = new Set([
@@ -1314,9 +1313,101 @@ export class MemoryLogStore {
     this.#db
       .prepare(
         `INSERT INTO meta (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE meta.value <> excluded.value`,
       )
       .run(key, value);
+  }
+
+  repairPending(): boolean {
+    return (
+      this.#getMetaNumber("sync_cursor:session_entry_rowid:repair_through") >
+        0 ||
+      this.#getMetaNumber("sync_cursor:task_activity_rowid:repair_through") > 0
+    );
+  }
+
+  /**
+   * Host inserts allocate max(rowid)+1. While the old last record still owns
+   * its rowid every append lies beyond it. Cascading deletes can instead free
+   * the tail and another owner can reuse it, even with an unchanged MAX.
+   *
+   * Repair from the newest records down, one page per sync, if the anchor
+   * changed or this is an old index with only a numeric cursor. Keep ingesting
+   * live appends in parallel. Both cursors commit with the deduplicated events.
+   */
+  #sourceRows<T extends { row_id: number }>(
+    host: DB,
+    table: "session_entry" | "task_activity",
+    select: string,
+  ): { cursor: number; rows: T[] } {
+    const key = `sync_cursor:${table}_rowid`;
+    const cursor = this.#getMetaNumber(key);
+    const identity =
+      table === "session_entry"
+        ? "json_array(session_id, seq, entry_id)"
+        : "id";
+    const anchor = `SELECT rowid AS row_id, ${identity} AS token FROM ${table}`;
+    const tail = host.prepare(`${anchor} ORDER BY rowid DESC LIMIT 1`).get();
+    const last = Number(tail?.row_id ?? 0);
+    const throughKey = `${key}:repair_through`;
+    const nextKey = `${key}:repair_next`;
+    const tokenKey = `${key}:token`;
+    let through = Math.min(last, this.#getMetaNumber(throughKey));
+    let next = Math.min(last, this.#getMetaNumber(nextKey));
+    let replacement = 0;
+    if (cursor > 0) {
+      const saved = this.#db
+        .prepare("SELECT value FROM meta WHERE key = ?")
+        .get(tokenKey);
+      const current =
+        last === cursor
+          ? tail
+          : host.prepare(`${anchor} WHERE rowid = ?`).get(cursor);
+      if (!saved || saved.value !== current?.token) {
+        const changed = Math.min(last, cursor);
+        if (through === 0) through = changed;
+        else if (changed > through) {
+          // Never rewind the active pass. Coalesce changes above it into one
+          // follow-up pass, and publish the replacement at the old tail now.
+          next = Math.max(next, changed);
+          replacement = changed;
+        }
+      }
+    }
+
+    const rows: T[] = [];
+    if (through > 0) {
+      const limit = REPAIR_PAGE_ROWS - Number(replacement > 0);
+      const page = host
+        .prepare(`${select} WHERE e.rowid <= ? ORDER BY e.rowid DESC LIMIT ?`)
+        .all(through, limit) as T[];
+      through = page.length === limit ? (page.at(-1)?.row_id ?? 1) - 1 : 0;
+      rows.push(...page.reverse());
+      if (replacement > 0) {
+        const row = host
+          .prepare(`${select} WHERE e.rowid = ?`)
+          .get(replacement);
+        if (row) rows.push(row as T);
+      }
+      if (through === 0) {
+        through = next;
+        next = 0;
+      }
+    }
+    if (last > cursor) {
+      const fresh = host
+        .prepare(
+          `${select} WHERE e.rowid > ? AND e.rowid <= ? ORDER BY e.rowid`,
+        )
+        .iterate(cursor, last);
+      for (const row of fresh) rows.push(row as T);
+    }
+    this.#setMeta(throughKey, String(through));
+    this.#setMeta(nextKey, String(next));
+    this.#setMeta(key, String(last));
+    this.#setMeta(tokenKey, String(tail?.token ?? ""));
+    return { cursor: Math.min(last, cursor), rows };
   }
 
   #syncedSessions(prefix: "conv" | "task"): Map<string, SyncedSession> {
@@ -1768,44 +1859,18 @@ export class MemoryLogStore {
         purpose: string | null;
       };
 
-      const maxHostEntryRowid = (
-        hostDb
-          .prepare(
-            "SELECT COALESCE(MAX(rowid), 0) AS max_id FROM session_entry",
-          )
-          .get() as { max_id: number }
-      ).max_id;
-      let entryCursor = this.#getMetaNumber(META_ENTRY_ROWID);
-      if (maxHostEntryRowid < entryCursor) {
-        entryCursor = 0;
-      }
-
-      const entryRows: HostEntryRow[] = [];
-      const seenEntryRowids = new Set<number>();
-      const incEntries = hostDb
-        .prepare(
-          `SELECT
-            e.rowid AS row_id,
-            e.session_id AS rt_session_id,
-            e.seq,
-            e.entry_id,
-            e.message,
-            e.created_at,
-            s.conversation_id,
-            s.task_id,
-            s.purpose
-          FROM session_entry e
-          LEFT JOIN session s ON s.id = e.session_id
-          WHERE e.rowid > ?
-          ORDER BY e.rowid ASC`,
-        )
-        .all(entryCursor) as HostEntryRow[];
-      for (const r of incEntries) {
-        seenEntryRowids.add(r.row_id);
-        entryRows.push(r);
-      }
+      const { cursor: entryCursor, rows: entryRows } =
+        this.#sourceRows<HostEntryRow>(
+          hostDb,
+          "session_entry",
+          `SELECT e.rowid AS row_id, e.session_id AS rt_session_id, e.seq,
+                  e.entry_id, e.message, e.created_at, s.conversation_id,
+                  s.task_id, s.purpose
+           FROM session_entry e LEFT JOIN session s ON s.id = e.session_id`,
+        );
 
       if (backfillConvIds.size > 0 && entryCursor > 0) {
+        const seenEntryRowids = new Set(entryRows.map((row) => row.row_id));
         const convList = [...backfillConvIds];
         const convPlaceholders = convList.map(() => "?").join(", ");
         const backEntries = hostDb
@@ -1835,15 +1900,11 @@ export class MemoryLogStore {
         }
       }
 
-      let nextEntryCursor = entryCursor;
       const entryExistsStmt = this.#db.prepare(
         "SELECT id FROM events WHERE source_table = 'session_entry' AND source_id = ?",
       );
 
       for (const row of entryRows) {
-        if (row.row_id > nextEntryCursor) {
-          nextEntryCursor = row.row_id;
-        }
         if (
           (row.purpose !== "chat" && row.purpose !== "task") ||
           !row.conversation_id
@@ -1882,7 +1943,6 @@ export class MemoryLogStore {
           });
         }
       }
-      this.#setMeta(META_ENTRY_ROWID, String(nextEntryCursor));
 
       // Merge-sort per-session messages and tool entries by timestamp before assigning seq.
       for (const [sessionId, events] of pendingBySession) {
@@ -2026,34 +2086,16 @@ export class MemoryLogStore {
         created_at: number;
       };
 
-      const maxHostActRowid = (
-        hostDb
-          .prepare(
-            "SELECT COALESCE(MAX(rowid), 0) AS max_id FROM task_activity",
-          )
-          .get() as { max_id: number }
-      ).max_id;
-      let actCursor = this.#getMetaNumber(META_ACTIVITY_ROWID);
-      if (maxHostActRowid < actCursor) {
-        actCursor = 0;
-      }
-
-      const activityRows: HostActivityRow[] = [];
-      const seenActRowids = new Set<number>();
-      const incActivities = hostDb
-        .prepare(
-          `SELECT rowid AS row_id, id, task_id, kind, actor, body, created_at
-           FROM task_activity
-           WHERE rowid > ?
-           ORDER BY rowid ASC`,
-        )
-        .all(actCursor) as HostActivityRow[];
-      for (const r of incActivities) {
-        seenActRowids.add(r.row_id);
-        activityRows.push(r);
-      }
+      const { cursor: actCursor, rows: activityRows } =
+        this.#sourceRows<HostActivityRow>(
+          hostDb,
+          "task_activity",
+          `SELECT e.rowid AS row_id, id, task_id, kind, actor, body, created_at
+           FROM task_activity e`,
+        );
 
       if (backfillTaskIds.size > 0 && actCursor > 0) {
+        const seenActRowids = new Set(activityRows.map((row) => row.row_id));
         const taskList = [...backfillTaskIds];
         const taskPlaceholders = taskList.map(() => "?").join(", ");
         const backActivities = hostDb
@@ -2075,15 +2117,11 @@ export class MemoryLogStore {
         }
       }
 
-      let nextActCursor = actCursor;
       const actExistsStmt = this.#db.prepare(
         "SELECT id FROM events WHERE source_table = 'task_activity' AND source_id = ?",
       );
 
       for (const act of activityRows) {
-        if (act.row_id > nextActCursor) {
-          nextActCursor = act.row_id;
-        }
         if (
           (act.kind !== "comment" &&
             act.kind !== "run_completed" &&
@@ -2117,7 +2155,6 @@ export class MemoryLogStore {
           touched.add(sessionId);
         }
       }
-      this.#setMeta(META_ACTIVITY_ROWID, String(nextActCursor));
 
       for (const sessionId of touched) {
         this.rebuildSessionIndex(sessionId);

@@ -23,7 +23,7 @@ import {
   type RelayClientAuthFrame,
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
-import { startRelayServer, type RelayServer } from "@yuki/relay/src/server";
+import { startRelayServer, type RelayServer } from "@yuki/relay/server";
 import {
   applyMigrations,
   loadMigrations,

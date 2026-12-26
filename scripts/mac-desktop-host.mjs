@@ -20,8 +20,6 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
-  realpathSync,
-  symlinkSync,
   readFileSync,
   readSync,
   rmSync,
@@ -29,7 +27,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 
 const THIN_MACH_O_MAGICS = new Set([
   0xfeedface, // MH_MAGIC (32-bit BE)
@@ -283,20 +281,6 @@ export function assertUniversalRuntime(runtimeDir) {
   }
 }
 
-// The local SessionBroker imports @yuki/remote/daemon, which shares host
-// modules and migration SQL via ../host/src relative to the remote package.
-// Link only src, not the runtime (which would create a node_modules cycle).
-export function linkBrokerHostSource(runtime) {
-  const root = realpathSync(runtime);
-  const remote = realpathSync(join(root, "node_modules/@yuki/remote"));
-  if (!remote.startsWith(join(root, "node_modules") + sep)) {
-    throw new Error("The deployed remote package must be inside the runtime");
-  }
-  const host = join(dirname(remote), "host");
-  mkdirSync(host);
-  symlinkSync(relative(host, join(root, "src")), join(host, "src"));
-}
-
 /** Load all startup imports with the bundled Node, before opening any ports. */
 export function checkHostEntry(node, runtime, home) {
   return execFileSync(node, ["--import", "tsx", "src/main.ts", "--version"], {
@@ -311,7 +295,6 @@ export function deployHost(root, dest) {
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
   run("pnpm", deployHostArgs(dest), root);
-  linkBrokerHostSource(dest);
   copyFileSync(
     join(root, "apps/host/desktop-launch.mjs"),
     join(dest, "desktop-launch.mjs"),

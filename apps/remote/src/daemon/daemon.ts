@@ -45,12 +45,16 @@ import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import { createRemoteBrowsers } from "./browsers";
 import { machineLibrary } from "./library";
 import { createRemoteSchedules } from "./schedules";
-import { bridgeLocalMcpServers } from "../../../host/src/mcp/local-bridge";
-import { jsonRpcIdsOf } from "../../../host/src/mcp/jsonrpc-bridge";
+import type { Bridge, Client, Entry } from "./daemon-state";
+import { machineHandlers } from "./machine-rpc";
+import { isRecord, parseRemoteProfileRef, text, type Handling } from "./rpc";
+import { membersOf, sessionHandlers } from "./session-rpc";
+import { scheduleHandlers } from "./schedule-rpc";
+import { bridgeLocalMcpServers } from "@yuki/mcp-bridge";
+import { jsonRpcIdsOf } from "@yuki/mcp-bridge/jsonrpc";
 import {
   applyProfileEnvOverlay,
   isValidProfileId,
-  nativeUsage,
   isLeaderLaunch,
   ProfileRemovedError,
   ProfileStorageError,
@@ -67,17 +71,11 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { createConnection, createServer, type Socket } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { basename, join } from "node:path";
 import * as oar from "@botiverse/oar";
 import * as kernel from "@botiverse/oar/kernel";
-import type {
-  ControlOutcome,
-  GoalSetOptions,
-  RawEvent,
-  Session,
-  SessionOptions,
-} from "@botiverse/oar";
+import type { RawEvent, Session, SessionOptions } from "@botiverse/oar";
 import {
   isIsolatedProfileRuntime,
   type MachinePlaceOp,
@@ -101,6 +99,7 @@ import {
   errorMessage,
   FrameDecoder,
   FrameType,
+  SCHEDULE_RUN_UPDATED,
   isJsonFrame,
   parseJson,
   UNATTENDED_SESSION_MS,
@@ -109,10 +108,11 @@ import {
   type JsonRpcRequest,
   type MethodName,
   type NotificationName,
-  type RemoteProfileRef,
+  type ReplyOf,
+  type ScheduleRunUpdated,
   type SessionAlreadyExistsData,
   type WorktreeMethod,
-} from "../protocol";
+} from "@yuki/remote-protocol";
 import { loginShellEnvironment, type LoginShellCapture } from "../login-env";
 import {
   identity,
@@ -138,23 +138,6 @@ import {
 import { leftOut, Ring, sweepJournals } from "./records";
 import { makeServices } from "./services";
 import { Writer } from "./writer";
-
-function parseRemoteProfileRef(raw: unknown): RemoteProfileRef | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw badRequest("Invalid profile reference");
-  }
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.id !== "string" || !isValidProfileId(obj.id)) {
-    throw badRequest("Invalid profile id");
-  }
-  return {
-    id: obj.id,
-    ...(typeof obj.sharedHostAssets === "boolean"
-      ? { sharedHostAssets: obj.sharedHostAssets }
-      : {}),
-  };
-}
 
 /** How the daemon was told to run. */
 export interface DaemonOptions {
@@ -212,106 +195,6 @@ export interface DaemonEnd {
 
 /** Why a session the daemon let go is over, as the host that comes back reads it. */
 const LET_GO = "let go: nothing under way with no host connected";
-
-interface Entry {
-  readonly work: SessionWork;
-  readonly additionalDirectories: readonly string[];
-  readonly rustSignature: string;
-  readonly profileId: string | null;
-  readonly restricted: boolean;
-  /** A missing record invalidates replies for this reader until its next attach. */
-  readonly gaps: WeakMap<Client, RefusalShape>;
-  readonly sessionId: string;
-  readonly hostId: string;
-  readonly runtimeId: string;
-  readonly session: Session;
-  readonly startedAt: number;
-  /** The directory it was asked to work in (the host's `options.cwd`), for `daemon.status`. */
-  readonly cwd: string | null;
-  readonly ops: Map<string, { fingerprint: string; result: unknown }>;
-  /** The bridges the host asked for it (`mcp` of its `session.start`): the session's, closed with it. */
-  readonly bridges: readonly string[];
-  /** Per-session local credential-free stdio socket bridges for remote library MCP servers. */
-  closeLocalMcp: (() => Promise<void>) | undefined;
-  readonly ring: Ring;
-  /** Unresolved `toApp` interactive requests (user questions / approvals) waiting for a host answer. */
-  readonly pendingRequests: Map<string, RawEvent>;
-  dead: boolean;
-  diedAt: number | null;
-  reason: string | null;
-  unsubscribe: () => void;
-  /** Since when it has been open with nothing under way and no host connected; null when it is not so now. */
-  quietSince: number | null;
-  /** Being let go by the daemon: not to be let go twice. */
-  lettingGo: boolean;
-  /** The last record a host was sent, or said it had read; what comes after it no host has read. */
-  readTo: number;
-}
-
-/** What answers one method of the protocol: who asked, the request's id, and what it carried. */
-type Handling = (
-  client: Client,
-  id: number,
-  params: Record<string, unknown>,
-) => void | Promise<void>;
-
-interface Deferred {
-  readonly sessionId: string;
-  readonly targetSeq: number;
-  readonly run: (gap?: RefusalShape) => void;
-}
-
-interface HeldMcp {
-  readonly data: string;
-  readonly timer: ReturnType<typeof setTimeout>;
-  readonly why: "disconnected" | "offline";
-}
-
-interface Bridge {
-  readonly bridgeId: string;
-  readonly name: string;
-  readonly hostId: string;
-  owner: Client | null;
-  shim: Client | null;
-  /** The latest shim went away before its host answered. An ordinary completed probe is fine. */
-  lostPending: boolean;
-  /** True once the current owner has registered its local bridge handlers and is ready to receive traffic. */
-  claimed: boolean;
-  /** Timestamp when the host disconnected; bounds the grace hold window across sequential calls. */
-  disconnectedAt: number | null;
-  /** Request ids forwarded to the host, mapped to their raw JSON-RPC line so they can be replayed if the host drops mid-call. */
-  readonly pending: Map<number | string, string>;
-  /** Requests held during the reconnect grace window (`mcpHoldMs`) waiting for a host to return. */
-  readonly held: Map<number | string, HeldMcp>;
-  /** Notifications (no JSON-RPC id) queued while the host is away. */
-  readonly heldNotifications: string[];
-}
-
-interface Client {
-  readonly id: number;
-  kind: "host" | "shim";
-  pid?: number;
-  ppid?: number;
-  readonly socket: Socket;
-  readonly writer: Writer;
-  /** sessionId to the last record seq sent. */
-  readonly attached: Map<string, number>;
-  readonly deferred: Deferred[];
-  readonly bridges: Set<string>;
-  readonly places: Set<string>;
-  sentRecords: number;
-  acked: number;
-  closed: boolean;
-  readonly connectedAt: number;
-  framesIn: number;
-  bytesIn: number;
-}
-
-/** A control's answer, as the host reads the same facts off the mirrored records. */
-function outcomeOf(outcome: ControlOutcome): Record<string, unknown> {
-  const { request: _request, response: _response, ...rest } = outcome;
-  return rest;
-}
 
 /** Whether a process is there to be signalled (it is, or it is somebody else's: either way alive). */
 function living(pid: number): boolean {
@@ -554,9 +437,14 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     log: (event, data) => {
       void log("schedules", event, data);
     },
-    onRunUpdated: (run) => {
+    onRunUpdated: (run, scope) => {
+      if (scope === undefined) return;
       for (const client of hostClients()) {
-        notify(client, "schedules.runUpdated", { run });
+        if (client.scheduleScope === scope)
+          notify(client, SCHEDULE_RUN_UPDATED, {
+            run,
+            scope,
+          } satisfies ScheduleRunUpdated);
       }
     },
   });
@@ -911,16 +799,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   const underWay = (entry: Entry): boolean => entry.work.busy(entry.session);
 
-  const rootTurnRunning = (entry: Entry): boolean => {
-    if (entry.dead) return false;
-    try {
-      const { value } = entry.session.status();
-      return value.kind === "running" || value.pendingPrompt !== undefined;
-    } catch {
-      return false;
-    }
-  };
-
   /**
    * The daemon's own letting go of a session, for a host that is not connected to do it: the
    * host's rule for an idle one, with nothing under way in it (the sweep sees to that).
@@ -951,32 +829,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     // Nothing of it was unread: the lines its going wrote are not held for a host, or the daemon
     // would stay for them. What it said before is held, as any session's is.
     if (entry.readTo >= said) entry.readTo = entry.ring.lastSeq;
-  };
-
-  /** Goal fields the host may set. Status and budget are omitted when absent. */
-  const goalOptions = (raw: unknown): GoalSetOptions => {
-    const options = (raw ?? {}) as Record<string, unknown>;
-    const status =
-      typeof options.status === "string" && options.status.trim() !== ""
-        ? options.status.trim()
-        : undefined;
-    const budget = options.tokenBudget;
-    const tokenBudget =
-      typeof budget === "number" && Number.isInteger(budget) && budget > 0
-        ? budget
-        : undefined;
-    return {
-      objective: text(options, "objective"),
-      ...(status === undefined ? {} : { status }),
-      ...(tokenBudget === undefined ? {} : { tokenBudget }),
-    };
-  };
-
-  const text = (params: Record<string, unknown>, name: string): string => {
-    const value = params[name];
-    if (typeof value !== "string" || value === "")
-      throw badRequest(`${name} must be a word`);
-    return value;
   };
 
   const pullRequestBinding = (params: Record<string, unknown>) => ({
@@ -1018,30 +870,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         }),
   });
 
-  const dictationInput = (
-    raw: unknown,
-  ): import("@yuki/client-contracts").DictationInput => {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
-      throw badRequest("input must be an object");
-    const input = raw as Record<string, unknown>;
-    if (input.kind === "sources") return { kind: "sources" };
-    if (input.kind !== "transcribe")
-      throw badRequest("input.kind must be sources or transcribe");
-    const location = input.location;
-    if (
-      location !== "cloud" &&
-      location !== "host-local" &&
-      location !== "unknown"
-    )
-      throw badRequest("input.location must be cloud, host-local or unknown");
-    return {
-      kind: "transcribe",
-      id: text(input, "id"),
-      location,
-      data: text(input, "data"),
-    };
-  };
-
   const rustAccelerationOf = (
     raw: unknown,
   ): { enabled?: boolean; includePromptHint?: boolean } | undefined => {
@@ -1066,27 +894,13 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   /** Host ids currently in the middle of an async `session.start`, preventing TOCTOU duplicates. */
   const startingHostIds = new Set<string>();
-  const MAX_REMEMBERED_OPS = 256;
-  const rememberOp = (
-    entry: Entry,
-    operationId: string,
-    fingerprint: string,
-    result: unknown,
-  ): void => {
-    if (!entry.ops.has(operationId) && entry.ops.size >= MAX_REMEMBERED_OPS) {
-      const oldest = entry.ops.keys().next().value;
-      if (oldest !== undefined) entry.ops.delete(oldest);
-    }
-    entry.ops.set(operationId, { fingerprint, result });
-  };
-
   const startSession = async (
     client: Client,
     params: Record<string, unknown>,
   ): Promise<{
     sessionId: string;
     targetSeq: number;
-    reply: () => unknown;
+    reply: () => ReplyOf<"session.start">;
   }> => {
     const hostId = text(params, "hostId");
     const runtimeId = text(params, "runtimeId");
@@ -1584,255 +1398,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     }
   };
 
-  const control = async (
-    entry: Entry,
-    params: Record<string, unknown>,
-  ): Promise<
-    | { result: unknown; targetSeq: number }
-    | {
-        deferred: true;
-        sessionId: string;
-        targetSeq: number;
-        reply: () => unknown;
-      }
-  > => {
-    const op = text(params, "op");
-    const args = (params.args ?? {}) as Record<string, unknown>;
-    const operationId =
-      typeof params.clientOperationId === "string"
-        ? params.clientOperationId
-        : undefined;
-    const fingerprint =
-      typeof params.payloadFingerprint === "string"
-        ? params.payloadFingerprint
-        : JSON.stringify({ op, args });
-    if (operationId !== undefined) {
-      const prior = entry.ops.get(operationId);
-      if (prior !== undefined) {
-        if (prior.fingerprint !== fingerprint)
-          throw new Refused(
-            ErrorCode.bad_request,
-            `operation ${operationId} was asked with other arguments before`,
-          );
-        log("session", "control repeated", {
-          sessionId: entry.sessionId,
-          op,
-          operationId,
-          answered: "from the record",
-        });
-        return { result: prior.result, targetSeq: -1 };
-      }
-    }
-    if (entry.dead)
-      throw new Refused(
-        ErrorCode.runtime_error,
-        `session ${entry.sessionId} is closed (${entry.reason ?? "no reason"})`,
-      );
-    const session = entry.session;
-    let result: Record<string, unknown>;
-    let targetSeq = entry.ring.lastSeq;
-    switch (op) {
-      case "prompt":
-      case "steer":
-      case "queue": {
-        const method = op as "prompt" | "steer" | "queue";
-        const member = session[method];
-        if (member === undefined)
-          throw new Refused(
-            ErrorCode.runtime_error,
-            `this runtime cannot ${op}`,
-          );
-        const outcome = await member.call(
-          session,
-          String(args.input ?? ""),
-          (args.options ?? {}) as never,
-        );
-        result = outcomeOf(outcome);
-        targetSeq = outcome.response.seq;
-        break;
-      }
-      case "withdraw":
-      case "stopTask": {
-        const member = session[op] as
-          | ((value: never) => Promise<ControlOutcome>)
-          | undefined;
-        if (member === undefined)
-          throw new Refused(
-            ErrorCode.runtime_error,
-            `this runtime cannot ${op}`,
-          );
-        const outcome = await member.call(session, args.value as never);
-        result = outcomeOf(outcome);
-        targetSeq = outcome.response.seq;
-        break;
-      }
-      case "compact": {
-        // Its outcome is its own type. The records it wrote are already on the ring; the host
-        // folds those, and reads `kind` here for a compaction the stream had not ended yet.
-        if (session.compact === undefined)
-          throw new Refused(
-            ErrorCode.runtime_error,
-            "this runtime cannot compact",
-          );
-        const outcome = await session.compact();
-        const seqs = [outcome.request.seq];
-        if ("response" in outcome && outcome.response !== undefined)
-          seqs.push(outcome.response.seq);
-        if ("frame" in outcome && outcome.frame !== undefined)
-          seqs.push(outcome.frame.seq);
-        result = {
-          kind: outcome.kind,
-          ...("code" in outcome ? { code: outcome.code } : {}),
-          ...("reason" in outcome ? { reason: outcome.reason } : {}),
-        };
-        targetSeq = Math.max(...seqs);
-        break;
-      }
-      case "goalSet":
-      case "goalRead":
-      case "goalClear": {
-        if (session.goal === undefined)
-          throw new Refused(
-            ErrorCode.runtime_error,
-            "this runtime has no goals",
-          );
-        const outcome =
-          op === "goalSet"
-            ? await session.goal.set(goalOptions(args.options))
-            : op === "goalRead"
-              ? await session.goal.read()
-              : await session.goal.clear();
-        result = outcomeOf(outcome);
-        targetSeq = outcome.response.seq;
-        break;
-      }
-      case "answerQuestion": {
-        // Its outcome is its own type: an answer names the response record; a decline leaves no record.
-        if (session.answerQuestion === undefined)
-          throw new Refused(
-            ErrorCode.runtime_error,
-            "this runtime cannot answerQuestion",
-          );
-        const outcome = await session.answerQuestion(
-          String(args.requestId ?? ""),
-          args.answer as never,
-        );
-        if (outcome.kind === "rejected") {
-          const declined = { ...outcome };
-          if (operationId !== undefined)
-            rememberOp(entry, operationId, fingerprint, declined);
-          return { result: declined, targetSeq: entry.ring.lastSeq };
-        }
-        result = { ...outcome };
-        targetSeq = outcome.response.seq;
-        break;
-      }
-      case "abort": {
-        const outcome = await session.abort();
-        result = outcomeOf(outcome);
-        targetSeq = outcome.response.seq;
-        break;
-      }
-      case "dispose": {
-        const before = session.records().length;
-        const said = entry.ring.lastSeq;
-        await session.dispose();
-        const produced = session.records().slice(before);
-        const last = produced.findLast(
-          (record) =>
-            record.kind === "request" &&
-            record.direction === "toRuntime" &&
-            record.body.kind === "dispose",
-        );
-        const request =
-          last !== undefined && last.kind === "request" ? last : undefined;
-        const response =
-          request === undefined
-            ? undefined
-            : produced.find(
-                (record) =>
-                  record.kind === "response" && record.requestId === request.id,
-              );
-        result = {
-          kind: "accepted",
-          ...(request === undefined ? {} : { requestId: request.id }),
-          ...(response === undefined ? {} : { response: response.body }),
-        };
-        targetSeq = produced.at(-1)?.seq ?? entry.ring.lastSeq;
-        if (!entry.dead) markDead(entry, "disposed");
-        // The host asked for it: the lines its going wrote are not held for one to come and read.
-        if (entry.readTo >= said) entry.readTo = entry.ring.lastSeq;
-        break;
-      }
-      default:
-        throw badRequest(`no control ${op}`);
-    }
-    if (operationId !== undefined)
-      rememberOp(entry, operationId, fingerprint, result);
-    return {
-      deferred: true,
-      sessionId: entry.sessionId,
-      targetSeq,
-      reply: () => result,
-    };
-  };
-
-  /** Which of the optional members the session has. */
-  const membersOf = (entry: Entry): Record<string, boolean> => {
-    const session = entry.session;
-    return {
-      steer: session.steer !== undefined,
-      withdraw: session.withdraw !== undefined,
-      stopTask: session.stopTask !== undefined,
-      compact: session.compact !== undefined,
-      compactControl: session.compact !== undefined,
-      answerQuestion: session.answerQuestion !== undefined,
-      goal: session.goal !== undefined,
-      goalControl: session.goal !== undefined,
-      resources: session.resources !== undefined,
-      contextBreakdown: session.contextBreakdown !== undefined,
-      nativeSessionFile: session.nativeSessionFile !== undefined,
-      lastModelRequest: session.lastModelRequest !== undefined,
-    };
-  };
-
-  const members = async (entry: Entry): Promise<Record<string, unknown>> => {
-    const session = entry.session;
-    const safe = async <T>(
-      read: () => Promise<T>,
-    ): Promise<T | { error: string }> => {
-      try {
-        return await read();
-      } catch (error) {
-        return { error: errorMessage(error) };
-      }
-    };
-    return {
-      sessionId: entry.sessionId,
-      hostId: entry.hostId,
-      runtimeId: entry.runtimeId,
-      dead: entry.dead,
-      reason: entry.reason,
-      firstSeq: entry.ring.firstSeq,
-      lastSeq: entry.ring.lastSeq,
-      capabilities: session.capabilities,
-      placement: session.placement,
-      resources:
-        session.resources === undefined
-          ? undefined
-          : await safe(() => session.resources!()),
-      nativeSessionFile:
-        session.nativeSessionFile === undefined
-          ? undefined
-          : await safe(() => session.nativeSessionFile!()),
-      model: session.model(),
-      effort: session.effort(),
-      usage: session.usage(),
-      contextUsage: session.contextUsage(),
-      status: session.status(),
-    };
-  };
-
   const status = (): Record<string, unknown> => ({
     ...self,
     own,
@@ -1904,18 +1469,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   });
 
   /* ---------------------------------------------------------------- messages */
-
-  const requireEntry = (params: Record<string, unknown>): Entry => {
-    const sessionId = text(params, "sessionId");
-    const entry = entries.get(sessionId);
-    if (entry === undefined)
-      throw new Refused(
-        ErrorCode.unknown_session,
-        `session ${sessionId} is not known here any more`,
-        { earliestSeq: null },
-      );
-    return entry;
-  };
 
   const toShimError = (
     shim: Client,
@@ -2213,6 +1766,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }),
   });
 
+  const transport = { respond, respondAfter };
+
   /**
    * What the daemon does for each method of the protocol (`Methods`), by name: this is its
    * dispatch whole, and what it says it can do (`hello.capabilities`) — a method the catalog
@@ -2250,8 +1805,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         uptimeMs: Date.now() - startedAt,
       }),
     "daemon.status": (client, id) => respond(client, id, status()),
-    "machine.resources": async (client, id) =>
-      respond(client, id, await resourceMonitor.sample()),
     "daemon.stop": (client, id, params) => {
       const live = liveSessions();
       // Check again at the point of stopping. Work can start after daemon.status.
@@ -2277,297 +1830,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       respond(client, id, { stopping: true, sessions: live.length });
       void shutdown("request", params.force === true && live.length > 0);
     },
-    "runtime.inventory": async (client, id, params) =>
-      respond(client, id, await services.inventory(text(params, "runtimeId"))),
-    "runtime.commands": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.commands(
-          text(params, "runtimeId"),
-          params.installation,
-          params.cwd,
-        ),
-      ),
-    "runtime.skills": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.skills(
-          text(params, "runtimeId"),
-          params.installation,
-          params.cwd,
-        ),
-      ),
-    "runtime.mcpServers": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.mcpServers(
-          text(params, "runtimeId"),
-          params.installation,
-          params.cwd,
-        ),
-      ),
-    "runtime.dictation": async (client, id, params) => {
-      const runtime = services.registry.get(text(params, "runtimeId"));
-      if (!runtime) throw badRequest("Unknown runtime");
-      const cwd = text(params, "cwd");
-      const input = dictationInput(params.input);
-      const { dictate } = await import("@yuki/runtimes");
-      respond(client, id, await dictate(runtime, cwd, input));
-    },
-    "runtime.tools": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.tools(
-          text(params, "runtimeId"),
-          params.installation,
-          params.cwd,
-        ),
-      ),
-    "runtime.models": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.models(text(params, "runtimeId"), params.installation),
-      ),
-    "runtime.library": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await library.request(
-          params as unknown as import("@yuki/client-contracts").LibraryRequest,
-        ),
-      ),
-    "runtime.admin": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.admin(
-          text(params, "runtimeId"),
-          params.request,
-          parseRemoteProfileRef(params.profile),
-        ),
-      ),
-    "runtime.profilePrepare": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.profilePrepare(
-          text(params, "runtimeId"),
-          text(params, "profileId"),
-          params.sharedHostAssets === true,
-        ),
-      ),
-    "runtime.profileRemove": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.profileRemove(
-          text(params, "runtimeId"),
-          text(params, "profileId"),
-          params.force === true,
-        ),
-      ),
-    "runtime.magpieCards": async (client, id, params) =>
-      respond(client, id, await services.magpieCards(params.enabled === true)),
-    "runtime.accountUsage": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.accountUsage(
-          text(params, "runtimeId"),
-          params.timeoutMs,
-          parseRemoteProfileRef(params.profile),
-        ),
-      ),
-    "runtime.authStatus": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await services.authStatus(
-          text(params, "runtimeId"),
-          params.installation,
-        ),
-      ),
-    "session.start": async (client, id, params) => {
-      const opened = await startSession(client, params);
-      respondAfter(
-        client,
-        id,
-        opened.reply(),
-        opened.sessionId,
-        opened.targetSeq,
-      );
-    },
-    "session.attach": async (client, id, params) => {
-      const sessionId = text(params, "sessionId");
-      const afterSeq = Number(params.afterSeq);
-      // What is asked is checked before what it asks of: a malformed attach is nobody's.
-      if (!Number.isInteger(afterSeq) || afterSeq < -1)
-        throw badRequest(
-          `afterSeq must be an integer of at least -1, not ${String(params.afterSeq)}`,
-        );
-      const entry = entries.get(sessionId);
-      if (entry === undefined)
-        throw new Refused(
-          ErrorCode.unknown_session,
-          `session ${sessionId} is not known here`,
-          { sessionId, afterSeq, earliestSeq: null },
-        );
-      if (afterSeq > entry.ring.lastSeq)
-        throw badRequest(
-          `the host has records past the end (${afterSeq} > ${entry.ring.lastSeq})`,
-        );
-      if (!entry.ring.has(afterSeq)) {
-        log("session", "gap", {
-          sessionId,
-          afterSeq,
-          earliestSeq: entry.ring.firstSeq,
-          lastSeq: entry.ring.lastSeq,
-        });
-        throw new Refused(
-          ErrorCode.gap,
-          `records ${afterSeq + 1}..${entry.ring.firstSeq - 1} of session ${sessionId} are no longer kept`,
-          {
-            sessionId,
-            afterSeq,
-            earliestSeq: entry.ring.firstSeq,
-            lastSeq: entry.ring.lastSeq,
-          },
-        );
-      }
-      // The session's bridges speak over the newest connection that attached to it.
-      const claimBridges = params.claimBridges === true;
-      let tookOver = 0;
-      const ownedBridges: Bridge[] = [];
-      for (const bridge of bridges.values()) {
-        if (bridge.hostId !== entry.hostId) continue;
-        bridge.owner?.bridges.delete(bridge.bridgeId);
-        bridge.owner = client;
-        bridge.claimed = !claimBridges;
-        client.bridges.add(bridge.bridgeId);
-        ownedBridges.push(bridge);
-        tookOver += 1;
-      }
-      entry.gaps.delete(client);
-      client.attached.set(sessionId, afterSeq);
-      if (afterSeq > entry.readTo) entry.readTo = afterSeq;
-      const toSeq = entry.ring.lastSeq;
-      const replayed = toSeq - afterSeq;
-      log("session", "attached", {
-        sessionId,
-        hostId: entry.hostId,
-        afterSeq,
-        lastSeq: toSeq,
-        replayed,
-        dead: entry.dead,
-        client: client.id,
-        bridgesTakenOver: tookOver,
-      });
-      respondAfter(
-        client,
-        id,
-        {
-          sessionId,
-          hostId: entry.hostId,
-          runtimeId: entry.runtimeId,
-          ...(entry.ring.firstSeq > 0
-            ? { nativeWorkPrefix: entry.work.before(entry.ring.firstSeq) }
-            : {}),
-          additionalDirectories: entry.additionalDirectories,
-          rustSignature: entry.rustSignature,
-          ...(entry.profileId === null ? {} : { profileId: entry.profileId }),
-          fromSeq: afterSeq,
-          toSeq,
-          replayed,
-          dead: entry.dead,
-          reason: entry.reason,
-          running: rootTurnRunning(entry),
-          capabilities: entry.session.capabilities,
-          placement: entry.session.placement,
-          // Which of the optional members it has, as the start said: a host that takes the
-          // session up again (after its own restart) derives its face from this.
-          members: membersOf(entry),
-          // The host's tools the session was opened with, by bridge: a host that takes the
-          // session up again serves them from its new self, or the CLI's calls go unanswered.
-          bridges: [...bridges.values()]
-            .filter((bridge) => bridge.hostId === entry.hostId)
-            .map((bridge) => ({
-              bridgeId: bridge.bridgeId,
-              name: bridge.name,
-            })),
-          ...(entry.pendingRequests.size > 0
-            ? { pendingRequests: [...entry.pendingRequests.values()] }
-            : {}),
-        },
-        sessionId,
-        toSeq,
-      );
-      if (!claimBridges) {
-        for (const bridge of ownedBridges) flushBridge(bridge);
-      }
-    },
-    "session.control": async (client, id, params) => {
-      const entry = requireEntry(params);
-      const gap = entry.gaps.get(client);
-      if (gap) return reject(client, id, gap);
-      const outcome = await control(entry, params);
-      if ("deferred" in outcome) {
-        const targetSeq = outcome.targetSeq;
-        respondAfter(client, id, outcome.reply(), outcome.sessionId, targetSeq);
-      } else respond(client, id, outcome.result);
-    },
-    "session.nativeUsage": async (client, id, params) => {
-      const root = text(params, "sessionId");
-      const entry = entries.get(root);
-      const profileId =
-        entry?.profileId ??
-        (typeof params.profileId === "string" &&
-        isValidProfileId(params.profileId)
-          ? params.profileId
-          : null);
-      const codexHome =
-        profileId !== null
-          ? await services.profiles.existingHome("codex", profileId)
-          : undefined;
-      respond(
-        client,
-        id,
-        await nativeUsage(
-          entry?.runtimeId ?? "codex",
-          root,
-          entry?.session,
-          codexHome ?? (services.env.CODEX_HOME || undefined),
-        ),
-      );
-    },
-    "session.members": async (client, id, params) =>
-      respond(client, id, await members(requireEntry(params))),
-    "session.contextBreakdown": async (client, id, params) => {
-      const entry = requireEntry(params);
-      if (entry.session.contextBreakdown === undefined) {
-        respond(client, id, { breakdown: null });
-        return;
-      }
-      try {
-        const breakdown = await entry.session.contextBreakdown();
-        respond(client, id, { breakdown });
-      } catch (error) {
-        const shaped = remoteError(error);
-        throw new Refused(shaped.code, shaped.message, shaped.data);
-      }
-    },
-    "session.records": (client, id, params) => {
-      // The daemon's own copy of the stream, for the host to compare its mirror against.
-      const entry = requireEntry(params);
-      respond(client, id, {
-        sessionId: entry.sessionId,
-        records: entry.ring.all(),
-      });
-    },
+    ...machineHandlers(transport, services, library, resourceMonitor),
+    ...sessionHandlers(transport, {
+      entries,
+      bridges,
+      services,
+      log,
+      startSession,
+      flushBridge,
+      markDead,
+    }),
     "places.serve": async (client, id, params) => {
       const callId = text(params, "callId");
       client.places.add(callId);
@@ -2736,36 +2008,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.rustUninstall(params.removeCache === true),
       ),
-    "schedules.sync": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await remoteSchedules.sync(
-          Array.isArray(params.schedules) ? params.schedules : [],
-        ),
-      ),
-    "schedules.upsert": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await remoteSchedules.upsert(params.schedule as never),
-      ),
-    "schedules.delete": async (client, id, params) =>
-      respond(client, id, await remoteSchedules.remove(text(params, "id"))),
-    "schedules.runNow": async (client, id, params) =>
-      respond(client, id, await remoteSchedules.runNow(text(params, "id"))),
-    "schedules.pullRuns": async (client, id, params) =>
-      respond(
-        client,
-        id,
-        await remoteSchedules.pullRuns(
-          Array.isArray(params.ackRunIds)
-            ? params.ackRunIds.filter(
-                (entry): entry is string => typeof entry === "string",
-              )
-            : undefined,
-        ),
-      ),
+    ...scheduleHandlers(transport, remoteSchedules),
     "browser.probe": async (client, id, params) => {
       respond(client, id, await remoteBrowsers.probe(params));
     },
@@ -2837,6 +2080,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const method = request.method;
     if (!Object.hasOwn(handling, method))
       throw badRequest(`no method ${method}`);
+    const params = request.params ?? {};
+    if (!isRecord(params)) throw badRequest("params must be an object");
     const starting =
       method === "session.start" ||
       method === "session.control" ||
@@ -2845,11 +2090,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       throw new Refused(ErrorCode.busy, "Daemon is stopping.");
     if (starting) startingOrControlling++;
     try {
-      await handling[method as MethodName](
-        client,
-        request.id,
-        (request.params ?? {}) as Record<string, unknown>,
-      );
+      await handling[method as MethodName](client, request.id, params);
     } finally {
       if (starting) startingOrControlling--;
     }

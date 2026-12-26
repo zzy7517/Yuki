@@ -1,7 +1,7 @@
 /*
  * For the TLA-ts model of the plugin manager (models/plugins.tla.ts) only.
  *
- * apps/host/src/wire.ts imports `node:crypto`, and the checker cannot load a module that imports a
+ * packages/host-core/src/wire.ts imports `node:crypto`, and the checker cannot load a module that imports a
  * Node builtin. The plugin manager uses two things from it, `Args` and `Refusal`. They are copied here
  * verbatim, between the `tla-ts:verbatim` markers, and run.mjs refuses to run when a marked block no
  * longer appears in the original as it does here. When the original changes, copy it over again.

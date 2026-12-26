@@ -1,0 +1,147 @@
+import { fileURLToPath } from "node:url";
+import { expect, it, vi } from "vitest";
+import { offered } from "@yuki/runtimes";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { createWire } from "../src/pipe/wire-service";
+import { Sessions } from "../src/sessions";
+import { Store } from "../src/store";
+import { puppet, registryOf } from "./world";
+
+function opening() {
+  const db = openDatabase(":memory:");
+  applyMigrations(
+    db,
+    loadMigrations(
+      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
+    ),
+  );
+  db.exec(`
+ INSERT INTO project(id,project_mode,name,created_at,updated_at) VALUES ('p','git','project',1,1);
+ INSERT INTO task(id,project_id,title,created_at,updated_at) VALUES ('t','p','task',1,1);
+ INSERT INTO agent(id,name,runtime,created_at,updated_at) VALUES ('a','agent','codex',1,1);
+ INSERT INTO conversation(id,project_id,scope,task_id,kind,name,created_at,updated_at)
+ VALUES ('c','p','task','t','group','chat',1,1);
+ `);
+  const wire = createWire();
+  const { runtime, session } = puppet("codex");
+  const started = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const dispose = vi.spyOn(session, "dispose");
+  const tools = vi.fn(async () => {});
+  const agent = {
+    id: "a",
+    name: "agent",
+    runtime: "codex",
+    model: null,
+    instructions: "",
+    persona: "",
+    thinkingLevel: null,
+    machineId: null,
+    systemRole: null,
+    avatarSeed: null,
+    avatarSeeds: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const sessions = new Sessions(new Store(db), {
+    wire,
+    primary: { id: "here" },
+    agentOf: () => agent,
+    remote: () => {
+      throw new Error("Unexpected remote");
+    },
+    warn: vi.fn(),
+    runtimes: offered({
+      registry: registryOf({
+        ...runtime,
+        session: async () => {
+          started.resolve();
+          await ready.promise;
+          return session;
+        },
+      } as typeof runtime),
+    }),
+    conversationTools: async () => ({
+      server: { name: "yuki", type: "http", url: "http://localhost" },
+      close: tools,
+    }),
+  });
+  const record = sessions.ensure(agent, "c", ".");
+  const result = sessions.open(record, agent, "test").then(
+    () => "opened",
+    (error) => String(error),
+  );
+  return {
+    db,
+    sessions,
+    record,
+    result,
+    tools,
+    dispose,
+    started: started.promise,
+    ready: ready.resolve,
+    async close() {
+      ready.resolve();
+      await result;
+      await sessions.closeAll();
+      wire.dispose();
+      if (db.isOpen) db.close();
+    },
+  };
+}
+
+it.each(["session", "task", "agent", "host"])(
+  "prevents a late open from reviving a closed %s",
+  async (owner) => {
+    const f = opening();
+    try {
+      await f.started;
+      const close =
+        owner === "host"
+          ? f.sessions.closeAll()
+          : owner === "agent"
+            ? f.sessions.releaseAgent("a")
+            : owner === "task"
+              ? Promise.resolve(f.sessions.forgetTask("t"))
+              : f.sessions.letGo(f.record.id);
+      const reason = await Promise.race([
+        Promise.all([close, f.result]).then(([, result]) => result),
+        new Promise<string>((resolve) =>
+          setTimeout(() => resolve("blocked"), 100),
+        ),
+      ]);
+      expect(reason).toMatch(/closed|stopping/);
+      expect(f.tools).toHaveBeenCalledOnce();
+      if (owner === "host") f.db.close();
+      f.ready();
+      await vi.waitFor(() => expect(f.dispose).toHaveBeenCalledOnce());
+      expect(f.tools).toHaveBeenCalledOnce();
+      expect(f.sessions.live(f.record.id)).toBeUndefined();
+      if (f.db.isOpen) expect(f.sessions.get(f.record.id)?.nativeId).toBeNull();
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(["native_id", "context_sources_json"])(
+  "disposes the process and tools when persisting %s fails before registration",
+  async (column) => {
+    const f = opening();
+    try {
+      await f.started;
+      f.db.exec(
+        `CREATE TRIGGER fail_launch BEFORE UPDATE OF ${column} ON session BEGIN SELECT RAISE(ABORT,'checkpoint failed'); END;`,
+      );
+      f.ready();
+      expect(await f.result).toContain("checkpoint failed");
+      expect(f.record.nativeId).toBeNull();
+      expect(f.sessions.get(f.record.id)?.nativeId).toBeNull();
+      expect(f.sessions.live(f.record.id)).toBeUndefined();
+      expect(f.dispose).toHaveBeenCalledOnce();
+      expect(f.tools).toHaveBeenCalledOnce();
+    } finally {
+      await f.close();
+    }
+  },
+);

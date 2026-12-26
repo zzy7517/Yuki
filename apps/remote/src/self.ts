@@ -18,7 +18,7 @@ import {
   AGENT_SOCKET_NAME,
   PROTOCOL,
   REMOTE_ROOT_NAME,
-} from "./protocol";
+} from "@yuki/remote-protocol";
 
 /** Filled in by the build (`scripts/remote.mjs`, esbuild's `define`); read through, so the sources run alone too. */
 declare const __OAR_VERSION__: string | undefined;

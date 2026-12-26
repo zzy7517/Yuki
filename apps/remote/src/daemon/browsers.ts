@@ -40,7 +40,7 @@ import {
   type RemoteBrowserOpenedNotification,
   type RemoteBrowserSelectPopupNotification,
   type RemoteBrowserStateNotification,
-} from "../protocol";
+} from "@yuki/remote-protocol";
 import { badRequest, Refused } from "./errors";
 
 export interface RemoteBrowsersOptions {

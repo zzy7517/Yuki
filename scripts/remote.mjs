@@ -33,13 +33,14 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import process from "node:process";
 
 const root = resolve(import.meta.dirname, "..");
@@ -59,16 +60,34 @@ const option = (name, fallback) => {
 const dist = option("--out", join(app, "dist"));
 const asDir = option("--as", dist);
 
+// Use the same bytes for both esbuild passes, the relay and injected data.
+// Re-read them only to detect edits before publishing the artifacts.
+const snapshot = new Map();
+function input(name) {
+  if (!snapshot.has(name)) snapshot.set(name, readFileSync(join(root, name)));
+  return snapshot.get(name);
+}
+for (const name of [
+  "scripts/remote.mjs",
+  "tsconfig.base.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "LICENSE",
+  ...readdirSync(join(root, "patches")).map((file) => "patches/" + file),
+])
+  input(name);
+
 /** Where esbuild is: the remote package's own devDependency, found from its manifest. */
 const esbuild = await import(
   createRequire(join(app, "package.json")).resolve("esbuild")
 );
 
-const appPackage = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
+const appPackage = JSON.parse(
+  input("apps/remote/package.json").toString("utf8"),
+);
 // oar's manifest does not export itself: read where the package is linked.
 const oarPackage = JSON.parse(
-  readFileSync(
-    join(app, "node_modules", "@botiverse", "oar", "package.json"),
+  input("apps/remote/node_modules/@botiverse/oar/package.json").toString(
     "utf8",
   ),
 );
@@ -80,24 +99,39 @@ const oarPackage = JSON.parse(
  */
 const external = ["@earendil-works/*", "@cursor/sdk", "@deepseek-ai/*"];
 
+// esbuild's metafile omits the package and TypeScript configuration used to
+// resolve each workspace. Record these as soon as the workspace is reached.
+const workspaces = new Set();
+function workspaceOf(name) {
+  if (name.includes("/node_modules/")) return undefined;
+  return /^((?:apps|packages)\/[^/]+)\//.exec(name)?.[1];
+}
+
 /** In CommonJS there is no import.meta: the three properties the sources use, from `__filename`. */
 const cjsMetaPlugin = {
   name: "import-meta-for-cjs",
   setup(build) {
-    build.onLoad({ filter: /\.(?:[cm]?js|ts)$/ }, async (loaded) => {
-      let text;
-      try {
-        text = readFileSync(loaded.path, "utf8");
-      } catch {
-        return null;
+    build.onLoad({ filter: /\.(?:[cm]?[jt]s|json)$/ }, (loaded) => {
+      const name = relative(root, loaded.path).replaceAll("\\", "/");
+      const workspace = workspaceOf(name);
+      if (workspace && !workspaces.has(workspace)) {
+        workspaces.add(workspace);
+        input(workspace + "/package.json");
+        const tsconfig = workspace + "/tsconfig.json";
+        if (existsSync(join(root, tsconfig))) input(tsconfig);
       }
-      if (!text.includes("import.meta")) return null;
+      if (name.endsWith(".json"))
+        return workspace ? { contents: input(name), loader: "json" } : null;
+      const text = workspace
+        ? input(name).toString("utf8")
+        : readFileSync(loaded.path, "utf8");
+      if (!workspace && !text.includes("import.meta")) return null;
       return {
         contents: text
           .replaceAll("import.meta.resolve(", "__yukiImportMetaResolve(")
           .replaceAll("import.meta.url", "__yukiImportMetaUrl")
           .replaceAll("import.meta.dir", "__yukiImportMetaDir"),
-        loader: /\.ts$/.test(loaded.path) ? "ts" : "js",
+        loader: /\.[cm]?ts$/.test(loaded.path) ? "ts" : "js",
       };
     });
   },
@@ -155,9 +189,13 @@ process.on("exit", () => {
   for (const part of parts) rmSync(part, { force: true });
 });
 
+const libraryRoot = "packages/machine-library/src";
 const libraryMigrations = JSON.parse(
-  readFileSync(join(app, "library-migrations.json"), "utf8"),
-);
+  input(`${libraryRoot}/library-migrations.json`).toString("utf8"),
+).map((name) => ({
+  name,
+  sql: input(`${libraryRoot}/migrations/${name}.sql`).toString("utf8"),
+}));
 
 /** One file of the build: everything the entry reaches, in CommonJS, with the import.meta shims. */
 const bundle = (entry, out, bannerText, licenses) =>
@@ -173,15 +211,7 @@ const bundle = (entry, out, bannerText, licenses) =>
     external,
     define: {
       ...defines(licenses),
-      __LIBRARY_MIGRATIONS__: JSON.stringify(
-        libraryMigrations.map((name) => ({
-          name,
-          sql: readFileSync(
-            join(root, "apps/host/src/migrations", name + ".sql"),
-            "utf8",
-          ),
-        })),
-      ),
+      __LIBRARY_MIGRATIONS__: JSON.stringify(libraryMigrations),
     },
     minify,
     legalComments: "eof",
@@ -190,15 +220,10 @@ const bundle = (entry, out, bannerText, licenses) =>
     absWorkingDir: root,
   });
 
-/** The name a workspace package's manifest gives it; the directory's, when it has no manifest. */
-function nameOf(dir, folder) {
-  try {
-    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-    if (typeof pkg.name === "string") return pkg.name;
-  } catch {
-    // Its directory still names it well enough for a notice.
-  }
-  return `@yuki/${folder}`;
+function noticeInput(path, own) {
+  if (own)
+    return input(relative(root, path).replaceAll("\\", "/")).toString("utf8");
+  return readFileSync(path, "utf8");
 }
 
 /** The notices of a build: read from what the last build bundled (the metafile is kept beside the file). */
@@ -214,26 +239,29 @@ async function licensesOf(result) {
     // repository, and its name is the one its manifest gives (`@yuki/places` for `places`).
     const workspace = /^packages\/([^/]+)\//.exec(path);
     if (match === null && workspace === null) continue;
+    if (match !== null && seen.has(match[2])) continue;
     const spec = match === null ? "" : match[1].replace(/_.*$/, "");
     const dir =
       match === null
         ? resolve(root, "packages", workspace[1])
         : // The metafile names files relative to the working directory the build was given.
           resolve(root, path.slice(0, match.index + match[0].length - 1));
-    const name = match === null ? nameOf(dir, workspace[1]) : match[2];
-    if (name === undefined || seen.has(name)) continue;
-    seen.set(name, { spec, name, dir, own: match === null });
-  }
-  const notices = [];
-  for (const { spec, name, dir, own } of [...seen.values()].sort((a, b) =>
-    a.name.localeCompare(b.name),
-  )) {
+    const own = match === null;
     let pkg = {};
     try {
-      pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      pkg = JSON.parse(noticeInput(join(dir, "package.json"), own));
     } catch {
       // Not a package with a manifest.
     }
+    const name =
+      match === null ? (pkg.name ?? `@yuki/${workspace[1]}`) : match[2];
+    if (name === undefined || seen.has(name)) continue;
+    seen.set(name, { spec, name, dir, own, pkg });
+  }
+  const notices = [];
+  for (const { spec, name, dir, own, pkg } of [...seen.values()].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  )) {
     const file = [
       "LICENSE",
       "LICENSE.md",
@@ -250,7 +278,7 @@ async function licensesOf(result) {
           ? join(root, "LICENSE")
           : undefined
         : join(dir, file);
-    const text = at === undefined ? "" : readFileSync(at, "utf8").trim();
+    const text = at === undefined ? "" : noticeInput(at, own).trim();
     notices.push({
       name,
       version:
@@ -284,14 +312,12 @@ const licenseText = [
 ].join("\n");
 const program = partOf(outfile);
 result = await bundle("main.ts", program, banner, licenseText);
-whole(program, outfile);
 const relay = partOf(relayOutfile);
-await bundle("relay-main.ts", relay, relayBanner, "");
-whole(relay, relayOutfile);
+const relayBuild = await bundle("relay-main.ts", relay, relayBanner, "");
 
-const bytes = readFileSync(outfile);
+const bytes = readFileSync(program);
 const sha256 = createHash("sha256").update(bytes).digest("hex");
-const relayBytes = readFileSync(relayOutfile);
+const relayBytes = readFileSync(relay);
 const relaySha256 = createHash("sha256").update(relayBytes).digest("hex");
 const output = Object.values(result.metafile.outputs).find(
   (one) => one.entryPoint !== undefined,
@@ -307,7 +333,25 @@ const packages = Object.entries(output?.inputs ?? {})
     all.set(name, (all.get(name) ?? 0) + one.bytes);
     return all;
   }, new Map());
+// esbuild reports both entry graphs relative to absWorkingDir. Installed dependencies
+// are identified by the lockfile and patches, independent of pnpm's store paths.
+for (const build of [result, relayBuild]) {
+  for (const path of Object.keys(build.metafile.inputs)) {
+    const name = path.replaceAll("\\", "/");
+    if (workspaceOf(name) && !snapshot.has(name))
+      throw new Error(`Untracked workspace input: ${name}`);
+  }
+}
+const buildInputs = new Map();
+for (const [name, source] of snapshot) {
+  if (!source.equals(readFileSync(join(root, name))))
+    throw new Error(`Remote input changed during build: ${name}`);
+  buildInputs.set(name, createHash("sha256").update(source).digest("hex"));
+}
 const meta = {
+  inputs: Object.fromEntries(
+    [...buildInputs].sort(([a], [b]) => a.localeCompare(b)),
+  ),
   file: relative(root, join(asDir, basename(outfile))),
   bytes: bytes.length,
   sha256,
@@ -323,7 +367,7 @@ const meta = {
   packages: [...packages.entries()]
     .sort((a, b) => b[1] - a[1])
     .map(([name, size]) => ({ name, bytes: size })),
-  notices: notices.map(({ notice, ...rest }) => rest),
+  notices: notices.map(({ notice: _notice, ...rest }) => rest),
   external: [
     ...new Set(
       (output?.imports ?? [])
@@ -332,6 +376,8 @@ const meta = {
     ),
   ],
 };
+whole(program, outfile);
+whole(relay, relayOutfile);
 writeWhole(
   join(dist, "yuki-remote.meta.json"),
   `${JSON.stringify(meta, null, 2)}\n`,

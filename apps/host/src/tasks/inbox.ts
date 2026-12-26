@@ -23,6 +23,9 @@ import {
   commentForExecutor,
   statusEntry,
 } from "@yuki/client-contracts";
+import type { TaskBoard } from "./board";
+import type { TaskQuestions } from "./questions";
+import { executorOf } from "./store";
 import type { Row, Store } from "../store";
 import { isQuestionComment } from "./questions";
 import { finished, FINISHED_SQL, workable } from "./status";
@@ -450,6 +453,121 @@ export class TaskInbox {
       id,
     );
     return row ? viewOf(row) : undefined;
+  }
+
+  /** What a task's timeline means for its inbox row, and tell whoever is looking. */
+  syncTask(
+    taskId: string,
+    board: Pick<TaskBoard, "detail" | "isPlan" | "inboxActivities">,
+    questions: Pick<TaskQuestions, "waiting">,
+  ): void {
+    const task = board.detail(taskId);
+    if (task === undefined) {
+      this.forget(taskId);
+      return;
+    }
+    const waiting = questions.waiting(taskId);
+    const reviewRuns = new Set(
+      task.runs.filter((run) => run.role === "bug_review").map((r) => r.id),
+    );
+    this.sync({
+      id: task.id,
+      number: task.number,
+      title: task.title,
+      status: task.status,
+      archived: task.archivedAt != null,
+      plan: task.status === "in_review" && board.isPlan(taskId),
+      conversationId: task.conversationId,
+      executorAgentId: executorOf(task),
+      question: waiting,
+      activities: board
+        .inboxActivities(taskId)
+        .filter((entry) => !entry.runId || !reviewRuns.has(entry.runId))
+        .map((entry) => ({
+          id: entry.id,
+          kind: entry.kind,
+          runId: entry.runId,
+          actor: entry.actor.kind,
+          agentId: entry.actor.agentId,
+          body: entry.body,
+          data: entry.data,
+          commentKind: entry.commentKind,
+          at: entry.createdAt,
+        })),
+    });
+  }
+
+  /** Drafts already waiting when the host starts. Later ones arrive through `drafts.listen`. */
+  scanDrafts(): void {
+    const rows = this.#store.all<{
+      id: string;
+      conversation_id: string;
+      text: string;
+      data: string;
+      created_at: number;
+    }>(
+      "SELECT id, conversation_id, text, data, created_at FROM message WHERE kind = 'task_draft'",
+    );
+    for (const row of rows) {
+      let title = row.text;
+      let discarded = false;
+      try {
+        const data = JSON.parse(row.data) as {
+          title?: string;
+          discarded?: boolean;
+        };
+        if (typeof data.title === "string" && data.title !== "")
+          title = data.title;
+        discarded = data.discarded === true;
+      } catch {
+        // A draft whose data is not JSON still takes a row, under its text.
+      }
+      this.draft({
+        messageId: row.id,
+        conversationId: row.conversation_id,
+        title,
+        at: row.created_at,
+        discarded,
+      });
+    }
+  }
+
+  /**
+   * What the person's inbox says waits on them, by task: a question, an acceptance, why a task is
+   * blocked, a run to decide about. For the lines a task list says. Read only: no snooze is woken
+   * and no row is marked.
+   */
+  waitingOnUser(
+    taskIds: readonly string[],
+    now: number = this.#now(),
+  ): Map<string, { kind: string; detail: string }[]> {
+    const waiting = new Map<string, { kind: string; detail: string }[]>();
+    const ids = [...new Set(taskIds)];
+    // A list's page is small; the join is still written for any number of ids.
+    for (let at = 0; at < ids.length; at += 400) {
+      const page = ids.slice(at, at + 400);
+      const rows = this.#store.all<{
+        task_id: string;
+        kind: string;
+        detail: string;
+      }>(
+        `SELECT i.task_id, i.kind, i.detail
+           FROM inbox_item i
+          WHERE i.archived = 0
+            AND (i.snooze_until IS NULL OR i.snooze_until <= ?)
+            AND i.kind IN ('question', 'review', 'blocked', 'failed')
+            AND i.task_id IN (${page.map(() => "?").join(", ")})
+          ORDER BY i.surfaced_at DESC, i.rowid DESC`,
+        now,
+        ...page,
+      );
+      for (const row of rows) {
+        const listed = waiting.get(row.task_id) ?? [];
+        listed.push({ kind: row.kind, detail: row.detail });
+        waiting.set(row.task_id, listed);
+      }
+    }
+    return waiting;
   }
 
   /**

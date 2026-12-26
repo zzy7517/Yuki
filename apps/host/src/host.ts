@@ -25,10 +25,11 @@ import { createAccess } from "./access";
 import { Agents } from "./agents";
 import { applyMigrations, type DB, loadMigrations, openDatabase } from "./db";
 import { createSite } from "./http";
+import { HostResources } from "./host-resources";
 import { LocalDaemon, type LocalDaemonOptions } from "./local-daemon";
 import { Machines } from "./machines";
 import { createWire } from "./pipe/wire-service";
-import { type PipeServer, servePipe } from "./pipe/serve";
+import { servePipe } from "./pipe/serve";
 import { Projects } from "./projects";
 import { ADHD_STYLE } from "./project-style";
 import {
@@ -40,19 +41,12 @@ import { PairedDevices } from "./relay/devices";
 import { RelayBridge } from "./relay/bridge";
 import { Settings } from "./settings";
 import { offered } from "@yuki/runtimes";
-import {
-  type AgentPlacementsHook,
-  type ConversationToolsHook,
-  type Product,
-  type BrowserToolsHook,
-  type UsageHook,
-  registerProduct,
-} from "./product";
+import { type Product, registerProduct } from "./product";
 import type { TaskBrowsersDeps } from "./tasks/browser";
 import type { LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
-import { startMcp, type McpService } from "./mcp";
+import { startMcp } from "@yuki/machine-library/mcp";
 import { Sessions } from "./sessions";
-import { type SkillsService, startSkills } from "./skills";
+import { type SkillsService, startSkills } from "@yuki/machine-library/skills";
 import {
   registerUpgrade,
   remoteStanding,
@@ -228,6 +222,25 @@ export async function startHost(options: HostOptions): Promise<Host> {
     options.warn ??
     ((message: string) =>
       console.error(`${new Date().toISOString()} ${message}`));
+  const resources = new HostResources(warn);
+  try {
+    return await assembleHost(options, resources, warn);
+  } catch (error) {
+    try {
+      await resources.stop();
+    } catch (cleanupError) {
+      warn(`[host] startup cleanup failed: ${messageOf(cleanupError)}`);
+    }
+    throw error;
+  }
+}
+
+async function assembleHost(
+  options: HostOptions,
+  resources: HostResources,
+  warn: (message: string) => void,
+): Promise<Host> {
+  const stop = () => resources.stop();
   const hostname = options.hostname ?? "127.0.0.1";
   // Read once, and out of the environment: the agents this host starts would else carry them.
   const supervisor = supervisorFromEnv();
@@ -274,6 +287,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       { cause: error },
     );
   }
+  resources.db = db;
   applyMigrations(
     db,
     loadMigrations(fileURLToPath(new URL("./migrations/", import.meta.url))),
@@ -286,6 +300,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
   // A client may follow a target this host does not have: it is answered that the target is
   // missing, which is how it learns what not to draw. Not a fault, so not a line in the log.
   const wire = createWire({ warn, warnOnMissingState: false });
+
+  resources.wire = wire;
 
   // The product.
   const runtimes = offered({
@@ -323,6 +339,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       ? {}
       : { remote: options.ssh.remote }),
   });
+  resources.ssh = ssh;
   const useLocalDaemon =
     options.localDaemon !== false &&
     process.env.YUKI_LOCAL_DAEMON !== "0" &&
@@ -340,6 +357,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
             : undefined,
       })
     : undefined;
+  if (localDaemon) resources.localDaemon = localDaemon;
   const hadLocalBroker =
     localDaemon !== undefined ? await localDaemon.tryConnectExisting() : false;
   const runtimeProfiles = new RuntimeProfiles(store, {
@@ -380,21 +398,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
       requireRuntimes: (machineId) => ssh.requireRuntimes(machineId),
     },
   });
-  // The product registers its MCP provider after the sessions are constructed.
-  const conversationTools: ConversationToolsHook = {
-    serve: async () => undefined,
-  };
-  const browserTools: BrowserToolsHook = {
-    serve: async () => undefined,
-  };
-  const usageHook: UsageHook = {
-    onUsage: () => {},
-  };
-  // The same stand-in for the library of skills (`skills/index.ts`), which is made after the
-  // product too: where a skill is placed for an agent follows its runtime and its machine, so
-  // the product says here when those change, and the library answers from when it is there. No
-  // skill is placed before it is, as none can be ticked for.
-  const placements: AgentPlacementsHook = { changed: () => undefined };
   const pricing = new PriceCatalog({
     cachePath: join(dataDir, "pricing-cache.json"),
   });
@@ -439,11 +442,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
     runtimeProfiles,
     warn,
     pricing,
-    onUsage: (record) => usageHook.onUsage(record),
-    conversationTools: (agentId, conversationId, scope) =>
-      conversationTools.serve(agentId, conversationId, scope),
-    browserTools: (agentId, conversationId, scope) =>
-      browserTools.serve(agentId, conversationId, scope),
     projectSettings: async (record) => {
       const pid = projectIdForSession(record);
       const project = pid === null ? null : (projects.get(pid) ?? null);
@@ -457,29 +455,26 @@ export async function startHost(options: HostOptions): Promise<Host> {
       };
     },
   });
+  resources.sessions = sessions;
   // Start the MCP catalog router BEFORE `ssh.resume()` / `registerProduct()` / `rejoinMachine()`
   // so rejoined local-broker and SSH sessions immediately receive their HTTP MCP catalog bridges
   // instead of dropping them on restart. A failure here is the host not coming up.
-  let mcp: McpService;
-  try {
-    mcp = await startMcp({
-      store,
-      wire,
-      warn,
-      agents,
-      primary: primary.id,
-      home: homedir(),
-      env: process.env,
-    });
-  } catch (error) {
-    localDaemon?.detach();
-    db.close();
-    throw error;
-  }
+  const mcp = await startMcp({
+    store,
+    wire,
+    warn,
+    agents,
+    primary: primary.id,
+    home: homedir(),
+    env: process.env,
+  });
+  resources.mcp = mcp;
   sessions.useMcp(mcp);
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that
   // the session's going does not end it as failed (the board is told of the same for a run).
-  ssh.onStopSession((nativeId) => sessions.stopOnMachine(nativeId));
+  resources.observers.push(
+    ssh.onStopSession((nativeId) => sessions.stopOnMachine(nativeId)),
+  );
   // The ssh a host that went without a stop left is taken away first (its masters are in sessions
   // of their own, and outlive it), before anything is connected over a socket of theirs.
   await ssh.clearMasters();
@@ -489,18 +484,20 @@ export async function startHost(options: HostOptions): Promise<Host> {
   // A parent reply can already be complete. Such a session has no pending
   // run to drive recovery, but still has children that need their bridge.
   const checked = new WeakSet<object>();
-  ssh.onChange((machineId) => {
-    const program = ssh.program(machineId);
-    if (!program || checked.has(program)) return;
-    checked.add(program);
-    void sessions
-      .rejoinBackground(machineId)
-      .catch((error) =>
-        warn(`[sessions] checking background work: ${messageOf(error)}`),
-      );
-  });
+  resources.observers.push(
+    ssh.onChange((machineId) => {
+      const program = ssh.program(machineId);
+      if (!program || checked.has(program)) return;
+      checked.add(program);
+      void sessions
+        .rejoinBackground(machineId)
+        .catch((error) =>
+          warn(`[sessions] checking background work: ${messageOf(error)}`),
+        );
+    }),
+  );
   ssh.resume();
-  const product = registerProduct({
+  const dependencies: Parameters<typeof registerProduct>[0] = {
     store,
     wire,
     agents,
@@ -524,34 +521,40 @@ export async function startHost(options: HostOptions): Promise<Host> {
     ...(options.namingTimeoutMs === undefined
       ? {}
       : { namingTimeoutMs: options.namingTimeoutMs }),
-    conversationTools,
-    browserTools,
     ...(options.browsers === undefined ? {} : { browsers: options.browsers }),
     ...(options.leaderReportBatch === undefined
       ? {}
       : { leaderReportBatch: options.leaderReportBatch }),
-    placements,
-    usageHook,
+    placements: {
+      changed: (agentId) => resources.skills?.agentChanged(agentId),
+      projectDeleted: (project) => resources.skills?.projectDeleted(project),
+    },
     pricing,
     ssh,
     localDaemon,
     rustAcceleration,
     runtimeProfiles,
-  });
+  };
+  resources.productOwnsSsh = true;
+  const product = registerProduct(dependencies);
+  resources.product = product;
   // Replies a process that went away left in flight are ended, as interrupted. (Runs of tasks
   // and daemon-hosted chats are spared so they can be rejoined once their daemon is linked.)
   product.recover();
-  ssh.onChange((machineId) => {
-    product.engine.rejoinMachine(machineId);
-  });
+  resources.observers.push(
+    ssh.onChange((machineId) => {
+      product.engine.rejoinMachine(machineId);
+    }),
+  );
   for (const record of ssh.list()) {
     product.engine.rejoinMachine(record.machineId);
   }
-  let offLocalDaemon: (() => void) | undefined;
   if (localDaemon !== undefined) {
-    offLocalDaemon = localDaemon.onChange(() => {
-      product.engine.rejoinMachine(primary.id);
-    });
+    resources.observers.push(
+      localDaemon.onChange(() => {
+        product.engine.rejoinMachine(primary.id);
+      }),
+    );
     product.engine.rejoinMachine(primary.id);
     if (hadLocalBroker) {
       void sessions
@@ -628,6 +631,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
         process.exit(0);
       }),
   });
+  resources.upgrade = upgrade;
   const commit = await upgrade.commit();
   registerUpgrade(wire, upgrade, commit);
   // Uploads a draft never sent, and chunks a stop left behind: a look at startup, and the sweep's
@@ -669,8 +673,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       `[skills] the library of skills could not be started: ${messageOf(error)}`,
     );
   }
-  placements.changed = (agentId) => skills?.agentChanged(agentId);
-  placements.projectDeleted = (project) => skills?.projectDeleted(project);
+  if (skills) resources.skills = skills;
 
   // The port.
   const site = createSite({
@@ -684,27 +687,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
     artifacts: product.artifacts,
     allowedOrigin: access.allowedOrigin,
   });
-  let pipe: PipeServer;
-  try {
-    pipe = await servePipe(
-      { wire, mounted: () => [], warn },
-      {
-        port: options.port ?? DEFAULT_PORT,
-        hostname,
-        authorize: access.authorize,
-        allowOrigin: access.allowedOrigin,
-        fetch: site,
-      },
-    );
-  } catch (error) {
-    offLocalDaemon?.();
-    ssh.halt();
-    localDaemon?.detach();
-    await mcp.stop().catch(() => undefined);
-    skills?.stop();
-    db.close();
-    throw error;
-  }
+  const pipe = await servePipe(
+    { wire, mounted: () => [], warn },
+    {
+      port: options.port ?? DEFAULT_PORT,
+      hostname,
+      authorize: access.authorize,
+      allowOrigin: access.allowedOrigin,
+      fetch: site,
+    },
+  );
+  resources.pipe = pipe;
   // Attach optional outbound Relay bridge last so local/SSH/pipe readiness never depends on it.
   let relay: RelayBridge | undefined;
   try {
@@ -727,6 +720,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
   } catch (error) {
     warn(`[relay] relay bridge could not start: ${messageOf(error)}`);
   }
+
+  if (relay) resources.relay = relay;
 
   // The supervisor that started this host is told it is up, and what it runs: what an update's
   // verification waits for. Not waited for, and not fatal when it cannot be told.
@@ -754,65 +749,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const shown =
     hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname;
   const url = `http://${shown.includes(":") ? `[${shown}]` : shown}:${pipe.port}`;
-
-  // The stop, once. Asked of again while under way (a signal twice, or the update's hand-off and
-  // a signal) it is the stop under way, never a second.
-  let stopping: Promise<void> | undefined;
-  const stop = (): Promise<void> =>
-    (stopping ??= (async () => {
-      // The ssh first, and now: its masters are in sessions of their own (`ssh/run.ts`) and
-      // nothing after this asks a machine anything (a run on one goes on there, `tasks/runner.ts`),
-      // so however this process ends before the rest is done, they are down (`ssh/hosts.ts` takes
-      // them at `exit` too). Then an update under way is ended where its step is and the checkout
-      // put back, which may take a while; then the runs and the replies, so each keeps what it
-      // said and none is left going when the port closes; then the port, so nobody is left
-      // waiting on it.
-      product.memory.stop();
-      product.channels.stop();
-      product.schedules.stop();
-      offLocalDaemon?.();
-      ssh.halt();
-      await relay
-        ?.stop()
-        .catch((error: unknown) => warn(`[relay] ${String(error)}`));
-      await upgrade.halt();
-      // Withdraw any not-yet-started held chat inputs BEFORE `sessions.closing()` drops `Live.#holds`
-      // and while the local broker socket is still connected, so runtimes actually receive `withdraw`
-      // and do not auto-start queued turns during shutdown.
-      await product.engine
-        .withdrawQueuedHolds()
-        .catch((error: unknown) => warn(`[host] ${String(error)}`));
-      product.sessions.closing();
-      // Synchronously mark all daemon-hosted Live sessions as detached before closing the local
-      // broker socket (preventing in-flight RPCs from settling as `failed`), and close host HTTP
-      // MCP tool servers only AFTER the socket closes so in-flight MCP calls enter the broker's
-      // `mcpHoldMs` reconnect window instead of receiving ECONNREFUSED.
-      const closeDetachedTools = product.sessions.detachRemote({
-        deferToolClose: true,
-      });
-      localDaemon?.detach();
-      closeDetachedTools();
-      await product.tasks
-        .detach()
-        .catch((error: unknown) => warn(`[host] ${String(error)}`));
-      await product.engine
-        .shutdown()
-        .catch((error: unknown) => warn(`[host] ${String(error)}`));
-      product.places.cancelAll();
-      await mcp
-        .stop()
-        .catch((error: unknown) => warn(`[mcp] ${String(error)}`));
-      // Its calls and its target go before the wire does; a look at the library that is under
-      // way is not waited for, as it only writes what the library wants on the disk.
-      skills?.stop();
-      await product.tasks.browsers
-        .dispose()
-        .catch((error: unknown) => warn(`[browser] ${String(error)}`));
-      await pipe.stop();
-      product.dispose();
-      wire.dispose();
-      db.close();
-    })());
 
   return {
     port: pipe.port,

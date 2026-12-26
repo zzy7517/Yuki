@@ -4,7 +4,7 @@
 
 正式包在 `Yuki.app/Contents/Resources` 里带着 Node 24.22.3 和一份可运行的 Yuki 主机。客户端启动 `nsh/yuki-bootstrap`，由它复用或拉起本机 `127.0.0.1:8788` 上的主机。打包步骤在 `scripts/mac-desktop-host.mjs`，由 `scripts/mac-release.mjs` 在应用包打包后写入并由内到外重签。
 
-[部署脚本](../scripts/mac-desktop-host.mjs)用生产依赖构建独立目录，并同步通过 `buildEmbeddedRemote` 将预构建的 SSH 远端程序（`yuki-remote.cjs`、`yuki-remote-relay.cjs`、`yuki-remote.meta.json`）打入 `Contents/Resources/host/apps/remote/dist/`，由 `assertEmbedded` 在打包期逐文件校验路径与 SHA-256；运行时只读挂载下直接读取随包产物，不触发 `scripts/remote.mjs build`。本机 [SessionBroker](subsystems/sessions.md#本机独立-sessionbroker-与重启无缝接回) 复用远端程序，后者按相邻目录读取主机模块和迁移 SQL。`linkBrokerHostSource` 在部署后的远端包旁用相对链接指向同一份主机源码，移动应用后仍能解析。[重签后](../scripts/mac-release.mjs)用构建机架构的内置 Node 执行 `checkHostEntry`，加载主机入口并读取版本。加载失败就停止打包。这一步不会监听端口，也不验证另一架构的执行。
+[部署脚本](../scripts/mac-desktop-host.mjs)用生产依赖构建独立目录，并同步通过 `buildEmbeddedRemote` 将预构建的 SSH 远端程序（`yuki-remote.cjs`、`yuki-remote-relay.cjs`、`yuki-remote.meta.json`）打入 `Contents/Resources/host/apps/remote/dist/`，由 `assertEmbedded` 在打包期逐文件校验路径与 SHA-256；运行时只读挂载下直接读取随包产物，不触发 `scripts/remote.mjs build`。本机 [SessionBroker](subsystems/sessions.md#本机独立-sessionbroker-与重启无缝接回) 通过 `@yuki/remote/daemon` 加载守护进程。MCP 桥、技能和迁移 SQL 跟随各自的[工作区包](development.md#主机和远端的模块边界)部署，移动应用后按包的公开入口解析。[重签后](../scripts/mac-release.mjs)用构建机架构的内置 Node 执行 `checkHostEntry`，加载主机入口并读取版本。加载失败就停止打包。这一步不会监听端口，也不验证另一架构的执行。
 
 ## 临时签名的通用试用包
 

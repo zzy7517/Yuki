@@ -126,7 +126,8 @@ import {
   type ArtifactWriteWorkspaceReply,
   type ArtifactWriteWorkspaceRequest,
   type RemoteProfileRef,
-} from "../protocol";
+  type ReplyOf,
+} from "@yuki/remote-protocol";
 
 /** How long a git the host asks of has, and the most it may say. */
 const GIT_MS = 20_000;
@@ -193,33 +194,33 @@ export interface Services {
    * no task claims) and `worktree.removeDead` (one of those whose repository is gone).
    */
   worktree(method: string, params: Record<string, unknown>): Promise<unknown>;
-  inventory(runtimeId: string): Promise<unknown>;
+  inventory(runtimeId: string): Promise<ReplyOf<"runtime.inventory">>;
   commands(
     runtimeId: string,
     installation: unknown,
     cwd: unknown,
-  ): Promise<unknown>;
+  ): Promise<ReplyOf<"runtime.commands">>;
   skills(
     runtimeId: string,
     installation: unknown,
     cwd: unknown,
-  ): Promise<unknown>;
+  ): Promise<ReplyOf<"runtime.skills">>;
   mcpServers(
     runtimeId: string,
     installation: unknown,
     cwd: unknown,
-  ): Promise<unknown>;
+  ): Promise<ReplyOf<"runtime.mcpServers">>;
   tools(
     runtimeId: string,
     installation: unknown,
     cwd: unknown,
-  ): Promise<unknown>;
+  ): Promise<ReplyOf<"runtime.tools">>;
   models(runtimeId: string, installation: unknown): Promise<ListModelsResult>;
   admin(
     runtimeId: string,
     request: unknown,
     profile?: RemoteProfileRef,
-  ): Promise<unknown>;
+  ): Promise<ReplyOf<"runtime.admin">>;
   profilePrepare(
     runtimeId: string,
     profileId: string,
@@ -243,7 +244,10 @@ export interface Services {
     timeoutMs: unknown,
     profile?: RemoteProfileRef,
   ): Promise<AccountRead>;
-  authStatus(runtimeId: string, installation: unknown): Promise<unknown>;
+  authStatus(
+    runtimeId: string,
+    installation: unknown,
+  ): Promise<ReplyOf<"runtime.authStatus">>;
   /** What the daemon has under way for `daemon.status`. */
   placesRunning(): string[];
   rustStatus(checkLatest?: boolean): Promise<RustHostProbe>;
@@ -411,19 +415,21 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     return runtime;
   };
 
-  const readInventory = async (
+  const inventoryArgs = (
     runtimeId: string,
     kind: "commands" | "skills" | "tools" | "mcpServers",
     installation: unknown,
     cwd: unknown,
-  ): Promise<unknown> => {
+  ) => {
     const runtime = runtimeOf(runtimeId);
     if (installation === null || typeof installation !== "object")
       throw badRequest(`${kind} needs the installation`);
     const where = typeof cwd === "string" && cwd !== "" ? cwd : undefined;
-    return await runtime[kind](installation as AvailableInstallation, {
-      ...(where === undefined ? {} : { cwd: where }),
-    });
+    return {
+      runtime,
+      target: installation as AvailableInstallation,
+      options: where === undefined ? {} : { cwd: where },
+    };
   };
 
   const workspaceOpsDeps: WorkspaceOpsDeps = {
@@ -756,17 +762,24 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         brand: runtime.brand,
         execution: runtime.execution,
         placement: runtime.placement,
-        minVersion: runtime.minVersion,
-        verifiedPlatforms: runtime.verifiedPlatforms,
+        ...(runtime.minVersion === undefined
+          ? {}
+          : { minVersion: runtime.minVersion }),
+        ...(runtime.verifiedPlatforms === undefined
+          ? {}
+          : { verifiedPlatforms: runtime.verifiedPlatforms }),
         installation,
         refusedSessionOptions: runtime.refusedSessionOptions ?? {},
         resumedSessionOptions: runtime.resumedSessionOptions ?? {},
-        mcpToolsListChanged: runtime.mcpToolsListChanged,
-        manualCompaction: runtime.manualCompaction,
-        capabilities:
-          available === undefined || runtime.sessionCapabilities === undefined
-            ? undefined
-            : runtime.sessionCapabilities(available),
+        ...(runtime.mcpToolsListChanged === undefined
+          ? {}
+          : { mcpToolsListChanged: runtime.mcpToolsListChanged }),
+        ...(runtime.manualCompaction === undefined
+          ? {}
+          : { manualCompaction: runtime.manualCompaction }),
+        ...(available === undefined || runtime.sessionCapabilities === undefined
+          ? {}
+          : { capabilities: runtime.sessionCapabilities(available) }),
         has: {
           listModels: runtime.listModels !== undefined,
           authStatus: runtime.authStatus !== undefined,
@@ -776,16 +789,40 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       };
     },
     async commands(runtimeId, installation, cwd) {
-      return await readInventory(runtimeId, "commands", installation, cwd);
+      const { runtime, target, options } = inventoryArgs(
+        runtimeId,
+        "commands",
+        installation,
+        cwd,
+      );
+      return runtime.commands(target, options);
     },
     async skills(runtimeId, installation, cwd) {
-      return await readInventory(runtimeId, "skills", installation, cwd);
+      const { runtime, target, options } = inventoryArgs(
+        runtimeId,
+        "skills",
+        installation,
+        cwd,
+      );
+      return runtime.skills(target, options);
     },
     async mcpServers(runtimeId, installation, cwd) {
-      return await readInventory(runtimeId, "mcpServers", installation, cwd);
+      const { runtime, target, options } = inventoryArgs(
+        runtimeId,
+        "mcpServers",
+        installation,
+        cwd,
+      );
+      return runtime.mcpServers(target, options);
     },
     async tools(runtimeId, installation, cwd) {
-      return await readInventory(runtimeId, "tools", installation, cwd);
+      const { runtime, target, options } = inventoryArgs(
+        runtimeId,
+        "tools",
+        installation,
+        cwd,
+      );
+      return runtime.tools(target, options);
     },
     async models(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);

@@ -13,8 +13,7 @@ import {
   SessionUnavailableError,
   UnsupportedOptionError,
 } from "@botiverse/oar";
-import { errorMessage } from "../protocol";
-import { ErrorCode } from "../protocol";
+import { errorMessage, ErrorCode } from "@yuki/remote-protocol";
 
 export interface RefusalShape {
   readonly code: number;

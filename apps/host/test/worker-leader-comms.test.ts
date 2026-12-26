@@ -434,11 +434,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       expect(workerResults.emptyAsk?.refused).toBe(true);
       expect(workerResults.oversizedReport?.refused).toBe(true);
       expect(workerResults.report).toEqual({
-        text: "Report sent to the global Leader.",
+        text: "Report queued for the global Leader.",
         refused: false,
       });
       expect(workerResults.ask).toEqual({
-        text: "Question sent to the global Leader. End your turn if you are waiting for their reply.",
+        text: "Question queued for the global Leader. End your turn if you are waiting for their reply.",
         refused: false,
       });
 
@@ -670,11 +670,11 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       await waitRun(world, childTask.id, "completed", 1);
 
       expect(childResults.reportFallback).toEqual({
-        text: "Report sent to the global Leader.",
+        text: "Report queued for the global Leader.",
         refused: false,
       });
       expect(childResults.askFallback).toEqual({
-        text: "Question sent to the global Leader. End your turn if you are waiting for their reply.",
+        text: "Question queued for the global Leader. End your turn if you are waiting for their reply.",
         refused: false,
       });
 

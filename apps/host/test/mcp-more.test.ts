@@ -29,10 +29,10 @@ import {
   type McpChild,
   type SpawnSpec,
   type Spawner,
-} from "../src/mcp/backend";
-import { FrameReader, encodeFrame } from "../src/mcp/frame";
-import { startMcp } from "../src/mcp/index";
-import type { RemoteTool } from "../src/mcp/backend";
+} from "@yuki/machine-library/mcp/backend";
+import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
+import { startMcp } from "@yuki/machine-library/mcp";
+import type { RemoteTool } from "@yuki/machine-library/mcp/backend";
 import { createWire, type Wire } from "../src/pipe/wire-service";
 import { Store } from "../src/store";
 

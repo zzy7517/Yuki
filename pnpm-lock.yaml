@@ -289,6 +289,15 @@ importers:
       '@yuki/client-wire-proto':
         specifier: '*'
         version: link:../../packages/client-wire-proto
+      '@yuki/host-core':
+        specifier: '*'
+        version: link:../../packages/host-core
+      '@yuki/machine-library':
+        specifier: '*'
+        version: link:../../packages/machine-library
+      '@yuki/mcp-bridge':
+        specifier: '*'
+        version: link:../../packages/mcp-bridge
       '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
@@ -301,6 +310,9 @@ importers:
       '@yuki/remote':
         specifier: '*'
         version: link:../remote
+      '@yuki/remote-protocol':
+        specifier: '*'
+        version: link:../../packages/remote-protocol
       '@yuki/reposcan':
         specifier: '*'
         version: link:../../packages/reposcan
@@ -363,9 +375,18 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
+      '@yuki/machine-library':
+        specifier: '*'
+        version: link:../../packages/machine-library
+      '@yuki/mcp-bridge':
+        specifier: '*'
+        version: link:../../packages/mcp-bridge
       '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
+      '@yuki/remote-protocol':
+        specifier: '*'
+        version: link:../../packages/remote-protocol
       '@yuki/reposcan':
         specifier: '*'
         version: link:../../packages/reposcan
@@ -436,6 +457,45 @@ importers:
         specifier: 4.1.9
         version: 4.1.9(@types/node@22.19.19)(vite@8.4.0(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
+  packages/host-core:
+    dependencies:
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../client-contracts
+      '@yuki/client-wire-proto':
+        specifier: '*'
+        version: link:../client-wire-proto
+      '@yuki/reposcan':
+        specifier: '*'
+        version: link:../reposcan
+      '@yuki/runtimes':
+        specifier: '*'
+        version: link:../runtimes
+
+  packages/machine-library:
+    dependencies:
+      '@botiverse/oar':
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../client-contracts
+      '@yuki/host-core':
+        specifier: '*'
+        version: link:../host-core
+      '@yuki/reposcan':
+        specifier: '*'
+        version: link:../reposcan
+      '@yuki/runtimes':
+        specifier: '*'
+        version: link:../runtimes
+
+  packages/mcp-bridge:
+    dependencies:
+      '@botiverse/oar':
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+
   packages/places:
     dependencies:
       '@simple-git/argv-parser':
@@ -484,6 +544,21 @@ importers:
       vitest:
         specifier: 4.1.9
         version: 4.1.9(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
+
+  packages/remote-protocol:
+    dependencies:
+      '@botiverse/oar':
+        specifier: 0.159.1
+        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../client-contracts
+      '@yuki/reposcan':
+        specifier: '*'
+        version: link:../reposcan
+      '@yuki/runtimes':
+        specifier: '*'
+        version: link:../runtimes
 
   packages/reposcan:
     dependencies:

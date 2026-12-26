@@ -27,6 +27,7 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
       const rows = now[key];
       if (!Array.isArray(rows)) continue;
       const older = was[key];
+      if (older === rows) continue;
       if (!Array.isArray(older) || older.length !== rows.length) return true;
       for (let index = 0; index < rows.length; index++) {
         if (rowId(older[index]) !== rowId(rows[index])) return true;
@@ -39,4 +40,25 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
 /** What a listed row is called, for `rowsMoved`. */
 export function rowId(row: unknown): unknown {
   return (row as { id?: unknown } | null)?.id;
+}
+
+/** A patch to an unrelated target keeps the same task list reference. */
+export function noteDone(
+  previous: WireState,
+  next: WireState,
+  notify: (id: string) => void,
+): void {
+  const before = previous.targets?.tasks?.sections?.list;
+  const after = next.targets?.tasks?.sections?.list;
+  if (before === after || !Array.isArray(before) || !Array.isArray(after))
+    return;
+  const done = new Set<string>();
+  for (const task of before) {
+    if (task?.status === "done") done.add(task.id);
+  }
+  for (const task of after) {
+    if (task?.status !== "done" || task.archivedAt) continue;
+    const id = task.id;
+    if (typeof id === "string" && !done.has(id)) notify(id);
+  }
 }

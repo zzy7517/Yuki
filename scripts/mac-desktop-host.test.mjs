@@ -14,8 +14,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   DARWIN_NODE,
   NODE_VERSION,
@@ -30,7 +32,6 @@ import {
   hostLayout,
   isMachOHeader,
   launcherScript,
-  linkBrokerHostSource,
   verifyArchive,
 } from "./mac-desktop-host.mjs";
 
@@ -301,6 +302,80 @@ test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-m
   assert.throws(() => assertEmbeddedRemote(hostDir), /invalid program path/u);
 });
 
+test("an edit during a remote build preserves the previous program, relay and manifest", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "yuki-build-edit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = resolve(import.meta.dirname, "..");
+  const dist = join(root, "apps/remote/dist");
+  writeValidRemoteFixture(dist);
+  const put = (name, contents) => {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), contents);
+  };
+  put("scripts/remote.mjs", readFileSync(join(repo, "scripts/remote.mjs")));
+  put("apps/remote/package.json", '{"version":"1.0.0"}');
+  put(
+    "apps/remote/node_modules/@botiverse/oar/package.json",
+    '{"version":"1.0.0"}',
+  );
+  put("tsconfig.base.json", "{}");
+  put("apps/remote/tsconfig.json", '{"extends":"../../tsconfig.base.json"}');
+  put("apps/remote/src/main.ts", "console.log(__LIBRARY_MIGRATIONS__);");
+  put("apps/remote/src/relay-main.ts", "console.log('relay');");
+  put("packages/machine-library/src/library-migrations.json", '["test"]');
+  put("packages/machine-library/src/migrations/test.sql", "SELECT 1;");
+  for (const file of [
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml",
+    "patches/test.patch",
+    "LICENSE",
+  ]) {
+    put(file, "");
+  }
+  // Delay the edit until esbuild has consumed both entry graphs. Only the
+  // scratch checkout changes, and the real compiler writes all three builds.
+  const compiler = createRequire(
+    join(repo, "apps/remote/package.json"),
+  ).resolve("esbuild");
+  put("apps/remote/node_modules/esbuild/package.json", '{"main":"index.mjs"}');
+  put(
+    "apps/remote/node_modules/esbuild/index.mjs",
+    `
+    import { appendFileSync } from "node:fs";
+    import * as esbuild from ${JSON.stringify(pathToFileURL(compiler).href)};
+    export async function build(options) {
+      const result = await esbuild.build(options);
+      if (options.entryPoints[0].endsWith("relay-main.ts")) appendFileSync(process.env.EDIT, "\\n");
+      return result;
+    }
+  `,
+  );
+  for (const name of [
+    "apps/remote/src/main.ts",
+    "tsconfig.base.json",
+    "packages/machine-library/src/migrations/test.sql",
+  ]) {
+    const run = spawnSync(
+      process.execPath,
+      ["scripts/remote.mjs", "build", "--out", dist],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, HOME: root, EDIT: name },
+      },
+    );
+    assert.notEqual(run.status, 0, name);
+    assert.match(run.stderr, /changed during build/u);
+    assert.ok(run.stderr.includes(name), run.stderr);
+    assertEmbeddedRemote(root);
+    assert.equal(
+      readFileSync(join(dist, REMOTE_BUNDLE_FILES.program), "utf8"),
+      "module.exports = 'remote-program';\n",
+    );
+    assert.equal(readdirSync(dist).length, 3);
+  }
+});
+
 test("buildEmbeddedRemote builds fresh remote artifacts directly into Resources/host/apps/remote/dist and passes read-only verification", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-build-remote-"));
   t.after(() => {
@@ -323,6 +398,43 @@ test("buildEmbeddedRemote builds fresh remote artifacts directly into Resources/
   assertEmbeddedRemote(layout.host);
 });
 
+// Stage every production workspace package once, using only relocatable links between them.
+function stageHost(root, runtime) {
+  const staged = new Set();
+  function stage(source, dest) {
+    if (staged.has(source)) return;
+    staged.add(source);
+    const from = join(root, source);
+    cpSync(join(from, "src"), join(dest, "src"), { recursive: true });
+    const manifest = readFileSync(join(from, "package.json"), "utf8");
+    writeFileSync(join(dest, "package.json"), manifest);
+    for (const name of Object.keys(JSON.parse(manifest).dependencies ?? {})) {
+      const link = join(dest, "node_modules", name);
+      mkdirSync(dirname(link), { recursive: true });
+      if (name.startsWith("@yuki/")) {
+        const folder = name.split("/")[1];
+        const pkg = join(
+          runtime,
+          "node_modules/.pnpm",
+          folder,
+          "node_modules",
+          name,
+        );
+        stage(
+          (["remote", "relay"].includes(folder) ? "apps/" : "packages/") +
+            folder,
+          pkg,
+        );
+        symlinkSync(relative(dirname(link), pkg), link);
+      } else {
+        symlinkSync(join(from, "node_modules", name), link);
+      }
+    }
+  }
+
+  stage("apps/host", runtime);
+}
+
 test("relocated read-only Yuki.app host loads embedded remote bundle via bundleOf without scripts/", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-packaged-ro-e2e-"));
   const home = mkdtempSync(join(tmpdir(), "yuki-packaged-home-"));
@@ -334,39 +446,31 @@ test("relocated read-only Yuki.app host loads embedded remote bundle via bundleO
   const root = resolve(import.meta.dirname, "..");
   const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
 
-  function stage(source, dest) {
-    const from = join(root, source);
-    cpSync(join(from, "src"), join(dest, "src"), { recursive: true });
-    const manifest = readFileSync(join(from, "package.json"), "utf8");
-    writeFileSync(join(dest, "package.json"), manifest);
-    for (const name of Object.keys(JSON.parse(manifest).dependencies)) {
-      const link = join(dest, "node_modules", name);
-      mkdirSync(dirname(link), { recursive: true });
-      if (name === "@yuki/remote" || name === "@yuki/places") {
-        const folder = name.split("/")[1];
-        const pkg = join(
-          dest,
-          "node_modules/.pnpm",
-          folder,
-          "node_modules",
-          name,
-        );
-        stage(folder === "remote" ? "apps/remote" : "packages/places", pkg);
-        symlinkSync(relative(dirname(link), pkg), link);
-      } else {
-        symlinkSync(join(from, "node_modules", name), link);
-      }
-    }
-  }
-
-  stage("apps/host", layout.runtime);
-  cpSync(
-    join(root, "apps/remote/library-migrations.json"),
-    join(layout.runtime, "node_modules/@yuki/remote/library-migrations.json"),
-  );
-  linkBrokerHostSource(layout.runtime);
+  stageHost(root, layout.runtime);
   buildEmbeddedRemote(root, layout.remoteDist);
   assertEmbeddedRemote(layout.host);
+  const built = JSON.parse(
+    readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
+  );
+  for (const name of [
+    "tsconfig.base.json",
+    "apps/remote/tsconfig.json",
+    "packages/host-core/tsconfig.json",
+    "packages/host-core/src/json-columns.ts",
+    "packages/mcp-bridge/src/jsonrpc-bridge.ts",
+    "packages/machine-library/src/migrations/0025-mcp-catalog.sql",
+    "apps/remote/src/relay-main.ts",
+  ])
+    assert.equal(
+      built.inputs[name],
+      createHash("sha256")
+        .update(readFileSync(join(root, name)))
+        .digest("hex"),
+      name,
+    );
+  assert.ok(
+    !Object.keys(built.inputs).some((path) => path.startsWith("apps/host/")),
+  );
 
   const expectedMeta = JSON.parse(
     readFileSync(join(layout.remoteDist, REMOTE_BUNDLE_FILES.meta), "utf8"),
@@ -420,37 +524,7 @@ test("the relocated host loads its real entry and local broker outside the works
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const runtime = join(dir, "runtime");
   const root = resolve(import.meta.dirname, "..");
-  // Reproduce pnpm's private package directories without fetching anything.
-  function stage(source, dest) {
-    const from = join(root, source);
-    cpSync(join(from, "src"), join(dest, "src"), { recursive: true });
-    const manifest = readFileSync(join(from, "package.json"), "utf8");
-    writeFileSync(join(dest, "package.json"), manifest);
-    for (const name of Object.keys(JSON.parse(manifest).dependencies)) {
-      const link = join(dest, "node_modules", name);
-      mkdirSync(dirname(link), { recursive: true });
-      if (name === "@yuki/remote" || name === "@yuki/places") {
-        const folder = name.split("/")[1];
-        const pkg = join(
-          dest,
-          "node_modules/.pnpm",
-          folder,
-          "node_modules",
-          name,
-        );
-        stage(folder === "remote" ? "apps/remote" : "packages/places", pkg);
-        symlinkSync(relative(dirname(link), pkg), link);
-      } else {
-        symlinkSync(join(from, "node_modules", name), link);
-      }
-    }
-  }
-  stage("apps/host", runtime);
-  cpSync(
-    join(root, "apps/remote/library-migrations.json"),
-    join(runtime, "node_modules/@yuki/remote/library-migrations.json"),
-  );
-  linkBrokerHostSource(runtime);
+  stageHost(root, runtime);
   const moved = join(dir, "installed");
   renameSync(runtime, moved);
   const version = checkHostEntry(process.execPath, moved, dir);

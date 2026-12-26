@@ -18,13 +18,13 @@ import {
   McpFailure,
   type SpawnSpec,
   type Spawner,
-} from "../src/mcp/backend";
-import { FrameReader, encodeFrame } from "../src/mcp/frame";
-import { Catalog } from "../src/mcp/catalog";
-import { OAuth } from "../src/mcp/oauth";
-import { IDLE_MS, startMcp } from "../src/mcp";
-import { mergeMcpServers } from "../src/mcp/session";
-import type { RemoteTool } from "../src/mcp/backend";
+} from "@yuki/machine-library/mcp/backend";
+import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
+import { Catalog } from "@yuki/machine-library/mcp/catalog";
+import { OAuth } from "@yuki/machine-library/mcp/oauth";
+import { IDLE_MS, startMcp } from "@yuki/machine-library/mcp";
+import { mergeMcpServers } from "@yuki/machine-library/mcp/session";
+import type { RemoteTool } from "@yuki/machine-library/mcp/backend";
 import { createWire, type Wire } from "../src/pipe/wire-service";
 import { Store } from "../src/store";
 

@@ -308,6 +308,67 @@ const saidOf = (one: Daemon, sessionId: string, words: string): string[] =>
     );
 
 describe("the daemon", { timeout: 90_000 }, () => {
+  it("binds schedule snapshots, notifications and receipts to one host per connection", async () => {
+    const one = await daemon();
+    const a = await Client.open(one.paths.socket);
+    const b = await Client.open(one.paths.socket);
+    const bindA = { scope: "A", localIds: [] };
+    try {
+      expect((await a.ask("hello")).capabilities).toContain("schedules.bind");
+      await a.ask("schedules.bind", bindA);
+      await b.refuse(
+        "schedules.sync",
+        { schedules: [] },
+        ErrorCode.bad_request,
+      );
+      await b.ask("schedules.bind", { scope: "B", localIds: [] });
+      await b.refuse("schedules.bind", bindA, ErrorCode.bad_request);
+      const schedule = {
+        id: "private",
+        cwd: one.dir,
+        prompt: "check",
+        runtimeId: "scripted",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        status: "paused",
+      };
+      await a.ask("schedules.upsert", { schedule });
+      await a.refuse("schedules.sync", {}, ErrorCode.bad_request);
+      const { run } = await a.ask<{ run: { id: string } }>("schedules.runNow", {
+        id: schedule.id,
+      });
+      await b.ask("schedules.sync", { schedules: [] });
+      const ack = { ackRunIds: [run.id] };
+      expect(await b.ask("schedules.pullRuns", ack)).toEqual({
+        runs: [],
+        schedules: [],
+      });
+      const updates = (client: Client) =>
+        client.notes.filter((note) => note.method === "schedules.runUpdated");
+      expect(updates(b)).toEqual([]);
+      expect(updates(a)).toMatchObject([{ params: { run, scope: "A" } }]);
+      a.drop();
+      const again = await Client.open(one.paths.socket);
+      try {
+        await again.ask("schedules.bind", bindA);
+        expect(await again.ask("schedules.pullRuns")).toMatchObject({
+          runs: [run],
+          schedules: [schedule],
+        });
+        await again.ask("schedules.delete", { id: schedule.id });
+        expect(await again.ask("schedules.pullRuns", ack)).toEqual({
+          runs: [],
+          schedules: [],
+        });
+      } finally {
+        again.end();
+      }
+    } finally {
+      a.end();
+      b.end();
+    }
+  });
+
   it("owns a runtime library on the machine across host connections", async () => {
     const home = mkdtempSync(join(tmpdir(), "remote-lib-home-"));
     dirs.push(home);
@@ -485,6 +546,17 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "scripted",
     );
     await client.refuse("no-such-method", {}, ErrorCode.bad_request);
+    await client.refuse("constructor", {}, ErrorCode.bad_request);
+    await client.refuse(
+      "runtime.inventory",
+      { runtimeId: 3 },
+      ErrorCode.bad_request,
+    );
+    await client.refuse(
+      "session.attach",
+      { sessionId: "s", afterSeq: null },
+      ErrorCode.bad_request,
+    );
     await client.refuse(
       "session.attach",
       { sessionId: "s", afterSeq: "one" },
@@ -1664,6 +1736,23 @@ describe("the daemon", { timeout: 90_000 }, () => {
     await watcher.refuse(
       "session.attach",
       { sessionId: started.sessionId, afterSeq: -2 },
+      ErrorCode.bad_request,
+    );
+    await watcher.refuse(
+      "session.control",
+      {
+        sessionId: started.sessionId,
+        op: "prompt",
+        args: { input: { text: "malformed" } },
+      },
+      ErrorCode.bad_request,
+    );
+    await watcher.refuse(
+      "session.control",
+      {
+        sessionId: started.sessionId,
+        op: "not-an-op",
+      },
       ErrorCode.bad_request,
     );
     // The same control asked twice is one, answered as before; the same id with other arguments is refused.

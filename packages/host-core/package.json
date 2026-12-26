@@ -1,0 +1,31 @@
+{
+  "name": "@yuki/host-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared SQLite, wire dispatch, Git and directory primitives.",
+  "license": "Apache-2.0",
+  "exports": {
+    "./wire": "./src/wire.ts",
+    "./store": "./src/store.ts",
+    "./json-columns": "./src/json-columns.ts",
+    "./text": "./src/text.ts",
+    "./pipe/wire-service": "./src/pipe/wire-service.ts",
+    "./pipe/state-sender": "./src/pipe/state-sender.ts",
+    "./pipe/registry": "./src/pipe/registry.ts",
+    "./pipe/ring": "./src/pipe/ring.ts",
+    "./pipe/pacer": "./src/pipe/pacer.ts",
+    "./pipe/types": "./src/pipe/types.ts",
+    "./git": "./src/git.ts",
+    "./directories": "./src/directories.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@yuki/client-contracts": "*",
+    "@yuki/client-wire-proto": "*",
+    "@yuki/reposcan": "*",
+    "@yuki/runtimes": "*"
+  }
+}

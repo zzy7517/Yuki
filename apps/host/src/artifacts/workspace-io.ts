@@ -17,7 +17,7 @@ import type {
   ArtifactPullChunkRequest,
   ArtifactWriteWorkspaceReply,
   ArtifactWriteWorkspaceRequest,
-} from "@yuki/remote/protocol";
+} from "@yuki/remote-protocol";
 import {
   pullWorkspaceArtifactChunk,
   readWorkspaceArtifactLocal,
