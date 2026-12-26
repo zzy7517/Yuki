@@ -788,6 +788,7 @@ export function ConversationTimeline(props: {
             props.readOnly ? (
               <EmptyState
                 size="page"
+                width="wide"
                 status="empty"
                 loading={null}
                 error={null}
@@ -804,6 +805,7 @@ export function ConversationTimeline(props: {
             ) : (
               <EmptyState
                 size="page"
+                width="wide"
                 status="empty"
                 loading={null}
                 error={null}

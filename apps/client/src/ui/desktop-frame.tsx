@@ -1,4 +1,4 @@
-import type { ResizeEdge, WindowRef } from "nsh/desktop";
+import type { ResizeEdge, WindowRef, WindowState } from "nsh/desktop";
 import type { ViewProps, ViewStyle } from "nsh";
 import type { light } from "../components/theme";
 import { colorScheme, context, effect, Image, platform, View } from "nsh";
@@ -63,6 +63,59 @@ export const noWindowChrome: WindowChromeState = {
 export const WindowChrome = context<() => WindowChromeState>(
   () => noWindowChrome,
 );
+
+export type WindowBounds = WindowState["bounds"];
+
+/** Clamp overflowing axes into `visible`; returns `null` when the window already fits. */
+export function fitWindowBounds(
+  bounds: WindowBounds,
+  visible: WindowBounds,
+): WindowBounds | null {
+  if (
+    bounds.size.width <= 0 ||
+    bounds.size.height <= 0 ||
+    visible.size.width <= 0 ||
+    visible.size.height <= 0
+  )
+    return null;
+  const overflowX = bounds.size.width > visible.size.width;
+  const overflowY = bounds.size.height > visible.size.height;
+  if (!overflowX && !overflowY) return null;
+  return {
+    origin: {
+      x: overflowX ? visible.origin.x : bounds.origin.x,
+      y: overflowY ? visible.origin.y : bounds.origin.y,
+    },
+    size: {
+      width: overflowX ? visible.size.width : bounds.size.width,
+      height: overflowY ? visible.size.height : bounds.size.height,
+    },
+  };
+}
+
+/** Clamp an overflowing normal window once on startup without touching fitting or restored bounds. */
+export function useStartupWindowBoundsGuard(
+  win: Pick<WindowRef, "state" | "setBounds"> | undefined,
+) {
+  if (!win) return;
+  let checked = false;
+  effect(() => {
+    if (checked) return;
+    const state = win.state();
+    if (
+      !state?.display ||
+      !state.visible ||
+      state.minimized ||
+      state.bounds.size.width <= 0 ||
+      state.bounds.size.height <= 0
+    )
+      return;
+    checked = true;
+    if (state.mode !== "normal") return;
+    const fitted = fitWindowBounds(state.bounds, state.display.visibleBounds);
+    if (fitted) win.setBounds(fitted);
+  });
+}
 
 // Restoring a removed frame at
 // runtime crashes AppKit. A hidden title bar keeps its traffic lights, native

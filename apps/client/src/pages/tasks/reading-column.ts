@@ -9,8 +9,8 @@ import type { ChatWidth } from "../settings/appearance";
 const chatColumnCaps = {
   extraNarrow: 600,
   compact: 640,
-  standardNarrow: 720,
-  standard: 1040,
+  standardNarrow: 960,
+  standard: 1120,
 } as const;
 
 /**

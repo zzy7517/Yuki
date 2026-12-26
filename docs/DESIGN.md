@@ -184,7 +184,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | `border`    | `hair` 1、`thick` 2                                                                                     | 线宽                                                                                  |
 | `opacity`   | `disabled` 0.45、`muted` 0.7                                                                            | 不能用的、不是重点的                                                                  |
 | `focus`     | `ring`：线 2、偏移 2；`ringInset`：线 1、偏移 −1                                                        | 键盘焦点环，颜色是 `ring`；只有键盘焦点才画                                           |
-| `sizes`     | `sidebar` 288、`tabletList` 320、`rail` 64、`panel` 400、`header` 48、`sectionHeader` 40、`phoneNav` 64 | 壳的固定尺寸（§11）                                                                   |
+| `sizes`     | `sidebar` 288、`tabletList` 320、`rail` 64、`panel` 360、`header` 48、`sectionHeader` 40、`phoneNav` 64 | 壳的固定尺寸（§11）                                                                   |
 | `scrollbar` | `bar` 10、`inset` 2、`thumbMin` 32                                                                      | 应用自己画的滚动条（§8）：槽的宽、滑块四周的留白（滑块 6 宽、离边 2）、滑块最短的长度 |
 
 不是 token 的长度（一行的最小高、一列的宽、对话框的宽）是各自组件里有名字的常量，也在网格上（§15 的 `design-grid`）：`ui/dialog.tsx` 的 `dialogWidth`（`sm` 360、`md` 448、`lg` 560、`xl` 640），`ui/list-row.tsx` 的 `listRowHeight` 56，`ui/menu.tsx` 的 `menuWidth` 172，`components/menu.tsx` 的 `touchRow` 44，`ui/empty.tsx` 的 `emptyWidth`（`narrow` 320、`wide` 448），`pages/settings/settings.tsx` 的设置浮层 768 × 576、目录列 192。
@@ -569,6 +569,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - 搜不到东西的空状态只有一个按钮（§13）：项目页同时有搜索词、筛选和范围时，先给「清除搜索」，清了以后才给下一个（筛选、范围的控件一直在工具栏里）。
 
 ## 17. 决定记录
+
+**2026-12-26 · 调大桌面端默认窗口尺寸并适度放宽中间主内容区与开机默认页宽度（#437）。** `apps/client/nsh.json` 显式声明桌面主窗口默认尺寸 `1480 × 920`、最小尺寸 `640 × 480`、默认居中并开启 `restoreBounds: true` 持久化恢复；启动阶段经 `ui/desktop-frame.tsx` 的 `useStartupWindowBoundsGuard`（纯函数 `fitWindowBounds`）仅在普通窗口超出当前显示器 `visibleBounds` 时一次夹紧至可用工作区，避免小屏溢出同时完整保留用户已保存窗口尺寸与最大化/全屏态。三栏布局保留左栏默认 `288px`，右栏默认 `sizes.panel` 由 `400px` 收敛至 `360px`（拖拽区间仍为 `320–720px`，老用户已保存宽度不受影响；设置页 MCP/技能分栏上限独立保留为 `400px`），使默认桌面视口中间净宽达到 `832px`（1440 小屏夹紧后 `792px`）。对话默认阅读列上限（`pages/tasks/reading-column.ts`）由 `standard` `1040px` / 窄轨 `standardNarrow` `720px` 放宽至 `1120px` / `960px`（`extra-narrow` `600px` 与 `compact` `640px` 保持不变），任务总览列宽同步对齐至 `1120px`；开机默认 Leader 配置页（`pages/chat/global-leader-home.tsx`）由 `dialogWidth.sm`（`360px`）放宽至 `dialogWidth.lg`（`560px`），主对话整页空态描述统一采用 `width="wide"`（`448px`）。
 
 **2026-12-25 · 快捷键的按键只写一次，提示由 `keymap.label` 给出。** 对照 11 个同类工具的快捷键体系做的一版收敛，没有加新的快捷键，也没有做改键的界面。`mod+k`、`mod+s`、`mod+enter` 写进 `ui/behaviors/shortcuts.ts`，绑定和提示读同一个名字；`Button` 的 `shortcut` 收按键名；文案里的按键改成 `{{key}}`。修掉的：发送按钮的提示自己拼修饰键，只看 `platform.os`，在 Mac 的浏览器里显示 `Ctrl+⏎`，实际要按 `⌘`。随之变化的写法：Mac 上回车是 `↩`，和 `⌘↩` 一致；Windows、Linux 上是 `Enter`、`Ctrl+Enter`。Esc 和方向键不变。命令面板、可搜索的下拉、分支选择三处相同的方向键绑定合成 `bindListKeys`。侧栏搜索按钮的提示写上打开它的键；工作区编辑器的保存按钮和技能编辑器一样写出保存的键。新增 `key-label` 检查（§12、§15）。各家的对照和没有做的事见[快捷键调研](shortcuts-research.md)。**待用户确认**。
 

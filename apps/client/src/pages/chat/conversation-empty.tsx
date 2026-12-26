@@ -30,6 +30,7 @@ export function ConversationEmpty(props: {
   const page = () => (
     <EmptyState
       size="page"
+      width="wide"
       status={
         !props.captain
           ? "empty"

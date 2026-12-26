@@ -185,7 +185,7 @@ export const sizes = {
   /** Width that keeps a full conversation tree and its caption details visible. */
   wideListAt: 960,
   rail: 64,
-  panel: 400,
+  panel: 360,
   header: 48,
   sectionHeader: 40,
   phoneNav: 64,

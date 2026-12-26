@@ -43,6 +43,7 @@ import {
   windowCaption,
   trafficLightHeight,
   useDesktopFrame,
+  useStartupWindowBoundsGuard,
   useWindowBackdrop,
 } from "./src/ui/desktop-frame";
 import { WindowCaption } from "./src/ui/window-caption";
@@ -290,6 +291,7 @@ function App() {
   const c = computed(() => palette(colorScheme(), paletteId()));
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
+  useStartupWindowBoundsGuard(win);
   const translucent = () => layout() !== "phone" && desktopTranslucent();
   useWindowBackdrop(win, translucent);
   effect(() => Scrollbar.setTheme(scrollbarTheme(c())));

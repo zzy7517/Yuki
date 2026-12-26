@@ -111,7 +111,7 @@ export function GlobalLeaderHome(props: {
         }}
       >
         <View
-          style={{ width: "100%", maxWidth: dialogWidth.sm, gap: space[12] }}
+          style={{ width: "100%", maxWidth: dialogWidth.lg, gap: space[12] }}
         >
           <If
             when={ready() && (runtime() || choose() || !host.people().length)}
