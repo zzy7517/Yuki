@@ -102,10 +102,10 @@ export function taskTree(
     if (node.children.length) branches.push(node);
     node.visible =
       node.children.length > 0 ||
-      task.id === options.selected ||
       (ended
         ? options.history
-        : task.status !== "backlog" ||
+        : task.id === options.selected ||
+          task.status !== "backlog" ||
           !!task.parentId ||
           !!task.originTaskId ||
           options.backlog);

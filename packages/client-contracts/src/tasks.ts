@@ -337,9 +337,9 @@ export interface BoardTaskView {
   createdAt: number;
   /** Latest transition into done, only while done. Absent on older hosts or without a status record. */
   completedAt?: number;
-  /** Newest timeline entry, excluding maintenance that only touches the task row. Absent on older hosts. */
+  /** Newest active timeline entry, excluding maintenance and pure transitions into later/done/cancelled. Absent on older hosts. */
   lastActivityAt?: number;
-  /** Moves on every change, comment and artifact: the board is ordered by it, newest first. */
+  /** Moves on active changes, comments, and artifacts; pure transitions into later/done/cancelled preserve it so the board order does not jump. */
   updatedAt: number;
   /** Manually pinned by the user as high priority (decoupled from status / nextAction). */
   pinned?: boolean;

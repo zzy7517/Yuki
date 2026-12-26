@@ -60,11 +60,55 @@ test("only active rows and their ancestry stay, explicit parent beats origin, ar
   const tree = taskTree(tasks, defaults);
   expect(numbers(tree)).toEqual([2, 3, 4]);
   expect(numbers(tree, ["3"])).toEqual([2, 3]);
+  // Selecting a completed or cancelled task with no active children does not pin it into the default active list.
   expect(numbers(taskTree(tasks, { ...defaults, selected: "6" }))).toEqual([
-    6, 2, 3, 4,
+    2, 3, 4,
+  ]);
+  expect(numbers(taskTree(tasks, { ...defaults, selected: "5" }))).toEqual([
+    2, 3, 4,
   ]);
   expect(numbers(taskTree(tasks, { ...defaults, history: true }))).toEqual([
     6, 5, 2, 3, 4,
+  ]);
+});
+
+test("selected backlog stays visible while parked later tasks keep their original sort position", () => {
+  const tasks = [
+    row(10, {
+      status: "later",
+      createdAt: 100,
+      updatedAt: 100,
+      lastActivityAt: 100,
+    }),
+    row(20, {
+      status: "in_progress",
+      createdAt: 200,
+      updatedAt: 200,
+      lastActivityAt: 200,
+    }),
+    row(30, {
+      status: "backlog",
+      createdAt: 50,
+      updatedAt: 50,
+      lastActivityAt: 50,
+    }),
+    row(40, {
+      status: "todo",
+      createdAt: 150,
+      updatedAt: 150,
+      lastActivityAt: 150,
+    }),
+    row(41, {
+      parentId: "40",
+      status: "later",
+      createdAt: 120,
+      updatedAt: 120,
+      lastActivityAt: 120,
+    }),
+  ];
+  expect(numbers(taskTree(tasks, defaults))).toEqual([20, 40, 41, 10]);
+  expect(numbers(taskTree(tasks, { ...defaults, selected: "30" }))).toEqual([
+    20, 40, 41, 10, 30,
   ]);
 });
 
