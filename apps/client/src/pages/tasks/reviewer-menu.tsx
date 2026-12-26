@@ -1,5 +1,6 @@
 import {
   configuredTiers,
+  dispatchTiersForMachine,
   type DefaultBugReviewer,
   type TaskBoardSettings,
   type TaskDispatchTier,
@@ -26,7 +27,10 @@ export function ReviewerMenu(props: {
   const picking = signal(false);
   const tiers = () =>
     configuredTiers(
-      host.section<TaskBoardSettings>("tasks", "settings")?.dispatchTiers ?? {},
+      dispatchTiersForMachine(
+        host.section<TaskBoardSettings>("tasks", "settings"),
+        props.machineId,
+      ),
     );
   const fallback = () =>
     uiText(props.settings ? "bugReviewAuto" : "bugReviewDefault");
@@ -38,7 +42,10 @@ export function ReviewerMenu(props: {
     const machine = agent.machineId ?? host.primaryId();
     return [
       agent.name,
-      props.settings && machine && host.names.machine?.(machine),
+      props.settings &&
+        !props.machineId &&
+        machine &&
+        host.names.machine?.(machine),
     ]
       .filter(Boolean)
       .join(" · ");

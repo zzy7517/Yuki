@@ -1,12 +1,18 @@
 import { assert, describe, expect, it } from "vitest";
 import {
+  defaultBugReviewerForMachine,
+  dispatchTiersForMachine,
+  isDefaultBugReviewerByHost,
+  isTaskDispatch,
   isTaskDispatchTiers,
+  isTaskDispatchTiersByHost,
   type ConversationResults,
   type TaskResults,
   type TaskDispatchTiersConfig,
 } from "@yuki/client-contracts";
+import type { Agents } from "../src/agents";
 import type { ProjectRecord } from "../src/projects";
-import { workerRuntime } from "../src/tasks/worker-runtime";
+import { reviewResolver, workerRuntime } from "../src/tasks/worker-runtime";
 import { toolsAt, toolsOf } from "./tools";
 import { CLAUDE, World, registryOf, runtimeOf, until } from "./world";
 
@@ -41,7 +47,28 @@ describe("dispatch tiers", () => {
     expect(isTaskDispatchTiers(config)).toBe(true);
     expect(
       isTaskDispatchTiers({
+        simple: [{ agentId: "agent-1" }, candidate],
         complex: [{ runtime: "acp.custom", model: null, thinkingLevel: null }],
+      }),
+    ).toBe(true);
+    expect(
+      isTaskDispatchTiersByHost({
+        "m-local": { simple: [{ agentId: "agent-1" }] },
+        "m-dev": { ultra: [{ runtime: "codex" }] },
+      }),
+    ).toBe(true);
+    expect(
+      isDefaultBugReviewerByHost({
+        "m-local": { agentId: "agent-1" },
+        "m-dev": { tier: "ultra" },
+        "m-box": null,
+      }),
+    ).toBe(true);
+    expect(
+      isTaskDispatch({
+        ...dispatch,
+        agentId: "agent-1",
+        agentName: "Ada",
       }),
     ).toBe(true);
     for (const bad of [
@@ -54,6 +81,9 @@ describe("dispatch tiers", () => {
         1,
         null,
         {},
+        { agentId: "" },
+        { agentId: " a1 " },
+        { agentId: "a1", runtime: "claude" },
         { runtime: "fake" },
         { ...candidate, model: "codex:m" },
         { ...candidate, model: "claude:" },
@@ -65,6 +95,64 @@ describe("dispatch tiers", () => {
     ]) {
       expect(isTaskDispatchTiers(bad), JSON.stringify(bad)).toBe(false);
     }
+    expect(isTaskDispatchTiersByHost({ "": {} })).toBe(false);
+    expect(
+      isDefaultBugReviewerByHost({
+        "m-local": { agentId: "a1", tier: "simple" },
+      }),
+    ).toBe(false);
+    expect(isTaskDispatch({ ...dispatch, agentId: "", agentName: "Ada" })).toBe(
+      false,
+    );
+  });
+
+  it("resolves per-host dispatch tiers and default bug reviewers with legacy fallback", () => {
+    const legacyOnly = {
+      dispatchTiers: { simple: [candidate] },
+      dispatchTiersByHost: {},
+      defaultBugReviewer: { agentId: "local-agent" } as const,
+      defaultBugReviewerByHost: {},
+    };
+    const agentMachine = (id: string) =>
+      id === "local-agent"
+        ? "m-local"
+        : id === "dev-agent"
+          ? "m-dev"
+          : undefined;
+    expect(dispatchTiersForMachine(legacyOnly, "m-local")).toEqual({
+      simple: [candidate],
+    });
+    expect(dispatchTiersForMachine(legacyOnly, "m-dev")).toEqual({
+      simple: [candidate],
+    });
+    // Legacy agentId applies only on its own machine; other machines safely fall back to null.
+    expect(
+      defaultBugReviewerForMachine(legacyOnly, "m-local", agentMachine),
+    ).toEqual({ agentId: "local-agent" });
+    expect(
+      defaultBugReviewerForMachine(legacyOnly, "m-dev", agentMachine),
+    ).toBeNull();
+
+    // Explicit per-host empty tiers ({}) and null reviewer override legacy values without touching other hosts.
+    const overridden = {
+      ...legacyOnly,
+      dispatchTiersByHost: { "m-dev": { simple: [] } },
+      defaultBugReviewer: { tier: "simple" } as const,
+      defaultBugReviewerByHost: { "m-local": null },
+    };
+    expect(dispatchTiersForMachine(overridden, "m-dev")).toEqual({
+      simple: [],
+    });
+    expect(dispatchTiersForMachine(overridden, "m-local")).toEqual({
+      simple: [candidate],
+    });
+    expect(
+      defaultBugReviewerForMachine(overridden, "m-local", agentMachine),
+    ).toBeNull();
+    // Legacy tier reviewer does not apply on m-dev because m-dev cleared simple.
+    expect(
+      defaultBugReviewerForMachine(overridden, "m-dev", agentMachine),
+    ).toBeNull();
   });
 
   it("filters by the chosen Git machine before drawing equal intervals and respects parent placement", async () => {
@@ -409,6 +497,456 @@ describe("dispatch tiers", () => {
         }
         await world.call("tasks", "setSettings", { dispatchTiers: {} });
         expect(JSON.stringify(await list())).not.toMatch(/\btier\b/u);
+      } finally {
+        await server.close();
+      }
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("isolates per-host dispatch tiers, preserves named agent identity, and safely filters deleted or cross-machine agents", async () => {
+    const project: ProjectRecord = {
+      id: "git",
+      name: "Repo",
+      kind: "project",
+      mode: "git",
+      machineId: null,
+      ownerAgentId: null,
+      archived: false,
+      shareReports: false,
+      adhdMode: false,
+      rustAcceleration: "disabled",
+      description: "",
+      directories: [],
+      primary: null,
+      repos: [],
+      checkouts: [],
+      createdAt: 0,
+      updatedAt: 0,
+      machineConfigs: ["local", "remote"].map((machineId) => ({
+        machineId,
+        projectId: "git",
+        defaultAgentId: null,
+        rustAcceleration: "disabled",
+        lastUsedAt: null,
+        updatedAt: 0,
+      })),
+    };
+    const agentMap = new Map([
+      [
+        "ada-local",
+        {
+          id: "ada-local",
+          name: "Ada",
+          runtime: "claude" as const,
+          model: "claude:sonnet",
+          thinkingLevel: "high",
+          machineId: "local",
+          systemRole: null,
+        },
+      ],
+      [
+        "bob-remote",
+        {
+          id: "bob-remote",
+          name: "Bob",
+          runtime: "codex" as const,
+          model: "codex:o3",
+          thinkingLevel: "medium",
+          machineId: "remote",
+          systemRole: null,
+        },
+      ],
+      [
+        "captain-local",
+        {
+          id: "captain-local",
+          name: "Captain",
+          runtime: "claude" as const,
+          model: "claude:opus",
+          thinkingLevel: null,
+          machineId: "local",
+          systemRole: "captain",
+        },
+      ],
+    ]);
+    const tiersByMachine: Record<string, TaskDispatchTiersConfig> = {
+      local: {
+        simple: [
+          { agentId: "deleted-agent" },
+          { agentId: "captain-local" },
+          { agentId: "bob-remote" },
+          { agentId: "ada-local" },
+        ],
+      },
+      remote: {
+        complex: [{ agentId: "bob-remote" }],
+      },
+    };
+    const resolveCalls: unknown[] = [];
+    const resolve = workerRuntime(
+      {
+        has: () => false,
+        resolve: async (input) => {
+          resolveCalls.push(input);
+          throw new Error("should not create runtime binding for named agent");
+        },
+      },
+      {
+        get: (id: string) => agentMap.get(id) as never,
+        list: () => [...agentMap.values()] as never,
+        require: (id: string) => {
+          const found = agentMap.get(id);
+          if (!found) throw new Error(`missing agent ${id}`);
+          return found as never;
+        },
+      },
+      { get: () => project },
+      "local",
+      {
+        read: (machineId) =>
+          machineId ? (tiersByMachine[machineId] ?? {}) : {},
+        random: () => 0,
+        hostRuntimes: async (machine) =>
+          machine === "local"
+            ? [
+                {
+                  id: "claude",
+                  label: "Claude",
+                  status: "available",
+                  models: [],
+                },
+              ]
+            : [
+                {
+                  id: "codex",
+                  label: "Codex",
+                  status: "available",
+                  models: [],
+                },
+              ],
+      },
+    );
+
+    // Local machine skips deleted, systemRole, and cross-machine agents, selecting Ada directly without bindings.resolve.
+    const localPick = await resolve(
+      { tier: "simple", machine: "local" },
+      "git",
+      "leader",
+    );
+    expect(localPick).toEqual({
+      id: "ada-local",
+      dispatch: {
+        tier: "simple",
+        agentId: "ada-local",
+        agentName: "Ada",
+        runtime: "claude",
+        model: "claude:sonnet",
+        thinkingLevel: "high",
+      },
+    });
+    expect(resolveCalls).toHaveLength(0);
+
+    // Remote machine uses its own complex tier and rejects local-only simple tier.
+    const remotePick = await resolve(
+      { tier: "complex", machine: "remote" },
+      "git",
+      "leader",
+    );
+    expect(remotePick).toEqual({
+      id: "bob-remote",
+      dispatch: {
+        tier: "complex",
+        agentId: "bob-remote",
+        agentName: "Bob",
+        runtime: "codex",
+        model: "codex:o3",
+        thinkingLevel: "medium",
+      },
+    });
+    await expect(
+      resolve({ tier: "simple", machine: "remote" }, "git", "leader"),
+    ).rejects.toThrow(/Configured tiers: complex$/u);
+
+    // Per-host reviewResolver resolves each host's default reviewer and prefers heterogeneous named agent in tiers.
+    const reviewerByHost: Record<
+      string,
+      { agentId: string } | { tier: "simple" | "complex" } | null
+    > = {
+      local: { tier: "simple" },
+      remote: { agentId: "bob-remote" },
+    };
+    const fakeAgents = {
+      get: (id: string) => agentMap.get(id),
+      list: () => [...agentMap.values()],
+      require: (id: string) => {
+        const found = agentMap.get(id);
+        if (!found) throw new Error(`missing agent ${id}`);
+        return found;
+      },
+    } as unknown as Agents;
+    const resolveReview = reviewResolver(
+      {
+        has: () => false,
+        resolve: async () => {
+          throw new Error("should not create runtime binding");
+        },
+      },
+      fakeAgents,
+      "local",
+      {
+        read: (machineId) =>
+          machineId ? (tiersByMachine[machineId] ?? {}) : {},
+        random: () => 0,
+        hostRuntimes: async (machine) =>
+          machine === "local"
+            ? [
+                {
+                  id: "claude",
+                  label: "Claude",
+                  status: "available",
+                  models: [],
+                },
+              ]
+            : [
+                {
+                  id: "codex",
+                  label: "Codex",
+                  status: "available",
+                  models: [],
+                },
+              ],
+      },
+      (machineId) => reviewerByHost[machineId] ?? null,
+    );
+    const remoteReview = await resolveReview({ enabled: true }, "bob-remote");
+    expect(remoteReview.agentId).toBe("bob-remote");
+    expect(remoteReview.spec.assignee).toBe("bob-remote");
+    const localReview = await resolveReview({ enabled: true }, "ada-local");
+    expect(localReview.agentId).toBe("ada-local");
+    expect(localReview.dispatch).toMatchObject({
+      tier: "simple",
+      agentId: "ada-local",
+      agentName: "Ada",
+    });
+  });
+
+  it("persists per-host dispatchTiersByHost and defaultBugReviewerByHost, validates machine ownership, and keeps legacy fallback", async () => {
+    const world = await World.start({
+      runtimes: registryOf(
+        CLAUDE,
+        runtimeOf("codex", () => {}),
+      ),
+      taskRuns: false,
+    });
+    try {
+      const remoteId = "m-remote-test";
+      const ada = await world.agent("Ada");
+      const localId = ada.machineId;
+      if (!localId)
+        throw new Error("expected primary machineId on local agent");
+      const bob = await world.agent("Bob", "codex");
+      const temp = await world.agent("Temp");
+
+      // 1. Legacy global settings still work and act as fallback for hosts without explicit overrides.
+      await world.call("tasks", "setSettings", {
+        dispatchTiers: { simple: [{ runtime: "claude" }] },
+        defaultBugReviewer: { tier: "simple" },
+      });
+
+      // 2. Per-host write on localId stores named agent + runtime and isolates from remoteId.
+      const savedLocal = await world.call<TaskResults["setSettings"]>(
+        "tasks",
+        "setSettings",
+        {
+          dispatchTiersByHost: {
+            [localId]: {
+              simple: [{ agentId: ada.id }, { agentId: temp.id }],
+              complex: [
+                { agentId: bob.id },
+                { runtime: "claude", model: "tiny" },
+              ],
+            },
+          },
+          defaultBugReviewerByHost: {
+            [localId]: { tier: "complex" },
+          },
+        },
+      );
+      expect(savedLocal.settings.dispatchTiersByHost?.[localId]).toEqual({
+        simple: [{ agentId: ada.id }, { agentId: temp.id }],
+        complex: [{ agentId: bob.id }, { runtime: "claude", model: "tiny" }],
+      });
+      expect(savedLocal.settings.defaultBugReviewerByHost?.[localId]).toEqual({
+        tier: "complex",
+      });
+
+      // Deleting an agent already saved in a tier does not block editing other tiers or removing candidates.
+      await world.call("agents", "delete", { agentId: temp.id });
+      const afterDeleteEdit = await world.call<TaskResults["setSettings"]>(
+        "tasks",
+        "setSettings",
+        {
+          dispatchTiersByHost: {
+            [localId]: {
+              simple: [{ agentId: ada.id }, { agentId: temp.id }],
+              normal: [{ runtime: "codex" }],
+              complex: [
+                { agentId: bob.id },
+                { runtime: "claude", model: "tiny" },
+              ],
+            },
+          },
+        },
+      );
+      expect(
+        afterDeleteEdit.settings.dispatchTiersByHost?.[localId]?.normal,
+      ).toEqual([{ runtime: "codex" }]);
+      // Cleaning up the deleted agent and keeping only Ada works too.
+      await world.call("tasks", "setSettings", {
+        dispatchTiersByHost: {
+          [localId]: {
+            simple: [{ agentId: ada.id }],
+            complex: [
+              { agentId: bob.id },
+              { runtime: "claude", model: "tiny" },
+            ],
+          },
+        },
+      });
+
+      // 3. Rejects assigning a local agent onto another host's dispatch tiers or default reviewer.
+      await expect(
+        world.call("tasks", "setSettings", {
+          dispatchTiersByHost: {
+            [remoteId]: { simple: [{ agentId: ada.id }] },
+          },
+        }),
+      ).rejects.toThrow(/selected machine/u);
+      await expect(
+        world.call("tasks", "setSettings", {
+          defaultBugReviewerByHost: {
+            [remoteId]: { agentId: ada.id },
+          },
+        }),
+      ).rejects.toThrow(/selected machine/u);
+
+      // 4. Writing remoteId merges by machineId and does not clobber localId.
+      const savedRemote = await world.call<TaskResults["setSettings"]>(
+        "tasks",
+        "setSettings",
+        {
+          dispatchTiersByHost: {
+            [remoteId]: { complex: [{ runtime: "codex" }] },
+          },
+          defaultBugReviewerByHost: {
+            [remoteId]: { tier: "complex" },
+          },
+        },
+      );
+      expect(
+        savedRemote.settings.dispatchTiersByHost?.[localId]?.simple,
+      ).toEqual([{ agentId: ada.id }]);
+      expect(savedRemote.settings.dispatchTiersByHost?.[remoteId]).toEqual({
+        complex: [{ runtime: "codex" }],
+      });
+
+      // 5. Clearing complex on localId resets ONLY localId's defaultBugReviewer to null, keeping remoteId's intact.
+      const clearedLocal = await world.call<TaskResults["setSettings"]>(
+        "tasks",
+        "setSettings",
+        {
+          dispatchTiersByHost: {
+            [localId]: { simple: [{ agentId: ada.id }], complex: [] },
+          },
+        },
+      );
+      expect(
+        clearedLocal.settings.defaultBugReviewerByHost?.[localId],
+      ).toBeNull();
+      expect(
+        clearedLocal.settings.defaultBugReviewerByHost?.[remoteId],
+      ).toEqual({
+        tier: "complex",
+      });
+
+      // 6. Dispatching a task with tier=simple on localId resolves named agent Ada (not a runtimeOnly binding).
+      const { project } = await world.project();
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: bob.id });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
+      const server = await world.host.product.tasks.serveConversationTools(
+        bob.id,
+        globalLeader.conversationId,
+      );
+      assert.isDefined(server);
+      try {
+        const tools = toolsAt(server.server);
+        // 6a. Custom dispatchPrompt updates live tool schema & fresh MCP instructions, and clears back to defaults.
+        const customPrompt =
+          "Use simple for docs/tests, complex for cross-module refactors.";
+        await expect(
+          world.call("tasks", "setSettings", {
+            dispatchPrompt: "a".repeat(2001),
+          }),
+        ).rejects.toThrow(/dispatchPrompt/u);
+        const promptSaved = await world.call<TaskResults["setSettings"]>(
+          "tasks",
+          "setSettings",
+          { dispatchPrompt: `  ${customPrompt}  ` },
+        );
+        expect(promptSaved.settings.dispatchPrompt).toBe(customPrompt);
+        const updatedDraft = await draft(tools);
+        expect(
+          JSON.stringify(updatedDraft.inputSchema.properties.tier),
+        ).toContain(customPrompt);
+        expect(
+          JSON.stringify(updatedDraft.inputSchema.properties.tier),
+        ).not.toContain("small edits");
+        const freshServer =
+          await world.host.product.tasks.serveConversationTools(
+            bob.id,
+            globalLeader.conversationId,
+          );
+        assert.isDefined(freshServer);
+        try {
+          const freshInit = await toolsAt(freshServer.server).initialize();
+          expect(freshInit.instructions).toContain(customPrompt);
+        } finally {
+          await freshServer.close();
+        }
+        // Clearing custom prompt restores the built-in tier descriptions immediately.
+        const clearedPrompt = await world.call<TaskResults["setSettings"]>(
+          "tasks",
+          "setSettings",
+          { dispatchPrompt: "   " },
+        );
+        expect(clearedPrompt.settings.dispatchPrompt).toBe("");
+        expect(
+          JSON.stringify((await draft(tools)).inputSchema.properties.tier),
+        ).toContain("small edits");
+
+        const reply = await tools.call("draft_task", {
+          ...spec,
+          project: project.id,
+          tier: "simple",
+        });
+        expect(reply.refused).toBe(false);
+        expect(reply.text).toContain("agent=Ada");
+        const row = () =>
+          world
+            .timeline(globalLeader.conversationId)
+            .find((item) => item.kind === "task_draft");
+        await until(() => Boolean(row()), "named agent draft");
+        expect(row()?.data.assignee).toBe(ada.id);
+        expect(row()?.data.dispatch).toMatchObject({
+          tier: "simple",
+          agentId: ada.id,
+          agentName: "Ada",
+          runtime: "claude",
+        });
       } finally {
         await server.close();
       }

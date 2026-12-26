@@ -463,7 +463,11 @@ function SettingsSession(props: SettingsProps) {
                 </SmoothScroll>
               </If>
               <If when={current() === "Tasks"}>
-                <TaskSettings phone={phone()} header={pageHeader(current())} />
+                <TaskSettings
+                  scope={scope}
+                  phone={phone()}
+                  header={pageHeader(current())}
+                />
               </If>
               <If when={current() === "Memory"}>
                 <MemoryPage phone={phone()} header={pageHeader(current())} />

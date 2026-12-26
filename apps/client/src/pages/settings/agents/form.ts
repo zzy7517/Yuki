@@ -5,6 +5,7 @@ import type {
   AgentRuntimeInfo,
   AgentView,
   MachineView,
+  TaskTierRuntimeCandidate,
   ThinkingLevel,
 } from "@yuki/client-contracts";
 import {
@@ -64,6 +65,8 @@ export interface AgentEditorProps {
   id?: string;
   initial?: AgentView | undefined;
   initialRuntime?: AgentRuntime | undefined;
+  /** Pre-fill a bare runtime candidate when editing a dispatch tier entry. */
+  initialRuntimeSpec?: TaskTierRuntimeCandidate | undefined;
   fixedMachine?: boolean;
   memory?: boolean;
   /**
@@ -86,6 +89,8 @@ export interface AgentEditorProps {
   machineId?: string | undefined;
   /** An agent once it is made, before the form closes: whoever opened the form for one takes it up. */
   onCreated?: (agent: AgentView) => void;
+  /** Return the bare runtime specification directly instead of resolving a runtime binding. */
+  onSelectRuntime?: (choice: TaskTierRuntimeCandidate) => void;
 }
 
 /**
@@ -104,11 +109,19 @@ export function createAgentForm(props: AgentEditorProps) {
   const saved = props.id ? host.agent(props.id) : undefined;
   const initial = saved ?? props.initial;
   const runtimeOnly = props.mode === "runtime";
+  const spec = props.initialRuntimeSpec;
+  const specModel =
+    spec?.model && spec.model.trim()
+      ? spec.model.includes(":")
+        ? spec.model
+        : `${spec.runtime}:${spec.model}`
+      : "";
   const name = signal(saved?.name ?? "");
   const instructions = signal(saved?.instructions ?? "");
-  const model = signal(initial?.model ?? "");
+  const model = signal(spec ? specModel : (initial?.model ?? ""));
   const runtime = signal<AgentRuntime>(
     props.initialRuntime ??
+      spec?.runtime ??
       initial?.runtime ??
       (props.memory ? "claude" : AGENT_RUNTIMES[0]),
   );
@@ -116,7 +129,9 @@ export function createAgentForm(props: AgentEditorProps) {
   const machineId = signal<string | null>(
     props.machineId ?? initial?.machineId ?? null,
   );
-  const thinking = signal<ThinkingLevel | null>(initial?.thinkingLevel ?? null);
+  const thinking = signal<ThinkingLevel | null>(
+    spec ? (spec.thinkingLevel ?? null) : (initial?.thinkingLevel ?? null),
+  );
   /** The level the last change of model or runtime cleared, because the new one does not take it. */
   const thinkingCleared = signal<ThinkingLevel | undefined>(undefined);
   const busy = signal(false);
@@ -442,7 +457,7 @@ export function createAgentForm(props: AgentEditorProps) {
   }
   // Start with the first known runtime. Only move an automatic choice when the
   // machine has said another runtime can run.
-  let automatic = creating && !initial && !props.initialRuntime;
+  let automatic = creating && !initial && !props.initialRuntime && !spec;
   // A Leader's form passes over what cannot be one as it does over what cannot run.
   // If no available runtime is found yet and the initial default is missing, step onto an
   // installed runtime (e.g. needs sign-in) so an uninstalled default does not leak into the field.
@@ -511,6 +526,15 @@ export function createAgentForm(props: AgentEditorProps) {
   async function save() {
     if (!canSave()) return;
     if (runtimeOnly) {
+      if (props.onSelectRuntime) {
+        props.onSelectRuntime({
+          runtime: runtime(),
+          model: runtimeModel(),
+          thinkingLevel: thinking(),
+        });
+        close();
+        return;
+      }
       busy.set(true);
       const result = await host.action(() =>
         host.call<AgentResults["resolveRuntime"]>("agents", "resolveRuntime", {

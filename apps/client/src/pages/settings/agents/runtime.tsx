@@ -2,6 +2,7 @@ import {
   AGENT_RUNTIMES,
   type AgentView,
   type MachineView,
+  type TaskTierRuntimeCandidate,
 } from "@yuki/client-contracts";
 import {
   Button,
@@ -184,6 +185,8 @@ export function RuntimePicker(
   props: PickerProps & {
     onClose: () => void;
     beforeChoices?: () => JSX.Element;
+    initialRuntimeSpec?: TaskTierRuntimeCandidate | undefined;
+    onSelectRuntime?: (choice: TaskTierRuntimeCandidate) => void;
   },
 ) {
   const host = useHost();
@@ -384,12 +387,28 @@ export function RuntimePicker(
           phone={!!props.phone}
           machineId={props.machineId}
           initial={
-            page() === "runtime" && !runtimeMatch() ? initial() : undefined
+            page() === "runtime" && !runtimeMatch() && !props.initialRuntimeSpec
+              ? initial()
+              : undefined
           }
           initialRuntime={page() === "runtime" ? runtimeMatch() : undefined}
+          initialRuntimeSpec={
+            page() === "runtime" && !runtimeMatch()
+              ? props.initialRuntimeSpec
+              : undefined
+          }
           fixedMachine={!!props.machineId}
           memory={!!props.memory}
           leader={forLeader()}
+          onSelectRuntime={
+            page() === "runtime" && props.onSelectRuntime
+              ? (choice) => {
+                  if (props.disabled) return;
+                  props.onSelectRuntime?.(choice);
+                  props.onClose();
+                }
+              : undefined
+          }
           onCreated={(agent) => select(agent.id)}
           onClose={props.onClose}
         />
