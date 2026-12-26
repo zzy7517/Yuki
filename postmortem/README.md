@@ -91,3 +91,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 037  | 2026-12-26 | [点击左侧收件箱草稿或旧对话条目时误跳到无关的临时聊天](037-inbox-archived-chat-redirect.md)                   | #457          |
 | 038  | 2026-12-26 | [项目归档或删除后，远端仍保留启用的定时计划](038-remote-schedule-after-archive.md)                            | `c3622aa8`    |
 | 039  | 2026-12-26 | [隐藏未跟踪文件后，清理工作树会误删新文件](039-hidden-untracked-files-lost.md)                                | 本地排查      |
+| 040  | 2026-12-26 | [搁置任务选择「不回答」后没有继续](040-parked-question-skip-stalled.md)                                       | 本地排查      |

@@ -407,13 +407,13 @@ export class TaskQuestions {
       const task = board.find(row.task_id);
       if (task === undefined)
         return { interaction: viewOf(this.#row(id)!), answered: true };
-      // The run that asked is still going, and is told in its turn: the task is worked on again,
-      // as it is when the user answers. One that ended leaves the task as it stands until the run
-      // these words wake starts.
+      // A parked lane cannot start until the user wakes it. A blocked lane can
+      // transition at next start unless it is continuing the current turn.
       if (
-        (task.status === "blocked" || task.status === "later") &&
         !board.isPlan(task.id) &&
-        runner.workingRunOf(task.id)?.id === row.run_id
+        (task.status === "later" ||
+          (task.status === "blocked" &&
+            runner.workingRunOf(task.id)?.id === row.run_id))
       )
         board.update(task.id, { status: "in_progress" }, USER);
       await runner.tell(task.id, notAnsweredText(row.prompt));

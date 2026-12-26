@@ -8564,6 +8564,37 @@ describe("a task's question to the user", () => {
     }
   });
 
+  it("resumes a parked task once when the user skips a question after the run ended", async () => {
+    const ada = model(asks("Choose a name?"), finishes("Picked a name."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      await world.follow("inbox");
+      const made = await task({ title: "Choose name" });
+      await page(world, made.id);
+      const first = await runIs(world, made.id, "completed");
+      const { id } = pendingIn(world);
+      await world.call("tasks", "update", { taskId: made.id, status: "later" });
+      await taskIs(world, made.id, "later");
+      expect((await answer(world, id, { kind: "none" })).answered).toBe(true);
+      expect(world.host.product.tasks.board.detail(made.id)?.status).not.toBe(
+        "later",
+      );
+      expect((await answer(world, id, { kind: "none" })).answered).toBe(false);
+      expect(await runsAre(world, made.id, 2, "completed")).toMatchObject({
+        sessionId: first.sessionId,
+        continuesRunId: first.id,
+      });
+      expect(ada.told).toHaveLength(2);
+      expect(ada.told[1]?.input).toContain("The user did not answer");
+      await taskIs(world, made.id, "in_review");
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("goes on alone when the user says they will not answer", async () => {
     const ada = model(
       asks("Which name should the file have?"),
