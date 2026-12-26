@@ -6,7 +6,7 @@ const ada = "Context 50% · 64.0K / 128.0K tokens";
 for (const width of [1440, 834] as const) {
   test(`the composer status bar shows only the active agent's context ring at ${width}px without duplicating member cards in the right panel`, async () => {
     const app = await open(fixture, { width, height: 900, locale: "en-US" });
-    if (width === 834) await app.press("label:Panel");
+    if (width === 834) expect(app.shows("label:Panel")).toBe(false);
     expect(app.shows(`label:${ada}`)).toBe(true);
     expect(app.shows("id:composer-metric-context")).toBe(true);
     expect(app.shows("id:composer-metric-context >> text:50%")).toBe(false);

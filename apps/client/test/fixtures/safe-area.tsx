@@ -118,8 +118,10 @@ function Fixture() {
   host.state.update((s) => ({
     ...s,
     status: "open",
+    ops: ["artifacts.list"],
     targets: {
       ...s.targets,
+      artifacts: { sections: { list: [] }, revisions: {}, version: 0 },
       conversations: {
         sections: { list: [summary] },
         revisions: {},
