@@ -14,9 +14,11 @@ import {
   type ScheduleUpdateInput,
   type ScheduleView,
 } from "@yuki/client-contracts";
+import type { HostScheduleCreateInput } from "./context";
 import { parseIsolation } from "./definition";
 import {
-  scheduleAccess,
+  resolveDirectory,
+  ScheduleAccess,
   type ScheduleToolsDeps,
   type ScheduleToolContext,
 } from "./agent-access";
@@ -25,7 +27,6 @@ export type { ScheduleToolsDeps, ScheduleToolContext } from "./agent-access";
 export type { ScheduleGuardrailLimits } from "./agent-policy";
 
 type ToolInput = Readonly<Record<string, unknown>>;
-type Access = ReturnType<typeof scheduleAccess>;
 
 export { AGENT_MIN_SCHEDULE_INTERVAL_MINUTES } from "./agent-policy";
 export const AGENT_MAX_SCHEDULE_NAME_CHARS = 120;
@@ -64,16 +65,22 @@ const str = (input: ToolInput, key: string): string | undefined => {
   return v;
 };
 
-const optNullStr = (
-  input: ToolInput,
-  key: string,
-): string | null | undefined => {
+/** Omitting the field preserves its binding. Null or blank explicitly clears it. */
+const binding = (input: ToolInput, key: string): string | null | undefined => {
   const v = input[key];
-  if (v !== undefined && v !== null && typeof v !== "string") {
-    throw new Error(`${key} must be a string or null`);
+  if (v === undefined || v === null) {
+    return v;
   }
-  return v;
+  if (typeof v !== "string") {
+    throw new TypeError(`${key} must be a string or null`);
+  }
+  const text = v.trim();
+  return text === "" ? null : text;
 };
+
+function hasText(value: string | null | undefined): value is string {
+  return typeof value === "string" && value !== "";
+}
 
 const optBool = (input: ToolInput, key: string): boolean | undefined => {
   const v = input[key];
@@ -85,7 +92,9 @@ const optBool = (input: ToolInput, key: string): boolean | undefined => {
 
 function boundedText(raw: string, label: string, maxChars: number): string {
   const s = raw.trim();
-  if (s === "") throw new Error(`${label} is required`);
+  if (s === "") {
+    throw new Error(`${label} is required`);
+  }
   if (s.length > maxChars) {
     throw new Error(`${label} must be at most ${maxChars} characters`);
   }
@@ -96,7 +105,9 @@ function parseMaxRuns(
   input: Readonly<Record<string, unknown>>,
 ): number | null | undefined {
   const v = input.max_runs;
-  if (v === undefined || v === null) return v;
+  if (v === undefined || v === null) {
+    return v;
+  }
   if (
     typeof v !== "number" ||
     !Number.isInteger(v) ||
@@ -113,7 +124,9 @@ function parseMaxRuns(
 function hostTimezone(): string {
   try {
     const tz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz && validateScheduleTimezone(tz) === null) return tz;
+    if (tz && validateScheduleTimezone(tz) === null) {
+      return tz;
+    }
   } catch {
     // Fall back to UTC.
   }
@@ -130,25 +143,28 @@ export function sessionScheduleTools(
   ctx: ScheduleToolContext,
 ): HostTool[] {
   const now = deps.now ?? Date.now;
-  const access = scheduleAccess(deps, ctx);
-  const { getScope, requireSchedule, inScope, resolveProject } = access;
+  const access = new ScheduleAccess(deps, ctx);
 
   const projectName = (id: string): string => deps.projects.get(id)?.name ?? id;
 
   const executorLabel = (s: ScheduleView): string => {
-    const agent = s.agentId ? deps.agents.get(s.agentId) : undefined;
-    if (!agent) return s.runtimeId ?? "default";
-    return deps.runtimeOnly?.(agent.id)
+    const agent = hasText(s.agentId) ? deps.agents.get(s.agentId) : undefined;
+    if (!agent) {
+      return s.runtimeId ?? "default";
+    }
+    return deps.runtimeOnly?.(agent.id) === true
       ? `runtime ${s.runtimeId ?? agent.runtime}`
       : `${agent.name} (${agent.runtime})`;
   };
 
   const creatorLabel = (s: ScheduleView): string => {
-    if (s.createdByKind !== "agent") return "user";
-    const name = s.createdByAgentId
+    if (s.createdByKind !== "agent") {
+      return "user";
+    }
+    const name = hasText(s.createdByAgentId)
       ? deps.agents.get(s.createdByAgentId)?.name
       : undefined;
-    return name ? `agent:${name}` : "agent";
+    return hasText(name) ? `agent:${name}` : "agent";
   };
 
   const formatSummary = (s: ScheduleView, previewCount = 3): string => {
@@ -159,7 +175,7 @@ export function sessionScheduleTools(
     const lines = [
       `Schedule: ${s.name || "(unnamed)"} (id: ${s.id}) [${s.status}]`,
       `Created by: ${creatorLabel(s)} | Project: ${projectName(s.projectId)} (${s.cwd}) on ${host}`,
-      `Executor: ${executorLabel(s)}${s.model ? ` | Model: ${s.model}` : ""}${s.thinkingLevel ? ` | Thinking: ${s.thinkingLevel}` : ""}`,
+      `Executor: ${executorLabel(s)}${hasText(s.model) ? ` | Model: ${s.model}` : ""}${hasText(s.thinkingLevel) ? ` | Thinking: ${s.thinkingLevel}` : ""}`,
       `Cadence: ${s.cron} (${s.timezone}) | Isolation: ${s.isolation} | Runs: ${s.runCount}/${s.maxRuns ?? "∞"}`,
     ];
     if (s.status === "active") {
@@ -170,11 +186,13 @@ export function sessionScheduleTools(
         );
       }
     }
-    if (s.lastError) lines.push(`Last error: ${s.lastError}`);
+    if (hasText(s.lastError)) {
+      lines.push(`Last error: ${s.lastError}`);
+    }
     if (
       isRemote &&
       s.remoteSyncedAt === null &&
-      !deps.machineOnline?.(s.machineId)
+      deps.machineOnline?.(s.machineId) !== true
     ) {
       lines.push(
         `Note: SSH host "${deps.machineName(s.machineId)}" is currently offline; saved locally and will sync on reconnect.`,
@@ -201,17 +219,18 @@ export function sessionScheduleTools(
     },
     handler(input) {
       try {
-        const id = str(input, "id")?.trim();
+        const id = (str(input, "id") ?? "").trim();
         if (id) {
-          const s = requireSchedule(id);
+          const s = access.requireSchedule(id);
           const limit = input.runs_limit === undefined ? 5 : input.runs_limit;
           if (
             typeof limit !== "number" ||
             !Number.isInteger(limit) ||
             limit < 1 ||
             limit > 20
-          )
+          ) {
             throw new Error("runs_limit must be 1..20");
+          }
           const runs = deps.schedules.listRuns(s.id, limit);
           const runsText =
             runs.length === 0
@@ -219,7 +238,7 @@ export function sessionScheduleTools(
               : `Recent runs (${runs.length}):\n${runs
                   .map(
                     (r) =>
-                      `  - [${r.status}, ${r.trigger}] ${new Date(r.startedAt).toISOString()} — ${r.error ? `error: ${clip(r.error, 120)}` : clip(r.output ?? "(no output)", 120)}`,
+                      `  - [${r.status}, ${r.trigger}] ${new Date(r.startedAt).toISOString()} — ${hasText(r.error) ? `error: ${clip(r.error, 120)}` : clip(r.output ?? "(no output)", 120)}`,
                   )
                   .join("\n")}`;
           return [formatSummary(s, 5), `Prompt:\n${s.prompt}`, runsText].join(
@@ -227,10 +246,12 @@ export function sessionScheduleTools(
           );
         }
 
-        const scope = getScope();
-        const project = str(input, "project")?.trim();
-        const filterProj = project ? resolveProject(project, scope) : undefined;
-        const status = str(input, "status")?.trim();
+        const scope = access.getScope();
+        const project = (str(input, "project") ?? "").trim();
+        const filterProj = project
+          ? access.resolveProject(project, scope)
+          : undefined;
+        const status = (str(input, "status") ?? "").trim();
         const includeCompleted =
           optBool(input, "include_completed") === true ||
           status === "completed";
@@ -240,7 +261,7 @@ export function sessionScheduleTools(
           .listViews()
           .filter(
             (s) =>
-              inScope(s, scope) &&
+              access.inScope(s, scope) &&
               (!filterProj || s.projectId === filterProj.id) &&
               (includeCompleted || s.status !== "completed") &&
               (!status || s.status === status) &&
@@ -248,7 +269,9 @@ export function sessionScheduleTools(
                 s.name.toLowerCase().includes(query) ||
                 s.prompt.toLowerCase().includes(query)),
           );
-        if (rows.length === 0) return "No matching schedules found.";
+        if (rows.length === 0) {
+          return "No matching schedules found.";
+        }
         return `${rows.length} schedule${rows.length === 1 ? "" : "s"}:\n${rows
           .map(
             (s) =>
@@ -292,29 +315,43 @@ export function sessionScheduleTools(
     },
     async handler(input) {
       try {
-        const action = str(input, "action");
-        if (!action || !MANAGE_ACTIONS.some((item) => item === action)) {
+        const requested = str(input, "action");
+        const action = MANAGE_ACTIONS.find((item) => item === requested);
+        if (action === undefined) {
           throw new Error(`action must be ${MANAGE_ACTIONS.join(", ")}`);
         }
 
         if (action === "pause") {
-          const cur = requireSchedule(str(input, "id") ?? "");
+          const cur = access.requireSchedule(str(input, "id") ?? "");
           return `Paused schedule.\n\n${formatSummary(await deps.schedules.pauseSchedule(cur.id))}`;
         }
         if (action === "resume") {
-          const cur = requireSchedule(str(input, "id") ?? "");
+          const cur = access.requireSchedule(str(input, "id") ?? "");
           return `Resumed schedule.\n\n${formatSummary(await deps.schedules.resumeSchedule(cur.id, { limits: deps.limits }))}`;
         }
         if (action === "delete") {
-          const cur = requireSchedule(str(input, "id") ?? "");
+          const cur = access.requireSchedule(str(input, "id") ?? "");
           if (!(await deps.schedules.deleteSchedule(cur.id))) {
             throw new Error(`Schedule '${cur.id}' was already deleted.`);
           }
           return `Deleted schedule "${cur.name || cur.id}" (id: ${cur.id}).`;
         }
 
-        const plan = await savePlan(input, action, deps, ctx, access);
-        return `${action === "create" ? "Created" : "Updated"} schedule.\n\n${formatSummary(plan)}`;
+        if (action === "create") {
+          const plan = await deps.schedules.createSchedule(
+            createInput(input, deps, ctx, access),
+            {
+              limits: deps.limits,
+              allowDuplicate: optBool(input, "allow_duplicate") === true,
+            },
+          );
+          return `Created schedule.\n\n${formatSummary(plan)}`;
+        }
+        const plan = await deps.schedules.updateSchedule(
+          updateInput(input, deps, access),
+          { limits: deps.limits },
+        );
+        return `Updated schedule.\n\n${formatSummary(plan)}`;
       } catch (error) {
         return failure(error);
       }
@@ -324,85 +361,83 @@ export function sessionScheduleTools(
   return [listSchedulesTool, manageScheduleTool];
 }
 
-function savePlan(
-  input: ToolInput,
-  action: string,
-  deps: ScheduleToolsDeps,
-  ctx: ScheduleToolContext,
-  access: Access,
-): Promise<ScheduleView> {
-  const {
-    getScope,
-    requireSchedule,
-    resolveProject,
-    resolveDirectory,
-    resolveAgent,
-  } = access;
-  const rawAgent = optNullStr(input, "agent");
-  const rawRuntime = optNullStr(input, "runtime");
-  const hasAgent = typeof rawAgent === "string" && rawAgent.trim() !== "";
-  const hasRuntime = typeof rawRuntime === "string" && rawRuntime.trim() !== "";
-  if (hasAgent && hasRuntime) {
+function executorFields(input: ToolInput): {
+  agent: string | null | undefined;
+  runtime: string | null | undefined;
+} {
+  const agent = binding(input, "agent");
+  const runtime = binding(input, "runtime");
+  if (hasText(agent) && hasText(runtime)) {
     throw new Error("Pass either `agent` or `runtime`, not both.");
   }
+  return { agent, runtime };
+}
 
-  if (action === "create") {
-    const scope = getScope();
-    const name = boundedText(
-      str(input, "name") ?? "",
-      "name",
-      AGENT_MAX_SCHEDULE_NAME_CHARS,
-    );
-    const prompt = boundedText(
-      str(input, "prompt") ?? "",
-      "prompt",
-      AGENT_MAX_SCHEDULE_PROMPT_CHARS,
-    );
-    const cron = (str(input, "cron") ?? "").trim();
-    const timezone = str(input, "timezone")?.trim() || hostTimezone();
+function createInput(
+  input: ToolInput,
+  deps: ScheduleToolsDeps,
+  ctx: ScheduleToolContext,
+  access: ScheduleAccess,
+): HostScheduleCreateInput {
+  const { agent, runtime } = executorFields(input);
+  const scope = access.getScope();
+  const name = boundedText(
+    str(input, "name") ?? "",
+    "name",
+    AGENT_MAX_SCHEDULE_NAME_CHARS,
+  );
+  const prompt = boundedText(
+    str(input, "prompt") ?? "",
+    "prompt",
+    AGENT_MAX_SCHEDULE_PROMPT_CHARS,
+  );
+  const cron = (str(input, "cron") ?? "").trim();
+  const timezone = (str(input, "timezone") ?? "").trim() || hostTimezone();
 
-    const project = resolveProject(str(input, "project"), scope);
-    const dir = resolveDirectory(project, str(input, "directory"));
-    const self = deps.agents.get(ctx.agentId);
-    const agentId = hasAgent
-      ? resolveAgent(rawAgent, dir.machineId)
-      : !hasRuntime &&
-          self?.systemRole === null &&
-          (self.machineId ?? deps.primaryId) === dir.machineId
-        ? self.id
-        : null;
-
-    const paused = optBool(input, "paused") === true;
-    return deps.schedules.createSchedule(
-      {
-        name,
-        prompt,
-        projectId: project.id,
-        directoryId: dir.id,
-        agentId,
-        runtimeId: hasRuntime ? rawRuntime.trim() : null,
-        model: optNullStr(input, "model")?.trim() || null,
-        thinkingLevel: optNullStr(input, "thinking_level")?.trim() || null,
-        cron,
-        timezone,
-        isolation: parseIsolation(str(input, "isolation")),
-        archiveOnFinish: optBool(input, "archive_on_finish") ?? true,
-        maxRuns: parseMaxRuns(input) ?? null,
-        initialStatus: paused ? "paused" : "active",
-        createdByKind: "agent",
-        createdByAgentId: ctx.agentId,
-        createdByConversationId: scope.conversation?.id ?? null,
-      },
-      {
-        limits: deps.limits,
-        allowDuplicate: optBool(input, "allow_duplicate") === true,
-      },
-    );
+  const project = access.resolveProject(str(input, "project"), scope);
+  const dir = resolveDirectory(project, str(input, "directory"));
+  const self = deps.agents.get(ctx.agentId);
+  let agentId: string | null = null;
+  if (typeof agent === "string") {
+    agentId = access.resolveAgent(agent, dir.machineId);
+  } else if (
+    typeof runtime !== "string" &&
+    self?.systemRole === null &&
+    (self.machineId ?? deps.primaryId) === dir.machineId
+  ) {
+    agentId = self.id;
   }
 
-  // action === "update"
-  const cur = requireSchedule(str(input, "id") ?? "");
-  const scope = getScope();
+  const paused = optBool(input, "paused") === true;
+  return {
+    name,
+    prompt,
+    projectId: project.id,
+    directoryId: dir.id,
+    agentId,
+    runtimeId: runtime ?? null,
+    model: binding(input, "model") ?? null,
+    thinkingLevel: binding(input, "thinking_level") ?? null,
+    cron,
+    timezone,
+    isolation: parseIsolation(str(input, "isolation")),
+    archiveOnFinish: optBool(input, "archive_on_finish") ?? true,
+    maxRuns: parseMaxRuns(input) ?? null,
+    initialStatus: paused ? "paused" : "active",
+    createdByKind: "agent",
+    createdByAgentId: ctx.agentId,
+    createdByConversationId: scope.conversation?.id ?? null,
+  };
+}
+
+function updateInput(
+  input: ToolInput,
+  deps: ScheduleToolsDeps,
+  access: ScheduleAccess,
+): ScheduleUpdateInput {
+  const { agent, runtime } = executorFields(input);
+  const cur = access.requireSchedule(str(input, "id") ?? "");
+  const scope = access.getScope();
   const patch: ScheduleUpdateInput = { id: cur.id };
   const nextName = str(input, "name");
   if (nextName !== undefined) {
@@ -422,9 +457,11 @@ function savePlan(
   if (projectName !== undefined || directory !== undefined) {
     const project =
       projectName !== undefined
-        ? resolveProject(projectName, scope)
+        ? access.resolveProject(projectName, scope)
         : deps.projects.get(cur.projectId);
-    if (!project) throw new Error(`Project '${cur.projectId}' not found`);
+    if (!project) {
+      throw new Error(`Project '${cur.projectId}' not found`);
+    }
     const dir = resolveDirectory(
       project,
       directory ?? (project.id === cur.projectId ? cur.directoryId : undefined),
@@ -434,33 +471,48 @@ function savePlan(
     targetMachineId = dir.machineId;
   }
   const cron = str(input, "cron");
-  if (cron !== undefined) patch.cron = cron.trim();
+  if (cron !== undefined) {
+    patch.cron = cron.trim();
+  }
   const timezone = str(input, "timezone");
-  if (timezone !== undefined) patch.timezone = timezone.trim();
-  if (rawAgent !== undefined) {
-    patch.agentId = hasAgent ? resolveAgent(rawAgent, targetMachineId) : null;
-    if (hasAgent && rawRuntime === undefined) patch.runtimeId = null;
+  if (timezone !== undefined) {
+    patch.timezone = timezone.trim();
   }
-  if (rawRuntime !== undefined) {
-    patch.runtimeId = hasRuntime ? rawRuntime.trim() : null;
-    if (hasRuntime && rawAgent === undefined) patch.agentId = null;
+  if (agent !== undefined) {
+    patch.agentId =
+      agent !== null ? access.resolveAgent(agent, targetMachineId) : null;
+    if (agent !== null && runtime === undefined) {
+      patch.runtimeId = null;
+    }
   }
-  const rawModel = optNullStr(input, "model");
-  if (rawModel !== undefined) patch.model = rawModel?.trim() || null;
-  const rawThinking = optNullStr(input, "thinking_level");
-  if (rawThinking !== undefined) {
-    patch.thinkingLevel = rawThinking?.trim() || null;
+  if (runtime !== undefined) {
+    patch.runtimeId = runtime;
+    if (runtime !== null && agent === undefined) {
+      patch.agentId = null;
+    }
+  }
+  const model = binding(input, "model");
+  if (model !== undefined) {
+    patch.model = model;
+  }
+  const thinkingLevel = binding(input, "thinking_level");
+  if (thinkingLevel !== undefined) {
+    patch.thinkingLevel = thinkingLevel;
   }
   const rawIsolation = str(input, "isolation");
   if (rawIsolation !== undefined) {
     patch.isolation = parseIsolation(rawIsolation);
   }
-  const rawArchive = optBool(input, "archive_on_finish");
-  if (rawArchive !== undefined) patch.archiveOnFinish = rawArchive;
-  const rawMaxRuns = parseMaxRuns(input);
-  if (rawMaxRuns !== undefined) patch.maxRuns = rawMaxRuns;
+  const archiveOnFinish = optBool(input, "archive_on_finish");
+  if (archiveOnFinish !== undefined) {
+    patch.archiveOnFinish = archiveOnFinish;
+  }
+  const maxRuns = parseMaxRuns(input);
+  if (maxRuns !== undefined) {
+    patch.maxRuns = maxRuns;
+  }
   if (Object.keys(patch).length === 1) {
     throw new Error("Pass at least one field to update.");
   }
-  return deps.schedules.updateSchedule(patch, { limits: deps.limits });
+  return patch;
 }

@@ -41,10 +41,14 @@ function updateInput(args: Args<ScheduleArgs["update"]>): ScheduleUpdateInput {
   const patch: ScheduleUpdateInput = { id: args.string("id") };
   for (const key of ["name", "projectId", "directoryId"] as const) {
     const value = args.optionalString(key);
-    if (value !== undefined) patch[key] = value;
+    if (value !== undefined) {
+      patch[key] = value;
+    }
   }
   for (const key of ["prompt", "cron", "timezone"] as const) {
-    if (args.raw(key) !== undefined) patch[key] = args.string(key);
+    if (args.raw(key) !== undefined) {
+      patch[key] = args.string(key);
+    }
   }
   for (const key of [
     "agentId",
@@ -53,14 +57,22 @@ function updateInput(args: Args<ScheduleArgs["update"]>): ScheduleUpdateInput {
     "thinkingLevel",
   ] as const) {
     const value = args.nullableString(key);
-    if (value !== undefined) patch[key] = value;
+    if (value !== undefined) {
+      patch[key] = value;
+    }
   }
   const archive = args.optionalBoolean("archiveOnFinish");
-  if (archive !== undefined) patch.archiveOnFinish = archive;
+  if (archive !== undefined) {
+    patch.archiveOnFinish = archive;
+  }
   const isolation = args.raw("isolation");
-  if (isolation !== undefined) patch.isolation = parseIsolation(isolation);
+  if (isolation !== undefined) {
+    patch.isolation = parseIsolation(isolation);
+  }
   const maxRuns = args.raw("maxRuns");
-  if (maxRuns !== undefined) patch.maxRuns = parseMaxRuns(maxRuns);
+  if (maxRuns !== undefined) {
+    patch.maxRuns = parseMaxRuns(maxRuns);
+  }
   return patch;
 }
 
@@ -125,7 +137,10 @@ export function registerScheduleActions(
       wire,
       "schedules",
       "runNow",
-      (args) => plans.runNow(args.string("id")),
+      async (args) => {
+        const { schedule, run } = await plans.runNow(args.string("id"));
+        return { schedule, run };
+      },
       unordered,
     ),
     op(wire, "schedules", "runs", (args) => {
@@ -139,6 +154,8 @@ export function registerScheduleActions(
     }),
   ];
   return () => {
-    for (const off of offs) off();
+    for (const off of offs) {
+      off();
+    }
   };
 }

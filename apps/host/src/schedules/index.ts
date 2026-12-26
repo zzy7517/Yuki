@@ -4,7 +4,6 @@ import type {
   ScheduleUpdateInput,
   ScheduleView,
 } from "@yuki/client-contracts";
-import { effectiveDirectoriesOf } from "../projects";
 import { Refusal } from "../wire";
 import { type AgentSchedulePolicy, checkAgentPolicy } from "./agent-policy";
 import type {
@@ -20,6 +19,7 @@ import {
   parseIsolation,
   parseMaxRuns,
   resolveExecutor,
+  scheduleDirectory,
   scheduleTarget,
   scheduleText,
   verifyTarget,
@@ -61,7 +61,9 @@ export class HostSchedules implements SchedulePlans {
       ...deps,
       store: this.store,
       now: deps.now ?? Date.now,
-      push: () => deps.wire.pushNow("schedules"),
+      push: () => {
+        deps.wire.pushNow("schedules");
+      },
     };
     this.#deps = context;
     this.#results = new ScheduleResults(context);
@@ -98,16 +100,16 @@ export class HostSchedules implements SchedulePlans {
     return this.#local.running();
   }
 
-  tick(nowMs?: number): Promise<void> {
-    return this.#local.tick(nowMs);
+  tick(nowMs?: number): void {
+    this.#local.tick(nowMs);
   }
 
-  waitForIdle(): Promise<void> {
-    return this.#local.waitForIdle();
+  async waitForIdle(): Promise<void> {
+    await this.#local.waitForIdle();
   }
 
-  syncMachine(machineId: string): Promise<void> {
-    return this.#remote.syncMachine(machineId);
+  async syncMachine(machineId: string): Promise<void> {
+    await this.#remote.syncMachine(machineId);
   }
 
   ingestRemoteRun(
@@ -137,15 +139,17 @@ export class HostSchedules implements SchedulePlans {
 
   #require(id: string): ScheduleRecord {
     const plan = this.#visible(id);
-    if (!plan)
+    if (!plan) {
       throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+    }
     return plan;
   }
 
   #runnable(id: string): ScheduleRecord {
     const current = this.#require(id);
-    if (current.status === "completed")
+    if (current.status === "completed") {
       throw new Refusal("bad_state", "Schedule is already completed");
+    }
     return current;
   }
 
@@ -169,10 +173,8 @@ export class HostSchedules implements SchedulePlans {
 
   listRuns(id: string, limit = 50): ScheduleRunView[] {
     this.#require(id);
-    const clamped = Math.max(
-      1,
-      Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)),
-    );
+    const requested = Number.isFinite(limit) ? Math.floor(limit) : 50;
+    const clamped = Math.max(1, Math.min(200, requested));
     return this.store.listRuns(id, clamped);
   }
 
@@ -180,10 +182,7 @@ export class HostSchedules implements SchedulePlans {
     record: ScheduleRecord,
     stats?: { runCount: number; lastRunStatus: ScheduleView["lastRunStatus"] },
   ): ScheduleView {
-    const project = this.#deps.projects.get(record.projectId);
-    const directory = effectiveDirectoriesOf(project).find(
-      (entry) => entry.id === record.directoryId,
-    );
+    const directory = scheduleDirectory(this.#deps.projects, record);
     const runCount =
       stats?.runCount ?? this.store.countCompletedRuns(record.id);
     const lastRunStatus = stats
@@ -241,9 +240,11 @@ export class HostSchedules implements SchedulePlans {
       createdAt: now,
       updatedAt: now,
     } satisfies Parameters<SchedulesStore["create"]>[0];
-    if (policy)
+    if (policy) {
       checkAgentPolicy(policy, this.store, this.#deps.projects, candidate);
-    return this.#publish(this.store.create(candidate));
+    }
+    const created = this.store.create(candidate);
+    return this.#viewOf(await this.#publish(created));
   }
 
   async updateSchedule(
@@ -271,11 +272,12 @@ export class HostSchedules implements SchedulePlans {
       : undefined;
     const latest = this.#require(id);
     if (executor) {
-      if (changedBinding(current, latest))
+      if (changedBinding(current, latest)) {
         throw new Refusal(
           "version_conflict",
           "Schedule executor or target changed during update",
         );
+      }
       verifyTarget(this.#deps, target, executor);
     }
 
@@ -304,8 +306,9 @@ export class HostSchedules implements SchedulePlans {
       (text.cron !== latest.cron ||
         text.timezone !== latest.timezone ||
         nextRunAt === null)
-    )
+    ) {
       nextRunAt = nextTrigger(text, now);
+    }
 
     const patch = {
       ...text,
@@ -323,9 +326,11 @@ export class HostSchedules implements SchedulePlans {
       ...(status === "active" ? { pausedAt: null } : {}),
       updatedAt: now,
     };
-    if (policy)
+    if (policy) {
       checkAgentPolicy(policy, this.store, this.#deps.projects, patch, latest);
-    return this.#publish(this.#update(id, patch), latest.machineId);
+    }
+    const updated = this.#update(id, patch);
+    return this.#viewOf(await this.#publish(updated, latest.machineId));
   }
 
   #update(
@@ -333,25 +338,28 @@ export class HostSchedules implements SchedulePlans {
     patch: Parameters<SchedulesStore["update"]>[1],
   ): ScheduleRecord {
     const updated = this.store.update(id, { ...patch, remoteSyncedAt: null });
-    if (!updated)
+    if (!updated) {
       throw new Refusal("unknown_schedule", `Schedule '${id}' not found`);
+    }
     return updated;
   }
 
   async #publish(
     record: ScheduleRecord,
     previousMachine = record.machineId,
-  ): Promise<ScheduleView> {
+  ): Promise<ScheduleRecord> {
     this.#deps.push();
     const { primaryMachineId } = this.#deps;
     if (
       previousMachine !== record.machineId &&
       previousMachine !== primaryMachineId
-    )
+    ) {
       await this.#remote.remove(previousMachine, record.id);
-    if (record.machineId !== primaryMachineId)
+    }
+    if (record.machineId !== primaryMachineId) {
       await this.#remote.upsert(record);
-    return this.#viewOf(this.store.get(record.id) ?? record);
+    }
+    return this.store.get(record.id) ?? record;
   }
 
   #pause(id: string, now: number, lastError?: string): ScheduleRecord {
@@ -361,14 +369,17 @@ export class HostSchedules implements SchedulePlans {
       nextRunAt: null,
       pausedAt: now,
       updatedAt: now,
-      ...(lastError ? { lastError } : {}),
+      ...(lastError === undefined ? {} : { lastError }),
     });
   }
 
   async pauseSchedule(id: string): Promise<ScheduleView> {
     const current = this.#runnable(id);
-    if (current.status === "paused") return this.#viewOf(current);
-    return this.#publish(this.#pause(id, this.#deps.now()));
+    if (current.status === "paused") {
+      return this.#viewOf(current);
+    }
+    const paused = this.#pause(id, this.#deps.now());
+    return this.#viewOf(await this.#publish(paused));
   }
 
   async resumeSchedule(
@@ -377,11 +388,12 @@ export class HostSchedules implements SchedulePlans {
   ): Promise<ScheduleView> {
     const current = this.#runnable(id);
     const project = this.#deps.projects.get(current.projectId);
-    if (!project || project.archived)
+    if (!project || project.archived) {
       throw new Refusal(
         "bad_state",
         "Restore the project before resuming this schedule",
       );
+    }
     if (
       current.agentId !== null &&
       this.#deps.agents.get(current.agentId) === undefined
@@ -395,7 +407,7 @@ export class HostSchedules implements SchedulePlans {
       return this.#viewOf(current);
     }
 
-    if (policy)
+    if (policy) {
       checkAgentPolicy(
         policy,
         this.store,
@@ -403,20 +415,22 @@ export class HostSchedules implements SchedulePlans {
         { ...current, status: "active" },
         current,
       );
+    }
     const now = this.#deps.now();
-    return this.#publish(
-      this.#update(id, {
-        status: "active",
-        pausedAt: null,
-        nextRunAt: nextTrigger(current, now),
-        updatedAt: now,
-      }),
-    );
+    const resumed = this.#update(id, {
+      status: "active",
+      pausedAt: null,
+      nextRunAt: nextTrigger(current, now),
+      updatedAt: now,
+    });
+    return this.#viewOf(await this.#publish(resumed));
   }
 
   async deleteSchedule(id: string): Promise<boolean> {
     const current = this.store.get(id);
-    if (!current) return false;
+    if (!current) {
+      return false;
+    }
     const deleted = this.store.delete(id);
     this.#deps.push();
     if (deleted && current.machineId !== this.#deps.primaryMachineId) {
@@ -425,33 +439,44 @@ export class HostSchedules implements SchedulePlans {
     return deleted;
   }
 
-  onProjectArchived(projectId: string): Promise<void> {
-    return this.#pauseForProjects([projectId]);
+  async onProjectArchived(projectId: string): Promise<void> {
+    await this.#pauseForProjects([projectId]);
   }
 
-  onProjectDeleted(projectIds: readonly string[]): Promise<void> {
-    return this.#pauseForProjects(projectIds);
+  async onProjectDeleted(projectIds: readonly string[]): Promise<void> {
+    await this.#pauseForProjects(projectIds);
   }
 
   // A project can be deleted after an offline archive. Even a paused local
   // schedule can still be active on the daemon.
-  #pauseForProjects(projectIds: readonly string[]): Promise<void> {
-    if (projectIds.length === 0) return Promise.resolve();
+  async #pauseForProjects(projectIds: readonly string[]): Promise<void> {
+    if (projectIds.length === 0) {
+      return;
+    }
     const projects = new Set(projectIds);
     const remoteMachines = new Set<string>();
     const nowMs = this.#deps.now();
     let affected = false;
     for (const record of this.store.list()) {
-      if (!projects.has(record.projectId)) continue;
+      if (!projects.has(record.projectId)) {
+        continue;
+      }
       affected = true;
-      if (record.status === "active") this.#pause(record.id, nowMs);
-      if (record.machineId !== this.#deps.primaryMachineId)
+      if (record.status === "active") {
+        this.#pause(record.id, nowMs);
+      }
+      if (record.machineId !== this.#deps.primaryMachineId) {
         remoteMachines.add(record.machineId);
+      }
     }
-    if (affected) this.#deps.push();
-    return Promise.all(
-      [...remoteMachines].map((id) => this.syncMachine(id)),
-    ).then(() => undefined);
+    if (affected) {
+      this.#deps.push();
+    }
+    const pending: Promise<void>[] = [];
+    for (const id of remoteMachines) {
+      pending.push(this.syncMachine(id));
+    }
+    await Promise.all(pending);
   }
 
   /** Pause active schedules pinned to an agent that was soft-deleted and sync SSH daemons. */
@@ -460,7 +485,9 @@ export class HostSchedules implements SchedulePlans {
     const remoteUpdates: ScheduleRecord[] = [];
     let changed = false;
     for (const record of this.store.list()) {
-      if (record.agentId !== agentId || record.status !== "active") continue;
+      if (record.agentId !== agentId || record.status !== "active") {
+        continue;
+      }
       const updated = this.#pause(
         record.id,
         nowMs,
@@ -471,7 +498,9 @@ export class HostSchedules implements SchedulePlans {
         remoteUpdates.push(updated);
       }
     }
-    if (changed) this.#deps.push();
+    if (changed) {
+      this.#deps.push();
+    }
     for (const updated of remoteUpdates) {
       void this.#remote.upsert(updated);
     }

@@ -346,7 +346,7 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
       });
 
       h.setClock(Date.parse("2026-06-01T09:00:00.000Z"));
-      await h.schedules.tick();
+      h.schedules.tick();
       await h.schedules.waitForIdle();
       expect(h.inbox.list("open", "schedule")).toHaveLength(1);
 
@@ -776,7 +776,7 @@ describe("agent MCP schedule tools (list_schedules + manage_schedule)", () => {
         createdAt: due,
         updatedAt: due,
       });
-      await h.schedules.tick(due);
+      h.schedules.tick(due);
       await h.schedules.waitForIdle();
       expect(captured).toHaveLength(1);
       expect(captured[0]!.mcpServers).toBeUndefined();
@@ -797,7 +797,7 @@ it("counts a completed plan against the limit when an agent reactivates it", asy
     };
     const plan = await h.schedules.createSchedule({ ...input, maxRuns: 1 });
     h.setClock(Date.parse("2026-06-01T09:00:00Z"));
-    await h.schedules.tick();
+    h.schedules.tick();
     await h.schedules.waitForIdle();
     expect(h.schedules.getView(plan.id)?.status).toBe("completed");
 

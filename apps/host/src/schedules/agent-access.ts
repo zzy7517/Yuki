@@ -1,7 +1,11 @@
 import type { ScheduleView } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { ConversationRecord } from "../conversations/store";
-import { effectiveDirectoriesOf, type ProjectRecord } from "../projects";
+import {
+  effectiveDirectoriesOf,
+  type DirectoryRecord,
+  type ProjectRecord,
+} from "../projects";
 import { resolveCodeProject } from "../tasks/discovery";
 import type { ScheduleGuardrailLimits } from "./agent-policy";
 import type { SchedulePlans } from "./context";
@@ -31,12 +35,44 @@ export interface ScheduleToolContext {
   readonly ledProjects: () => ProjectRecord[] | undefined;
 }
 
+interface ScheduleScope {
+  readonly bound: ProjectRecord | undefined;
+  readonly led: readonly ProjectRecord[] | undefined;
+  readonly conversation: ConversationRecord | undefined;
+}
+
+export function resolveDirectory(
+  project: ProjectRecord,
+  asked: string | undefined,
+): DirectoryRecord {
+  const dirs = effectiveDirectoriesOf(project);
+  const wanted = asked?.trim() ?? "";
+  if (wanted) {
+    const match = dirs.find((dir) => dir.id === wanted || dir.path === wanted);
+    if (!match) {
+      throw new Error(
+        `Directory "${wanted}" not in "${project.name}". Available: ${dirs.map((dir) => dir.path).join(", ")}`,
+      );
+    }
+    return match;
+  }
+  const primary =
+    project.mode === "git" ? dirs[0] : (project.primary ?? dirs[0]);
+  if (!primary) {
+    throw new Error(`Project "${project.name}" has no bound working directory`);
+  }
+  return primary;
+}
+
 /** Scope is re-read for each request. A chat may have changed projects or leadership. */
-export function scheduleAccess(
-  deps: ScheduleToolsDeps,
-  ctx: ScheduleToolContext,
-) {
-  const getScope = () => {
+export class ScheduleAccess {
+  constructor(
+    private readonly deps: ScheduleToolsDeps,
+    private readonly ctx: ScheduleToolContext,
+  ) {}
+
+  getScope(): ScheduleScope {
+    const { ctx } = this;
     const at = ctx.place();
     const led = ctx.ledProjects();
     if (!ctx.isGeneralChat()) {
@@ -52,21 +88,27 @@ export function scheduleAccess(
       return { bound, led, conversation: at.conversation };
     }
     return { bound: undefined, led, conversation: at.conversation };
-  };
+  }
 
-  const inScope = (s: ScheduleView, scope: ReturnType<typeof getScope>) => {
-    const p = deps.projects.get(s.projectId);
-    if (!p || p.kind === "agent_home" || p.archived) return false;
-    if (scope.bound) return s.projectId === scope.bound.id;
+  inScope(s: ScheduleView, scope: ScheduleScope): boolean {
+    const p = this.deps.projects.get(s.projectId);
+    if (!p || p.kind === "agent_home" || p.archived) {
+      return false;
+    }
+    if (scope.bound) {
+      return s.projectId === scope.bound.id;
+    }
     return !scope.led || scope.led.some((one) => one.id === s.projectId);
-  };
+  }
 
-  const requireSchedule = (id: string): ScheduleView => {
-    const scope = getScope();
+  requireSchedule(id: string): ScheduleView {
+    const scope = this.getScope();
     const trimmed = id.trim();
-    if (!trimmed) throw new Error("id is required");
-    const s = deps.schedules.getView(trimmed);
-    const p = s ? deps.projects.get(s.projectId) : undefined;
+    if (!trimmed) {
+      throw new Error("id is required");
+    }
+    const s = this.deps.schedules.getView(trimmed);
+    const p = s ? this.deps.projects.get(s.projectId) : undefined;
     if (!s || !p || p.kind === "agent_home") {
       throw new Error(`Schedule '${trimmed}' not found`);
     }
@@ -84,20 +126,27 @@ export function scheduleAccess(
       );
     }
     return s;
-  };
+  }
 
-  const resolveProject = (
+  resolveProject(
     asked: string | undefined,
-    scope: ReturnType<typeof getScope>,
-  ): ProjectRecord => {
+    scope: ScheduleScope,
+  ): ProjectRecord {
     const wanted = asked?.trim() ?? "";
-    if (scope.bound) {
-      if (!wanted) return scope.bound;
-      const resolved = resolveCodeProject(
-        deps.projects,
-        wanted,
-        deps.machineName,
+    if (!wanted) {
+      if (scope.bound) {
+        return scope.bound;
+      }
+      throw new Error(
+        "this chat is not bound to a project; call list_projects and pass `project`.",
       );
+    }
+    const resolved = resolveCodeProject(
+      this.deps.projects,
+      wanted,
+      this.deps.machineName,
+    );
+    if (scope.bound) {
       if (resolved.id !== scope.bound.id) {
         throw new Error(
           `In this project chat you can only manage schedules for "${scope.bound.name}", not "${resolved.name}".`,
@@ -105,53 +154,26 @@ export function scheduleAccess(
       }
       return scope.bound;
     }
-    if (!wanted) {
-      throw new Error(
-        "this chat is not bound to a project; call list_projects and pass `project`.",
-      );
-    }
-    const resolved = resolveCodeProject(
-      deps.projects,
-      wanted,
-      deps.machineName,
-    );
     if (scope.led && !scope.led.some((one) => one.id === resolved.id)) {
       throw new Error(
         "Outside the active code projects you manage in this turn",
       );
     }
     return resolved;
-  };
+  }
 
-  const resolveDirectory = (
-    project: ProjectRecord,
-    asked: string | undefined,
-  ) => {
-    const dirs = effectiveDirectoriesOf(project);
-    const wanted = asked?.trim() ?? "";
-    const dir = wanted
-      ? dirs.find((d) => d.id === wanted || d.path === wanted)
-      : project.mode === "git"
-        ? dirs[0]
-        : (project.primary ?? dirs[0]);
-    if (!dir) {
-      throw new Error(
-        wanted
-          ? `Directory "${wanted}" not in "${project.name}". Available: ${dirs.map((d) => d.path).join(", ")}`
-          : `Project "${project.name}" has no bound working directory`,
-      );
-    }
-    return dir;
-  };
-
-  const resolveAgent = (asked: string, targetMachineId: string): string => {
+  resolveAgent(asked: string, targetMachineId: string): string {
     const wanted = asked.trim();
-    const regular = deps.agents.list().filter((a) => a.systemRole === null);
+    const regular = this.deps.agents
+      .list()
+      .filter((a) => a.systemRole === null);
     let found = regular.find((a) => a.id === wanted);
     if (!found) {
       const lower = wanted.toLowerCase();
       const hits = regular.filter(
-        (a) => !deps.runtimeOnly?.(a.id) && a.name.toLowerCase() === lower,
+        (a) =>
+          this.deps.runtimeOnly?.(a.id) !== true &&
+          a.name.toLowerCase() === lower,
       );
       if (hits.length > 1) {
         throw new Error(
@@ -165,21 +187,12 @@ export function scheduleAccess(
         `No regular agent matches "${wanted}"; call list_agents.`,
       );
     }
-    const m = found.machineId ?? deps.primaryId;
+    const m = found.machineId ?? this.deps.primaryId;
     if (m !== targetMachineId) {
       throw new Error(
-        `Agent "${found.name}" runs on ${deps.machineName(m)}, not ${deps.machineName(targetMachineId)}.`,
+        `Agent "${found.name}" runs on ${this.deps.machineName(m)}, not ${this.deps.machineName(targetMachineId)}.`,
       );
     }
     return found.id;
-  };
-
-  return {
-    getScope,
-    inScope,
-    requireSchedule,
-    resolveProject,
-    resolveDirectory,
-    resolveAgent,
-  };
+  }
 }

@@ -5,6 +5,7 @@ import {
 } from "@yuki/client-contracts";
 import { scheduleAfterRun } from "@yuki/runtimes";
 import { effectiveDirectoriesOf } from "../projects";
+import { scheduleDirectory } from "./definition";
 import { titleFor, type ScheduleContext } from "./context";
 import type { ScheduleRecord, ScheduleRunRecord } from "./store";
 
@@ -29,7 +30,9 @@ export type FinishedRun = ScheduleRunView & {
 const MAX_DETAIL_CHARS = 240;
 function summarize(text: string | null, fallback: string): string {
   const cleaned = (text ?? "").replaceAll(/\s+/gu, " ").trim();
-  if (cleaned === "") return fallback;
+  if (cleaned === "") {
+    return fallback;
+  }
   return cleaned.length > MAX_DETAIL_CHARS
     ? `${cleaned.slice(0, MAX_DETAIL_CHARS - 1)}…`
     : cleaned;
@@ -89,7 +92,9 @@ export class ScheduleResults {
   ): ScheduleRunView {
     const { store } = this.#deps;
     const latest = store.get(schedule.id);
-    if (!latest) return run;
+    if (!latest) {
+      return run;
+    }
 
     const conversation = this.#materializeConversation(schedule, run);
     const finished = {
@@ -124,15 +129,16 @@ export class ScheduleResults {
       !schedule ||
       schedule.machineId !== machineId ||
       remoteRun.status === "running"
-    )
+    ) {
       return null;
+    }
     const existing = store.getRun(remoteRun.id);
-    if (existing && existing.status !== "running") return existing;
+    if (existing && existing.status !== "running") {
+      return existing;
+    }
 
     const executed = this.#executedPlan(schedule, remoteRun);
-    const directory = effectiveDirectoriesOf(
-      projects.get(executed.projectId),
-    ).find((entry) => entry.id === executed.directoryId);
+    const directory = scheduleDirectory(projects, executed);
     const validTarget =
       directory?.machineId === machineId &&
       (!remoteRun.definition || directory.path === remoteRun.definition.cwd);
@@ -177,7 +183,7 @@ export class ScheduleResults {
     const definition = remoteRun.definition;
     const owner = definition?.owner;
     const agentId = owner ? owner.agentId : schedule.agentId;
-    const agent = agentId ? this.#deps.agents.get(agentId) : undefined;
+    const agent = agentId === null ? undefined : this.#deps.agents.get(agentId);
     return {
       ...schedule,
       projectId: owner?.projectId ?? schedule.projectId,
@@ -239,7 +245,9 @@ export class ScheduleResults {
           schedule.timezone,
           finishedAt,
         );
-        if (nextRunAt === null) status = "completed";
+        if (nextRunAt === null) {
+          status = "completed";
+        }
       }
     }
     this.#deps.store.update(schedule.id, {
@@ -281,11 +289,15 @@ export class ScheduleResults {
     run: FinishedRun,
   ): { conversationId: string; replyMessageId: string } | null {
     const project = this.#deps.projects.get(schedule.projectId);
-    if (!project) return null;
+    if (!project) {
+      return null;
+    }
     const dirs = effectiveDirectoriesOf(project);
     const directory =
       dirs.find((entry) => entry.id === schedule.directoryId) ?? dirs[0];
-    if (!directory) return null;
+    if (!directory) {
+      return null;
+    }
 
     const agent =
       schedule.agentId !== null

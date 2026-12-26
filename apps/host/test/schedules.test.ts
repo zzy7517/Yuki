@@ -213,8 +213,9 @@ describe("host schedules", () => {
       });
 
       clock = Date.parse("2026-06-01T09:00:01.000Z");
-      // Concurrent ticks must only fire once.
-      await Promise.all([h.schedules.tick(clock), h.schedules.tick(clock)]);
+      // A second tick while the first run is still preparing must not fire twice.
+      h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       expect(calls).toBe(1);
@@ -518,7 +519,7 @@ describe("host schedules", () => {
       });
 
       clock = Date.parse("2026-06-01T09:00:05.000Z");
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       const updated = h.schedules.store.get(sched.id)!;
@@ -703,7 +704,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       expect(seenOptions).toHaveLength(1);
@@ -859,7 +860,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       expect(seenCwds).toHaveLength(1);
@@ -906,7 +907,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
 
       const updated = h.schedules.store.get(sched.id)!;
@@ -992,7 +993,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h1.schedules.tick(clock);
+      h1.schedules.tick(clock);
       await h1.schedules.waitForIdle();
 
       const runs = h1.schedules.store.listRuns(sched.id);
@@ -1041,7 +1042,7 @@ describe("host schedules", () => {
         updatedAt: clock,
       });
 
-      await h2.schedules.tick(clock);
+      h2.schedules.tick(clock);
       await startedPromise;
       h2.schedules.stop();
       await h2.schedules.waitForIdle();
@@ -1193,7 +1194,7 @@ describe("host schedules", () => {
         createdAt: clock,
         updatedAt: clock,
       });
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
       expect(pushedTargets).toContain("archivedConversations");
 
@@ -1223,7 +1224,7 @@ describe("host schedules", () => {
         createdAt: clock,
         updatedAt: clock,
       });
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await h.schedules.waitForIdle();
       expect(pushedTargets).not.toContain("archivedConversations");
     } finally {
@@ -2072,12 +2073,11 @@ describe("host schedules", () => {
           rmSync(h.repoDir, { recursive: true });
         }
         now += 60_000;
-        const tick = h.schedules.tick(now);
+        h.schedules.tick(now);
         if (scenario === "pause before stat returns") {
           await h.schedules.pauseSchedule(schedule.id);
           await h.schedules.resumeSchedule(schedule.id);
         }
-        await tick;
         await h.schedules.waitForIdle();
         expect(runner).not.toHaveBeenCalled();
         expect(h.schedules.runningLocal()).toEqual([]);
@@ -2145,7 +2145,7 @@ describe("host schedules", () => {
       const sA = makeDue("A-oldest", clock - 20_000);
       const sB = makeDue("B-middle", clock - 10_000);
 
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await until(() => started.length === 2, "two schedules start");
       // Only 2 of the 3 due schedules start concurrently, ordered oldest-due first.
       expect(started).toEqual(["A-oldest", "B-middle"]);
@@ -2158,7 +2158,7 @@ describe("host schedules", () => {
         "one slot freed",
       );
       clock += 1_000;
-      await h.schedules.tick(clock);
+      h.schedules.tick(clock);
       await until(() => started.length === 3, "third schedule starts");
       expect(started).toEqual(["A-oldest", "B-middle", "C-latest"]);
 
@@ -2247,7 +2247,7 @@ it.each(["installation", "session", "pause-resume"])(
         prompt: "Do not send after a pause",
       });
       now = schedule.nextRunAt!;
-      await h.schedules.tick(now);
+      h.schedules.tick(now);
       await entered.promise;
       await h.schedules.pauseSchedule(schedule.id);
       if (phase === "pause-resume")

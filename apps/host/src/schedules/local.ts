@@ -1,6 +1,5 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { SessionOptions } from "@botiverse/oar";
 import type {
   ScheduleRunTrigger,
   ScheduleRunView,
@@ -16,19 +15,20 @@ import {
   scheduleOnStartup,
   scheduleTick,
   type ActiveScheduleSession,
+  type ProfileEnvOverlay,
 } from "@yuki/runtimes";
 import { effectiveDirectoriesOf } from "../projects";
-import { newId } from "../store";
 import { Refusal } from "../wire";
 import {
+  profileIdFor,
   runtimeIdFor,
   titleFor,
   type LocalScheduleRunOutcome,
   type LocalScheduleRunRequest,
   type ScheduleContext,
+  type ScheduleRecord,
 } from "./context";
 import type { FinishedRun, ScheduleResults } from "./results";
-import type { ScheduleRecord } from "./store";
 
 type LocalScheduleDeps = Pick<
   ScheduleContext,
@@ -48,7 +48,11 @@ type LocalScheduleDeps = Pick<
   | "warn"
 >;
 
-type MissingTarget = { kind: "gone"; cwd: string | null; error: string };
+interface MissingTarget {
+  kind: "gone";
+  cwd: string | null;
+  error: string;
+}
 function missingDirectory(cwd: string | null): MissingTarget {
   return { kind: "gone", cwd, error: "Working directory no longer exists" };
 }
@@ -71,7 +75,7 @@ export class LocalSchedules {
   readonly #limit: number;
   readonly #claims = new Map<string, AbortController>();
   readonly #activeSessions = new Set<ActiveScheduleSession>();
-  readonly #scheduledRuns = new Set<Promise<unknown>>();
+  readonly #scheduledRuns = new Set<Promise<ScheduleRunView>>();
   #timer: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
 
@@ -82,7 +86,9 @@ export class LocalSchedules {
   }
 
   recover(): void {
-    if (this.#stopped) return;
+    if (this.#stopped) {
+      return;
+    }
     const { store, primaryMachineId, now, push, timer, warn } = this.#deps;
     const at = now();
     this.#results.interruptLocal(at);
@@ -92,15 +98,21 @@ export class LocalSchedules {
         this.#completedCount(schedule),
         at,
       );
-      if (next) store.update(schedule.id, { ...next, updatedAt: at });
+      if (next) {
+        store.update(schedule.id, { ...next, updatedAt: at });
+      }
     }
     push();
-    if (timer === false || this.#timer !== undefined) return;
+    if (timer === false || this.#timer !== undefined) {
+      return;
+    }
     this.#timer = setInterval(() => {
-      void this.tick().catch((error: unknown) => {
+      try {
+        this.tick();
+      } catch (error) {
         warn(`[schedules] tick failed: ${errorMessage(error)}`);
-      });
-    }, 1_000);
+      }
+    }, 1000);
     this.#timer.unref();
   }
 
@@ -127,9 +139,11 @@ export class LocalSchedules {
   }
 
   async runNow(schedule: ScheduleRecord): Promise<ScheduleRunView> {
-    if (this.#claims.has(schedule.id))
+    if (this.#claims.has(schedule.id)) {
       throw new Refusal("busy", "Schedule is already running");
-    return this.#run(schedule, "manual", this.#deps.now());
+    }
+    const run = await this.#run(schedule, "manual", this.#deps.now());
+    return run;
   }
 
   #completedCount(schedule: ScheduleRecord): number {
@@ -138,18 +152,22 @@ export class LocalSchedules {
       : this.#deps.store.countCompletedRuns(schedule.id);
   }
 
-  async tick(now = this.#deps.now()): Promise<void> {
-    if (this.#stopped) return;
+  tick(now = this.#deps.now()): void {
+    if (this.#stopped) {
+      return;
+    }
     const { store, primaryMachineId } = this.#deps;
     const active = store
       .listActiveByMachine(primaryMachineId)
-      .sort(
+      .toSorted(
         (a, b) =>
           (a.nextRunAt ?? Infinity) - (b.nextRunAt ?? Infinity) ||
           a.createdAt - b.createdAt,
       );
     for (const schedule of active) {
-      if (this.#claims.has(schedule.id)) continue;
+      if (this.#claims.has(schedule.id)) {
+        continue;
+      }
       const completed = this.#completedCount(schedule);
       const decision = scheduleTick(schedule, {
         completed,
@@ -157,8 +175,12 @@ export class LocalSchedules {
         running: this.#claims.size,
         limit: this.#limit,
       });
-      if (decision.action === "full") break;
-      if (decision.action === "skip") continue;
+      if (decision.action === "full") {
+        break;
+      }
+      if (decision.action === "skip") {
+        continue;
+      }
       if (decision.action === "complete") {
         store.update(schedule.id, {
           status: "completed",
@@ -175,16 +197,24 @@ export class LocalSchedules {
         now,
       );
       store.update(schedule.id, { nextRunAt: next, updatedAt: now });
-      const task = this.#run(schedule, "schedule", decision.scheduledFor, next)
-        .catch((error: unknown) => {
-          this.#deps.warn(
-            `[schedules] run failed for ${schedule.id}: ${errorMessage(error)}`,
-          );
-        })
-        .finally(() => {
-          this.#scheduledRuns.delete(task);
-        });
-      this.#scheduledRuns.add(task);
+      const run = this.#run(schedule, "schedule", decision.scheduledFor, next);
+      void this.#trackScheduledRun(schedule.id, run);
+    }
+  }
+
+  async #trackScheduledRun(
+    id: string,
+    run: Promise<ScheduleRunView>,
+  ): Promise<void> {
+    this.#scheduledRuns.add(run);
+    try {
+      await run;
+    } catch (error) {
+      this.#deps.warn(
+        `[schedules] run failed for ${id}: ${errorMessage(error)}`,
+      );
+    } finally {
+      this.#scheduledRuns.delete(run);
     }
   }
 
@@ -212,10 +242,12 @@ export class LocalSchedules {
     nextAfterClaim?: number | null,
   ): Promise<ScheduleRunView> {
     const canStart = this.#claim(schedule, trigger);
-    let workspace: Workspace | undefined;
+    let workspace: Workspace | null = null;
     try {
-      if (trigger === "schedule") this.#deps.push();
-      const id = newId();
+      if (trigger === "schedule") {
+        this.#deps.push();
+      }
+      const id = crypto.randomUUID();
       const startedAt = this.#deps.now();
       const target = this.#target(schedule);
       workspace =
@@ -253,11 +285,13 @@ export class LocalSchedules {
         const failed = finish({ output: null, error: workspace.error });
         return canStart() ? this.#results.targetGone(schedule, failed) : failed;
       }
-      if (!canStart()) return finish(REVOKED);
+      if (!canStart()) {
+        return finish(REVOKED);
+      }
       this.#deps.store.insertRun({ ...run, syncedFromRemote: false });
       this.#deps.push();
 
-      let outcome: Outcome | null;
+      let outcome: Outcome | null = null;
       if (workspace.kind === "failed") {
         outcome = { output: null, error: workspace.error };
       } else if (runtimeId === null) {
@@ -289,8 +323,9 @@ export class LocalSchedules {
       );
     } finally {
       this.#claims.delete(schedule.id);
-      if (workspace?.kind === "ready" && workspace.cleanup)
+      if (workspace?.kind === "ready" && workspace.cleanup) {
         await workspace.cleanup();
+      }
     }
   }
 
@@ -324,22 +359,28 @@ export class LocalSchedules {
     runId: string,
   ): Promise<Workspace> {
     try {
-      if (!(await stat(cwd)).isDirectory()) return missingDirectory(cwd);
+      const info = await stat(cwd);
+      if (!info.isDirectory()) {
+        return missingDirectory(cwd);
+      }
     } catch (error) {
       if (
         typeof error === "object" &&
         error !== null &&
         "code" in error &&
         (error.code === "ENOENT" || error.code === "ENOTDIR")
-      )
+      ) {
         return missingDirectory(cwd);
+      }
       return {
         kind: "failed",
         cwd,
         error: `Cannot access working directory '${cwd}': ${errorMessage(error)}`,
       };
     }
-    if (isolation !== "worktree") return { kind: "ready", cwd };
+    if (isolation !== "worktree") {
+      return { kind: "ready", cwd };
+    }
     try {
       const tree = await createScheduleWorktree({
         cwd,
@@ -357,19 +398,20 @@ export class LocalSchedules {
     request: LocalScheduleRunRequest,
     canStart: () => boolean,
   ): Promise<Outcome | null> {
-    if (this.#deps.localRunner) return this.#deps.localRunner(request);
+    if (this.#deps.localRunner) {
+      return this.#deps.localRunner(request);
+    }
     const { schedule, runtimeId } = request;
-    const profileId = schedule.agentId
-      ? this.#deps.agents.get(schedule.agentId)?.profileId
-      : undefined;
-    let env: SessionOptions["env"];
-    if (profileId) {
+    const profileId = profileIdFor(schedule, this.#deps.agents);
+    let env: ProfileEnvOverlay | undefined = undefined;
+    if (profileId !== null) {
       const profiles = this.#deps.runtimeProfiles;
       try {
-        if (!profiles)
+        if (!profiles) {
           throw new Error(
             "Isolated account profiles are unavailable on this host.",
           );
+        }
         const profile = profiles.requireFor(
           profileId,
           this.#deps.primaryMachineId,
@@ -381,7 +423,9 @@ export class LocalSchedules {
         return canStart() ? { output: null, error: errorMessage(error) } : null;
       }
     }
-    if (!canStart()) return null;
+    if (!canStart()) {
+      return null;
+    }
     return runScheduledPrompt({
       ...request,
       prompt: schedule.prompt,

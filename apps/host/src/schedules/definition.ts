@@ -7,7 +7,11 @@ import {
   type ScheduleIsolation,
   type ScheduleUpdateInput,
 } from "@yuki/client-contracts";
-import { effectiveDirectoriesOf, type Projects } from "../projects";
+import {
+  effectiveDirectoriesOf,
+  type DirectoryRecord,
+  type Projects,
+} from "../projects";
 import { Refusal } from "../wire";
 import type { ScheduleContext } from "./context";
 import type { ScheduleRecord } from "./store";
@@ -23,13 +27,19 @@ type Bindings = Pick<
 >;
 
 export function parseIsolation(raw: unknown): ScheduleIsolation {
-  if (raw === undefined || raw === null || raw === "local") return "local";
-  if (raw === "worktree") return "worktree";
+  if (raw === undefined || raw === null || raw === "local") {
+    return "local";
+  }
+  if (raw === "worktree") {
+    return "worktree";
+  }
   throw new Refusal("bad_args", "isolation must be 'local' or 'worktree'");
 }
 
 export function parseMaxRuns(raw: unknown): number | null {
-  if (raw === undefined || raw === null) return null;
+  if (raw === undefined || raw === null) {
+    return null;
+  }
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
     throw new Refusal("bad_args", "maxRuns must be a positive integer");
   }
@@ -50,12 +60,15 @@ export function scheduleText(
     cron: cron.trim(),
     timezone: timezone.trim(),
   };
-  if (!text.prompt)
+  if (!text.prompt) {
     throw new Refusal("bad_args", "Schedule prompt is required");
+  }
   const error =
     validateCronExpression(text.cron) ??
     validateScheduleTimezone(text.timezone);
-  if (error !== null) throw new Refusal("bad_args", error);
+  if (error !== null) {
+    throw new Refusal("bad_args", error);
+  }
   return text;
 }
 
@@ -64,12 +77,23 @@ export function nextTrigger(
   now: number,
 ): number {
   const next = computeNextCronRunAt(cron, timezone, now);
-  if (next === null)
+  if (next === null) {
     throw new Refusal(
       "bad_args",
       `Cron expression '${cron}' never matches in timezone '${timezone}'`,
     );
+  }
   return next;
+}
+
+export function scheduleDirectory(
+  projects: Projects,
+  target: Target,
+): DirectoryRecord | undefined {
+  const project = projects.get(target.projectId);
+  return effectiveDirectoriesOf(project).find(
+    (entry) => entry.id === target.directoryId,
+  );
 }
 
 export function scheduleTarget(
@@ -79,23 +103,26 @@ export function scheduleTarget(
   previous?: Target,
 ): Target {
   const project = projects.require(projectId);
-  if (project.archived)
+  if (project.archived) {
     throw new Refusal("bad_args", "Choose an active project");
+  }
   const dirs = effectiveDirectoriesOf(project);
   const preferred =
     directoryId ??
     (previous?.projectId === projectId ? previous.directoryId : undefined);
   let directory = dirs.find((dir) => dir.id === preferred);
-  if (!directory && directoryId === undefined)
+  if (!directory && directoryId === undefined) {
     directory =
       project.mode === "git" ? dirs[0] : projects.requirePrimary(project);
-  if (!directory)
+  }
+  if (!directory) {
     throw new Refusal(
       "bad_args",
       project.mode === "git"
         ? "Git project has no bound checkout directory yet"
         : "Directory does not belong to the selected project",
     );
+  }
   return {
     projectId: project.id,
     directoryId: directory.id,
@@ -123,7 +150,9 @@ export function verifyTarget(
       "Schedule target changed during setup",
     );
   }
-  if (executor.agentId === null) return;
+  if (executor.agentId === null) {
+    return;
+  }
   const agent = deps.agents.get(executor.agentId);
   if (
     !agent ||
@@ -166,16 +195,14 @@ export function executorChange(
     input.model === undefined &&
     input.thinkingLevel === undefined &&
     current.machineId === target.machineId
-  )
+  ) {
     return undefined;
+  }
+  const previousRuntime = input.agentId === null ? null : current.runtimeId;
   return {
     agentId: input.agentId === undefined ? current.agentId : input.agentId,
     runtimeId:
-      input.runtimeId !== undefined
-        ? input.runtimeId
-        : input.agentId === null
-          ? null
-          : current.runtimeId,
+      input.runtimeId === undefined ? previousRuntime : input.runtimeId,
     model: input.model === undefined ? current.model : input.model,
     thinkingLevel:
       input.thinkingLevel === undefined
@@ -184,13 +211,22 @@ export function executorChange(
   };
 }
 
+function option(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? "";
+  return trimmed === "" ? null : trimmed;
+}
+
 export async function resolveExecutor(
   deps: Bindings,
   machineId: string,
   input: Executor,
 ): Promise<Executor> {
-  if (input.agentId !== null && input.agentId.trim() !== "") {
-    const agent = deps.agents.require(input.agentId.trim());
+  const agentId = option(input.agentId);
+  const runtime = option(input.runtimeId);
+  const model = option(input.model);
+  const thinkingLevel = option(input.thinkingLevel);
+  if (agentId !== null) {
+    const agent = deps.agents.require(agentId);
     if (agent.systemRole !== null) {
       throw new Refusal("bad_args", "Choose a regular agent for this schedule");
     }
@@ -200,49 +236,31 @@ export async function resolveExecutor(
         "Choose an agent on the project's machine",
       );
     }
-    const model =
-      input.model !== null && input.model.trim() !== ""
-        ? input.model.trim()
-        : (agent.model ?? null);
-    const thinkingLevel =
-      input.thinkingLevel !== null && input.thinkingLevel.trim() !== ""
-        ? input.thinkingLevel.trim()
-        : (agent.thinkingLevel ?? null);
     return {
       agentId: agent.id,
       runtimeId: agent.runtime,
-      model,
-      thinkingLevel,
+      model: model ?? agent.model ?? null,
+      thinkingLevel: thinkingLevel ?? agent.thinkingLevel ?? null,
     };
   }
 
-  if (input.runtimeId !== null && input.runtimeId.trim() !== "") {
-    const runtime = input.runtimeId.trim();
+  if (runtime !== null) {
     if (!isAgentRuntime(runtime)) {
       throw new Refusal("bad_args", `Unknown runtime '${runtime}'`);
     }
-    const thinkingLevel =
-      input.thinkingLevel !== null && input.thinkingLevel.trim() !== ""
-        ? input.thinkingLevel.trim()
-        : null;
     if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) {
       throw new Refusal(
         "bad_args",
         `Invalid thinking level '${thinkingLevel}'`,
       );
     }
-    const rawModel = input.model?.trim() || null;
     const scopedModel =
-      rawModel === null
-        ? null
-        : rawModel.includes(":")
-          ? rawModel
-          : `${runtime}:${rawModel}`;
+      model !== null && !model.includes(":") ? `${runtime}:${model}` : model;
     const resolvedAgent = await deps.bindings.resolve({
       runtime,
       machineId,
       ...(scopedModel !== null ? { model: scopedModel } : {}),
-      ...(thinkingLevel ? { thinkingLevel } : {}),
+      ...(thinkingLevel !== null ? { thinkingLevel } : {}),
     });
     return {
       agentId: resolvedAgent.id,
@@ -269,8 +287,7 @@ export async function resolveExecutor(
   return {
     agentId: fallback.id,
     runtimeId: fallback.runtime,
-    model: input.model?.trim() || fallback.model || null,
-    thinkingLevel:
-      input.thinkingLevel?.trim() || fallback.thinkingLevel || null,
+    model: model ?? option(fallback.model),
+    thinkingLevel: thinkingLevel ?? option(fallback.thinkingLevel),
   };
 }

@@ -1,23 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { gitEnv } from "./git";
-
-const run = promisify(execFile);
-
-function gitError(error: unknown, remote: boolean): string {
-  if (
-    remote &&
-    error instanceof Error &&
-    "stderr" in error &&
-    typeof error.stderr === "string" &&
-    error.stderr.trim()
-  ) {
-    return error.stderr.trim();
-  }
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** A scheduled run owns a disposable detached checkout. Only the run that
  * reserved this directory can remove it, including after a failed Git add. */
@@ -36,16 +20,33 @@ export async function createScheduleWorktree({
   remote?: boolean;
 }): Promise<{ cwd: string; cleanup: () => Promise<void> }> {
   const options = { env: gitEnv(env), timeout: 60_000 };
+  async function git(directory: string, ...args: string[]): Promise<string> {
+    const output = await new Promise<string>((resolve, reject) => {
+      execFile(
+        "git",
+        ["-C", directory, ...args],
+        options,
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(
+              remote && stderr.trim()
+                ? new Error(stderr.trim(), { cause: error })
+                : error,
+            );
+          } else {
+            resolve(stdout);
+          }
+        },
+      );
+    });
+    return output.trim();
+  }
+
   let repoRoot = "";
   try {
-    const top = await run(
-      "git",
-      ["-C", cwd, "rev-parse", "--show-toplevel"],
-      options,
-    );
-    repoRoot = top.stdout.trim();
+    repoRoot = await git(cwd, "rev-parse", "--show-toplevel");
   } catch (error) {
-    const detail = gitError(error, remote);
+    const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
       remote
         ? `Cannot run worktree-isolated schedule in ${cwd}: ${detail}`
@@ -87,14 +88,10 @@ export async function createScheduleWorktree({
   }
 
   try {
-    await run(
-      "git",
-      ["-C", repoRoot, "worktree", "add", "--detach", target, "HEAD"],
-      options,
-    );
+    await git(repoRoot, "worktree", "add", "--detach", target, "HEAD");
   } catch (error) {
     await removeDirectory();
-    const detail = gitError(error, remote);
+    const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
       remote
         ? `Failed to create isolated Git worktree from ${repoRoot}: ${detail}`
@@ -108,11 +105,7 @@ export async function createScheduleWorktree({
       return;
     }
     try {
-      await run(
-        "git",
-        ["-C", cwd, "worktree", "remove", "--force", target],
-        options,
-      );
+      await git(cwd, "worktree", "remove", "--force", target);
     } catch {
       await removeDirectory();
     }

@@ -1,5 +1,3 @@
-import type { Runtime } from "@botiverse/oar";
-import type { ScheduledPromptOutcome } from "@yuki/runtimes";
 import type {
   ScheduleCreateInput,
   ScheduleCreatorKind,
@@ -11,13 +9,18 @@ import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Wire } from "../pipe/wire-service";
 import type { Projects } from "../projects";
-import type { RuntimeBindings } from "../runtime-bindings";
-import type { RuntimeProfiles } from "../runtime-profiles";
-import type { SshHosts } from "../ssh/hosts";
 import type { Store } from "../store";
 import type { TaskInbox } from "../tasks/inbox";
 import type { AgentSchedulePolicy } from "./agent-policy";
+import type { ScheduleExecution } from "./execution";
 import type { ScheduleRecord, SchedulesStore } from "./store";
+
+export type {
+  LocalScheduleRunRequest,
+  LocalScheduleRunOutcome,
+  LocalScheduleRunner,
+} from "./execution";
+export type { ScheduleRecord } from "./store";
 
 export interface HostScheduleCreateInput extends ScheduleCreateInput {
   readonly initialStatus?: "active" | "paused" | undefined;
@@ -26,38 +29,15 @@ export interface HostScheduleCreateInput extends ScheduleCreateInput {
   readonly createdByConversationId?: string | null | undefined;
 }
 
-export interface LocalScheduleRunRequest {
-  readonly schedule: ScheduleRecord;
-  readonly cwd: string;
-  readonly runtimeId: string;
-  readonly model: string | null;
-  readonly thinkingLevel: string | null;
-}
-
-export type LocalScheduleRunOutcome = ScheduledPromptOutcome;
-
-export type LocalScheduleRunner = (
-  request: LocalScheduleRunRequest,
-) => Promise<LocalScheduleRunOutcome>;
-
-export interface HostSchedulesDeps {
+export interface HostSchedulesDeps extends ScheduleExecution {
   readonly store: Store;
   readonly wire: Wire;
   readonly projects: Projects;
   readonly agents: Agents;
-  readonly bindings: RuntimeBindings;
   readonly engine: Engine;
   readonly inbox: TaskInbox;
-  readonly ssh: SshHosts;
   readonly primaryMachineId: string;
-  readonly dataDir: string;
-  readonly runtimeProfiles?: RuntimeProfiles | undefined;
-  readonly runtimeOf: (runtimeId: string) => Runtime | undefined;
-  readonly localRunner?: LocalScheduleRunner | undefined;
-  readonly runTimeoutMs?: number | undefined;
-  readonly maxConcurrentRuns?: number | undefined;
   readonly now?: (() => number) | undefined;
-  readonly timer?: boolean | undefined;
   readonly warn: (message: string) => void;
 }
 
@@ -92,17 +72,35 @@ export interface SchedulePlans {
 
 export function titleFor(schedule: ScheduleRecord): string {
   const trimmed = schedule.name.trim();
-  if (trimmed !== "") return trimmed;
+  if (trimmed !== "") {
+    return trimmed;
+  }
   const line = schedule.prompt.split(/\r?\n/u)[0]?.trim() ?? "";
   return line.length > 60 ? `${line.slice(0, 59)}…` : line || "Scheduled run";
+}
+
+function executorOf(
+  schedule: ScheduleRecord,
+  agents: Agents,
+): ReturnType<Agents["get"]> {
+  const { agentId } = schedule;
+  return agentId === null || agentId === "" ? undefined : agents.get(agentId);
+}
+
+export function profileIdFor(
+  schedule: ScheduleRecord,
+  agents: Agents,
+): string | null {
+  const profileId = executorOf(schedule, agents)?.profileId;
+  return profileId === "" ? null : (profileId ?? null);
 }
 
 export function runtimeIdFor(
   schedule: ScheduleRecord,
   agents: Agents,
 ): string | null {
-  if (schedule.runtimeId) return schedule.runtimeId;
-  return schedule.agentId
-    ? (agents.get(schedule.agentId)?.runtime ?? null)
-    : null;
+  if (schedule.runtimeId !== null && schedule.runtimeId !== "") {
+    return schedule.runtimeId;
+  }
+  return executorOf(schedule, agents)?.runtime ?? null;
 }
