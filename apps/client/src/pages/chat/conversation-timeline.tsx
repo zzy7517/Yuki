@@ -542,34 +542,39 @@ export function ConversationTimeline(props: {
   }
 
   // At scroll offset zero the virtual list can pin the header instead of the first
-  // message. Keep the latest visible row while the request is in flight, so a slow
-  // response also respects any scrolling that happened after the request began.
+  // message. Measure the visible row before mutating `rows` (and keep updating while
+  // the request is in flight only when `rows` has not shifted underneath the async
+  // measurement), so a fast response never indexes a pre-prepend snapshot with a
+  // post-prepend scroll position.
   let captureAnchor: (() => void) | undefined;
   async function pageOlder() {
     if (props.paging || captureAnchor) return;
     stopFollowingEnd();
-    let anchor: Promise<ReadingPosition | undefined> | undefined;
-    const capture = () => {
+    let latest: ReadingPosition | undefined;
+    const capture = async () => {
       const before = rows();
-      anchor = transcriptList?.measureScrollPosition().then((place) => {
-        const id = place && before[place.index]?.id;
-        return id && place ? { id, offset: place.offset } : undefined;
-      });
+      const place = await transcriptList?.measureScrollPosition();
+      if (!place || rows() !== before) return;
+      const id = before[place.index]?.id;
+      if (id) latest = { id, offset: place.offset };
     };
-    captureAnchor = capture;
-    capture();
+    let inFlight: Promise<void> = capture();
+    captureAnchor = () => {
+      inFlight = capture();
+    };
     try {
+      await inFlight;
       await props.onPageOlder();
+      await inFlight;
     } finally {
       captureAnchor = undefined;
     }
-    const place = await anchor;
-    if (!place || disposed || locating) return;
-    const index = rows().findIndex((row) => row.id === place.id);
+    if (!latest || disposed || locating) return;
+    const index = rows().findIndex((row) => row.id === latest.id);
     if (index < 0) return;
     transcriptList?.scrollToIndex({
       index,
-      viewOffset: -place.offset,
+      viewOffset: -latest.offset,
       animated: false,
     });
   }
