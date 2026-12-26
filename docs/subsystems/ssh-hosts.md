@@ -17,7 +17,7 @@
 ## 主要运行路径
 
 1. 用户点连接。`SshHosts` 起一条没有命令的 `ssh -N` 主连接（`run.ts`）。要口令时经 askpass 问到页面上，答案不落盘。
-2. 连上之后 `deploy.ts` 按阶段把远端程序放到 `~/.yuki-remote/versions/`，核对哈希，再脱离这条 SSH 会话启动守护进程。远端程序由这份检出构建（`scripts/remote.mjs`）；一次构建失败不留到下次连接，再连接会重新构建。经连接传过去的文件最多等十五分钟，机器不再接收时按没送到收场：连接照常建立，页面上说明原因。
+2. 连上之后 `deploy.ts` 按阶段把远端程序放到 `~/.yuki-remote/versions/`，核对哈希，再脱离这条 SSH 会话启动守护进程。源码检出运行时由这份检出构建远端程序（`scripts/remote.mjs`），一次构建失败不留到下次连接，再连接会重新构建；打包版 `Yuki.app` 内置主机由 `remoteBundleRootOf` 定位随包预构建产物（`Contents/Resources/host/apps/remote/dist/`），在只读挂载下零写盘直接读取，不触发运行时构建。经连接传过去的文件最多等十五分钟，机器不再接收时按没送到收场：连接照常建立，页面上说明原因。
 3. 之后的目录、仓库和 worktree 由守护进程在那台机器上答，规则与本机同一份 `@yuki/reposcan`。工作区状态、单文件差异与批量差异在守护进程声明 `workspace.status`、`workspace.diff`、`workspace.diffBatch` 能力（[工作区聚合操作](../../packages/reposcan/src/workspace-ops.ts)）时单次 RPC 在远端本地并发完成，并直接用 Node `fs` 统计未跟踪文件行数与 `readdir(..., { withFileTypes: true })`（[目录遍历](../../packages/reposcan/src/project-files.ts)）跳过不必要的 `lstat`；连接旧守护进程时主机自动回落到并行化的 `git.run` 路径。`places.serve` 在执行前登记并在结束时清理，客户端断连时立即取消在途扫描。
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。远端守护程序将 `session.contextBreakdown` 拆为独立 RPC（由 `hello.capabilities` 宣告），不再在 `session.members` 中顺带调用 `session.contextBreakdown()`，防止查 `resources` / `nativeSessionFile` 时误触发 Claude Code 的批量 `count_tokens` 请求；[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 在连接未宣告该能力的旧版守护程序时自动回退至 `session.members`，并统一解包 `{ error: string }` 向上抛出可读错误。验证见 [context-breakdown.test.ts](../../apps/remote/test/context-breakdown.test.ts) 与 [context-sources.test.ts](../../apps/host/test/context-sources.test.ts)。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
