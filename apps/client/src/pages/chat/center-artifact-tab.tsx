@@ -65,7 +65,7 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
   const saver = createFileSaver();
   const s = createArtifactViewerState(props);
   const sharing = signal<string | undefined>(undefined);
-  const inspecting = signal(false);
+  const inspector = signal<"closed" | "open" | "changed">("closed");
   const sourceText = signal<string | undefined>(undefined);
   const copyText = () =>
     s.mode() === "source"
@@ -78,6 +78,12 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
     s.host.can("artifacts.storage") &&
     s.host.can("artifacts.data") &&
     s.host.can("artifacts.kvList");
+  const visibleInspector = () =>
+    !s.isDeleted() && canInspect() ? inspector() : "closed";
+  // A live page can autosave its old data. Drop it on the first write and
+  // remount without a hot snapshot once the inspector closes.
+  const showPreview = () =>
+    s.mode() === "preview" && visibleInspector() !== "changed";
   const actionButtonSize = () => (phone() ? control.touch : control.sm);
 
   return (
@@ -221,7 +227,7 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
               <If when={canInspect()}>
                 <ActionItem
                   label={uiText("artifactDataTitle")}
-                  onSelect={() => inspecting.set(true)}
+                  onSelect={() => inspector.set("open")}
                 />
               </If>
               <If when={s.kind() === "html"}>
@@ -394,7 +400,7 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
           <If when={s.mode() === "source"}>
             <ArtifactSourceView state={s} onText={sourceText.set} />
           </If>
-          <If when={s.mode() === "preview"}>
+          <If when={showPreview()}>
             <ArtifactPreviewView
               artifactId={props.artifactId}
               state={s}
@@ -424,12 +430,13 @@ export function ArtifactViewer(props: ArtifactViewerProps) {
           onClose={() => sharing.set(undefined)}
         />
       </If>
-      <If when={inspecting() && !s.isDeleted() && canInspect()}>
+      <If when={visibleInspector() !== "closed"}>
         <ArtifactDataDialog
           artifactId={props.artifactId}
           host={s.host}
           phone={phone}
-          onClose={() => inspecting.set(false)}
+          onChange={() => inspector.set("changed")}
+          onClose={() => inspector.set("closed")}
         />
       </If>
       {/* Export to workspace dialogs */}
@@ -522,6 +529,7 @@ function ArtifactDataDialog(props: {
   host: ReturnType<typeof createArtifactViewerState>["host"];
   artifactId: string;
   phone: () => boolean;
+  onChange: () => void;
   onClose: () => void;
 }) {
   const { host, artifactId } = props;
@@ -680,7 +688,8 @@ function ArtifactDataDialog(props: {
           key: target,
           value: json,
         });
-      }
+      } else return;
+      props.onChange();
       close();
     } catch (reason) {
       error.set(problemText(reason));
@@ -697,6 +706,7 @@ function ArtifactDataDialog(props: {
         title={uiText("artifactDataTitle")}
         width={dialogWidth.lg}
         phone={props.phone()}
+        dismissible={!editor() || !busy()}
         onClose={props.onClose}
         headerActions={
           <Button

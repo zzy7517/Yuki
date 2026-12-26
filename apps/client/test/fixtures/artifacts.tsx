@@ -1,6 +1,8 @@
 import type {
   AgentView,
+  ArtifactDbRequest,
   ArtifactDetail,
+  ArtifactDocument,
   ArtifactSummary,
   BoardTaskDetail,
   BoardTaskView,
@@ -620,6 +622,11 @@ function Fixture() {
   const legacy = variant.includes("legacy");
   const interactive = variant.includes("interactive");
   const kvEntries = new Map<string, unknown>([["color", "red"]]);
+  const note: ArtifactDocument = {
+    path: "notes/first",
+    revision: 1,
+    data: { name: "test" },
+  };
   let lanUrl: string | null = null;
   const single = variant.includes("single");
   const staleHello = variant.includes("stale-hello");
@@ -1027,15 +1034,27 @@ function Fixture() {
           versionBytes: 300,
           documents: 1,
         } as T;
-      if (action === "data")
+      if (action === "data") {
+        const request = payload.request as ArtifactDbRequest;
+        if (request.action === "batch") {
+          const write = request.writes[0];
+          if (
+            write?.action === "set" &&
+            write.path === note.path &&
+            write.data
+          ) {
+            note.data = write.data;
+            note.revision++;
+          }
+          return { revision: note.revision } as T;
+        }
         return {
-          revision: 1,
-          documents: [
-            { path: "notes/first", revision: 1, data: { name: "test" } },
-          ],
+          revision: note.revision,
+          documents: [note],
           count: 1,
           bytes: 200,
         } as T;
+      }
       if (action === "createFromWidget") {
         const saved: ArtifactDetail = {
           id: "art-widget-1",

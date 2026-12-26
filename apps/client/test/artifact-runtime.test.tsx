@@ -1,5 +1,71 @@
 import { expect, open, test } from "nsh/test";
 
+test("keeps the preview on cancel and replaces it after stored data changes", async () => {
+  const app = await open("./fixtures/artifacts.tsx", {
+    platform: "web",
+    clock: {},
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/interactive",
+  });
+  const preview = "id:artifact-webview-html >> label:Latency Dashboard";
+  const inspect = async () => {
+    await app.press(
+      "id:center-artifact-view-art-dash >> label:Artifact actions",
+    );
+    await app.waitFor("text:Stored data");
+    await app.press("text:Stored data");
+    await app.waitFor("label:Documents");
+  };
+  const close = async () => {
+    await app.press("label:Stored data >> label:Close");
+    await app.waitUntil(() => !app.shows("label:Stored data"));
+    await app.waitFor(preview);
+  };
+  try {
+    await app.waitFor("id:desktop-sidebar >> label:Artifacts");
+    await app.press("id:desktop-sidebar >> label:Artifacts");
+    await app.waitFor("id:artifact-library-row-art-dash");
+    await app.press(
+      "id:artifact-library-row-art-dash >> label:Latency Dashboard v1",
+    );
+    await app.waitFor(preview);
+    await inspect();
+    await app.press("label:Clear Key-value pairs");
+    await app.press("label:Cancel");
+    expect(app.shows(preview)).toBe(true);
+    await close();
+
+    await inspect();
+    await app.press("label:Clear Key-value pairs");
+    await app.press("label:Delete >> nth=1");
+    await app.waitFor("text:No entries");
+    expect(app.shows(preview)).toBe(false);
+    await close();
+
+    await inspect();
+    await app.press("label:Documents");
+    await app.waitFor("text:notes/first");
+    await app.press("label:Edit");
+    await app.clear("label:JSON value");
+    await app.type("label:JSON value", "[]");
+    await app.press("label:Save");
+    await app.waitFor(
+      "text:Enter a valid JSON value. A document must be an object.",
+    );
+    expect(app.shows(preview)).toBe(true);
+    await app.clear("label:JSON value");
+    await app.type("label:JSON value", '{"name":"updated"}');
+    await app.press("label:Save");
+    await app.waitFor('text:{"name":"updated"}');
+    expect(app.shows(preview)).toBe(false);
+    await close();
+  } finally {
+    app.dispose();
+  }
+});
+
 test("reads a companion file and edits stored data through declared operations", async () => {
   const app = await open("./fixtures/artifacts.tsx", {
     platform: "web",
