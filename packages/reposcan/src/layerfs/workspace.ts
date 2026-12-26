@@ -1176,9 +1176,19 @@ export async function prepareLayer(
   base?: string,
   baseGone?: true,
   resolvedStart?: string,
-): Promise<Worktree | undefined> {
+): Promise<Worktree | "occupied" | undefined> {
   return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
+    // A saved layer outlives its mount. Check ownership before opening it, even
+    // when a competing task registered it while our base was being resolved.
+    if (
+      layer &&
+      input.branchName &&
+      (layer.directory !== input.projectId ||
+        layer.source !== input.projectPath ||
+        (!input.known && input.place !== path))
+    )
+      return "occupied";
     if (!layer) {
       if (!branch) {
         await checkOrphan(path);

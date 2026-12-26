@@ -28,6 +28,7 @@
  * reads git's own words (`WORDS`) alone.
  */
 import {
+  hasLayer,
   layerDependency,
   layerPaths,
   LayerRecoveryError,
@@ -1151,8 +1152,27 @@ export async function prepareWorktree(
       );
     }
   };
-  const saved = path === allocated ? await layer() : undefined;
+  const alternate = () => {
+    if (input.primary !== false)
+      return prepareWorktree(runner, { ...input, primary: false });
+    throw new WorktreeFailure(
+      "This task's worktree directory is occupied by another checkout.",
+      path,
+    );
+  };
+  const saved = await layer();
+  if (saved === "occupied") return alternate();
   if (saved) return saved;
+  // After unmount the alternate path can be absent even though its snapshot remains.
+  if (
+    known &&
+    input.primary !== false &&
+    !remembered &&
+    (await hasLayer(
+      worktreePath(input.root, input.number, input.projectId, false),
+    ))
+  )
+    return alternate();
   // Reuse an earlier checkout on its actual branch, including a manual rename.
   // A directory with no `.git` of its own is not that worktree (`rev-parse` would answer for a
   // repository above it). An empty one, left when `worktree add` stopped after making the
@@ -1162,14 +1182,8 @@ export async function prepareWorktree(
     if (await isCheckout(path)) {
       // Host-local task numbers can coincide on a shared machine. A known branch survives
       // cleanup, but only the recorded path identifies a checkout we can reuse.
-      if (input.branchName !== undefined && remembered !== path) {
-        if (input.primary !== false)
-          return prepareWorktree(runner, { ...input, primary: false });
-        throw new WorktreeFailure(
-          "This task's worktree directory is occupied by another checkout.",
-          path,
-        );
-      }
+      if (input.branchName !== undefined && remembered !== path)
+        return alternate();
       const on = await ask(
         ["rev-parse", "--abbrev-ref", "HEAD"],
         path,
@@ -1276,6 +1290,7 @@ export async function prepareWorktree(
       baseGone,
       resolved?.start,
     );
+    if (mounted === "occupied") return alternate();
     if (mounted) {
       return {
         ...mounted,

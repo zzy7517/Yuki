@@ -109,6 +109,58 @@ afterEach(() => {
 });
 
 it.skipIf(process.platform === "win32")(
+  "isolates same-number LayerFS tasks and reopens a saved alternate after the primary is gone",
+  async () => {
+    const shared = {
+      projectPath: project(),
+      root: root(),
+      number: 1,
+      branchName: "yuki/fix-cache",
+    };
+    const first = await prepareWorktree(runner, {
+      ...shared,
+      projectId: "alpha",
+    });
+    const another = { ...shared, projectId: "bravo" };
+    const second = await prepareWorktree(runner, another);
+    expect(second.path).toBe(join(root(), "task-1-bravo"));
+    expect(second.layerfs).toBe(true);
+    expect(
+      await prepareWorktree(runner, {
+        ...another,
+        place: second.path,
+        known: second.branch,
+      }),
+    ).toMatchObject({
+      path: second.path,
+      layerfs: true,
+      created: false,
+    });
+    await expect(prepareWorktree(runner, another)).rejects.toThrow(
+      "another checkout",
+    );
+    writeFileSync(join(second.path, "f"), "bravo");
+    git(second.path, "commit", "-qam", "Only on bravo");
+    expect((await take(second.path)).result).toBe("removed");
+    expect(
+      await takeAwayWorktree(runner, {
+        path: first.path,
+        projectPath: project(),
+        branch: first.branch,
+        deleteBranch: true,
+      }),
+    ).toMatchObject({ result: "removed", branch: "deleted" });
+    const reopened = await prepareWorktree(runner, {
+      ...another,
+      known: second.branch,
+    });
+    expect(reopened.path).toBe(second.path);
+    expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("bravo");
+  },
+  30000,
+);
+
+it.skipIf(process.platform === "win32")(
   "keeps reserved semantic branches unique and seeds from an unmounted upstream by task identity",
   async () => {
     const shared = {
