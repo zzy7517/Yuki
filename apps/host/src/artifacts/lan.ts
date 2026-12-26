@@ -14,9 +14,9 @@ import { networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { Refusal } from "../wire";
 import type { Artifacts } from "./index";
-import { artifactResource, artifactVersion } from "./preview";
+import { artifactResource, artifactVersion, readOnlyPage } from "./preview";
 import { appIcon, manifest, worker } from "./pwa";
-import { readOnlyPage, viewerShell } from "./shell";
+import { viewerShell } from "./shell";
 
 const LIMIT = 256;
 const GUEST_BYTES = 2 * 1024 * 1024;

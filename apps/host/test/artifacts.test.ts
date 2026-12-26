@@ -2233,11 +2233,12 @@ it("scopes the one-use inspection URL to one immutable file set, without parent 
     const get = (path: string) => fetch(inspection.url + path);
     const res = await get("");
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-security-policy")).toContain(
-      "frame-src about:",
-    );
+    const policy = res.headers.get("content-security-policy");
+    expect(policy).toContain("sandbox allow-scripts allow-forms");
+    expect(policy).toContain("frame-src 'none'");
+    expect(policy).toContain("frame-ancestors 'none'");
+    expect(policy).not.toContain("allow-same-origin");
     const html = await res.text();
-    expect(html).toContain('sandbox="allow-scripts allow-forms"');
     expect(html).toContain(inspection.url + "_libs/react.js");
     expect(html).not.toMatch(
       /allow-same-origin|access-token|yuki_session|ShellToken/,

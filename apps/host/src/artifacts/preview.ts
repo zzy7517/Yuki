@@ -102,27 +102,21 @@ export async function resourceChunk(
   };
 }
 
-export function previewMarkup(html: string, base: string) {
+/** A sandboxed document works both inside the viewer shell and as a single-use
+ * CDP target. Its opaque origin never receives a client bridge or shell grant. */
+export function readOnlyPage(html: string, base: string, embedded = true) {
   // The caller creates the base, including a per-preview random path. No user-supplied URLs.
   const content = html.replace(
     /(^|[\s"'(=\x60])\/(?:(?:artifacts|a)\/)?(_libs|_blob)\//g,
     "$1" + base + "$2/",
   );
-  return (
-    '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><base href="' +
-    base +
-    '">' +
-    content
-  );
-}
-
-export function previewPolicy(base: string): string {
-  return [
+  const policy = [
     "default-src 'none'",
     "base-uri " + base,
     "form-action 'none'",
-    "frame-ancestors 'none'",
-    "frame-src about:",
+    embedded ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
+    "frame-src 'none'",
+    "sandbox allow-scripts allow-forms",
     "object-src 'none'",
     "worker-src 'none'",
     "script-src 'unsafe-inline' " + base,
@@ -132,6 +126,14 @@ export function previewPolicy(base: string): string {
     "media-src data: blob: " + base,
     "connect-src " + base,
   ].join("; ");
+  return {
+    policy,
+    html:
+      '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><link rel="icon" href="data:,"><base href="' +
+      base +
+      '"><script>Object.defineProperty(window,"claude",{value:Object.freeze({use:async()=>null})})</script>' +
+      content,
+  };
 }
 
 /** A one-use top-level URL. No host routes, credentials, persistent APIs or write handlers. */
@@ -161,23 +163,15 @@ export async function openCheckPreview(
     }
     if (path === prefix && !opened) {
       opened = true;
-      const content = previewMarkup(
-        '<script>Object.defineProperty(window,"claude",{value:Object.freeze({use:async()=>null})})</script>' +
-          page.text,
-        url,
-      )
-        .replaceAll("&", "&amp;")
-        .replaceAll('"', "&quot;")
-        .replaceAll("<", "&lt;");
+      // A sandboxed iframe can be a separate renderer with its own CDP target.
+      // Inspect the same read-only document directly so interception, errors and
+      // layout always belong to the guarded target, including on desktop Chrome.
+      const { html, policy } = readOnlyPage(page.text, url, false);
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
-        "Content-Security-Policy": previewPolicy(url),
+        "Content-Security-Policy": policy,
       });
-      res.end(
-        '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><style>body,iframe{display:block;margin:0;border:0;width:100vw;height:100vh}</style><iframe sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" srcdoc="' +
-          content +
-          '"></iframe>',
-      );
+      res.end(html);
       return;
     }
     try {

@@ -75,7 +75,7 @@ const input = {
     {
       path: "inside.js",
       content:
-        'console.log("page",window.origin, document.referrer,typeof React, typeof window.yuki);',
+        'addEventListener("message", () => parent.postMessage([window.origin, document.referrer,typeof React, typeof window.yuki], "*"));',
     },
   ],
 } as const;
@@ -407,19 +407,17 @@ it.skipIf(!chrome.executablePath)(
     try {
       const { tabId, targetId } = await engine.openTab({ url });
       const tab = engine.getTab(tabId);
-      await vi.waitFor(
-        () =>
-          expect(
-            tab
-              .console()
-              .some(
-                (log) =>
-                  log.text.includes("page null") &&
-                  log.text.includes("object undefined"),
-              ),
-          ).toBe(true),
-        { timeout: 6_000 },
-      );
+      // Sandboxed frames may run in their own process. Their console is not
+      // necessarily part of the shell CDP session. This fixture-only handshake
+      // tests the actual frame origin and loaded library in either topology.
+      const probe = await tab.evaluate(`new Promise(resolve => {
+        const child = document.querySelector("iframe").contentWindow;
+        addEventListener("message", event => {
+          if (event.source === child) resolve([event.origin, ...event.data]);
+        });
+        child.postMessage("probe", "*");
+      })`);
+      expect(probe.value).toEqual(["null", "null", "", "object", "undefined"]);
       expect(
         (
           await tab.evaluate(

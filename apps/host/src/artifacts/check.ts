@@ -274,6 +274,7 @@ async function previewViewport(
       text.replaceAll(url, "./").slice(0, MAX_DETAIL);
     const blocked: string[] = [];
     let initial = true;
+    let navigationBlocked = false;
     // Fail closed before navigating. Only the first document and immutable, same-ticket resources may load.
     guard.onEvent(
       "Fetch.requestPaused",
@@ -285,7 +286,10 @@ async function previewViewport(
           (resourceType === "Document"
             ? initial && destination === url
             : destination.startsWith(url));
-        if (resourceType === "Document") initial = false;
+        if (resourceType === "Document") {
+          initial = false;
+          if (!allowed) navigationBlocked = true;
+        }
         if (!allowed && blocked.length < 16)
           blocked.push("Blocked: " + compact(String(destination)));
         const reply = allowed
@@ -307,14 +311,12 @@ async function previewViewport(
       throw new Error("Failed to load the restricted preview");
     await delay(wait, undefined, { signal });
     const { frameTree } = await guard.send("Page.getFrameTree");
-    const children = record(frameTree).childFrames;
-    const frame = record(
-      record(Array.isArray(children) ? children[0] : undefined).frame,
-    );
+    const frame = record(record(frameTree).frame);
     if (
       tab.info().url !== url ||
-      frame.url !== "about:srcdoc" ||
-      typeof frame.id !== "string"
+      frame.url !== url ||
+      typeof frame.id !== "string" ||
+      navigationBlocked
     ) {
       throw new Error("The page left its sandbox preview");
     }

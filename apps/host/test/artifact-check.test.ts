@@ -320,7 +320,7 @@ it.skipIf(!chrome.executablePath)(
         {
           path: "probe.js",
           content:
-            "console.error('preview-error');throw new Error('preview-exception');",
+            "if(window.origin==='null' && !window.yuki)console.error('preview-error');throw new Error('preview-exception');",
         },
       ],
     });
@@ -352,7 +352,7 @@ it.skipIf(!chrome.executablePath)(
 );
 
 it.skipIf(!chrome.executablePath)(
-  "blocks a child frame navigation before any request reaches the target",
+  "blocks an unexpected document navigation before any request reaches the target",
   { timeout: 60_000 },
   async () => {
     vi.stubEnv("YUKI_CHROME_NO_SANDBOX", "1");

@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { previewMarkup, previewPolicy } from "./preview";
 
 const style = `
 :root{color-scheme:light dark;font:14px system-ui,sans-serif}
@@ -116,20 +115,5 @@ ${
     : ""
 }
 <script nonce="${nonce}">${lan ? guest : install}</script></body></html>`;
-  return { html, policy };
-}
-
-// A separate response avoids srcdoc inheriting the privileged shell's base URI and CSP.
-export function readOnlyPage(content: string, page: string) {
-  const policy =
-    previewPolicy(page)
-      .replace("frame-ancestors 'none'", "frame-ancestors 'self'")
-      .replace("frame-src about:", "frame-src 'none'") +
-    "; sandbox allow-scripts allow-forms";
-  const html = previewMarkup(
-    '<script>Object.defineProperty(window,"claude",{value:Object.freeze({use:async()=>null})})</script>' +
-      content,
-    page,
-  );
   return { html, policy };
 }
