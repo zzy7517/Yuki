@@ -57,7 +57,7 @@
 
 - [刷新](../../apps/client/src/pages/chat/workspace-checks-state.ts)只在前台显示「检查」时进行，未合入的 PR 每分钟更新一次。手动刷新直接查所选目录的 PR。主机在查询前后两次核对分支。分支变化时丢弃旧详情，只重读所选目录的状态。切换目录或离开页面后丢弃迟到的回执。没有关联 PR 与读取失败分别提示，刷新失败时保留上次的详情并标明已过期。
 - [主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。本机与 SSH 守护进程的 `workspace.pullRequestDetails` 共用 [workspacePullRequestDetails](../../packages/reposcan/src/hosted-review.ts)，复用徽章的仓库匹配规则，并在取详情时再次核对仓库、编号和源分支。检查和评论来自所在机器的 `gh` 或 `glab`。面板最多展示 100 项检查、30 条评论和评审摘要。完整日志和行内批注在托管平台查看。GitLab 显示可用的流水线摘要，缺少的详情可到平台查看。旧守护进程仍可显示原有徽章。
-- [比对](../../packages/reposcan/src/hosted-review-details.ts)只使用平台返回的两端提交，不拉取分支。历史不全或缺少提交时省略落后数和冲突文件。有冲突时在隔离的临时裸仓库中运行 `git merge-tree`，不调用检出的自定义合并驱动，不改原仓库。相同目录、两端提交和冲突状态复用上次成功的比对，最多展示 100 个冲突文件。
+- [比对](../../packages/reposcan/src/hosted-review-details.ts)只使用平台返回的两端提交，不拉取分支。对于打开中的 GitHub PR，另用一次只读的 `gh api` 请求核对目标分支当前指向的提交。目标无法确认、历史不全或缺少提交时省略落后数和冲突文件。有冲突时在隔离的临时裸仓库中运行 `git merge-tree`，不调用检出的自定义合并驱动，不改原仓库。相同目录、两端提交和冲突状态复用上次成功的比对，最多展示 100 个冲突文件。
 - 「解决」「修复」只在主机声明 `conversations.send` 且对应会话可编辑时出现。它们把 PR 链接和最多 10 个冲突文件或失败检查名称[追加到聊天草稿](../../apps/client/src/pages/chat/workspace-review-draft.ts)，保留已有内容和附件，等用户确认发送。
 
 验证用 `pnpm exec vitest run packages/reposcan/test/hosted-review.test.ts packages/reposcan/test/hosted-review-details.test.ts packages/reposcan/test/workspace-shared.test.ts apps/host/test/task-workspace-fast.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm --filter @yuki/client test test/task-workspace.test.tsx test/workspace-checks.test.tsx test/workspace-review-draft.test.tsx`。

@@ -393,11 +393,63 @@ it("maps a GitLab pipeline without mistaking the MR diff base for today's target
   expect(broken.details?.mergeState).toBe("unknown");
 });
 
+const githubRef = (sha: string, branch = "main") =>
+  json({ ref: `refs/heads/${branch}`, object: { type: "commit", sha } });
+
+it("compares with the current target tip when GitHub still reports the older PR base", async () => {
+  const old = "6af3e8460ad314691bbcc95aa012dbce17de0d27";
+  const current = "710d97663d03bea968dae26528aa65594c6fa161";
+  const branch = "release/v1#2";
+  const head = "913d48635453fec838bbf6148ccbead06edd235e";
+  for (const [ref, expected] of [
+    [githubRef(current, branch), current],
+    [githubRef(current, "another"), undefined],
+    [{ ok: false, stdout: "" }, undefined],
+    [{ ok: true, stdout: "bad json" }, undefined],
+  ] as const) {
+    const queries: string[][] = [];
+    const reply = await workspacePullRequestDetails(target, {
+      git,
+      exec: async (command, args) => {
+        if (command === "git") {
+          return { ok: false, stdout: "" };
+        }
+        if (args[0] === "api") {
+          queries.push([...args]);
+          return ref;
+        }
+        return json(
+          args[1] === "list"
+            ? [pr]
+            : {
+                ...pr,
+                headRefOid: head,
+                baseRefName: branch,
+                baseRefOid: old,
+                mergeStateStatus: "DIRTY",
+              },
+        );
+      },
+    });
+    expect(queries).toEqual([
+      [
+        "api",
+        "--hostname",
+        "github.com",
+        "repos/team/demo/git/ref/heads/release/v1%232",
+      ],
+    ]);
+    expect(reply.details?.mergeState).toBe("conflicting");
+    expect(reply.details?.baseSha).toBe(expected);
+  }
+});
+
 it("retries incomplete previews and only reuses verified Git comparisons for the same checkout and commit pair", async () => {
   const row = {
     ...pr,
     mergeStateStatus: "DIRTY",
     headRefOid: "a".repeat(40),
+    baseRefName: "main",
     baseRefOid: "b".repeat(40),
   };
   const files = Array.from({ length: 101 }, (_, i) => `file-${i}.ts`);
@@ -406,6 +458,9 @@ it("retries incomplete previews and only reuses verified Git comparisons for the
   let counts = 0;
   const exec: NonNullable<WorkspaceOpsDeps["exec"]> = async (command, args) => {
     if (command === "gh") {
+      if (args[0] === "api") {
+        return githubRef(row.baseRefOid);
+      }
       return json(args[1] === "list" ? [pr] : row);
     }
     switch (args[0] ?? "") {
@@ -486,7 +541,7 @@ it("computes the exact hosted conflict in a linked worktree without writing to i
       run("commit", "--quiet", "-m", text);
       return run("rev-parse", "HEAD");
     };
-    commit("common");
+    const staleBase = commit("common");
     run("branch", "topic");
     const baseRefOid = commit("main change");
     run("switch", "--quiet", "-c", "feature", "topic");
@@ -502,10 +557,19 @@ it("computes the exact hosted conflict in a linked worktree without writing to i
           if (command === "git") {
             return defaultExec(command, args, cwd, options, env);
           }
+          if (args[0] === "api") {
+            return githubRef(baseRefOid);
+          }
           return json(
             args[1] === "list"
               ? [pr]
-              : { ...pr, headRefOid, baseRefOid, mergeStateStatus: "DIRTY" },
+              : {
+                  ...pr,
+                  headRefOid,
+                  baseRefName: "main",
+                  baseRefOid: staleBase,
+                  mergeStateStatus: "DIRTY",
+                },
           );
         },
       },

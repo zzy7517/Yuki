@@ -501,7 +501,7 @@ async function readDetails(
   const number = String(review.number);
   const fields =
     badgeFields +
-    ",updatedAt,baseRefName,baseRefOid,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews";
+    ",updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews";
   const result = await exec(
     lab ? "glab" : "gh",
     lab

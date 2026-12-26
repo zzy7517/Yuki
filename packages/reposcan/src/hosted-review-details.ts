@@ -253,21 +253,62 @@ type Comparison = Pick<
 >;
 const comparisons = new WeakMap<Exec, Map<string, Comparison>>();
 
+/** GitHub's baseRefOid can predate a push to the target, even when mergeable is current. */
+async function githubBase(
+  reviewUrl: string,
+  branch: string,
+  root: string,
+  exec: Exec,
+): Promise<string | undefined> {
+  // readDetails has already matched this URL to the bound host, repository and PR.
+  const { host, pathname } = new URL(reviewUrl);
+  const repo = pathname.slice(0, pathname.lastIndexOf("/pull/"));
+  const path = branch
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+  const reply = await exec(
+    "gh",
+    ["api", "--hostname", host, `repos${repo}/git/ref/heads/${path}`],
+    root,
+    { timeoutMs: 3000 },
+  );
+  if (!reply.ok) {
+    return undefined;
+  }
+  const ref: unknown = JSON.parse(reply.stdout);
+  if (
+    record(ref) &&
+    ref.ref === `refs/heads/${branch}` &&
+    record(ref.object) &&
+    ref.object.type === "commit" &&
+    oid(ref.object.sha)
+  ) {
+    return ref.object.sha;
+  }
+  return undefined;
+}
+
 /** Only use the provider's commit pair. A stale tracking ref or a shallow history can lie. */
 async function compareReview(
   details: WorkspacePullRequestDetails,
   root: string,
   exec: Exec,
 ): Promise<void> {
-  const { headSha, baseSha } = details;
+  const { headSha, baseBranch } = details;
   if (
     headSha === undefined ||
-    baseSha === undefined ||
+    baseBranch === undefined ||
     details.state === "merged" ||
     details.state === "closed"
   ) {
     return;
   }
+  const baseSha = await githubBase(details.url, baseBranch, root, exec);
+  if (baseSha === undefined) {
+    return;
+  }
+  details.baseSha = baseSha;
   const conflicting = details.mergeState === "conflicting";
   const key = JSON.stringify([root, headSha, baseSha, conflicting]);
   const cache = comparisons.get(exec) ?? new Map<string, Comparison>();
@@ -386,8 +427,6 @@ export async function describeReview(
   const updatedAt = lab ? row.updated_at : row.updatedAt;
   const baseBranch = lab ? row.target_branch : row.baseRefName;
   const headSha = lab ? row.sha : row.headRefOid;
-  // GitLab's diff_refs.base_sha is a merge base, not the target branch tip.
-  const baseSha = lab ? undefined : row.baseRefOid;
   const details: WorkspacePullRequestDetails = {
     ...view,
     mergeState: mergeState(row, lab),
@@ -396,10 +435,12 @@ export async function describeReview(
       ? { baseBranch }
       : {}),
     ...(oid(headSha) ? { headSha } : {}),
-    ...(oid(baseSha) ? { baseSha } : {}),
   };
   readChecks(details, row, lab);
   readComments(details, row, lab);
-  await compareReview(details, root, exec).catch(() => {});
+  // GitLab's diff_refs.base_sha is a merge base, not the target branch tip.
+  if (!lab) {
+    await compareReview(details, root, exec).catch(() => {});
+  }
   return details;
 }
