@@ -55,6 +55,10 @@ export const connectionMessages = {
     "That isn't a Yuki connect code.",
     "这不是有效的 Yuki 连接码。",
   ],
+  connectPairingExpired: [
+    "Pairing expired. Generate a new code on your computer",
+    "配对已过期，请在电脑上生成新的二维码",
+  ],
   connectScanComputerCode: [
     "Scan the code on your computer",
     "扫描电脑上的二维码",

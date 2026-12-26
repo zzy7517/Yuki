@@ -341,6 +341,9 @@ const viewOf = (
     ...(task.runStartedAt !== undefined
       ? { runStartedAt: task.runStartedAt }
       : {}),
+    ...(task.runFinishedAt !== undefined
+      ? { runFinishedAt: task.runFinishedAt }
+      : {}),
     // Why its run waits, for a card to say ("waits for a machine to come up"); null when none does.
     queueReason: task.queueReason ?? null,
     dependsOn: dependsOnOf(graph, task.id),
@@ -412,6 +415,8 @@ export class TaskBoard {
   list(
     options: {
       archived?: TaskArchivedFilter | undefined;
+      /** Include the time spent in review and later for the client timeline. */
+      timing?: boolean;
       /** False to leave the usage briefs out, for a reader that does not show them. */
       usage?: boolean | undefined;
     } = {},
@@ -428,8 +433,13 @@ export class TaskBoard {
               .filter(archived)
               .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0))
           : tasks.filter((task) => !archived(task));
+    const waits = options.timing
+      ? this.#deps.tasks.waitPeriods(chosen.map((task) => task.id))
+      : undefined;
     return chosen.map((task) => {
       const view = viewOf(task, graph, this.#deps.hasOpenQuestion);
+      const periods = waits?.get(task.id);
+      if (periods) view.waitPeriods = periods;
       if (this.#deps.usageBrief !== undefined && options.usage !== false) {
         const own = this.#deps.usageBrief(task.id, false);
         const withSub = this.#deps.usageBrief(task.id, true);

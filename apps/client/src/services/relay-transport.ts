@@ -71,11 +71,23 @@ export interface RelayHostProfile {
   readonly pair?: RelayPairingSeed;
 }
 
-/** Mint a new per-device Ed25519 keypair + pending resume token from a scanned v2 pairing offer. */
+export class ExpiredPairingError extends Error {
+  override name = "ExpiredPairingError";
+}
+
+export function pairingExpiry(offer: PairingOfferV2): number {
+  return Math.min(offer.expiresAt, offer.relay.inviteExpiresAt);
+}
+
+/** Mint a new per-device Ed25519 keypair from a scanned v2 pairing offer. */
 export async function createRelayProfileFromOffer(
   offer: PairingOfferV2,
   deviceName = platform.os === "web" ? "Web Browser" : `Yuki (${platform.os})`,
 ): Promise<{ origin: string; relay: RelayHostProfile }> {
+  const inviteExpiresAt = pairingExpiry(offer);
+  if (inviteExpiresAt <= Date.now()) {
+    throw new ExpiredPairingError();
+  }
   const derivedHostId = await deriveRelayHostId(offer.hostX25519PubB64).catch(
     () => "",
   );
@@ -106,7 +118,7 @@ export async function createRelayProfileFromOffer(
       pair: {
         pairNonce: offer.pairNonce,
         inviteToken: offer.relay.inviteToken,
-        inviteExpiresAt: offer.relay.inviteExpiresAt,
+        inviteExpiresAt,
         deviceName,
       },
     },
@@ -208,6 +220,8 @@ export function openRelaySocket(
 ): WireSocket {
   let profile = initialProfile;
   let closed = false;
+  // Closing the socket can race every asynchronous step of the handshake.
+  const isClosed = (): boolean => closed;
   let authenticated = false;
   let cipher: E2eeSession | undefined;
   let sendQueue: Promise<void> = Promise.resolve();
@@ -293,6 +307,9 @@ export function openRelaySocket(
 
     const clientEph = await generateX25519KeyPair();
     const clientEphSer = await exportKeyPair(clientEph);
+    if (isClosed()) {
+      return;
+    }
     const e2eeHello: E2eeHello = {
       v: E2EE_VERSION,
       clientEphemeralPubB64: clientEphSer.publicKeyB64,
@@ -329,6 +346,9 @@ export function openRelaySocket(
       const devPriv = await importEd25519PrivateKey(
         profile.deviceEd25519PrivatePkcs8B64,
       );
+      if (isClosed()) {
+        return;
+      }
 
       let authFrame: E2eeAuth;
       if (dial.mode === "pair" && profile.pair !== undefined) {
@@ -381,12 +401,17 @@ export function openRelaySocket(
         E2eePayloadType.AuthJson,
         JSON.stringify(authFrame),
       );
-      await writeBin(sealed);
+      if (!isClosed()) {
+        await writeBin(sealed);
+      }
     };
 
     const handleEncryptedFrame = async (bytes: Uint8Array): Promise<void> => {
       if (closed || cipher === undefined) return;
       const decrypted = await cipher.decrypt(bytes);
+      if (isClosed()) {
+        return;
+      }
       const text = cipher.decodeText(decrypted);
       if (decrypted.payloadType === E2eePayloadType.AuthJson) {
         if (!authenticated) {
@@ -409,6 +434,9 @@ export function openRelaySocket(
             msg.hostSignatureB64,
             `yuki-host-auth-v1\n${cipher.transcriptHashB64}\n${profile.deviceId}`,
           );
+          if (isClosed()) {
+            return;
+          }
           if (!validSig) {
             end(RelayCloseCode.BadCredential, "host_signature_invalid");
             return;
@@ -485,7 +513,10 @@ export function openRelaySocket(
       code: number | null,
       gotHello: boolean,
     ): void => {
-      if (code !== RelayCloseCode.BadCredential) return;
+      // An earlier attempt may finish closing after a replacement has begun using this token.
+      if (closed || code !== RelayCloseCode.BadCredential) {
+        return;
+      }
       if (
         dial.candidateKind === "pending" &&
         profile.resumeBundle.pending?.token === dial.credential &&
@@ -545,7 +576,7 @@ export function openRelaySocket(
         const relayHello = JSON.parse(first) as RelayClientHelloFrame;
         await handleHelloAndAuth(relayHello, sendRawBinary);
 
-        for (;;) {
+        while (!isClosed()) {
           const frame = await ws.read();
           if (closed || frame === null) break;
           if (frame instanceof Uint8Array) {

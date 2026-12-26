@@ -15,7 +15,6 @@ import { NotificationHost } from "../../src/components/notifications";
 import type { SettingsSection } from "../../src/pages/settings/overview";
 import { Settings } from "../../src/pages/settings/settings";
 import { createHost, Host } from "../../src/services/host";
-import { pixelOfficePlugin } from "./pixel-office-plugin";
 
 const noop = () => {};
 
@@ -88,7 +87,16 @@ function Fixture() {
             },
           ]
         : defaultPlugins();
-  if (mode === "office") pluginList.push(pixelOfficePlugin(true));
+  if (mode === "office")
+    pluginList.push({
+      id: "yuki.pixel-office",
+      name: "pixels",
+      description: "",
+      version: "1.0.0",
+      toggleable: true,
+      enabled: true,
+      capabilities: [],
+    });
   if (mode === "market")
     pluginList.push({
       id: "yuki.market-watch",

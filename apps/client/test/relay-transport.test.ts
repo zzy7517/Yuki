@@ -1,5 +1,6 @@
 import type { WireSocket, WireSocketEvents } from "@yuki/client-contracts/wire";
-import { expect, test } from "nsh/test";
+import { expect } from "nsh/test";
+import { test } from "./async-test";
 import {
   beginRotation,
   buildDeviceAuthMessage,
@@ -164,6 +165,17 @@ test("selectDialCredential dials invite on fresh profile, tries pending first du
   expect(first?.candidateKind).toBe("pending");
   expect(first?.mode).toBe("device");
   expect(first?.credential).toBe(midPair.resumeBundle.pending?.token);
+  const expired = {
+    ...midPair,
+    pair: {
+      pairNonce: offer.pairNonce,
+      deviceName: "phone",
+      inviteToken: offer.relay.inviteToken,
+      inviteExpiresAt: 1,
+    },
+  };
+  expect(selectDialCredential(expired)?.candidateKind).toBe("pending");
+  expect(selectDialCredential({ ...expired, resumeBundle: {} })).toBeNull();
 
   // After a rejected pending is discarded, selectDialCredential falls back to invite.
   const afterDiscard = {
@@ -174,6 +186,50 @@ test("selectDialCredential dials invite on fresh profile, tries pending first du
   expect(second?.candidateKind).toBe("invite");
   expect(second?.mode).toBe("pair");
   expect(second?.credential).toBe(offer.relay.inviteToken);
+});
+
+test("a cancelled relay cannot discard the next attempt's pending credential", async () => {
+  const { relay } = await createRelayProfileFromOffer(await makeValidOffer());
+  const profile = {
+    ...relay,
+    resumeBundle: beginRotation(
+      {},
+      {
+        reqId: "request",
+        token: "pending",
+        createdAt: Date.now(),
+      },
+    ),
+  };
+  type CloseListener = (event: unknown) => void;
+  let ready: ((listener: CloseListener) => void) | undefined = undefined;
+  const listening = new Promise<CloseListener>((resolve) => {
+    ready = resolve;
+  });
+  class DelayedSocket {
+    addEventListener(type: string, fn: CloseListener): void {
+      if (type === "close") {
+        ready?.(fn);
+      }
+    }
+    close(): void {}
+  }
+  const updates: RelayHostProfile[] = [];
+  await withPatchedWebSocket(DelayedSocket, async () => {
+    const socket = openRelaySocket(
+      profile,
+      { open() {}, message() {}, close() {} },
+      {
+        onProfileChange: (next) => {
+          updates.push(next);
+        },
+      },
+    );
+    const rejectOld = await listening;
+    socket.close();
+    rejectOld({ code: 4401 });
+    expect(updates).toEqual([]);
+  });
 });
 
 test("openAutoRelaySocket suppresses stale direct socket close/message on fallback without leaking relay socket", async () => {

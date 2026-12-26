@@ -4,7 +4,7 @@ import type {
   RelayStatusView,
 } from "@yuki/client-contracts";
 import qrcode from "qrcode-generator";
-import { effect, Image, signal, View, type JSX } from "nsh";
+import { cleanup, effect, Image, signal, View, type JSX } from "nsh";
 import {
   Button,
   colors,
@@ -20,6 +20,7 @@ import { border, control, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
+import { pairingExpiry } from "../../services/relay-transport";
 import {
   Callout,
   ConfirmDialog,
@@ -111,17 +112,29 @@ export function RemoteAccessSettings(props: {
     }
   });
 
-  // Discard any displayed pairing code if the relay disconnects or switches URL externally.
+  // The invite and the host nonce must both still be valid.
   effect(() => {
     const code = pairing();
     if (!code) return;
     const current = status();
+    const remaining =
+      Math.min(code.expiresAt, pairingExpiry(code.offer)) - Date.now();
     if (
       current?.status !== "connected" ||
-      current.url !== code.offer.relay.url
+      current.url !== code.offer.relay.url ||
+      remaining <= 0
     ) {
       pairing.set(undefined);
+      return;
     }
+    const timer = setTimeout(() => {
+      if (pairing() === code) {
+        pairing.set(undefined);
+      }
+    }, remaining);
+    cleanup(() => {
+      clearTimeout(timer);
+    });
   });
 
   // Dismiss revoke dialog if the device disappears externally while idle.

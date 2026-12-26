@@ -83,7 +83,10 @@ import {
 } from "./src/services/browser-host-bridge";
 import { createHost, defaultAddress, Host } from "./src/services/host";
 import { shouldPersistHostAddress } from "./src/services/host-storage-key";
-import { createRelayProfileFromOffer } from "./src/services/relay-transport";
+import {
+  createRelayProfileFromOffer,
+  ExpiredPairingError,
+} from "./src/services/relay-transport";
 import { createPictureMode, PictureModes } from "./src/services/picture-mode";
 import {
   createNotificationPreferences,
@@ -198,26 +201,33 @@ function App() {
     })();
   }
 
-  function applyPairingOffer(
+  async function applyPairingOffer(
     offer: NonNullable<ReturnType<typeof parsePairingOffer>>,
-  ) {
+  ): Promise<void> {
     const revision = ++offerGeneration;
     userConnecting.set(false);
     resolvingOffer.set(true);
     offerError.set("");
-    void createRelayProfileFromOffer(offer)
-      .then((address) => {
-        if (revision !== offerGeneration) return;
-        resolvingOffer.set(false);
+    try {
+      const address = await createRelayProfileFromOffer(offer);
+      if (revision === offerGeneration) {
         connectInApp(address);
-      })
-      .catch(() => {
-        if (revision !== offerGeneration) return;
+      }
+    } catch (error) {
+      if (revision === offerGeneration && !host.everConnected()) {
+        offerError.set(
+          uiText(
+            error instanceof ExpiredPairingError
+              ? "connectPairingExpired"
+              : "connectInvalidCode",
+          ),
+        );
+      }
+    } finally {
+      if (revision === offerGeneration) {
         resolvingOffer.set(false);
-        if (!host.everConnected()) {
-          offerError.set(uiText("connectInvalidCode"));
-        }
-      });
+      }
+    }
   }
 
   const applicationVersion = appInfo().version ?? undefined;
@@ -231,7 +241,7 @@ function App() {
   } else if (localOnlyDesktop) {
     bootLocalHost();
   } else if (openedOffer) {
-    applyPairingOffer(openedOffer);
+    void applyPairingOffer(openedOffer);
   } else if (mode === "mobile-pair") {
     void readStored(connectKey)
       .then((stored) => {
@@ -264,7 +274,7 @@ function App() {
         }
         const offer = localOnlyDesktop ? undefined : parsePairingOffer(url);
         if (!offer) return;
-        applyPairingOffer(offer);
+        void applyPairingOffer(offer);
       }),
     );
   // One look for an update, a minute after the host said hello, each run of the app: when there

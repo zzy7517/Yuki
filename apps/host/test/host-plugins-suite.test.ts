@@ -71,43 +71,6 @@ function initRepoWithStandards(repoDir: string): void {
   git(repoDir, "commit", "-m", "initial commit");
 }
 
-it("publishes pixels as a toggleable view and restores its state without adding actions", async () => {
-  const pluginId = "yuki.pixel-office";
-  const options = {
-    dataDir: tempDir("yuki-office-"),
-    runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
-  };
-  const world = await World.start(options);
-  try {
-    const listed = (await world.call("plugins", "list", {})) as {
-      plugins: HostPluginView[];
-      actions: PluginActionView[];
-    };
-    expect(
-      listed.plugins.find((plugin) => plugin.id === pluginId),
-    ).toMatchObject({
-      name: "pixels",
-      enabled: true,
-      toggleable: true,
-      capabilities: [],
-    });
-    expect(listed.actions.some((action) => action.pluginId === pluginId)).toBe(
-      false,
-    );
-    await world.call("plugins", "setEnabled", { pluginId, enabled: false });
-  } finally {
-    await world.halt();
-  }
-  const restarted = await World.start(options);
-  try {
-    expect(restarted.host.product.plugins.get(pluginId)?.enabled).toBe(false);
-    await restarted.call("plugins", "setEnabled", { pluginId, enabled: true });
-    expect(restarted.host.product.plugins.get(pluginId)?.enabled).toBe(true);
-  } finally {
-    await restarted.stop();
-  }
-});
-
 describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, and slash interception", () => {
   it("enforces capabilities, disposes wire ops/actions/listeners on disable, and blocks plugin slash commands from leaking to Worker CLI", async () => {
     const dir = tempDir("yuki-phase1-");
@@ -148,6 +111,7 @@ describe("Phase 1: HostPluginManager capabilities, actions, wire ops, events, an
         actions: PluginActionView[];
       };
       const ids = listed.plugins.map((p) => p.id);
+      expect(ids).not.toContain("yuki.pixel-office");
       expect(ids).toContain(MEMORY_LOG_PLUGIN_ID);
       expect(ids).toContain(CODE_REVIEW_PLUGIN_ID);
       expect(ids).toContain(DIFF_EXPLAIN_PLUGIN_ID);

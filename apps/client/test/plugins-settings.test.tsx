@@ -183,21 +183,11 @@ test("Tradex is an opt-in workspace plugin controlled by the host", async () => 
   app.dispose();
 });
 
-test("task views have a separate group and use the host plugin toggle", async () => {
-  const app = await openPlugins({
-    mode: "office",
-    locale: "zh-CN",
-    height: 1080,
-  });
-  await app.waitFor("id:plugins-task-views-group");
-  expect(app.shows("text:任务视图")).toBe(true);
-  expect(app.shows("id:plugin-row-yuki.pixel-office")).toBe(true);
-  await app.press("label:pixels");
-  await app.waitFor("text:已启用 1/3");
-  expect(calls(app).join(" ")).toContain(
-    'plugins.setEnabled {"pluginId":"yuki.pixel-office","enabled":false}',
-  );
-  await app.press("label:pixels");
-  await app.waitFor("text:已启用 2/3");
+test("an older host cannot bring back the retired task skin or count its switch", async () => {
+  const app = await openPlugins({ mode: "office", locale: "zh-CN" });
+  await app.waitFor("id:plugin-row-yuki.generative-ui");
+  expect(app.shows("id:plugin-row-yuki.pixel-office")).toBe(false);
+  expect(app.shows("text:任务视图")).toBe(false);
+  expect(app.texts()).toContain("已启用 1/2");
   app.dispose();
 });

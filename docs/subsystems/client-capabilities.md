@@ -64,6 +64,8 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 [工具栏](../../apps/client/src/pages/chat/browser-toolbar.tsx)显示该标签页控制台缓冲区中可查看的网页错误数。主机声明 [taskWorkspace.browserConsole](../../apps/host/src/pipe/browser-ops.ts) 时，点击可查看最近 20 条错误及可用的来源地址，过长的消息和地址会截短。旧主机只显示计数。隐私输入期间隐藏入口并禁止读取，期间产生的记录也不在退出后展示。验证见[标签页测试](../../apps/client/test/center-browser.test.tsx)和[主机端到端测试](../../apps/host/test/browser-mcp-and-wire.test.ts)。
 
+[主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
+
 ## Tradex 行情插件
 
 在「设置 → 插件 → 工作区工具」启用 [Tradex](../../apps/host/src/plugins/market-watch/index.ts)（`yuki.market-watch`，默认关闭）。主机只读 Bitget 的 [USDT 合约公开行情](https://www.bitget.com/docs/catalog/classic-contract-market/classic-contract-market)，无需密钥，不注册智能体工具或下单操作。客户端在全局 Leader 的[右栏](../../apps/client/src/pages/chat/conversation-panel.tsx)底部显示[行情入口](../../apps/client/src/plugins/market-watch/leader.tsx)，手机从「会话信息」进入。当前连接必须同时声明 `marketWatch.quotes` 和 `marketWatch.candles`。缺少任意一项时，入口和看盘面板一起卸载，聊天草稿不变。
@@ -76,13 +78,11 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 
 离线验证用 `pnpm exec vitest run apps/host/test/market-watch-plugin.test.ts` 和 `pnpm --filter @yuki/client client:test test/market-watch-navigation.test.tsx test/market-watch.test.tsx test/market-chart.test.tsx test/plugins-settings.test.tsx --offline`。
 
-## 任务视图插件
+## 任务统计与验收
 
-[registerBuiltinPlugins](../../apps/host/src/plugins/index.ts) 默认启用 [yuki.pixel-office](../../apps/host/src/plugins/pixel-office.ts)。它只提供任务视图，不申请宿主权限，不注册工具、动作或命令。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)用现有的 `plugins.setEnabled` 切换，主机[保存选择并推送插件清单](../../apps/host/src/plugins/wire.ts)，重启后沿用。客户端只渲染随应用发布的视图。
+[内置插件](../../apps/host/src/plugins/index.ts)已移除像素办公室。[插件设置](../../apps/client/src/pages/settings/plugins.tsx)会忽略旧主机仍列出的 `yuki.pixel-office`，启用数与总数也排除它。[任务统计](tasks.md#任务统计)直接使用总览已有的任务数据。
 
-[usePixelOffice](../../apps/client/src/plugins/task-views.ts) 同时检查 `hello.ops` 中的 `plugins.setEnabled` 和 `plugins` 目标的 `list` 中对应插件的启用状态。旧主机缺少操作、清单未到或插件停用时，隐藏入口并回到[标准总览](tasks.md#全局任务总览)。设备上的视图偏好只在插件可用时生效，初始为标准总览。验证见[主机启停与重启](../../apps/host/test/host-plugins-suite.test.ts)、[设置开关](../../apps/client/test/plugins-settings.test.tsx)及[总览与会话](../../apps/client/test/task-dispatch-overview.test.tsx)。
-
-[主机装配](../../apps/host/src/product.ts)统一持有操作和状态的注销函数。[协作](../../apps/host/src/collab/wire.ts)和 [LayerFS](../../apps/host/src/layerfs-ops.ts)分别注册各自的操作并返回清理函数。[生命周期测试](../../apps/host/test/product-dispose.test.ts)在连接仍打开时释放产品，确认机器资源、协作和 LayerFS 操作已经不可调用。
+[时间轴旁的验收卡](../../apps/client/src/pages/tasks/workspace-timing.tsx)只在主机声明 `inbox.review` 且[收件箱](../../apps/client/src/pages/chat/needs-you-model.ts)有对应交付事件时提供操作。验收和退回都使用当前交付 ID，重新提交后由主机校验。「晚点」和撤销复用[待我处理](../../apps/client/src/pages/chat/needs-you-item.tsx)的 `tasks.update` 能力。缺少能力或事件时仍可查看已有的计时数据。验证见[主机插件清单](../../apps/host/test/host-plugins-suite.test.ts)、[插件设置](../../apps/client/test/plugins-settings.test.tsx)和[任务统计交互](../../apps/client/test/task-dispatch-overview.test.tsx)。
 
 ## 主要运行路径
 
@@ -103,6 +103,12 @@ SSH 连接已建立但远端程序启动失败时，选择器和编辑页都按�
 [ConnectionDialog](../../apps/client/src/pages/connection/connection-errors.tsx) 用同一个对话框展示启动状态与失败原因。技术详情可折叠、滚动和复制。重试重新启动本机连接，不打开远程地址表单。Web 默认连接当前站点，保留开发联调用的 `?host=`。断网后重试原地址，授权失败时提示打开主机启动时给出的链接。启动页和重连横幅均不提供手动切换主机、填写地址或令牌的入口。Flatpak 仍禁止启动内置主机，本轮不提供 Linux 桌面发行包。
 
 手机和平板保留扫码和粘贴配对链接。平板使用 [ConnectionFormDialog](../../apps/client/src/pages/connection/visuals.tsx)，扫码时让出整个屏幕，手机继续使用全屏表单。验证见[启动链路](../../scripts/mac-desktop-host.test.mjs)和[连接界面](../../apps/client/test/connection-convergence.test.tsx)。
+
+## 手机配对
+
+[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
+
+配对中断时，[selectDialCredential](../../apps/client/src/services/relay-transport.ts) 优先尝试已保存的待确认凭据，即使原邀请已过期。已关闭连接的回调不能再修改设备凭据。断网和回到前台时的行为见[手机中转](../state-machines.md#手机中转)。验证见[中转连接](../../apps/client/test/relay-connection.test.tsx)、[凭据恢复](../../apps/client/test/relay-transport.test.ts)和[远程连接设置](../../apps/client/test/remote-access-settings.test.tsx)。
 
 ## 更新与重连
 
