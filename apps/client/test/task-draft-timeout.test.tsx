@@ -163,6 +163,22 @@ test("dispatch options support named agents and installed runtimes per host via 
   await app.waitUntil(() => !app.texts().includes("Codex · tiny · low"));
 });
 
+test("removing the chosen task host never redirects dispatch or review to the local host", async () => {
+  const app = await openIt();
+  await app.press("role:tab[Dev Linux]");
+  expect(app.accessibility("role:tab[Dev Linux]")?.selected).toBe(true);
+  await app.press("label:Remove Dev Linux");
+  expect(app.shows("label:Add option to simple")).toBe(false);
+  expect(app.shows("label:Default reviewer")).toBe(false);
+  expect(app.shows("text:Host no longer available")).toBe(true);
+  expect(app.shows(enable)).toBe(true);
+  await app.press("role:tab[MacBook]");
+  expect(app.shows("label:Add option to simple")).toBe(true);
+  expect(app.shows("label:Default reviewer")).toBe(true);
+  expect(app.texts()).toContain("Sent: ");
+  app.dispose();
+});
+
 test("the reviewer preference is unified under the selected host and isolated across hosts", async () => {
   const app = await open(fixture, {
     width: 1024,

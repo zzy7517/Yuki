@@ -259,6 +259,25 @@ function FixtureBody() {
       <HostSwitchLocks.Provider value={locks}>
         <View style={{ flex: 1 }}>
           <Text>{`Sent: ${sent().join(" | ")}`}</Text>
+          <View
+            role="button"
+            accessibilityLabel="Remove Dev Linux"
+            onPress={() =>
+              host.state.update((state) => ({
+                ...state,
+                targets: {
+                  ...state.targets,
+                  machines: {
+                    version: 2,
+                    revisions: {},
+                    sections: { list: [localMachine] },
+                  },
+                },
+              }))
+            }
+          >
+            <Text>Remove Dev Linux</Text>
+          </View>
           <ScopedTasks />
         </View>
       </HostSwitchLocks.Provider>
