@@ -31,9 +31,9 @@ import { Unavailable, type TurnOpen, type SessionTools } from "./live";
 /**
  * What an open still sends: the effort level, and the agent's instructions. A runtime can refuse
  * one of them only by answering so (`UnsupportedOptionError`, naming it), and the open is tried
- * again with that one left out (`SessionLauncher.startSession`).
+ * again with that one left out (`SessionLauncher.#startSession`).
  */
-export interface Kept {
+interface Kept {
   effort: boolean;
   appendSystemPrompt: boolean;
   /** A direct chat lets the host answer the runtime's questions. Dropped when the open refuses it. */
@@ -147,6 +147,41 @@ export function sessionInstructions(
   return [agent.instructions.trim(), style].filter(Boolean).join("\n\n");
 }
 
+interface SessionLaunch {
+  runtime: Runtime;
+  installation: AvailableInstallation;
+  record: SessionRecord;
+  agent: AgentSnapshot;
+  name: string;
+  effort: string | undefined;
+  tools: SessionTools | undefined;
+  catalogServers: readonly McpServer[];
+  leader: boolean;
+  hostQuestions: boolean;
+  directories: readonly string[];
+  settings: ProjectSessionSettings;
+  request?: TurnOpen | undefined;
+  localProfileEnv: ProfileEnvOverlay | undefined;
+  remoteProfile: RemoteProfileRef | undefined;
+  signal: AbortSignal;
+}
+
+interface LaunchOptions {
+  build: (kept: Kept) => SessionOptions;
+  instructed: boolean;
+  instructionsChars: number;
+  keepsInstructionsOnResume: boolean;
+  hasProjectStyle: boolean;
+  localRustNoteChars: number;
+  bugReview: boolean;
+  /** Whether a prompt on this runtime may carry images, if declared before open. */
+  images: boolean | undefined;
+  initialRustActivation: RustSessionActivation;
+  hasLocalRustEnv: boolean;
+  /** Whether `env` was added solely for optional host guards/acceleration (safe to drop on refusal). */
+  canDropOptionalEnv: boolean;
+}
+
 /** Runtime capability negotiation and launch retries. Restrictions are checked again on each attempt. */
 export class SessionLauncher {
   constructor(
@@ -164,36 +199,30 @@ export class SessionLauncher {
    * continue, the agent's words as a system prompt where the runtime takes one, and, for a task's
    * session, the host's tools.
    */
-  options(
-    runtime: Runtime,
-    installation: AvailableInstallation,
-    record: SessionRecord,
-    agent: AgentSnapshot,
-    name: string,
-    effort: string | undefined,
-    tools: SessionTools | undefined,
-    catalogServers: readonly McpServer[],
-    leader: boolean,
-    hostQuestions: boolean,
-    directories: readonly string[],
-    { rust, style }: ProjectSessionSettings,
-    request?: TurnOpen,
-    localProfileEnv?: ProfileEnvOverlay,
-  ): {
-    build: (kept: Kept) => SessionOptions;
-    instructed: boolean;
-    instructionsChars: number;
-    keepsInstructionsOnResume: boolean;
-    hasProjectStyle: boolean;
-    localRustNoteChars: number;
-    bugReview: boolean;
-    /** Whether a prompt on this runtime may carry images, if declared before open. */
-    images: boolean | undefined;
-    initialRustActivation: RustSessionActivation;
-    hasLocalRustEnv: boolean;
-    /** Whether `env` was added solely for optional host guards/acceleration (safe to drop on refusal). */
-    canDropOptionalEnv: boolean;
-  } {
+  prepare(input: SessionLaunch) {
+    const options = this.#options(input);
+    return {
+      options,
+      start: () => this.#startSession(input, options),
+    };
+  }
+
+  #options({
+    runtime,
+    installation,
+    record,
+    agent,
+    name,
+    effort,
+    tools,
+    catalogServers,
+    leader,
+    hostQuestions,
+    directories,
+    settings: { rust, style },
+    request,
+    localProfileEnv,
+  }: SessionLaunch): LaunchOptions {
     const refused = refusalsOf(runtime, installation);
     const bugReview = this.policy.bugReview(record);
     // A task's session that would be opened without its tools could never report: it is not opened.
@@ -376,23 +405,18 @@ export class SessionLauncher {
    * only in its answer does not fail the turn. What the agent's instructions cost is in
    * `instructed`: a turn opened without them says them itself (`Sessions.run`).
    */
-  async startSession(
-    runtime: Runtime,
-    installation: AvailableInstallation,
-    options: {
-      build: (kept: Kept) => SessionOptions;
-      /** Whether the instructions were this open's to give at all. */
-      instructed: boolean;
-      initialRustActivation: RustSessionActivation;
-      hasLocalRustEnv: boolean;
-      canDropOptionalEnv: boolean;
-    },
-    effort: string | undefined,
-    record: SessionRecord,
-    rust: ProjectRustResolution,
-    signal: AbortSignal,
-    remoteProfile?: RemoteProfileRef,
-    localProfileId?: string,
+  async #startSession(
+    {
+      runtime,
+      installation,
+      effort,
+      record,
+      settings: { rust },
+      signal,
+      remoteProfile,
+      agent: { profileId: localProfileId },
+    }: SessionLaunch,
+    options: LaunchOptions,
   ): Promise<{
     session: Session;
     instructed: boolean;
@@ -421,7 +445,7 @@ export class SessionLauncher {
               ...(remoteProfile === undefined
                 ? {}
                 : { profile: remoteProfile }),
-              ...(remoteProfile === undefined && localProfileId !== undefined
+              ...(remoteProfile === undefined && localProfileId != null
                 ? { profileId: localProfileId }
                 : {}),
               rustSignature: rust.signature,

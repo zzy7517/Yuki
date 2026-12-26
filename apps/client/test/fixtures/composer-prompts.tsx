@@ -200,9 +200,12 @@ function Fixture() {
           leader="agent-claude"
           group={false}
           commandsEnabled={isTask ? false : true}
-          agentPicker={isTask ? "task" : "project"}
+          agentPicker={
+            isTask
+              ? { kind: "task", project: setsunaProject }
+              : { kind: "project" }
+          }
           projectId={isTask ? undefined : "proj-setsuna"}
-          taskProject={isTask ? setsunaProject : undefined}
           tablet={width >= 600 && width < 1200}
           phone={width < 600}
           writing={false}

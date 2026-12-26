@@ -159,13 +159,6 @@ interface TaskToolDeps extends TaskReadingDeps {
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
-  occupied?:
-    | (() => readonly {
-        projectId: string;
-        agentId: string;
-        conversationId: string;
-      }[])
-    | undefined;
   messageGuard?: WorkerMessageGuard | undefined;
   /** Resolve current turn's chain depth and reverse `message_worker` sender provenance. */
   turnOrchestration?:
@@ -735,13 +728,10 @@ function runTools(
             : resolveCodeProject(deps.projects, askedProject, machineName);
         return formatAgentsList({
           agents: deps.agents,
-          projects: deps.projects,
-          conversations: deps.conversations,
           primaryId: deps.primary?.id ?? "",
           machineName,
           runtimeOnly: deps.runtimeOnly,
           globalLeader: deps.globalLeader,
-          occupied: deps.occupied,
           availabilityOf: (_agent, machine) => {
             const why = whyAgentIneligibleForProject({
               project: target,

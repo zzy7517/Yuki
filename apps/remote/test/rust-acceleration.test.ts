@@ -28,6 +28,7 @@ import {
   uninstallRustAcceleration,
   updateRustAcceleration,
 } from "../src/rust-acceleration";
+import { ErrorCode } from "@yuki/remote-protocol";
 import { Client, installed, remove, startDaemon, type Daemon } from "./yard";
 
 const dirs: string[] = [];
@@ -419,6 +420,12 @@ describe("remote daemon rust.* RPCs and remote execution-machine session injecti
       const remoteToolRoot = join(d.paths.root, "tools", "cargo-fork");
       expect(before.installed).toBe(false);
       expect(before.toolRoot).toBe(remoteToolRoot);
+      const rollback = await client.refuse(
+        "rust.rollback",
+        {},
+        ErrorCode.runtime_error,
+      );
+      expect(rollback.data).toEqual({ code: "rollback_unavailable" });
 
       // Starting a session with rustAcceleration enabled while missing reports status=missing cleanly
       const missingStart = await client.ask<{

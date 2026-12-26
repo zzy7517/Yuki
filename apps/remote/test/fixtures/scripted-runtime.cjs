@@ -147,7 +147,13 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
         kernel.processExited(code, reason);
         exited.resolve({ code, reason });
       });
-      write({ type: "mcp", servers: sessionOptions.mcpServers ?? [] });
+      // In manual mode the test opens the bridge sockets itself. A second,
+      // automatically spawned server would replace the currently attached shim.
+      const manual = sessionOptions.env?.YUKI_SCRIPT_MCP === "manual";
+      write({
+        type: "mcp",
+        servers: manual ? [] : (sessionOptions.mcpServers ?? []),
+      });
     };
 
     const native = (message) => {

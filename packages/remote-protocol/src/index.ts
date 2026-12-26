@@ -42,6 +42,9 @@ import type {
   InstallationSnapshot,
   InventoryResult,
   ListModelsResult,
+  InputOptions,
+  PromptOptions,
+  GoalSetOptions,
   McpToolsListChanged,
   ManualCompaction,
   PlacementRequest,
@@ -485,7 +488,8 @@ export interface Methods extends BrowserMethods {
     WorktreeTaking,
     {
       readonly result: WorktreeRemoval;
-      readonly branch?: "deleted" | "kept";
+      /** A requested deletion with no usable branch or checkout returns "none". */
+      readonly branch?: "deleted" | "kept" | "none";
     },
     typeof ErrorCode.runtime_error
   >;
@@ -741,7 +745,7 @@ export type BrowserMethodName = keyof BrowserMethods;
 /** Full protocol method catalog combining core daemon methods and embedded browser methods. */
 export type ProtocolMethods = Methods & BrowserMethods;
 export type ProtocolMethodName = keyof ProtocolMethods;
-/** The methods that answer with a worktree: answered by one service there (`daemon/services.ts`), and by one set of rules here. */
+/** Worktree operations registered by the daemon's worktree handlers. */
 export type WorktreeMethod = Extract<MethodName, `worktree.${string}`>;
 /** What a method takes. */
 export type ParamsOf<M extends ProtocolMethodName> =
@@ -1096,41 +1100,54 @@ export type AnswerOutcome = Awaited<
   ReturnType<NonNullable<Session["answerQuestion"]>>
 >;
 
-/** What a control answers, by the op it names: the outcome's words, `compact`'s, or an answer's. */
-export interface ControlAnswers {
-  readonly prompt: ToldOutcome;
-  readonly steer: ToldOutcome;
-  readonly queue: ToldOutcome;
-  readonly withdraw: ToldOutcome;
-  readonly stopTask: ToldOutcome;
-  readonly abort: ToldOutcome;
-  readonly dispose: ToldOutcome;
-  readonly goalSet: ToldOutcome;
-  readonly goalRead: ToldOutcome;
-  readonly goalClear: ToldOutcome;
-  readonly compact: Compacted;
-  readonly answerQuestion: AnswerOutcome;
+type TextArgs<Options> = {
+  readonly input: string;
+  readonly options?: Options | undefined;
+};
+type NoArgs = Record<string, never>;
+
+/** Operation-specific payloads of session.control. The wire uses value for both kinds of id. */
+interface Controls {
+  readonly prompt: Method<TextArgs<PromptOptions>, ToldOutcome>;
+  readonly steer: Method<TextArgs<InputOptions>, ToldOutcome>;
+  readonly queue: Method<TextArgs<InputOptions>, ToldOutcome>;
+  readonly withdraw: Method<{ readonly value: string }, ToldOutcome>;
+  readonly stopTask: Method<{ readonly value: string }, ToldOutcome>;
+  readonly abort: Method<NoArgs, ToldOutcome>;
+  readonly dispose: Method<NoArgs, ToldOutcome>;
+  readonly goalSet: Method<{ readonly options: GoalSetOptions }, ToldOutcome>;
+  readonly goalRead: Method<NoArgs, ToldOutcome>;
+  readonly goalClear: Method<NoArgs, ToldOutcome>;
+  readonly compact: Method<NoArgs, Compacted>;
+  readonly answerQuestion: Method<
+    {
+      readonly requestId: string;
+      readonly answer: Parameters<NonNullable<Session["answerQuestion"]>>[1];
+    },
+    AnswerOutcome
+  >;
 }
 
-/** An op of `session.control`: which member of the session answers there. */
-export type ControlOp = keyof ControlAnswers;
+export type ControlOp = keyof Controls;
+export type ControlArgs = { readonly [O in ControlOp]: Controls[O]["params"] };
+export type ControlAnswers = {
+  readonly [O in ControlOp]: Controls[O]["reply"];
+};
 
-/**
- * What `session.control` takes. `clientOperationId` names the call for the host: one repeated with
- * the same `payloadFingerprint` (the op and its args, hashed) is answered from the daemon's record
- * of the first, and a repeat with other arguments is refused.
- */
-export type Control = {
+export type ControlCommand<O extends ControlOp> = {
+  [K in O]: { readonly op: K } & (ControlArgs[K] extends NoArgs
+    ? { readonly args?: NoArgs }
+    : { readonly args: ControlArgs[K] });
+}[O];
+
+/** A repeated clientOperationId must carry the same fingerprint of the op and its arguments. */
+export type ControlCall<O extends ControlOp> = ControlCommand<O> & {
   readonly sessionId: string;
-  readonly op: ControlOp;
-  /** What the op takes: `input` and `options` for a prompt, `value` for a withdrawal, `requestId` and `answer` for an answer. */
-  readonly args?: Record<string, unknown>;
   readonly clientOperationId?: string;
   readonly payloadFingerprint?: string;
 };
 
-/** A control narrowed to the op it names: what the host asks one answer by. */
-export type ControlCall<O extends ControlOp> = Control & { readonly op: O };
+export type Control = ControlCall<ControlOp>;
 
 /** Opaque isolated profile reference sent over remote daemon RPC (no paths or credentials). */
 export interface RemoteProfileRef {

@@ -390,9 +390,9 @@ export function registerProductTargets({
         settings: () => namingSettings(settings),
         leaderInstructions,
         memory: () => memory.view(),
-        // The free chat that is the global Leader's door, and every agent at work in a project's chat.
         globalLeader,
-        occupied: () => engine.occupancies(),
+        // Older clients expect this list. Project chats no longer block each other (ADR-0004).
+        occupied: () => [],
       },
       { eager: true },
     ),

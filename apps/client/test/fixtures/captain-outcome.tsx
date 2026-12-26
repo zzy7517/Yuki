@@ -191,21 +191,14 @@ function Fixture() {
           title="Captain"
           accessible
           captain
-          rows={rows()}
-          additions={new Map()}
-          recipients={new Map()}
+          messages={{ rows: rows() }}
           members={[]}
           target="conversations.captain-chat"
           loaded
           noCachedMessages={false}
           hasMessages={rows().length > 0}
-          paging={false}
           phone={windowSize().width < 600}
           onAccessLost={noop}
-          onPageOlder={noop}
-          onInsert={noop}
-          onInsertClose={noop}
-          insertPanel={() => <View />}
           onTask={noop}
           onWidgetDraft={noop}
           onQuote={noop}

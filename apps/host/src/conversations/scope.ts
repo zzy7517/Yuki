@@ -43,8 +43,6 @@ export interface ConversationPolicy {
   workspace: WorkspaceSource;
   /** Included in `conversations` / `archivedConversations` lists and unified archive retention. */
   listed: boolean;
-  /** Cross-chat shared project context is abolished; every conversation holds its own context. */
-  ownsProjectContext: boolean;
   /** User ops may rename, archive/unarchive, regenerate title, reset context and rewind. */
   canUpdateMeta: boolean;
   /** Legacy multi-agent project topics may update their pinned directory list. */
@@ -140,7 +138,6 @@ export function describeConversation(
     context.globalLeaderId === conversation.id;
 
   const listed = scope !== "task";
-  const ownsProjectContext = false;
   const canUpdateMeta = scope !== "task";
   const canEditDirectories = scope === "project" && !conversation.directAgentId;
   const canBeGlobalLeader =
@@ -178,7 +175,6 @@ export function describeConversation(
     scope,
     workspace,
     listed,
-    ownsProjectContext,
     canUpdateMeta,
     canEditDirectories,
     canBeGlobalLeader,
@@ -205,23 +201,6 @@ export function chatType(
     conversation,
     project === undefined ? undefined : { kind: project.kind, archived: false },
   ).scope;
-}
-
-/**
- * Whether what an agent learned in this conversation is shared with the project's other chats.
- * Cross-chat shared project context has been abolished: every chat owns its own context.
- */
-export function ownsContext(
-  conversation: Pick<
-    ConversationPolicyInput,
-    "scope" | "taskId" | "workspaceTaskId" | "ownContext"
-  >,
-  project: Pick<ProjectRecord, "kind"> | undefined,
-): boolean {
-  return describeConversation(
-    conversation,
-    project === undefined ? undefined : { kind: project.kind, archived: false },
-  ).ownsProjectContext;
 }
 
 /**

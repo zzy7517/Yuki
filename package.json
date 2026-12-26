@@ -29,6 +29,7 @@
     "test:client": "pnpm --filter @yuki/client test",
     "format": "dprint fmt",
     "format:check": "dprint check",
+    "readability": "node scripts/readability.mjs",
     "tla": "node tools/tla/run.mjs",
     "tla:ts": "node tools/tla-ts/run.mjs"
   },

@@ -6,7 +6,6 @@
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { AgentRuntimeInfo } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
-import type { Conversations } from "../conversations/store";
 import type { ProjectRecord } from "../projects";
 
 export interface DiscoveryProjects {
@@ -337,20 +336,11 @@ export function listHostRuntimesTool(options: {
 /** Format named agents on this host as lines, with caller-supplied availability text. */
 export function formatAgentsList(options: {
   agents: Pick<Agents, "list" | "statuses">;
-  projects: Pick<DiscoveryProjects, "list">;
-  conversations?: Pick<Conversations, "get"> | undefined;
   primaryId: string;
   machineName: (machineId: string | null | undefined) => string;
   runtimeOnly?: ((id: string) => boolean) | undefined;
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
-    | undefined;
-  occupied?:
-    | (() => readonly {
-        projectId: string;
-        agentId: string;
-        conversationId: string;
-      }[])
     | undefined;
   availabilityOf: (
     agent: { id: string; machineId: string | null },
@@ -358,26 +348,11 @@ export function formatAgentsList(options: {
   ) => string;
 }): string {
   const statuses = options.agents.statuses();
-  const projects = options.projects.list();
   const door = options.globalLeader?.() ?? null;
-  const atWork = new Map<string, string[]>();
-  for (const one of options.occupied?.() ?? []) {
-    const chat =
-      options.conversations?.get(one.conversationId)?.name ?? "another chat";
-    const project = projects.find((it) => it.id === one.projectId)?.name ?? "";
-    const listed = atWork.get(one.agentId) ?? [];
-    listed.push(
-      `working in the chat "${chat}"${project === "" ? "" : ` of "${project}"`} now`,
-    );
-    atWork.set(one.agentId, listed);
-  }
   const lines = options.agents
     .list()
     .filter(
-      (agent) =>
-        !options.runtimeOnly?.(agent.id) ||
-        agent.id === door?.agentId ||
-        atWork.has(agent.id),
+      (agent) => !options.runtimeOnly?.(agent.id) || agent.id === door?.agentId,
     )
     .map((agent) => {
       const machine = agent.machineId ?? options.primaryId;
@@ -395,11 +370,7 @@ export function formatAgentsList(options: {
       const availability = options.availabilityOf(agent, machine);
       return (
         `- ${agent.name} (${agent.id}), ${agent.runtime} on ${options.machineName(machine)}` +
-        `${role === "" ? "" : `, ${role}`}, ${busy}${
-          (atWork.get(agent.id) ?? []).length === 0
-            ? ""
-            : ` (${(atWork.get(agent.id) ?? []).join("; ")})`
-        }: ${availability}`
+        `${role === "" ? "" : `, ${role}`}, ${busy}: ${availability}`
       );
     });
   return lines.length === 0

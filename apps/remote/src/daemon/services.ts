@@ -19,18 +19,9 @@ import {
   type WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
 /*
- * What the daemon does on its machine besides owning sessions: the places of a machine as
- * `@yuki/places` answers them (list, resolve, make a directory, clone, search), by the same rules
- * as on the host's own machine since it is the same code; the repositories of a folder and of a
- * directory by the markers (`@yuki/reposcan`, as the host reads them); git for whatever the
- * host's own rules ask of it (a clone's target, a new repository's first commit); a task's
- * worktree, by the rules of `@yuki/reposcan` (`worktree.ts` and `cleanup.ts` there), the same
- * the host applies on its own machine — made, read (what it holds, and what its removal would
- * lose), taken away as the host's cleanup asks, and the ones under the root that no task claims;
- * and what oar finds installed, for a page to pick a runtime from. Git is asked here in a child
- * process — for a worktree too, as for the host's rules — in `@yuki/reposcan`'s `gitEnv`: no
- * variable of the machine's environment that names another repository (the login shell's may, a
- * wrapper of the user's exporting `GIT_DIR`), and nothing that could prompt.
+ * Machine services share the host's place and repository rules. The worktree handlers use the
+ * Git runner built here. Every Git process uses `gitEnv` to strip variables such as GIT_DIR
+ * that could redirect it to another repository, and to disable interactive prompts.
  *
  * Every process starts with the daemon's environment: the minimal one the host started it with,
  * and all that the login shell set (`login-env.ts`) — a coding CLI is signed in, and pointed at
@@ -52,7 +43,8 @@ import {
 import { Places } from "@yuki/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
+import { directory } from "./rpc";
+import type { WorktreeDeps } from "./worktree-rpc";
 import {
   type AvailableInstallation,
   type InstallationSnapshot,
@@ -60,33 +52,15 @@ import {
   type Runtime,
 } from "@botiverse/oar";
 import {
-  createLayerGuard,
   DepsTidy,
   depsRoot,
   type GitRunner,
   gitEnv,
-  captureSnapshot,
-  verifyAndRestoreIfMutated,
-  isWorkspaceSnapshot,
-  checkpointWorkspace,
-  layerGuide,
-  manageLayer,
-  parseLayerPackages,
-  setLayerMaxWorkspaces,
-  unmountLayer,
-  inspectWorktree,
-  worktreeInventory,
-  listWorktrees,
   markerRoot,
   markedRepository,
-  prepareDeps,
   prepareProjectWorkspace,
   type ProjectWorkspace,
-  prepareWorktree,
-  removeDeadWorktree,
   scanNested,
-  takeAwayWorktree,
-  WorktreeFailure,
 } from "@yuki/reposcan";
 import type { LoginShellCapture } from "../login-env";
 import {
@@ -187,13 +161,7 @@ export interface Services {
   workspacePullRequestDetails(
     req: WorkspacePullRequestDetailsRequest,
   ): Promise<WorkspacePullRequestDetailsReply>;
-  /**
-   * A task's worktree on this machine, by the rules of `@yuki/reposcan` as the host applies
-   * them on its own: `worktree.create`, `worktree.remove`, `worktree.list`, and what the cleanup
-   * asks — `worktree.inspect` (what one holds), `worktree.leftovers` (those under the root that
-   * no task claims) and `worktree.removeDead` (one of those whose repository is gone).
-   */
-  worktree(method: string, params: Record<string, unknown>): Promise<unknown>;
+  readonly worktrees: WorktreeDeps;
   inventory(runtimeId: string): Promise<ReplyOf<"runtime.inventory">>;
   commands(
     runtimeId: string,
@@ -282,25 +250,8 @@ export interface ServiceOptions {
   readonly kernel: typeof import("@botiverse/oar/kernel");
 }
 
-/** The directory asked of, absolute: a relative one is this process's, which is nobody's. */
-function directory(raw: unknown, name: string): string {
-  const path = typeof raw === "string" ? raw : "";
-  if (!isAbsolute(path)) throw badRequest(`${name} must be an absolute path`);
-  return path;
-}
-
-/** A directory the call may name: absent is undefined, and anything else is the directory's own complaint. */
-function maybeDirectory(raw: unknown, name: string): string | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  return directory(raw, name);
-}
-
-/** A switch the call may set: absent is false. */
-const flag = (raw: unknown): boolean => raw === true;
-
 export async function makeServices(options: ServiceOptions): Promise<Services> {
   const { paths, login } = options;
-  const layerGuard = createLayerGuard();
   const warn =
     options.warn ?? ((message: string) => console.warn(`[remote] ${message}`));
   // Combine base environment and login-shell overlay into an explicit snapshot without mutating process.env.
@@ -308,6 +259,19 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     ...(options.env ?? process.env),
     ...login.overlay,
   };
+
+  const rustOptions = { toolRoot: paths.rustCargoFork, env: daemonEnv };
+  async function rust<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof RustAccelerationError)
+        throw new Refused(ErrorCode.runtime_error, error.message, {
+          code: error.code,
+        });
+      throw error;
+    }
+  }
 
   let extra: Runtime[] = [];
   if (options.withRuntimes !== undefined && options.withRuntimes !== "") {
@@ -577,180 +541,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     workspacePullRequest: (req) => workspacePullRequest(req, workspaceOpsDeps),
     workspacePullRequestDetails: (req) =>
       workspacePullRequestDetails(req, workspaceOpsDeps),
-    async worktree(method, params) {
-      const root =
-        typeof params.root === "string" && isAbsolute(params.root)
-          ? params.root
-          : paths.worktrees;
-      try {
-        if (method === "worktree.create") {
-          const made = await prepareWorktree(worktrees, {
-            projectPath: directory(params.projectPath, "projectPath"),
-            projectId: String(params.projectId ?? ""),
-            number: Number(params.number),
-            root,
-            ...(params.base === undefined || params.base === null
-              ? {}
-              : { base: String(params.base) }),
-            ...(typeof params.remoteName === "string"
-              ? { remoteName: params.remoteName }
-              : {}),
-            ...(params.defaultBranch === undefined ||
-            params.defaultBranch === null
-              ? {}
-              : { defaultBranch: String(params.defaultBranch) }),
-            ...(params.known === undefined || params.known === null
-              ? {}
-              : { known: String(params.known) }),
-            ...(params.primary === false ? { primary: false } : {}),
-            ...(typeof params.place === "string" && params.place !== ""
-              ? { place: params.place }
-              : {}),
-          });
-          // The dependencies the project installs, cloned from what an earlier task of the same
-          // lockfile left rather than installed over again (`deps.ts`), kept beside the worktrees
-          // so the clone shares their filesystem. Nothing of it fails the creation: an install this
-          // machine cannot do is a line in the daemon's log, and the executor installs as before.
-          await prepareDeps({
-            projectPath: directory(params.projectPath, "projectPath"),
-            worktreePath: made.cwd,
-            cacheRoot: depsRoot(paths.worktrees),
-            projectId: String(params.projectId ?? ""),
-            warn,
-          });
-          return made;
-        }
-        if (method === "worktree.layerGuide")
-          return await layerGuide(
-            paths.worktrees,
-            parseLayerPackages(params.packages),
-            layerGuard,
-          );
-        if (method === "worktree.layerfs") {
-          const action = params.action;
-          if (
-            action !== "status" &&
-            action !== "install" &&
-            action !== "disable"
-          )
-            throw badRequest("Unknown LayerFS action");
-          return await manageLayer(
-            paths.worktrees,
-            action,
-            parseLayerPackages(params.packages),
-            undefined,
-            undefined,
-            layerGuard,
-          );
-        }
-        if (method === "worktree.captureSnapshot")
-          return await captureSnapshot(
-            directory(params.path, "path"),
-            paths.worktrees,
-          );
-        if (method === "worktree.verifySnapshot") {
-          if (!isWorkspaceSnapshot(params.snapshot))
-            throw badRequest("Invalid workspace snapshot");
-          return {
-            mutated: await verifyAndRestoreIfMutated(
-              directory(params.path, "path"),
-              params.snapshot,
-              paths.worktrees,
-            ),
-          };
-        }
-        if (method === "worktree.layerLimit") {
-          const maxWorkspaces = params.maxWorkspaces;
-          if (
-            typeof maxWorkspaces !== "number" ||
-            !Number.isInteger(maxWorkspaces)
-          )
-            throw badRequest("maxWorkspaces must be an integer");
-          return await setLayerMaxWorkspaces(paths.worktrees, maxWorkspaces);
-        }
-        if (method === "worktree.unmountLayer") {
-          return await unmountLayer(directory(params.path, "path"), root);
-        }
-        if (method === "worktree.checkpoint") {
-          const saved = await checkpointWorkspace(
-            directory(params.path, "path"),
-            paths.worktrees,
-          );
-          return { saved };
-        }
-        if (method === "worktree.inspect")
-          // What the worktree holds, by the rules of `@yuki/reposcan`'s `cleanup.ts`: the
-          // same read as on the host's own machine, of the files that are on this one.
-          return await inspectWorktree(worktrees, {
-            path: directory(params.path, "path"),
-            projectPath: maybeDirectory(params.projectPath, "projectPath"),
-            ...(params.base === undefined || params.base === null
-              ? {}
-              : { base: String(params.base) }),
-          });
-        if (method === "worktree.remove") {
-          // The rule's own word for one kept (`kept`, `WorktreeTaking`), as the host reads it at
-          // home. It was `unclean` here, a word of an earlier copy of the rule, turned back by the
-          // host: two words for one outcome, where a host speaks only with the program of its
-          // own build and needs none of them translated.
-          const taken = await takeAwayWorktree(worktrees, {
-            projectPath: maybeDirectory(params.projectPath, "projectPath"),
-            path: directory(params.path, "path"),
-            ...(params.branch === undefined || params.branch === null
-              ? {}
-              : { branch: String(params.branch) }),
-            ...(params.base === undefined || params.base === null
-              ? {}
-              : { base: String(params.base) }),
-            discardChanges: flag(params.discardChanges),
-            deleteBranch: flag(params.deleteBranch),
-          });
-          // What became of the branch is said only where it was asked for.
-          return taken.result === "removed" && params.deleteBranch === true
-            ? taken
-            : { result: taken.result };
-        }
-        if (method === "worktree.list")
-          return {
-            worktrees: await listWorktrees(
-              worktrees,
-              directory(params.projectPath, "projectPath"),
-              root,
-            ),
-          };
-        if (method === "worktree.leftovers") {
-          return await worktreeInventory(
-            root,
-            Array.isArray(params.claimed)
-              ? params.claimed.filter(
-                  (one): one is string => typeof one === "string",
-                )
-              : [],
-          );
-        }
-        if (method === "worktree.removeDead") {
-          // A leftover whose repository is gone goes as plain files, and only one git cannot
-          // read: asked of it again here, so that nothing git can speak of is removed unread.
-          const path = directory(params.path, "path");
-          const read = await inspectWorktree(worktrees, { path });
-          if (read.state !== "unreadable")
-            throw badRequest(
-              read.state === "missing"
-                ? "there is no such directory"
-                : "git reads this worktree: it is not removed as plain files",
-            );
-          await removeDeadWorktree(root, path);
-          return { removed: true };
-        }
-      } catch (error) {
-        if (error instanceof WorktreeFailure)
-          throw new Refused(ErrorCode.runtime_error, error.message, {
-            said: error.said,
-          });
-        throw error;
-      }
-      throw badRequest(`no method ${method}`);
-    },
+    worktrees: { git: worktrees, root: paths.worktrees, warn },
     async inventory(runtimeId) {
       const runtime = runtimeOf(runtimeId);
       const installation: InstallationSnapshot | undefined =
@@ -920,81 +711,16 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       );
     },
     placesRunning: () => [...running.keys()],
-    async rustStatus(checkLatest) {
-      try {
-        return await detectRustAcceleration({
-          toolRoot: paths.rustCargoFork,
-          env: daemonEnv,
-          checkLatest,
-        });
-      } catch (error) {
-        if (error instanceof RustAccelerationError)
-          throw new Refused(ErrorCode.runtime_error, error.message, {
-            code: error.code,
-          });
-        throw error;
-      }
-    },
-    async rustInstall(version) {
-      try {
-        return await installRustAcceleration({
-          toolRoot: paths.rustCargoFork,
-          env: daemonEnv,
-          version,
-        });
-      } catch (error) {
-        if (error instanceof RustAccelerationError)
-          throw new Refused(ErrorCode.runtime_error, error.message, {
-            code: error.code,
-          });
-        throw error;
-      }
-    },
-    async rustUpdate(version) {
-      try {
-        return await updateRustAcceleration({
-          toolRoot: paths.rustCargoFork,
-          env: daemonEnv,
-          version,
-        });
-      } catch (error) {
-        if (error instanceof RustAccelerationError)
-          throw new Refused(ErrorCode.runtime_error, error.message, {
-            code: error.code,
-          });
-        throw error;
-      }
-    },
-    async rustRollback(version) {
-      try {
-        return await rollbackRustAcceleration({
-          toolRoot: paths.rustCargoFork,
-          env: daemonEnv,
-          version,
-        });
-      } catch (error) {
-        if (error instanceof RustAccelerationError)
-          throw new Refused(ErrorCode.runtime_error, error.message, {
-            code: error.code,
-          });
-        throw error;
-      }
-    },
-    async rustUninstall(removeCache) {
-      try {
-        return await uninstallRustAcceleration({
-          toolRoot: paths.rustCargoFork,
-          env: daemonEnv,
-          removeCache,
-        });
-      } catch (error) {
-        if (error instanceof RustAccelerationError)
-          throw new Refused(ErrorCode.runtime_error, error.message, {
-            code: error.code,
-          });
-        throw error;
-      }
-    },
+    rustStatus: (checkLatest) =>
+      rust(() => detectRustAcceleration({ ...rustOptions, checkLatest })),
+    rustInstall: (version) =>
+      rust(() => installRustAcceleration({ ...rustOptions, version })),
+    rustUpdate: (version) =>
+      rust(() => updateRustAcceleration({ ...rustOptions, version })),
+    rustRollback: (version) =>
+      rust(() => rollbackRustAcceleration({ ...rustOptions, version })),
+    rustUninstall: (removeCache) =>
+      rust(() => uninstallRustAcceleration({ ...rustOptions, removeCache })),
     artifactPullChunk: (req) => artifactPullChunk(req),
     artifactWriteWorkspace: (req) => artifactWriteWorkspace(req),
   };

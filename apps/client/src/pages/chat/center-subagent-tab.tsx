@@ -330,9 +330,6 @@ function truncationMessages(
   return list;
 }
 
-const emptyAdditions = new Map<string, MessageView[]>();
-const emptyRecipients = new Map<string, string[]>();
-
 export function CenterSubagentTabView(props: {
   tab: CenterSubagentTab;
   controller: CenterTabsController;
@@ -702,23 +699,15 @@ export function CenterSubagentTabView(props: {
                   title={child()?.name ?? props.tab.name}
                   accessible
                   onAccessLost={() => {}}
-                  rows={projectedMessages()}
-                  additions={emptyAdditions}
-                  recipients={emptyRecipients}
+                  messages={{ rows: projectedMessages() }}
                   members={[]}
                   target={streamTarget() ?? `sessions.${props.tab.sessionId}`}
                   loaded
                   live={isLive()}
                   noCachedMessages={false}
                   hasMessages={projectedMessages().length > 0}
-                  hasOlder={false}
-                  paging={false}
                   phone={phone()}
-                  onPageOlder={() => {}}
                   writable={false}
-                  onInsert={() => {}}
-                  onInsertClose={() => {}}
-                  insertPanel={() => <View />}
                   onTask={() => {}}
                   onWidgetDraft={() => {}}
                   onQuote={() => {}}

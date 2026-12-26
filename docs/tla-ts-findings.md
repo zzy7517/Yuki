@@ -252,6 +252,8 @@
 
 ### D1 `AgentOccupancy.tla` 对应的 `busyElsewhere` 已经不拦任何东西
 
+> 2026-12-26 更新。主机已删除两个空实现，[模型对应表](state-machines.md)已注明历史适用范围。下段为原走查记录，TLA+ 模型本身尚未更新。
+
 [`docs/state-machines.md`](state-machines.md) 的 `:570-574` 还把 `AgentOccupancy.tla` 的 `Sends` 对应到 `Engine.send` 里的 `busyElsewhere`。[`apps/host/src/conversations/engine.ts`](../apps/host/src/conversations/engine.ts) 的 `:667-684` 里，它固定返回 `undefined`，`occupancies()` 固定返回空数组；注释写明「Cross-chat shared context and `busyElsewhere` blocking between project chats are abolished」。规格照旧通过，但它描述的那道门，代码里已经没有了。要定的是：这台规格和文档里的对应表是删掉，还是改写成现在的行为。
 
 ### D2 事件 `at` 的「严格递增」在同一毫秒里不成立

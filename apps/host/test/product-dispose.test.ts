@@ -21,7 +21,17 @@ it("releases product operations before the host closes its wire", async () => {
       expect(world.ops()).toContain(`${target}.${action}`);
     }
 
+    const { engine } = world.host.product;
+    const events = {
+      onWorking: vi.fn(),
+      onReply: vi.fn(),
+      onEnd: vi.fn(),
+      onUserMessage: vi.fn(),
+    };
+    expect(() => engine.connectProduct(events)).toThrow(/already connected/);
     world.host.product.dispose();
+    const disconnect = engine.connectProduct(events);
+    disconnect();
     for (const [target, action] of operations) {
       await expect(world.call(target, action, {})).rejects.toThrow(
         `unknown op: ${target}.${action}`,

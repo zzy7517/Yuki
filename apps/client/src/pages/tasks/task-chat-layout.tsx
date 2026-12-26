@@ -330,7 +330,7 @@ export function TaskChatLayout(props: {
                     conversationId={state.task()?.executionConversationId ?? ""}
                     current={state.executor()?.id}
                     members={[]}
-                    taskProject={project()}
+                    picker={{ kind: "task", project: project() }}
                     modelOverride={state.task()?.modelOverride}
                   />
                 )}

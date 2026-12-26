@@ -1,6 +1,10 @@
 import type { Layout } from "../../components";
 import type { AppearanceProps } from "./appearance";
-import { useSettingsOverview, type SettingsSection } from "./overview";
+import {
+  sectionDescriptor,
+  useSettingsOverview,
+  type SettingsSection,
+} from "./overview";
 import { computed, effect, signal, View } from "nsh";
 import {
   Button,
@@ -108,8 +112,8 @@ function SettingsSession(props: SettingsProps) {
     if (!current) return;
     if (host.state().status !== "open" && host.state().ops.length === 0) return;
     const allowed = available();
-    if (!allowed.some(([name]) => name === current)) {
-      section.set(allowed[0]?.[0]);
+    if (!allowed.some(({ name }) => name === current)) {
+      section.set(allowed[0]?.name);
     }
   });
   // Pin even an implicit single-machine edit, but only once an editor opens.
@@ -154,50 +158,13 @@ function SettingsSession(props: SettingsProps) {
     return (roster(name) ? people().length : undefined) || undefined;
   };
   const sectionHint = (name: SettingsSection) => {
-    switch (name) {
-      case "Agents":
-        return host.can("agents.resolveRuntime")
-          ? uiText("leaderSettingsHint")
-          : undefined;
-      case "Custom agents":
-        return uiText("customAgentsSettingsHint");
-      case "Runtimes":
-        return uiText("runtimesHint");
-      case "Remote access":
-        return uiText("relayDescription");
-      case "Plugins":
-        return uiText("hostPluginsHint");
-      case "Appearance":
-        return uiText("appearanceSettingsHint");
-      case "Notifications":
-        return uiText("notificationsSettingsHint");
-      case "Chats":
-        return uiText("chatsSettingsHint");
-      case "Prompts":
-        return uiText("promptsSettingsHint");
-      case "Tasks":
-        return uiText("tasksSettingsHint");
-      case "Memory":
-        return uiText("memorySettingsHint");
-      case "Workspaces":
-        return uiText("workspacesSettingsHint");
-      case "Archived":
-        return uiText("archivedSettingsHint");
-      case "Update":
-        return uiText("updateSettingsHint");
-      case "Beta":
-        return uiText("betaSettingsHint");
-      default:
-        return undefined;
-    }
+    if (name === "Agents" && !host.can("agents.resolveRuntime"))
+      return undefined;
+    const { hint } = sectionDescriptor(name);
+    return hint ? uiText(hint) : undefined;
   };
-  /** Panes that draw their own phone header instead of relying on the Settings shell's phone bar. */
   const ownPhoneHeader = (name: SettingsSection) =>
-    name === "Machines" ||
-    name === "Logs" ||
-    name === "Messaging" ||
-    name === "MCP servers" ||
-    name === "Skills";
+    !!sectionDescriptor(name).ownPhoneHeader;
   /** The phone and the tablet page draw the header buttons 28px tall. */
   const tall = () => phone() || props.layout === "tablet";
   const actionSize = () => (tall() ? 28 : undefined);

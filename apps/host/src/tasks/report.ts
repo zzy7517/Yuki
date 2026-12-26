@@ -1,4 +1,5 @@
 import {
+  formatTaskResultText,
   savedBlocks,
   splitReply,
   taskMessageMeta,
@@ -190,7 +191,7 @@ export function deliverReport(
       conversationId,
       agentId: executorId,
       taskId: task.id,
-      text: `#${task.number} ${task.title}\n\n${summary}`,
+      text: formatTaskResultText(task, summary),
     });
   } catch (error) {
     // A conversation that is gone is not the run's to mourn; the summary is on the task.
@@ -248,9 +249,7 @@ export function deliverCompletion(
     trimmed && options?.hasEarlierReport
       ? `${trimmed}\n\n(Latest executor reply; an earlier formal report is also on #${task.number} — use get_task #${task.number} if you need it.)`
       : trimmed;
-  const text = body
-    ? `#${task.number} ${task.title}\n\n${body}`
-    : `#${task.number} ${task.title}`;
+  const text = formatTaskResultText(task, body || undefined);
   if (deps.alreadyDelivered(conversationId, task.id, text, options?.source))
     return;
   try {

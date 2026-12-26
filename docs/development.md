@@ -85,6 +85,15 @@ dprint 和 `client:lint` 仍在。
 
 现有源码还过不了这道命令。配置留在仓库里，`pnpm run check` 先不跑它。树修到 `pnpm lint` 退出码为 0 之后，再接进提交门。
 
+## 可读性检查
+
+在仓库根目录运行 `pnpm readability` 查看统计，运行 `pnpm readability --details` 查看文件、行号、函数名和各项指标。扫描 [apps](../apps) 和 [packages](../packages) 下各项目 `src` 中的 TS、TSX，跳过 `.d.ts` 与 `.gen.ts`。结果用来定位值得审阅的代码。
+
+- 文件达到 1000 行、函数跨度达到 300 行、分支达到 40 个、嵌套达到 6 层或形参达到 7 个时分别记录。跨度包括内部函数，分支与嵌套按各自的函数统计。分支包括条件语句、条件表达式、循环、catch 和 case，连续的 else if 不额外加深。
+- 对至少含 6 条语句与 60 个语法节点的函数，用 TypeScript 打印去掉注释的函数体，按打印结果分组。仅识别相同函数体，变量更名或局部复制可能不命中。分组号只用于同一轮报告。
+- `pnpm readability --check` 与[已记录的基线](../scripts/readability-baseline.json)比较。按规则、文件路径和符号名逐条匹配，出现新条目时返回非零。移动行号不会报错，改名或移动文件可能被视为新增。已有条目的数值增加也不会另报。
+- 此检查独立于提交门。复核清理结果后，可用 `pnpm readability --write-baseline` 更新基线并审阅差异。规则测试用 `node --test scripts/readability.test.mjs`。人工判断和处置记录见[坏味道清单](code-smells.md)。
+
 ## 架构守卫搜过什么
 
 守卫扫源码，把违规列出来，期望空数组，并有一条故意放进违规调用就会失败的测试。只给已经有唯一合法入口的接缝加守卫。

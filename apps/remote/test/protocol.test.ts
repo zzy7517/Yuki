@@ -9,7 +9,7 @@ import {
   BROWSER_STREAM_ACK_WINDOW as CONTRACT_BROWSER_STREAM_ACK_WINDOW,
   REMOTE_MAX_FRAME_BYTES,
 } from "@yuki/client-contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   BROWSER_FRAME_MAX_BYTES,
   BROWSER_STREAM_ACK_WINDOW,
@@ -27,6 +27,8 @@ import {
   SENTINEL,
   SentinelReader,
   type BrowserMethodName,
+  type ControlAnswers,
+  type AnswerOutcome,
   type DaemonNotificationName,
   type DaemonNotificationParamsOf,
   type ExtendedDaemonNotificationName,
@@ -39,6 +41,36 @@ import * as legacy from "../src/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
   encodeFrame(type, id, ack, text);
+
+describe("session.control", () => {
+  it("binds arguments to the operation and preserves the existing wire names", () => {
+    type Call = ParamsOf<"session.control">;
+    const calls = [
+      { sessionId: "s", op: "withdraw", args: { value: "input" } },
+      { sessionId: "s", op: "stopTask", args: { value: "task" } },
+      { sessionId: "s", op: "abort" },
+    ] satisfies Call[];
+    for (const params of calls) {
+      const message = {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session.control",
+        params,
+      } as const;
+      const frame = new FrameDecoder().feed(encodeJson(message, 1, 0))[0]!;
+      expect(parseJson(frame.payload)).toEqual(message);
+    }
+    expectTypeOf<{
+      sessionId: string;
+      op: "withdraw";
+      args: { input: string };
+    }>().not.toExtend<Call>();
+    expectTypeOf<{ sessionId: string; op: "prompt" }>().not.toExtend<Call>();
+    expectTypeOf<
+      ControlAnswers["answerQuestion"]
+    >().toEqualTypeOf<AnswerOutcome>();
+  });
+});
 
 describe("frames", () => {
   it("keeps the original daemon entry point on the shared wire format", () => {

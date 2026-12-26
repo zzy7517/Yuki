@@ -278,3 +278,21 @@ PR #48 把客户端升到 nsh 0.9；0.8.0 的发布说明里有这一条（#3719
 本次未推送，GitHub Actions `Commit gate` 没有运行结果。全量测试留给 CI。额外的严格 Oxlint 检查仍报告问题，涉及拆分代码、类型约束和样式。当前提交门没有纳入该检查。
 
 只读桌面包和重定位在 Linux 上模拟。未实测 macOS、Windows、真实 SSH 实验机和外部模型服务。旧版守护进程缺少原子归属校验，同一账号有多个主机时应一并升级。
+
+## 九、可读性和代码坏味道
+
+2026-12-26，基于 `246e640b`。本轮保留现有报文、数据库结构及能力判断。清单记录具体剩余问题，静态指标用同一套扫描规则比较。
+
+| 项目               | 完成内容                                                                                           | 核对入口                                                                                                                                                                                                |
+| ------------------ | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C01、C02           | 移除跨聊天占用空实现，保留空的兼容区段。校正会话、任务与宿主插件说明。                             | [聊天测试](apps/host/test/project-leader.test.ts)                                                                                                                                                       |
+| C03、C04           | 合并工作区文件状态文案选择和两个评审插件的模型 JSON 提取。                                         | [工作区](apps/client/test/workspace-tree.test.ts)、[模型输出](apps/host/test/model-output.test.ts)                                                                                                      |
+| C05、C06、C07      | 统一 Rust 操作的环境及错误处理、插话确认解析、从消息创建产物时的校验与回写。                       | [远端 Rust](apps/remote/test/rust-acceleration.test.ts)、[插话恢复](apps/host/test/steer-recovery.test.ts)、[产物](apps/host/test/artifacts.test.ts)                                                    |
+| C08、C09、C10      | 用具名字段传递启动参数，按场景区分智能体选择器，分组聊天输入、任务会话、历史分页与锚点恢复参数。   | [会话启动](apps/host/src/sessions/launch.ts)、[聊天入口](apps/client/src/pages/chat/conversation.tsx)                                                                                                   |
+| C11、C12、C13      | 按协议类型分发工作树和会话控制请求，补全已有的分支删除结果类型。主机与客户端共用任务结果标题格式。 | [协议](apps/remote/test/protocol.test.ts)、[任务结果](packages/client-contracts/test/run.test.ts)                                                                                                       |
+| C14、C15、C16      | 分离任务工作树准备、日志同步与查询、会话定位的参数检查、权限和路径探测。                           | [工作树](apps/host/test/run-worktree.test.ts)、[游标](apps/host/test/memory-log-cursors.test.ts)、[定位](apps/host/test/task-session-locate.test.ts)                                                    |
+| C17、C18、C19、C20 | 独立构造差异列表行，集中连接和释放会话事件、MCP 工具刷新订阅及 Relay 待配对连接。                  | [差异行](apps/client/src/pages/chat/workspace-change-rows.ts)、[产品关闭](apps/host/test/product-dispose.test.ts)、[工具](apps/host/test/session-tools.test.ts)、[Relay](apps/relay/test/relay.test.ts) |
+| C21、C22、C23      | 工作区请求统一失效检查，设置页共用区段描述，订阅分别按机器和来源管理状态。                         | [请求](apps/client/src/pages/chat/workspace-requests.ts)、[设置](apps/client/src/pages/settings/overview.ts)、[订阅](apps/host/test/subscription.test.ts)                                               |
+| C24、C25           | 逐条复核 74 条旧记录，更新优先级和架构候选，建立可复算的静态基线和可选增量检查。                   | [清单](docs/code-smells.md)、[检查命令](docs/development.md#可读性检查)                                                                                                                                 |
+
+Linux 和 Node 24 下通过主机、共享包、客户端类型检查与客户端规范检查。定向测试使用临时目录及无头夹具。SSH 连接使用本机替身。未运行全量测试、严格 Oxlint、原生 macOS 和 Windows 测试或真实 SSH 联调。

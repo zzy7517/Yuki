@@ -1031,14 +1031,7 @@ export class SshHosts {
     }
   }
 
-  /**
-   * A task's worktree on the machine, by the rules the host applies here (`@yuki/reposcan`'s
-   * `worktree.ts` and `cleanup.ts`): `worktree.create`, `worktree.remove` or `worktree.list`, and
-   * what the cleanup asks of it — `worktree.inspect` (what one holds), `worktree.leftovers` (those
-   * under the root that no task claims) and `worktree.removeDead` (one of those whose repository is
-   * gone, as plain files). A refusal comes as the program's sentence, with what it said of it
-   * (`said`) apart, as `detail`.
-   */
+  /** Run a worktree operation on its machine. Keep Git diagnostics separate from the user-facing refusal. */
   async worktree<M extends WorktreeMethod>(
     machineId: string,
     method: M,

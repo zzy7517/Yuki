@@ -4,7 +4,6 @@
  * all file cards and diff lines into one virtualized list so large change sets stay responsive.
  */
 import type {
-  DiffExplainLayer,
   DiffExplainReport,
   WorkspaceChangeView,
   WorkspaceDiffView,
@@ -78,7 +77,12 @@ import {
   NoMatchingChanges,
 } from "./workspace-change-categories";
 import { DiffLine } from "./workspace-diff";
-import { diffDrawingOf, type DiffPair, splitAt } from "./workspace-diff-model";
+import {
+  changeRows,
+  fileKeyOf,
+  type WaterfallRow,
+} from "./workspace-change-rows";
+import { diffDrawingOf, splitAt } from "./workspace-diff-model";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { codeOf, openedFailure } from "./workspace-policy";
 import {
@@ -95,6 +99,7 @@ import {
   baseName,
   type ChangeFilter,
   changeLetter,
+  changeStageKey,
   countsOf,
   groupChanges,
   isFilteringChanges,
@@ -103,10 +108,6 @@ import {
 const MAX_CONCURRENT_DIFFS = 4;
 const DIFF_BATCH_SIZE = 16;
 const estimated = space[20];
-
-function fileKeyOf(item: Pick<WorkspaceChangeView, "path" | "from">): string {
-  return JSON.stringify([item.path, item.from]);
-}
 
 function sameChangeItem(
   a: WorkspaceChangeView,
@@ -170,73 +171,6 @@ function changeList(
     baseline: comparison?.target ?? tab.baseline,
   };
 }
-
-type WaterfallRow =
-  | {
-      key: string;
-      kind: "layer-header";
-      layer: DiffExplainLayer;
-      fileCount: number;
-      viewedCount: number;
-    }
-  | {
-      key: string;
-      kind: "file-header";
-      fileKey: string;
-      item: WorkspaceChangeView;
-      collapsed: boolean;
-      role?: string;
-    }
-  | {
-      key: string;
-      kind: "file-loading";
-      fileKey: string;
-    }
-  | {
-      key: string;
-      kind: "file-error";
-      fileKey: string;
-      item: WorkspaceChangeView;
-      error: unknown;
-    }
-  | {
-      key: string;
-      kind: "file-notice";
-      fileKey: string;
-      text: string;
-    }
-  | {
-      key: string;
-      kind: "diff-heading";
-      fileKey: string;
-      heading: string;
-    }
-  | {
-      key: string;
-      kind: "diff-fold";
-      fileKey: string;
-      foldKey: string;
-      hidden: number;
-    }
-  | {
-      key: string;
-      kind: "diff-pair";
-      fileKey: string;
-      item: WorkspaceChangeView;
-      pair: DiffPair;
-      deleted: boolean;
-      binary: boolean;
-      split: boolean;
-    }
-  | {
-      key: string;
-      kind: "file-spacer";
-      fileKey: string;
-    }
-  | {
-      key: string;
-      kind: "truncated";
-    };
 
 export function CenterChangesTabView(props: {
   tab: CenterChangesTab;
@@ -835,200 +769,25 @@ export function CenterChangesTabView(props: {
     });
   }
 
-  const rows = computed((): WaterfallRow[] => {
-    const list: WaterfallRow[] = [];
-    const currentItems = items();
-    const currentDiffs = diffs();
-    const currentErrors = diffErrors();
-    const currentCollapsed = collapsed();
-    const isFolded = folded();
-    const currentExpandedFolds = expandedFolds();
-    const isSplit = split();
-    const committedGroup = isCommitted();
-    const useLayers =
-      viewMode() === "layers" &&
-      explainEnabled() &&
-      (explainReport()?.layers.length ?? 0) > 0;
-
-    const orderedBlocks: {
-      layer?: DiffExplainLayer;
-      entries: { item: WorkspaceChangeView; role?: string }[];
-    }[] = [];
-
-    if (useLayers) {
-      const report = explainReport()!;
-      const byPath = new Map(currentItems.map((item) => [item.path, item]));
-      const used = new Set<string>();
-      for (const layer of report.layers) {
-        const entries: { item: WorkspaceChangeView; role?: string }[] = [];
-        for (const f of layer.files) {
-          const matched = byPath.get(f.path);
-          if (!matched || used.has(matched.path)) continue;
-          used.add(matched.path);
-          entries.push({ item: matched, role: f.role });
-        }
-        if (entries.length > 0) orderedBlocks.push({ layer, entries });
-      }
-      const remaining = currentItems
-        .filter((item) => !used.has(item.path))
-        .map((item) => ({ item }));
-      if (remaining.length > 0) orderedBlocks.push({ entries: remaining });
-    } else {
-      orderedBlocks.push({
-        entries: currentItems.map((item) => ({ item })),
-      });
-    }
-
-    const viewed = viewedSet();
-    let globalIndex = 0;
-    for (const block of orderedBlocks) {
-      if (block.layer) {
-        const viewedCount = block.entries.filter((e) =>
-          viewed.has(e.item.path),
-        ).length;
-        list.push({
-          key: `layer:${block.layer.id}`,
-          kind: "layer-header",
-          layer: block.layer,
-          fileCount: block.entries.length,
-          viewedCount,
-        });
-      }
-      for (const { item, role } of block.entries) {
-        const fileIndex = globalIndex++;
-        const fileKey = fileKeyOf(item);
-        const isClosed = currentCollapsed.has(fileKey);
-        list.push({
-          key: `header:${fileKey}`,
-          kind: "file-header",
-          fileKey,
-          item,
-          collapsed: isClosed,
-          ...(role !== undefined ? { role } : {}),
-        });
-
-        if (!isClosed) {
-          const view = currentDiffs.get(fileKey);
-          const error = currentErrors.get(fileKey);
-          if (error !== undefined) {
-            list.push({
-              key: `error:${fileKey}`,
-              kind: "file-error",
-              fileKey,
-              item,
-              error,
-            });
-          } else if (!view) {
-            if (!isBatchTerminalWorkspaceError(statusFailure())) {
-              list.push({
-                key: `loading:${fileKey}`,
-                kind: "file-loading",
-                fileKey,
-              });
-            }
-          } else {
-            const isDeleted =
-              view.change === "deleted" || item.change === "deleted";
-            if (view.binary) {
-              list.push({
-                key: `notice:${fileKey}:binary`,
-                kind: "file-notice",
-                fileKey,
-                text: uiText("workspaceFileBinary"),
-              });
-            }
-            if (isDeleted) {
-              list.push({
-                key: `notice:${fileKey}:deleted`,
-                kind: "file-notice",
-                fileKey,
-                text: uiText("workspaceDeleted"),
-              });
-            }
-            if (view.truncated) {
-              list.push({
-                key: `notice:${fileKey}:truncated`,
-                kind: "file-notice",
-                fileKey,
-                text: uiText("workspaceDiffTooBig"),
-              });
-            }
-            if (!view.binary) {
-              const drawing = diffDrawingOf(view, isSplit);
-              if (
-                !drawing.count &&
-                !isDeleted &&
-                !view.truncated &&
-                drawing.rows.length === 0
-              ) {
-                list.push({
-                  key: `notice:${fileKey}:empty`,
-                  kind: "file-notice",
-                  fileKey,
-                  text: uiText(
-                    committedGroup ? "workspaceMetadata" : "workspaceNoChange",
-                  ),
-                });
-              }
-              for (let i = 0; i < drawing.rows.length; ) {
-                const entry = drawing.rows[i]!;
-                const hidden = isFolded ? drawing.folds.get(i) : undefined;
-                const foldKey = `${fileKey}:fold-${entry.key}`;
-                if (hidden && !currentExpandedFolds.has(foldKey)) {
-                  list.push({
-                    key: `fold:${foldKey}`,
-                    kind: "diff-fold",
-                    fileKey,
-                    foldKey,
-                    hidden,
-                  });
-                  i += hidden;
-                  continue;
-                }
-                if (entry.heading !== undefined) {
-                  list.push({
-                    key: `heading:${fileKey}:${entry.key}`,
-                    kind: "diff-heading",
-                    fileKey,
-                    heading: entry.heading,
-                  });
-                } else if (entry.pair) {
-                  list.push({
-                    key: `pair:${fileKey}:${entry.key}:${isSplit ? "s" : "u"}`,
-                    kind: "diff-pair",
-                    fileKey,
-                    item,
-                    pair: entry.pair,
-                    deleted: isDeleted,
-                    binary: view.binary,
-                    split: isSplit,
-                  });
-                }
-                i++;
-              }
-            }
-          }
-        }
-
-        if (fileIndex < currentItems.length - 1) {
-          list.push({
-            key: `spacer:${fileKey}`,
-            kind: "file-spacer",
-            fileKey,
-          });
-        }
-      }
-    }
-
-    if (truncated()) {
-      list.push({
-        key: "truncated",
-        kind: "truncated",
-      });
-    }
-
-    return list;
-  });
+  const rows = computed(() =>
+    changeRows({
+      items: items(),
+      layers:
+        viewMode() === "layers" && explainEnabled()
+          ? (explainReport()?.layers ?? [])
+          : [],
+      viewed: viewedSet(),
+      collapsed: collapsed(),
+      diffs: diffs(),
+      errors: diffErrors(),
+      stopped: isBatchTerminalWorkspaceError(statusFailure()),
+      folded: folded(),
+      expandedFolds: expandedFolds(),
+      split: split(),
+      committed: isCommitted(),
+      truncated: truncated(),
+    }),
+  );
 
   function jumpToFile(item: WorkspaceChangeView) {
     const key = fileKeyOf(item);
@@ -1542,19 +1301,7 @@ export function CenterChangesTabView(props: {
                       const mark = () => changeLetter(item().change);
                       const isDeleted = () => item().change === "deleted";
                       const stage = () =>
-                        isCommitted()
-                          ? uiText("workspaceBranchChanges")
-                          : uiText(
-                              item().change === "untracked"
-                                ? "workspaceNew"
-                                : item().change === "conflicted"
-                                  ? "workspaceConflict"
-                                  : item().staged
-                                    ? item().unstaged
-                                      ? "workspaceBoth"
-                                      : "workspaceStaged"
-                                    : "workspaceUnstaged",
-                            );
+                        uiText(changeStageKey(item(), isCommitted()));
                       return (
                         <View
                           testID={`center-changes-file-${item().path}`}

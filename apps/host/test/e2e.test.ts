@@ -375,7 +375,7 @@ describe("what the host offers", () => {
       );
       expect(renamed.project.name).toBe("Scratch");
 
-      // This host has no loop of its own, no plugins, and one machine.
+      // The fixture has one machine and rejects per-agent plugin assignments.
       await refused(
         world.call("agents", "create", { name: "Eta", runtime: "eta" }),
         "unknown_runtime",

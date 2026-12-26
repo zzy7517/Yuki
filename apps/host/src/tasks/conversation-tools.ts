@@ -179,14 +179,6 @@ export interface ConversationToolDeps {
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
-  /** Every agent at work in a chat of some project (`Engine.occupancies`): who is free to be asked. */
-  occupied?:
-    | (() => readonly {
-        projectId: string;
-        agentId: string;
-        conversationId: string;
-      }[])
-    | undefined;
   /** Whether an agent runs where this work would go (the parent's projects, an explicit target project, or this chat's): throws the board's own refusal when it does not. */
   assigneeFits: (
     conversationId: string,
@@ -524,13 +516,10 @@ export function conversationTools(
         const general = isGeneralChat();
         return formatAgentsList({
           agents,
-          projects: deps.projects,
-          conversations: deps.conversations,
           primaryId: deps.primary.id,
           machineName: deps.machineName,
           runtimeOnly: deps.runtimeOnly,
           globalLeader: deps.globalLeader,
-          occupied: deps.occupied,
           availabilityOf: (agent, machine) => {
             const why = whyNotEligible(agent);
             return why !== undefined

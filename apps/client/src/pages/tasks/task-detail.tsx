@@ -2,8 +2,9 @@ import type { JSX } from "nsh";
 import type { Layout } from "../../components";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import { uiText } from "../../i18n";
-import { Conversation } from "../chat/conversation";
-import { TaskChatLayout } from "./task-chat-layout";
+import { Conversation, type ConversationCenter } from "../chat/conversation";
+import type { OpenReference } from "../chat/workspace-links";
+import { TaskChatLayout, type TaskCenterSlot } from "./task-chat-layout";
 import { TaskDetailSkeleton } from "./skeleton";
 import { TaskDetailDialogs } from "./task-detail-dialogs";
 import { TaskDetailMissing } from "./task-detail-missing";
@@ -30,6 +31,47 @@ export function TaskDetail(props: TaskDetailProps) {
     !state.gone()
       ? (state.task()?.executionConversationId ?? state.task()?.id)
       : undefined;
+  function conversationCenter(
+    center: TaskCenterSlot | undefined,
+    open: () => OpenReference | undefined,
+  ): ConversationCenter | undefined {
+    if (!center) return undefined;
+    return {
+      tabBar: center.tabBar,
+      active: center.active,
+      hasTabs: center.hasTabs,
+      reviewDraft: center.reviewDraft,
+      openSubagent: center.openSubagent,
+      tabBody: (onArtifactDraftPrompt) =>
+        center.tabBody(
+          (tab, active) => (
+            <Conversation
+              id={tab.conversationId}
+              layout={props.layout}
+              embedded={{
+                directory: state.task()?.workspace?.path ?? undefined,
+              }}
+              access={{
+                kind: "temp",
+                draft: tab.draft,
+                machineId: tab.machineId,
+              }}
+              focusComposer={props.layout === "desktop" && active()}
+              fileOpener={open}
+              fileOpenerInCenter={center.openFileInCenter}
+              onOpenArtifact={center.openArtifact}
+              onTask={props.onTask}
+              onTaskPage={props.onTask}
+              onRelatedTask={props.onTask}
+              onAccessLost={() => undefined}
+              onCloseTask={props.onClose}
+            />
+          ),
+          onArtifactDraftPrompt,
+        ),
+    };
+  }
+
   return (
     <If
       when={chat()}
@@ -70,58 +112,22 @@ export function TaskDetail(props: TaskDetailProps) {
                     onRelatedTask={props.onTask}
                     onAccessLost={props.onClose}
                     onCloseTask={props.onClose}
-                    contextTitle={`#${state.task()?.number}`}
-                    taskHeader={header}
-                    centerTabBar={center?.tabBar}
-                    centerTabBody={
-                      center
-                        ? (onArtifactDraftPrompt) =>
-                            center.tabBody(
-                              (tab, active) => (
-                                <Conversation
-                                  id={tab.conversationId}
-                                  layout={props.layout}
-                                  embedded
-                                  embeddedDirectory={
-                                    state.task()?.workspace?.path ?? undefined
-                                  }
-                                  access={{
-                                    kind: "temp",
-                                    draft: tab.draft,
-                                    machineId: tab.machineId,
-                                  }}
-                                  focusComposer={
-                                    props.layout === "desktop" && active()
-                                  }
-                                  fileOpener={open}
-                                  fileOpenerInCenter={center.openFileInCenter}
-                                  onOpenArtifact={center.openArtifact}
-                                  onTask={props.onTask}
-                                  onTaskPage={props.onTask}
-                                  onRelatedTask={props.onTask}
-                                  onAccessLost={() => undefined}
-                                  onCloseTask={props.onClose}
-                                />
-                              ),
-                              onArtifactDraftPrompt,
-                            )
-                        : undefined
-                    }
-                    hasTaskTabs={center?.hasTabs}
-                    centerActive={center?.active}
-                    reviewDraft={center?.reviewDraft}
+                    taskSession={{
+                      header,
+                      title: () => `#${state.task()?.number}`,
+                      runStarts: state.runStarts,
+                      pendingRun: state.pendingRun,
+                      questionRuns: () => state.task()?.runs ?? [],
+                      modelOverride: () => state.task()?.modelOverride,
+                    }}
+                    center={conversationCenter(center, open)}
                     fileOpener={open}
                     fileOpenerInCenter={center?.openFileInCenter}
-                    onOpenSubagent={center?.openSubagent}
                     onOpenArtifact={
                       center?.openArtifact ?? props.onOpenArtifact
                     }
                     access={state.access()}
-                    taskModel={state.task()?.modelOverride}
                     focusComposer={props.layout === "desktop" && !props.docked}
-                    taskRunStarts={state.runStarts()}
-                    pendingTaskRun={state.pendingRun()}
-                    questionRuns={state.task()?.runs ?? []}
                   />
                   <TaskDetailDialogs
                     id={props.id}

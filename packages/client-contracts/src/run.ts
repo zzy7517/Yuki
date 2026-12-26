@@ -2,6 +2,29 @@ import type { AgentMessage } from "./data";
 import type { ProcessStep, ToolActivity } from "./product";
 import type { ViewMessageRow } from "./types";
 
+/** The source chat stores task_result as plain text. Keep the heading stable for old clients and deduplication. */
+export function formatTaskResultText(
+  task: { number: number; title: string },
+  body?: string,
+): string {
+  const title = `#${task.number} ${task.title}`;
+  return body === undefined ? title : `${title}\n\n${body}`;
+}
+
+/** Accept stored headings with no body, a single newline or a blank line. */
+export function parseTaskResultText(
+  text: string,
+): { title: string; number: number; body: string } | undefined {
+  const header = /^(#([1-9]\d*)[ \t]+[^\r\n]+)(?:\r?\n){0,2}/.exec(text);
+  const title = header?.[1];
+  if (!header || !title) return undefined;
+  return {
+    title,
+    number: Number(header[2]),
+    body: text.slice(header[0].length),
+  };
+}
+
 // How a reply reads, for every client: the web, the TUI and the phone draw what these return and
 // only decide how it looks.
 //

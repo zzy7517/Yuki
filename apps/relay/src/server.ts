@@ -30,6 +30,7 @@ import {
   type RelayToHostControl,
 } from "@yuki/relay-contract";
 import { spliceSockets, type SpliceBudget } from "./splice";
+import { createPendingAttaches } from "./pending-attaches";
 import { RelayStore } from "./store";
 
 export const RELAY_VERSION = "0.1.0";
@@ -87,20 +88,6 @@ interface HostSession {
 
 interface DetachedHost {
   readonly session: HostSession;
-  readonly timer: ReturnType<typeof setTimeout>;
-}
-
-interface PendingAttach {
-  readonly connId: string;
-  readonly relayHostId: string;
-  readonly connTicketHash: string;
-  readonly generation: number;
-  readonly clientSocket: WebSocket;
-  readonly credentialKind: "invite" | "resume";
-  readonly acceptedAs?: "current" | "grace";
-  readonly resumeExpiresAt?: number;
-  readonly deviceId?: string;
-  readonly relayEpoch: number;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
@@ -196,15 +183,10 @@ export function startRelayServer(
 
   const hosts = new Map<string, HostSession>();
   const detachedHosts = new Map<string, DetachedHost>();
-  const pendingAttaches = new Map<string, PendingAttach>();
+  const pendingAttaches = createPendingAttaches(attachDeadlineMs, closeWith);
+  const countHostConns = (relayHostId: string, host: HostSession): number =>
+    host.activeConns.size + pendingAttaches.countForHost(relayHostId);
 
-  const countHostConns = (relayHostId: string, host: HostSession): number => {
-    let pendingForHost = 0;
-    for (const p of pendingAttaches.values()) {
-      if (p.relayHostId === relayHostId) pendingForHost += 1;
-    }
-    return host.activeConns.size + pendingForHost;
-  };
   const budget: SpliceBudget = {
     usedBytes: 0,
     maxBytes: RELAY_LIMITS.spliceProcessBudgetBytes,
@@ -698,20 +680,7 @@ export function startRelayServer(
         closeWith(socket, RelayCloseCode.OverloadedOrWedged, "host_conn_limit");
         return;
       }
-      const timer = setTimeout(() => {
-        const stillPending = pendingAttaches.get(connId);
-        if (stillPending !== undefined) {
-          pendingAttaches.delete(connId);
-          closeWith(
-            stillPending.clientSocket,
-            RelayCloseCode.HostOffline,
-            "attach-timeout",
-          );
-        }
-      }, attachDeadlineMs);
-      timer.unref();
-
-      const pending: PendingAttach = {
+      pendingAttaches.add({
         connId,
         relayHostId,
         connTicketHash,
@@ -726,17 +695,7 @@ export function startRelayServer(
             }
           : {}),
         relayEpoch: latestHost.relayEpoch,
-        timer,
-      };
-      pendingAttaches.set(connId, pending);
-
-      const cancelPending = (): void => {
-        if (pendingAttaches.delete(connId)) {
-          clearTimeout(timer);
-        }
-      };
-      socket.once("close", cancelPending);
-      socket.once("error", cancelPending);
+      });
 
       sendJson(latestHost.socket, {
         type: "conn-open",
@@ -837,11 +796,10 @@ export function startRelayServer(
         closeWith(socket, RelayCloseCode.BadCredential, "bad_conn_ticket");
         return;
       }
-      if (!pendingAttaches.delete(connId)) {
+      if (!pendingAttaches.take(connId)) {
         closeWith(socket, RelayCloseCode.HostOffline, "unknown_conn");
         return;
       }
-      clearTimeout(pending.timer);
 
       const hostSession = hosts.get(pending.relayHostId);
       if (
@@ -1062,28 +1020,12 @@ export function startRelayServer(
               graceMs,
             } satisfies RelayToHostControl);
           }
-          for (const pending of pendingAttaches.values()) {
-            clearTimeout(pending.timer);
-            closeWith(
-              pending.clientSocket,
-              RelayCloseCode.Draining,
-              "draining",
-            );
-          }
-          pendingAttaches.clear();
+          pendingAttaches.closeAll("draining");
         },
         async stop(): Promise<void> {
           clearInterval(livenessTimer);
           draining = true;
-          for (const pending of pendingAttaches.values()) {
-            clearTimeout(pending.timer);
-            closeWith(
-              pending.clientSocket,
-              RelayCloseCode.Draining,
-              "shutdown",
-            );
-          }
-          pendingAttaches.clear();
+          pendingAttaches.closeAll("shutdown");
           for (const session of hosts.values()) {
             for (const conn of session.activeConns.values()) {
               conn.close(RelayCloseCode.Draining, "shutdown");

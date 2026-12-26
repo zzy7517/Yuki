@@ -576,7 +576,9 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 | `Splits` / `Attaches` / `Sends` / `SendingFails`                       | 487-492 / 494-511 / 512-522 / 523-527                 |
 | `PartCount`                                                            | `split.ts:18`                                         |
 
-### `AgentOccupancy.tla` → `conversations/engine.ts`、`collab/`
+### `AgentOccupancy.tla` 与迁移 0059 之前的实现
+
+> 下表保留旧模型的对应关系。自迁移 0059 起，同一智能体可以在不同聊天并发回复。[Engine](../apps/host/src/conversations/engine.ts) 按聊天和智能体排队，已移除 `busyElsewhere` 和 `occupancies`。跨聊天互斥的 TLC 结果只适用于旧模型，当前约束见[项目聊天测试](../apps/host/test/project-leader.test.ts)。
 
 | TLA+ 动作                      | 代码                                                                                                                                                     |
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -799,6 +801,8 @@ TLC：**39 个可达状态，6 条不变量、1 条时序性质通过**（`Termi
 三台各有一个模型（`AgentOccupancy.tla`、`AgentRequest.tla`、`ReportCursor.tla`），`pnpm tla` 和其余十三台一起跑。每张表按代码写，最后一列是证明它的用例；表后面的「TLC 结论」是穷举出来的数。接口和不变量的全文见 [`project-leader.md`](project-leader.md)，决定见 [ADR-0004](adr/0004-project-leader-shared-context.md)。2026-12-20 取消独立项目 Leader 之后：「没点名给谁」按运行配置读（§17.1），谁能问谁只剩全局 Leader（§17.2）；表里引用的用例名是 0038 交付时的名字，改造中有改写。
 
 ### 17.1 一个智能体在一个项目里的占用
+
+> 以下表格和 TLC 结论记录迁移 0059 前的行为。当前主机按聊天隔离会话，协作请求仍有自己的排队规则。[兼容区段](../apps/host/src/product-targets.ts) `conversations.occupied` 恒为空数组。
 
 占用不是一张表，是从回复行推出来的：同一个 `(projectId, agentId)` 在这个项目的**任意一条普通聊天**里有在飞的回复行（`queued` / `working` / `waiting_for_input` / `stopping`），就是占着（`Engine.busyAnywhere`）。回答别的智能体请求的那一轮不往任何时间线里写回复行，所以另记一份（`Engine.#answering`），从它说出第一个字之前到结束之后都算占着，答完也算。主机是唯一裁决者，客户端的灰按钮只是预告。
 
