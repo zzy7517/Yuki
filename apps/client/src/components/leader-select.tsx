@@ -16,7 +16,7 @@ import {
   textStyle,
 } from "./theme";
 import { Button } from "../ui/button";
-import { Icon, Label } from "./text";
+import { Icon, Label } from "../ui/text";
 import {
   avatar,
   control,

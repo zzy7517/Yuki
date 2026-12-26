@@ -16,7 +16,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { TaskDrafts } from "../src/tasks/drafts";
+import { taskFromDraft } from "../src/tasks/creation";
+import { landingStatus, TaskDrafts } from "../src/tasks/drafts";
 import { TaskGraph, type GraphEdge, type GraphTask } from "../src/tasks/graph";
 import { TaskQuestions } from "../src/tasks/questions";
 import { TaskRunStore } from "../src/tasks/runs";
@@ -102,6 +103,37 @@ async function waitRun(
 }
 
 describe("TaskGraph invariants (V-51, V-58)", () => {
+  it("rejects a new edge to a cancelled task but allows changing an existing one", () => {
+    const task: GraphTask = {
+      id: "a",
+      number: 1,
+      title: "A",
+      status: "todo",
+      parentId: null,
+      projectId: "proj",
+      workspaceMode: "worktree",
+    };
+    const target: GraphTask = {
+      ...task,
+      id: "b",
+      number: 2,
+      title: "B",
+      status: "cancelled",
+    };
+    const graph = new TaskGraph([task, target], []);
+    expect(() => graph.checkEdge("a", "b")).toThrow(
+      '#2 "B" is cancelled, so #1 "A" cannot wait for it',
+    );
+    expect(() => graph.checkParent("a", "missing")).toThrow(
+      "no such task: missing",
+    );
+    const existing = new TaskGraph(
+      [task, target],
+      [{ taskId: "a", dependsOnId: "b", requireDone: false }],
+    );
+    expect(() => existing.checkEdge("a", "b")).not.toThrow();
+  });
+
   it("preserves ancestor requireDone=true when a descendant also has requireDone=false on the same dependency (V-51)", () => {
     const tasks: GraphTask[] = [
       {
@@ -532,6 +564,63 @@ describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-
       board.update(dep2.id, { status: "todo" }, USER);
       expect(board.find(archivedTask2.id)?.archivedAt).not.toBeNull();
       expect(board.find(archivedTask2.id)?.status).toBe("blocked");
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("keeps draft defaults on confirmation and scopes model edits to the chosen executor", () => {
+    const draft = {
+      title: "Fix",
+      description: "Details",
+      modelOverride: "model-a",
+      dependsOn: [{ taskId: "task-a", requireDone: true }],
+    };
+    expect(taskFromDraft(draft, "proposer")).toMatchObject({
+      assignee: "proposer",
+      modelOverride: "model-a",
+      dependsOn: [{ task: "task-a", requireDone: true }],
+    });
+    const named = { ...draft, assignee: "ada", status: "backlog" } as const;
+    expect(landingStatus(named, "done")).toBe("backlog");
+    expect(taskFromDraft(named, "ada", {}).modelOverride).toBe("model-a");
+    expect(taskFromDraft(named, "bo", {}).modelOverride).toBeUndefined();
+    expect(
+      taskFromDraft(named, "ada", { modelOverride: null }).modelOverride,
+    ).toBeUndefined();
+    expect(
+      taskFromDraft(named, "bo", { modelOverride: "model-b" }).modelOverride,
+    ).toBe("model-b");
+  });
+
+  it("identifies a missing task and a malformed draft in Wire refusals", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      await expect(
+        world.call("tasks", "usage", { taskId: "missing" }),
+      ).rejects.toMatchObject({
+        problem: { code: "unknown_task", params: { id: "missing" } },
+      });
+      const { agent, conversation } = await world.chat("Ada", "claude");
+      const draft = world.host.product.engine.timeline.append({
+        conversationId: conversation.id,
+        kind: "task_draft",
+        author: "agent",
+        agentId: agent.id,
+        text: "",
+        data: { title: " " },
+      });
+      await expect(
+        world.call("tasks", "confirmDraft", {
+          conversationId: conversation.id,
+          messageId: draft.id,
+        }),
+      ).rejects.toMatchObject({
+        problem: { code: "draft_no_title", params: { id: draft.id } },
+      });
     } finally {
       await world.stop();
     }

@@ -1,28 +1,14 @@
-/*
- * A task an agent proposes: the row it leaves in the conversation, and what becomes of it.
- *
- * Work leaves a conversation as a draft, never as a task: the row is a `task_draft` in the
- * timeline, the user reads it there, edits it and confirms it (`tasks.confirmDraft`), and only
- * then is a task made (`board.ts`, as the user's own). An agent cannot put work on the board
- * behind the user's back. The one way a proposal is a task at once is the user's own setting
- * (`tasks.createTasksDirectly`): then the card is written
- * where the draft would have waited (`made`, `proposals.ts`).
- *
- * The shape is the contracts' (`TaskDraftData`, `packages/client-contracts/src/tasks.ts`): what the
- * row carries is what the client already reads, so a host that writes drafts and a client that has
- * drawn them since before this host could say one are not two formats.
- *
- * A draft is written here by a task's executor (`draft_task`, `tools.ts`) and by a conversation's
- * agent (`conversation-tools.ts`). There is no draft timeout yet (`archiver.ts` says the setting
- * is kept, unread), no automatic confirmation, and no refreshing of the card after it is made
- * (`cards.ts` is not here), so the row keeps the facts it had when it was confirmed.
- */
-import type {
-  MessageView,
-  TaskDraftData,
-  TaskDraftStatus,
+/** A pending proposal occupies a task_draft row until it is discarded or
+ * confirmed. Confirmation replaces that row with a task_card. Direct creation
+ * appends the same card without leaving a pending draft. */
+import {
+  draftStatus,
+  type MessageView,
+  type TaskDraftData,
+  type TaskDraftStatus,
 } from "@yuki/client-contracts";
 import type { Timeline } from "../conversations/store";
+import { STARTING_STATUSES } from "./status";
 import { Refusal } from "../wire";
 
 /** The half of a conversation's timeline a draft needs: its own row, and the decisions on it. */
@@ -37,11 +23,7 @@ interface DraftTask {
   dispatch?: TaskDraftData["dispatch"];
 }
 
-/**
- * The facts a row carries once it is a task's card (`TaskCardData`), in one place: a card written
- * where a draft became the task, and one the bot writes itself with nothing to confirm
- * (`createTasksDirectly`), read the same.
- */
+/** Both creation paths preserve the turn that requested the work. */
 const cardDataOf = (
   task: DraftTask,
   turnMessageId: string | undefined,
@@ -96,14 +78,7 @@ export class TaskDrafts {
     this.#moved = moved;
   }
 
-  /**
-   * Write what an agent proposes at the end of its conversation's timeline, and tell the
-   * conversation's readers now: a draft waits for the user, and the run that wrote it may go on
-   * for long after, with nothing else to bring the row to them. The proposer is the row's author,
-   * so the page says who is asking, and `traceTask` is the task the proposer works on, for the
-   * reader's benefit: it is not the new task's parent (that is `parentId`, when the proposal is a
-   * subtask's).
-   */
+  /** Notify subscribers immediately, even if the proposing run continues. */
   propose(input: {
     conversationId: string;
     agentId: string;
@@ -136,10 +111,7 @@ export class TaskDrafts {
     return row;
   }
 
-  /**
-   * The task a confirmed draft already made, when its row is a card now: a second confirm, from a
-   * click that arrived twice, returns that task instead of making a second one.
-   */
+  /** A repeated confirmation returns the task created by the first click. */
   madeBy(
     conversationId: string,
     messageId: string,
@@ -165,50 +137,32 @@ export class TaskDrafts {
     }
   }
 
-  /**
-   * The draft a call names. A row that is a task's card was confirmed before (and says so), one
-   * that was discarded says that, and a row that is neither is not a draft at all: each is refused
-   * with what the row is, rather than making a second task from the same proposal.
-   */
+  /** Only a pending draft in this conversation may be confirmed or discarded. */
   require(
     conversationId: string,
     messageId: string,
   ): { row: MessageView; data: TaskDraftData } {
+    const refusal = (code: string, message: string) =>
+      new Refusal(code, message, { id: messageId });
     const row = this.#timeline.get(messageId);
     if (row === undefined || row.conversationId !== conversationId)
-      throw new Refusal(
+      throw refusal(
         "unknown_draft",
         `no draft is ${messageId} in this conversation`,
-        { id: messageId },
       );
     if (row.kind === "task_card")
-      throw new Refusal("draft_confirmed", "this draft is already a task", {
-        id: messageId,
-      });
+      throw refusal("draft_confirmed", "this draft is already a task");
     if (row.kind !== "task_draft")
-      throw new Refusal(
-        "not_a_draft",
-        `this row is a ${row.kind}, not a draft`,
-        {
-          id: messageId,
-        },
-      );
+      throw refusal("not_a_draft", `this row is a ${row.kind}, not a draft`);
     const data = row.data as Partial<TaskDraftData>;
     if (data.discarded === true)
-      throw new Refusal("draft_discarded", "this draft was discarded", {
-        id: messageId,
-      });
+      throw refusal("draft_discarded", "this draft was discarded");
     if (typeof data.title !== "string" || data.title.trim() === "")
-      throw new Refusal("draft_no_title", "this draft has no title", {
-        id: messageId,
-      });
+      throw refusal("draft_no_title", "this draft has no title");
     return { row, data: data as TaskDraftData };
   }
 
-  /**
-   * The draft became its task: the row turns into that task's card where it stands. `turnMessageId`
-   * is carried over, so a reader that draws a card inside the turn that proposed it keeps doing so.
-   */
+  /** Keep the draft's message id and originating turn when converting to a card. */
   confirmed(row: MessageView, task: DraftTask): MessageView {
     const data = row.data as Partial<TaskDraftData>;
     const card = cardDataOf(task, data.turnMessageId);
@@ -226,11 +180,7 @@ export class TaskDrafts {
     );
   }
 
-  /**
-   * The task a proposal made itself, with no draft to wait in (`createTasksDirectly`): its card is
-   * written where the draft would have been, in the proposing agent's name, so the reader sees the
-   * task in the turn that asked for it as they see a confirmed draft.
-   */
+  /** Record a directly created task under the proposing agent's name. */
   made(input: {
     conversationId: string;
     agentId: string;
@@ -265,11 +215,12 @@ export class TaskDrafts {
   }
 }
 
-/** Where a confirmed draft's task goes: the draft's own say, else `todo`. */
+/** Ignore an invalid status edit and keep the draft's original status. */
 export function landingStatus(
   draft: Partial<TaskDraftData>,
-  edited: TaskDraftStatus | undefined,
+  edited?: string,
 ): TaskDraftStatus {
-  if (edited === "todo" || edited === "backlog") return edited;
-  return draft.status === "backlog" ? "backlog" : "todo";
+  return (
+    STARTING_STATUSES.find((status) => status === edited) ?? draftStatus(draft)
+  );
 }

@@ -1,7 +1,8 @@
 import type { MermaidRenderer } from "./renderer";
 import type { SequenceLayout } from "./sequence-layout";
 import { Image, View } from "nsh";
-import { Label, Selectable } from "../../ui";
+import { Selectable } from "../../ui/selectable";
+import { Label } from "../../ui/text";
 import { colors } from "../theme";
 import { border, radius, space, weight } from "../tokens";
 import {

@@ -338,5 +338,6 @@ const { tasks } = await call("tasks", "create", {
 为 `project` 表增加 `deleted_at INTEGER` 列，支持通过 `projects.delete`（单条 `projectId` 或批量 `projectIds`）对已归档的普通本地项目和跨机 Git 项目进行逻辑删除：
 
 - **前置校验**：仅允许逻辑删除 `archived = 1` 的普通/Git 项目；拒绝未归档项目（`project_not_archived`）、智能体主目录（`not_your_home`）以及仍存在在途运行工作（聊天回复、任务运行、待答问题、智能体协作请求或正在运行的定时任务，`project_in_use`）的项目。批量删除在事务内全量校验并原子写入。
+- [在途工作查询](../apps/host/src/work-in-flight.ts)按对象区分删除条件。项目和智能体都检查待答问题与协作请求。运行账号检查绑定智能体仍在执行的消息、任务和计划，账号的默认配置和具名智能体引用另行检查。见[删除保护测试](../apps/host/test/work-in-flight.test.ts)。
 - **数据与文件边界**：仅写入 `project.deleted_at`，不物理删表记录、不触碰磁盘目录/Git 仓库/worktree。`Projects.get`、`Projects.list`、`list_projects`、侧栏和选择器自动过滤 `deleted_at IS NULL`；删除后重新添加同路径目录或同 Git 仓库时复用既有 `directory` 并创建新项目，不触发唯一键冲突。
 - **历史展示**：主机在 `projects` 目标上同时发布 `deleted: DeletedProjectView[]`，客户端经 `host.projectDisplay` / `host.deletedProjects` 为历史任务、归档聊天、消息草稿与定时任务保留项目名称展示，且不崩溃。`memory-log` 同步将已软删除项目的会话和任务标为隐藏与删除。

@@ -6,7 +6,6 @@ import {
   CodeBlock,
   ConfirmDialog,
   FloatingBar,
-  Kbd,
   KpiCard,
   Progress,
   ThinkingShimmer,
@@ -61,8 +60,6 @@ function ToneV13PrimitivesFixture() {
           copyLabel="Copy code"
         />
         <ThinkingShimmer text="Analyzing workspace" />
-        <Kbd keys="⌘K" />
-        <Kbd keys="Esc" variant="plain" />
         <Button label="Open confirm" onPress={() => confirmOpen.set(true)} />
         <If when={confirmOpen()}>
           <ConfirmDialog

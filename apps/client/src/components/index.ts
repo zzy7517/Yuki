@@ -18,7 +18,8 @@ export {
 export { RailSection } from "./rail-section";
 export { keyboardShown, SafeArea } from "./safe-area";
 export { SmoothScroll } from "./smooth-scroll";
-export { Caption, Icon, Label, Markdown, RowChevron } from "./text";
+export { Caption, Icon, Label, RowChevron } from "../ui/text";
+export { Markdown } from "./text";
 export type { Layout, TextVariant } from "./theme";
 export {
   chosenEdge,

@@ -1,15 +1,12 @@
 import type { MermaidRenderer, PreparedMermaidDiagram } from "./renderer";
 import { computed, Scroll, signal, View } from "nsh";
 import { uiText } from "../../i18n";
-import {
-  Button,
-  CloseButton,
-  CopyButton,
-  Label,
-  NativeDialog,
-  Segmented,
-  Selectable,
-} from "../../ui";
+import { Button, CloseButton } from "../../ui/button";
+import { CopyButton } from "../../ui/copy-button";
+import { NativeDialog } from "../../ui/dialog";
+import { Segmented } from "../../ui/tabs";
+import { Selectable } from "../../ui/selectable";
+import { Label } from "../../ui/text";
 import { screenInsets } from "../safe-area";
 import { colors, fill, row } from "../theme";
 import { border, control, icon, radius, space, weight } from "../tokens";

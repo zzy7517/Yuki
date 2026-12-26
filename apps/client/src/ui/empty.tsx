@@ -76,3 +76,25 @@ export function Empty(props: {
     </View>
   );
 }
+
+/** A menu without matches has no actions or details. */
+export function EmptyMenu(props: {
+  title: string;
+  announce?: boolean;
+  style?: ViewStyle;
+}) {
+  return (
+    <View
+      accessibilityLiveRegion={props.announce ? "polite" : undefined}
+      style={{
+        paddingHorizontal: space[8],
+        paddingVertical: space[8],
+        ...props.style,
+      }}
+    >
+      <Label variant="small" tone="muted">
+        {props.title}
+      </Label>
+    </View>
+  );
+}

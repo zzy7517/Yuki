@@ -5,7 +5,17 @@ import { RemoteRefusal, type RemoteProgram } from "../src/ssh/remote";
 import { ErrorCode } from "@yuki/remote/protocol";
 import { Mirror, RemoteRuntimes, ThinRuntime } from "../src/ssh/runtimes";
 import { Ring } from "../../remote/src/daemon/records";
-import type { AvailableInstallation, RawEvent } from "@botiverse/oar";
+import { remoteError } from "../../remote/src/daemon/errors";
+import {
+  type AvailableInstallation,
+  ModelConfirmationError,
+  type RawEvent,
+  ResumeCwdError,
+  RuntimeFailureError,
+  SessionNotFoundError,
+  SessionUnavailableError,
+  UnsupportedOptionError,
+} from "@botiverse/oar";
 
 it("accepts a replay starting at the daemon's first retained seq", async () => {
   const ring = new Ring(1);
@@ -185,7 +195,7 @@ function startStubMcpServer(label: string) {
   });
 }
 
-describe("RemoteRuntimes.open already_exists Leader verification", () => {
+describe("RemoteRuntimes.open", () => {
   function setupMockRemote(
     runtimeId: string,
     alreadyData: unknown,
@@ -279,6 +289,123 @@ describe("RemoteRuntimes.open already_exists Leader verification", () => {
     assert.isDefined(runtime);
     return { remote, runtime, requests, notifications, emit };
   }
+
+  const cause = {
+    method: "native/open",
+    native: { private: "not for the host" },
+  };
+  const resumeCwd = {
+    sessionId: "s",
+    requestedCwd: "/new",
+    reason: "other_cwd",
+  } as const;
+  it.each([
+    [
+      new UnsupportedOptionError("placement", "unsupported"),
+      { kind: "unsupported_option", option: "placement" },
+    ],
+    [
+      new ResumeCwdError("moved", { ...resumeCwd, savedCwd: "/old" }),
+      { kind: "unsupported_option", option: "cwd", resumeCwd },
+    ],
+    [
+      new SessionNotFoundError("s", "missing", cause),
+      { kind: "session_not_found", sessionId: "s" },
+    ],
+    [
+      new SessionUnavailableError("s", "busy", { ...cause, reason: "in_use" }),
+      { kind: "session_unavailable", sessionId: "s", reason: "in_use" },
+    ],
+    [
+      new RuntimeFailureError("auth", "expired", { status: 401, cause }),
+      { kind: "runtime_failure", failure: "auth", status: 401 },
+    ],
+    [
+      new RuntimeFailureError("provider", "unavailable"),
+      { kind: "runtime_failure", failure: "provider" },
+    ],
+    [
+      new ModelConfirmationError("mismatch", {
+        requested: "m",
+        reported: null,
+      }),
+      { kind: "model_confirmation", requested: "m", reported: null },
+    ],
+  ] as const)(
+    "restores %s from its v1 error fields",
+    async (original, expected) => {
+      const { code, message, data } = remoteError(original);
+      const wire: unknown = JSON.parse(JSON.stringify(data));
+      expect(code).toBe(ErrorCode.runtime_error);
+      expect(wire).toStrictEqual(expected);
+      const { remote, runtime } = setupMockRemote(
+        "codex",
+        {},
+        [],
+        [new RemoteRefusal(code, message, wire)],
+      );
+      const opened = remote.open(
+        runtime,
+        INSTALLATION,
+        { cwd: "/new" },
+        "host",
+      );
+      await expect(opened).rejects.toBeInstanceOf(original.constructor);
+      const { kind: _kind, ...fields } = expected;
+      await expect(opened).rejects.toMatchObject({
+        message: original.message,
+        ...("resumeCwd" in fields ? fields.resumeCwd : fields),
+      });
+    },
+  );
+
+  it.each([
+    [undefined, "Error"],
+    [{ kind: "error", name: "TypeError" }, "TypeError"],
+    [{ kind: "future_kind", name: "NewError" }, "NewError"],
+    [{ kind: "error", name: { toString: null } }, "Error"],
+    [
+      {
+        kind: "unsupported_option",
+        option: "cwd",
+        resumeCwd: { ...resumeCwd, reason: "unknown" },
+      },
+      "Error",
+    ],
+    [{ kind: "unsupported_option", option: "cwd", resumeCwd: null }, "Error"],
+    [{ kind: "session_not_found" }, "Error"],
+    [{ kind: "session_unavailable", reason: "archived" }, "Error"],
+    [{ kind: "runtime_failure", failure: 401 }, "Error"],
+    [{ kind: "runtime_failure", failure: "constructor" }, "Error"],
+    [{ kind: "model_confirmation", requested: "m", reported: 1 }, "Error"],
+  ] as const)(
+    "keeps the message for unknown or malformed data %j",
+    async (data, name) => {
+      const { remote, runtime } = setupMockRemote(
+        "codex",
+        {},
+        [],
+        [new RemoteRefusal(ErrorCode.runtime_error, "runtime refused", data)],
+      );
+      await expect(
+        remote.open(runtime, INSTALLATION, { cwd: "/new" }, "host"),
+      ).rejects.toMatchObject({
+        message: "runtime refused",
+        name,
+      });
+    },
+  );
+
+  it("accepts model confirmations from peers that omitted reported", async () => {
+    const failure = new RemoteRefusal(ErrorCode.runtime_error, "mismatch", {
+      kind: "model_confirmation",
+      requested: "m",
+    });
+    const { remote, runtime } = setupMockRemote("codex", {}, [], [failure]);
+    await expect(
+      remote.open(runtime, INSTALLATION, { cwd: "/new" }, "host"),
+    ).rejects.toMatchObject({ name: "ModelConfirmationError", reported: null });
+  });
 
   it("only retries a rejected Antigravity Leader preload once with a new bridge", async () => {
     const options = {

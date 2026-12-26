@@ -20,6 +20,6 @@
      - 宿主拦截 Slash 命令（`/review`、`/explain`、`/triage`）：由 `apps/host/src/conversations/slash.ts`、`Engine.send` 与 `apps/client/src/pages/chat/composer.tsx` 共同拦截，在普通聊天与任务聊天中均可触发且绝不透传给 Worker CLI。
    - 不引入新配置 DSL，直接复用仓库既有的 `AGENTS.md`、`docs/code-standards.md`、`LESSONS.md`。
 3. **三项内置插件严格只读与安全底线**：
-   - **`yuki.code-review`**（`apps/host/src/plugins/code-review/`）：按需触发独立异构只读二视角审查，不污染主 Worker 上下文；按 `(taskId, directoryId, baseRef, headSha)` 持久化结构化 Findings 到独立 SQLite（`plugins/code-review.db`）；行间建议卡勾选后统一复用带 HEAD/Diff 一致性校验的 `conversations.send` 通道交由 Worker 修复，Finishing Touches 同样仅发受控消息。
+   - **`yuki.code-review`**（`apps/host/src/plugins/code-review/`）：按需触发独立异构只读二视角审查，无需订阅任务事件，不污染主 Worker 上下文；按 `(taskId, directoryId, baseRef, headSha)` 持久化结构化 Findings 到独立 SQLite（`plugins/code-review.db`）；行间建议卡勾选后统一复用带 HEAD/Diff 一致性校验的 `conversations.send` 通道交由 Worker 修复，Finishing Touches 同样仅发受控消息。
    - **`yuki.diff-explain`**（`apps/host/src/plugins/diff-explain/`）：按 `(taskId, directoryId, baseRef, headSha)` 在独立 SQLite（`plugins/diff-explain.db`）缓存逻辑分层导读与文件级已阅状态；支持「查看全部」在「按逻辑层导读 / 按文件平铺」间切换及选行局部只读解释；停用后无缝退回原瀑布流。
    - **Triage（核心契约解耦 + 可选插件 `yuki.triage`）**：基础的 Priority（人工置顶 `pinned` + 下游阻塞数 `downstreamBlockCount`）与 Next Action（`deriveTaskNextAction`）解耦直接落入核心任务与收件箱契约；`yuki.triage`（`apps/host/src/plugins/triage/`）结合看板、`workspace-comparison` 与 `cleanup` 事实只读识别重复、已被覆盖、基线严重漂移候选并附原因说明，绝不自动关闭任务或删除 worktree。

@@ -206,6 +206,8 @@ interface Reconciled {
 
 /** A repository fetched, before its skill is taken in or looked at. */
 interface Fetched {
+  /** Candidate keys are relative to the checkout, including when a URL names a subfolder. */
+  root: string;
   /** The skill's folder in it: the repository's top, or the folder asked for. */
   dir: string;
   /** The commit it was fetched at. */
@@ -1091,7 +1093,7 @@ export class Library {
         address.subPath === null
           ? root
           : join(root, ...address.subPath.split("/"));
-      return await use({ dir, commit });
+      return await use({ root, dir, commit });
     } finally {
       await rm(root, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -1156,21 +1158,8 @@ export class Library {
     }
   }
 
-  /* ---------------------------------------------------------------- what the other calls build on (`more.ts`) */
-
-  /** The library's folder: every skill's own is its id in it. */
-  skillsDir(): string {
-    return this.#dir;
-  }
-
-  /** Every skill's row. */
-  rows(): SkillRow[] {
-    return this.#catalog.list();
-  }
-
-  /** A row: a refusal names what was asked for. */
-  require(id: string): SkillRow {
-    return this.#catalog.require(id);
+  gitRows(): SkillRow[] {
+    return this.#catalog.list().filter((row) => row.sourceKind === "git");
   }
 
   /** Whether a skill already goes by this name. */
@@ -1183,25 +1172,10 @@ export class Library {
     }
   }
 
-  /** The user's home. */
-  home(): string {
-    return this.deps.home;
-  }
-
-  /** Say something in the log. */
-  warn(message: string): void {
-    this.deps.warn(message);
-  }
-
-  /** The refusal for a skill whose folder is gone from the library. */
-  missingOf(row: SkillRow): Refusal {
-    return this.missing(row);
-  }
-
   /** Where a repository is fetched from, as what was typed says it. */
   address(
     raw: string,
-    given: { ref?: string; subPath?: string } = {},
+    given: { ref?: string | undefined; subPath?: string | undefined } = {},
   ): Address {
     return parseAddress(raw, this.deps.githubBase ?? GITHUB, given);
   }
@@ -1365,10 +1339,7 @@ export class Library {
     ref: string | undefined,
     subPath: string | undefined,
   ): Promise<SkillRow> {
-    const address = parseAddress(raw, this.deps.githubBase ?? GITHUB, {
-      ref,
-      subPath,
-    });
+    const address = this.address(raw, { ref, subPath });
     // What a refusal names: the address as it was typed, with the folder when it was given apart
     // from it (a page of the repository already has it).
     const given = subPath?.trim() ?? "";
@@ -1902,14 +1873,15 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       deps.wire,
       "skills",
       "probe",
-      (args) => probe(library, args.optionalString("where") ?? ""),
+      (args) => probe(library, deps.home, args.optionalString("where") ?? ""),
       { unordered: true },
     ),
     op(
       deps.wire,
       "skills",
       "install",
-      (args) => install(library, args.raw("from"), args.strings("keys")),
+      (args) =>
+        install(library, deps.home, args.raw("from"), args.strings("keys")),
       { unordered: true },
     ),
     op(deps.wire, "skills", "create", async (args) => ({
@@ -1926,7 +1898,9 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       deps.wire,
       "skills",
       "files",
-      async (args) => ({ files: await files(library, args.string("id")) }),
+      async (args) => ({
+        files: await files(library.readableFolderOf(args.string("id"))),
+      }),
       { unordered: true },
     ),
     op(
@@ -1939,7 +1913,7 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
           throw new Refusal("badPath", "write which file of the skill", {
             path,
           });
-        return readFileOf(library, args.string("id"), path);
+        return readFileOf(library.readableFolderOf(args.string("id")), path);
       },
       { unordered: true },
     ),
@@ -1947,7 +1921,7 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       deps.wire,
       "skills",
       "checkUpdates",
-      async () => ({ skills: await checkUpdates(library) }),
+      async () => ({ skills: await checkUpdates(library, deps.warn) }),
       { unordered: true },
     ),
     op(

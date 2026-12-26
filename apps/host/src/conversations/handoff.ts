@@ -6,7 +6,7 @@
  */
 import type { MessageView } from "@yuki/client-contracts";
 import { clearsContext } from "./scope";
-import { IN_FLIGHT } from "./store";
+import { IN_FLIGHT } from "./message-queries";
 
 /** Switched project chats use a bounded transcript, separate from the user's
  * next message. Never send hidden reasoning or raw tool payloads across agents. */

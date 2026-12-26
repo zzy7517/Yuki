@@ -39,7 +39,7 @@ import type {
 import { type Agents, scopedModel } from "../agents";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
-import type { Projects } from "../projects";
+import type { ProjectRecord, Projects } from "../projects";
 import type { Store } from "../store";
 import { Refusal } from "../wire";
 import {
@@ -47,14 +47,26 @@ import {
   deriveTaskNextAction,
   statusData,
   statusEntry,
-  TASK_STATUSES,
 } from "@yuki/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { resolveAssignee } from "./assignee";
-import { branchKnown, nameOf, TaskGraph } from "./graph";
-import type { GraphEdge, GraphTask } from "./graph";
+import { baseTaskNumber, taskTitle } from "./creation";
+import {
+  branchKnown,
+  checkNewDependency,
+  nameOf,
+  requireTask,
+  TaskGraph,
+  type GraphEdge,
+  type GraphTask,
+} from "./graph";
 import { viewOf as runViewOf, type TaskRunStore } from "./runs";
-import { finished, workable } from "./status";
+import {
+  checkedTaskStatus,
+  finished,
+  startingStatus,
+  workable,
+} from "./status";
 import type { TaskInboxActivity, TaskRecord, TaskStore } from "./store";
 
 /** A dependency as a caller names it: the task (`#N` or id), and whether only done resolves it. */
@@ -179,7 +191,11 @@ interface TaskBoardDeps {
   /** The project a task belongs to, and the directories it may work in. */
   projects: Pick<
     Projects,
-    "get" | "directory" | "resolveGitWorkspaces" | "touchMachineUsed"
+    | "get"
+    | "require"
+    | "directory"
+    | "resolveGitWorkspaces"
+    | "touchMachineUsed"
   >;
   /** Primary machine id (for resolving agents without explicit machineId). */
   primaryMachineId?: string | undefined;
@@ -516,8 +532,9 @@ export class TaskBoard {
         ? undefined
         : this.#named(input.parent);
     const resolveForProject = (
-      project: NonNullable<ReturnType<Projects["get"]>>,
+      project: ProjectRecord,
     ): { projectId: string; directoryIds: string[]; machineId?: string } => {
+      const asked = [...new Set(input.directoryIds ?? [])];
       if (project.mode === "git") {
         const machineId =
           input.machineId ??
@@ -530,7 +547,6 @@ export class TaskBoard {
             { projectId: project.id },
           );
         }
-        const asked = [...new Set(input.directoryIds ?? [])];
         if (asked.length > 0) {
           const boundIds = new Set(
             project.checkouts
@@ -559,7 +575,6 @@ export class TaskBoard {
           machineId,
         };
       }
-      const asked = [...new Set(input.directoryIds ?? [])];
       if (asked.length === 0) {
         const first = project.directories[0];
         if (first === undefined)
@@ -587,18 +602,8 @@ export class TaskBoard {
         ...(project.machineId ? { machineId: project.machineId } : {}),
       };
     };
-    if (input.projectId !== undefined) {
-      const project = this.#deps.projects.get(input.projectId);
-      if (project === undefined)
-        throw new Refusal(
-          "unknown_project",
-          `no project is ${input.projectId}`,
-          {
-            id: input.projectId,
-          },
-        );
-      return resolveForProject(project);
-    }
+    if (input.projectId !== undefined)
+      return resolveForProject(this.#deps.projects.require(input.projectId));
     if (
       parent !== undefined &&
       parent.projectId !== null &&
@@ -703,9 +708,7 @@ export class TaskBoard {
         "only the user makes tasks this way; an agent drafts one for the user to confirm",
       );
     if (input.tasks.length === 0) throw new Error("nothing to make");
-    const { status } = this.#fieldsOf({ status: input.status ?? "todo" });
-    if (status !== "todo" && status !== "backlog")
-      throw new Error(`a new task starts in todo or backlog, not ${status}`);
+    const status = startingStatus(input.status, "board");
     const parent =
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
@@ -891,7 +894,7 @@ export class TaskBoard {
         "version_conflict",
         "Task changed during attachment upload",
       );
-    const fields = this.#fieldsOf(input, before);
+    const fields = this.#fieldsOf(input);
     if (fields.status === "later" && actor.kind !== "user")
       throw new Error("Only the user can move a task to later.");
     const graph = this.graph();
@@ -1543,22 +1546,13 @@ export class TaskBoard {
    * worktree starts is derived, as for a task that names none. One git would take for an option
    * of its own is refused.
    */
-  #baseOf(base: string, targetProjectId?: string | null): string | null {
+  #baseOf(base: string, targetProjectId: string): string | null {
     const trimmed = base.trim();
     if (trimmed === "") return null;
-    const mentioned = /^#?(\d+)$/.exec(trimmed);
-    if (mentioned !== null) {
-      const target = this.find(mentioned[1]!);
-      if (
-        target !== undefined &&
-        targetProjectId !== undefined &&
-        target.projectId !== targetProjectId
-      )
-        throw new Error(
-          `base #${target.number} belongs to a different project; choose a branch or task in the target project`,
-        );
-      return this.#branchNow(branchOf(Number(mentioned[1])));
-    }
+    const number = baseTaskNumber(trimmed, targetProjectId, (ref) =>
+      this.find(ref),
+    );
+    if (number !== undefined) return this.#branchNow(branchOf(number));
     if (trimmed.startsWith("-"))
       throw new Error(
         "a base is a branch, a commit or a task's number (#N), not an option of git",
@@ -1568,9 +1562,7 @@ export class TaskBoard {
 
   /** A task another one names: by `#N` or id. */
   #named(idOrNumber: string): TaskRecord {
-    const task = this.#deps.tasks.find(idOrNumber.trim());
-    if (task === undefined) throw new Error(`no such task: ${idOrNumber}`);
-    return task;
+    return requireTask(idOrNumber, this.#deps.tasks.find(idOrNumber.trim()));
   }
 
   /** The other end of an edge, as a timeline entry keeps it. */
@@ -1594,13 +1586,8 @@ export class TaskBoard {
     }
     // A task waiting for a cancelled one is refused before anything is made, not after.
     const graph = this.graph();
-    for (const id of found.keys()) {
-      const task = graph.task(id)!;
-      if (task.status === "cancelled")
-        throw new Error(
-          `${nameOf(task)} is cancelled, so nothing can wait for it`,
-        );
-    }
+    for (const id of found.keys())
+      checkNewDependency(requireTask(id, graph.task(id)));
     return [...found].map(([taskId, requireDone]) => ({ taskId, requireDone }));
   }
 
@@ -1955,9 +1942,7 @@ export class TaskBoard {
   }
 
   #existing(id: string): TaskRecord {
-    const task = this.#deps.tasks.get(id);
-    if (task === undefined) throw new Error(`no such task: ${id}`);
-    return task;
+    return requireTask(id, this.#deps.tasks.get(id));
   }
 
   #conversation(id: string | undefined): string | undefined {
@@ -1969,24 +1954,13 @@ export class TaskBoard {
 
   /**
    * Check what came from outside. A field left out stays out; one that is wrong is refused.
-   * `before` is the task being updated: description attachments are claimed in the update write.
    */
-  #fieldsOf(input: FieldsInput, _before?: TaskRecord): Fields {
+  #fieldsOf(input: FieldsInput): Fields {
     const fields: Fields = {};
-    if (input.title !== undefined) {
-      const title = input.title.trim();
-      if (title === "") throw new Error("a task needs a title");
-      fields.title = title;
-    }
+    if (input.title !== undefined) fields.title = taskTitle(input.title);
     if (input.description !== undefined) fields.description = input.description;
-    if (input.status !== undefined) {
-      if (!(TASK_STATUSES as readonly string[]).includes(input.status)) {
-        throw new Error(
-          `status must be one of ${TASK_STATUSES.join(", ")}, not ${input.status}`,
-        );
-      }
-      fields.status = input.status as BoardTaskStatus;
-    }
+    if (input.status !== undefined)
+      fields.status = checkedTaskStatus(input.status);
     if (input.pinned !== undefined) fields.pinned = input.pinned;
     return fields;
   }

@@ -1,13 +1,14 @@
 import type { JSX } from "nsh";
 import { Image, keymap, Scroll, signal, View, windowSize } from "nsh";
 import { uiText } from "../i18n";
-import { NativeDialog, Tooltip } from "../ui";
+import { NativeDialog } from "../ui/dialog";
+import { Tooltip } from "../ui/tooltip";
 import { createDismissable } from "../ui/behaviors";
 import { Button, CloseButton } from "../ui/button";
 import { noWindowChrome, WindowChrome } from "../ui/desktop-frame";
 import { Regular } from "./density";
 import { screenInsets } from "./safe-area";
-import { Label } from "./text";
+import { Label } from "../ui/text";
 import { colors, fill, Fonts, monoFontFamily, row, Screen } from "./theme";
 import { border, control, icon, radius, shadow, space } from "./tokens";
 

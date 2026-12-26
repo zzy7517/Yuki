@@ -24,6 +24,7 @@
  * - What a turn does belongs to the chat of that turn: its tools, its directories, what it
  *   spends and what it posts. Nothing is read off a mutable "current chat".
  */
+import { IN_FLIGHT } from "./message-queries";
 import type { ChatAbilities } from "@yuki/client-contracts";
 import type {
   InputImage,
@@ -113,7 +114,6 @@ import { replyOf } from "./reply";
 import {
   type ConversationRecord,
   Conversations,
-  IN_FLIGHT,
   type MessageRecord,
   RESTART_TEXT,
   Timeline,
@@ -2546,7 +2546,7 @@ export class Engine {
           check();
           this.#store.transaction(() => {
             this.#conversations.switchProjectAgent(id, next);
-            this.#conversations.setSession(id, next, sessionId);
+            this.#conversations.attachSession(id, next, sessionId);
             this.#timeline.system(
               id,
               `${this.#agents.nameOf(previous) ?? previous} → ${agent.name}`,
@@ -3156,7 +3156,7 @@ export class Engine {
         work.resumed === undefined
       )
         return { end: { status: "aborted" }, rows: [] };
-      this.#conversations.setSession(
+      this.#conversations.attachSession(
         target.conversation.id,
         agent.id,
         session.id,
@@ -3226,7 +3226,7 @@ export class Engine {
               );
             const row = this.#timeline.get(running.replyId);
             if (row) {
-              this.#conversations.setSession(
+              this.#conversations.attachSession(
                 row.conversationId,
                 agent.id,
                 sessionId,

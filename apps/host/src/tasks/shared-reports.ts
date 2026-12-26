@@ -14,6 +14,7 @@
  * a day back, from since the switch was turned on — and what falls outside it is not caught up
  * with: `get_task` reads any task's report in full.
  */
+import { TASK_ID_SQL, TASK_REPORT_SQL } from "../conversations/message-queries";
 import type { Row, Store } from "../store";
 import { clipTrimmed as clip } from "../text";
 
@@ -125,7 +126,7 @@ export class SharedReports {
            JOIN task t ON t.id = c.task_id
           WHERE t.project_id = ?
             AND m.author = 'agent'
-            AND json_extract(m.data, '$.taskReport') = 1
+            AND ${TASK_REPORT_SQL}
             AND m.created_at >= ?
             AND m.agent_id IS NOT ?
           ORDER BY m.created_at DESC, m.id DESC
@@ -153,7 +154,7 @@ export class SharedReports {
       if (lines.length >= MOST_REPORTS) continue;
       const earlier = this.#store.value(
         `SELECT COUNT(*) FROM message m JOIN conversation c ON c.id = m.conversation_id
-          WHERE c.task_id = ? AND json_extract(m.data, '$.taskReport') = 1 AND m.created_at < ?`,
+          WHERE c.task_id = ? AND ${TASK_REPORT_SQL} AND m.created_at < ?`,
         row.task_id,
         row.created_at,
       );
@@ -217,7 +218,7 @@ export class SharedReports {
     const posted = this.#store.get<{ seq: number }>(
       `SELECT seq FROM message
         WHERE conversation_id = ? AND author = 'agent'
-          AND json_extract(data, '$.taskId') = ? AND created_at >= ?
+          AND ${TASK_ID_SQL} = ? AND created_at >= ?
         ORDER BY seq LIMIT 1`,
       origin,
       row.task_id,

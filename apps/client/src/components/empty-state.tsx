@@ -26,26 +26,8 @@ import { control, icon, space } from "./tokens";
 import { Empty, emptyWidth } from "../ui/empty";
 import { Card } from "../ui/surface";
 
-/**
- * What a region shows while it has nothing to show (#378): one component for every empty, loading,
- * failed and unopenable state, at four sizes, in one look, the one of DESIGN §10 and §13: no art,
- * a grey title in the regular weight, at most one button. (The look with the art was every page's
- * but the chat page's until 2026-12-02, and is gone; `empty-art.ts` went with it.)
- *
- * - `page`: a pane or a page with nothing in it: `ui/empty.tsx`'s `Empty`, a title, a line on what
- *   comes here and one button, centred in the content area (the page's header, tabs, search and
- *   filters stay above it).
- * - `card`, `row`: one line in a side panel or a list: a quiet card with a hairline, the title, a
- *   line under it, a ghost button at its end.
- * - `menu`: one muted line in a menu or a picker: no button.
- *
- * Every caller says what the region shows in each of its three states, so "nothing here yet" is
- * never drawn while the content is still on its way or did not arrive: `loading` (the region's
- * own skeleton, or a line for a row or a menu), `error` (what did not load, whether it is safe,
- * Retry) and `empty`. `status` picks one. A region that never waits or never fails says so with
- * `null`; leaving one out does not type-check.
- */
-type EmptySize = "page" | "card" | "row" | "menu";
+/** Pages center their message. Cards and rows keep it beside the available action. */
+type EmptySize = "page" | "card" | "row";
 
 /** Which of the three a region is in. */
 export type EmptyStatus = "loading" | "error" | "empty";
@@ -77,7 +59,7 @@ interface EmptyFailure extends EmptyContent {
 interface EmptyStateProps {
   size: EmptySize;
   status: EmptyStatus;
-  /** While the content is on its way: the region's skeleton, or a line of text (rows and menus).
+  /** While the content is on its way: the region's skeleton, or a line of text.
    * `null`: the region's content is already here (a list filtered on the device). */
   loading: JSX.Element | string | null;
   /** When it did not arrive. `null`: the region cannot fail (its data is on the device). */
@@ -137,7 +119,7 @@ export function EmptyState(props: EmptyStateProps) {
   );
 }
 
-/** A line for what is still on its way, where a row or a menu has no skeleton of its own. */
+/** A line for what is still on its way, where a row has no skeleton of its own. */
 function Waiting(props: { size: EmptySize; text: string; style?: ViewStyle }) {
   return (
     <View
@@ -219,8 +201,6 @@ function frame(size: EmptySize, phone = false): ViewStyle {
         paddingHorizontal: space[8],
         paddingVertical: space[8],
       };
-    case "menu":
-      return { paddingHorizontal: space[8], paddingVertical: space[8] };
   }
 }
 
@@ -237,92 +217,70 @@ interface ShownProps {
   style?: ViewStyle;
 }
 
-/**
- * The look without art (DESIGN §10, §13), the only one. A page is `ui/empty.tsx`'s `Empty`: grey
- * text centred, one button under it. A card or a row is a quiet card with a hairline: the text, a
- * ghost button at its end. A menu is one line. A failure keeps an ink title, so it does not read
- * as "nothing here", with Retry and Details.
- */
 function Shown(props: ShownProps) {
   const content = () => props.content;
   const live = () => (props.announce ? "polite" : undefined);
   // One button: the first. A failure's first is its Retry, and only it turns while retrying.
   const first = () => content().actions?.[0];
   const spinning = () => props.spinning === true && first()?.icon === "refresh";
-  // A menu: one line, no line under it, no button, no Details.
   return (
     <If
-      when={props.size === "menu"}
+      when={props.size === "page"}
       else={
-        <If
-          when={props.size === "page"}
-          else={
-            <View accessibilityLiveRegion={live()} style={props.style}>
-              <Card
-                testID={props.testID}
-                padding={space[12]}
-                style={{ ...row, alignItems: "center", gap: space[12] }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                  <Label variant="small" tone={props.failed ? "ink" : "muted"}>
-                    {content().title}
-                  </Label>
-                  <If when={content().description}>
-                    <Label variant="small" tone="muted">
-                      {content().description}
-                    </Label>
-                  </If>
-                  <Details problem={props.problem} size={props.size} />
-                </View>
-                <If when={first()}>
-                  {(one) => (
-                    <ActionButton
-                      action={one()}
-                      primary={false}
-                      spinning={spinning()}
-                    />
-                  )}
-                </If>
-              </Card>
-            </View>
-          }
-        >
-          <Empty
-            title={content().title}
-            description={content().description}
-            tone={props.failed ? "ink" : "muted"}
-            width={props.width}
-            announce={props.announce}
+        <View accessibilityLiveRegion={live()} style={props.style}>
+          <Card
             testID={props.testID}
-            style={props.style}
+            padding={space[12]}
+            style={{ ...row, alignItems: "center", gap: space[12] }}
           >
-            <View
-              style={{
-                alignItems: "center",
-                gap: space[8],
-                marginTop: space[8],
-              }}
-            >
-              <If when={first()}>
-                {(one) => (
-                  <ActionButton action={one()} primary spinning={spinning()} />
-                )}
+            <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+              <Label variant="small" tone={props.failed ? "ink" : "muted"}>
+                {content().title}
+              </Label>
+              <If when={content().description}>
+                <Label variant="small" tone="muted">
+                  {content().description}
+                </Label>
               </If>
-              <Details problem={props.problem} size="page" />
+              <Details problem={props.problem} size={props.size} />
             </View>
-          </Empty>
-        </If>
+            <If when={first()}>
+              {(one) => (
+                <ActionButton
+                  action={one()}
+                  primary={false}
+                  spinning={spinning()}
+                />
+              )}
+            </If>
+          </Card>
+        </View>
       }
     >
-      <View
+      <Empty
+        title={content().title}
+        description={content().description}
+        tone={props.failed ? "ink" : "muted"}
+        width={props.width}
+        announce={props.announce}
         testID={props.testID}
-        accessibilityLiveRegion={live()}
-        style={{ ...frame("menu"), ...props.style }}
+        style={props.style}
       >
-        <Label variant="small" tone={props.failed ? "ink" : "muted"}>
-          {content().title}
-        </Label>
-      </View>
+        <View
+          style={{
+            alignItems: "center",
+            gap: space[8],
+            marginTop: space[8],
+          }}
+        >
+          <If when={first()}>
+            {(one) => (
+              <ActionButton action={one()} primary spinning={spinning()} />
+            )}
+          </If>
+          <Details problem={props.problem} size="page" />
+        </View>
+      </Empty>
     </If>
   );
 }
@@ -390,7 +348,7 @@ function Details(props: { problem?: unknown; size: EmptySize }) {
   const detail = () =>
     problemHasDetail(props.problem) ? problemDetail(props.problem) : "";
   return (
-    <If when={detail() && props.size !== "menu"}>
+    <If when={detail()}>
       <View
         style={{
           gap: space[4],
