@@ -1389,6 +1389,7 @@ describe("a task's run", () => {
         expect(run.workspace).toBe(join(root, "task-1"));
         expect(ada.told[0]?.cwd).toBe(run.workspace);
         expect(ada.told[0]?.input).toContain("independent Git repository");
+        expect(ada.told[0]?.input).toContain("Do not run pnpm install");
         expect(heldTask(world, made.id)?.workspace).toMatchObject({
           mode: "worktree",
           path: run.workspace,

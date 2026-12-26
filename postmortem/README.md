@@ -73,3 +73,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                    | #384          |
 | 020  | 2026-12-26 | [在查询 PR 期间切换分支会留下旧分支的检查结果](020-stale-review-after-branch-switch.md)                       | #386          |
 | 021  | 2026-12-26 | [主线前进后，检查面板漏报冲突文件](021-stale-pr-base-hid-conflicts.md)                                        | #386          |
+| 022  | 2026-12-26 | [删除依赖后 LayerFS 工作区无法保存，重开又撞上同名挂载](022-layerfs-retained-mount.md)                        | #455          |

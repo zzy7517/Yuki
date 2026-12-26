@@ -28,7 +28,12 @@
  * directory is in a work tree the same way, and both are one now. Of the build is where a page
  * reads git's own words (`WORDS`) alone.
  */
-import { hasLayer, layerPaths, prepareLayer } from "./layerfs";
+import {
+  hasLayer,
+  layerPaths,
+  LayerRecoveryError,
+  prepareLayer,
+} from "./layerfs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
@@ -1134,7 +1139,11 @@ export async function prepareWorktree(
       );
     } catch (error) {
       throw new WorktreeFailure(
-        "The task workspace could not be opened. " + WORDS[build],
+        error instanceof LayerRecoveryError
+          ? "LayerFS needs recovery. Keep the workspace and its unsaved changes. Check " +
+              (build === "host" ? "the host log" : "the SSH host's Details") +
+              " before retrying."
+          : "The task workspace could not be opened. " + WORDS[build],
         String(error),
       );
     }

@@ -144,7 +144,13 @@ export class TaskBriefing {
         prompt = `${prompt}\n\n${files.lines.join("\n")}`;
       images = [...files.images];
     }
-    prompt = [prompt, ...words.map((item) => item.text)]
+    // A later run can change the lockfile even if the initial checkout was current.
+    const layers = where.filter((one) => one.independent).map((one) => one.cwd);
+    const dependencyNotice =
+      layers.length === 0
+        ? undefined
+        : `LayerFS workspaces: ${layers.join(", ")}. Do not run pnpm install or delete node_modules there. If dependencies change, test a copy of your changes in a temporary checkout on a regular filesystem.`;
+    prompt = [prompt, dependencyNotice, ...words.map((item) => item.text)]
       .filter(Boolean)
       .join("\n\n");
     images = [...images, ...words.flatMap((item) => item.images ?? [])].slice(
