@@ -494,12 +494,12 @@ test("handles cross-project delivery, decision and independent reports via spotl
   // Style 4: only 1 spotlight hero card + 1-line queue of 3 + collapsed reports fold.
   expect(app.shows("id:needs-hero-card")).toBe(true);
   expect(app.shows("id:needs-queue")).toBe(true);
-  expect(app.texts().some((line) => line.startsWith("1 / 3 · "))).toBe(true);
+  expect(app.shows("id:needs-hero-stepper >> text:1 / 3")).toBe(true);
   expect(app.shows("id:needs-report-row-report:r0")).toBe(false);
 
   // Clicking review in queue switches spotlight hero card without leaving the rail.
   await app.press("id:needs-queue-row-rev");
-  expect(app.texts().some((line) => line.startsWith("3 / 3 · "))).toBe(true);
+  expect(app.shows("id:needs-hero-stepper >> text:3 / 3")).toBe(true);
   expect(app.shows("id:needs-hero-title >> text:#381 修复移动端登录")).toBe(
     true,
   );
@@ -682,8 +682,10 @@ test("reconnects without replaying a reply or keeping a resolved pairing and can
   );
   await app.press("label:Reconnect after remote changes");
   expect(app.shows("label:待我处理 >> text:1")).toBe(true);
-  // Queue hides automatically when only 1 action remains.
+  // Queue and 1/1 stepper hide automatically when only 1 action remains.
   expect(app.shows("id:needs-queue")).toBe(false);
+  expect(app.shows("id:needs-hero-stepper")).toBe(false);
+  expect(app.shows("id:needs-hero-meta >> text:1 / 1")).toBe(false);
   expect(app.shows("id:needs-hero-approve")).toBe(true);
   expect(app.shows("id:needs-hero-allow")).toBe(false);
   expect(app.shows("id:needs-hero-answer")).toBe(false);
@@ -806,5 +808,185 @@ test("renders reading drawer as bottom sheet on phone layout", async () => {
   expect(dialog.width).toBe(390);
   expect(dialog.height).toBeLessThan(844);
   expect(dialog.y).toBeGreaterThan(0);
+  app.dispose();
+});
+
+test("hero card body opens drawer, steps via ‹/›, shows draft hint opening feedback, and guards rapid hero misclicks", async () => {
+  const app = await openNeeds("draft=1");
+  await app.waitFor("id:needs-you");
+
+  // Hero card top-right stepper navigates across items (‹ disabled at index 0).
+  expect(app.shows("id:needs-hero-stepper >> text:1 / 4")).toBe(true);
+  await expect(app.press("id:needs-hero-prev")).rejects.toThrow("is disabled");
+  await app.press("id:needs-hero-next");
+  expect(app.shows("id:needs-hero-stepper >> text:2 / 4")).toBe(true);
+  await app.press("id:needs-hero-prev");
+  expect(app.shows("id:needs-hero-stepper >> text:1 / 4")).toBe(true);
+
+  // Clicking hero card body directly opens the 640px reading drawer.
+  await app.press("id:needs-queue-row-rev");
+  expect(app.shows("id:needs-hero-draft-hint")).toBe(false);
+  await app.press("id:needs-hero-body");
+  await app.waitFor("id:needs-drawer-body");
+
+  // Typing return feedback and closing drawer shows quiet draft hint on hero card.
+  await app.press("id:needs-drawer-return-toggle");
+  await app.type("label:哪里需要修改？", "请补全边界用例");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
+  expect(app.shows("id:needs-hero-draft-hint")).toBe(true);
+  expect(
+    app.shows("id:needs-hero-draft-hint >> text:有未发打回草稿 · 继续编辑"),
+  ).toBe(true);
+
+  // Clicking draft hint opens drawer with feedback box expanded and draft intact.
+  await app.press("id:needs-hero-draft-hint");
+  await app.waitFor("id:needs-drawer-return-submit");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:needs-drawer-body"));
+
+  // Anti-misclick cooldown (~350ms): confirming draft promotes review; immediate approve is blocked, then succeeds.
+  await app.press("id:needs-queue-row-draft:proposal");
+  await app.press("id:needs-hero-confirm");
+  await app.waitFor("id:needs-hero-approve");
+  await expect(app.press("id:needs-hero-approve")).rejects.toThrow(
+    "is disabled",
+  );
+  await app.wait(420);
+  await app.press("id:needs-hero-approve");
+  expect(
+    app.shows(
+      'text:inbox.review:{"taskId":"other","id":"rev","decision":"accept"}',
+    ),
+  ).toBe(true);
+  app.dispose();
+});
+
+test("shows unified undoable toasts for hero later, single report read, and bulk FYI mark-all-read with borderless header", async () => {
+  const app = await openNeeds();
+  await app.waitFor("id:needs-you");
+
+  // Hero card "Later" triggers toast with 5s Undo that restores task to in_review.
+  await app.press("id:needs-queue-row-rev");
+  await app.press("id:needs-hero-later");
+  await app.waitFor("id:toast >> text:已移至晚点再看");
+  expect(app.shows("label:待我处理 >> text:2")).toBe(true);
+  await app.press("id:toast >> label:撤销");
+  await app.waitFor(
+    'text:tasks.update:{"taskId":"other","status":"in_review"}',
+  );
+  expect(app.shows("label:待我处理 >> text:3")).toBe(true);
+
+  // Reports header is borderless (Space Over Chrome) and hides bulk button while collapsed.
+  expect(app.shows("id:needs-reports-mark-all-read")).toBe(false);
+  const triggerStyle = app.viewStyle("id:needs-reports-header >> role:button");
+  expect(triggerStyle?.borderWidths?.[0] ?? 0).toBe(0);
+
+  // Expanding reports reveals "全部已读" when > 1 report exists; clicking marks all read with Undo.
+  await app.press("id:needs-reports-header >> label:2 条汇报");
+  await app.waitFor("id:needs-report-row-report:r0");
+  await app.waitFor("id:needs-reports-mark-all-read");
+  await app.press("id:needs-reports-mark-all-read");
+  await app.waitFor("id:toast >> text:已将 2 条汇报标为已读");
+  expect(
+    app.shows(
+      'text:inbox.markRead:{"ids":["report:r0","report:r1"],"unread":false}',
+    ),
+  ).toBe(true);
+  expect(app.shows("id:needs-reports-fold")).toBe(false);
+
+  // Clicking Undo restores both reports back into the fold.
+  await app.press("id:toast >> label:撤销");
+  await app.waitFor("id:needs-report-row-report:r0");
+  expect(
+    app.shows(
+      'text:inbox.markRead:{"ids":["report:r0","report:r1"],"unread":true}',
+    ),
+  ).toBe(true);
+
+  // Desktop hover quick-read on a single report also shows undoable toast and hides bulk button when 1 remains.
+  await app.hover("id:needs-report-row-report:r0");
+  await app.waitFor("id:needs-report-read-report:r0");
+  await app.press("id:needs-report-read-report:r0");
+  await app.waitFor("id:toast >> text:已标为已读");
+  expect(app.shows("text:1 条汇报")).toBe(true);
+  expect(app.shows("id:needs-reports-mark-all-read")).toBe(false);
+  await app.press("id:toast >> label:撤销");
+  await app.waitFor("id:needs-report-row-report:r0");
+  expect(app.shows("text:2 条汇报")).toBe(true);
+  app.dispose();
+});
+
+test("drawer adds Markdown CopyButton, keyboard stepping, mod+enter feedback submit, related artifact chips, and queue tooltips", async () => {
+  const app = await openNeeds("markdown=1&artifacts=1");
+  await app.waitFor("id:needs-you");
+
+  // 1-line queue hover tooltip reveals full title + kind · project · full relative time without height growth.
+  const queueRowBefore = app.layout("id:needs-queue-row-rev")!;
+  await app.hover("id:needs-queue-row-rev");
+  await app.wait(400);
+  expect(app.texts().some((line) => line.includes("验收交付 · orca · "))).toBe(
+    true,
+  );
+  expect(app.layout("id:needs-queue-row-rev")!.height).toBe(
+    queueRowBefore.height,
+  );
+
+  // Open drawer on permission item -> CopyButton hidden for non-markdown items.
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-body");
+  expect(app.shows("id:needs-drawer-copy")).toBe(false);
+  expect(app.shows("id:needs-drawer-stepper >> text:1 / 3")).toBe(true);
+
+  // Keyboard `]` and `Alt+Down` / `Alt+Up` / `[` navigate drawer items while not editing.
+  await app.keyboard.press("]");
+  expect(app.shows("id:needs-drawer-stepper >> text:2 / 3")).toBe(true);
+  expect(app.shows("id:needs-drawer-copy")).toBe(false);
+  await app.keyboard.press("alt+down");
+  expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+  await app.keyboard.press("[");
+  expect(app.shows("id:needs-drawer-stepper >> text:2 / 3")).toBe(true);
+  await app.keyboard.press("alt+up");
+  expect(app.shows("id:needs-drawer-stepper >> text:1 / 3")).toBe(true);
+  await app.keyboard.press("]");
+  await app.keyboard.press("]");
+  expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+
+  // Review item shows CopyButton and related non-archived artifacts for taskId "other" only.
+  expect(app.shows("id:needs-drawer-copy")).toBe(true);
+  await app.press("id:needs-drawer-copy");
+  await app.waitUntil(
+    () => app.accessibility("id:needs-drawer-copy")?.name === "已复制",
+  );
+  expect(app.clipboard()).toContain("## 移动端登录修复说明");
+  expect(app.clipboard()).toContain("**OAuth 回调**");
+
+  expect(app.shows("id:needs-drawer-artifacts")).toBe(true);
+  expect(app.shows("id:needs-drawer-artifact-art-login-report")).toBe(true);
+  expect(app.shows("id:needs-drawer-artifact-art-login-trace")).toBe(true);
+  expect(app.shows("id:needs-drawer-artifact-art-archived")).toBe(false);
+  expect(app.shows("id:needs-drawer-artifact-art-other-task")).toBe(false);
+
+  // Clicking an artifact chip closes drawer and opens central artifact preview with zero extra RPCs.
+  await app.press("id:needs-drawer-artifact-art-login-report");
+  expect(app.shows("id:needs-drawer-body")).toBe(false);
+  expect(
+    app.shows(
+      'text:{"artifactId":"art-login-report","title":"移动端登录回归报告","kind":"markdown","mode":"preview"}',
+    ),
+  ).toBe(true);
+  expect(app.shows("text:attempts:0")).toBe(true);
+
+  // Re-open review drawer, expand feedback, verify `[`/`]` type into field (not stepping), and submit via mod+enter.
+  await app.press("id:needs-hero-open");
+  await app.waitFor("id:needs-drawer-return-toggle");
+  await app.press("id:needs-drawer-return-toggle");
+  await app.waitFor("label:哪里需要修改？");
+  await app.type("label:哪里需要修改？", "[补充]回归截图");
+  expect(app.shows("id:needs-drawer-stepper >> text:3 / 3")).toBe(true);
+  await app.keyboard.press("ctrl+enter");
+  await app.waitFor(
+    'text:inbox.review:{"taskId":"other","id":"rev","decision":"return","feedback":"[补充]回归截图"}',
+  );
   app.dispose();
 });

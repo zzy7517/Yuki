@@ -1,5 +1,6 @@
 import type {
   AgentView,
+  ArtifactSummary,
   BoardTaskView,
   InboxItemView,
   InteractionView,
@@ -16,7 +17,8 @@ import {
   View,
 } from "nsh";
 import { Button, Fonts, Palette, palette, Screen } from "../../src/components";
-import { layer } from "../../src/components/tokens";
+import { NotificationHost } from "../../src/components/notifications";
+import { layer, sizes } from "../../src/components/tokens";
 import {
   ConversationPanel,
   type PanelTab,
@@ -636,7 +638,57 @@ function Fixture() {
   const model = signal("");
   const openedTask = signal("");
   const openedOverview = signal(0);
+  const openedArtifact = signal("");
   const lastRpc = signal("");
+  const withArtifacts = query.get("artifacts") === "1";
+  const makeArtifact = (
+    id: string,
+    title: string,
+    kind: ArtifactSummary["kind"],
+    extra: Partial<ArtifactSummary> = {},
+  ): ArtifactSummary => ({
+    id,
+    title,
+    kind,
+    currentVersion: 1,
+    filename: `${id}.${kind === "svg" ? "svg" : "md"}`,
+    contentType: kind === "svg" ? "image/svg+xml" : "text/markdown",
+    size: 1024,
+    sha256: `sha-${id}`,
+    summary: "",
+    projectId: "p-orca",
+    taskId: "other",
+    conversationId: null,
+    originMessageId: null,
+    createdBy: { kind: "agent", agentId: "a-codex" },
+    sourceMachineId: null,
+    pinned: false,
+    kvBytes: 0,
+    archivedAt: null,
+    createdAt: now - 2 * hour,
+    updatedAt: now - 5 * minute,
+    ...extra,
+  });
+  const artifacts: ArtifactSummary[] = withArtifacts
+    ? [
+        makeArtifact("art-login-report", "移动端登录回归报告", "markdown", {
+          currentVersion: 2,
+          pinned: true,
+          size: 4096,
+        }),
+        makeArtifact("art-login-trace", "OAuth 回调抓包图", "svg", {
+          size: 2048,
+          updatedAt: now - 10 * minute,
+        }),
+        makeArtifact("art-archived", "已归档旧稿", "markdown", {
+          archivedAt: now - hour,
+        }),
+        makeArtifact("art-other-task", "无关任务产物", "markdown", {
+          taskId: "live",
+          projectId: "p-setsuna",
+        }),
+      ]
+    : [];
 
   host.call = (async (domain: string, method: string, args?: unknown) => {
     lastRpc.set(`${domain}.${method}:${JSON.stringify(args ?? {})}`);
@@ -660,16 +712,22 @@ function Fixture() {
       if (domain === "tasks" && method === "update") {
         const taskId = "taskId" in input ? String(input.taskId) : "";
         const status = "status" in input ? String(input.status) : "";
-        if (taskId && status === "later") {
+        if (taskId && (status === "later" || status === "in_review")) {
           tasks.update((all) =>
-            all.map((t) => (t.id === taskId ? { ...t, status: "later" } : t)),
+            all.map((t) =>
+              t.id === taskId
+                ? { ...t, status: status as BoardTaskView["status"] }
+                : t,
+            ),
           );
         }
       }
-      if (method === "markRead")
+      if (method === "markRead") {
+        const unread = "unread" in input ? Boolean(input.unread) : false;
         inboxItems.update((rows) =>
-          rows.map((r) => (ids.includes(r.id) ? { ...r, unread: false } : r)),
+          rows.map((r) => (ids.includes(r.id) ? { ...r, unread } : r)),
         );
+      }
       if (domain === "channels") channels = [];
       sync();
     }
@@ -695,6 +753,7 @@ function Fixture() {
               "channels.rejectPair",
             ]
           : []),
+        ...(withArtifacts ? ["artifacts.list"] : []),
         "tasks.list",
         "tasks.interrupt",
         "tasks.rerun",
@@ -726,6 +785,15 @@ function Fixture() {
           revisions: { list: "1", archived: "1" },
           sections: { list: tasks(), archived: archived() },
         },
+        ...(withArtifacts
+          ? {
+              artifacts: {
+                version: 1,
+                revisions: { list: "1" },
+                sections: { list: artifacts },
+              },
+            }
+          : {}),
         inbox: {
           version: 1,
           revisions: {
@@ -753,26 +821,44 @@ function Fixture() {
       <Palette.Provider value={() => palette(scheme(), "default")}>
         <Fonts.Provider value={() => ({ interface: "", mono: "" })}>
           <Host.Provider value={host}>
-            <View style={{ flex: 1 }}>
-              <ConversationPanel
-                id={chatId}
-                layout={layoutMode}
-                drawer={false}
-                tab={tab}
-                global
-                model={model}
-                members={[]}
-                group={false}
-                memberSteps=""
-                onToggleSteps={noop}
-                onInvite={noop}
-                onRemove={noop}
-                onTask={(id) => openedTask.set(id)}
-                onOpenOverview={() => openedOverview.update((n) => n + 1)}
-                onRelatedTask={noop}
-                onCloseTask={noop}
-                onCloseDrawer={noop}
-              />
+            <View
+              style={{
+                flex: 1,
+                ...(needs && layoutMode !== "phone"
+                  ? { alignItems: "flex-end" }
+                  : {}),
+              }}
+            >
+              <View
+                style={{
+                  flex: 1,
+                  width: needs && layoutMode !== "phone" ? sizes.panel : "100%",
+                }}
+              >
+                <ConversationPanel
+                  id={chatId}
+                  layout={layoutMode}
+                  drawer={false}
+                  tab={tab}
+                  global
+                  model={model}
+                  members={[]}
+                  group={false}
+                  memberSteps=""
+                  onToggleSteps={noop}
+                  onInvite={noop}
+                  onRemove={noop}
+                  onTask={(id) => openedTask.set(id)}
+                  onOpenOverview={() => openedOverview.update((n) => n + 1)}
+                  onRelatedTask={noop}
+                  onCloseTask={noop}
+                  onCloseDrawer={noop}
+                  onOpenArtifact={(input) =>
+                    openedArtifact.set(JSON.stringify(input))
+                  }
+                />
+              </View>
+              <NotificationHost phone={layoutMode === "phone"} depth={0} />
               <If when={needs && showControls}>
                 <Text>{`attempts:${attempts()}`}</Text>
                 <If when={arrivals}>
@@ -832,6 +918,7 @@ function Fixture() {
                 </If>
                 <Text testID="needs-rpc">{lastRpc()}</Text>
                 <Text testID="needs-opened">{openedTask()}</Text>
+                <Text testID="needs-artifact">{openedArtifact()}</Text>
               </If>
               <If when={!needs && showControls}>
                 <View testID="fixture-controls" style={{ flexShrink: 0 }}>

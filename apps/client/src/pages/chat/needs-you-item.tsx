@@ -1,5 +1,5 @@
 import { type JSX, signal, View, type ViewStyle } from "nsh";
-import { Button, colors, Icon, Label, row, Selectable } from "../../components";
+import { Button, colors, Icon, Label, row } from "../../components";
 import { canHover } from "../../components/menu";
 import { hoverFade, motion } from "../../components/motion";
 import {
@@ -26,10 +26,18 @@ import { questionSubmission } from "./question-card";
 
 export type NeedMessageKey = Parameters<typeof uiText>[0];
 
+export interface NeedResolvedMeta {
+  undo?: () => Promise<unknown>;
+}
+
 /** Shared guarded RPC runner for both the spotlight hero card and the 640px drawer. */
 export function useNeedRunner(
   item: () => Need,
-  onResolved: (resolved: Need, toastKey: NeedMessageKey) => void,
+  onResolved: (
+    resolved: Need,
+    toastKey: NeedMessageKey,
+    meta?: NeedResolvedMeta,
+  ) => void,
 ) {
   const host = useHost();
   const { submit, busy, key } = questionSubmission(() => item().id);
@@ -39,6 +47,7 @@ export function useNeedRunner(
     actionKey: NeedMessageKey,
     toastKey: NeedMessageKey,
     work: () => Promise<unknown>,
+    meta?: NeedResolvedMeta,
   ): Promise<void> {
     if (disabled()) return;
     const snapshot = item();
@@ -46,7 +55,7 @@ export function useNeedRunner(
       await work();
       return true;
     });
-    if (ok) onResolved(snapshot, toastKey);
+    if (ok) onResolved(snapshot, toastKey, meta);
   }
 
   return { run, busy, key, disabled };
@@ -67,16 +76,26 @@ function decisionMeta(item: Extract<Need, { kind: "decision" }>): string {
 
 /**
  * Spotlight Hero Card rendered at the top of the Needs You rail.
- * Shows only the active action item with clean 3-line stripped preview,
- * relative time, `index / total` counter, and at most one `tone="primary"` CTA.
+ * Shows only the active action item with a clickable body opening the 640px
+ * drawer, relative time, `‹ 1 / N ›` stepping when multiple actions wait,
+ * optional unsent return-feedback hint, and at most one `tone="primary"` CTA.
  */
 export function NeedHeroCard(props: {
   item: Need;
   index: number;
   total: number;
   now: number;
+  cooling?: boolean;
+  hasDraftFeedback?: boolean;
+  onPrev?: () => void;
+  onNext?: () => void;
   onOpenDrawer: () => void;
-  onResolved: (item: Need, toastKey: NeedMessageKey) => void;
+  onOpenFeedback?: () => void;
+  onResolved: (
+    item: Need,
+    toastKey: NeedMessageKey,
+    meta?: NeedResolvedMeta,
+  ) => void;
 }): JSX.Element {
   const host = useHost();
   const c = colors();
@@ -87,17 +106,29 @@ export function NeedHeroCard(props: {
     () => props.item,
     props.onResolved,
   );
+  const actionDisabled = (): boolean => disabled() || Boolean(props.cooling);
 
   const time = () => formatNeedTime(props.item, props.now);
-  const metaText = () =>
-    `${props.index + 1} / ${props.total} · ${time().short}`;
-  const footerStyle = (): ViewStyle => ({
-    ...row,
-    flexWrap: "wrap",
-    gap: space[8],
+  const bodyA11yLabel = () =>
+    [info().title, uiText(info().isLong ? "needsMore" : "needsDetails")]
+      .filter(Boolean)
+      .join(" · ");
+  const bodyPress = createPressable({
+    label: bodyA11yLabel,
+    focusRingKind: "inset",
+    hoverBackground: () => c().selectedSoft,
+    onPress: props.onOpenDrawer,
+  });
+
+  const footerDividerStyle = (): ViewStyle => ({
     borderTopWidth: border.hair,
     borderColor: c().border,
     paddingTop: space[8],
+  });
+  const footerRowStyle = (): ViewStyle => ({
+    ...row,
+    flexWrap: "wrap",
+    gap: space[8],
   });
 
   const renderBody = (): JSX.Element | null => {
@@ -105,9 +136,9 @@ export function NeedHeroCard(props: {
       case "permission":
         return (
           <View testID="needs-hero-title">
-            <Selectable>
-              <Label variant="small">{info().title}</Label>
-            </Selectable>
+            <Label variant="small" weight={weight.strong} lines={2}>
+              {info().title}
+            </Label>
           </View>
         );
       case "review":
@@ -176,58 +207,93 @@ export function NeedHeroCard(props: {
     }
   };
 
+  const openButton = (labelKey: "needsMore" | "needsDetails"): JSX.Element => (
+    <Button
+      testID="needs-hero-open"
+      tone="ghost"
+      labelTone="muted"
+      hoverTone="ink"
+      size={control.sm}
+      labelVariant="caption"
+      label={uiText(labelKey)}
+      style={{ marginLeft: -space[8] }}
+      onPress={props.onOpenDrawer}
+    />
+  );
+
   const renderFooter = (): JSX.Element | null => {
     switch (item.kind) {
       case "review": {
         const review = { taskId: item.taskId, id: item.id };
         return (
-          <View style={footerStyle()}>
-            <Button
-              testID="needs-hero-open"
-              tone="ghost"
-              labelTone="muted"
-              hoverTone="ink"
-              size={control.sm}
-              labelVariant="caption"
-              label={uiText(info().isLong ? "needsMore" : "needsDetails")}
-              onPress={props.onOpenDrawer}
-            />
-            <View style={{ flex: 1 }} />
-            <If when={host.can("tasks.update")}>
+          <View style={{ ...footerDividerStyle(), gap: space[4] }}>
+            <If when={props.hasDraftFeedback}>
               <Button
-                testID="needs-hero-later"
-                tone="plain"
+                testID="needs-hero-draft-hint"
+                icon="pencil"
+                iconSize={icon.sm}
+                tone="ghost"
+                labelTone="warningInk"
+                hoverTone="ink"
                 size={control.sm}
-                label={uiText("needsLaterShort")}
-                accessibilityLabel={uiText("needsLater")}
-                disabled={disabled()}
-                busy={key() === "needsLater"}
+                labelVariant="caption"
+                labelWeight={weight.medium}
+                label={uiText("needsDraftFeedbackHint")}
+                style={{ alignSelf: "flex-start", marginLeft: -space[8] }}
+                onPress={() => (props.onOpenFeedback ?? props.onOpenDrawer)()}
+              />
+            </If>
+            <View style={footerRowStyle()}>
+              {openButton(info().isLong ? "needsMore" : "needsDetails")}
+              <View style={{ flex: 1 }} />
+              <If when={host.can("tasks.update")}>
+                <Button
+                  testID="needs-hero-later"
+                  tone="plain"
+                  size={control.sm}
+                  label={uiText("needsLaterShort")}
+                  accessibilityLabel={uiText("needsLater")}
+                  disabled={actionDisabled()}
+                  dimDisabled={disabled()}
+                  busy={key() === "needsLater"}
+                  onPress={() =>
+                    void run(
+                      "needsLater",
+                      "needsToastLater",
+                      () =>
+                        host.call("tasks", "update", {
+                          taskId: item.taskId,
+                          status: "later",
+                        }),
+                      {
+                        undo: () =>
+                          host.call("tasks", "update", {
+                            taskId: item.taskId,
+                            status: "in_review",
+                          }),
+                      },
+                    )
+                  }
+                />
+              </If>
+              <Button
+                testID="needs-hero-approve"
+                tone="primary"
+                size={control.sm}
+                label={uiText("needsApprove")}
+                disabled={actionDisabled()}
+                dimDisabled={disabled()}
+                busy={key() === "needsApprove"}
                 onPress={() =>
-                  void run("needsLater", "needsToastLater", () =>
-                    host.call("tasks", "update", {
-                      taskId: item.taskId,
-                      status: "later",
+                  void run("needsApprove", "needsToastApproved", () =>
+                    host.call("inbox", "review", {
+                      ...review,
+                      decision: "accept",
                     }),
                   )
                 }
               />
-            </If>
-            <Button
-              testID="needs-hero-approve"
-              tone="primary"
-              size={control.sm}
-              label={uiText("needsApprove")}
-              disabled={disabled()}
-              busy={key() === "needsApprove"}
-              onPress={() =>
-                void run("needsApprove", "needsToastApproved", () =>
-                  host.call("inbox", "review", {
-                    ...review,
-                    decision: "accept",
-                  }),
-                )
-              }
-            />
+            </View>
           </View>
         );
       }
@@ -238,17 +304,8 @@ export function NeedHeroCard(props: {
         };
         const confirmKey = item.backlog ? "needsBacklog" : "needsStart";
         return (
-          <View style={footerStyle()}>
-            <Button
-              testID="needs-hero-open"
-              tone="ghost"
-              labelTone="muted"
-              hoverTone="ink"
-              size={control.sm}
-              labelVariant="caption"
-              label={uiText(info().isLong ? "needsMore" : "needsDetails")}
-              onPress={props.onOpenDrawer}
-            />
+          <View style={{ ...footerDividerStyle(), ...footerRowStyle() }}>
+            {openButton(info().isLong ? "needsMore" : "needsDetails")}
             <View style={{ flex: 1 }} />
             <Button
               testID="needs-hero-decline"
@@ -256,7 +313,8 @@ export function NeedHeroCard(props: {
               size={control.sm}
               label={uiText("needsDeclineShort")}
               accessibilityLabel={uiText("needsDecline")}
-              disabled={disabled()}
+              disabled={actionDisabled()}
+              dimDisabled={disabled()}
               busy={key() === "needsDecline"}
               onPress={() =>
                 void run("needsDecline", "needsToastDiscarded", () =>
@@ -269,7 +327,8 @@ export function NeedHeroCard(props: {
               tone="primary"
               size={control.sm}
               label={uiText(confirmKey)}
-              disabled={disabled()}
+              disabled={actionDisabled()}
+              dimDisabled={disabled()}
               busy={key() === confirmKey}
               onPress={() =>
                 void run(confirmKey, "needsToastStarted", () =>
@@ -282,7 +341,13 @@ export function NeedHeroCard(props: {
       }
       case "decision":
         return (
-          <View style={{ ...footerStyle(), justifyContent: "flex-end" }}>
+          <View
+            style={{
+              ...footerDividerStyle(),
+              ...footerRowStyle(),
+              justifyContent: "flex-end",
+            }}
+          >
             <Button
               testID="needs-hero-answer"
               tone="primary"
@@ -296,17 +361,8 @@ export function NeedHeroCard(props: {
         const valid = (): boolean =>
           item.at > props.now && item.at > Date.now();
         return (
-          <View style={footerStyle()}>
-            <Button
-              testID="needs-hero-open"
-              tone="ghost"
-              labelTone="muted"
-              hoverTone="ink"
-              size={control.sm}
-              labelVariant="caption"
-              label={uiText("needsDetails")}
-              onPress={props.onOpenDrawer}
-            />
+          <View style={{ ...footerDividerStyle(), ...footerRowStyle() }}>
+            {openButton("needsDetails")}
             <View style={{ flex: 1 }} />
             <Button
               testID="needs-hero-deny"
@@ -314,7 +370,8 @@ export function NeedHeroCard(props: {
               size={control.sm}
               label={uiText("needsDenyShort")}
               accessibilityLabel={uiText("needsDeny")}
-              disabled={disabled() || !valid()}
+              disabled={actionDisabled() || !valid()}
+              dimDisabled={disabled() || !valid()}
               busy={key() === "needsDeny"}
               onPress={() => {
                 if (!valid()) return;
@@ -328,7 +385,8 @@ export function NeedHeroCard(props: {
               tone="primary"
               size={control.sm}
               label={uiText("needsAllow")}
-              disabled={disabled() || !valid()}
+              disabled={actionDisabled() || !valid()}
+              dimDisabled={disabled() || !valid()}
               busy={key() === "needsAllow"}
               onPress={() => {
                 if (!valid()) return;
@@ -387,18 +445,92 @@ export function NeedHeroCard(props: {
             </Label>
           </If>
         </View>
-        <View testID="needs-hero-meta" style={{ flexShrink: 0 }}>
+        <View
+          testID="needs-hero-meta"
+          style={{ ...row, gap: space[4], flexShrink: 0 }}
+        >
           <Label
             variant="caption"
             tone="faint"
             lines={1}
             style={{ fontVariant: ["tabular-nums"] }}
           >
-            {metaText()}
+            {time().short}
           </Label>
+          <If when={props.total > 1}>
+            <View
+              testID="needs-hero-stepper"
+              style={{
+                ...row,
+                gap: space[2],
+                flexShrink: 0,
+                marginVertical: -space[4],
+                marginRight: -space[4],
+              }}
+            >
+              <Button
+                testID="needs-hero-prev"
+                icon="back"
+                iconOnly
+                iconSize={icon.sm}
+                tone="ghost"
+                labelTone="faint"
+                hoverTone="ink"
+                size={control.sm}
+                focusRingKind="inset"
+                label={uiText("needsPrevItem")}
+                tooltip={uiText("needsPrevItem")}
+                disabled={props.index <= 0}
+                onPress={() => props.onPrev?.()}
+              />
+              <Label
+                variant="caption"
+                tone="muted"
+                lines={1}
+                style={{ fontVariant: ["tabular-nums"] }}
+              >
+                {`${props.index + 1} / ${props.total}`}
+              </Label>
+              <Button
+                testID="needs-hero-next"
+                icon="right"
+                iconOnly
+                iconSize={icon.sm}
+                tone="ghost"
+                labelTone="faint"
+                hoverTone="ink"
+                size={control.sm}
+                focusRingKind="inset"
+                label={uiText("needsNextItem")}
+                tooltip={uiText("needsNextItem")}
+                disabled={props.index >= props.total - 1}
+                onPress={() => props.onNext?.()}
+              />
+            </View>
+          </If>
         </View>
       </View>
-      {renderBody()}
+      <View
+        testID="needs-hero-body"
+        role="button"
+        accessibilityLabel={bodyA11yLabel()}
+        accessibilityState={bodyPress.accessibilityState()}
+        onMouseEnter={bodyPress.onMouseEnter}
+        onMouseLeave={bodyPress.onMouseLeave}
+        onPress={bodyPress.press}
+        hoverStyle={canHover ? bodyPress.hoverStyle() : undefined}
+        focusVisibleStyle={bodyPress.focusVisibleStyle()}
+        style={{
+          marginHorizontal: -space[8],
+          paddingHorizontal: space[8],
+          paddingVertical: space[4],
+          borderRadius: radius.md,
+          cursor: "pointer",
+          ...hoverFade(),
+        }}
+      >
+        {renderBody()}
+      </View>
       {renderFooter()}
     </View>
   );
@@ -415,7 +547,11 @@ export function NeedReportRow(props: {
   now: number;
   phone: boolean;
   onOpenDrawer: () => void;
-  onResolved: (item: Need, toastKey: NeedMessageKey) => void;
+  onResolved: (
+    item: Need,
+    toastKey: NeedMessageKey,
+    meta?: NeedResolvedMeta,
+  ) => void;
 }): JSX.Element {
   const host = useHost();
   const c = colors();
@@ -442,8 +578,13 @@ export function NeedReportRow(props: {
 
   function markRead(): void {
     const id = props.item.id;
-    void run("inboxMarkRead", "needsToastRead", () =>
-      host.call("inbox", "markRead", { ids: [id], unread: false }),
+    void run(
+      "inboxMarkRead",
+      "needsToastRead",
+      () => host.call("inbox", "markRead", { ids: [id], unread: false }),
+      {
+        undo: () => host.call("inbox", "markRead", { ids: [id], unread: true }),
+      },
     );
   }
 
