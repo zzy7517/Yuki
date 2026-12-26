@@ -33,7 +33,12 @@ import {
   type ArtifactVersionView,
   type TaskArtifactRef,
 } from "@yuki/client-contracts";
-import { readWorkspaceArtifactLocal } from "@yuki/reposcan/workspace-artifact";
+import {
+  pullWorkspaceArtifactChunk,
+  readWorkspaceArtifactLocal,
+  WorkspaceArtifactError,
+  type WorkspaceArtifactFileStat,
+} from "@yuki/reposcan/workspace-artifact";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import {
@@ -471,6 +476,7 @@ export class Artifacts {
   readonly #now: () => number;
   readonly #listeners = new Set<(event: ArtifactChangeEvent) => void>();
   readonly #locks = new Map<string, Promise<void>>();
+  readonly #verifiedParts = new Map<string, WorkspaceArtifactFileStat>();
 
   constructor(
     store: Store,
@@ -956,7 +962,7 @@ export class Artifacts {
     } catch (error) {
       // Some filesystems disallow hard links, or limit how many may share one inode.
       if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
-      const bytes = await this.#checkedBytes(
+      const { bytes } = await this.#checkedPart(
         base.artifactId,
         base.version,
         file,
@@ -975,35 +981,44 @@ export class Artifacts {
     }
   }
 
-  async #checkedBytes(
+  async #checkedPart(
     id: string,
     version: number,
     file: Pick<ArtifactFile, "path" | "size" | "sha256">,
-  ): Promise<Buffer> {
+  ): Promise<{ bytes: Buffer; stat: WorkspaceArtifactFileStat }> {
     try {
-      const { bytes } = await readWorkspaceArtifactLocal(
+      const result = await readWorkspaceArtifactLocal(
         this.#dir,
         `${id}/v${version}/${file.path}`,
         file.size,
       );
+      const { bytes } = result;
       if (bytes.length !== file.size || digest(bytes) !== file.sha256)
         throw new Refusal("unreadable", "package file changed");
-      return bytes;
+      return result;
     } catch (error) {
       if (error instanceof Refusal) throw error;
       throw new Refusal("unreadable", "could not read artifact file");
     }
   }
 
-  #part(id: string, version: number, path: string): ArtifactFile {
+  version(
+    id: string,
+    version: number,
+    kind?: ArtifactKind,
+  ): ArtifactVersionView {
     const row = this.#store.get<Row>(
-      `SELECT v.* FROM artifact_version v JOIN artifact a ON v.artifact_id = a.id
+      `SELECT v.*, a.kind FROM artifact_version v JOIN artifact a ON v.artifact_id = a.id
        WHERE v.artifact_id = ? AND v.version = ? AND a.deleted_at IS NULL`,
       this.#validateId(id),
       version,
     );
-    if (!row) throw new Refusal("not_found", "no such artifact version");
-    const view = versionViewOf(row);
+    if (!row || (kind !== undefined && row.kind !== kind))
+      throw new Refusal("not_found", "no such artifact version");
+    return versionViewOf(row);
+  }
+
+  #part(view: ArtifactVersionView, path: string): ArtifactFile {
     if (path === view.filename)
       return {
         path,
@@ -1022,11 +1037,66 @@ export class Artifacts {
     version: number,
     path: string,
   ): Promise<{ bytes: Buffer; contentType: string }> {
-    const file = this.#part(artifactId, version, path);
-    return {
-      bytes: await this.#checkedBytes(artifactId, version, file),
-      contentType: file.contentType,
+    const file = this.#part(this.version(artifactId, version), path);
+    const { bytes } = await this.#checkedPart(artifactId, version, file);
+    return { bytes, contentType: file.contentType };
+  }
+
+  /** Verify the entire file once, then read ranges only while its descriptor still matches. */
+  async readPartChunk(
+    id: string,
+    version: number,
+    path: string,
+    offset: number,
+  ): Promise<ArtifactReadChunkResult> {
+    const file = this.#part(this.version(id, version, "html"), path);
+    const relative = `${id}/v${version}/${path}`;
+    const key = file.sha256 + ":" + relative;
+    const expectedStat = this.#verifiedParts.get(key);
+    const { size, contentType } = file;
+    if (offset > size) throw new Refusal("bad_args", "Invalid resource offset");
+    const nextOffset = Math.min(size, offset + ARTIFACT_CHUNK_BYTES);
+    const meta = {
+      name: path,
+      contentType,
+      size,
+      offset,
+      nextOffset,
+      done: nextOffset >= size,
     };
+    if (expectedStat) {
+      try {
+        const chunk = await pullWorkspaceArtifactChunk(
+          {
+            root: this.#dir,
+            path: relative,
+            offset,
+            limit: ARTIFACT_CHUNK_BYTES,
+            expectedStat,
+          },
+          size,
+        );
+        if (chunk.nextOffset !== nextOffset)
+          throw new Refusal("unreadable", "incomplete package file");
+        return { ...meta, data: chunk.dataBase64 };
+      } catch (error) {
+        // A new version may have linked the same inode, changing ctime but not the content.
+        if (
+          !(error instanceof WorkspaceArtifactError) ||
+          error.code !== "file_changed"
+        )
+          throw new Refusal("unreadable", "could not read artifact file");
+      }
+    }
+    const { bytes, stat } = await this.#checkedPart(id, version, file);
+    if (size > ARTIFACT_CHUNK_BYTES) {
+      this.#verifiedParts.set(key, stat);
+      if (this.#verifiedParts.size > 256) {
+        const oldest = this.#verifiedParts.keys().next().value;
+        if (oldest !== undefined) this.#verifiedParts.delete(oldest);
+      }
+    }
+    return { ...meta, data: bytes.toString("base64", offset, nextOffset) };
   }
 
   async readSource(
@@ -1034,8 +1104,8 @@ export class Artifacts {
     version: number,
     path: string,
   ): Promise<ArtifactReadTextResult> {
-    const file = this.#part(artifactId, version, path);
-    const bytes = await this.#checkedBytes(artifactId, version, file);
+    const file = this.#part(this.version(artifactId, version), path);
+    const { bytes } = await this.#checkedPart(artifactId, version, file);
     const binary = bytes.includes(0) || !isUtf8(bytes);
     const truncated = !binary && file.size > MAX_TEXT_ARTIFACT_BYTES;
     return {

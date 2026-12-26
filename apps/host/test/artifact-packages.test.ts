@@ -16,10 +16,32 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Artifacts } from "../src/artifacts";
+import { resourceChunk } from "../src/artifacts/preview";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
 
-const fs = vi.hoisted(() => ({ allowLinks: true }));
+const fs = vi.hoisted(() => ({ allowLinks: true, bytesRead: 0 }));
+vi.mock("@yuki/reposcan/workspace-artifact", async (original) => {
+  const api =
+    await original<typeof import("@yuki/reposcan/workspace-artifact")>();
+  return {
+    ...api,
+    async readWorkspaceArtifactLocal(
+      ...args: Parameters<typeof api.readWorkspaceArtifactLocal>
+    ) {
+      const result = await api.readWorkspaceArtifactLocal(...args);
+      fs.bytesRead += result.bytes.length;
+      return result;
+    },
+    async pullWorkspaceArtifactChunk(
+      ...args: Parameters<typeof api.pullWorkspaceArtifactChunk>
+    ) {
+      const result = await api.pullWorkspaceArtifactChunk(...args);
+      fs.bytesRead += result.nextOffset - result.offset;
+      return result;
+    },
+  };
+});
 vi.mock("node:fs/promises", async (original) => {
   const api = await original<typeof import("node:fs/promises")>();
   return {
@@ -228,6 +250,83 @@ it("rejects reserved paths, portable collisions, oversized or malformed changes 
     problem: { code: "not_found" },
   });
   expect(art.get(artifactId)?.currentVersion).toBe(1);
+});
+
+it("reads a multi-chunk companion within two passes including integrity verification", async () => {
+  const path = "data/video.mp4";
+  const bytes = Buffer.alloc(ARTIFACT_CHUNK_BYTES * 4 + 3, 42);
+  bytes.write("end", bytes.length - 3);
+  const {
+    artifact: { id },
+  } = await art.write({
+    ...entry,
+    files: [{ path, contentBase64: bytes.toString("base64") }],
+  });
+  fs.bytesRead = 0;
+  for (let offset = 0; offset < bytes.length; offset += ARTIFACT_CHUNK_BYTES) {
+    const result = await resourceChunk(art, id, 1, path, offset);
+    const end = Math.min(offset + ARTIFACT_CHUNK_BYTES, bytes.length);
+    expect(result).toMatchObject({
+      offset,
+      nextOffset: end,
+      done: end === bytes.length,
+      size: bytes.length,
+      contentType: "video/mp4",
+      data: bytes.toString("base64", offset, end),
+    });
+  }
+  expect(fs.bytesRead).toBeGreaterThanOrEqual(bytes.length);
+  expect(fs.bytesRead).toBeLessThanOrEqual(2 * bytes.length);
+  await expect(
+    resourceChunk(art, id, 1, path, bytes.length + 1),
+  ).rejects.toMatchObject({ problem: { code: "bad_args" } });
+});
+
+it("revalidates companion chunks across versions, deletion, file replacement and symlinks", async () => {
+  const path = "nested/data.bin";
+  const offset = ARTIFACT_CHUNK_BYTES;
+  const content = (end: string) =>
+    Buffer.concat([Buffer.alloc(offset, 42), Buffer.from(end)]).toString(
+      "base64",
+    );
+  const {
+    artifact: { id },
+  } = await art.write({
+    ...entry,
+    files: [{ path, contentBase64: content("one") }],
+  });
+  const read = (version: number) =>
+    resourceChunk(art, id, version, path, offset);
+  await resourceChunk(art, id, 1, path, 0);
+  await art.write({ actor, artifactId: id, bytes: Buffer.from("changed") });
+  // Carrying a hard link may change the original inode's ctime.
+  expect((await read(1)).data).toBe(Buffer.from("one").toString("base64"));
+  await art.write({
+    actor,
+    artifactId: id,
+    files: [{ path, contentBase64: content("two") }],
+  });
+  expect((await read(3)).data).toBe(Buffer.from("two").toString("base64"));
+  expect((await read(1)).data).toBe(Buffer.from("one").toString("base64"));
+  art.softDelete(id);
+  await expect(read(1)).rejects.toMatchObject({
+    problem: { code: "not_found" },
+  });
+  art.restore(id);
+  const file = join(art.versionDir(id, 1), path);
+  writeFileSync(file, Buffer.from(content("bad"), "base64"));
+  await expect(read(1)).rejects.toMatchObject({
+    problem: { code: "unreadable" },
+  });
+  writeFileSync(file, Buffer.from(content("one"), "base64"));
+  await resourceChunk(art, id, 1, path, 0);
+  const external = join(root, "other.bin");
+  writeFileSync(external, Buffer.from(content("one"), "base64"));
+  rmSync(file);
+  symlinkSync(external, file, "file");
+  await expect(read(1)).rejects.toMatchObject({
+    problem: { code: "unreadable" },
+  });
 });
 
 it("rejects symlinks when reading and when carrying files into a new snapshot", async () => {

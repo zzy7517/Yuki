@@ -11,6 +11,10 @@ import type { Artifacts } from "./index";
 import { compileArtifactScript } from "./jsx";
 import { artifactLibrary } from "./libs";
 
+const libraryPath = /^(?:(?:artifacts|a)\/)?_libs\/([\w.-]+)$/;
+const blobPath = /^(?:artifacts\/)?_blob\/([\w-]+)$/;
+const compiledScript = /\.(?:jsx|tsx|ts)$/i;
+
 function missing(): never {
   throw new Refusal("not_found", "No such artifact resource");
 }
@@ -33,13 +37,13 @@ export async function artifactResource(
   version: number,
   path: string,
 ) {
-  const { view } = artifactVersion(artifacts, id, version);
-  const lib = /^(?:(?:artifacts|a)\/)?_libs\/([\w.-]+)$/.exec(path);
+  const view = artifacts.version(id, version, "html");
+  const lib = libraryPath.exec(path);
   if (lib?.[1]) return (await artifactLibrary(lib[1])) ?? missing();
-  const blob = /^(?:artifacts\/)?_blob\/([\w-]+)$/.exec(path);
+  const blob = blobPath.exec(path);
   if (blob?.[1]) return artifacts.blob(id, blob[1]);
   const resource = await artifacts.readPart(id, version, path);
-  if (/\.(?:jsx|tsx|ts)$/i.test(path)) {
+  if (compiledScript.test(path)) {
     const source = resource.bytes.toString("utf8");
     const companions = new Map<string, string>();
     if (/(?:from|import|require)\s*\(?\s*['"]\./.test(source)) {
@@ -65,10 +69,11 @@ export async function resourceChunk(
   path: string,
   offset: number,
 ): Promise<ArtifactReadChunkResult> {
-  if (offset < 0) throw new Refusal("bad_args", "Invalid resource offset");
-  const blob = /^(?:artifacts\/)?_blob\/([\w-]+)$/.exec(path);
+  if (!Number.isSafeInteger(offset) || offset < 0)
+    throw new Refusal("bad_args", "Invalid resource offset");
+  const blob = blobPath.exec(path);
   if (blob?.[1]) {
-    artifactVersion(artifacts, id, version);
+    artifacts.version(id, version, "html");
     const { chunk } = await artifacts.asset(id, {
       action: "read",
       id: blob[1],
@@ -76,6 +81,8 @@ export async function resourceChunk(
     });
     return chunk ?? missing();
   }
+  if (!libraryPath.test(path) && !compiledScript.test(path))
+    return artifacts.readPartChunk(id, version, path, offset);
   const { bytes, contentType } = await artifactResource(
     artifacts,
     id,
