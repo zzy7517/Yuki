@@ -46,6 +46,77 @@ const lineNumberWidth = 32;
 const signWidth = 16;
 const diffMaxHeight = 420;
 const diffSkeletonHeight = 96;
+const DIFF_REF_CACHE_MAX = 128;
+const DIFF_REF_FRESH_TTL_MS = 10_000;
+
+interface CachedDiffRefEntry {
+  result: GenerativeUiDiffRefResult;
+  cachedAt: number;
+}
+
+interface HostDiffRefCache {
+  entries: Map<string, CachedDiffRefEntry>;
+  inflight: Map<string, Promise<GenerativeUiDiffRefResult>>;
+}
+
+/**
+ * Per-host bounded LRU + in-flight dedupe cache for `DiffRef` results.
+ * Keyed by the host instance via `WeakMap` so cached diffs survive conversation
+ * switches and list recycling while staying isolated across hosts and tests.
+ */
+const diffRefCaches = new WeakMap<object, HostDiffRefCache>();
+
+function hostDiffRefCache(host: object): HostDiffRefCache {
+  let cache = diffRefCaches.get(host);
+  if (!cache) {
+    cache = { entries: new Map(), inflight: new Map() };
+    diffRefCaches.set(host, cache);
+  }
+  return cache;
+}
+
+function readCachedDiffRef(
+  cache: HostDiffRefCache,
+  key: string,
+): CachedDiffRefEntry | undefined {
+  const entry = cache.entries.get(key);
+  if (!entry) return undefined;
+  cache.entries.delete(key);
+  cache.entries.set(key, entry);
+  return entry;
+}
+
+function writeCachedDiffRef(
+  cache: HostDiffRefCache,
+  key: string,
+  result: GenerativeUiDiffRefResult,
+): void {
+  cache.entries.delete(key);
+  cache.entries.set(key, { result, cachedAt: Date.now() });
+  while (cache.entries.size > DIFF_REF_CACHE_MAX) {
+    const oldest = cache.entries.keys().next().value;
+    if (oldest === undefined) break;
+    cache.entries.delete(oldest);
+  }
+}
+
+function sameDiffRefResult(
+  a: GenerativeUiDiffRefResult,
+  b: GenerativeUiDiffRefResult,
+): boolean {
+  return (
+    a.file === b.file &&
+    a.headSha === b.headSha &&
+    a.branch === b.branch &&
+    a.baseRef === b.baseRef &&
+    a.plus === b.plus &&
+    a.minus === b.minus &&
+    a.binary === b.binary &&
+    a.truncated === b.truncated &&
+    a.hunks.length === b.hunks.length &&
+    JSON.stringify(a.hunks) === JSON.stringify(b.hunks)
+  );
+}
 
 export type UiBadgeTone = "neutral" | "blue" | "green" | "warning" | "red";
 
@@ -433,9 +504,12 @@ export function InlineDiffBlock(props: {
 }
 
 /**
- * Resolves a live `DiffRef` through `generativeUi.resolveDiff` at most once per
- * `(conversationId, file, hunkIndex, fromLine, toLine)` using the parent card's cache,
- * deferring the RPC until the block finishes streaming to prevent token-burst RPC storms.
+ * Resolves a live `DiffRef` through `generativeUi.resolveDiff`:
+ * - Reuses a host-scoped bounded LRU cache across conversation reopenings and `$state` toggles.
+ * - Coalesces concurrent requests for the same `(conversationId, file, hunkIndex, fromLine, toLine)`.
+ * - Uses stale-while-revalidate when a cached entry ages past `DIFF_REF_FRESH_TTL_MS` so reopening
+ *   renders instantaneously with zero skeleton flash while keeping workspace diffs fresh.
+ * - Defers uncached offscreen RPCs until the message scrolls near the viewport or finishes streaming.
  */
 export function LiveDiffRefBlock(props: {
   file: string;
@@ -446,10 +520,12 @@ export function LiveDiffRefBlock(props: {
   annotations: readonly OpenUiDiffAnnotation[];
   conversationId?: string;
   streaming: boolean;
-  cache: Map<string, GenerativeUiDiffRefResult>;
+  nearViewport?: () => boolean;
+  cache?: Map<string, GenerativeUiDiffRefResult>;
   onOpenFile?: OpenReference;
 }) {
   const host = useHost();
+  const shared = hostDiffRefCache(host);
   const c = colors();
   const cacheKey = () =>
     [
@@ -460,10 +536,16 @@ export function LiveDiffRefBlock(props: {
       String(props.toLine ?? ""),
     ].join("\0");
 
-  const initial = props.cache.get(cacheKey());
+  const readInitial = () => {
+    const key = cacheKey();
+    return props.cache?.get(key) ?? readCachedDiffRef(shared, key)?.result;
+  };
   const loading = signal(false);
   const error = signal<string | undefined>(undefined);
-  const resolved = signal<GenerativeUiDiffRefResult | undefined>(initial);
+  const resolved = signal<GenerativeUiDiffRefResult | undefined>(
+    untracked(readInitial),
+  );
+  const nearViewport = () => props.nearViewport?.() ?? true;
 
   let activeReq = 0;
   let disposed = false;
@@ -479,43 +561,107 @@ export function LiveDiffRefBlock(props: {
     const fromLine = props.fromLine;
     const toLine = props.toLine;
     const streaming = props.streaming;
+    const inViewport = nearViewport();
     const key = cacheKey();
 
     if (!file || !host.can("generativeUi.resolveDiff")) {
       return;
     }
-    const cached = props.cache.get(key);
-    if (cached) {
+    const localCached = props.cache?.get(key);
+    if (localCached) {
       untracked(() => {
-        resolved.set(cached);
+        resolved.set(localCached);
         loading.set(false);
         error.set(undefined);
       });
       return;
     }
-    // Defer live workspace RPC until streaming settles so token chunks never storm the host.
-    if (streaming) {
+    const sharedEntry = readCachedDiffRef(shared, key);
+    if (sharedEntry) {
+      const fresh = Date.now() - sharedEntry.cachedAt < DIFF_REF_FRESH_TTL_MS;
+      untracked(() => {
+        resolved.set(sharedEntry.result);
+        loading.set(false);
+        error.set(undefined);
+      });
+      if (fresh || streaming || !inViewport) {
+        return;
+      }
+      // Stale-while-revalidate in the background without flashing a skeleton.
+      const req = ++activeReq;
+      untracked(() => {
+        let inflight = shared.inflight.get(key);
+        if (!inflight) {
+          inflight = (
+            host.call as (
+              target: string,
+              action: string,
+              args: Record<string, unknown>,
+            ) => Promise<GenerativeUiDiffRefResult>
+          )("generativeUi", "resolveDiff", {
+            file,
+            ...(convId ? { conversationId: convId } : {}),
+            ...(hunkIndex !== undefined ? { hunkIndex } : {}),
+            ...(fromLine !== undefined ? { fromLine } : {}),
+            ...(toLine !== undefined ? { toLine } : {}),
+          }).finally(() => {
+            if (shared.inflight.get(key) === inflight) {
+              shared.inflight.delete(key);
+            }
+          });
+          shared.inflight.set(key, inflight);
+        }
+        void inflight
+          .then((res) => {
+            writeCachedDiffRef(shared, key, res);
+            props.cache?.set(key, res);
+            if (
+              !disposed &&
+              req === activeReq &&
+              !sameDiffRefResult(sharedEntry.result, res)
+            ) {
+              resolved.set(res);
+            }
+          })
+          .catch(() => {
+            // Keep showing the last good cached diff on transient background refresh failures.
+          });
+      });
+      return;
+    }
+    // Defer live workspace RPC until streaming settles and the card is near the viewport.
+    if (streaming || !inViewport) {
       return;
     }
     const req = ++activeReq;
     untracked(() => {
       loading.set(true);
       error.set(undefined);
-      void (
-        host.call as (
-          target: string,
-          action: string,
-          args: Record<string, unknown>,
-        ) => Promise<GenerativeUiDiffRefResult>
-      )("generativeUi", "resolveDiff", {
-        file,
-        ...(convId ? { conversationId: convId } : {}),
-        ...(hunkIndex !== undefined ? { hunkIndex } : {}),
-        ...(fromLine !== undefined ? { fromLine } : {}),
-        ...(toLine !== undefined ? { toLine } : {}),
-      })
+      let inflight = shared.inflight.get(key);
+      if (!inflight) {
+        inflight = (
+          host.call as (
+            target: string,
+            action: string,
+            args: Record<string, unknown>,
+          ) => Promise<GenerativeUiDiffRefResult>
+        )("generativeUi", "resolveDiff", {
+          file,
+          ...(convId ? { conversationId: convId } : {}),
+          ...(hunkIndex !== undefined ? { hunkIndex } : {}),
+          ...(fromLine !== undefined ? { fromLine } : {}),
+          ...(toLine !== undefined ? { toLine } : {}),
+        }).finally(() => {
+          if (shared.inflight.get(key) === inflight) {
+            shared.inflight.delete(key);
+          }
+        });
+        shared.inflight.set(key, inflight);
+      }
+      void inflight
         .then((res) => {
-          props.cache.set(key, res);
+          writeCachedDiffRef(shared, key, res);
+          props.cache?.set(key, res);
           if (!disposed && req === activeReq) {
             resolved.set(res);
           }
@@ -533,9 +679,12 @@ export function LiveDiffRefBlock(props: {
     });
   });
 
+  const deferred = () =>
+    !resolved() && !props.streaming && !nearViewport() && !error();
+
   return (
     <View>
-      <If when={loading() || (props.streaming && !resolved())}>
+      <If when={loading() || deferred() || (props.streaming && !resolved())}>
         <SkeletonBar width="100%" height={diffSkeletonHeight} />
       </If>
       <If when={!loading() && Boolean(resolved())}>
@@ -576,7 +725,7 @@ export function LiveDiffRefBlock(props: {
           />
         </If>
       </If>
-      <If when={!loading() && !props.streaming && !resolved()}>
+      <If when={!loading() && !deferred() && !props.streaming && !resolved()}>
         <View
           style={{
             padding: space[12],

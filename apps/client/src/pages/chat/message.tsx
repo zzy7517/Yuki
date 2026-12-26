@@ -133,6 +133,7 @@ import {
   searchHighlightPlugin,
   TimelineSearchHighlight,
 } from "./timeline-search";
+import { TimelineRowVisibility } from "./timeline-visibility";
 
 /** Every block of a reply (process, text, widget, question, time)
  * sits this far from the next, on every screen size. */
@@ -1038,6 +1039,7 @@ export function Message(props: {
 }) {
   const host = useHost();
   const c = colors();
+  const visibility = TimelineRowVisibility();
   /** The reply's whole run is open in the run panel. */
   const process = signal(false);
   const item = () => props.item;
@@ -1240,17 +1242,22 @@ export function Message(props: {
   const stamp = () =>
     messageTime(props.taskStartedAt ?? item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
-  const widgets = () =>
+  const widgets = computed(() =>
     (active() ? [] : content().steps).flatMap((step) => {
       const widget = widgetFrom(step);
       return widget ? [widget] : [];
-    });
+    }),
+  );
   // Native OpenUI Lang cards (`render_ui`) stream inline directly on the message.
-  const openUiCards = () =>
+  const openUiCards = computed(() =>
     content().steps.flatMap((step) => {
       const card = openUiFrom(step, uiText("defaultWidgetTitle"));
       return card ? [card] : [];
-    });
+    }),
+  );
+  const nearViewport = computed(
+    () => active() || visibility.isNearViewport(item().id),
+  );
   const artifacts = (): MessageArtifactRef[] => messageArtifactsOf(item().data);
   const savingMessageArtifact = signal(false);
   async function saveReplyAsArtifact() {
@@ -2457,6 +2464,7 @@ export function Message(props: {
                 value={card()}
                 conversationId={item().conversationId}
                 messageId={item().id}
+                nearViewport={nearViewport}
                 onDraft={props.onWidgetDraft}
                 onOpenFile={props.onOpenFileInCenter ?? props.onOpenFile}
                 onOpenArtifact={props.onOpenArtifact}

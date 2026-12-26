@@ -1,6 +1,11 @@
 import {
+  YUKI_OPENUI_LIBRARY,
+  evaluateOpenUiProgram,
   isRenderUiTool,
+  parseOpenUiLang,
   type OpenUiElement,
+  type OpenUiEvalResult,
+  type OpenUiProgram,
   type RunBlock,
   type WorkspaceDiffHunk,
   type WorkspaceDiffLine,
@@ -8,6 +13,72 @@ import {
 import { diffWordsWithSpace } from "diff";
 
 const MAX_CODE = 60_000;
+const OPENUI_CACHE_MAX = 64;
+const PATCH_CACHE_MAX = 64;
+const INLINE_DIFF_CACHE_MAX = 512;
+
+function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  if (!cache.has(key)) return undefined;
+  const value = cache.get(key) as V;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+
+function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, max: number): V {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > max) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  return value;
+}
+
+const parsedOpenUiCache = new Map<string, OpenUiProgram>();
+const evaluatedOpenUiCache = new Map<string, OpenUiEvalResult>();
+const patchHunksCache = new Map<
+  string,
+  { hunks: WorkspaceDiffHunk[]; plus: number; minus: number }
+>();
+const inlineTokensCache = new Map<
+  string,
+  ReturnType<typeof diffWordsWithSpace> | null
+>();
+
+/** Parse an OpenUI Lang program, reusing a bounded LRU cache for finalized (non-streaming) code. */
+export function parseOpenUiCached(
+  code: string,
+  streaming = false,
+): OpenUiProgram {
+  if (streaming) {
+    return parseOpenUiLang(code, { streaming: true });
+  }
+  const hit = lruGet(parsedOpenUiCache, code);
+  if (hit !== undefined) return hit;
+  return lruSet(
+    parsedOpenUiCache,
+    code,
+    parseOpenUiLang(code, { streaming: false }),
+    OPENUI_CACHE_MAX,
+  );
+}
+
+/** Evaluate a finalized OpenUI program with default state, reusing a bounded LRU cache across reopenings. */
+export function evaluateOpenUiCached(
+  code: string,
+  program: OpenUiProgram,
+): OpenUiEvalResult {
+  const hit = lruGet(evaluatedOpenUiCache, code);
+  if (hit !== undefined) return hit;
+  return lruSet(
+    evaluatedOpenUiCache,
+    code,
+    evaluateOpenUiProgram(program, YUKI_OPENUI_LIBRARY, { streaming: false }),
+    OPENUI_CACHE_MAX,
+  );
+}
 
 export interface OpenUiBlock {
   readonly id: string;
@@ -79,6 +150,9 @@ export function parseUnifiedPatchHunks(
   patch: string,
   defaultStartLine = 1,
 ): { hunks: WorkspaceDiffHunk[]; plus: number; minus: number } {
+  const cacheKey = `${String(defaultStartLine)}\0${patch}`;
+  const cached = lruGet(patchHunksCache, cacheKey);
+  if (cached !== undefined) return cached;
   const rawLines = patch.replace(/\r\n?/g, "\n").split("\n");
   const hunks: WorkspaceDiffHunk[] = [];
   let current: {
@@ -150,7 +224,12 @@ export function parseUnifiedPatchHunks(
     }
   }
   flush();
-  return { hunks, plus, minus };
+  return lruSet(
+    patchHunksCache,
+    cacheKey,
+    { hunks, plus, minus },
+    PATCH_CACHE_MAX,
+  );
 }
 
 /** Convert a hunk into numbered rows with paired `-`/`+` lines for word-level highlighting. */
@@ -208,6 +287,11 @@ export function diffInlineTokens(row: OpenUiDiffRow) {
   if (!row.compare || row.text.length + row.compare.length > 1600) {
     return undefined;
   }
+  const cacheKey = `${row.sign}\0${row.text}\0${row.compare}`;
+  const cached = lruGet(inlineTokensCache, cacheKey);
+  if (cached !== undefined) {
+    return cached ?? undefined;
+  }
   const removed = row.sign === "-";
   const changes = diffWordsWithSpace(
     removed ? row.text : row.compare,
@@ -218,9 +302,14 @@ export function diffInlineTokens(row: OpenUiDiffRow) {
     !changes ||
     !changes.some((part) => !part.added && !part.removed && part.value.trim())
   ) {
+    lruSet(inlineTokensCache, cacheKey, null, INLINE_DIFF_CACHE_MAX);
     return undefined;
   }
-  return changes.filter((part) => (removed ? !part.added : !part.removed));
+  const filtered = changes.filter((part) =>
+    removed ? !part.added : !part.removed,
+  );
+  lruSet(inlineTokensCache, cacheKey, filtered, INLINE_DIFF_CACHE_MAX);
+  return filtered;
 }
 
 export function extractAnnotations(raw: unknown): OpenUiDiffAnnotation[] {

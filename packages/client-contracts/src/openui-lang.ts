@@ -271,16 +271,18 @@ export function extractOpenUiSource(raw: string): string {
 }
 
 function stripComments(source: string): string {
-  let out = "";
+  // Fast path: skip scanning entirely when no comment introducer exists.
+  if (!source.includes("//") && !source.includes("#")) {
+    return source;
+  }
+  let chunks: string[] | null = null;
+  let segStart = 0;
   let i = 0;
   let quote: '"' | "'" | null = null;
   while (i < source.length) {
     const ch = source[i] ?? "";
-    const next = source[i + 1] ?? "";
     if (quote !== null) {
-      out += ch;
       if (ch === "\\" && i + 1 < source.length) {
-        out += next;
         i += 2;
         continue;
       }
@@ -292,20 +294,29 @@ function stripComments(source: string): string {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      out += ch;
       i += 1;
       continue;
     }
-    if ((ch === "/" && next === "/") || ch === "#") {
+    if ((ch === "/" && source[i + 1] === "/") || ch === "#") {
+      chunks ??= [];
+      if (i > segStart) {
+        chunks.push(source.slice(segStart, i));
+      }
       while (i < source.length && source[i] !== "\n") {
         i += 1;
       }
+      segStart = i;
       continue;
     }
-    out += ch;
     i += 1;
   }
-  return out;
+  if (chunks === null) {
+    return source;
+  }
+  if (segStart < source.length) {
+    chunks.push(source.slice(segStart));
+  }
+  return chunks.join("");
 }
 
 function isIdentStart(ch: string): boolean {
@@ -362,57 +373,83 @@ function tokenize(source: string): { tokens: Token[]; truncated: boolean } {
       const quote = ch;
       const startLine = line;
       i += 1;
-      let val = "";
+      let segStart = i;
+      let parts: string[] | null = null;
       let closed = false;
       while (i < source.length) {
         const c = source[i] ?? "";
         if (c === "\\") {
+          parts ??= [];
+          if (i > segStart) {
+            parts.push(source.slice(segStart, i));
+          }
           const esc = source[i + 1];
           if (esc === undefined) {
             i += 1;
+            segStart = i;
             break;
           }
           if (esc === "n") {
-            val += "\n";
+            parts.push("\n");
           } else if (esc === "t") {
-            val += "\t";
+            parts.push("\t");
           } else if (esc === "r") {
-            val += "\r";
+            parts.push("\r");
           } else if (esc === quote) {
-            val += quote;
+            parts.push(quote);
           } else if (esc === "\\") {
-            val += "\\";
+            parts.push("\\");
           } else if (quote === '"' && esc === "u" && i + 5 < source.length) {
             const hex = source.slice(i + 2, i + 6);
             if (HEX_FOUR.test(hex)) {
-              val += String.fromCodePoint(Number.parseInt(hex, 16));
+              parts.push(String.fromCodePoint(Number.parseInt(hex, 16)));
               i += 6;
+              segStart = i;
               continue;
             }
-            val += esc;
+            parts.push(esc);
           } else {
-            val += esc;
+            parts.push(esc);
           }
           i += 2;
+          segStart = i;
           continue;
         }
         if (c === quote) {
           closed = true;
+          const end = i;
           i += 1;
+          const val =
+            parts === null
+              ? source.slice(segStart, end)
+              : (end > segStart && parts.push(source.slice(segStart, end)),
+                parts.join(""));
+          tokens.push({
+            kind: "string",
+            value: val,
+            line: startLine,
+          });
+          segStart = -1;
           break;
         }
         if (c === "\n") {
           line += 1;
         }
-        val += c;
         i += 1;
       }
-      tokens.push({
-        kind: "string",
-        value: val,
-        line: startLine,
-        ...(closed ? {} : { unterminated: true }),
-      });
+      if (!closed && segStart !== -1) {
+        const val =
+          parts === null
+            ? source.slice(segStart, i)
+            : (i > segStart && parts.push(source.slice(segStart, i)),
+              parts.join(""));
+        tokens.push({
+          kind: "string",
+          value: val,
+          line: startLine,
+          unterminated: true,
+        });
+      }
       continue;
     }
     const next = source[i + 1] ?? "";

@@ -1,11 +1,16 @@
 import { expect, open, test } from "nsh/test";
 import {
+  diffInlineTokens,
   diffRowsOfHunk,
+  evaluateOpenUiCached,
   openUiFrom,
   openUiToMarkdown,
+  parseOpenUiCached,
   parseUnifiedPatchHunks,
   sanitizeWorkspacePath,
 } from "../src/plugins";
+import { computeNearViewportIds } from "../src/pages/chat/timeline-visibility";
+import { widgetDocument } from "../src/pages/chat/widgets/widget-document";
 import {
   YUKI_OPENUI_LIBRARY,
   evaluateOpenUiProgram,
@@ -76,6 +81,81 @@ test("openUiFrom extracts streaming and completed render_ui blocks and parses un
   expect(sanitizeWorkspacePath("/etc/passwd")).toBeUndefined();
   expect(sanitizeWorkspacePath("C:/Windows/win.ini")).toBeUndefined();
   expect(sanitizeWorkspacePath(".git/HEAD")).toBeUndefined();
+
+  // Finalized OpenUI parse/evaluate/diff helpers reuse bounded LRU caches across reopenings.
+  const cachedCode = 'root = Walkthrough("Cached", "Desc", [Text("ok")])';
+  const parsedA = parseOpenUiCached(cachedCode, false);
+  const parsedB = parseOpenUiCached(cachedCode, false);
+  expect(parsedB).toBe(parsedA);
+  const evalA = evaluateOpenUiCached(cachedCode, parsedA);
+  const evalB = evaluateOpenUiCached(cachedCode, parsedB);
+  expect(evalB).toBe(evalA);
+  // Streaming parses never pollute or alias the finalized cache.
+  const streamingParsed = parseOpenUiCached(cachedCode, true);
+  expect(streamingParsed).not.toBe(parsedA);
+
+  const patch = "@@ -1,2 +1,2 @@\n-const x = 1;\n+const x = 2;";
+  expect(parseUnifiedPatchHunks(patch, 1)).toBe(
+    parseUnifiedPatchHunks(patch, 1),
+  );
+  const row = {
+    old: 1,
+    new: null,
+    sign: "-" as const,
+    text: "const x = 1;",
+    compare: "const x = 2;",
+  };
+  expect(diffInlineTokens(row)).toBe(diffInlineTokens(row));
+});
+
+test("computeNearViewportIds gates offscreen history and widgetDocument inlines initial payload safely", () => {
+  const rowIds = ["m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+
+  // Initial bottom-anchored mount activates only the tail 3 rows before List reports viewability.
+  const initialTail = computeNearViewportIds({
+    rowIds,
+    visibleIds: undefined,
+    fallbackAll: false,
+  });
+  expect([...(initialTail ?? [])]).toEqual(["m5", "m6", "m7"]);
+
+  // Saved anchor mount activates rows around the anchor rather than the entire transcript.
+  const aroundAnchor = computeNearViewportIds({
+    rowIds,
+    visibleIds: undefined,
+    fallbackAll: false,
+    anchorId: "m3",
+  });
+  expect([...(aroundAnchor ?? [])]).toEqual(["m1", "m2", "m3", "m4", "m5"]);
+
+  // Reported visible rows include +/-1 pre-warm neighbor buffer.
+  const reported = computeNearViewportIds({
+    rowIds,
+    visibleIds: new Set(["m4"]),
+    fallbackAll: false,
+  });
+  expect([...(reported ?? [])]).toEqual(["m3", "m4", "m5"]);
+
+  // Fallback when a host never reports viewability unlocks all rows.
+  expect(
+    computeNearViewportIds({
+      rowIds,
+      visibleIds: undefined,
+      fallbackAll: true,
+    }),
+  ).toBeNull();
+
+  // widgetDocument embeds initial theme + content for zero-RTT handoff while escaping </script>.
+  const doc = widgetDocument("tok-1", {
+    theme: { mode: "dark", colors: { "--color-text-primary": "#fff" } },
+    content: { html: "<div>hi</div><script>alert(1)</script>", final: true },
+  });
+  expect(doc).toContain('sandbox="allow-scripts"');
+  expect(doc).not.toContain("allow-same-origin");
+  expect(doc).not.toContain("<script>alert(1)</script>");
+  expect(doc).toContain("\\u003c/script\\u003e");
+  expect(doc).toContain('port.postMessage({ kind: "theme"');
+  expect(doc).toContain('port.postMessage({ kind: "content"');
 });
 
 test("OpenUiView renders inline DiffHunk + Annotations, resolves live DiffRef, toggles $state, and fires host actions", async () => {
@@ -106,11 +186,25 @@ test("OpenUiView renders inline DiffHunk + Annotations, resolves live DiffRef, t
   await app.waitFor("label:Hide extra note");
   expect(app.shows("text:Serialized rename")).toBe(false);
 
-  const resolveCalls = app
-    .texts()
-    .flatMap((t) => t.split("\n"))
-    .filter((line) => line.startsWith("call:generativeUi.resolveDiff:"));
-  expect(resolveCalls).toHaveLength(1);
+  const resolveCalls = () =>
+    app
+      .texts()
+      .flatMap((t) => t.split("\n"))
+      .filter((line) => line.startsWith("call:generativeUi.resolveDiff:"));
+  expect(resolveCalls()).toHaveLength(1);
+
+  // Remounting OpenUiView (reopening the conversation) reuses the host-scoped DiffRef cache with 0 extra RPCs.
+  await app.press("label:Remount OpenUi");
+  await app.waitFor("text:if (v === 0) return false;");
+  expect(resolveCalls()).toHaveLength(1);
+
+  // Offscreen DiffRef does not fire RPC until the row enters the viewport buffer.
+  expect(app.shows("text:export const deferredLoaded = 1;")).toBe(false);
+  expect(app.shows("label:Drawing Deferred Chart…")).toBe(false);
+
+  await app.press("label:Reveal offscreen row");
+  await app.waitFor("text:export const deferredLoaded = 1;");
+  expect(resolveCalls()).toHaveLength(2);
 
   // Host actions (@OpenDiff and @ToAssistant) fire cleanly
   await app.press("label:Open store.ts");
@@ -127,6 +221,30 @@ test("OpenUiView renders inline DiffHunk + Annotations, resolves live DiffRef, t
         t.includes("draft:Please add a concurrency test for store.ts"),
       ),
   );
+
+  app.dispose();
+});
+
+test("offscreen Widget does not arm startup timeout until scrolled near the viewport", async () => {
+  const app = await open(fixture, {
+    platform: "linux",
+    width: 1200,
+    height: 1600,
+    locale: "en-US",
+    clock: {},
+  });
+
+  // Even past the 8s startup timeout, the offscreen widget never mounts or fails.
+  await app.clock!.runFor(9_000);
+  expect(app.shows("text:Deferred Chart unavailable")).toBe(false);
+  expect(app.shows("label:Drawing Deferred Chart…")).toBe(false);
+
+  // Once revealed near the viewport, it mounts, shows drawing state, and arms timeout normally.
+  await app.press("label:Reveal offscreen row");
+  await app.clock!.runFor(350);
+  expect(app.shows("label:Drawing Deferred Chart…")).toBe(true);
+  await app.clock!.runFor(8_000);
+  expect(app.shows("text:Deferred Chart unavailable")).toBe(true);
 
   app.dispose();
 });

@@ -28,6 +28,13 @@ import {
   MAX_WIDGET_CODE_CHARS,
   WIDGET_GUIDE_TOPICS,
 } from "../src/plugins";
+import type {
+  HostPluginContext,
+  PluginWireOpHandler,
+  PluginWorkspaceService,
+  PluginWorkspaceSnapshot,
+} from "../src/plugins/types";
+import { Args } from "../src/wire";
 import { MEMORY_LOG_PLUGIN_ID } from "../src/plugins/memory-log";
 import { registryOf, runtimeOf, until, World } from "./world";
 
@@ -1132,5 +1139,217 @@ describe("Host plugins wire & World integration", () => {
       await world.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("coalesces concurrent resolveDiff calls on snapshot and file diff, refreshes after TTL, and never caches failures", async () => {
+    let now = 10_000;
+    let snapshotCalls = 0;
+    const diffCalls = new Map<string, number>();
+    let failFile: string | undefined;
+    let currentSha = "sha-v1";
+    let lineText = "  return 1;";
+
+    const workspace: PluginWorkspaceService = {
+      resolveTaskId: (input) => input.taskId ?? "task-1",
+      listTasks: () => [],
+      getTask: () => undefined,
+      listWorkspaces: () => [],
+      async readSnapshot(input): Promise<PluginWorkspaceSnapshot> {
+        snapshotCalls += 1;
+        await Promise.resolve();
+        const sha = currentSha;
+        return {
+          taskId: input.taskId,
+          taskNumber: 1,
+          taskTitle: "Coalesce check",
+          taskStatus: "in_progress",
+          executorAgentId: null,
+          projectId: "proj-1",
+          directoryId: input.directoryId ?? "dir-1",
+          repoPath: "/tmp/repo",
+          branch: "yuki/task-1",
+          baseRef: "main",
+          headSha: sha,
+          changes: [
+            {
+              path: "src/a.ts",
+              from: null,
+              change: "modified",
+              plus: 2,
+              minus: 1,
+              staged: false,
+              unstaged: true,
+            },
+            {
+              path: "src/b.ts",
+              from: null,
+              change: "modified",
+              plus: 1,
+              minus: 0,
+              staged: false,
+              unstaged: true,
+            },
+          ],
+          status: {
+            path: "/tmp/repo",
+            isGit: true,
+            branch: "yuki/task-1",
+            changes: [],
+            plus: 3,
+            minus: 1,
+            truncated: false,
+          },
+          async readDiff(file) {
+            diffCalls.set(file, (diffCalls.get(file) ?? 0) + 1);
+            await Promise.resolve();
+            if (failFile === file) {
+              throw new Error(`transient diff error for ${file}`);
+            }
+            if (file === "src/a.ts") {
+              return {
+                path: file,
+                from: null,
+                change: "modified",
+                plus: 2,
+                minus: 1,
+                binary: false,
+                truncated: false,
+                hunks: [
+                  {
+                    oldStart: 1,
+                    oldLines: 2,
+                    newStart: 1,
+                    newLines: 2,
+                    heading: "hunk0",
+                    lines: [{ kind: "add", text: lineText }],
+                  },
+                  {
+                    oldStart: 20,
+                    oldLines: 2,
+                    newStart: 20,
+                    newLines: 2,
+                    heading: "hunk1",
+                    lines: [{ kind: "add", text: "  return 2;" }],
+                  },
+                ],
+              };
+            }
+            return {
+              path: file,
+              from: null,
+              change: "modified",
+              plus: 1,
+              minus: 0,
+              binary: false,
+              truncated: false,
+              hunks: [
+                {
+                  oldStart: 5,
+                  oldLines: 1,
+                  newStart: 5,
+                  newLines: 2,
+                  heading: "b0",
+                  lines: [{ kind: "add", text: "export const b = true;" }],
+                },
+              ],
+            };
+          },
+          readProjectDocs: async () => [],
+        };
+      },
+    };
+
+    let handler: PluginWireOpHandler | undefined;
+    const ctx: HostPluginContext = {
+      dataDir: "/tmp/unused",
+      hasCapability: () => true,
+      track: () => {},
+      registerSessionTools: () => () => {},
+      registerPromptNote: () => () => {},
+      registerWireOp: (target, action, fn) => {
+        if (target === "generativeUi" && action === "resolveDiff") {
+          handler = fn;
+        }
+        return () => {};
+      },
+      registerAction: () => () => {},
+      onDomainEvent: () => () => {},
+      readWorkspace: () => workspace,
+      reviewSession: () => {
+        throw new Error("unused");
+      },
+      warn: () => {},
+    };
+
+    const plugin = new GenerativeUiPlugin({
+      cacheTtlMs: 2_000,
+      now: () => now,
+    });
+    plugin.activate(ctx);
+    assert.isDefined(handler);
+
+    const resolve = (payload: Record<string, unknown>) =>
+      handler!(
+        new Args({
+          op: "call",
+          target: "generativeUi",
+          action: "resolveDiff",
+          args: payload,
+        }),
+        undefined,
+      ) as Promise<GenerativeUiDiffRefResult>;
+
+    // Four concurrent DiffRef calls across 2 files share 1 snapshot + 2 file diffs.
+    const [aAll, aHunk0, aHunk1, bAll] = await Promise.all([
+      resolve({ conversationId: "c1", file: "src/a.ts" }),
+      resolve({ conversationId: "c1", file: "src/a.ts", hunkIndex: 0 }),
+      resolve({ conversationId: "c1", file: "src/a.ts", hunkIndex: 1 }),
+      resolve({ conversationId: "c1", file: "src/b.ts" }),
+    ]);
+    expect(snapshotCalls).toBe(1);
+    expect(diffCalls.get("src/a.ts")).toBe(1);
+    expect(diffCalls.get("src/b.ts")).toBe(1);
+    expect(aAll.hunks).toHaveLength(2);
+    expect(aHunk0.hunks).toHaveLength(1);
+    expect(aHunk0.hunks[0]?.heading).toBe("hunk0");
+    expect(aHunk1.hunks).toHaveLength(1);
+    expect(aHunk1.hunks[0]?.heading).toBe("hunk1");
+    expect(bAll.hunks).toHaveLength(1);
+
+    // Within TTL, sequential reopen hits cache with zero extra git reads.
+    now += 1_000;
+    await resolve({ conversationId: "c1", file: "src/a.ts", hunkIndex: 0 });
+    expect(snapshotCalls).toBe(1);
+    expect(diffCalls.get("src/a.ts")).toBe(1);
+
+    // Past TTL, fresh workspace state is loaded and returned.
+    now += 1_500;
+    currentSha = "sha-v2";
+    lineText = "  return 42;";
+    const refreshed = await resolve({
+      conversationId: "c1",
+      file: "src/a.ts",
+      hunkIndex: 0,
+    });
+    expect(snapshotCalls).toBe(2);
+    expect(diffCalls.get("src/a.ts")).toBe(2);
+    expect(refreshed.headSha).toBe("sha-v2");
+    expect(refreshed.hunks[0]?.lines[0]?.text).toBe("  return 42;");
+
+    // Transient diff failures are never cached.
+    failFile = "src/c.ts";
+    await expect(
+      resolve({ conversationId: "c1", file: "src/c.ts" }),
+    ).rejects.toThrow(/transient diff error/);
+    failFile = undefined;
+    const recovered = await resolve({ conversationId: "c1", file: "src/c.ts" });
+    expect(recovered.file).toBe("src/c.ts");
+    expect(diffCalls.get("src/c.ts")).toBe(2);
+
+    // Deactivation clears caches so reactivation starts clean.
+    plugin.deactivate();
+    plugin.activate(ctx);
+    await resolve({ conversationId: "c1", file: "src/a.ts", hunkIndex: 0 });
+    expect(snapshotCalls).toBe(3);
   });
 });
