@@ -549,6 +549,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const remoteSchedules = createRemoteSchedules({
     root: at.root,
     registry: services.registry,
+    profiles: services.profiles,
     login,
     log: (event, data) => {
       void log("schedules", event, data);
@@ -1505,7 +1506,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             typeof params.rustSignature === "string"
               ? params.rustSignature
               : "off",
-          profileId: requestedProfile?.id ?? null,
+          profileId:
+            requestedProfile?.id ??
+            (typeof params.profileId === "string" &&
+            isValidProfileId(params.profileId)
+              ? params.profileId
+              : null),
           gaps: new WeakMap(),
           sessionId: session.id,
           hostId,
@@ -2351,6 +2357,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         await services.profileRemove(
           text(params, "runtimeId"),
           text(params, "profileId"),
+          params.force === true,
         ),
       ),
     "runtime.magpieCards": async (client, id, params) =>
@@ -2461,6 +2468,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : {}),
           additionalDirectories: entry.additionalDirectories,
           rustSignature: entry.rustSignature,
+          ...(entry.profileId === null ? {} : { profileId: entry.profileId }),
           fromSeq: afterSeq,
           toSeq,
           replayed,
@@ -2504,6 +2512,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "session.nativeUsage": async (client, id, params) => {
       const root = text(params, "sessionId");
       const entry = entries.get(root);
+      const profileId =
+        entry?.profileId ??
+        (typeof params.profileId === "string" &&
+        isValidProfileId(params.profileId)
+          ? params.profileId
+          : null);
+      const codexHome =
+        profileId !== null
+          ? await services.profiles.existingHome("codex", profileId)
+          : undefined;
       respond(
         client,
         id,
@@ -2511,7 +2529,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           entry?.runtimeId ?? "codex",
           root,
           entry?.session,
-          services.env.CODEX_HOME || undefined,
+          codexHome ?? (services.env.CODEX_HOME || undefined),
         ),
       );
     },

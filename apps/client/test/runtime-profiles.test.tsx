@@ -39,6 +39,17 @@ test("Settings › Runtimes shows ToS notice for restricted runtimes and support
   await app.press("label:Sign in again");
   await app.press("label:Confirm");
   await app.waitUntil(() => app.shows("label:Copy sign-in link"));
+
+  // Create a brand-new profile and confirm it auto-expands and loads account status.
+  await app.press("label:Add account");
+  await app.type("label:Account name", "Personal");
+  await app.press("label:Create account");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes("Isolated account quota is not supported by this runtime yet"),
+  );
 });
 
 test("AgentEditor offers isolated account profiles and passes profileId to agents.resolveRuntime", async () => {
@@ -52,11 +63,15 @@ test("AgentEditor offers isolated account profiles and passes profileId to agent
   await app.press("label:Account");
   await app.press("label:Work");
   await app.press("label:Apply");
-  await app.waitUntil(() =>
-    app
-      .texts()[0]!
-      .includes('"profileId":"11111111-1111-4111-8111-111111111111"'),
-  );
+  await app.waitUntil(() => {
+    const line = app
+      .texts()[0]
+      ?.split("\n")
+      .find((entry) => entry.startsWith("agents.resolveRuntime "));
+    if (!line) return false;
+    const args = JSON.parse(line.slice("agents.resolveRuntime ".length));
+    return args.profileId === "11111111-1111-4111-8111-111111111111";
+  });
 });
 
 test("SubscriptionBar renders per-profile readings with profile labels and sends profileId on refresh", async () => {
@@ -73,11 +88,22 @@ test("SubscriptionBar renders per-profile readings with profile labels and sends
     app.texts().join("\n").includes("Claude Code · Work"),
   );
   await app.press("label:Refresh subscription usage");
-  await app.waitUntil(() =>
-    app
-      .texts()[0]!
-      .includes(
-        'subscription.refresh {"machineId":"m-primary","source":"claude","profileId":"11111111-1111-4111-8111-111111111111","force":true}',
-      ),
-  );
+  await app.waitUntil(() => {
+    const line = app
+      .texts()[0]
+      ?.split("\n")
+      .find(
+        (entry) =>
+          entry.startsWith("subscription.refresh ") &&
+          entry.includes('"force":true'),
+      );
+    if (!line) return false;
+    const args = JSON.parse(line.slice("subscription.refresh ".length));
+    return (
+      args.machineId === "m-primary" &&
+      args.source === "claude" &&
+      args.profileId === "11111111-1111-4111-8111-111111111111" &&
+      args.force === true
+    );
+  });
 });

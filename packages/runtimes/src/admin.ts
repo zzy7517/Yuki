@@ -65,7 +65,7 @@ function providerAuthKind(runtimeId: string): ProviderAuthKind {
 
 type Request = RuntimeAdminRequest;
 type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;
-const duration = 600_000;
+const duration = 15 * 60_000;
 const failure = (reason: string): RuntimeAdminResult => ({
   kind: "failed",
   reason,
@@ -439,6 +439,8 @@ export class RuntimeAdmin {
     string,
     { lockKey: string; flow: SignIn; timer: NodeJS.Timeout }
   >();
+  readonly #activeLogins = new Map<string, Promise<unknown>>();
+  readonly #revokedProfiles = new Set<string>();
   readonly #changing = new Set<string>();
   #remove(ticket: string) {
     const record = this.#logins.get(ticket);
@@ -451,11 +453,27 @@ export class RuntimeAdmin {
     for (const ticket of this.#logins.keys()) this.#remove(ticket);
   }
 
-  /** Cancel any in-flight login associated with one isolated profile (e.g. before deletion). */
-  cancelProfile(runtimeId: string, profileId: string) {
+  /**
+   * Revoke any in-flight or probing login associated with one isolated profile
+   * and wait (bounded) for the running login process to unwind before deletion
+   * runs native logout and wipes `<profileDir>/home`.
+   */
+  async cancelProfile(
+    runtimeId: string,
+    profileId: string,
+    graceMs = 5_000,
+  ): Promise<void> {
     const target = `${runtimeId}\u0000${profileId}`;
+    this.#revokedProfiles.add(target);
     for (const [ticket, record] of this.#logins.entries()) {
       if (record.lockKey === target) this.#remove(ticket);
+    }
+    const inflight = this.#activeLogins.get(target);
+    if (inflight) {
+      await Promise.race([
+        inflight.catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, graceMs).unref()),
+      ]);
     }
   }
 
@@ -495,11 +513,17 @@ export class RuntimeAdmin {
     const changes = ["install", "upgrade", "login", "logout"].includes(
       req.action,
     );
+    if (isolated && this.#revokedProfiles.has(lockKey)) {
+      return req.action === "login" ? done("cancelled") : failure("expired");
+    }
     if (changes && this.#changing.has(lockKey)) return failure("busy");
     if (changes) this.#changing.add(lockKey);
     let deferred = false;
     try {
       const snapshot = await runtime.installation?.({ timeoutMs: 20_000 });
+      if (isolated && this.#revokedProfiles.has(lockKey)) {
+        return req.action === "login" ? done("cancelled") : failure("expired");
+      }
       const found = snapshot?.kind === "available" ? snapshot : undefined;
       const updatable =
         found ??
@@ -528,7 +552,12 @@ export class RuntimeAdmin {
           if (updatable && runtime.checkUpdate) actions.push("check");
           if (updatable && runtime.upgrade) actions.push("upgrade");
         }
-        if (found && runtime.login) actions.push("login");
+        if (
+          found &&
+          runtime.login &&
+          !(process.platform === "win32" && runtime.id === "grok")
+        )
+          actions.push("login");
         if (found && runtime.logout) actions.push("logout");
         if (
           !isolated &&
@@ -617,12 +646,18 @@ export class RuntimeAdmin {
             return done(result.kind);
           return failure(result.reason);
         };
-        void task()
+        const running = task()
           .then(
             (value) => flow.finish(value),
             () => flow.finish(failure("login_failed")),
           )
-          .finally(() => this.#changing.delete(lockKey));
+          .finally(() => {
+            if (this.#activeLogins.get(lockKey) === running) {
+              this.#activeLogins.delete(lockKey);
+            }
+            this.#changing.delete(lockKey);
+          });
+        this.#activeLogins.set(lockKey, running);
         return flow.result;
       }
       if (

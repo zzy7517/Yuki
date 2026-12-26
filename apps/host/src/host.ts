@@ -350,6 +350,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       isMachine: (machineId) => ssh.byMachine(machineId) !== undefined,
       requireRuntimes: (machineId) => ssh.requireRuntimes(machineId),
     },
+    hostHomeDir: homedir(),
     ...(options.now === undefined ? {} : { now: options.now }),
   });
   const agents = new Agents(store, projects, {

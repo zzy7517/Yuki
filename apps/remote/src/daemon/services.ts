@@ -222,9 +222,11 @@ export interface Services {
   profileRemove(
     runtimeId: string,
     profileId: string,
+    force?: boolean,
   ): Promise<{
     readonly removed: boolean;
     readonly credentialsCleared: boolean;
+    readonly cleanupStatus: "cleared" | "unverified" | "failed";
   }>;
   closeAdmin(): void;
   evictKeptDeps(now?: number): Promise<void>;
@@ -793,6 +795,13 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       const runtime = runtimeOf(runtimeId);
       if (profile === undefined) return admin.run(runtime, request);
       const iso = parseProfileTarget(runtimeId, profile.id);
+      const action =
+        typeof request === "object" && request !== null && "action" in request
+          ? (request as { action?: unknown }).action
+          : undefined;
+      if (action === "poll" || action === "answer" || action === "cancel") {
+        return admin.run(runtime, request, { profileId: profile.id });
+      }
       const prepared = await profiles
         .prepare(iso, profile.id, {
           sharedHostAssets: profile.sharedHostAssets === true,
@@ -814,13 +823,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         .catch(wrapProfileError);
       return { ready: true };
     },
-    profileRemove: async (runtimeId, profileId) => {
+    profileRemove: async (runtimeId, profileId, force) => {
       const iso = parseProfileTarget(runtimeId, profileId);
-      admin.cancelProfile(iso, profileId);
+      await admin.cancelProfile(iso, profileId);
       const runtimeImpl = registry.get(iso);
       return await profiles
         .remove(iso, profileId, {
           ...(runtimeImpl === undefined ? {} : { runtimeImpl }),
+          ...(force === true ? { force: true } : {}),
         })
         .catch(wrapProfileError);
     },

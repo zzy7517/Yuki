@@ -18,6 +18,7 @@ import {
 import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { colors, textFaces } from "../../../components";
 import { space } from "../../../components/tokens";
+import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
@@ -108,6 +109,7 @@ interface RuntimeSlot {
 
 export function createAgentForm(props: AgentEditorProps) {
   const host = useHost();
+  const features = useFeatures();
   const saved = props.id ? host.agent(props.id) : undefined;
   const initial = saved ?? props.initial;
   const runtimeOnly = props.mode === "runtime";
@@ -131,7 +133,9 @@ export function createAgentForm(props: AgentEditorProps) {
   const machineId = signal<string | null>(
     props.machineId ?? initial?.machineId ?? null,
   );
-  const profileId = signal<string | null>(initial?.profileId ?? null);
+  const profileId = signal<string | null>(
+    spec ? (spec.profileId ?? null) : (initial?.profileId ?? null),
+  );
   const thinking = signal<ThinkingLevel | null>(
     spec ? (spec.thinkingLevel ?? null) : (initial?.thinkingLevel ?? null),
   );
@@ -206,15 +210,18 @@ export function createAgentForm(props: AgentEditorProps) {
         (item) => item.id === machineId() && item.status === "online",
       ));
   follow(() => "machines");
-  follow(() =>
-    host.can("runtimeProfiles.create") ? "runtimeProfiles" : undefined,
-  );
+  follow(() => (features.runtimeProfiles() ? "runtimeProfiles" : undefined));
   const profilesFor = (id: string) => {
     const targetMachine = machineId() ?? host.primaryId();
     if (!targetMachine) return [];
     return host
       .list<RuntimeProfileView>("runtimeProfiles")
-      .filter((one) => one.machineId === targetMachine && one.runtime === id);
+      .filter(
+        (one) =>
+          !one.cleanupState &&
+          one.machineId === targetMachine &&
+          one.runtime === id,
+      );
   };
   const availableProfiles = () => profilesFor(runtime());
   const hasProfilesFor = (id: string) => profilesFor(id).length > 0;
@@ -555,6 +562,7 @@ export function createAgentForm(props: AgentEditorProps) {
           runtime: runtime(),
           model: runtimeModel(),
           thinkingLevel: thinking(),
+          ...(profileId() === null ? {} : { profileId: profileId() }),
         });
         close();
         return;

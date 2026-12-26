@@ -260,6 +260,7 @@ describe("runtime account profiles", () => {
       expect(deleted).toEqual({
         profileId: created.profile.id,
         credentialsCleared: true,
+        cleanupStatus: "cleared",
       });
       expect(disposedSessions).toBeGreaterThan(disposedBeforeDelete);
       expect(loggedOutEnvs.at(-1)?.CLAUDE_CONFIG_DIR).toBe(expectedHome);
@@ -333,6 +334,186 @@ describe("runtime account profiles", () => {
       expect(reading?.reason).toBe("usage_unsupported");
       expect(reading?.pools).toEqual([]);
       expect(usageCalls).toBe(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("preserves profileId through same-machine worker dispatch and serializes concurrent profile creation/updates/deletion", async () => {
+    let releaseLogout!: () => void;
+    let logoutStarted!: () => void;
+    const logoutStartedPromise = new Promise<void>((resolve) => {
+      logoutStarted = resolve;
+    });
+    const logoutGate = new Promise<void>((resolve) => {
+      releaseLogout = resolve;
+    });
+    let failLogout = false;
+
+    const claude: Runtime = {
+      ...CLAUDE,
+      logout: async () => {
+        logoutStarted();
+        await logoutGate;
+        return failLogout
+          ? { kind: "failed", reason: "process_failed" }
+          : { kind: "logged_out" };
+      },
+    };
+
+    const world = await World.start({ runtimes: registryOf(claude) });
+    try {
+      // 1. Concurrent case-insensitive duplicate creation allows only one winner.
+      const [first, second] = await Promise.allSettled([
+        world.call("runtimeProfiles", "create", {
+          runtime: "claude",
+          label: "Work",
+        }),
+        world.call("runtimeProfiles", "create", {
+          runtime: "claude",
+          label: "work",
+        }),
+      ]);
+      const fulfilled = [first, second].filter(
+        (r): r is PromiseFulfilledResult<RuntimeProfileResults["create"]> =>
+          r.status === "fulfilled",
+      );
+      const rejected = [first, second].filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const profileId = fulfilled[0]!.value.profile.id;
+
+      // 2. Concurrent rename + sharedHostAssets toggle preserves both changes.
+      await Promise.all([
+        world.call("runtimeProfiles", "update", {
+          profileId,
+          label: "Work Renamed",
+        }),
+        world.call("runtimeProfiles", "update", {
+          profileId,
+          sharedHostAssets: true,
+        }),
+      ]);
+      world.client.wire.subscribe("runtimeProfiles");
+      await until(
+        () =>
+          section<RuntimeProfileView[]>(
+            world.client,
+            "runtimeProfiles",
+            "list",
+          )?.some(
+            (p) =>
+              p.id === profileId &&
+              p.label === "Work Renamed" &&
+              p.sharedHostAssets === true,
+          ) === true,
+        "concurrent update both applied",
+      );
+
+      // 3. Same-machine worker dispatch via resolveExecutorSpec preserves profileId,
+      // while switching runtimes or machines never carries an isolated profile across.
+      const bound = (await world.call("agents", "resolveRuntime", {
+        runtime: "claude",
+        profileId,
+      })) as AgentResults["resolveRuntime"];
+      expect(bound.agent.profileId).toBe(profileId);
+      const { resolveExecutorSpec } = await import(
+        "../src/tasks/worker-runtime"
+      );
+      const resolvedCalls: unknown[] = [];
+      const fakeBindings = {
+        has: () => true,
+        resolve: async (input: unknown) => {
+          resolvedCalls.push(input);
+          return { id: bound.agent.id };
+        },
+      } as never;
+      await resolveExecutorSpec(
+        fakeBindings,
+        {},
+        {
+          runtime: "claude",
+          model: null,
+          thinkingLevel: null,
+          profileId,
+        },
+        bound.agent.machineId ?? "primary",
+        true,
+      );
+      expect(resolvedCalls.at(-1)).toMatchObject({
+        runtime: "claude",
+        profileId,
+      });
+      await resolveExecutorSpec(
+        fakeBindings,
+        { runtime: "codex" },
+        {
+          runtime: "claude",
+          model: null,
+          thinkingLevel: null,
+          profileId,
+        },
+        bound.agent.machineId ?? "primary",
+        true,
+      );
+      expect(
+        (resolvedCalls.at(-1) as { profileId?: string }).profileId,
+      ).toBeUndefined();
+
+      // 4. Delete in progress immediately blocks new agent bindings (`profile_deleting`).
+      failLogout = true;
+      const deletePromise = world.call<RuntimeProfileResults["delete"]>(
+        "runtimeProfiles",
+        "delete",
+        { profileId },
+      );
+      await logoutStartedPromise;
+      await expect(
+        world.call("agents", "create", {
+          name: "Race Agent",
+          runtime: "claude",
+          profileId,
+        }),
+      ).rejects.toThrow(/unknown|removed|deleting|No account profile/i);
+
+      releaseLogout();
+      const failedDelete = await deletePromise;
+      expect(failedDelete).toEqual({
+        profileId,
+        credentialsCleared: false,
+        cleanupStatus: "failed",
+      });
+
+      // Profile remains visible with cleanupState="failed" until force-deleted.
+      await until(
+        () =>
+          section<RuntimeProfileView[]>(
+            world.client,
+            "runtimeProfiles",
+            "list",
+          )?.some((p) => p.id === profileId && p.cleanupState === "failed") ===
+          true,
+        "cleanupState failed visible for retry",
+      );
+      const forced = await world.call<RuntimeProfileResults["delete"]>(
+        "runtimeProfiles",
+        "delete",
+        { profileId, force: true },
+      );
+      expect(forced).toEqual({
+        profileId,
+        credentialsCleared: false,
+        cleanupStatus: "failed",
+      });
+      await until(
+        () =>
+          section<RuntimeProfileView[]>(
+            world.client,
+            "runtimeProfiles",
+            "list",
+          )?.some((p) => p.id === profileId) === false,
+        "force-deleted profile removed from list",
+      );
     } finally {
       await world.stop();
     }

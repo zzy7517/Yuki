@@ -191,13 +191,7 @@ export class SubscriptionUsage {
         });
       }
       // Isolated profiles never read from global Magpie cards.
-      await this.#ask(
-        machineId,
-        target.source,
-        args.force === true,
-        target.id,
-        target.label,
-      );
+      await this.#ask(machineId, target.source, args.force === true, target.id);
       const view = this.machines().find((one) => one.machineId === machineId);
       return view ?? { machineId, readings: [] };
     }
@@ -215,13 +209,7 @@ export class SubscriptionUsage {
     if (args.source === undefined) {
       for (const profile of profiles) {
         tasks.push(
-          this.#ask(
-            machineId,
-            profile.source,
-            args.force === true,
-            profile.id,
-            profile.label,
-          ),
+          this.#ask(machineId, profile.source, args.force === true, profile.id),
         );
       }
     }
@@ -390,7 +378,6 @@ export class SubscriptionUsage {
     source: SubscriptionSource,
     force: boolean,
     profileId?: string,
-    profileLabel?: string,
   ): Promise<SubscriptionReading> {
     const id = key(machineId, source, profileId);
     const flight = this.#flights.get(id);
@@ -405,13 +392,7 @@ export class SubscriptionUsage {
       return kept.reading;
     }
     const card = profileId === undefined ? this.#shownCards.get(id) : undefined;
-    const run = this.#take(
-      machineId,
-      source,
-      kept?.reading,
-      profileId,
-      profileLabel,
-    );
+    const run = this.#take(machineId, source, kept?.reading, profileId);
     this.#flights.set(id, run);
     try {
       const reading = await run;
@@ -451,16 +432,9 @@ export class SubscriptionUsage {
     source: SubscriptionSource,
     previous: SubscriptionReading | undefined,
     profileId?: string,
-    profileLabel?: string,
   ): Promise<SubscriptionReading> {
     const annotate = (reading: SubscriptionReading): SubscriptionReading =>
-      profileId === undefined
-        ? reading
-        : {
-            ...reading,
-            profileId,
-            ...(profileLabel === undefined ? {} : { profileLabel }),
-          };
+      profileId === undefined ? reading : { ...reading, profileId };
     try {
       const read = await within(
         this.#route.read(machineId, source, this.#timeoutMs, profileId),

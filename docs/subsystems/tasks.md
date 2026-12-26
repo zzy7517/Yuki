@@ -178,3 +178,5 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - **界面呈现**：左侧边栏不隐藏 `later` 任务，后台仍有运行中的轮次时继续显示蓝色运行环，结束后呈现安静的中性时钟图标；左侧栏「任务」视图（[`task-tree.ts`](../../apps/client/src/navigation/task-tree.ts)）默认不再因当前选中态滞留无活跃子任务的 `done` / `cancelled` 任务，标为完成或取消后即从活跃列表移出（勾选「历史」或存在活跃子任务时仍可见且不跳顶）；任务详情顶栏与「待我处理」待验收卡片提供一键切入 `later` 入口。
 
 可选内置宿主插件 `yuki.triage`（[triage/index.ts](../../apps/host/src/plugins/triage/index.ts)、[triage/analyzer.ts](../../apps/host/src/plugins/triage/analyzer.ts)）在收件箱与任务顶栏、`Cmd/Ctrl+K` 及 `/triage` 提供按需只读分诊扫描，结合任务列表、`workspace-comparison` 与 `cleanup` 事实标出重复、已被覆盖、基线严重漂移的可关闭/可清理候选并附原因说明，绝不自动关闭任务或删除 worktree。
+
+- 同机同运行方式的任务派工、派工档位（`TaskTierRuntimeCandidate` / `TaskDispatch`）与附属 Bug Review 全链路保留并透传 `profileId`（[worker-runtime.ts](../../apps/host/src/tasks/worker-runtime.ts)）；跨机器或切换运行方式时自动清零，绝不将账号 Profile 带到其他机器。

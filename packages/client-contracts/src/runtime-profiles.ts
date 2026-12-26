@@ -43,14 +43,23 @@ export function isMultiAccountRestrictedRuntime(
 /** Maximum display length for an isolated account profile label. */
 export const RUNTIME_PROFILE_MAX_LABEL = 64;
 
+/** Credential cleanup status reported when removing an isolated profile. */
+export type RuntimeProfileCleanupStatus = "cleared" | "unverified" | "failed";
+
 /** Public metadata for one isolated account profile on one machine. */
 export interface RuntimeProfileView {
   id: string;
   machineId: string;
   runtime: IsolatedProfileRuntime;
   label: string;
-  /** Whether allowlisted read-only host skills and instruction files are linked into this profile. */
+  /** Whether allowlisted read-only host skills and instruction files are synced into this profile. */
   sharedHostAssets: boolean;
+  /**
+   * Present only while a deletion is in flight or waiting for credential
+   * cleanup retry (`"deleting"`, `"unverified"`, or `"failed"`). Active
+   * profiles omit this field.
+   */
+  cleanupState?: "deleting" | "unverified" | "failed";
   createdAt: number;
   updatedAt: number;
 }
@@ -73,11 +82,17 @@ export interface RuntimeProfileArgs {
   };
   delete: {
     profileId: string;
+    /** Force-delete metadata and local directory even if native logout could not be verified. */
+    force?: boolean;
   };
 }
 
 export interface RuntimeProfileResults {
   create: { profile: RuntimeProfileView };
   update: { profile: RuntimeProfileView };
-  delete: { profileId: string; credentialsCleared: boolean };
+  delete: {
+    profileId: string;
+    credentialsCleared: boolean;
+    cleanupStatus?: RuntimeProfileCleanupStatus;
+  };
 }

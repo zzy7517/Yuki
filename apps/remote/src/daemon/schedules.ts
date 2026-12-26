@@ -23,7 +23,15 @@ import {
   type ScheduleRunTrigger,
 } from "@yuki/client-contracts";
 import { gitEnv } from "@yuki/reposcan";
-import type { Registry } from "@yuki/runtimes";
+import {
+  applyProfileEnvOverlay,
+  isValidProfileId,
+  ProfileRemovedError,
+  ProfileStorageError,
+  type AgentProfileStore,
+  type Registry,
+} from "@yuki/runtimes";
+import { isIsolatedProfileRuntime } from "@yuki/client-contracts";
 import type { LoginShellCapture } from "../login-env";
 import { ErrorCode } from "../protocol";
 import { badRequest, Refused } from "./errors";
@@ -64,6 +72,7 @@ interface PersistedState {
 export interface RemoteSchedulesOptions {
   readonly root: string;
   readonly registry: Registry;
+  readonly profiles?: AgentProfileStore;
   readonly login: LoginShellCapture;
   readonly now?: () => number;
   readonly runTimeoutMs?: number;
@@ -140,6 +149,19 @@ function parseSpec(raw: unknown): RemoteScheduleSpec {
       ? raw.updatedAt
       : Date.now();
 
+  let profile: RemoteScheduleSpec["profile"];
+  if (raw.profile !== undefined && raw.profile !== null) {
+    if (!isObject(raw.profile) || !isValidProfileId(raw.profile.id)) {
+      throw badRequest("Invalid schedule profile reference");
+    }
+    profile = {
+      id: raw.profile.id,
+      ...(typeof raw.profile.sharedHostAssets === "boolean"
+        ? { sharedHostAssets: raw.profile.sharedHostAssets }
+        : {}),
+    };
+  }
+
   return {
     id,
     name: typeof raw.name === "string" ? raw.name : "",
@@ -154,6 +176,7 @@ function parseSpec(raw: unknown): RemoteScheduleSpec {
       typeof raw.thinkingLevel === "string" && raw.thinkingLevel.trim() !== ""
         ? raw.thinkingLevel.trim()
         : null,
+    ...(profile === undefined ? {} : { profile }),
     cron,
     timezone,
     isolation,
@@ -397,14 +420,49 @@ export function createRemoteSchedules(
       };
     }
 
+    let env: SessionOptions["env"] =
+      Object.keys(options.login.overlay).length > 0
+        ? options.login.overlay
+        : undefined;
+    if (spec.profile !== undefined && spec.profile !== null) {
+      if (!options.profiles || !isIsolatedProfileRuntime(spec.runtimeId)) {
+        return {
+          output: null,
+          error: `Runtime '${spec.runtimeId}' does not support isolated account profiles on this machine`,
+          nativeSessionId: null,
+        };
+      }
+      try {
+        const prepared = await options.profiles.prepare(
+          spec.runtimeId,
+          spec.profile.id,
+          {
+            sharedHostAssets: spec.profile.sharedHostAssets === true,
+          },
+        );
+        env = applyProfileEnvOverlay(env, prepared.env);
+      } catch (error) {
+        const message =
+          error instanceof ProfileStorageError ||
+          error instanceof ProfileRemovedError
+            ? error.message
+            : error instanceof Error
+              ? error.message
+              : String(error);
+        return {
+          output: null,
+          error: message,
+          nativeSessionId: null,
+        };
+      }
+    }
+
     const model = modelIdOf(spec.model);
     const sessionOptions: SessionOptions = {
       cwd: effectiveCwd,
       ...(model !== null ? { model } : {}),
       ...(spec.thinkingLevel !== null ? { effort: spec.thinkingLevel } : {}),
-      ...(Object.keys(options.login.overlay).length > 0
-        ? { env: options.login.overlay }
-        : {}),
+      ...(env !== undefined ? { env } : {}),
       ...(spec.runtimeId === "claude"
         ? { disallowedTools: ["AskUserQuestion"] }
         : {}),

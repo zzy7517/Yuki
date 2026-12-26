@@ -132,3 +132,8 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 - 存活的 `SessionBroker` 与 SSH 守护进程始终优先无损接回；进程内模式优雅 `stop()`、正常完成、普通失败、用户主动停止、`waiting_for_input` / `ask_user` 以及 SSH 机器离线均绝不触发自动续跑。
 - 绝不重放原用户 Prompt 或任务说明：先将旧回合结算为中断（`restart` / `run_failed`），再以确定性系统消息 ID `yuki-continue-<interruptedTurnId>`（`data.event = "interrupted_turn_continuation"`，客户端通过 [system-notice.ts](../../packages/client-contracts/src/system-notice.ts) 与 [system-notice.tsx](../../apps/client/src/pages/chat/system-notice.tsx) 渲染双语轻提示）向原会话发送字面量 `continue` 并继承原运行配置。
 - 严格至多自动续跑一次且幂等：以 `yuki-continue-` 前缀同时阻断重复创建与“续跑本身再被中断→崩溃循环”；对话/任务/项目已归档、任务不可执行、存在更新的用户消息或待发队列非空时一律跳过（人类优先）。验证见 [interrupted-turn-continuation.test.ts](../../apps/host/test/interrupted-turn-continuation.test.ts) 与 [product.test.ts](../../packages/client-contracts/test/product.test.ts)。
+
+## 隔离账号 Profile 生命周期
+
+- 绑定了独立账号 Profile（[runtime-profiles.ts](../../apps/host/src/runtime-profiles.ts)）的会话与手动子智能体（`sessions.subagent`）在本机通过主机准备的 `0o700` 目录与环境覆盖注入，在 SSH 远端经不透明 `profile` 引用由远端守护进程制备，并随 `session.attach` 与 `already_exists` 保留/核对 `profileId` 身份，防止重连丢号或跨账号接管；Codex 原生用量补账（`reconcile` / `session.nativeUsage`）同步解析对应 Profile 的隔离目录。
+- 重新登录或退出登录后自动释放该 Profile 下空闲的 CLI 进程；删除 Profile 时先在数据库原子置入删除态阻断新绑定与新登录、取消并等待进行中的登录流程退出、校验原生 `logout` 结果（未确认或失败时保留目录与重试/强制删除入口，绝不静默伪造清理成功），同时保留历史对话与任务记录并在后续复用已删 Profile 时快速失败。

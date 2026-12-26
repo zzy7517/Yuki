@@ -1,43 +1,46 @@
+/*
+ * Read-only snapshot synchronization of allowlisted host skills and instruction
+ * files into an isolated account profile's `home/`.
+ *
+ * Uses verified per-file copies (never mutable symlinks back to host originals)
+ * so an isolated profile can read host skills and instructions without ever
+ * mutating the host's native files. Ownership markers live outside `profileHome`
+ * in `<profileDir>/shared-asset-markers/`.
+ */
 import type { Stats } from "node:fs";
 import { createHash } from "node:crypto";
 import {
+  chmod,
   copyFile,
   lstat,
   mkdir,
   readdir,
   readFile,
-  readlink,
   realpath,
   rm,
   rmdir,
   stat,
-  symlink,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { IsolatedProfileRuntime } from "@yuki/client-contracts";
-import { errnoCode, writeJsonAtomic } from "./agent-profiles";
+import { errnoCode, writeJsonAtomic } from "./profile-fs";
 
-interface SharedAssetEntrySpec {
+interface SharedFileSpec {
   readonly targetRelPath: string;
   readonly sourcePath: string;
-  readonly entryType: "file" | "dir";
+  readonly sourceMtimeMs: number;
+  readonly sourceSize: number;
 }
 
-type SharedAssetMarker =
-  | {
-      readonly kind: "symlink" | "junction";
-      readonly targetRelPath: string;
-      readonly sourcePath: string;
-    }
-  | {
-      readonly kind: "copy";
-      readonly targetRelPath: string;
-      readonly sourcePath: string;
-      readonly sha256: string;
-      readonly sourceMtimeMs: number;
-      readonly sourceSize: number;
-    };
+interface SharedAssetMarker {
+  readonly kind: "copy";
+  readonly targetRelPath: string;
+  readonly sourcePath: string;
+  readonly sha256: string;
+  readonly sourceMtimeMs: number;
+  readonly sourceSize: number;
+}
 
 export interface SyncAgentProfileSharedAssetsOptions {
   readonly runtime: IsolatedProfileRuntime;
@@ -45,27 +48,27 @@ export interface SyncAgentProfileSharedAssetsOptions {
   readonly profileDir: string;
   readonly enabled: boolean;
   readonly hostHomeDir?: string;
-  readonly platform?: NodeJS.Platform;
-  /** @internal Test hook to simulate platform symlink restrictions (e.g. Windows EPERM). */
-  readonly createSymlink?: typeof symlink;
+  /** Optional host environment used to resolve custom `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GROK_HOME`. */
+  readonly hostEnv?: NodeJS.ProcessEnv;
 }
 
 const MARKERS_DIR_NAME = "shared-asset-markers";
+/** Cap recursive skill tree depth/count to guard against pathological host directories. */
+const MAX_SHARED_FILES = 2_000;
+const MAX_DIR_DEPTH = 12;
 
 interface SharedAssetAllowlistRule {
   readonly hostSubdir: string;
-  readonly staticEntries: readonly {
-    readonly targetRelPath: string;
-    readonly entryType: "file" | "dir";
-  }[];
-  /** Codex stores built-in `.system` inside `skills/`; link only user skill subdirectories. */
-  readonly includeCodexSkillsDir?: boolean;
+  readonly envVar: string;
+  readonly instructionFile: string;
+  /** Codex stores built-in `.system` inside `skills/`; sync only non-dot user skill dirs. */
+  readonly skipDotTopSkills?: boolean;
 }
 
 /**
- * Strict allowlist of read-only skills and instruction files that may be linked
- * from the host's native home into an isolated profile home. Credentials,
- * lockfiles, settings, and session histories are never listed here.
+ * Strict allowlist matching UI documentation: only instruction files and skills
+ * directories. Credentials, lockfiles, settings, and session histories are never
+ * listed here.
  */
 const SHARED_ASSET_RULES: Record<
   IsolatedProfileRuntime,
@@ -73,24 +76,19 @@ const SHARED_ASSET_RULES: Record<
 > = {
   codex: {
     hostSubdir: ".codex",
-    staticEntries: [{ targetRelPath: "AGENTS.md", entryType: "file" }],
-    includeCodexSkillsDir: true,
+    envVar: "CODEX_HOME",
+    instructionFile: "AGENTS.md",
+    skipDotTopSkills: true,
   },
   claude: {
     hostSubdir: ".claude",
-    staticEntries: [
-      { targetRelPath: "CLAUDE.md", entryType: "file" },
-      { targetRelPath: "skills", entryType: "dir" },
-      { targetRelPath: "agents", entryType: "dir" },
-      { targetRelPath: "commands", entryType: "dir" },
-    ],
+    envVar: "CLAUDE_CONFIG_DIR",
+    instructionFile: "CLAUDE.md",
   },
   grok: {
     hostSubdir: ".grok",
-    staticEntries: [
-      { targetRelPath: "AGENTS.md", entryType: "file" },
-      { targetRelPath: "skills", entryType: "dir" },
-    ],
+    envVar: "GROK_HOME",
+    instructionFile: "AGENTS.md",
   },
 };
 
@@ -126,20 +124,9 @@ function parseMarker(raw: unknown): SharedAssetMarker | undefined {
   }
   const obj = raw as Record<string, unknown>;
   if (
-    typeof obj.targetRelPath !== "string" ||
-    typeof obj.sourcePath !== "string"
-  ) {
-    return undefined;
-  }
-  if (obj.kind === "symlink" || obj.kind === "junction") {
-    return {
-      kind: obj.kind,
-      targetRelPath: obj.targetRelPath,
-      sourcePath: obj.sourcePath,
-    };
-  }
-  if (
     obj.kind === "copy" &&
+    typeof obj.targetRelPath === "string" &&
+    typeof obj.sourcePath === "string" &&
     typeof obj.sha256 === "string" &&
     typeof obj.sourceMtimeMs === "number" &&
     typeof obj.sourceSize === "number"
@@ -156,20 +143,23 @@ function parseMarker(raw: unknown): SharedAssetMarker | undefined {
   return undefined;
 }
 
-async function readMarkerFile(
+async function readMarkerFileStrict(
   filePath: string,
-): Promise<SharedAssetMarker | undefined> {
-  const existing = await ifPresent(lstat(filePath));
-  if (!existing || existing.isSymbolicLink() || !existing.isFile()) {
-    return undefined;
+): Promise<SharedAssetMarker> {
+  const existing = await lstat(filePath);
+  if (existing.isSymbolicLink() || !existing.isFile()) {
+    throw new Error(`Invalid shared asset marker file: ${filePath}`);
   }
-  const raw = await ifPresent(readFile(filePath, "utf8"));
-  if (!raw) return undefined;
+  let parsed: SharedAssetMarker | undefined;
   try {
-    return parseMarker(JSON.parse(raw));
+    parsed = parseMarker(JSON.parse(await readFile(filePath, "utf8")));
   } catch {
-    return undefined;
+    parsed = undefined;
   }
+  if (!parsed) {
+    throw new Error(`Corrupted shared asset marker file: ${filePath}`);
+  }
+  return parsed;
 }
 
 async function resolveSafePath(targetPath: string): Promise<string> {
@@ -185,70 +175,216 @@ async function ensureNotSymlinkDir(dirPath: string): Promise<void> {
   }
 }
 
-function resolveTargetInsideHome(
+/**
+ * Resolve `targetRelPath` inside `profileHome` and reject any symlink along
+ * intermediate parent segments so writes/removals can never escape `profileHome`.
+ */
+async function resolveTargetInsideHome(
   profileHome: string,
   targetRelPath: string,
-): string {
-  const destination = resolve(profileHome, targetRelPath);
-  if (
-    !isWithinDirectory(profileHome, destination) ||
-    destination === resolve(profileHome)
-  ) {
+): Promise<string> {
+  const root = resolve(profileHome);
+  const destination = resolve(root, targetRelPath);
+  if (!isWithinDirectory(root, destination) || destination === root) {
     throw new Error(
       `Invalid shared asset destination outside profile home: ${targetRelPath}`,
     );
   }
+  const rel = relative(root, destination);
+  const segments = rel.split(sep).filter(Boolean);
+  let cursor = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    cursor = join(cursor, segments[i]!);
+    const info = await ifPresent(lstat(cursor));
+    if (info && (info.isSymbolicLink() || !info.isDirectory())) {
+      throw new Error(
+        `Refusing non-directory or symlink intermediate path inside profile home: ${cursor}`,
+      );
+    }
+  }
   return destination;
 }
 
-async function collectAllowedEntries(
+function hostConfigRoot(
   runtime: IsolatedProfileRuntime,
   hostHomeDir: string,
-): Promise<SharedAssetEntrySpec[]> {
+  hostEnv: NodeJS.ProcessEnv | undefined,
+  profileDir: string,
+): string {
   const rule = SHARED_ASSET_RULES[runtime];
-  const agentHostRoot = join(hostHomeDir, rule.hostSubdir);
-  const entries: SharedAssetEntrySpec[] = rule.staticEntries.map((item) => ({
-    targetRelPath: item.targetRelPath,
-    sourcePath: join(agentHostRoot, item.targetRelPath),
-    entryType: item.entryType,
-  }));
-  if (!rule.includeCodexSkillsDir) return entries;
-
-  const skillsRoot = join(agentHostRoot, "skills");
-  const skillItems = await ifPresent(
-    readdir(skillsRoot, { withFileTypes: true }),
-  );
-  if (!skillItems) return entries;
-
-  for (const item of skillItems) {
-    if (item.name === ".system" || item.name.startsWith(".")) continue;
-    const sourcePath = join(skillsRoot, item.name);
-    const resolvedStat = await ifPresent(stat(sourcePath));
-    if (!resolvedStat?.isDirectory()) continue;
-    entries.push({
-      targetRelPath: join("skills", item.name),
-      sourcePath,
-      entryType: "dir",
-    });
+  const fromEnv = hostEnv?.[rule.envVar]?.trim();
+  if (fromEnv && !isWithinDirectory(profileDir, resolve(fromEnv))) {
+    return resolve(fromEnv);
   }
-  return entries;
+  return join(hostHomeDir, rule.hostSubdir);
 }
 
-async function matchesManagedDestination(
+async function walkRegularFiles(
+  sourceRoot: string,
+  relPrefix: string,
+  allowedRoots: readonly string[],
+  out: SharedFileSpec[],
+  depth = 0,
+): Promise<void> {
+  if (depth > MAX_DIR_DEPTH || out.length >= MAX_SHARED_FILES) return;
+  const items = await ifPresent(readdir(sourceRoot, { withFileTypes: true }));
+  if (!items) return;
+  for (const item of items) {
+    if (out.length >= MAX_SHARED_FILES) break;
+    if (item.name === "." || item.name === "..") continue;
+    const entryPath = join(sourceRoot, item.name);
+    const entryRel = join(relPrefix, item.name);
+    const linkInfo = await ifPresent(lstat(entryPath));
+    if (!linkInfo) continue;
+    // Reject symlinks escaping outside the host's trusted allowlist roots.
+    if (linkInfo.isSymbolicLink()) {
+      const targetReal = await ifPresent(realpath(entryPath));
+      if (
+        !targetReal ||
+        !allowedRoots.some((root) => isWithinDirectory(root, targetReal))
+      ) {
+        continue;
+      }
+      const targetStat = await ifPresent(stat(targetReal));
+      if (!targetStat) continue;
+      if (targetStat.isFile()) {
+        out.push({
+          targetRelPath: entryRel,
+          sourcePath: targetReal,
+          sourceMtimeMs: targetStat.mtimeMs,
+          sourceSize: targetStat.size,
+        });
+      } else if (targetStat.isDirectory()) {
+        await walkRegularFiles(
+          targetReal,
+          entryRel,
+          allowedRoots,
+          out,
+          depth + 1,
+        );
+      }
+      continue;
+    }
+    if (linkInfo.isFile()) {
+      out.push({
+        targetRelPath: entryRel,
+        sourcePath: resolve(entryPath),
+        sourceMtimeMs: linkInfo.mtimeMs,
+        sourceSize: linkInfo.size,
+      });
+    } else if (linkInfo.isDirectory()) {
+      await walkRegularFiles(entryPath, entryRel, allowedRoots, out, depth + 1);
+    }
+  }
+}
+
+async function collectAllowedFiles(
+  runtime: IsolatedProfileRuntime,
+  hostHomeDir: string,
+  hostEnv: NodeJS.ProcessEnv | undefined,
+  profileDir: string,
+  resolvedProfileDir: string,
+): Promise<SharedFileSpec[]> {
+  const rule = SHARED_ASSET_RULES[runtime];
+  const agentHostRoot = hostConfigRoot(
+    runtime,
+    hostHomeDir,
+    hostEnv,
+    profileDir,
+  );
+  const resolvedHostRoot = await resolveSafePath(agentHostRoot);
+  const resolvedAgentsSkills = await resolveSafePath(
+    join(hostHomeDir, ".agents", "skills"),
+  );
+  // Allow host runtime root and Yuki's `~/.agents/skills` canonical skill store.
+  const allowedRoots = [resolvedHostRoot, resolvedAgentsSkills];
+  const files: SharedFileSpec[] = [];
+
+  // 1. Allowlisted instruction file (`CLAUDE.md` / `AGENTS.md`).
+  const instrPath = join(agentHostRoot, rule.instructionFile);
+  const instrLstat = await ifPresent(lstat(instrPath));
+  if (instrLstat) {
+    const resolvedInstr = await ifPresent(realpath(instrPath));
+    const instrStat = resolvedInstr
+      ? await ifPresent(stat(resolvedInstr))
+      : undefined;
+    if (
+      resolvedInstr &&
+      instrStat?.isFile() &&
+      !isWithinDirectory(profileDir, resolvedInstr) &&
+      !isWithinDirectory(resolvedProfileDir, resolvedInstr) &&
+      (!instrLstat.isSymbolicLink() ||
+        allowedRoots.some((root) => isWithinDirectory(root, resolvedInstr)))
+    ) {
+      files.push({
+        targetRelPath: rule.instructionFile,
+        sourcePath: resolvedInstr,
+        sourceMtimeMs: instrStat.mtimeMs,
+        sourceSize: instrStat.size,
+      });
+    }
+  }
+
+  // 2. Allowlisted `skills/` directory.
+  const skillsRoot = join(agentHostRoot, "skills");
+  const skillsLstat = await ifPresent(lstat(skillsRoot));
+  if (!skillsLstat) return files;
+  const resolvedSkillsRoot = await ifPresent(realpath(skillsRoot));
+  if (
+    !resolvedSkillsRoot ||
+    isWithinDirectory(profileDir, resolvedSkillsRoot) ||
+    isWithinDirectory(resolvedProfileDir, resolvedSkillsRoot)
+  ) {
+    return files;
+  }
+  if (
+    skillsLstat.isSymbolicLink() &&
+    !allowedRoots.some((root) => isWithinDirectory(root, resolvedSkillsRoot))
+  ) {
+    return files;
+  }
+
+  if (rule.skipDotTopSkills) {
+    const topItems = await ifPresent(
+      readdir(resolvedSkillsRoot, { withFileTypes: true }),
+    );
+    if (!topItems) return files;
+    for (const item of topItems) {
+      if (item.name === ".system" || item.name.startsWith(".")) continue;
+      const itemPath = join(resolvedSkillsRoot, item.name);
+      const itemLstat = await ifPresent(lstat(itemPath));
+      if (!itemLstat) continue;
+      const itemReal = await ifPresent(realpath(itemPath));
+      if (!itemReal) continue;
+      if (
+        itemLstat.isSymbolicLink() &&
+        !allowedRoots.some((root) => isWithinDirectory(root, itemReal))
+      ) {
+        continue;
+      }
+      const itemStat = await ifPresent(stat(itemReal));
+      if (!itemStat?.isDirectory()) continue;
+      await walkRegularFiles(
+        itemReal,
+        join("skills", item.name),
+        allowedRoots,
+        files,
+      );
+    }
+  } else {
+    await walkRegularFiles(resolvedSkillsRoot, "skills", allowedRoots, files);
+  }
+
+  return files;
+}
+
+async function matchesManagedCopy(
   destination: string,
   existing: Stats,
   marker: SharedAssetMarker,
 ): Promise<boolean> {
-  if (marker.kind === "copy") {
-    if (!existing.isFile() || existing.isSymbolicLink()) return false;
-    return (await sha256File(destination)) === marker.sha256;
-  }
-  if (!existing.isSymbolicLink()) return false;
-  const linkTarget = await ifPresent(readlink(destination));
-  if (!linkTarget) return false;
-  return (
-    resolve(dirname(destination), linkTarget) === resolve(marker.sourcePath)
-  );
+  if (!existing.isFile() || existing.isSymbolicLink()) return false;
+  return (await sha256File(destination)) === marker.sha256;
 }
 
 async function pruneEmptyParents(
@@ -272,111 +408,67 @@ async function removeManagedEntry(
   markerPath: string,
   marker: SharedAssetMarker,
 ): Promise<void> {
-  const destination = resolveTargetInsideHome(
+  const destination = await resolveTargetInsideHome(
     profileHome,
     marker.targetRelPath,
   );
   const existing = await ifPresent(lstat(destination));
-  if (
-    existing &&
-    (await matchesManagedDestination(destination, existing, marker))
-  ) {
-    await rm(destination, { force: true, recursive: existing.isDirectory() });
+  if (existing && (await matchesManagedCopy(destination, existing, marker))) {
+    // Restore write bit temporarily if read-only so unlinking succeeds on Windows.
+    await chmod(destination, 0o600).catch(() => undefined);
+    await rm(destination, { force: true });
     await pruneEmptyParents(destination, profileHome);
   }
   await rm(markerPath, { force: true });
 }
 
-async function readAllMarkers(
+async function readAllMarkersStrict(
   markersDir: string,
 ): Promise<{ markerPath: string; marker: SharedAssetMarker }[]> {
   const entries = await ifPresent(readdir(markersDir, { withFileTypes: true }));
   if (!entries) return [];
   const results: { markerPath: string; marker: SharedAssetMarker }[] = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    if (!entry.name.endsWith(".json")) continue;
     const markerPath = join(markersDir, entry.name);
-    const marker = await readMarkerFile(markerPath);
-    if (marker) results.push({ markerPath, marker });
+    const marker = await readMarkerFileStrict(markerPath);
+    results.push({ markerPath, marker });
   }
   return results;
 }
 
 async function copyFileAndWriteMarker(
-  entry: SharedAssetEntrySpec,
+  entry: SharedFileSpec,
   destination: string,
   markerPath: string,
-  sourceStats: Stats,
 ): Promise<void> {
+  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   const sha256 = await sha256File(entry.sourcePath);
-  await copyFile(entry.sourcePath, destination);
+  // Write ownership marker first so a failure cannot leave an untracked file behind.
   await writeJsonAtomic(markerPath, {
     kind: "copy",
     targetRelPath: entry.targetRelPath,
     sourcePath: entry.sourcePath,
     sha256,
-    sourceMtimeMs: sourceStats.mtimeMs,
-    sourceSize: sourceStats.size,
-  });
-}
-
-async function materializeEntry(options: {
-  readonly entry: SharedAssetEntrySpec;
-  readonly destination: string;
-  readonly markerPath: string;
-  readonly platform: NodeJS.Platform;
-  readonly symlinkImpl: typeof symlink;
-}): Promise<void> {
-  const { entry, destination, markerPath, platform, symlinkImpl } = options;
-  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-  if (entry.entryType === "dir") {
-    const linkKind = platform === "win32" ? "junction" : "dir";
-    try {
-      await symlinkImpl(entry.sourcePath, destination, linkKind);
-    } catch (error) {
-      const code = errnoCode(error);
-      if (code === "EEXIST") return;
-      if (platform === "win32" && (code === "EPERM" || code === "EACCES")) {
-        return;
-      }
-      throw error;
-    }
-    const created = await ifPresent(lstat(destination));
-    if (created?.isSymbolicLink()) {
-      await writeJsonAtomic(markerPath, {
-        kind: platform === "win32" ? "junction" : "symlink",
-        targetRelPath: entry.targetRelPath,
-        sourcePath: entry.sourcePath,
-      });
-    }
-    return;
-  }
-
+    sourceMtimeMs: entry.sourceMtimeMs,
+    sourceSize: entry.sourceSize,
+  } satisfies SharedAssetMarker);
   try {
-    await symlinkImpl(entry.sourcePath, destination, "file");
-    const created = await ifPresent(lstat(destination));
-    if (created?.isSymbolicLink()) {
-      await writeJsonAtomic(markerPath, {
-        kind: "symlink",
-        targetRelPath: entry.targetRelPath,
-        sourcePath: entry.sourcePath,
-      });
+    await chmod(destination, 0o600).catch(() => undefined);
+    await copyFile(entry.sourcePath, destination);
+    if (process.platform !== "win32") {
+      await chmod(destination, 0o444).catch(() => undefined);
     }
-    return;
   } catch (error) {
-    const code = errnoCode(error);
-    if (code === "EEXIST") return;
-    if (code !== "EPERM" && code !== "EACCES") throw error;
+    await rm(markerPath, { force: true }).catch(() => undefined);
+    throw error;
   }
-
-  const sourceStats = await ifPresent(stat(entry.sourcePath));
-  if (!sourceStats?.isFile()) return;
-  await copyFileAndWriteMarker(entry, destination, markerPath, sourceStats);
 }
 
 /**
  * Synchronize allowlisted read-only host skills and instruction files into an
- * isolated profile home while keeping ownership markers outside `profileHome`.
+ * isolated profile home as verified snapshots while keeping ownership markers
+ * outside `profileHome`.
  */
 export async function syncAgentProfileSharedAssets(
   options: SyncAgentProfileSharedAssetsOptions,
@@ -390,40 +482,29 @@ export async function syncAgentProfileSharedAssets(
   await ensureNotSymlinkDir(markersDir);
 
   if (!options.enabled) {
-    const existingMarkers = await readAllMarkers(markersDir);
+    const existingMarkers = await readAllMarkersStrict(markersDir);
     for (const { markerPath, marker } of existingMarkers) {
       await removeManagedEntry(profileHome, markerPath, marker);
     }
     return;
   }
 
-  const platform = options.platform ?? process.platform;
-  const symlinkImpl = options.createSymlink ?? symlink;
   const hostHomeDir = resolve(options.hostHomeDir ?? homedir());
   const resolvedProfileDir = await resolveSafePath(profileDir);
-  const candidates = await collectAllowedEntries(options.runtime, hostHomeDir);
+  const candidates = await collectAllowedFiles(
+    options.runtime,
+    hostHomeDir,
+    options.hostEnv,
+    profileDir,
+    resolvedProfileDir,
+  );
 
-  const activeEntries = new Map<string, SharedAssetEntrySpec>();
+  const activeEntries = new Map<string, SharedFileSpec>();
   for (const entry of candidates) {
-    const sourceStats = await ifPresent(stat(entry.sourcePath));
-    if (!sourceStats) continue;
-    if (entry.entryType === "file" && !sourceStats.isFile()) continue;
-    if (entry.entryType === "dir" && !sourceStats.isDirectory()) continue;
-
-    const resolvedSource = await resolveSafePath(entry.sourcePath);
-    if (
-      isWithinDirectory(profileDir, resolvedSource) ||
-      isWithinDirectory(resolvedProfileDir, resolvedSource)
-    ) {
-      continue;
-    }
-    activeEntries.set(entry.targetRelPath, {
-      ...entry,
-      sourcePath: resolve(entry.sourcePath),
-    });
+    activeEntries.set(entry.targetRelPath, entry);
   }
 
-  const existingMarkers = await readAllMarkers(markersDir);
+  const existingMarkers = await readAllMarkersStrict(markersDir);
   const existingMarkerByRelPath = new Map(
     existingMarkers.map((item) => [item.marker.targetRelPath, item]),
   );
@@ -442,7 +523,7 @@ export async function syncAgentProfileSharedAssets(
   await mkdir(markersDir, { recursive: true, mode: 0o700 });
 
   for (const entry of activeEntries.values()) {
-    const destination = resolveTargetInsideHome(
+    const destination = await resolveTargetInsideHome(
       profileHome,
       entry.targetRelPath,
     );
@@ -452,50 +533,30 @@ export async function syncAgentProfileSharedAssets(
 
     if (!markerRecord) {
       if (existing) {
-        // Never overwrite native or user-created files/directories without a Yuki marker.
+        // Never overwrite native or user-created files without a Yuki marker.
         continue;
       }
-      await materializeEntry({
-        entry,
-        destination,
-        markerPath,
-        platform,
-        symlinkImpl,
-      });
+      await copyFileAndWriteMarker(entry, destination, markerPath);
       continue;
     }
 
     if (!existing) {
-      await materializeEntry({
-        entry,
-        destination,
-        markerPath,
-        platform,
-        symlinkImpl,
-      });
+      await copyFileAndWriteMarker(entry, destination, markerPath);
       continue;
     }
 
-    if (markerRecord.marker.kind === "copy" && entry.entryType === "file") {
-      const sourceStats = await ifPresent(stat(entry.sourcePath));
-      if (!sourceStats?.isFile()) continue;
-      if (
-        markerRecord.marker.sourceMtimeMs === sourceStats.mtimeMs &&
-        markerRecord.marker.sourceSize === sourceStats.size
-      ) {
-        continue;
-      }
-      if (
-        !(await matchesManagedDestination(
-          destination,
-          existing,
-          markerRecord.marker,
-        ))
-      ) {
-        // Destination copy was modified locally inside the profile; leave it untouched.
-        continue;
-      }
-      await copyFileAndWriteMarker(entry, destination, markerPath, sourceStats);
+    if (
+      markerRecord.marker.sourceMtimeMs === entry.sourceMtimeMs &&
+      markerRecord.marker.sourceSize === entry.sourceSize
+    ) {
+      continue;
     }
+    if (
+      !(await matchesManagedCopy(destination, existing, markerRecord.marker))
+    ) {
+      // Destination copy was modified locally inside the profile; leave it untouched.
+      continue;
+    }
+    await copyFileAndWriteMarker(entry, destination, markerPath);
   }
 }

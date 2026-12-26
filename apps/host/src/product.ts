@@ -108,6 +108,7 @@ import type { RustAccelerationService } from "./rust-acceleration";
 import { RuntimeProfiles } from "./runtime-profiles";
 import {
   accountUsageOf,
+  applyProfileEnvOverlay,
   magpieCards,
   RUNTIME_UNNAMED,
   RuntimeAdmin,
@@ -1127,6 +1128,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ssh,
     primaryMachineId: primary.id,
     dataDir: deps.dataDir,
+    runtimeProfiles,
     runtimeOf: (runtimeId) => runtimes.seats.get(runtimeId)?.runtime,
     now: deps.now,
     timer: deps.timer,
@@ -1347,12 +1349,27 @@ export function registerProduct(deps: ProductDeps): Product {
       result: import("@yuki/client-contracts").RuntimeAdminResult,
     ) => {
       if (
-        isSubscriptionSource(runtimeId) &&
         result.kind === "done" &&
         (result.status === "logged_in" || result.status === "logged_out")
       ) {
-        subscription.invalidate(targetMachineId, runtimeId, profile?.id);
-        wire.pushNow("subscription");
+        void sessions
+          .releaseProfile(targetMachineId, runtimeId, profile?.id ?? null)
+          .catch(() => undefined);
+        if (isSubscriptionSource(runtimeId)) {
+          subscription.invalidate(targetMachineId, runtimeId, profile?.id);
+          wire.pushNow("subscription");
+          if (result.status === "logged_in") {
+            void subscription
+              .refresh({
+                machineId: targetMachineId,
+                source: runtimeId,
+                ...(profile === undefined ? {} : { profileId: profile.id }),
+                force: true,
+              })
+              .then(() => wire.pushNow("subscription"))
+              .catch(() => undefined);
+          }
+        }
       }
       return result;
     };
@@ -1393,6 +1410,17 @@ export function registerProduct(deps: ProductDeps): Product {
     if (!runtime)
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
     if (profile !== undefined) {
+      if (
+        request.action === "poll" ||
+        request.action === "answer" ||
+        request.action === "cancel"
+      ) {
+        return after(
+          await admin.runValidated(runtime, request, {
+            profileId: profile.id,
+          }),
+        );
+      }
       const prepared = await runtimeProfiles.prepareLocal(profile, {
         scrubProcessInjection: true,
       });
@@ -1428,7 +1456,7 @@ export function registerProduct(deps: ProductDeps): Product {
     publish(
       wire,
       "runtimeProfiles",
-      { list: () => runtimeProfiles.list() },
+      { list: () => runtimeProfiles.list({ includeDeleting: true }) },
       { eager: true },
     ),
     op(
@@ -1466,6 +1494,12 @@ export function registerProduct(deps: ProductDeps): Product {
         if (isSubscriptionSource(profile.runtime)) {
           wire.pushNow("subscription");
         }
+        if (
+          sharedHostAssets !== undefined &&
+          profile.machineId !== primary.id
+        ) {
+          void schedules.syncMachine(profile.machineId).catch(() => undefined);
+        }
         return { profile };
       },
       { unordered: true },
@@ -1476,27 +1510,63 @@ export function registerProduct(deps: ProductDeps): Product {
       "delete",
       async (args) => {
         const profileId = args.string("profileId");
-        const { record, credentialsCleared } = await runtimeProfiles.delete(
-          profileId,
-          {
+        const force = args.optionalBoolean("force") === true;
+        const { record, credentialsCleared, cleanupStatus } =
+          await runtimeProfiles.delete(profileId, {
+            force,
             isRuntimeOnlyAgent: (agentId) => bindings.has(agentId),
+            checkDefaultReferences: (agentIds) => {
+              const idSet = new Set(agentIds);
+              const door = globalLeader();
+              if (door && idSet.has(door.agentId)) {
+                return "This account is used by the global Leader. Switch the global Leader configuration first.";
+              }
+              const defAgent = defaultAgent();
+              const usedIn = [
+                typeof defAgent === "string" && idSet.has(defAgent)
+                  ? "default agent"
+                  : undefined,
+                namingSettings(settings).agentId &&
+                idSet.has(namingSettings(settings).agentId!)
+                  ? "chat naming"
+                  : undefined,
+                memory.view().agentId && idSet.has(memory.view().agentId!)
+                  ? "memory"
+                  : undefined,
+                projects
+                  .list()
+                  .some((p) =>
+                    p.machineConfigs.some(
+                      (c) => c.defaultAgentId && idSet.has(c.defaultAgentId),
+                    ),
+                  )
+                  ? "project defaults"
+                  : undefined,
+              ].filter((one): one is string => one !== undefined);
+              if (usedIn.length > 0) {
+                return `This account is used by ${usedIn.join(", ")}. Switch those settings first.`;
+              }
+              return undefined;
+            },
             releaseBoundAgents: async (agentIds) => {
               for (const id of agentIds) {
                 sessions.retireAgent(id);
                 await sessions.releaseAgent(id);
               }
             },
-            beforeLocalRemove: (target) => {
-              admin.cancelProfile(target.runtime, target.id);
+            beforeLocalRemove: async (target) => {
+              await admin.cancelProfile(target.runtime, target.id);
             },
-          },
-        );
+          });
         if (isSubscriptionSource(record.runtime)) {
           subscription.invalidate(record.machineId, record.runtime, record.id);
           wire.pushNow("subscription");
         }
+        if (record.machineId !== primary.id) {
+          void schedules.syncMachine(record.machineId).catch(() => undefined);
+        }
         wire.pushNow("runtimeProfiles");
-        return { profileId: record.id, credentialsCleared };
+        return { profileId: record.id, credentialsCleared, cleanupStatus };
       },
       { unordered: true },
     ),
@@ -1806,9 +1876,10 @@ export function registerProduct(deps: ProductDeps): Product {
       if (
         after.runtime !== before.runtime ||
         (after.profileId ?? null) !== (before.profileId ?? null)
-      )
+      ) {
         sessions.retireAgent(agentId);
-      else if (
+        await sessions.releaseAgent(agentId);
+      } else if (
         after.instructions !== before.instructions &&
         after.model === before.model &&
         after.thinkingLevel === before.thinkingLevel
@@ -3520,15 +3591,64 @@ export function registerProduct(deps: ProductDeps): Product {
           const runtimeId = args.optionalString("runtime") ?? source.runtime;
           const runtime = await sessions.runtimeForSubagent(machine, runtimeId);
           if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+          let remoteProfile:
+            | { readonly id: string; readonly sharedHostAssets?: boolean }
+            | undefined;
+          let localProfileId: string | undefined;
+          let localProfileEnv:
+            | import("@yuki/runtimes").ProfileEnvOverlay
+            | undefined;
+          if (agent.profileId && runtimeId === source.runtime) {
+            const profile = runtimeProfiles.requireFor(
+              agent.profileId,
+              machine,
+              runtimeId,
+            );
+            const isSsh =
+              runtime instanceof ThinRuntime &&
+              runtime.runtimes.machineId !== primary.id;
+            if (isSsh) {
+              remoteProfile = {
+                id: profile.id,
+                sharedHostAssets: profile.sharedHostAssets,
+              };
+            } else {
+              const prepared = await runtimeProfiles.prepareLocal(profile);
+              localProfileId = profile.id;
+              localProfileEnv = prepared.env;
+            }
+          }
+          const withLocalEnv = <R extends typeof runtime>(base: R): R =>
+            localProfileEnv === undefined
+              ? base
+              : Object.assign(Object.create(base) as R, {
+                  session: async (
+                    installation: Parameters<R["session"]>[0],
+                    options: Parameters<R["session"]>[1],
+                  ) =>
+                    await base.session(installation, {
+                      ...options,
+                      env: applyProfileEnvOverlay(options.env, localProfileEnv),
+                    }),
+                });
           const id = await live.children.spawn(
-            runtime,
+            withLocalEnv(runtime),
             source.cwd,
             runtimeId === source.runtime ? source.model : null,
             task,
             runtime instanceof ThinRuntime
               ? {
                   forHostId: (childId) =>
-                    runtime.forHostId(`subagent:${source.id}:${childId}`),
+                    withLocalEnv(
+                      runtime.forHostId(
+                        `subagent:${source.id}:${childId}`,
+                        remoteProfile
+                          ? { profile: remoteProfile }
+                          : localProfileId
+                            ? { profileId: localProfileId }
+                            : undefined,
+                      ),
+                    ),
                 }
               : undefined,
           );

@@ -637,6 +637,12 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
   );
 }
 
+type SubscriptionTarget = {
+  source: SubscriptionSource;
+  profileId?: string;
+  key: string;
+};
+
 export function SubscriptionBar(props: {
   taskId?: string | null | undefined;
   conversationId?: string | null | undefined;
@@ -663,11 +669,7 @@ export function SubscriptionBar(props: {
   const barHovered = signal(false);
   const overviewOpen = signal(false);
   const displayedMachineId = signal<string | undefined>(undefined);
-  const selected = signal<{
-    source: SubscriptionSource;
-    profileId?: string;
-    key: string;
-  } | null>(null);
+  const selected = signal<SubscriptionTarget | null>(null);
   const busy = signal<string[]>([]);
   const failed = signal<string | null>(null);
   const stripMotion = passing();
@@ -878,11 +880,7 @@ export function SubscriptionBar(props: {
     }
   }
 
-  async function refreshSource(target: {
-    source: SubscriptionSource;
-    profileId?: string;
-    key: string;
-  }): Promise<void> {
+  async function refreshSource(target: SubscriptionTarget): Promise<void> {
     const machineId = displayedMachineId();
     if (!machineId || !online() || busy().includes(target.key)) return;
     const request = generationOf(machineId);

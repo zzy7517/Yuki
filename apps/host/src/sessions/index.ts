@@ -3930,6 +3930,7 @@ export class Sessions {
       replayFromSeq: taken.replayFromSeq,
       directories: taken.additionalDirectories,
       rustSignature: taken.rustSignature,
+      profileId: taken.profileId ?? null,
       leader: this.isLeader(record),
       resumed: true,
       instructed: true,
@@ -4558,6 +4559,30 @@ export class Sessions {
     await Promise.all(
       [...this.#live.values()]
         .filter((one) => one.record.agentId === agentId && !keep.includes(one))
+        .map((one) => this.#letGo(one)),
+    );
+  }
+
+  /**
+   * Release idle live CLI processes matching `(machineId, runtime, profileId)`
+   * so re-login / logout takes effect on the next turn without interrupting
+   * an active turn in flight.
+   */
+  async releaseProfile(
+    machineId: string,
+    runtime: string,
+    profileId: string | null,
+  ): Promise<void> {
+    await Promise.all(
+      [...this.#live.values()]
+        .filter((one) => {
+          if (one.running || one.hasWork) return false;
+          if (one.record.runtime !== runtime) return false;
+          if (one.profileId !== profileId) return false;
+          const liveMachine =
+            this.#agentOf(one.record.agentId)?.machineId ?? this.#primary.id;
+          return liveMachine === machineId;
+        })
         .map((one) => this.#letGo(one)),
     );
   }
@@ -5460,6 +5485,7 @@ export class Sessions {
           record,
           rust,
           remoteProfileRef,
+          agent.profileId ?? undefined,
         );
       } catch (error) {
         if (record.nativeId === null || !isUnlistedResume(error))
@@ -5492,6 +5518,7 @@ export class Sessions {
           record,
           rust,
           remoteProfileRef,
+          agent.profileId ?? undefined,
         );
       }
     } catch (error) {
@@ -5855,6 +5882,7 @@ export class Sessions {
     record: SessionRecord,
     rust: ProjectRustResolution,
     remoteProfile?: RemoteProfileRef,
+    localProfileId?: string,
   ): Promise<{
     session: Session;
     instructed: boolean;
@@ -5883,6 +5911,9 @@ export class Sessions {
               ...(remoteProfile === undefined
                 ? {}
                 : { profile: remoteProfile }),
+              ...(remoteProfile === undefined && localProfileId !== undefined
+                ? { profileId: localProfileId }
+                : {}),
               rustSignature: rust.signature,
               runtimeLibrary:
                 isSsh &&
@@ -6308,9 +6339,26 @@ export class Sessions {
     const root = record.nativeId;
     if (record.runtime !== "codex" || !root) return;
     try {
+      const profileId = this.#agentOf(record.agentId)?.profileId ?? null;
+      const localCodexHome =
+        !remote && profileId && this.#runtimeProfiles
+          ? await this.#runtimeProfiles.existingLocalHome("codex", profileId)
+          : undefined;
       const requests = remote
-        ? await remote.rpc("session.nativeUsage", { sessionId: root }, 10_000)
-        : await nativeUsage(record.runtime, root, session);
+        ? await remote.rpc(
+            "session.nativeUsage",
+            {
+              sessionId: root,
+              ...(profileId === null ? {} : { profileId }),
+            },
+            10_000,
+          )
+        : await nativeUsage(
+            record.runtime,
+            root,
+            session,
+            ...(localCodexHome === undefined ? [] : [localCodexHome]),
+          );
       if (
         record.nativeId !== root ||
         !requests.length ||

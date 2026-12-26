@@ -297,6 +297,8 @@ export interface Methods extends BrowserMethods {
       readonly runtimeId: string;
       readonly request: import("@yuki/client-contracts").RuntimeAdminRequest;
       readonly profile?: RemoteProfileRef;
+      /** Optional opaque profile identity tag for local broker sessions prepared by the host. */
+      readonly profileId?: string;
     },
     import("@yuki/client-contracts").RuntimeAdminResult,
     typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
@@ -314,8 +316,13 @@ export interface Methods extends BrowserMethods {
     {
       readonly runtimeId: string;
       readonly profileId: string;
+      readonly force?: boolean;
     },
-    { readonly removed: boolean; readonly credentialsCleared: boolean },
+    {
+      readonly removed: boolean;
+      readonly credentialsCleared: boolean;
+      readonly cleanupStatus?: "cleared" | "unverified" | "failed";
+    },
     typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
   >;
   /** Detect Magpie and optionally read only saved, redacted subscription windows. */
@@ -336,6 +343,8 @@ export interface Methods extends BrowserMethods {
       readonly runtimeId: string;
       readonly timeoutMs?: number;
       readonly profile?: RemoteProfileRef;
+      /** Optional opaque profile identity tag for local broker sessions prepared by the host. */
+      readonly profileId?: string;
     },
     import("@yuki/runtimes").AccountRead,
     typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
@@ -380,7 +389,7 @@ export interface Methods extends BrowserMethods {
   >;
   /** The execution machine extracts accounting fields. No paths or raw logs cross SSH. */
   readonly "session.nativeUsage": Method<
-    { readonly sessionId: string },
+    { readonly sessionId: string; readonly profileId?: string },
     readonly import("@yuki/runtimes").NativeUsage[],
     typeof ErrorCode.unknown_session
   >;
@@ -989,6 +998,8 @@ export interface Attached {
   /** Preserve the launch settings used to decide whether the process can be reused. */
   readonly additionalDirectories?: readonly string[];
   readonly rustSignature?: string;
+  /** Isolated account profile id bound to the live session (absent for host default). */
+  readonly profileId?: string | null;
   /** Outstanding tasks that predate the retained stream. Never transcript or usage. */
   readonly nativeWorkPrefix?: readonly Extract<
     import("@botiverse/oar").Event,
@@ -1114,6 +1125,8 @@ export type SessionOpening = {
   readonly placement?: "auto" | "shared" | "isolated";
   /** Isolated account profile to resolve on the execution machine. */
   readonly profile?: RemoteProfileRef;
+  /** Optional opaque profile identity tag for local broker sessions prepared by the host. */
+  readonly profileId?: string;
   /** What the runtime is there, as `runtime.inventory` said of it. */
   readonly installation: unknown;
   readonly options?: SessionOptions;

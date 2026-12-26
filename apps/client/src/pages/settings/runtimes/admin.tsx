@@ -102,13 +102,17 @@ export function RuntimeAdminPanel(props: {
   };
   async function run(request: RuntimeAdminRequest) {
     if (busy() || disposed) return;
+    const polling = request.action === "poll";
+    const previousPromptId = pending()?.prompt?.id;
     busy.set(true);
     clearTimeout(timer);
-    confirm.set(undefined);
-    answer.set("");
-    choices.set(undefined);
-    notice.set("");
-    error.set("");
+    if (!polling) {
+      confirm.set(undefined);
+      answer.set("");
+      choices.set(undefined);
+      notice.set("");
+      error.set("");
+    }
     try {
       const value = await send(request);
       if (disposed) {
@@ -120,6 +124,9 @@ export function RuntimeAdminPanel(props: {
         return;
       }
       pending.set(value.kind === "pending" ? value : undefined);
+      if (value.kind !== "pending" || value.prompt?.id !== previousPromptId) {
+        answer.set("");
+      }
       switch (value.kind) {
         case "plan":
           confirm.set({
@@ -147,11 +154,12 @@ export function RuntimeAdminPanel(props: {
           choices.set(value);
           break;
         case "pending":
-          if (!value.prompt)
-            timer = setTimeout(
-              () => void run({ action: "poll", ticket: value.ticket }),
-              1100,
-            );
+          // Keep polling even while a manual-code prompt is shown so callback
+          // completion, process failures, or timeouts still settle cleanly.
+          timer = setTimeout(
+            () => void run({ action: "poll", ticket: value.ticket }),
+            1100,
+          );
           break;
         case "done":
           notice.set(

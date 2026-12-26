@@ -6,6 +6,7 @@ import type {
   RuntimeProfileView,
 } from "@yuki/client-contracts";
 import { effect, signal } from "nsh";
+import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { askRuntimes, RUNTIMES_TIMEOUT_MS } from "./status";
@@ -41,10 +42,9 @@ const messageOf = (host: ReturnType<typeof useHost>, error: unknown) =>
  */
 export function createRuntimeListing() {
   const host = useHost();
+  const features = useFeatures();
   follow(() => "machines");
-  follow(() =>
-    host.can("runtimeProfiles.create") ? "runtimeProfiles" : undefined,
-  );
+  follow(() => (features.runtimeProfiles() ? "runtimeProfiles" : undefined));
   /** By machine: undefined while it answers, null when it could not be asked. */
   const lists = signal<Record<string, AgentRuntimeInfo[] | null>>({});
   const probing = signal<Record<string, boolean>>({});

@@ -257,11 +257,16 @@ export function AgentGeneral(props: {
           <>
             <RuntimeHints
               runtimes={installed()}
-              chosen={selectedRuntime()}
+              chosen={
+                profileId() !== null &&
+                selectedRuntime()?.status === "unauthenticated"
+                  ? undefined
+                  : selectedRuntime()
+              }
               probing={probing()}
               error={probeError()}
               onMachine={sshMachineName()}
-              noneToRun={nothingToRunOn()}
+              noneToRun={profileId() !== null ? undefined : nothingToRunOn()}
               onRetry={() => void reprobe()}
               onRuntimes={props.onRuntimes}
             />

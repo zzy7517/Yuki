@@ -184,6 +184,7 @@ interface ResolvedTierChoice {
   readonly runtime: TaskDispatch["runtime"];
   readonly model: string | null;
   readonly thinkingLevel: TaskDispatch["thinkingLevel"];
+  readonly profileId?: string | null;
   readonly agentId?: string;
   readonly agentName?: string;
 }
@@ -207,6 +208,13 @@ async function drawTier(
   const available = new Set(
     rows.filter((row) => row.status === "available").map((row) => row.id),
   );
+  const installed = new Set(
+    rows
+      .filter(
+        (row) => row.status === "available" || row.status === "unauthenticated",
+      )
+      .map((row) => row.id),
+  );
   const availableChoices: ResolvedTierChoice[] = [];
   const configuredDescriptions = new Set<string>();
   for (const candidate of candidates) {
@@ -221,9 +229,14 @@ async function drawTier(
       if (
         agent.systemRole ||
         (agentMachine !== null && agentMachine !== targetMachineId) ||
-        !isAgentRuntime(agent.runtime) ||
-        !available.has(agent.runtime)
+        !isAgentRuntime(agent.runtime)
       ) {
+        continue;
+      }
+      const runtimeUsable =
+        available.has(agent.runtime) ||
+        (Boolean(agent.profileId) && installed.has(agent.runtime));
+      if (!runtimeUsable) {
         continue;
       }
       const isNamed = !bindings.has(agent.id);
@@ -234,15 +247,20 @@ async function drawTier(
           agent.thinkingLevel !== null && isThinkingLevel(agent.thinkingLevel)
             ? agent.thinkingLevel
             : null,
+        ...(!isNamed && agent.profileId ? { profileId: agent.profileId } : {}),
         ...(isNamed ? { agentId: agent.id, agentName: agent.name } : {}),
       });
     } else {
       configuredDescriptions.add(candidate.runtime);
-      if (!available.has(candidate.runtime)) continue;
+      const runtimeUsable =
+        available.has(candidate.runtime) ||
+        (Boolean(candidate.profileId) && installed.has(candidate.runtime));
+      if (!runtimeUsable) continue;
       availableChoices.push({
         runtime: candidate.runtime,
         model: modelId(candidate.runtime, candidate.model),
         thinkingLevel: candidate.thinkingLevel ?? null,
+        ...(candidate.profileId ? { profileId: candidate.profileId } : {}),
       });
     }
   }
@@ -264,6 +282,7 @@ async function drawTier(
     runtime: picked.runtime,
     model: picked.model,
     thinkingLevel: picked.thinkingLevel,
+    ...(picked.profileId ? { profileId: picked.profileId } : {}),
     ...(picked.agentId ? { agentId: picked.agentId } : {}),
     ...(picked.agentName ? { agentName: picked.agentName } : {}),
   };
@@ -274,8 +293,14 @@ function bindDispatch(
   dispatch: TaskDispatch,
   machineId: string,
 ) {
-  const { runtime, model, thinkingLevel } = dispatch;
-  return bindings.resolve({ runtime, model, thinkingLevel, machineId });
+  const { runtime, model, thinkingLevel, profileId } = dispatch;
+  return bindings.resolve({
+    runtime,
+    model,
+    thinkingLevel,
+    machineId,
+    ...(profileId ? { profileId } : {}),
+  });
 }
 
 export function workerRuntime(
@@ -565,6 +590,7 @@ export function reviewResolver(
     const main = agents.require(resolveAssignee(executor, agents) ?? executor);
     const target = main.machineId ?? primary;
     // A preference cannot enable a review. Explicit assignments and existing drafts win.
+    let savedBinding: ReturnType<Agents["get"]>;
     if (!keepChoice && usesDefaultReviewer(spec)) {
       const saved = readDefault(target);
       const agent =
@@ -574,14 +600,11 @@ export function reviewResolver(
         !agent.systemRole &&
         (agent.machineId ?? primary) === target
       ) {
-        spec = bindings.has(agent.id)
-          ? bugReviewSpec({
-              ...spec,
-              runtime: agent.runtime,
-              model: agent.model ?? undefined,
-              thinkingLevel: agent.thinkingLevel ?? undefined,
-            })!
-          : { ...spec, assignee: agent.id };
+        if (bindings.has(agent.id)) {
+          savedBinding = agent;
+        } else {
+          spec = { ...spec, assignee: agent.id };
+        }
       } else {
         const tier = saved && "tier" in saved ? saved.tier : taskTier;
         if (tier && routing.read(target)[tier]?.length) {
@@ -611,9 +634,10 @@ export function reviewResolver(
     // no authority to name an arbitrary runtime in a tool argument.
     const registered = named
       ? agents.require(named)
-      : usesDefaultReviewer(spec) && !isAgentRuntime(main.runtime)
-        ? main
-        : undefined;
+      : (savedBinding ??
+        (usesDefaultReviewer(spec) && !isAgentRuntime(main.runtime)
+          ? main
+          : undefined));
     const pickedAgent =
       dispatch?.agentId !== undefined
         ? agents.get(dispatch.agentId)
@@ -651,7 +675,10 @@ export function reviewResolver(
 export async function resolveExecutorSpec(
   bindings: Pick<RuntimeBindings, "resolve" | "has">,
   input: Input,
-  defaults: Pick<AgentSnapshot, "runtime" | "model" | "thinkingLevel">,
+  defaults: Pick<
+    AgentSnapshot,
+    "runtime" | "model" | "thinkingLevel" | "profileId"
+  >,
   targetMachineId: string,
   inheritDefaults: boolean,
 ) {
@@ -670,6 +697,7 @@ export async function resolveExecutorSpec(
   const thinkingLevel =
     read("thinkingLevel") ??
     (useDefault && model === defaults.model ? defaults.thinkingLevel : null);
+  const profileId = useDefault ? (defaults.profileId ?? null) : null;
   if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
     throw new Error("Unknown thinking level");
   return bindings.resolve({
@@ -677,5 +705,6 @@ export async function resolveExecutorSpec(
     machineId: targetMachineId,
     model,
     thinkingLevel,
+    ...(profileId === null ? {} : { profileId }),
   });
 }

@@ -870,14 +870,20 @@ export class ThinRuntime implements Runtime {
     await this.runtimes.open(this, installation, options, randomUUID());
 
   /** Return a ThinRuntime view that opens sessions under a deterministic `hostId` (used for tracked manual subagents). */
-  forHostId(hostId: string): Runtime {
+  forHostId(
+    hostId: string,
+    extra?: {
+      readonly profile?: RemoteProfileRef;
+      readonly profileId?: string;
+    },
+  ): Runtime {
     const base = this;
     return Object.assign(Object.create(base) as ThinRuntime, {
       session: async (
         installation: AvailableInstallation,
         options: SessionOptions,
       ): Promise<Session> =>
-        await base.runtimes.open(base, installation, options, hostId),
+        await base.runtimes.open(base, installation, options, hostId, extra),
     });
   }
 }
@@ -886,6 +892,7 @@ export class ThinRuntime implements Runtime {
 export interface Taken {
   readonly additionalDirectories: Attached["additionalDirectories"];
   readonly rustSignature: Attached["rustSignature"];
+  readonly profileId?: string | null;
   readonly nativeWorkPrefix?: Attached["nativeWorkPrefix"];
   /** Earliest record seq present in the remote replay window (`attached.fromSeq + 1`). */
   readonly replayFromSeq?: number | undefined;
@@ -1285,6 +1292,7 @@ export class RemoteRuntimes {
       readonly rustSignature?: string;
       readonly runtimeLibrary?: boolean;
       readonly profile?: RemoteProfileRef;
+      readonly profileId?: string;
       readonly rustAcceleration?: {
         readonly enabled: boolean;
         readonly includePromptHint?: boolean;
@@ -1342,6 +1350,9 @@ export class RemoteRuntimes {
             : {}),
           mcp: bridges.map(({ name, bridgeId }) => ({ name, bridgeId })),
           ...(extra?.profile === undefined ? {} : { profile: extra.profile }),
+          ...(extra?.profile === undefined && extra?.profileId !== undefined
+            ? { profileId: extra.profileId }
+            : {}),
           ...(extra?.rustAcceleration === undefined
             ? {}
             : { rustAcceleration: extra.rustAcceleration }),
@@ -1386,7 +1397,7 @@ export class RemoteRuntimes {
           { cause: error },
         );
       }
-      const expectedProfileId = extra?.profile?.id ?? null;
+      const expectedProfileId = extra?.profile?.id ?? extra?.profileId ?? null;
       if ((already.profileId ?? null) !== expectedProfileId) {
         throw new Error(
           "Existing SSH process belongs to a different account profile. Close that session and retry.",
@@ -1547,6 +1558,9 @@ export class RemoteRuntimes {
       replayFromSeq: attached.fromSeq + 1,
       additionalDirectories: attached.additionalDirectories,
       rustSignature: attached.rustSignature,
+      ...(attached.profileId === undefined
+        ? {}
+        : { profileId: attached.profileId }),
       dead: attached.dead,
       reason: attached.reason,
       underWay:

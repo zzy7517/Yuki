@@ -11,19 +11,14 @@ import {
   isIsolatedProfileRuntime,
   type IsolatedProfileRuntime,
 } from "@yuki/client-contracts";
-import { randomUUID } from "node:crypto";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { syncAgentProfileSharedAssets } from "./agent-profile-shared-assets";
+import {
+  enforcePrivateDirMode,
+  errnoCode,
+  writeJsonAtomic,
+} from "./profile-fs";
 
 declare const canonicalProfileHomeBrand: unique symbol;
 
@@ -43,9 +38,12 @@ export interface PreparedAgentProfile {
   readonly env: ProfileEnvOverlay;
 }
 
+export type ProfileCleanupStatus = "cleared" | "unverified" | "failed";
+
 export interface RemoveAgentProfileResult {
   readonly removed: boolean;
   readonly credentialsCleared: boolean;
+  readonly cleanupStatus: ProfileCleanupStatus;
 }
 
 export class ProfileStorageError extends Error {
@@ -92,7 +90,8 @@ export function canonicalizeProfileHomePath(
  * Per-runtime isolation policy: target config-dir env var, prefix sweep for
  * inherited ambient credentials/routing vars, binary locator vars to preserve,
  * and core explicit keys to scrub even when absent from `process.env` (e.g.
- * login-shell overlays).
+ * login-shell overlays). Target `envVar` is intentionally excluded from
+ * `explicitScrubKeys` so it is always inserted last in the overlay.
  */
 const PROFILE_ENV_POLICIES: Record<
   IsolatedProfileRuntime,
@@ -108,7 +107,6 @@ const PROFILE_ENV_POLICIES: Record<
     prefixPattern: /^(CLAUDE_|ANTHROPIC_)/i,
     preservedLocators: new Set(["CLAUDE_CODE_EXECUTABLE"]),
     explicitScrubKeys: [
-      "CLAUDE_CONFIG_DIR",
       "CLAUDE_SECURESTORAGE_CONFIG_DIR",
       "CLAUDE_CODE_OAUTH_TOKEN",
       "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
@@ -131,7 +129,6 @@ const PROFILE_ENV_POLICIES: Record<
     prefixPattern: /^(CODEX_|OPENAI_)/i,
     preservedLocators: new Set(["CODEX_PATH"]),
     explicitScrubKeys: [
-      "CODEX_HOME",
       "CODEX_API_KEY",
       "CODEX_ACCESS_TOKEN",
       "CODEX_CONFIG",
@@ -148,13 +145,17 @@ const PROFILE_ENV_POLICIES: Record<
     envVar: "GROK_HOME",
     prefixPattern: /^(GROK_|XAI_)/i,
     preservedLocators: new Set(["GROK_PATH", "GROK_DISABLE_AUTOUPDATER"]),
-    explicitScrubKeys: ["GROK_HOME", "XAI_API_KEY", "XAI_BASE_URL"],
+    explicitScrubKeys: ["XAI_API_KEY", "XAI_BASE_URL"],
   },
 };
 
 /**
  * Build an OAR `SessionOptions.env` overlay that isolates the given runtime to
  * `home` while scrubbing inherited OAuth/API-key/provider-routing variables.
+ *
+ * On Windows, OAR merges overlay keys sequentially and case-insensitively, so
+ * all `null` scrubs (including mixed-case variants such as `Codex_Home`) MUST
+ * precede the final canonical `policy.envVar` assignment.
  */
 export function buildProfileEnvOverlay(
   runtime: IsolatedProfileRuntime,
@@ -162,9 +163,11 @@ export function buildProfileEnvOverlay(
   options: {
     readonly inherited?: NodeJS.ProcessEnv;
     readonly scrubProcessInjection?: boolean;
+    readonly platform?: NodeJS.Platform;
   } = {},
 ): ProfileEnvOverlay {
   const inherited = options.inherited ?? process.env;
+  const platform = options.platform ?? process.platform;
   const overlay: ProfileEnvOverlay = {};
 
   if (options.scrubProcessInjection === true) {
@@ -176,12 +179,18 @@ export function buildProfileEnvOverlay(
   }
 
   const policy = PROFILE_ENV_POLICIES[runtime];
+  const targetUpper = policy.envVar.toUpperCase();
   for (const key of policy.explicitScrubKeys) overlay[key] = null;
   for (const key of Object.keys(inherited)) {
     if (
       policy.prefixPattern.test(key) &&
       !policy.preservedLocators.has(key.toUpperCase())
     ) {
+      if (platform === "win32" && key.toUpperCase() === targetUpper) {
+        // OAR's win32 merger deletes every case-variant before setting `policy.envVar` below.
+        continue;
+      }
+      if (key === policy.envVar) continue;
       overlay[key] = null;
     }
   }
@@ -193,16 +202,29 @@ export function buildProfileEnvOverlay(
  * Merge an existing session env overlay with an isolated profile overlay so the
  * profile's credential isolation and scrubbing always take precedence over
  * ambient/login-shell overrides while preserving unrelated session vars (such as
- * LayerFS or Rust build acceleration).
+ * LayerFS or Rust build acceleration) and key ordering on Windows.
  */
 export function applyProfileEnvOverlay(
   base: SessionOptions["env"],
   profileOverlay: ProfileEnvOverlay,
+  platform: NodeJS.Platform = process.platform,
 ): ProfileEnvOverlay {
-  return {
-    ...(base ?? {}),
-    ...profileOverlay,
-  };
+  const merged: ProfileEnvOverlay = {};
+  if (base) {
+    const overrideKeys =
+      platform === "win32"
+        ? new Set(Object.keys(profileOverlay).map((key) => key.toUpperCase()))
+        : new Set(Object.keys(profileOverlay));
+    for (const [key, value] of Object.entries(base)) {
+      const normalized = platform === "win32" ? key.toUpperCase() : key;
+      if (overrideKeys.has(normalized)) continue;
+      merged[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(profileOverlay)) {
+    merged[key] = value;
+  }
+  return merged;
 }
 
 class KeyedOperationLock {
@@ -231,15 +253,6 @@ interface StoredProfileRecord {
   readonly credentialsRemoved?: boolean;
 }
 
-/** @internal */
-export function errnoCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error
-    ? typeof (error as { code?: unknown }).code === "string"
-      ? (error as { code: string }).code
-      : undefined
-    : undefined;
-}
-
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await lstat(targetPath);
@@ -250,16 +263,10 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function ensurePrivateDirMode(dirPath: string): Promise<void> {
-  if (process.platform === "win32") return;
-  try {
-    await chmod(dirPath, 0o700);
-  } catch {
-    // Best-effort on filesystems that ignore POSIX mode bits.
-  }
-}
-
-async function ensurePrivateRoot(rootDir: string): Promise<string> {
+async function ensurePrivateRoot(
+  rootDir: string,
+  platform: NodeJS.Platform,
+): Promise<string> {
   const existing = await lstat(rootDir).catch((error: unknown) => {
     if (errnoCode(error) === "ENOENT") return undefined;
     throw error;
@@ -273,7 +280,11 @@ async function ensurePrivateRoot(rootDir: string): Promise<string> {
       "Agent profile storage root cannot be a symbolic link",
     );
   }
-  await ensurePrivateDirMode(rootDir);
+  await enforcePrivateDirMode(
+    rootDir,
+    (message) => new ProfileStorageError(message),
+    platform,
+  );
   return canonicalizeProfileHomePath(await realpath(rootDir));
 }
 
@@ -281,6 +292,7 @@ async function ensurePrivateChildDir(
   canonicalParent: string,
   childName: string,
   errorMessage: string,
+  platform: NodeJS.Platform,
 ): Promise<string> {
   const dirPath = path.join(canonicalParent, childName);
   await mkdir(dirPath, { mode: 0o700 }).catch((error: unknown) => {
@@ -294,25 +306,12 @@ async function ensurePrivateChildDir(
   if (resolved !== canonicalizeProfileHomePath(dirPath)) {
     throw new ProfileStorageError(errorMessage);
   }
-  await ensurePrivateDirMode(dirPath);
+  await enforcePrivateDirMode(
+    dirPath,
+    (message) => new ProfileStorageError(message),
+    platform,
+  );
   return resolved;
-}
-
-/** @internal */
-export async function writeJsonAtomic(
-  filePath: string,
-  payload: unknown,
-): Promise<void> {
-  const temporary = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(payload), {
-      flag: "wx",
-      mode: 0o600,
-    });
-    await rename(temporary, filePath);
-  } finally {
-    await rm(temporary, { force: true });
-  }
 }
 
 async function readProfileRecord(
@@ -369,15 +368,37 @@ export interface AgentProfileStoreOptions {
 export class AgentProfileStore {
   readonly #root: string;
   readonly #hostHomeDir: string | undefined;
-  readonly #platform: NodeJS.Platform | undefined;
+  readonly #platform: NodeJS.Platform;
   readonly #inheritedEnv: () => NodeJS.ProcessEnv;
   readonly #lock = new KeyedOperationLock();
 
   constructor(rootDir: string, options: AgentProfileStoreOptions = {}) {
     this.#root = rootDir;
     this.#hostHomeDir = options.hostHomeDir;
-    this.#platform = options.platform;
+    this.#platform = options.platform ?? process.platform;
     this.#inheritedEnv = options.inheritedEnv ?? (() => process.env);
+  }
+
+  /**
+   * Resolve the isolated home path for an existing active profile without
+   * creating directories or syncing shared assets (for read-only usage queries).
+   */
+  async existingHome(
+    runtime: IsolatedProfileRuntime,
+    profileId: string,
+  ): Promise<CanonicalProfileHome | undefined> {
+    if (!isIsolatedProfileRuntime(runtime) || !isValidProfileId(profileId)) {
+      return undefined;
+    }
+    if (!(await pathExists(this.#root))) return undefined;
+    const root = await ensurePrivateRoot(this.#root, this.#platform);
+    const homePath = path.join(root, runtime, profileId, "home");
+    const info = await lstat(homePath).catch((error: unknown) => {
+      if (errnoCode(error) === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) return undefined;
+    return canonicalizeProfileHomePath(await realpath(homePath));
   }
 
   async #profileDir(
@@ -392,16 +413,18 @@ export class AgentProfileStore {
     if (!isValidProfileId(profileId)) {
       throw new ProfileStorageError("Invalid agent profile identifier");
     }
-    const root = await ensurePrivateRoot(this.#root);
+    const root = await ensurePrivateRoot(this.#root, this.#platform);
     const runtimeRoot = await ensurePrivateChildDir(
       root,
       runtime,
       "Agent profile runtime directory is not a private directory",
+      this.#platform,
     );
     return await ensurePrivateChildDir(
       runtimeRoot,
       profileId,
       "Agent profile directory is not a private directory",
+      this.#platform,
     );
   }
 
@@ -442,23 +465,33 @@ export class AgentProfileStore {
         profileDir,
         "home",
         "Agent profile home is not a private directory",
+        this.#platform,
       )) as CanonicalProfileHome;
 
+      const inherited = this.#inheritedEnv();
       if (options.syncSharedAssets !== false) {
-        await syncAgentProfileSharedAssets({
-          runtime,
-          profileHome: home,
-          profileDir,
-          enabled: options.sharedHostAssets === true,
-          ...(this.#hostHomeDir === undefined
-            ? {}
-            : { hostHomeDir: this.#hostHomeDir }),
-          ...(this.#platform === undefined ? {} : { platform: this.#platform }),
-        });
+        try {
+          await syncAgentProfileSharedAssets({
+            runtime,
+            profileHome: home,
+            profileDir,
+            enabled: options.sharedHostAssets === true,
+            hostEnv: inherited,
+            ...(this.#hostHomeDir === undefined
+              ? {}
+              : { hostHomeDir: this.#hostHomeDir }),
+          });
+        } catch (error) {
+          if (error instanceof ProfileStorageError) throw error;
+          throw new ProfileStorageError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
 
       const env = buildProfileEnvOverlay(runtime, home, {
-        inherited: this.#inheritedEnv(),
+        inherited,
+        platform: this.#platform,
         ...(options.scrubProcessInjection === undefined
           ? {}
           : { scrubProcessInjection: options.scrubProcessInjection }),
@@ -470,8 +503,12 @@ export class AgentProfileStore {
 
   /**
    * Mark a profile removed, run the runtime's native logout inside its isolated
-   * environment (cleaning up macOS Keychain / keyring / OAuth tokens), and delete
-   * its `home/` and shared-asset markers while preserving conversation history in host DB.
+   * environment (cleaning up macOS Keychain / keyring / OAuth tokens), and wipe
+   * `home/` once logout is verified (or when `force` is requested).
+   *
+   * Never reports `credentialsCleared: true` when logout was skipped or failed;
+   * preserves `home/` on unverified/failed non-forced removal so a retry can
+   * still execute native logout against the canonical path hash.
    */
   async remove(
     runtime: IsolatedProfileRuntime,
@@ -479,6 +516,7 @@ export class AgentProfileStore {
     options: {
       readonly runtimeImpl?: Runtime;
       readonly timeoutMs?: number;
+      readonly force?: boolean;
     } = {},
   ): Promise<RemoveAgentProfileResult> {
     if (!isIsolatedProfileRuntime(runtime)) {
@@ -491,18 +529,30 @@ export class AgentProfileStore {
     }
     return await this.#lock.exclusive(`${runtime}:${profileId}`, async () => {
       if (!(await pathExists(this.#root))) {
-        return { removed: true, credentialsCleared: true };
+        return {
+          removed: options.force === true,
+          credentialsCleared: false,
+          cleanupStatus: "unverified",
+        };
       }
-      const root = await ensurePrivateRoot(this.#root);
+      const root = await ensurePrivateRoot(this.#root, this.#platform);
       const rawDir = path.join(root, runtime, profileId);
       if (!(await pathExists(rawDir))) {
-        return { removed: true, credentialsCleared: true };
+        return {
+          removed: options.force === true,
+          credentialsCleared: false,
+          cleanupStatus: "unverified",
+        };
       }
       const profileDir = await this.#profileDir(runtime, profileId);
       const recordPath = path.join(profileDir, "profile.json");
       const existing = await readProfileRecord(recordPath);
       if (existing?.credentialsRemoved === true) {
-        return { removed: true, credentialsCleared: true };
+        return {
+          removed: true,
+          credentialsCleared: true,
+          cleanupStatus: "cleared",
+        };
       }
 
       await writeJsonAtomic(recordPath, {
@@ -513,11 +563,13 @@ export class AgentProfileStore {
       } satisfies StoredProfileRecord);
 
       const home = canonicalizeProfileHomePath(path.join(profileDir, "home"));
-      let credentialsCleared = true;
+      let cleanupStatus: ProfileCleanupStatus = "unverified";
 
-      if (options.runtimeImpl?.logout && (await pathExists(home))) {
+      if (await pathExists(home)) {
         const homeStat = await lstat(home);
-        if (!homeStat.isSymbolicLink() && homeStat.isDirectory()) {
+        if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+          cleanupStatus = "failed";
+        } else if (options.runtimeImpl?.logout) {
           try {
             const found = await options.runtimeImpl.installation?.({
               timeoutMs: 15_000,
@@ -525,27 +577,35 @@ export class AgentProfileStore {
             if (found?.kind === "available") {
               const env = buildProfileEnvOverlay(runtime, home, {
                 inherited: this.#inheritedEnv(),
+                platform: this.#platform,
                 scrubProcessInjection: true,
               });
               const result = await options.runtimeImpl.logout(found, {
                 env,
                 timeoutMs: options.timeoutMs ?? 30_000,
               });
-              if (result.kind !== "logged_out") {
-                credentialsCleared = false;
-              }
+              cleanupStatus =
+                result.kind === "logged_out" ? "cleared" : "failed";
+            } else {
+              cleanupStatus = "unverified";
             }
           } catch {
-            credentialsCleared = false;
+            cleanupStatus = "failed";
           }
+        } else {
+          cleanupStatus = "unverified";
         }
       }
 
-      await rm(home, { recursive: true, force: true });
-      await rm(path.join(profileDir, "shared-asset-markers"), {
-        recursive: true,
-        force: true,
-      });
+      const credentialsCleared = cleanupStatus === "cleared";
+      const wipe = credentialsCleared || options.force === true;
+      if (wipe) {
+        await rm(home, { recursive: true, force: true });
+        await rm(path.join(profileDir, "shared-asset-markers"), {
+          recursive: true,
+          force: true,
+        });
+      }
       await writeJsonAtomic(recordPath, {
         version: 1,
         runtime,
@@ -554,7 +614,7 @@ export class AgentProfileStore {
         credentialsRemoved: credentialsCleared,
       } satisfies StoredProfileRecord);
 
-      return { removed: true, credentialsCleared };
+      return { removed: wipe, credentialsCleared, cleanupStatus };
     });
   }
 }

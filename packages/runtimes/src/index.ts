@@ -20,6 +20,7 @@ export {
   type AgentProfileStoreOptions,
   type CanonicalProfileHome,
   type PreparedAgentProfile,
+  type ProfileCleanupStatus,
   type ProfileEnvOverlay,
   type RemoveAgentProfileResult,
 } from "./agent-profiles";

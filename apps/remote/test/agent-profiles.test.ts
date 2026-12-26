@@ -123,8 +123,9 @@ describe("remote daemon isolated agent profiles", () => {
     if (process.platform !== "win32") {
       expect((await stat(profileHome)).mode & 0o777).toBe(0o700);
     }
+    expect((await lstat(join(profileHome, "CLAUDE.md"))).isFile()).toBe(true);
     expect((await lstat(join(profileHome, "CLAUDE.md"))).isSymbolicLink()).toBe(
-      true,
+      false,
     );
     await expect(
       lstat(join(profileHome, ".credentials.json")),
@@ -156,7 +157,11 @@ describe("remote daemon isolated agent profiles", () => {
     expect(observed.usageEnv?.CLAUDE_CODE_OAUTH_TOKEN).toBeNull();
 
     const removed = await services.profileRemove("claude", profileId);
-    expect(removed).toEqual({ removed: true, credentialsCleared: true });
+    expect(removed).toEqual({
+      removed: true,
+      credentialsCleared: true,
+      cleanupStatus: "cleared",
+    });
     expect(observed.logoutEnv?.CLAUDE_CONFIG_DIR).toBe(profileHome);
     await expect(lstat(profileHome)).rejects.toMatchObject({ code: "ENOENT" });
     services.closeAdmin();

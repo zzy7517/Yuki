@@ -34,6 +34,7 @@ import {
   space,
 } from "../../../components/tokens";
 import { localizedText, uiText, useText } from "../../../i18n";
+import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { canLead } from "../../../services/leader";
 import { runtimeName } from "../../../services/machine-refusal";
@@ -83,9 +84,13 @@ function profileLabelOf(
   host: ReturnType<typeof useHost>,
 ): string | undefined {
   if (!agent.profileId) return undefined;
-  return host
+  const found = host
     .list<RuntimeProfileView>("runtimeProfiles")
-    .find((one) => one.id === agent.profileId)?.label;
+    .find((one) => one.id === agent.profileId);
+  if (!found || found.cleanupState) {
+    return localizedText("Removed account", "已删除账号");
+  }
+  return found.label;
 }
 
 function runtimeDetails(
@@ -107,10 +112,9 @@ function runtimeDetails(
 
 export function RuntimeButton(props: PickerProps) {
   const host = useHost();
+  const features = useFeatures();
   const c = colors();
-  follow(() =>
-    host.can("runtimeProfiles.create") ? "runtimeProfiles" : undefined,
-  );
+  follow(() => (features.runtimeProfiles() ? "runtimeProfiles" : undefined));
   const open = signal(false);
   const current = () => host.agent(props.current);
   const marked = () => {

@@ -7,7 +7,7 @@ import {
   type RuntimeProfileResults,
   type RuntimeProfileView,
 } from "@yuki/client-contracts";
-import { signal, View } from "nsh";
+import { effect, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -26,12 +26,13 @@ import {
   weight,
 } from "../../../components/tokens";
 import { localizedText as tr, uiText } from "../../../i18n";
+import { useFeatures } from "../../../services/features";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { Badge, ConfirmDialog, ToggleSwitch } from "../../../ui";
+import { AccountParts } from "./account-parts";
 import { RuntimeAdminPanel } from "./admin";
 import type { RuntimeListing } from "./listing";
-import { AccountParts } from "./runtime-list";
 
 function SharedAssetsRow(props: {
   checked: boolean;
@@ -63,8 +64,8 @@ function SharedAssetsRow(props: {
         <Label variant="small">{label()}</Label>
         <Label variant="caption" tone="muted">
           {tr(
-            "Links allowlisted skills and instruction files (CLAUDE.md / AGENTS.md) only. Never shares credentials, settings, or history.",
-            "仅链接白名单内的宿主 skills 与指令文件（CLAUDE.md / AGENTS.md），绝不共享凭证、设置或历史会话。",
+            "Syncs read-only copies of allowlisted skills and instruction files (CLAUDE.md / AGENTS.md) only. Never shares credentials, settings, or history.",
+            "仅同步白名单内宿主 skills 与指令文件（CLAUDE.md / AGENTS.md）的只读副本，绝不共享凭证、设置或历史会话。",
           )}
         </Label>
       </View>
@@ -84,18 +85,19 @@ function ProfileItem(props: {
   runtime: AgentRuntimeInfo;
   profile: RuntimeProfileView;
   phone: boolean;
-  initialOpen?: boolean;
+  expanded: boolean;
+  onToggle: () => void;
 }) {
   const host = useHost();
   const c = colors();
-  const open = signal(props.initialOpen === true);
   const editing = signal(false);
   const labelDraft = signal(props.profile.label);
   const saving = signal(false);
-  const confirmDelete = signal(false);
+  const confirmDelete = signal<"normal" | "force" | null>(null);
   const deleting = signal(false);
   const itemError = signal("");
 
+  const cleanupState = () => props.profile.cleanupState;
   const account = () =>
     props.listing.account(props.machine, props.runtime.id, props.profile.id);
   const readyAccount = () => {
@@ -106,18 +108,19 @@ function ProfileItem(props: {
     const state = account();
     return state?.state === "error" ? state.message : undefined;
   };
-  const canUpdate = () => host.can("runtimeProfiles.update");
+  const canUpdate = () => host.can("runtimeProfiles.update") && !cleanupState();
   const canDelete = () => host.can("runtimeProfiles.delete");
 
-  const ensureLoaded = () =>
-    props.listing.loadAccount(
-      props.machine,
-      props.runtime.id,
-      false,
-      props.profile.id,
-    );
-
-  if (props.initialOpen) ensureLoaded();
+  effect(() => {
+    if (props.expanded && !cleanupState()) {
+      props.listing.loadAccount(
+        props.machine,
+        props.runtime.id,
+        false,
+        props.profile.id,
+      );
+    }
+  });
 
   async function saveLabel() {
     const next = labelDraft().trim();
@@ -155,18 +158,31 @@ function ProfileItem(props: {
     }
   }
 
-  async function removeProfile() {
+  async function removeProfile(force: boolean) {
     if (deleting()) return;
     deleting.set(true);
     itemError.set("");
     try {
-      await host.call<RuntimeProfileResults["delete"]>(
+      const result = await host.call<RuntimeProfileResults["delete"]>(
         "runtimeProfiles",
         "delete",
-        { profileId: props.profile.id },
+        { profileId: props.profile.id, ...(force ? { force: true } : {}) },
         { timeoutMs: 65_000 },
       );
-      confirmDelete.set(false);
+      confirmDelete.set(null);
+      if (!result.credentialsCleared && !force) {
+        itemError.set(
+          result.cleanupStatus === "unverified"
+            ? tr(
+                "Could not verify credential sign-out (runtime unavailable). Account is disabled; retry after restoring the CLI or force delete.",
+                "未能确认凭证已退出（运行方式不可用）。账号已停用，可在恢复 CLI 后重试删除，或强制移除。",
+              )
+            : tr(
+                "Sign-out failed and system credentials may remain. Retry delete or force remove.",
+                "退出登录失败，系统凭证可能仍有残留。请重试删除或强制移除。",
+              ),
+        );
+      }
     } catch (error) {
       itemError.set(problemText(error, host.names));
     } finally {
@@ -187,12 +203,8 @@ function ProfileItem(props: {
       <View
         role="button"
         accessibilityLabel={props.profile.label}
-        accessibilityState={{ expanded: open() }}
-        onPress={() => {
-          const next = !open();
-          open.set(next);
-          if (next) ensureLoaded();
-        }}
+        accessibilityState={{ expanded: props.expanded }}
+        onPress={props.onToggle}
         hoverStyle={{ backgroundColor: c().selectedSoft }}
         style={{
           ...row,
@@ -203,7 +215,11 @@ function ProfileItem(props: {
           cursor: "pointer",
         }}
       >
-        <Icon name={open() ? "down" : "right"} size={icon.sm} tone="muted" />
+        <Icon
+          name={props.expanded ? "down" : "right"}
+          size={icon.sm}
+          tone="muted"
+        />
         <Label
           variant="small"
           weight={weight.medium}
@@ -212,10 +228,27 @@ function ProfileItem(props: {
         >
           {props.profile.label}
         </Label>
-        <If when={props.profile.sharedHostAssets}>
+        <If when={cleanupState()}>
+          {(state) => (
+            <Badge
+              label={
+                state() === "deleting"
+                  ? tr("Removing…", "删除中…")
+                  : tr("Cleanup pending", "清理未完成")
+              }
+            />
+          )}
+        </If>
+        <If when={!cleanupState() && props.profile.sharedHostAssets}>
           <Badge label={tr("Shared skills", "共享宿主技能")} />
         </If>
-        <If when={readyAccount()?.auth}>
+        <If
+          when={
+            !cleanupState() && readyAccount()?.auth?.kind !== "unknown"
+              ? readyAccount()?.auth
+              : undefined
+          }
+        >
           {(auth) => (
             <Label
               variant="caption"
@@ -228,7 +261,7 @@ function ProfileItem(props: {
           )}
         </If>
       </View>
-      <If when={open()}>
+      <If when={props.expanded}>
         <View
           style={{
             gap: space[8],
@@ -238,105 +271,146 @@ function ProfileItem(props: {
             borderColor: c().border,
           }}
         >
-          <If when={account()}>
-            <If
-              when={readyAccount()}
-              else={
-                <Selectable>
-                  <Label variant="small" tone="muted">
-                    {accountError() ?? uiText("modelReadLoading")}
-                  </Label>
-                </Selectable>
-              }
-            >
-              {(ready) => (
-                <>
-                  <AccountParts
-                    runtime={props.runtime}
-                    machine={props.machine}
-                    account={ready()}
-                    isolatedProfile
-                  />
-                  <RuntimeAdminPanel
-                    listing={props.listing}
-                    machine={props.machine}
-                    runtime={props.runtime.id}
-                    account={ready()}
-                    profileId={props.profile.id}
-                    profileLabel={props.profile.label}
-                  />
-                </>
-              )}
+          <If
+            when={!cleanupState()}
+            else={
+              <View style={{ gap: space[8] }}>
+                <Label variant="small" tone="warning">
+                  {cleanupState() === "unverified"
+                    ? tr(
+                        "Account is disabled because native sign-out could not be verified. Retry delete once the runtime CLI is available, or force delete to discard local files.",
+                        "账号已停用：未能确认原生凭证已退出。请在运行方式 CLI 恢复后重试删除，或强制删除本地目录。",
+                      )
+                    : tr(
+                        "Account is disabled after an incomplete sign-out. Retry delete to clear system credentials, or force delete to discard local files.",
+                        "账号已停用：上次退出登录未完成。请重试删除以清理系统凭证，或强制删除本地目录。",
+                      )}
+                </Label>
+                <If when={canDelete()}>
+                  <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+                    <Button
+                      label={tr("Retry delete", "重试删除")}
+                      tone="plain"
+                      size={control.sm}
+                      busy={deleting()}
+                      onPress={() => void removeProfile(false)}
+                    />
+                    <Button
+                      label={tr("Force delete", "强制删除")}
+                      tone="ghost"
+                      size={control.sm}
+                      labelTone="muted"
+                      disabled={deleting()}
+                      onPress={() => {
+                        itemError.set("");
+                        confirmDelete.set("force");
+                      }}
+                    />
+                  </View>
+                </If>
+              </View>
+            }
+          >
+            <If when={account()}>
+              <If
+                when={readyAccount()}
+                else={
+                  <Selectable>
+                    <Label variant="small" tone="muted">
+                      {accountError() ?? uiText("modelReadLoading")}
+                    </Label>
+                  </Selectable>
+                }
+              >
+                {(ready) => (
+                  <>
+                    <AccountParts
+                      runtime={props.runtime}
+                      machine={props.machine}
+                      account={ready()}
+                      isolatedProfile
+                    />
+                    <RuntimeAdminPanel
+                      listing={props.listing}
+                      machine={props.machine}
+                      runtime={props.runtime.id}
+                      account={ready()}
+                      profileId={props.profile.id}
+                      profileLabel={props.profile.label}
+                    />
+                  </>
+                )}
+              </If>
             </If>
-          </If>
-          <If when={canUpdate()}>
-            <SharedAssetsRow
-              checked={props.profile.sharedHostAssets}
-              disabled={saving()}
-              borderTop
-              onChange={(next) => void toggleSharedAssets(next)}
-            />
-          </If>
-          <If when={editing()}>
-            <View style={{ ...row, gap: space[8] }}>
-              <Field
-                label={tr("Account name", "账号名称")}
-                value={labelDraft()}
-                onChange={labelDraft.set}
-                maxLength={RUNTIME_PROFILE_MAX_LABEL}
-                onSubmit={() => void saveLabel()}
-                style={{ flex: 1 }}
-              />
-              <Button
-                label={uiText("save")}
-                tone="primary"
-                size={control.sm}
-                busy={saving()}
-                disabled={!labelDraft().trim()}
-                onPress={() => void saveLabel()}
-              />
-              <Button
-                label={uiText("cancel")}
-                tone="ghost"
-                size={control.sm}
+            <If when={canUpdate()}>
+              <SharedAssetsRow
+                checked={props.profile.sharedHostAssets}
                 disabled={saving()}
-                onPress={() => {
-                  editing.set(false);
-                  labelDraft.set(props.profile.label);
-                  itemError.set("");
-                }}
+                borderTop
+                onChange={(next) => void toggleSharedAssets(next)}
               />
-            </View>
-          </If>
-          <If when={!editing() && (canUpdate() || canDelete())}>
-            <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
-              <If when={canUpdate()}>
+            </If>
+            <If when={editing()}>
+              <View style={{ ...row, gap: space[8] }}>
+                <Field
+                  label={tr("Account name", "账号名称")}
+                  value={labelDraft()}
+                  onChange={labelDraft.set}
+                  maxLength={RUNTIME_PROFILE_MAX_LABEL}
+                  onSubmit={() => void saveLabel()}
+                  style={{ flex: 1 }}
+                />
                 <Button
-                  label={tr("Rename", "重命名")}
+                  label={uiText("save")}
+                  tone="primary"
+                  size={control.sm}
+                  busy={saving()}
+                  disabled={!labelDraft().trim()}
+                  onPress={() => void saveLabel()}
+                />
+                <Button
+                  label={uiText("cancel")}
                   tone="ghost"
                   size={control.sm}
-                  disabled={saving() || deleting()}
+                  disabled={saving()}
                   onPress={() => {
+                    editing.set(false);
                     labelDraft.set(props.profile.label);
                     itemError.set("");
-                    editing.set(true);
                   }}
                 />
-              </If>
-              <If when={canDelete()}>
-                <Button
-                  label={tr("Delete account", "删除账号")}
-                  tone="ghost"
-                  size={control.sm}
-                  labelTone="muted"
-                  disabled={saving() || deleting()}
-                  onPress={() => {
-                    itemError.set("");
-                    confirmDelete.set(true);
-                  }}
-                />
-              </If>
-            </View>
+              </View>
+            </If>
+            <If when={!editing() && (canUpdate() || canDelete())}>
+              <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
+                <If when={canUpdate()}>
+                  <Button
+                    label={tr("Rename", "重命名")}
+                    tone="ghost"
+                    size={control.sm}
+                    disabled={saving() || deleting()}
+                    onPress={() => {
+                      labelDraft.set(props.profile.label);
+                      itemError.set("");
+                      editing.set(true);
+                    }}
+                  />
+                </If>
+                <If when={canDelete()}>
+                  <Button
+                    label={tr("Delete account", "删除账号")}
+                    tone="ghost"
+                    size={control.sm}
+                    labelTone="muted"
+                    disabled={saving() || deleting()}
+                    onPress={() => {
+                      itemError.set("");
+                      confirmDelete.set("normal");
+                    }}
+                  />
+                </If>
+              </View>
+            </If>
           </If>
           <If when={itemError() && !confirmDelete()}>
             <Selectable>
@@ -348,23 +422,40 @@ function ProfileItem(props: {
         </View>
       </If>
       <If when={confirmDelete()}>
-        <ConfirmDialog
-          title={tr("Delete isolated account?", "删除独立账号？")}
-          description={tr(
-            `Remove "${props.profile.label}"? Its credentials and isolated directory will be cleared and signed out. Past chats and task history stay intact.`,
-            `删除「${props.profile.label}」？系统将退出登录并清理该账号的凭证与隔离配置目录，历史聊天与任务记录会完整保留。`,
-          )}
-          confirmLabel={tr("Delete account", "删除账号")}
-          tone="danger"
-          phone={props.phone}
-          busy={deleting()}
-          error={itemError() || undefined}
-          modalFocus
-          onConfirm={() => void removeProfile()}
-          onClose={() => {
-            if (!deleting()) confirmDelete.set(false);
-          }}
-        />
+        {(mode) => (
+          <ConfirmDialog
+            title={
+              mode() === "force"
+                ? tr("Force delete isolated account?", "强制删除独立账号？")
+                : tr("Delete isolated account?", "删除独立账号？")
+            }
+            description={
+              mode() === "force"
+                ? tr(
+                    `Remove "${props.profile.label}" and wipe its local directory without verified sign-out? System keychain credentials may remain until cleared manually.`,
+                    `强制删除「${props.profile.label}」并清除本地目录？系统钥匙串中的残留凭证可能需要手动清理，历史聊天与任务记录会保留。`,
+                  )
+                : tr(
+                    `Remove "${props.profile.label}"? Yuki will sign it out and clear its isolated directory. Past chats and task history stay intact.`,
+                    `删除「${props.profile.label}」？系统将尝试退出登录并清理该账号的隔离配置目录，历史聊天与任务记录会完整保留。`,
+                  )
+            }
+            confirmLabel={
+              mode() === "force"
+                ? tr("Force delete", "强制删除")
+                : tr("Delete account", "删除账号")
+            }
+            tone="danger"
+            phone={props.phone}
+            busy={deleting()}
+            error={itemError() || undefined}
+            modalFocus
+            onConfirm={() => void removeProfile(mode() === "force")}
+            onClose={() => {
+              if (!deleting()) confirmDelete.set(null);
+            }}
+          />
+        )}
       </If>
     </View>
   );
@@ -381,14 +472,16 @@ export function RuntimeProfilesSection(props: {
   phone: boolean;
 }) {
   const host = useHost();
+  const features = useFeatures();
   const c = colors();
   const adding = signal(false);
   const newLabel = signal("");
   const shareHostAssets = signal(false);
   const creating = signal(false);
   const createError = signal("");
-  const justCreatedId = signal<string | undefined>(undefined);
+  const expandedId = signal<string | undefined>(undefined);
 
+  const hasFeature = () => features.runtimeProfiles();
   const canCreate = () => host.can("runtimeProfiles.create");
   const supported = () => isIsolatedProfileRuntime(props.runtime.id);
   const restricted = () => isMultiAccountRestrictedRuntime(props.runtime.id);
@@ -413,7 +506,7 @@ export function RuntimeProfilesSection(props: {
         },
         { timeoutMs: 40_000 },
       );
-      justCreatedId.set(result.profile.id);
+      expandedId.set(result.profile.id);
       adding.set(false);
       newLabel.set("");
       shareHostAssets.set(false);
@@ -426,7 +519,7 @@ export function RuntimeProfilesSection(props: {
 
   return (
     <>
-      <If when={canCreate() && restricted()}>
+      <If when={hasFeature() && restricted()}>
         <View style={{ gap: space[2] }}>
           <Label variant="small" weight={weight.regular}>
             {tr("Isolated accounts", "独立账号")}
@@ -439,7 +532,7 @@ export function RuntimeProfilesSection(props: {
           </Label>
         </View>
       </If>
-      <If when={canCreate() && supported()}>
+      <If when={hasFeature() && supported()}>
         <View style={{ gap: space[8] }}>
           <View style={{ ...row, gap: space[8] }}>
             <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
@@ -453,7 +546,7 @@ export function RuntimeProfilesSection(props: {
                 )}
               </Label>
             </View>
-            <If when={!adding()}>
+            <If when={canCreate() && !adding()}>
               <Button
                 label={tr("Add account", "新增账号")}
                 icon="plus"
@@ -534,7 +627,12 @@ export function RuntimeProfilesSection(props: {
                 runtime={props.runtime}
                 profile={profile()}
                 phone={props.phone}
-                initialOpen={justCreatedId() === profile().id}
+                expanded={expandedId() === profile().id}
+                onToggle={() =>
+                  expandedId.set(
+                    expandedId() === profile().id ? undefined : profile().id,
+                  )
+                }
               />
             )}
           </Each>
