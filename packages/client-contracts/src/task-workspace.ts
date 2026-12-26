@@ -314,6 +314,42 @@ export interface TaskWorkspacePullRequestResult {
   pullRequest: WorkspacePullRequestView | null;
 }
 
+export interface WorkspacePullRequestCheck {
+  name: string;
+  state: "passed" | "failed" | "pending" | "skipped";
+  url?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface WorkspacePullRequestComment {
+  author: string;
+  body: string;
+  createdAt?: string;
+  url?: string;
+}
+
+/** Fetched only for the checks tab. Missing fields mean the provider could not supply them. */
+export interface WorkspacePullRequestDetails extends WorkspacePullRequestView {
+  updatedAt?: string;
+  baseBranch?: string;
+  baseSha?: string;
+  headSha?: string;
+  behind?: number;
+  mergeState: "mergeable" | "conflicting" | "blocked" | "unknown";
+  conflictFiles?: string[];
+  conflictFilesTruncated?: boolean;
+  checks?: WorkspacePullRequestCheck[];
+  comments?: WorkspacePullRequestComment[];
+  checksTruncated?: boolean;
+  commentsTruncated?: boolean;
+}
+
+/** A branch switch invalidates the snapshot, a transient failure can keep it. */
+export type TaskWorkspacePullRequestDetailsResult =
+  | { details: WorkspacePullRequestDetails | null; error?: never }
+  | { details: null; error: "unavailable" | "branch_changed" };
+
 /** `taskWorkspace.tree`: the workspace's files, relative to it, as its machine walked them. */
 export type TaskWorkspaceTreeResult = {
   files: string[];
@@ -401,6 +437,7 @@ export interface TaskWorkspaceArgs {
   status: WorkspaceTarget & { refreshRemote?: boolean };
   /** Non-blocking lookup of the PR/MR associated with the current branch (cached, degrades silently). */
   pullRequest: WorkspaceTarget & { branch?: string; refresh?: boolean };
+  pullRequestDetails: WorkspaceTarget & { branch: string };
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };
   /**
@@ -521,6 +558,7 @@ export interface TaskWorkspaceArgs {
 export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
   pullRequest: TaskWorkspacePullRequestResult;
+  pullRequestDetails: TaskWorkspacePullRequestDetailsResult;
   setComparison: WorkspaceStatusView;
   syncBranch: TaskWorkspaceSyncBranchResult;
   diff: WorkspaceDiffView;

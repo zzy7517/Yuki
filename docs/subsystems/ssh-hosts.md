@@ -22,7 +22,7 @@
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。远端守护程序将 `session.contextBreakdown` 拆为独立 RPC（由 `hello.capabilities` 宣告），不再在 `session.members` 中顺带调用 `session.contextBreakdown()`，防止查 `resources` / `nativeSessionFile` 时误触发 Claude Code 的批量 `count_tokens` 请求；[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 在连接未宣告该能力的旧版守护程序时自动回退至 `session.members`，并统一解包 `{ error: string }` 向上抛出可读错误。验证见 [context-breakdown.test.ts](../../apps/remote/test/context-breakdown.test.ts) 与 [context-sources.test.ts](../../apps/host/test/context-sources.test.ts)。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
-Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 通过[守护进程](../../apps/remote/src/daemon/daemon.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。刷新只读 PR 徽章通过 `workspace.pullRequest` 传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询；守护进程使用该机的登录环境、工作目录和 CLI 登录状态。未传绑定信息的本地项目沿用 Git 探测。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
+Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `workspace.diffBatch` 通过[守护进程](../../apps/remote/src/daemon/daemon.ts)传递可选的 `remoteName`，让自动选取的任务起点和比较分支都来自该机绑定的远端。只读 PR 徽章（`workspace.pullRequest`）和[检查详情](../workspace/README.md)（`workspace.pullRequestDetails`）都传递检出绑定的 `remoteName` 和 `canonicalKey`，仓库身份不符时不查询。守护进程使用该机的登录环境、工作目录和 CLI 登录状态。未传绑定信息的本地项目沿用 Git 探测。详情每次重新读取。旧守护进程未声明详情能力或读取失败时，主机返回 错误码 `unavailable`，不改用本机凭据，徽章仍可单独查询。验证见 [SSH 工作区测试](../../apps/host/test/ssh-agents-worktrees.test.ts)。
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.captureSnapshot`、`worktree.verifySnapshot`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 

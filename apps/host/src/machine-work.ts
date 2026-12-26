@@ -31,12 +31,15 @@ import {
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
+  workspacePullRequestDetails,
   workspaceStatus,
   type WorkspaceDiffBatchReply,
   type WorkspaceDiffBatchRequest,
   type WorkspaceDiffReply,
   type WorkspaceDiffRequest,
   type WorkspaceOpsDeps,
+  type WorkspacePullRequestDetailsReply,
+  type WorkspacePullRequestDetailsRequest,
   type WorkspacePullRequestReply,
   type WorkspacePullRequestRequest,
   type WorkspaceStatusReply,
@@ -113,6 +116,9 @@ export interface Machine {
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined>;
+  workspacePullRequestDetails?(
+    req: WorkspacePullRequestDetailsRequest,
+  ): Promise<WorkspacePullRequestDetailsReply | undefined>;
   artifactReadLocal?(root: string, path: string): Promise<Buffer>;
   artifactPullChunk?(
     req: ArtifactPullChunkRequest,
@@ -215,8 +221,8 @@ export function machineAt(machineId: string, deps: MachineDeps): Machine {
 function here(deps: MachineDeps): Machine {
   const localGit = gitHere(deps.git).ask;
   const localWorkspaceOps: WorkspaceOpsDeps = {
-    async git(args, cwd, what) {
-      const reply = await localGit(args, cwd, what);
+    async git(args, cwd, what, options) {
+      const reply = await localGit(args, cwd, what, options?.limitMs);
       return reply.ok
         ? { ok: true, stdout: reply.stdout, said: "" }
         : { ok: false, stdout: "", said: reply.said };
@@ -250,6 +256,8 @@ function here(deps: MachineDeps): Machine {
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
+    workspacePullRequestDetails: (req) =>
+      workspacePullRequestDetails(req, localWorkspaceOps),
     artifactReadLocal: (root, relPath) => readLocalArtifact(root, relPath),
     artifactPullChunk: (req) => pullLocalArtifactChunk(req),
     artifactWriteWorkspace: (req) => writeLocalArtifactBase64(req),
@@ -350,6 +358,8 @@ function there(
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
     workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
+    workspacePullRequestDetails: (req) =>
+      ssh.workspacePullRequestDetails(machineId, req),
     artifactPullChunk: (req, timeoutMs) =>
       ssh.artifactPullChunk(machineId, req, timeoutMs),
     artifactWriteWorkspace: (req, timeoutMs) =>

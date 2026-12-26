@@ -71,6 +71,7 @@ export const workspaceTabs = [
   { value: "changes", label: "workspaceChangesTab" },
 ] as const;
 export type WorkspaceTab = (typeof workspaceTabs)[number]["value"];
+export type WorkspacePanelTab = WorkspaceTab | "checks" | "artifacts";
 export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
 
 // Deliberately memory-only. A switch of chat, file, project, or layout can unmount the panel.
@@ -594,7 +595,7 @@ export function createWorkspaceState(
   const many = () => repos.length > 1;
   const session = sessions.get(host) ?? new Map<string, Map<string, Draft>>();
   sessions.set(host, session);
-  const tab = signal<WorkspaceTab>("files");
+  const tab = signal<WorkspacePanelTab>("files");
   type Opened = { path: string; from: string | null } & (
     | { mode: "diff"; committed?: string; line?: never }
     | { mode: "preview" | "edit"; line?: number; committed?: never }

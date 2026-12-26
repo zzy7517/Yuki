@@ -22,6 +22,7 @@ import type { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { browserTabDisplayTitle } from "./browser-session";
+import type { WorkspaceReviewDraft } from "./workspace-review-draft";
 import { baseName, workspaceTargetKey as targetKey } from "./workspace-tree";
 
 export const MAIN_TAB_ID = "main";
@@ -129,6 +130,7 @@ export type CenterTab =
   | CenterArtifactTab;
 
 export interface CenterOpenActions {
+  reviewDraft?: WorkspaceReviewDraft["forTarget"] | undefined;
   openFile: (input: {
     target: WorkspaceTarget;
     path: string;

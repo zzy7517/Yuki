@@ -82,7 +82,7 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
     }
   });
 
-  it("looks up a read-only PR badge over the SSH workspace wire using the bound remote", async () => {
+  it("looks up a read-only PR badge and fresh checks over the SSH workspace wire using the bound remote", async () => {
     const lab = await yard({ runs: true }, usual);
     const { world, home } = lab;
     try {
@@ -101,12 +101,39 @@ esac
 `,
         { mode: 0o755 },
       );
+      const remotePr = {
+        number: 47,
+        url: "https://github.com/team/demo/pull/47",
+        state: "OPEN",
+        title: "Remote PR",
+        headRefName: "yuki/task-1",
+        isCrossRepository: false,
+      };
+      const setCheck = (conclusion: "FAILURE" | "SUCCESS") =>
+        writeFileSync(
+          join(bin, "details.json"),
+          JSON.stringify({
+            ...remotePr,
+            baseRefName: "main",
+            statusCheckRollup: [
+              {
+                __typename: "CheckRun",
+                name: "Build",
+                status: "COMPLETED",
+                conclusion,
+              },
+            ],
+          }),
+        );
+      setCheck("FAILURE");
       writeFileSync(
         join(bin, "gh"),
         `#!/bin/sh
 case "$1 $2" in
   "pr list")
-    echo '[{"number":47,"url":"https://github.com/team/demo/pull/47","state":"OPEN","title":"Remote PR","headRefName":"yuki/task-1","isCrossRepository":false}]' ;;
+    echo '${JSON.stringify([remotePr])}' ;;
+  "pr view")
+    cat "$(dirname "$0")/details.json" ;;
   *) exit 1 ;;
 esac
 `,
@@ -186,6 +213,24 @@ esac
           branch: "yuki/task-1",
         }),
       ).toEqual({ pullRequest: expectedPr });
+      const details = () =>
+        world.call<TaskWorkspaceResults["pullRequestDetails"]>(
+          "taskWorkspace",
+          "pullRequestDetails",
+          { taskId, branch: "yuki/task-1" },
+        );
+      expect(await details()).toMatchObject({
+        details: {
+          ...expectedPr,
+          baseBranch: "main",
+          checks: [{ name: "Build", state: "failed" }],
+        },
+      });
+      // The badge's cached result must not hide a change in CI.
+      setCheck("SUCCESS");
+      expect(await details()).toMatchObject({
+        details: { checks: [{ name: "Build", state: "passed" }] },
+      });
       // A different remote must not display the bound badge, even with the same branch name.
       expect(
         await world.host.ssh.workspacePullRequest(host.machineId, {

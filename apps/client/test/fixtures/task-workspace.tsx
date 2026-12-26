@@ -4,6 +4,7 @@ import type {
   BoardTaskDetail,
   MessageView,
   WorkspaceDiffView,
+  WorkspacePullRequestDetails,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
@@ -378,6 +379,9 @@ function Fixture(props: {
       pendingChanges.push(done);
     });
   const prScenario = scenario.startsWith("pr-");
+  const checks = scenario.startsWith("pr-checks");
+  let reviewReads = 0;
+  const switched = () => scenario === "pr-checks-switch" && reviewReads >= 2;
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
   let releaseImage: (() => void) | undefined;
@@ -439,6 +443,8 @@ function Fixture(props: {
             : []),
       ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
       ...(prScenario ? ["taskWorkspace.pullRequest"] : []),
+      ...(checks ? ["taskWorkspace.pullRequestDetails"] : []),
+      ...(scenario === "pr-checks" ? ["conversations.send"] : []),
       // The terminal action is drawn only where the host declared its ops.
       ...(scenario.endsWith("terminal")
         ? [
@@ -988,6 +994,72 @@ function Fixture(props: {
         },
       } satisfies WorkspaceStatusView;
     }
+    if (action === "pullRequestDetails") {
+      if (
+        scope.taskId !== task.id ||
+        scope.branch !== (switched() ? "other" : status.branch)
+      )
+        throw new Error("Wrong PR target");
+      const attempt = ++reviewReads;
+      if (switched() && attempt === 2)
+        return { details: null, error: "branch_changed" };
+      if (switched() || scenario === "pr-checks-empty")
+        return { details: null };
+      if (scenario === "pr-checks-error" || attempt === 2)
+        return { details: null, error: "unavailable" };
+      if (scenario === "pr-checks-slow" && attempt === 1)
+        await new Promise<void>((done) => {
+          releasePrLookup = done;
+        });
+      const url = "https://github.com/acme/portal/pull/383";
+      const ok = attempt > 1;
+      const details: WorkspacePullRequestDetails = {
+        number: 383,
+        title: ok
+          ? "Ready to merge"
+          : "feat(artifacts): 支持离线交互页面、增量发布、版本数据与局域网预览",
+        url,
+        state: "open",
+        updatedAt: "2026-12-26T08:49:48Z",
+        baseBranch: "main",
+        baseSha: "31093ebc".repeat(5),
+        behind: ok ? 0 : 2,
+        mergeState: ok ? "mergeable" : "conflicting",
+        conflictFiles: ok
+          ? []
+          : ["apps/host/test/project-leader-migration.test.ts"],
+        checks: [
+          { name: "Static checks", state: "passed" },
+          ...[
+            "Host & package tests (2/4)",
+            "Host & package tests (3/4)",
+            "pnpm run check",
+          ].map((name, i) => ({
+            name,
+            state: ok ? ("passed" as const) : ("failed" as const),
+            url: "https://github.com/acme/portal/actions/runs/" + (i + 1),
+            startedAt: "2026-12-26T08:45:00Z",
+            completedAt: "2026-12-26T08:47:13Z",
+          })),
+          ...[
+            "Host & package tests (1/4)",
+            "Host & package tests (4/4)",
+            "Client tests (1/4)",
+            "Client tests (2/4)",
+            "Client tests (3/4)",
+            "Client tests (4/4)",
+          ].map((name) => ({ name, state: "passed" as const })),
+        ],
+        comments: [
+          {
+            author: "Ada",
+            body: "Check the migration first.",
+            url: url + "#issuecomment-12",
+          },
+        ],
+      };
+      return { details };
+    }
     if (action === "pullRequest") {
       if (scenario === "pr-none") return { pullRequest: null };
       if (scenario === "pr-switch" && scope.branch === "feature/other") {
@@ -1044,6 +1116,7 @@ function Fixture(props: {
       return { pullRequest: null };
     }
     if (action === "status") {
+      if (switched()) return { ...status, branch: "other" };
       if (scenario === "pr-switch" && stepCounter > 0)
         return { ...status, branch: "feature/other" };
       // Branches that merged each other's older tips: more than one common ancestor, so nothing
@@ -1347,7 +1420,13 @@ function Fixture(props: {
                     }}
                   />
                 </If>
-                <If when={scenario === "pr-slow" || scenario === "pr-switch"}>
+                <If
+                  when={
+                    scenario === "pr-slow" ||
+                    scenario === "pr-switch" ||
+                    scenario === "pr-checks-slow"
+                  }
+                >
                   <Button
                     label="Finish PR"
                     onPress={() => {

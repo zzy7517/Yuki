@@ -53,7 +53,14 @@
 
 客户端按主机、工作区目标和当前检出分支分别保存 PR 结果。分支名更新时，上一分支的徽章与链接立即消失。新分支查询失败、当前检出没有分支名或主机未声明查询能力时隐藏徽章，改动列表仍可使用。
 
-验证用 `pnpm exec vitest run packages/reposcan/test/hosted-review.test.ts packages/reposcan/test/workspace-shared.test.ts apps/host/test/task-workspace-fast.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm test:client test/task-workspace.test.tsx`。
+主机声明 `taskWorkspace.pullRequestDetails` 且所选目录有 Git 分支时，右栏在「更改」旁显示[「检查」页签](../../apps/client/src/pages/chat/workspace-checks.tsx)。打开时单独查询该目录当前分支的 PR/MR，展示合并状态、失败优先的检查列表与评论。点击编号、检查链接和评论打开托管平台，合并也在平台上确认。发现冲突或失败检查后，页签保留提示，直到切换分支或刷新后问题消失。
+
+- [刷新](../../apps/client/src/pages/chat/workspace-checks-state.ts)只在前台显示「检查」时进行，未合入的 PR 每分钟更新一次。手动刷新直接查所选目录的 PR。主机在查询前后两次核对分支。分支变化时丢弃旧详情，只重读所选目录的状态。切换目录或离开页面后丢弃迟到的回执。没有关联 PR 与读取失败分别提示，刷新失败时保留上次的详情并标明已过期。
+- [主机](../../apps/host/src/tasks/task-workspace.ts)按任务或聊天绑定解析目录。本机与 SSH 守护进程的 `workspace.pullRequestDetails` 共用 [workspacePullRequestDetails](../../packages/reposcan/src/hosted-review.ts)，复用徽章的仓库匹配规则，并在取详情时再次核对仓库、编号和源分支。检查和评论来自所在机器的 `gh` 或 `glab`。面板最多展示 100 项检查、30 条评论和评审摘要。完整日志和行内批注在托管平台查看。GitLab 显示可用的流水线摘要，缺少的详情可到平台查看。旧守护进程仍可显示原有徽章。
+- [比对](../../packages/reposcan/src/hosted-review-details.ts)只使用平台返回的两端提交，不拉取分支。对于打开中的 GitHub PR，另用一次只读的 `gh api` 请求核对目标分支当前指向的提交。目标无法确认、历史不全或缺少提交时省略落后数和冲突文件。有冲突时在隔离的临时裸仓库中运行 `git merge-tree`，不调用检出的自定义合并驱动，不改原仓库。相同目录、两端提交和冲突状态复用上次成功的比对，最多展示 100 个冲突文件。
+- 「解决」「修复」只在主机声明 `conversations.send` 且对应会话可编辑时出现。它们把 PR 链接和最多 10 个冲突文件或失败检查名称[追加到聊天草稿](../../apps/client/src/pages/chat/workspace-review-draft.ts)，保留已有内容和附件，等用户确认发送。
+
+验证用 `pnpm exec vitest run packages/reposcan/test/hosted-review.test.ts packages/reposcan/test/hosted-review-details.test.ts packages/reposcan/test/workspace-shared.test.ts apps/host/test/task-workspace-fast.test.ts apps/host/test/ssh-agents-worktrees.test.ts` 和 `pnpm --filter @yuki/client test test/task-workspace.test.tsx test/workspace-checks.test.tsx test/workspace-review-draft.test.tsx`。
 
 当主机声明 `taskWorkspace.syncBranch` 且当前分支落后于目标或与目标分叉（含 PR squash merge 后旧提交仍留在「已提交」列表）时，比较分支下方提供安全的同步操作（[`workspace-sync.ts`](../../apps/host/src/tasks/workspace-sync.ts)）：仅落后时提供「快进同步」，分叉或文件树相同时提供「变基更新」（`rebase`）与「合并更新」（`merge`）。执行前强制检查工作区完全干净（含未跟踪文件，不自动 stash、不丢弃任何未提交改动）且无游离 HEAD 或进行中的 Git 操作；同步前先单分支拉取目标远端引用；遇到冲突立即执行 `rebase --abort` / `merge --abort` 完整回滚到原 HEAD 并提示冲突文件列表。LayerFS 工作区同步成功后会立即记录检查点。
 

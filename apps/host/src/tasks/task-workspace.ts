@@ -14,6 +14,7 @@ import type {
   TaskWorkspaceDiffBatchEntry,
   TaskWorkspaceDiffBatchItem,
   TaskWorkspaceDiffBatchResult,
+  TaskWorkspacePullRequestDetailsResult,
   TaskWorkspacePullRequestResult,
   TaskWorkspaceSyncBranchResult,
   TaskWorkspaceTreeResult,
@@ -198,6 +199,13 @@ const prCacheKey = (where: BoundCheckout, branch: string) =>
     branch,
   ]);
 
+const prBinding = (where: BoundCheckout) => ({
+  root: where.path,
+  scope: where.scope,
+  ...(where.remoteName ? { remoteName: where.remoteName } : {}),
+  ...(where.canonicalKey ? { canonicalKey: where.canonicalKey } : {}),
+});
+
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
   readonly #warn: (message: string) => void;
@@ -269,15 +277,32 @@ export class TaskWorkspace {
       return cached.result;
     const lookup = where.machine
       .workspacePullRequest({
-        root: where.path,
-        ...(where.remoteName ? { remoteName: where.remoteName } : {}),
-        ...(where.canonicalKey ? { canonicalKey: where.canonicalKey } : {}),
-        scope: where.scope,
+        ...prBinding(where),
         ...(branch ? { branch } : {}),
       })
       .then((reply) => reply ?? { pullRequest: null })
       .catch(() => ({ pullRequest: null }));
     return this.#rememberPr(cacheKey, lookup);
+  }
+
+  /** The open checks panel needs a fresh read and distinguishes failure from a missing PR. */
+  async pullRequestDetails(
+    owner: Owner,
+    branch: string,
+    directoryId?: string,
+  ): Promise<TaskWorkspacePullRequestDetailsResult> {
+    const where = await this.#where(owner, directoryId, { probe: false });
+    const unavailable = { details: null, error: "unavailable" } as const;
+    if (where.repository === false) return { details: null };
+    try {
+      const reply = await where.machine.workspacePullRequestDetails?.({
+        ...prBinding(where),
+        branch,
+      });
+      return reply ?? unavailable;
+    } catch {
+      return unavailable;
+    }
   }
 
   async #exclusive<T>(where: BoundCheckout, work: () => Promise<T>) {

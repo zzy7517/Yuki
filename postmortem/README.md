@@ -71,3 +71,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 017  | 2026-12-26 | [定时任务暂停后仍向执行者发送提示词](017-paused-schedule-still-started.md)                                    | #384          |
 | 018  | 2026-12-26 | [旧回执关闭了已经修改的计划，并把新提示词写入旧会话](018-stale-schedule-overwrote-edits.md)                   | #384          |
 | 019  | 2026-12-26 | [新任务首轮执行漏掉了描述里的附件](019-task-started-before-attachments.md)                                    | #384          |
+| 020  | 2026-12-26 | [在查询 PR 期间切换分支会留下旧分支的检查结果](020-stale-review-after-branch-switch.md)                       | #386          |
+| 021  | 2026-12-26 | [主线前进后，检查面板漏报冲突文件](021-stale-pr-base-hid-conflicts.md)                                        | #386          |

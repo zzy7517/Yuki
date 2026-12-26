@@ -3586,6 +3586,19 @@ export class Tasks {
         { unordered: true },
       ),
 
+      op(
+        wire,
+        "taskWorkspace",
+        "pullRequestDetails",
+        (args): Promise<TaskWorkspaceResults["pullRequestDetails"]> =>
+          this.#workspacePanel.pullRequestDetails(
+            workspaceOwner(args),
+            args.string("branch"),
+            panelDirectory(args),
+          ),
+        { unordered: true },
+      ),
+
       op(wire, "taskWorkspace", "setComparison", (args) =>
         this.#workspacePanel.setComparison(
           workspaceOwner(args),

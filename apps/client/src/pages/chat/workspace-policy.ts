@@ -7,6 +7,7 @@
  */
 import type {
   BoardTaskDetail,
+  WorkspacePullRequestState,
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
@@ -52,6 +53,19 @@ export function branchWords(status: WorkspaceStatusView | undefined): string {
   if (status === undefined) return "";
   if (notGit(status)) return uiText("workspaceNotRepository");
   return status.branch ?? uiText("workspaceBranchUnknown");
+}
+
+const reviewStates = {
+  open: { icon: "gitPullRequest", tone: "green", label: "workspacePrOpen" },
+  draft: { icon: "gitPullRequest", tone: "muted", label: "workspacePrDraft" },
+  merged: { icon: "gitMerge", tone: "purple", label: "workspacePrMerged" },
+  closed: { icon: "gitPullRequest", tone: "muted", label: "workspacePrClosed" },
+} as const;
+
+/** Keep the branch badge and the checks header consistent. */
+export function pullRequestState(state: WorkspacePullRequestState) {
+  const { icon, tone, label } = reviewStates[state];
+  return { icon, tone, stateText: uiText(label) };
 }
 
 /** Whether a file opens on its diff: where git listed it as changed. Any other opens on its words. */

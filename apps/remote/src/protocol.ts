@@ -4,6 +4,8 @@ import type {
   WorkspaceDiffBatchRequest,
   WorkspaceDiffReply,
   WorkspaceDiffRequest,
+  WorkspacePullRequestDetailsReply,
+  WorkspacePullRequestDetailsRequest,
   WorkspacePullRequestReply,
   WorkspacePullRequestRequest,
   WorkspaceStatusReply,
@@ -435,6 +437,11 @@ export interface Methods extends BrowserMethods {
   readonly "workspace.pullRequest": Method<
     WorkspacePullRequestRequest,
     WorkspacePullRequestReply
+  >;
+  /** On-demand checks and comments for the checked-out branch. */
+  readonly "workspace.pullRequestDetails": Method<
+    WorkspacePullRequestDetailsRequest,
+    WorkspacePullRequestDetailsReply
   >;
   /** A task's worktree on the machine, made by the rules the host applies here (`@yuki/reposcan`). */
   readonly "worktree.create": Method<

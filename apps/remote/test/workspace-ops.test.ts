@@ -519,6 +519,7 @@ describe("daemon workspace RPC capabilities", () => {
           "workspace.diff",
           "workspace.diffBatch",
           "workspace.pullRequest",
+          "workspace.pullRequestDetails",
         ]),
       );
       expect(hello.capabilities).not.toContain("workspace.reviewTree");

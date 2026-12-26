@@ -18,9 +18,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import type { IconName } from "../../components/icons";
 import { canHover } from "../../components/menu";
-import type { light } from "../../components/theme";
 import {
   border,
   control,
@@ -34,7 +32,7 @@ import { useHost } from "../../services/host";
 import { LayoutSelect, SearchField } from "../../ui";
 import { createDismissable } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
-import { branchWords } from "./workspace-policy";
+import { branchWords, pullRequestState } from "./workspace-policy";
 import type { ListedChange, WorkspaceState } from "./workspace-state";
 import {
   baseName,
@@ -90,61 +88,20 @@ function filterChanges(
  * and Merged (purple gitMerge) without pastel box clutter; omitted when no PR exists.
  */
 function PullRequestBadge(props: { pr: WorkspacePullRequestView | null }) {
-  const presentation = (): {
-    icon: IconName;
-    tone: keyof typeof light;
-    label: string;
-    stateText: string;
-    iconTestID: string;
-  } | null => {
+  const presentation = () => {
     const pr = props.pr;
     if (!pr) return null;
-    if (pr.state === "merged") {
-      const stateText = uiText("workspacePrMerged");
-      return {
-        icon: "gitMerge",
-        tone: "purple",
-        label: uiText("workspacePrBadgeLabel", {
-          number: pr.number,
-          state: stateText,
-        }),
-        stateText,
-        iconTestID: "workspace-pr-merged",
-      };
-    }
-    if (pr.state === "draft") {
-      const stateText = uiText("workspacePrDraft");
-      return {
-        icon: "gitPullRequest",
-        tone: "muted",
-        label: uiText("workspacePrBadgeLabel", {
-          number: pr.number,
-          state: stateText,
-        }),
-        stateText,
-        iconTestID: "workspace-pr-draft",
-      };
-    }
-    if (pr.state === "closed") {
-      const stateText = uiText("workspacePrClosed");
-      return {
-        icon: "gitPullRequest",
-        tone: "muted",
-        label: uiText("workspacePrBadgeLabel", {
-          number: pr.number,
-          state: stateText,
-        }),
-        stateText,
-        iconTestID: "workspace-pr-closed",
-      };
-    }
-    const stateText = uiText("workspacePrOpen");
+    const meta = pullRequestState(pr.state);
     return {
-      icon: "gitPullRequest",
-      tone: "green",
-      label: uiText("workspacePrNumber", { number: pr.number }),
-      stateText,
-      iconTestID: "workspace-pr-open",
+      ...meta,
+      label:
+        pr.state === "open"
+          ? uiText("workspacePrNumber", { number: pr.number })
+          : uiText("workspacePrBadgeLabel", {
+              number: pr.number,
+              state: meta.stateText,
+            }),
+      iconTestID: `workspace-pr-${pr.state}`,
     };
   };
   return (
