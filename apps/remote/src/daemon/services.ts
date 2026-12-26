@@ -4,12 +4,15 @@ import {
   workspaceDiff,
   workspaceDiffBatch,
   workspacePullRequest,
+  workspacePullRequestDetails,
   workspaceStatus,
   type WorkspaceDiffBatchReply,
   type WorkspaceDiffBatchRequest,
   type WorkspaceDiffReply,
   type WorkspaceDiffRequest,
   type WorkspaceOpsDeps,
+  type WorkspacePullRequestDetailsReply,
+  type WorkspacePullRequestDetailsRequest,
   type WorkspacePullRequestReply,
   type WorkspacePullRequestRequest,
   type WorkspaceStatusReply,
@@ -170,6 +173,9 @@ export interface Services {
   workspacePullRequest(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply>;
+  workspacePullRequestDetails(
+    req: WorkspacePullRequestDetailsRequest,
+  ): Promise<WorkspacePullRequestDetailsReply>;
   /**
    * A task's worktree on this machine, by the rules of `@yuki/reposcan` as the host applies
    * them on its own: `worktree.create`, `worktree.remove`, `worktree.list`, and what the cleanup
@@ -503,6 +509,8 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     workspaceDiff: (req) => workspaceDiff(req, workspaceOpsDeps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, workspaceOpsDeps),
     workspacePullRequest: (req) => workspacePullRequest(req, workspaceOpsDeps),
+    workspacePullRequestDetails: (req) =>
+      workspacePullRequestDetails(req, workspaceOpsDeps),
     async worktree(method, params) {
       const root =
         typeof params.root === "string" && isAbsolute(params.root)

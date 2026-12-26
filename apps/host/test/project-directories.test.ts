@@ -874,6 +874,38 @@ describe("a project's directories", () => {
   });
 });
 
+it("reads PR details only for the chosen conversation directory and current branch", async () => {
+  const world = await World.start({
+    runtimes: registryOf(CLAUDE),
+    taskRuns: false,
+  });
+  try {
+    const { app, sdk, appDirectoryId } = await twoDirectories(world);
+    const agent = await world.agent("Ada");
+    const chat = await world.legacyTopic(
+      app.id,
+      "Checks",
+      [appDirectoryId, sdk.id],
+      [agent.id],
+    );
+    const read = (directoryId: string) =>
+      world.call("taskWorkspace", "pullRequestDetails", {
+        conversationId: chat.id,
+        directoryId,
+        branch: "main",
+      });
+    git(app.path, "checkout", "-qb", "topic");
+    expect(await read(appDirectoryId)).toEqual({
+      details: null,
+      error: "branch_changed",
+    });
+    expect(await read(sdk.id)).toEqual({ details: null });
+    await refused(read("unbound"), "no_workspace");
+  } finally {
+    await world.stop();
+  }
+});
+
 it("retains comparison branches across host restart and isolates a shared checkout by project", async () => {
   const options = { runtimes: registryOf(CLAUDE), taskRuns: false };
   let world = await World.start(options);

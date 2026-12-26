@@ -52,6 +52,8 @@ import type {
   WorkspaceDiffBatchRequest,
   WorkspaceDiffReply,
   WorkspaceDiffRequest,
+  WorkspacePullRequestDetailsReply,
+  WorkspacePullRequestDetailsRequest,
   WorkspacePullRequestReply,
   WorkspacePullRequestRequest,
   WorkspaceStatusReply,
@@ -985,6 +987,16 @@ export class SshHosts {
     } catch {
       return { pullRequest: null };
     }
+  }
+
+  async workspacePullRequestDetails(
+    machineId: string,
+    req: WorkspacePullRequestDetailsRequest,
+  ): Promise<WorkspacePullRequestDetailsReply | undefined> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.pullRequestDetails"))
+      return undefined;
+    return program.request("workspace.pullRequestDetails", req, 20_000);
   }
 
   /** Walk the directory through the same daemon. Editing requires a confined walk. */

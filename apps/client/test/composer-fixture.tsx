@@ -20,6 +20,7 @@ import {
   retryOutgoing,
 } from "../src/pages/chat/composer-draft";
 import { Message } from "../src/pages/chat/message";
+import { createReviewDraft } from "../src/pages/chat/workspace-review-draft";
 import { deliveries, outgoingRow } from "../src/pages/chat/outbox";
 import { createHost, Host, useHost } from "../src/services/host";
 
@@ -94,6 +95,28 @@ function Fixture() {
   // `agent_busy`. "?refuse-plain": any other failure. What a toast's "Open topic" opens is
   // written out.
   const url = UrlScheme.url() ?? "";
+  const review = url.includes("review-draft");
+  if (review) {
+    host.state.update((state) => ({
+      ...state,
+      ops: url.includes("no-send") ? [] : ["conversations.send"],
+    }));
+  }
+  const taskChat = url.includes("task-chat");
+  const draft = createReviewDraft(
+    host,
+    () => {},
+    taskChat
+      ? (target) => (target.taskId === "t" ? "alpha" : undefined)
+      : undefined,
+  );
+  const otherDraft = createReviewDraft(host, () => {});
+  const reviewDraft = () =>
+    draft.forTarget(
+      taskChat
+        ? { taskId: "t" }
+        : { conversationId: url.includes("foreign") ? "beta" : "alpha" },
+    );
   const leader = url.includes("leader");
   const opened = signal("");
   setChatOpener((id) => opened.set(`opened ${id}`));
@@ -268,6 +291,12 @@ function Fixture() {
           <Button label="Remove Bo" onPress={() => removed.set(true)} />
         </If>
         <Button label="Finish upload" onPress={() => finishUpload?.()} />
+        <If when={review && reviewDraft()}>
+          <Button
+            label="Fix checks"
+            onPress={() => reviewDraft()?.("Please fix #383\nCheck suite")}
+          />
+        </If>
         <Button label="Queue one" onPress={queueOne} />
         <Button
           label="Hand it on"
@@ -284,6 +313,19 @@ function Fixture() {
             })
           }
         />
+        <If when={url.includes("other-layout")}>
+          <Composer
+            id="alpha"
+            name="Other"
+            reviewDraft={otherDraft}
+            members={members}
+            group
+            phone={false}
+            tablet={false}
+            writing
+            held={[]}
+          />
+        </If>
         <Each of={[group()]}>
           {(id) => {
             const chatMembers = members.map((member) =>
@@ -292,7 +334,7 @@ function Fixture() {
                 : member,
             );
             return (
-              <View style={{ flex: 1 }}>
+              <View testID="main-layout" style={{ flex: 1 }}>
                 <SteerTranscript
                   id={id()}
                   phone={windowSize().width < 600}
@@ -300,6 +342,8 @@ function Fixture() {
                 />
                 <Composer
                   id={id()}
+                  reviewDraft={review ? draft : undefined}
+                  blocked={url.includes("read-only") ? "archived" : undefined}
                   name={id()}
                   members={
                     // The agent working elsewhere is not answering here.

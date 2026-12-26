@@ -319,6 +319,7 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
       machineOf: () =>
         ({
           workspacePullRequest: async () => undefined,
+          workspacePullRequestDetails: async () => undefined,
         }) as unknown as Machine,
       warn: () => undefined,
       projects: () => [
@@ -340,12 +341,19 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
     expect(await legacyPanel.pullRequest("t1", "d1")).toEqual({
       pullRequest: null,
     });
+    expect(await legacyPanel.pullRequestDetails("t1", "topic", "d1")).toEqual({
+      details: null,
+      error: "unavailable",
+    });
 
     const failingPanel = new TaskWorkspace({
       primaryId: "local",
       machineOf: () =>
         ({
           workspacePullRequest: async () => {
+            throw new Error("ssh timeout");
+          },
+          workspacePullRequestDetails: async () => {
             throw new Error("ssh timeout");
           },
         }) as unknown as Machine,
@@ -369,6 +377,13 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
     expect(await failingPanel.pullRequest("t1", "d1")).toEqual({
       pullRequest: null,
     });
+    expect(await failingPanel.pullRequestDetails("t1", "topic", "d1")).toEqual({
+      details: null,
+      error: "unavailable",
+    });
+    await expect(
+      failingPanel.pullRequestDetails("t1", "topic", "unbound"),
+    ).rejects.toMatchObject({ problem: { code: "no_workspace" } });
   });
 
   it("never blocks taskWorkspace.status behind a slow taskWorkspace.pullRequest call", async () => {

@@ -276,10 +276,10 @@ export function useComposerEditorHost(options: ComposerEditorHostOptions) {
     ],
   });
 
-  function runProgrammaticEdit(fn: () => void) {
+  function runProgrammaticEdit<T>(fn: () => T): T {
     programmaticEditDepth++;
     try {
-      fn();
+      return fn();
     } finally {
       programmaticEditDepth--;
     }

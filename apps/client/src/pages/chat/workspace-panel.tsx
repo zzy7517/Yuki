@@ -4,7 +4,6 @@ import {
   effect,
   type JSX,
   Scroll,
-  signal,
   type Signal,
   untracked,
   View,
@@ -32,12 +31,14 @@ import {
 import { uiText } from "../../i18n";
 import { countScopedArtifacts } from "../../services/artifacts";
 import { useHost } from "../../services/host";
-import { Field } from "../../ui";
+import { Field, StatusDot } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
 import { hint } from "../../ui/tooltip";
 import type { CenterOpenActions } from "./center-tabs-state";
 import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
 import { ChangesPane } from "./workspace-changes";
+import { ChecksPane } from "./workspace-checks";
+import { createWorkspaceChecks } from "./workspace-checks-state";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { inWorkspace, type FileReference } from "./workspace-links";
@@ -47,16 +48,15 @@ import {
   createWorkspaceState,
   workspaceTabs,
   type WorkspaceRepo,
-  type WorkspaceTab,
+  type WorkspacePanelTab,
 } from "./workspace-state";
 
 const tabIcons = {
   files: "files",
   changes: "gitBranch",
+  checks: "tasks",
   artifacts: "artifact",
 } as const;
-
-type PanelModeTab = WorkspaceTab | "artifacts";
 
 /** One panel per bound project. Only task targets offer commit-all. */
 export function WorkspacePanel(props: {
@@ -70,30 +70,40 @@ export function WorkspacePanel(props: {
   center?: CenterOpenActions | undefined;
   /** Suppresses the inner Artifacts tab when an outer panel (e.g. ConversationPanel) already hosts one. */
   hideArtifacts?: boolean | undefined;
+  onDraft?: (() => void) | undefined;
 }) {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
-  const artifactsTabOpen = signal(false);
   const canArtifacts = () => !props.hideArtifacts && host.can("artifacts.list");
+  const canCheck = () =>
+    host.can("taskWorkspace.pullRequestDetails") &&
+    state.status()?.isGit !== false &&
+    !!state.status()?.branch;
   const artifactCount = computed(() =>
     countScopedArtifacts(host, {
       taskId: props.target.taskId,
       conversationId: props.target.conversationId,
     }),
   );
-  const activeTab = (): PanelModeTab =>
-    canArtifacts() && artifactsTabOpen() ? "artifacts" : state.tab();
-  const selectTab = (next: PanelModeTab) => {
-    if (next === "artifacts") {
-      artifactsTabOpen.set(true);
-    } else {
-      artifactsTabOpen.set(false);
-      state.tab.set(next);
-    }
-  };
+  const activeTab = state.tab;
+  effect(() => {
+    if (
+      (activeTab() === "artifacts" && !canArtifacts()) ||
+      (activeTab() === "checks" && !canCheck())
+    )
+      activeTab.set("files");
+  });
+  const checks = createWorkspaceChecks(
+    props.target,
+    state,
+    () => state.listShown() && activeTab() === "checks" && canCheck(),
+  );
   const allTabs = () => [
     ...workspaceTabs,
+    ...(canCheck()
+      ? [{ value: "checks" as const, label: "workspaceChecksTab" as const }]
+      : []),
     ...(canArtifacts()
       ? [{ value: "artifacts" as const, label: "artifactTabLabel" as const }]
       : []),
@@ -128,13 +138,13 @@ export function WorkspacePanel(props: {
     untracked(() => state.openReference(match.path, file.line));
   });
 
-  /** Compact icon tab switcher at the top of the panel (Files / Changes / Artifacts). */
+  /** Compact icon tab switcher at the top of the panel. */
   function TabBar() {
-    const roving = createRovingFocus<PanelModeTab>({
+    const roving = createRovingFocus<WorkspacePanelTab>({
       orientation: "horizontal",
       activeId: () => activeTab(),
       items: () => allTabs().map((one) => ({ id: one.value })),
-      onFocusChange: (id) => selectTab(id),
+      onFocusChange: activeTab.set,
     });
     return (
       <View
@@ -162,20 +172,24 @@ export function WorkspacePanel(props: {
               const label = () => uiText(one().label);
               const count = () =>
                 one().value === "artifacts" ? artifactCount() : 0;
+              const blocked = () =>
+                one().value === "checks" && checks.blocked();
               const tip = () =>
-                count() > 0
-                  ? uiText("artifactTabCountHint", { count: count() })
-                  : label();
+                blocked()
+                  ? uiText("workspaceChecksAttention")
+                  : count() > 0
+                    ? uiText("artifactTabCountHint", { count: count() })
+                    : label();
               return (
                 <View
                   ref={(node) => roving.register(one().value, node)}
                   testID={`workspace-tab-${one().value}`}
                   role="tab"
                   focusable={roving.isTabStop(one().value)}
-                  accessibilityLabel={label()}
+                  accessibilityLabel={blocked() ? tip() : label()}
                   accessibilityState={{ selected: active() }}
                   tooltip={hint(tip(), c)}
-                  onPress={() => selectTab(one().value)}
+                  onPress={() => activeTab.set(one().value)}
                   hoverStyle={
                     active() ? undefined : { backgroundColor: c().selectedSoft }
                   }
@@ -199,6 +213,21 @@ export function WorkspacePanel(props: {
                     size={icon.md}
                     tone={active() ? "ink" : "muted"}
                   />
+                  <If when={blocked()}>
+                    <View
+                      style={{
+                        position: "absolute",
+                        top: space[2],
+                        right: space[2],
+                      }}
+                    >
+                      <StatusDot
+                        color={c().red}
+                        failed
+                        testID="workspace-checks-alert"
+                      />
+                    </View>
+                  </If>
                   <If when={count() > 0}>
                     <View testID="workspace-tab-artifacts-count">
                       <Label
@@ -282,9 +311,8 @@ export function WorkspacePanel(props: {
       mode: "file",
     });
 
-  /** The two lists with their icon tabs, and the file opened over them. */
+  /** The workspace tabs and the file opened over them. */
   function Body() {
-    const tab = state.tab;
     return (
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
@@ -363,6 +391,13 @@ export function WorkspacePanel(props: {
                     })
                 : undefined
             }
+          />
+        </If>
+        <If when={state.listShown() && activeTab() === "checks"}>
+          <ChecksPane
+            checks={checks}
+            draft={props.center?.reviewDraft?.(props.target)}
+            onDraft={props.onDraft}
           />
         </If>
         <If when={state.listShown() && activeTab() === "files"}>
@@ -462,6 +497,7 @@ export function WorkspacePanel(props: {
       <If
         when={
           state.listShown() &&
+          activeTab() !== "checks" &&
           props.target.taskId &&
           commitShown(state.status())
         }

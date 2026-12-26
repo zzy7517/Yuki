@@ -75,6 +75,10 @@ import {
   inWorkspace,
   type OpenReference,
 } from "./workspace-links";
+import {
+  createReviewDraft,
+  type WorkspaceReviewDraft,
+} from "./workspace-review-draft";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
 import { useFeatures } from "../../services/features";
@@ -219,6 +223,7 @@ export function Conversation(props: {
   ) => JSX.Element;
   hasTaskTabs?: () => boolean;
   centerActive?: () => boolean;
+  reviewDraft?: WorkspaceReviewDraft | undefined;
   /** A parent-owned workspace can disable links without falling back to the chat dock. */
   fileOpener?: () => OpenReference | undefined;
   /** Direct center-tab opener for file references mentioned in chat replies. */
@@ -286,6 +291,14 @@ export function Conversation(props: {
   const chosenDirectory = signal("");
   // Ordinary chats with a browsable workspace also get a central tab controller for files & terminals.
   const ownCenter = chatTabs(host, props.id);
+  const reviewDraft =
+    props.reviewDraft ??
+    (!props.access && !props.embedded
+      ? createReviewDraft(host, () => {
+          ownCenter.select(MAIN_TAB_ID);
+          if (props.layout !== "desktop") drawer.set(false);
+        })
+      : undefined);
   const ownCenterEnabled = () =>
     !props.centerTabBar &&
     !props.embedded &&
@@ -485,6 +498,7 @@ export function Conversation(props: {
     ownCenterEnabled()
       ? {
           ...ownCenter.actions,
+          reviewDraft: reviewDraft?.forTarget,
           openFile: (input: Parameters<typeof ownCenter.openFile>[0]) => {
             ownCenter.openFile(input);
             if (props.layout !== "desktop") {
@@ -1523,6 +1537,7 @@ export function Conversation(props: {
                       : undefined)
                   }
                   draft={outbox}
+                  reviewDraft={reviewDraft}
                   hasTaskTabs={
                     props.hasTaskTabs ??
                     (() => ownCenterEnabled() && ownCenter.tabs().length > 0)

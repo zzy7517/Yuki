@@ -109,6 +109,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     }
                     hasTaskTabs={center?.hasTabs}
                     centerActive={center?.active}
+                    reviewDraft={center?.reviewDraft}
                     fileOpener={open}
                     fileOpenerInCenter={center?.openFileInCenter}
                     onOpenSubagent={center?.openSubagent}

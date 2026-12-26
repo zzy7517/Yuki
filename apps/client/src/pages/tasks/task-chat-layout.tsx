@@ -52,12 +52,17 @@ import {
   inWorkspace,
   type OpenReference,
 } from "../chat/workspace-links";
+import {
+  createReviewDraft,
+  type WorkspaceReviewDraft,
+} from "../chat/workspace-review-draft";
 import { dispatchLabel } from "./dispatch";
 import { workspaceOf } from "../chat/workspace-policy";
 import { BugReviewBadge } from "./bug-review";
 import { StatusSelect } from "./status-select";
 
 export interface TaskCenterSlot {
+  reviewDraft: WorkspaceReviewDraft;
   tabBar: () => JSX.Element;
   tabBody: (
     renderSession: (
@@ -157,6 +162,14 @@ export function TaskChatLayout(props: {
       : workspaceChosen.set(true),
   );
   const centerController = taskTabs(host, props.id);
+  const reviewDraft = createReviewDraft(
+    host,
+    () => centerController.select(MAIN_TAB_ID),
+    (target) =>
+      target.taskId === props.id
+        ? state.task()?.executionConversationId
+        : undefined,
+  );
   // Leaving the task ends unsent tabs. Tab selection only changes visibility.
   cleanup(() => {
     for (const tab of centerController.tabs())
@@ -579,6 +592,7 @@ export function TaskChatLayout(props: {
   const centerSlot: TaskCenterSlot | undefined = props.docked
     ? undefined
     : {
+        reviewDraft,
         tabBar: () => (
           <CenterTabBar
             controller={centerController}
@@ -648,6 +662,7 @@ export function TaskChatLayout(props: {
           chosen={chosen}
           center={{
             ...centerController.actions,
+            reviewDraft: reviewDraft.forTarget,
             openFile: (input) => {
               centerController.openFile(input);
               if (props.layout !== "desktop") workspaceChosen.set(false);

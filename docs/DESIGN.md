@@ -570,6 +570,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 17. 决定记录
 
+**2026-12-26 · 工作区右栏增加「检查」。** 参考 Orca 的 ChecksPanel，沿用本应用的紧凑图标页签、状态记号与折叠控件。先列 PR 标题、更新时间和合并状态，冲突与失败项紧接其下。检查按失败、进行中、通过、跳过排序。检查和评论可独立折叠。「解决」「修复」写入当前聊天草稿，合并留在托管平台确认。能力和刷新规则见[工作区](workspace/README.md#和远端分支比较与同步)。
+
 **2026-12-26 · 调大桌面端默认窗口尺寸并适度放宽中间主内容区与开机默认页宽度（#437）。** `apps/client/nsh.json` 显式声明桌面主窗口默认尺寸 `1480 × 920`、最小尺寸 `640 × 480`、默认居中并开启 `restoreBounds: true` 持久化恢复；启动阶段经 `ui/desktop-frame.tsx` 的 `useStartupWindowBoundsGuard`（纯函数 `fitWindowBounds`）仅在普通窗口超出当前显示器 `visibleBounds` 时一次夹紧至可用工作区，避免小屏溢出同时完整保留用户已保存窗口尺寸与最大化/全屏态。三栏布局保留左栏默认 `288px`，右栏默认 `sizes.panel` 由 `400px` 收敛至 `360px`（拖拽区间仍为 `320–720px`，老用户已保存宽度不受影响；设置页 MCP/技能分栏上限独立保留为 `400px`），使默认桌面视口中间净宽达到 `832px`（1440 小屏夹紧后 `792px`）。对话默认阅读列上限（`pages/tasks/reading-column.ts`）由 `standard` `1040px` / 窄轨 `standardNarrow` `720px` 放宽至 `1120px` / `960px`（`extra-narrow` `600px` 与 `compact` `640px` 保持不变），任务总览列宽同步对齐至 `1120px`；开机默认 Leader 配置页（`pages/chat/global-leader-home.tsx`）由 `dialogWidth.sm`（`360px`）放宽至 `dialogWidth.lg`（`560px`），主对话整页空态描述统一采用 `width="wide"`（`448px`）。
 
 **2026-12-25 · 快捷键的按键只写一次，提示由 `keymap.label` 给出。** 对照 11 个同类工具的快捷键体系做的一版收敛，没有加新的快捷键，也没有做改键的界面。`mod+k`、`mod+s`、`mod+enter` 写进 `ui/behaviors/shortcuts.ts`，绑定和提示读同一个名字；`Button` 的 `shortcut` 收按键名；文案里的按键改成 `{{key}}`。修掉的：发送按钮的提示自己拼修饰键，只看 `platform.os`，在 Mac 的浏览器里显示 `Ctrl+⏎`，实际要按 `⌘`。随之变化的写法：Mac 上回车是 `↩`，和 `⌘↩` 一致；Windows、Linux 上是 `Enter`、`Ctrl+Enter`。Esc 和方向键不变。命令面板、可搜索的下拉、分支选择三处相同的方向键绑定合成 `bindListKeys`。侧栏搜索按钮的提示写上打开它的键；工作区编辑器的保存按钮和技能编辑器一样写出保存的键。新增 `key-label` 检查（§12、§15）。各家的对照和没有做的事见[快捷键调研](shortcuts-research.md)。**待用户确认**。

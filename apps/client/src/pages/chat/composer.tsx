@@ -59,6 +59,10 @@ import { activeReply } from "./member-status";
 import { StewardMenu } from "./members";
 import { AttachmentSummary, ComposerStatusBar } from "./prompt-composer";
 import { useSessionDetails, type SessionPillKind } from "./session-details";
+import {
+  appendReviewPrompt,
+  type WorkspaceReviewDraft,
+} from "./workspace-review-draft";
 
 interface ComposerProps {
   active?: boolean;
@@ -71,6 +75,7 @@ interface ComposerProps {
   taskProject?: ProjectView | undefined;
   modelOverride?: string | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
+  reviewDraft?: WorkspaceReviewDraft | undefined;
   id: string;
   name: string;
   /** Who took part in this chat: their sessions, and whether each is answering here now. */
@@ -625,6 +630,20 @@ function ComposerBody(
     onSent: () => props.onSent,
   });
   outboxSignal.set(outbox);
+
+  props.reviewDraft?.bind({
+    origin,
+    conversationId,
+    writable: () =>
+      !blocked() &&
+      !props.missingDirectory &&
+      !store.rewinding() &&
+      !outbox.editingQueued() &&
+      !outbox.heldQueue.isBusy() &&
+      !editor.composing(),
+    append: (value) =>
+      editorHost.runProgrammaticEdit(() => appendReviewPrompt(editor, value)),
+  });
 
   // External drafts (widget suggestions, quotes, edit/retract triggers).
   let appliedWidgetDraft: typeof props.widgetDraft;

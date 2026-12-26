@@ -953,6 +953,17 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     return value;
   };
 
+  const pullRequestBinding = (params: Record<string, unknown>) => ({
+    root: text(params, "root"),
+    scope: text(params, "scope"),
+    ...(params.canonicalKey === undefined
+      ? {}
+      : { canonicalKey: text(params, "canonicalKey") }),
+    ...(params.remoteName === undefined
+      ? {}
+      : { remoteName: text(params, "remoteName") }),
+  });
+
   const comparisonOptions = (params: Record<string, unknown>) => ({
     root: text(params, "root"),
     scope: text(params, "scope"),
@@ -2547,14 +2558,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         client,
         id,
         await services.workspacePullRequest({
-          root: text(params, "root"),
-          ...(params.canonicalKey === undefined
-            ? {}
-            : { canonicalKey: text(params, "canonicalKey") }),
-          ...(params.remoteName === undefined
-            ? {}
-            : { remoteName: text(params, "remoteName") }),
-          scope: text(params, "scope"),
+          ...pullRequestBinding(params),
           ...(params.branch === undefined
             ? {}
             : {
@@ -2563,6 +2567,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                     ? params.branch
                     : null,
               }),
+        }),
+      ),
+    "workspace.pullRequestDetails": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.workspacePullRequestDetails({
+          ...pullRequestBinding(params),
+          branch: text(params, "branch"),
         }),
       ),
     "worktree.create": worktrees("worktree.create"),

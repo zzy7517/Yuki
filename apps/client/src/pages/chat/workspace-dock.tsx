@@ -220,6 +220,7 @@ function Projects(props: DockProps) {
               target={target()}
               pending={props.pending}
               select={chosen.set}
+              onDraft={props.layout === "desktop" ? undefined : props.close}
               transparent={props.layout === "desktop"}
               center={props.center}
               hideArtifacts={props.hideArtifacts}

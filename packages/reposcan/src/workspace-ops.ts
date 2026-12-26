@@ -12,6 +12,7 @@ import {
   type WorkspaceDiffLine,
   type WorkspaceDiffView,
   type TaskWorkspacePullRequestResult,
+  type TaskWorkspacePullRequestDetailsResult,
   type WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { constants } from "node:fs";
@@ -27,6 +28,7 @@ export {
   parseGhPullRequests,
   parseGlabMergeRequests,
   workspacePullRequest,
+  workspacePullRequestDetails,
 } from "./hosted-review";
 
 export type WorkspaceOpError =
@@ -104,10 +106,17 @@ export type WorkspacePullRequestRequest = {
 };
 
 export type WorkspacePullRequestReply = TaskWorkspacePullRequestResult;
+export type WorkspacePullRequestDetailsRequest = WorkspacePullRequestRequest & {
+  readonly branch: string;
+};
+export type WorkspacePullRequestDetailsReply =
+  TaskWorkspacePullRequestDetailsResult;
 
 export interface WorkspaceExecOptions {
   timeoutMs?: number;
   maxBuffer?: number;
+  /** Object directory to read from a temporary bare merge preview. */
+  previewSource?: string;
 }
 
 export interface WorkspaceExecResult {
