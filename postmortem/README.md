@@ -82,3 +82,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 028  | 2026-12-26 | [主机启动中断后，已启动的服务没有全部退出](028-partial-host-startup.md)                                       | `8e7a8b0e`    |
 | 029  | 2026-12-26 | [关闭会话后，尚在启动的进程仍能回到会话列表](029-session-open-outlived-close.md)                              | `8e7a8b0e`    |
 | 030  | 2026-12-26 | [只修改共享代码时，SSH 仍发送旧的远端程序](030-remote-build-inputs.md)                                        | `8e7a8b0e`    |
+| 031  | 2026-12-26 | [手动模拟的 MCP 连接被测试进程抢占](031-duplicate-test-mcp-shim.md)                                           | #393          |
