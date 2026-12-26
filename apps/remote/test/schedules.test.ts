@@ -127,11 +127,8 @@ const emptyLogin = {
 };
 
 describe("remote independent schedules", () => {
-  it("partitions snapshots and pending runs by host, including deletion and restart", async () => {
-    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-owners-"));
-    dirs.push(root);
-    const clock = Date.parse("2026-06-01T09:00:00Z");
-    const spec: RemoteScheduleSpec = {
+  function hostSchedule(root: string, clock: number): RemoteScheduleSpec {
+    return {
       id: "a",
       name: "Daily check",
       prompt: "Check this",
@@ -149,6 +146,13 @@ describe("remote independent schedules", () => {
       runCount: 0,
       updatedAt: clock,
     };
+  }
+
+  it("partitions snapshots and pending runs by host, including deletion and restart", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-schedule-owners-"));
+    dirs.push(root);
+    const clock = Date.parse("2026-06-01T09:00:00Z");
+    const spec = hostSchedule(root, clock);
     const emitted = Promise.withResolvers<RemoteScheduleRun>();
     const create = () =>
       createRemoteSchedules({
@@ -477,7 +481,7 @@ describe("remote independent schedules", () => {
     await manager.stop();
   });
 
-  it("cleans up temporary worktrees in finally even when archiveOnFinish is false", async () => {
+  function worktreeSchedule() {
     const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-wt-"));
     const repo = join(root, "repo");
     mkdirSync(repo, { recursive: true });
@@ -494,6 +498,70 @@ describe("remote independent schedules", () => {
     execFileSync("git", ["add", "README.md"], { cwd: repo, env });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, env });
 
+    const nowMs = Date.parse("2026-06-01T09:00:00.000Z");
+    const spec: RemoteScheduleSpec = {
+      id: "sched-wt",
+      name: "Worktree cleanup",
+      prompt: "Check",
+      cwd: repo,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "worktree",
+      archiveOnFinish: false,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: nowMs + 60_000,
+      runCount: 0,
+      updatedAt: nowMs,
+    };
+    return { root, nowMs, spec };
+  }
+
+  it("preserves an occupied schedule worktree directory when creation fails", async () => {
+    const { root, nowMs, spec } = worktreeSchedule();
+    const prompted = vi.fn();
+    let draft = "";
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("unused", "ok", prompted),
+      login: emptyLogin,
+      now: () => nowMs,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+      statCwd: async () => {
+        // Occupy this run's path after the claim, before Git creates the worktree.
+        const { runs } = await manager.pullRuns();
+        const [claim] = runs;
+        if (!claim) throw new Error("Expected a pending claim");
+        const path = join(
+          root,
+          "schedule-worktrees",
+          `sched-${claim.id.slice(0, 12)}`,
+        );
+        mkdirSync(path, { recursive: true });
+        draft = join(path, "draft.txt");
+        writeFileSync(draft, "keep me");
+        return { isDirectory: () => true };
+      },
+    });
+    await manager.init();
+    try {
+      await manager.upsert(spec);
+      const { run } = await manager.runNow(spec.id);
+      expect(run.status).toBe("failed");
+      expect(prompted).not.toHaveBeenCalled();
+      expect(existsSync(draft)).toBe(true);
+      expect(readFileSync(draft, "utf8")).toBe("keep me");
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  it("cleans up temporary worktrees in finally even when archiveOnFinish is false", async () => {
+    const { root, nowMs, spec } = worktreeSchedule();
     const seenCwds: string[] = [];
     const baseRegistry = makeFakeRegistry("ok");
     const baseRuntime = baseRegistry.get("claude")!;
@@ -512,7 +580,6 @@ describe("remote independent schedules", () => {
       list: () => [wrappedRuntime],
     } as unknown as Registry;
 
-    const nowMs = Date.parse("2026-06-01T09:00:00.000Z");
     const manager = createRemoteSchedules({
       root,
       registry,
@@ -522,24 +589,7 @@ describe("remote independent schedules", () => {
       onRunUpdated: () => undefined,
     });
     await manager.init();
-    await manager.upsert({
-      id: "sched-wt",
-      name: "Worktree cleanup",
-      prompt: "Check",
-      cwd: repo,
-      runtimeId: "claude",
-      model: null,
-      thinkingLevel: null,
-      cron: "0 9 * * *",
-      timezone: "UTC",
-      isolation: "worktree",
-      archiveOnFinish: false,
-      maxRuns: null,
-      status: "active",
-      nextRunAt: nowMs + 60_000,
-      runCount: 0,
-      updatedAt: nowMs,
-    });
+    await manager.upsert(spec);
 
     const { run } = await manager.runNow("sched-wt");
     expect(run.status).toBe("succeeded");
@@ -1346,20 +1396,26 @@ describe("remote independent schedules", () => {
     await manager.stop();
   });
 
-  it("releases runningIds when the initial persist() in executeRun() fails (V-44)", async () => {
+  it("rolls back a failed reservation before accepting the next run (V-44)", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-persist-"));
     const cwd = join(root, "repo");
     mkdirSync(cwd, { recursive: true });
     dirs.push(root);
 
     const clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const tickFailed = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<RemoteScheduleRun>();
     const manager = createRemoteSchedules({
       root,
       registry: makeFakeRegistry("ok"),
       login: emptyLogin,
       now: () => clock,
-      log: () => undefined,
-      onRunUpdated: () => undefined,
+      log: (event) => {
+        if (event === "schedules.run_failed") tickFailed.resolve();
+      },
+      onRunUpdated: (run) => {
+        if (run.trigger === "schedule") completed.resolve(run);
+      },
     });
     await manager.init();
     await manager.upsert({
@@ -1376,7 +1432,7 @@ describe("remote independent schedules", () => {
       archiveOnFinish: true,
       maxRuns: null,
       status: "active",
-      nextRunAt: clock + 60_000,
+      nextRunAt: clock,
       runCount: 0,
       updatedAt: clock,
     });
@@ -1390,10 +1446,24 @@ describe("remote independent schedules", () => {
     await expect(manager.runNow("sched-persist-fail")).rejects.toThrow();
     expect(manager.hasInFlightRuns()).toBe(false);
 
+    await manager.tick(clock);
+    await tickFailed.promise;
+    expect(manager.hasInFlightRuns()).toBe(false);
+    expect(await manager.pullRuns()).toMatchObject({
+      runs: [],
+      schedules: [{ nextRunAt: clock, runCount: 0 }],
+    });
+
     // Restore normal filesystem state: subsequent runNow must succeed instead of staying wedged as busy.
     rmSync(statePath, { recursive: true, force: true });
     const { run } = await manager.runNow("sched-persist-fail");
     expect(run.status).toBe("succeeded");
+    await manager.tick(clock);
+    expect(await completed.promise).toMatchObject({
+      status: "succeeded",
+      scheduledFor: clock,
+      runCount: 1,
+    });
     await manager.stop();
   });
 
