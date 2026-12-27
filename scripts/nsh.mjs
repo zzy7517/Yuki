@@ -641,7 +641,7 @@ function resolveFlockBinary(platform = process.platform, override) {
     return override;
   }
   if (platform !== "linux") {
-    return undefined;
+    return;
   }
   for (const candidate of ["/usr/bin/flock", "/bin/flock", onPath("flock")]) {
     if (!candidate) {
@@ -1077,7 +1077,7 @@ function portOf(argv) {
     (arg) => arg === "--port" || arg.startsWith("--port="),
   );
   if (at === -1) {
-    return undefined;
+    return;
   }
   const value = argv[at].startsWith("--port=")
     ? argv[at].slice("--port=".length)
@@ -1152,7 +1152,7 @@ export function findUserOnlyFuseMount(mountinfo, targetPath) {
       continue;
     }
     const sep = line.indexOf(" - ");
-    if (sep < 0) {
+    if (sep === -1) {
       continue;
     }
     const left = line.slice(0, sep).split(" ");
@@ -1177,17 +1177,17 @@ export function findUserOnlyFuseMount(mountinfo, targetPath) {
     }
   }
   if (!best) {
-    return undefined;
+    return;
   }
   if (best.fsType !== "fuse" && !best.fsType.startsWith("fuse.")) {
-    return undefined;
+    return;
   }
   const options = new Set([
     ...best.mountOptions.split(","),
     ...best.superOptions.split(","),
   ]);
   if (options.has("allow_other") || options.has("allow_root")) {
-    return undefined;
+    return;
   }
   return { mountPoint: best.mountPoint, fsType: best.fsType };
 }
@@ -1223,7 +1223,7 @@ function run(command, argv, { lock, onNonZeroExit } = {}) {
 
 async function acquireLockForRun(rawArgs, subcommand) {
   if (!needsNshLock(rawArgs)) {
-    return undefined;
+    return;
   }
   let pendingSignal;
   const controller = new AbortController();

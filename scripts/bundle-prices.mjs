@@ -16,11 +16,11 @@ for (const [id, provider] of Object.entries(data)) {
       models[key] = { id, cost, canonical_model_id };
     }
   }
-  if (Object.keys(models).length) {
+  if (Object.keys(models).length > 0) {
     catalog[id] = { id, models };
   }
 }
-if (!Object.keys(catalog).length) {
+if (Object.keys(catalog).length === 0) {
   throw new Error("No model prices found");
 }
 writeFileSync(

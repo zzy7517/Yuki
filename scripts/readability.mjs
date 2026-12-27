@@ -190,7 +190,7 @@ function main(mode) {
   if (mode === "--write-baseline") {
     writeFileSync(
       baselineFile,
-      `${JSON.stringify(findings.map(key).sort(), null, 2)}\n`,
+      `${JSON.stringify(findings.map((finding) => key(finding)).toSorted(), null, 2)}\n`,
     );
     return;
   }
@@ -206,7 +206,7 @@ function main(mode) {
   }
   if (mode === "--check") {
     console.log(`New findings: ${rows.length}`);
-    if (rows.length) {
+    if (rows.length > 0) {
       process.exitCode = 1;
     }
   }

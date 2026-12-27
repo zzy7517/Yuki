@@ -45,7 +45,7 @@ async function checkBundle(bundle, meta) {
     "runtime/bin/busybox",
   ]) {
     if (!files[name]) {
-      throw new Error("Incomplete Linux bundle: " + name);
+      throw new Error(`Incomplete Linux bundle: ${name}`);
     }
   }
   for (const [name, hash] of Object.entries(files)) {
@@ -141,7 +141,8 @@ with open(sys.argv[1], "xb") as file, gzip.GzipFile(filename="", mode="wb", file
       ],
       { cwd: temp },
     );
-    if ((await stat(archive)).size > 2 * 1024 ** 3) {
+    const archiveInfo = await stat(archive);
+    if (archiveInfo.size > 2 * 1024 ** 3) {
       throw new Error("Oversized LayerFS archive");
     }
     const sha256 = await digest(archive);

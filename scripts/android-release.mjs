@@ -48,13 +48,13 @@ function run(command, ...args) {
 
 export function parseAbis(raw) {
   if (raw === undefined || raw === null) {
-    return undefined;
+    return;
   }
   const list = (Array.isArray(raw) ? raw : String(raw).split(","))
     .map((item) => item.trim())
     .filter(Boolean);
   if (list.length === 0) {
-    return undefined;
+    return;
   }
   const seen = new Set();
   for (const abi of list) {
@@ -160,11 +160,11 @@ function compareVersions(a, b) {
 
 export function findBuildTool(sdkRoot, name) {
   if (!sdkRoot) {
-    return undefined;
+    return;
   }
   const buildToolsDir = join(sdkRoot, "build-tools");
   if (!existsSync(buildToolsDir)) {
-    return undefined;
+    return;
   }
   const versions = readdirSync(buildToolsDir).sort(compareVersions);
   for (let i = versions.length - 1; i >= 0; i--) {

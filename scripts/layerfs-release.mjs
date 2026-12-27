@@ -137,7 +137,7 @@ export async function catalog(directories) {
       result[target] = { sha256, url };
     }
   }
-  if (!Object.keys(result).length) {
+  if (Object.keys(result).length === 0) {
     throw new Error("No release packages");
   }
   return result;
