@@ -40,7 +40,7 @@ class PluginActivation {
   readonly #controller = new AbortController();
   readonly #releases = new Set<() => void>();
   readonly #warn: (message: string) => void;
-  #pending: Array<() => void> | undefined = [];
+  #pending: (() => void)[] | undefined = [];
 
   constructor(warn: (message: string) => void) {
     this.#warn = warn;
@@ -76,7 +76,7 @@ class PluginActivation {
    * operations that a newly connecting client could otherwise discover. */
   mount(register: () => () => void): () => void {
     this.requireActive();
-    let off: (() => void) | undefined;
+    let off: (() => void) | undefined = undefined;
     let active = true;
     const start = (): void => {
       if (active) {
@@ -107,7 +107,7 @@ class PluginActivation {
   close(): void {
     this.#controller.abort();
     this.#pending = undefined;
-    for (const release of [...this.#releases].reverse()) {
+    for (const release of [...this.#releases].toReversed()) {
       this.#release(release);
     }
   }
@@ -537,27 +537,32 @@ export class HostPluginManager {
     provider: SessionToolProvider,
     options?: SessionToolRegistrationOptions,
   ): () => void {
-    const scoped: SessionToolProvider = (context) =>
-      provider(context).map((tool) => ({
-        ...tool,
-        handler: (input, call) => {
-          if (activation.signal.aborted) {
-            return {
-              isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: "This plugin is disabled for the current session.",
-                },
-              ],
-            };
-          }
-          return tool.handler(input, call);
-        },
-      }));
+    const scoped: SessionToolProvider = (context) => {
+      const tools: HostTool[] = [];
+      for (const tool of provider(context)) {
+        tools.push({
+          ...tool,
+          handler: (input, call): ReturnType<HostTool["handler"]> => {
+            if (activation.signal.aborted) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: "This plugin is disabled for the current session.",
+                  },
+                ],
+              };
+            }
+            return tool.handler(input, call);
+          },
+        });
+      }
+      return tools;
+    };
     this.#sessionToolProviders.set(scoped, {
       pluginId: id,
-      ...(options?.instructions !== undefined && options?.instructions !== ""
+      ...(options?.instructions !== undefined && options.instructions !== ""
         ? { instructions: options.instructions }
         : {}),
     });
@@ -579,7 +584,7 @@ export class HostPluginManager {
       this.#warn(
         `[plugin:${id}] registerWireOp(${target}.${action}) skipped: no wire attached`,
       );
-      return () => undefined;
+      return () => {};
     }
     let active = true;
     const subscriptions = new Set<() => void>();
@@ -601,10 +606,10 @@ export class HostPluginManager {
                 },
                 onDrop(listener): () => void {
                   if (!active) {
-                    return () => undefined;
+                    return () => {};
                   }
-                  const detach = wire.onSocketDrop((id) => {
-                    if (id !== socketId) {
+                  const detach = wire.onSocketDrop((dropped) => {
+                    if (dropped !== socketId) {
                       return;
                     }
                     release();
@@ -750,16 +755,22 @@ export class HostPluginManager {
     return notes;
   }
 
-  stop(): Promise<void> {
+  async stop(): Promise<void> {
     if (!this.#stopping) {
+      // Reserve the shared stop before deactivation callbacks can reenter.
       const stopped = Promise.withResolvers<void>();
       this.#stopping = stopped.promise;
-      const releases = [...this.#plugins.keys()].map((id) => this.disable(id));
-      void Promise.all(releases).then(() => {
-        stopped.resolve();
-      }, stopped.reject);
+      stopped.resolve(this.#disableAll());
     }
-    return this.#stopping;
+    await this.#stopping;
+  }
+
+  async #disableAll(): Promise<void> {
+    const releases: Promise<void>[] = [];
+    for (const id of this.#plugins.keys()) {
+      releases.push(this.disable(id));
+    }
+    await Promise.all(releases);
   }
 
   #statusOf(entry: RegisteredPlugin): HostPluginStatus {
@@ -790,20 +801,22 @@ export class HostPluginManager {
     }
   }
 
-  #serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
+  async #serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
     const prev = this.#locks.get(id);
     // Reserve before activation. A synchronous callback may itself request
     // another transition, but a synchronous plugin remains visible at once.
     const lock = Promise.withResolvers<void>();
     this.#locks.set(id, lock.promise);
-    const run = prev === undefined ? work() : prev.then(work, work);
-    const done = (): void => {
+    try {
+      if (prev) {
+        await prev;
+      }
+      return await work();
+    } finally {
       if (this.#locks.get(id) === lock.promise) {
         this.#locks.delete(id);
       }
       lock.resolve();
-    };
-    void run.then(done, done);
-    return run;
+    }
   }
 }

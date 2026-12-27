@@ -374,8 +374,8 @@ export class CodeReviewStore {
             ORDER BY file_path ASC, line_start ASC, rowid ASC`,
       )
       .all(row.id)
-      .map((row) => readFinding(row))
-      .map(toFinding);
+      .map((finding) => readFinding(finding))
+      .map((item) => toFinding(item));
     return {
       id: row.id,
       taskId: row.task_id,

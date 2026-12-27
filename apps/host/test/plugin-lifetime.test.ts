@@ -2,7 +2,7 @@ import { expectPresent } from "../../../test/expect-present";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assert, expect, it, onTestFinished, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { CodeReviewPlugin, HostPluginManager } from "../src/plugins";
 import type {
@@ -14,7 +14,11 @@ import type {
 function fixture() {
   const dataDir = mkdtempSync(join(tmpdir(), "plugin-lifetime-"));
   const wire = createWire();
-  const manager = new HostPluginManager({ dataDir, warn: vi.fn(), wire });
+  const manager = new HostPluginManager({
+    dataDir,
+    warn: vi.fn<(message: string) => void>(),
+    wire,
+  });
   onTestFinished(async () => {
     await manager.stop();
     wire.dispose();
@@ -51,21 +55,21 @@ it("keeps wire operations private until asynchronous activation commits", async 
 
 it("revokes registrations and late cleanup callbacks on failed activation", async () => {
   const { manager, wire } = fixture();
-  let captured: HostPluginContext | undefined;
+  const activations: HostPluginContext[] = [];
   manager.register({
     manifest,
     activate(ctx) {
-      captured = ctx;
+      activations.push(ctx);
       ctx.registerWireOp("test", "start", () => "ready");
       throw new Error("setup failed");
     },
   });
   await expect(manager.enable(manifest.id)).rejects.toThrow("setup failed");
-  assert.isDefined(captured);
-  const late = vi.fn();
+  const captured = expectPresent(activations[0]);
+  const late = vi.fn<() => void>();
   captured.track(late);
   expect(late).toHaveBeenCalledOnce();
-  expect(() => captured?.registerWireOp("test", "late", () => "late")).toThrow(
+  expect(() => captured.registerWireOp("test", "late", () => "late")).toThrow(
     /disabled|inactive/iu,
   );
   expect(wire.descriptors()).toHaveLength(0);
@@ -73,7 +77,7 @@ it("revokes registrations and late cleanup callbacks on failed activation", asyn
 
 it("old handles cannot remove a replacement action or call tools after reactivation", async () => {
   const { manager } = fixture();
-  const remove: Array<() => void> = [];
+  const remove: (() => void)[] = [];
   const called = vi.fn(() => "ok");
   manager.register({
     manifest,
@@ -118,7 +122,7 @@ it("drops an old prompt note after a new activation and seals a stopped manager"
   manager.register({
     manifest,
     activate(ctx) {
-      ctx.registerPromptNote(() => note.promise);
+      ctx.registerPromptNote(async () => note.promise);
     },
   });
   await manager.enable(manifest.id);
@@ -251,7 +255,7 @@ it("cancels the old review session and refuses its result after reactivation", a
 it("stops loading files when a workspace snapshot arrives after disable", async () => {
   const { plugin, manager, runReadOnly } = await reviewer();
   const snapshot = await workspace.readSnapshot({ taskId: "one" });
-  const readDiffs = vi.fn(snapshot.readDiffs);
+  const readDiffs = vi.fn(snapshot.readDiffs.bind(snapshot));
   const ready = Promise.withResolvers<void>();
   manager.attachServices({
     workspace: {

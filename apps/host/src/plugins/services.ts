@@ -94,12 +94,12 @@ export function createPluginWorkspaceService(
       }
       if (input.conversationId !== undefined && input.conversationId !== "") {
         const chat = deps.conversations.get(input.conversationId);
-        if (chat?.taskId !== undefined && chat?.taskId !== "") {
+        if (chat?.taskId !== undefined && chat.taskId !== "") {
           return chat.taskId;
         }
         if (
           chat?.workspaceTaskId !== undefined &&
-          chat?.workspaceTaskId !== ""
+          chat.workspaceTaskId !== ""
         ) {
           return chat.workspaceTaskId;
         }

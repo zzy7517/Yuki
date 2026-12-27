@@ -219,7 +219,7 @@ export function registerPluginsWire({
   ];
 
   return () => {
-    for (const off of offs.reverse()) {
+    for (const off of offs.toReversed()) {
       off();
     }
   };

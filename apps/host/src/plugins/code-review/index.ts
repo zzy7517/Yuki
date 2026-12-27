@@ -205,9 +205,14 @@ export class CodeReviewPlugin implements HostPlugin {
       if (previous?.request === request) {
         return await previous.result;
       }
-      const start = (): Promise<CodeReviewReport> =>
-        this.#review({ ctx, store, prepared, input, current });
-      const result = previous ? previous.result.then(start, start) : start();
+      const start = async (): Promise<CodeReviewReport> => {
+        if (previous) {
+          // An earlier failure belongs to its caller, not this independent request.
+          await Promise.allSettled([previous.result]);
+        }
+        return this.#review({ ctx, store, prepared, input, current });
+      };
+      const result = start();
       const job = { request, result };
       this.#reviews.set(key, job);
       try {
