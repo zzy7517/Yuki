@@ -73,7 +73,9 @@ export function cloudMemory(
       signal,
       AbortSignal.timeout(CLOUD_TIMEOUT_MS),
     ];
-    if (until !== undefined && until !== signal) signals.push(until);
+    if (until !== undefined && until !== signal) {
+      signals.push(until);
+    }
     const effective = AbortSignal.any(signals);
     effective.throwIfAborted();
     const response = await request(
@@ -154,8 +156,12 @@ export function cloudMemory(
       }
       return data.episodes
         .map((item: unknown) => {
-          if (!objectValue(item) || !isOwnedEpisode(item, scope, owner, false))
+          if (
+            !objectValue(item) ||
+            !isOwnedEpisode(item, scope, owner, false)
+          ) {
             return undefined;
+          }
           const text = item.episode ?? item.summary;
           return typeof text === "string" && text.trim() !== ""
             ? text

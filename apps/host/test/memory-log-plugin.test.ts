@@ -1,3 +1,6 @@
+import { MemoryLogSource } from "../src/memory/log-source";
+import { sqlNumber } from "@yuki/host-core/store";
+import { expectPresent } from "../../../test/expect-present";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,7 +113,9 @@ describe("HostPluginManager", () => {
       const warnings: string[] = [];
       const manager = new HostPluginManager({
         dataDir: dir,
-        warn: (line) => warnings.push(line),
+        warn: (line) => {
+          warnings.push(line);
+        },
       });
       let activateCount = 0;
       let deactivateCount = 0;
@@ -263,7 +268,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       assert.isNotNull(e3);
 
       // Secret redaction check
-      const rawWindow = store.readWindow(["project-alpha"], "conv:leak", 1, 10);
+      const rawWindow = store.history.readWindow(
+        ["project-alpha"],
+        "conv:leak",
+        1,
+        10,
+      );
       assert.isNotNull(rawWindow);
       expect(rawWindow.events[0]?.content).toContain("[REDACTED_KEY]");
       expect(rawWindow.events[0]?.content).not.toContain(
@@ -272,21 +282,23 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(rawWindow.events[0]?.redacted).toBe(true);
 
       // English code/command FTS5 search
-      const cmdHits = store.search(["project-alpha"], "leak_repro");
+      const cmdHits = store.history.search(["project-alpha"], "leak_repro");
       expect(cmdHits).toHaveLength(1);
       expect(cmdHits[0]?.eventId).toBe(e2);
       expect(cmdHits[0]?.toolName).toBe("run_command");
 
       // Chinese trigram (>=3 chars) and short Chinese (2 chars) search
-      const zhHits = store.search(["project-alpha"], "内存泄漏");
+      const zhHits = store.history.search(["project-alpha"], "内存泄漏");
       expect(zhHits.some((h) => h.eventId === e1)).toBe(true);
-      const shortZhHits = store.search(["project-alpha"], "内存");
+      const shortZhHits = store.history.search(["project-alpha"], "内存");
       expect(shortZhHits.some((h) => h.eventId === e1)).toBe(true);
 
       // Cross-project scope isolation
-      expect(store.search(["project-alpha"], "deploy:beta")).toHaveLength(0);
       expect(
-        store.readWindow(["project-alpha"], "conv:other", 1, 10),
+        store.history.search(["project-alpha"], "deploy:beta"),
+      ).toHaveLength(0);
+      expect(
+        store.history.readWindow(["project-alpha"], "conv:other", 1, 10),
       ).toBeNull();
 
       // L1 deterministic directory index with seq pointers
@@ -399,7 +411,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         content: "beta-secret-99",
       });
 
-      const ok = store.queryReadOnly(
+      const ok = store.history.queryReadOnly(
         ["project-a"],
         "SELECT session_id, content FROM v_events ORDER BY seq",
       );
@@ -410,36 +422,36 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // Direct base table access must be denied by SQLite authorizer
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM events"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM events"),
       ).toThrow(/prohibited|not authorized/u);
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM main.events"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM main.events"),
       ).toThrow(/prohibited|not authorized/u);
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM sessions"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM sessions"),
       ).toThrow(/prohibited|not authorized/u);
       // Writes, pragmas, attaches, and multi-statements must be denied
       expect(() =>
-        store.queryReadOnly(["project-a"], "DELETE FROM v_events"),
+        store.history.queryReadOnly(["project-a"], "DELETE FROM v_events"),
       ).toThrow();
       expect(() =>
-        store.queryReadOnly(["project-a"], "PRAGMA table_info(events)"),
+        store.history.queryReadOnly(["project-a"], "PRAGMA table_info(events)"),
       ).toThrow();
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-a"],
           "SELECT 1 FROM v_events; SELECT 2 FROM v_events",
         ),
       ).toThrow(/single SELECT/u);
       // Recursive CTEs and printf() must be denied by SQLite authorizer
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-a"],
           "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 10) SELECT x FROM cnt",
         ),
       ).toThrow(/prohibited|not authorized/u);
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-a"],
           "SELECT printf('%s', content) FROM v_events",
         ),
@@ -520,7 +532,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     expect(cloudTokens.text).not.toContain("123456789012");
 
     // Truncation count must reflect normalized/redacted text length, not raw CRLF length
-    const withCrlf = "a\r\n".repeat(8_500); // raw.length = 25500, normalized text.length = 17000
+    const withCrlf = "a\r\n".repeat(8500); // raw.length = 25500, normalized text.length = 17000
     const clipped = redactEventText(withCrlf);
     expect(clipped.redacted).toBe(true);
     expect(clipped.text).toContain("[truncated 1000 chars]");
@@ -568,10 +580,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
 
       // listSessions escapes LIKE % and _ wildcards
       expect(
-        store.listSessions(["project-1"], { query: "100%" }).map((s) => s.id),
+        store.history
+          .listSessions(["project-1"], { query: "100%" })
+          .map((s) => s.id),
       ).toEqual(["conv:p1"]);
       expect(
-        store
+        store.history
           .listSessions(["project-1"], { query: "foo_bar" })
           .map((s) => s.id),
       ).toEqual(["conv:p1"]);
@@ -874,11 +888,11 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         taskScope: () => "project-p1",
       };
 
-      const first = store.syncFromHost(hostDb, resolvers);
+      const first = store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
       expect(first.syncedEvents).toBe(6); // m1, tool_call, tool_result, m4, task desc, act1
 
       // Verify message & session_entry are merge-sorted by timestamp within conv:c1
-      const win = store.readWindow(["project-p1"], "conv:c1", 1, 10);
+      const win = store.history.readWindow(["project-p1"], "conv:c1", 1, 10);
       assert.isNotNull(win);
       expect(win.events.map((e) => [e.seq, e.kind, e.ts])).toEqual([
         [1, "user_msg", 1000],
@@ -888,13 +902,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       ]);
       // Malformed m.data must fail closed (skipped)
       expect(
-        store.search(["project-p1"], "corrupted-meta-secret"),
+        store.history.search(["project-p1"], "corrupted-meta-secret"),
       ).toHaveLength(0);
 
       // Verify second sync with no new rows does NOT re-parse old session_entry rows
       const parseSpy = vi.spyOn(JSON, "parse");
       try {
-        const second = store.syncFromHost(hostDb, resolvers);
+        const second = store.syncFromHost(
+          new MemoryLogSource(hostDb),
+          resolvers,
+        );
         expect(second.syncedEvents).toBe(0);
         // Only the meta pending_rowids JSON array is parsed (never old session_entry payloads)
         const parsedSessionEntries = parseSpy.mock.calls.filter(
@@ -909,31 +926,41 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       hostDb
         .prepare("UPDATE message SET status = 'done', text = ? WHERE id = ?")
         .run("delayed-finalized-reply", "m2_delayed");
-      const third = store.syncFromHost(hostDb, resolvers);
+      const third = store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
       expect(third.syncedEvents).toBe(1);
       expect(
-        store.search(["project-p1"], "delayed-finalized-reply"),
+        store.history.search(["project-p1"], "delayed-finalized-reply"),
       ).toHaveLength(1);
 
       // Revoking scope on an unarchived/undeleted conversation marks deleted = 1
       allowConv = false;
-      store.syncFromHost(hostDb, resolvers);
-      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).toBeNull();
-      expect(store.search(["project-p1"], "first user question")).toHaveLength(
-        0,
-      );
+      store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
+      expect(
+        store.history.readWindow(["project-p1"], "conv:c1", 1, 10),
+      ).toBeNull();
+      expect(
+        store.history.search(["project-p1"], "first user question"),
+      ).toHaveLength(0);
 
       // Restoring scope makes it visible again, then hard-deleting conv & task marks deleted = 1
       allowConv = true;
-      store.syncFromHost(hostDb, resolvers);
-      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).not.toBeNull();
-      expect(store.readWindow(["project-p1"], "task:t1", 1, 10)).not.toBeNull();
+      store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
+      expect(
+        store.history.readWindow(["project-p1"], "conv:c1", 1, 10),
+      ).not.toBeNull();
+      expect(
+        store.history.readWindow(["project-p1"], "task:t1", 1, 10),
+      ).not.toBeNull();
 
       hostDb.prepare("DELETE FROM conversation WHERE id = ?").run("c1");
       hostDb.prepare("DELETE FROM task WHERE id = ?").run("t1");
-      store.syncFromHost(hostDb, resolvers);
-      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).toBeNull();
-      expect(store.readWindow(["project-p1"], "task:t1", 1, 10)).toBeNull();
+      store.syncFromHost(new MemoryLogSource(hostDb), resolvers);
+      expect(
+        store.history.readWindow(["project-p1"], "conv:c1", 1, 10),
+      ).toBeNull();
+      expect(
+        store.history.readWindow(["project-p1"], "task:t1", 1, 10),
+      ).toBeNull();
     } finally {
       store.close();
       hostDb.close();
@@ -975,7 +1002,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
       const plugin = new MemoryLogPlugin({
         dataDir: dir,
-        hostDb,
+        source: new MemoryLogSource(hostDb),
         warn: () => {},
         resolvers: {
           conversationScope: () => "project-p1",
@@ -1072,7 +1099,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     const store = new MemoryLogStore(dbPath);
     try {
       expect(store.selfTest()).toBe(true);
-      const migrated = store.readWindow(["project-a"], "conv:legacy", 1, 10);
+      const migrated = store.history.readWindow(
+        ["project-a"],
+        "conv:legacy",
+        1,
+        10,
+      );
       assert.isNotNull(migrated);
       expect(migrated.events).toHaveLength(1);
       expect(migrated.events[0]?.content).toBe("legacy message intact");
@@ -1096,7 +1128,12 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       assert.isNotNull(longEventId);
 
       // Hot table is clipped, redacted, and flagged hasFullText = true.
-      const hotWindow = store.readWindow(["project-a"], "conv:legacy", 2, 2);
+      const hotWindow = store.history.readWindow(
+        ["project-a"],
+        "conv:legacy",
+        2,
+        2,
+      );
       assert.isNotNull(hotWindow);
       const hotRow = hotWindow.events[0];
       assert.isDefined(hotRow);
@@ -1141,9 +1178,11 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(reconstructed).toContain("[REDACTED");
 
       // Cross-scope reads and direct SQL reads against event_blobs must fail closed.
-      expect(store.readEventFull(["project-b"], longEventId)).toBeNull();
+      expect(
+        store.history.readEventFull(["project-b"], longEventId),
+      ).toBeNull();
       expect(() =>
-        store.queryReadOnly(["project-a"], "SELECT * FROM event_blobs"),
+        store.history.queryReadOnly(["project-a"], "SELECT * FROM event_blobs"),
       ).toThrow();
 
       // Missing/corrupt archived blob must fail closed rather than silently returning truncated hot text.
@@ -1155,7 +1194,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       } finally {
         tamperDb.close();
       }
-      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow();
+      expect(() =>
+        store.history.readEventFull(["project-a"], longEventId),
+      ).toThrow();
 
       const deleteBlobDb = new DatabaseSync(dbPath);
       try {
@@ -1165,9 +1206,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       } finally {
         deleteBlobDb.close();
       }
-      expect(() => store.readEventFull(["project-a"], longEventId)).toThrow(
-        /missing or uses unsupported codec/iu,
-      );
+      expect(() =>
+        store.history.readEventFull(["project-a"], longEventId),
+      ).toThrow(/missing or uses unsupported codec/iu);
 
       // Legacy source IDs are revision zero; adding a text edit must not overwrite that event.
       const appendRevision = (sourceRevision: number) =>
@@ -1195,7 +1236,9 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         updatedAt: 300,
         archived: true,
       });
-      expect(store.readEventFull(["project-a"], longEventId)).toBeNull();
+      expect(
+        store.history.readEventFull(["project-a"], longEventId),
+      ).toBeNull();
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -1410,7 +1453,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         )
         .run();
 
-      store.syncFromHost(hostDb, {
+      store.syncFromHost(new MemoryLogSource(hostDb), {
         conversationScope: (r) => `project-${r.projectId}`,
         taskScope: (r) => `project-${r.projectId}`,
       });
@@ -1612,30 +1655,30 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(badLimit.isError).toBe(true);
 
       // Engine-level sourceSQL single-statement validation & new v_events columns.
-      const literalSemicolon = store.queryReadOnly(
+      const literalSemicolon = store.history.queryReadOnly(
         ["project-pa"],
         "SELECT 'a; b' AS lit, file_path, is_error, has_full_text FROM v_events WHERE file_path IS NOT NULL -- ; trailing comment",
       );
       expect(literalSemicolon.rows).toHaveLength(3);
       expect(literalSemicolon.rows[0]?.lit).toBe("a; b");
 
-      const singleWithSemicolon = store.queryReadOnly(
+      const singleWithSemicolon = store.history.queryReadOnly(
         ["project-pa"],
         "SELECT COUNT(*) AS n FROM v_events WHERE is_error = 1;",
       );
       expect(singleWithSemicolon.rows[0]?.n).toBe(3);
 
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-pa"],
           "SELECT 1 FROM v_events; SELECT 2 FROM v_events",
         ),
       ).toThrow(/single SELECT/iu);
       expect(() =>
-        store.queryReadOnly(["project-pa"], "SELECT 1 FROM v_events;;"),
+        store.history.queryReadOnly(["project-pa"], "SELECT 1 FROM v_events;;"),
       ).toThrow(/single SELECT/iu);
       expect(() =>
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-pa"],
           "SELECT 1 FROM v_events; /* unclosed trailing comment",
         ),
@@ -1680,9 +1723,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           .clues.length,
       ).toBeGreaterThan(0);
       expect(store.precheck(["personal", scope], query).clues).toHaveLength(0);
-      append(
-        "operation bot " + "其他讨论。".repeat(100) + "修复 p1.cn 的旧链接",
-      );
+      append(`operation bot ${"其他讨论。".repeat(100)}修复 p1.cn 的旧链接`);
       const matched = store.precheck(["personal", scope], query);
       expect(matched.clues).toHaveLength(1);
       expect(matched.clues[0]?.snippet).toContain("p1.cn");
@@ -1696,15 +1737,17 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       ).toHaveLength(3);
 
       // A common identifier can confirm a candidate found through a rarer term.
-      for (let i = 0; i < 6; i++) append("p1.cn release " + i);
+      for (let i = 0; i < 6; i++) {
+        append("p1.cn release " + i);
+      }
       append("operation bot discussed p1.cn2");
       const frequent = store.precheck(["personal", scope], query);
       expect(frequent.clues).toHaveLength(1);
       expect(frequent.clues[0]?.snippet).toContain("p1.cn 的旧链接");
       for (const target of ["#1", "#450", "TASK-450", "src/file.ts"]) {
-        append("review " + target + "0");
+        append(`review ${target}0`);
         const lookup = () =>
-          store.precheck(["personal", scope], "以前 operation bot " + target);
+          store.precheck(["personal", scope], `以前 operation bot ${target}`);
         expect(lookup().clues, target).toHaveLength(0);
         append((target.startsWith("#") ? "repo" : "review ") + target);
         expect(lookup().clues[0]?.snippet, target).toContain(target);
@@ -1749,7 +1792,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       // 1. Ultra-rare entity (df <= 2): CamelCase, snake_case, issue #id, quoted Chinese, mixed CJK proper noun
       store.appendEvent({
         sessionId: "conv:hist-a",
-        ts: baseTs + 1_000,
+        ts: baseTs + 1000,
         role: "assistant",
         kind: "assistant_msg",
         content:
@@ -1758,14 +1801,14 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       // Cross-project & archived records that must stay isolated
       store.appendEvent({
         sessionId: "conv:hist-b",
-        ts: baseTs + 2_000,
+        ts: baseTs + 2000,
         role: "user",
         kind: "user_msg",
         content: "BetaOnlyMarker_777 belongs strictly to project-b.",
       });
       store.appendEvent({
         sessionId: "conv:archived-a",
-        ts: baseTs + 2_500,
+        ts: baseTs + 2500,
         role: "user",
         kind: "user_msg",
         content: "ArchivedMarker_888 must never surface in precheck.",
@@ -1776,7 +1819,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       for (let i = 0; i < 3; i += 1) {
         store.appendEvent({
           sessionId: "conv:hist-a",
-          ts: baseTs + 3_000 + i * 1_000,
+          ts: baseTs + 3000 + i * 1000,
           role: "user",
           kind: "user_msg",
           content:
@@ -1791,7 +1834,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       for (let i = 0; i < 3; i += 1) {
         store.appendEvent({
           sessionId: "conv:hist-a",
-          ts: baseTs + 7_000 + i * 1_000,
+          ts: baseTs + 7000 + i * 1000,
           role: "assistant",
           kind: "assistant_msg",
           content:
@@ -1805,7 +1848,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       for (let i = 0; i < 6; i += 1) {
         store.appendEvent({
           sessionId: "conv:hist-a",
-          ts: baseTs + 12_000 + i * 1_000,
+          ts: baseTs + 12_000 + i * 1000,
           role: "user",
           kind: "user_msg",
           content: `HighFreqToken_XYZ observation number ${i}`,
@@ -1850,7 +1893,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       for (let i = 0; i < 4; i += 1) {
         store.appendEvent({
           sessionId: "conv:hist-c",
-          ts: baseTs + 31_000 + i * 1_000,
+          ts: baseTs + 31_000 + i * 1000,
           role: "user",
           kind: "user_msg",
           content: `QuorumSig_55 and BeaconNode_66 record ${i} with extra context ${"detail ".repeat(35)}`,
@@ -1870,7 +1913,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       for (let i = 1; i <= 10; i += 1) {
         store.appendEvent({
           sessionId: "conv:current",
-          ts: baseTs + 41_000 + i * 1_000,
+          ts: baseTs + 41_000 + i * 1000,
           role: i % 2 === 1 ? "user" : "assistant",
           kind: i % 2 === 1 ? "user_msg" : "assistant_msg",
           content:
@@ -1885,7 +1928,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           for (let t = 0; t < 6; t += 1) {
             store.appendEvent({
               sessionId: "conv:current",
-              ts: baseTs + 41_500 + i * 1_000 + t,
+              ts: baseTs + 41_500 + i * 1000 + t,
               role: "tool",
               kind: "tool_result",
               toolName: "bash",
@@ -2198,7 +2241,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
   it("retries a failed history sync and tracks a queued reply with a reused rowid until completion", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const agent = await world.agent("Ada");
@@ -2256,7 +2303,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
   it("indexes a different chat reusing rowids released by a rewind", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const { project } = await world.call<ProjectResults["create"]>(
@@ -2294,7 +2345,8 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       // A second append into the freed tail is already above the new cursor. It must
       // not invalidate this chat's entire history a second time.
       const revision = () =>
-        world.host.store.value<number>(
+        world.host.store.readValue(
+          sqlNumber,
           "SELECT history_revision FROM conversation WHERE id = ?",
           second.id,
         );
@@ -2318,7 +2370,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
 
   it("refreshes the log only once per memory.readScope and checks project visibility on the next read", async () => {
     const world = await World.start({
-      runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
     });
     try {
       const { project } = await world.call<ProjectResults["create"]>(
@@ -2944,19 +3000,21 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       );
 
       // Create task in projA: R1 finish_task + R2 ordinary follow-up reply (omitted from task_activity)
-      const taskA = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: home.id,
-          projectId: projA.id,
-          tasks: [
-            {
-              title: "Investigate prod switch",
-              description: "Check switch value.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const taskA = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: home.id,
+            projectId: projA.id,
+            tasks: [
+              {
+                title: "Investigate prod switch",
+                description: "Check switch value.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await until(
         () =>
           world.host.product.tasks.board.detail(taskA.id)?.runs[0]?.status ===
@@ -2972,19 +3030,21 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       );
 
       // Create a second task in projB to verify Worker cross-project scope isolation
-      const taskB = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
-          conversationId: home.id,
-          projectId: projB.id,
-          tasks: [
-            {
-              title: "Other project task",
-              description: "Work in projB.",
-              assignee: agent.id,
-            },
-          ],
-        })
-      ).tasks[0]!;
+      const taskB = expectPresent(
+        (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            conversationId: home.id,
+            projectId: projB.id,
+            tasks: [
+              {
+                title: "Other project task",
+                description: "Work in projB.",
+                assignee: agent.id,
+              },
+            ],
+          })
+        ).tasks[0],
+      );
       await until(
         () =>
           world.host.product.tasks.board.detail(taskB.id)?.runs[0]?.status ===
@@ -3025,11 +3085,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           detail: "summary",
         });
         expect(summaryRes.isError).toBe(false);
-        const match = /memory_read\(session_id="(conv:[^"]+)"\)/.exec(
+        const match = /memory_read\(session_id="(conv:[^"]+)"\)/u.exec(
           summaryRes.text,
         );
         assert.isNotNull(match);
-        const sessionId = match[1]!;
+        const sessionId = expectPresent(match[1]);
 
         const fullRes = await callMcp(leaderOn.server, "get_task", {
           task: `#${taskA.number}`,
@@ -3184,7 +3244,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       const refineGate = Promise.withResolvers<string | null>();
       const plugin = new MemoryLogPlugin({
         dataDir: dir,
-        hostDb,
+        source: new MemoryLogSource(hostDb),
         warn: () => {},
         resolvers: {
           conversationScope: () => projectScope("p1"),
@@ -3245,7 +3305,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "OFF->ON->OFF converges to disabled",
       );
       // Let any queued microtasks drain and confirm no late inversion.
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
       expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(false);
 
       // ON -> OFF -> ON synchronously
@@ -3262,7 +3324,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           memory.view().logIndex?.enabled === true,
         "ON->OFF->ON converges to enabled",
       );
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40);
+      });
       expect(plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)).toBe(true);
     } finally {
       await world.stop();
@@ -3360,9 +3424,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       const freshLeaderPrompt = prompts.at(-1) ?? "";
       expect(freshLeaderPrompt).toContain("User prefers short Chinese replies");
       expect(freshLeaderPrompt).toContain("editor_choice: Use Neovim");
-      expect(freshLeaderPrompt.match(/Past preferences/g)?.length ?? 0).toBe(1);
+      expect(freshLeaderPrompt.match(/Past preferences/gu)?.length ?? 0).toBe(
+        1,
+      );
       expect(
-        freshLeaderPrompt.match(/SQLite three-tier log/g)?.length ?? 0,
+        freshLeaderPrompt.match(/SQLite three-tier log/gu)?.length ?? 0,
       ).toBe(1);
 
       // Follow-up turn on the same live session skips both local injections
@@ -3448,7 +3514,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             query?: string;
           };
-          if (targetUrl.endsWith("/search") && body.query) {
+          if (
+            targetUrl.endsWith("/search") &&
+            body.query !== undefined &&
+            body.query !== ""
+          ) {
             everosQueries.push(body.query);
           }
           return Response.json({
@@ -3736,7 +3806,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
     const addSession = (
       id: string,
       extra: Partial<Parameters<typeof store.upsertSession>[0]> = {},
-    ) =>
+    ) => {
       store.upsertSession({
         id,
         scope: "project-setsuna",
@@ -3745,6 +3815,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         startedAt: baseTs,
         ...extra,
       });
+    };
     const addEvent = (
       input: Parameters<typeof store.appendEvent>[0],
     ): number => {
@@ -3791,7 +3862,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "user",
       );
       expect(
-        store.queryReadOnly(
+        store.history.queryReadOnly(
           ["project-setsuna"],
           "SELECT id, project_name FROM v_sessions WHERE id = 'conv:legacy'",
         ).rows,
@@ -3990,14 +4061,14 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "zephyr retry loop tuned throttle window",
       );
       const searchIds = (q: string) =>
-        store
+        store.history
           .search(["project-setsuna"], q, {
             sessionId: "conv:fts-or",
             limit: 5,
           })
           .map((h) => h.eventId);
 
-      const orHits = store.search(
+      const orHits = store.history.search(
         ["project-setsuna"],
         "how to inspect zephyr throttle nonexistent_token_xyz",
         { sessionId: "conv:fts-or", limit: 5 },
@@ -4062,7 +4133,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
   });
 
   it("restores invalidated and superseded L0 hot cache entries within authorized scope while preserving unique active key", async () => {
-    const runtime = runtimeOf("claude", (turn) => turn.say("ok"));
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("ok");
+    });
     const world = await World.start({ runtimes: registryOf(runtime) });
     const dirA = tempDir("yuki-restore-a-");
     const dirB = tempDir("yuki-restore-b-");
@@ -4100,7 +4173,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         conversationId: chatA,
         text: "Project A unique marker orion_pipeline_77",
       });
-      await world.settled(chatA, sent.replies[0]!.id, "done");
+      await world.settled(chatA, expectPresent(sent.replies[0]).id, "done");
 
       const leaderHits = await call("searchMemory", {
         conversationId: home.id,
@@ -4121,7 +4194,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         conversationId: chatA,
         key: "merge_policy",
         value: "Use squash merge",
-        sourceEventIds: [leaderHits.hits[0]!.eventId],
+        sourceEventIds: [expectPresent(leaderHits.hits[0]).eventId],
       });
       const { entry: v2 } = await call("setMemoryCache", {
         conversationId: chatA,
@@ -4218,7 +4291,11 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       ) => world.call<MemoryResults[A]>("memory", action, args);
       const sendDone = async (conversationId: string, text: string) => {
         const sent = await world.send({ conversationId, text });
-        await world.settled(conversationId, sent.replies[0]!.id, "done");
+        await world.settled(
+          conversationId,
+          expectPresent(sent.replies[0]).id,
+          "done",
+        );
       };
 
       expect(world.ops()).toEqual(
@@ -4352,7 +4429,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         ).hits,
       ).toEqual([]);
 
-      const alphaEvId = alphaHits.hits[0]!.eventId;
+      const alphaEvId = expectPresent(alphaHits.hits[0]).eventId;
       const { entry: alphaNote } = await mem("setNote", {
         scope: scopeA,
         key: "Deploy rule",
@@ -4399,7 +4476,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       ).toBe("active");
 
       // Paginated transcript + >16KB event_blobs slice reading + cross-scope refusal
-      const sid = alphaData.sessions[0]!.id;
+      const sid = expectPresent(alphaData.sessions[0]).id;
       const hugeId = world.host.product.memoryLog.store().appendEvent({
         sessionId: sid,
         ts: Date.now(),
@@ -4452,7 +4529,9 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       expect(ov.scopes.find((s) => s.scope === scopeA)?.notesCount).toBe(1);
     } finally {
       await world.stop();
-      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+      for (const dir of dirs) {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   }, 30_000);
 });

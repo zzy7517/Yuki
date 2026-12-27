@@ -47,60 +47,29 @@ function numberArg(
 
 function numberArrayArg(input: Record<string, unknown>, key: string): number[] {
   const value = input[key];
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value)) {
+    return [];
+  }
   return value.filter(
     (item): item is number =>
       typeof item === "number" && Number.isSafeInteger(item) && item > 0,
   );
 }
 
-/**
- * Build host-scoped MCP tools for a session. The allowed scopes are bound on the host side
- * and resolved fresh on every invocation so dynamic chats can never inherit stale scopes.
- */
-export function buildMemoryLogTools(deps: {
-  store: () => MemoryLogStore;
-  sync: () => void;
-  scope: SessionMemoryScope | (() => SessionMemoryScope | undefined);
-  currentSessionId?: string | null | (() => string | null);
-  isActive?: () => boolean;
-}): HostTool[] {
-  const resolveCurrentSessionId = (): string | null => {
-    const raw =
-      typeof deps.currentSessionId === "function"
-        ? deps.currentSessionId()
-        : deps.currentSessionId;
-    return typeof raw === "string" && raw.trim() ? raw : null;
-  };
+type Ready = () => {
+  store: MemoryLogStore;
+  scope: SessionMemoryScope;
+  currentSessionId: string | null;
+};
+const withCurrentFlag = <T extends { sessionId: string }>(
+  item: T,
+  currentId: string | null,
+): T & { isCurrentSession?: true } =>
+  currentId !== null && item.sessionId === currentId
+    ? { ...item, isCurrentSession: true }
+    : item;
 
-  const withCurrentFlag = <T extends { sessionId: string }>(
-    item: T,
-    currentId: string | null,
-  ): T & { isCurrentSession?: true } =>
-    currentId !== null && item.sessionId === currentId
-      ? { ...item, isCurrentSession: true }
-      : item;
-
-  const ready = (): {
-    store: MemoryLogStore;
-    scope: SessionMemoryScope;
-    currentSessionId: string | null;
-  } => {
-    if (deps.isActive && !deps.isActive()) {
-      throw new Error("Memory log plugin is inactive");
-    }
-    const scope = typeof deps.scope === "function" ? deps.scope() : deps.scope;
-    if (!scope || scope.scopes.length === 0) {
-      throw new Error("Memory access is outside authorized scope");
-    }
-    deps.sync();
-    return {
-      store: deps.store(),
-      scope,
-      currentSessionId: resolveCurrentSessionId(),
-    };
-  };
-
+function sessionTools(ready: Ready): HostTool[] {
   const overview: HostTool = {
     name: "memory_overview",
     description:
@@ -163,7 +132,7 @@ export function buildMemoryLogTools(deps: {
         const limit = numberArg(input, "limit");
         const query = stringArg(input, "query");
         const sinceTs = numberArg(input, "since_ts");
-        const sessions = store
+        const sessions = store.history
           .listSessions(scope.scopes, {
             ...(limit === undefined ? {} : { limit }),
             ...(query === undefined ? {} : { query }),
@@ -227,12 +196,14 @@ export function buildMemoryLogTools(deps: {
       try {
         const { store, scope, currentSessionId } = ready();
         const query = stringArg(input, "query") ?? "";
-        if (!query.trim()) throw new Error("query is required");
+        if (!query.trim()) {
+          throw new Error("query is required");
+        }
         const limit = numberArg(input, "limit");
         const role = stringArg(input, "role");
         const kind = stringArg(input, "kind");
         const sessionId = stringArg(input, "session_id");
-        const hits = store
+        const hits = store.history
           .search(scope.scopes, query, {
             ...(limit === undefined ? {} : { limit }),
             ...(role === undefined ? {} : { role }),
@@ -247,7 +218,11 @@ export function buildMemoryLogTools(deps: {
     },
   };
 
-  const read: HostTool = {
+  return [overview, listSessions, search];
+}
+
+function eventTool(ready: Ready): HostTool {
+  return {
     name: "memory_read",
     description:
       "Read verbatim L2 logs in one of three modes: (1) session range via `session_id` + `from_seq`/`to_seq`; (2) anchor window via `session_id` + `around_seq` (+ optional `before`/`after`); (3) full untruncated event slice via `event_id` (+ optional `offset`/`limit`) for events with `hasFullText: true`.",
@@ -350,7 +325,7 @@ export function buildMemoryLogTools(deps: {
           ) {
             throw new Error("limit must be an integer between 1 and 48000");
           }
-          const slice = store.readEventFull(scope.scopes, eventId, {
+          const slice = store.history.readEventFull(scope.scopes, eventId, {
             ...(offset === undefined ? {} : { offset }),
             ...(limit === undefined ? {} : { limit }),
           });
@@ -366,7 +341,7 @@ export function buildMemoryLogTools(deps: {
           );
         }
 
-        if (!sessionId || !sessionId.trim()) {
+        if (sessionId === undefined || sessionId === "" || !sessionId.trim()) {
           throw new Error("Either session_id or event_id is required");
         }
         if (offset !== undefined || limit !== undefined) {
@@ -393,11 +368,16 @@ export function buildMemoryLogTools(deps: {
           ) {
             throw new Error("after must be an integer between 0 and 50");
           }
-          const window = store.readAround(scope.scopes, sessionId, aroundSeq, {
-            ...(before === undefined ? {} : { before }),
-            ...(after === undefined ? {} : { after }),
-            ...(maxChars === undefined ? {} : { maxChars }),
-          });
+          const window = store.history.readAround(
+            scope.scopes,
+            sessionId,
+            aroundSeq,
+            {
+              ...(before === undefined ? {} : { before }),
+              ...(after === undefined ? {} : { after }),
+              ...(maxChars === undefined ? {} : { maxChars }),
+            },
+          );
           if (!window) {
             throw new Error(
               `Session not found or outside authorized scope: ${sessionId}`,
@@ -425,7 +405,7 @@ export function buildMemoryLogTools(deps: {
         ) {
           throw new Error("to_seq must be a positive integer");
         }
-        const window = store.readWindow(
+        const window = store.history.readWindow(
           scope.scopes,
           sessionId,
           fromSeq ?? 1,
@@ -447,7 +427,9 @@ export function buildMemoryLogTools(deps: {
       }
     },
   };
+}
 
+function diagnosticTools(ready: Ready): HostTool[] {
   const fileHistory: HostTool = {
     name: "memory_file_history",
     description:
@@ -476,10 +458,12 @@ export function buildMemoryLogTools(deps: {
       try {
         const { store, scope, currentSessionId } = ready();
         const filePath = stringArg(input, "file_path") ?? "";
-        if (!filePath.trim()) throw new Error("file_path is required");
+        if (!filePath.trim()) {
+          throw new Error("file_path is required");
+        }
         const limit = numberArg(input, "limit");
         const sessionId = stringArg(input, "session_id");
-        const hits = store
+        const hits = store.history
           .fileHistory(scope.scopes, filePath, {
             ...(limit === undefined ? {} : { limit }),
             ...(sessionId === undefined ? {} : { sessionId }),
@@ -520,7 +504,7 @@ export function buildMemoryLogTools(deps: {
         const limit = numberArg(input, "limit");
         const sessionId = stringArg(input, "session_id");
         const toolName = stringArg(input, "tool_name");
-        const items = store
+        const items = store.history
           .listFailures(scope.scopes, {
             ...(limit === undefined ? {} : { limit }),
             ...(sessionId === undefined ? {} : { sessionId }),
@@ -559,7 +543,7 @@ export function buildMemoryLogTools(deps: {
         const { store, scope } = ready();
         const sql = stringArg(input, "sql") ?? "";
         const maxRows = numberArg(input, "max_rows");
-        const result = store.queryReadOnly(scope.scopes, sql, {
+        const result = store.history.queryReadOnly(scope.scopes, sql, {
           ...(maxRows === undefined ? {} : { maxRows }),
         });
         return JSON.stringify(result, null, 2);
@@ -569,6 +553,10 @@ export function buildMemoryLogTools(deps: {
     },
   };
 
+  return [fileHistory, failures, query];
+}
+
+function cacheTools(ready: Ready): HostTool[] {
   const cacheSet: HostTool = {
     name: "memory_cache_set",
     description:
@@ -621,7 +609,7 @@ export function buildMemoryLogTools(deps: {
         const expiresAt = numberArg(input, "expires_at");
         const pinSessionId = stringArg(input, "pin_session_id");
         let pointer = null;
-        if (pinSessionId) {
+        if (pinSessionId !== undefined && pinSessionId !== "") {
           pointer = store.upsertTopicPointer(
             scope.writeScope,
             {
@@ -669,7 +657,9 @@ export function buildMemoryLogTools(deps: {
       try {
         const { store, scope } = ready();
         const id = stringArg(input, "id") ?? "";
-        if (!id.trim()) throw new Error("id is required");
+        if (!id.trim()) {
+          throw new Error("id is required");
+        }
         const invalidated = store.invalidateHotCache([scope.writeScope], id);
         return JSON.stringify({ id, invalidated }, null, 2);
       } catch (error) {
@@ -678,15 +668,48 @@ export function buildMemoryLogTools(deps: {
     },
   };
 
+  return [cacheSet, cacheInvalidate];
+}
+
+/**
+ * Build host-scoped MCP tools for a session. The allowed scopes are bound on the host side
+ * and resolved fresh on every invocation so dynamic chats can never inherit stale scopes.
+ */
+export function buildMemoryLogTools(deps: {
+  store: () => MemoryLogStore;
+  sync: () => void;
+  scope: SessionMemoryScope | (() => SessionMemoryScope | undefined);
+  currentSessionId?: string | null | (() => string | null);
+  isActive?: () => boolean;
+}): HostTool[] {
+  const resolveCurrentSessionId = (): string | null => {
+    const raw =
+      typeof deps.currentSessionId === "function"
+        ? deps.currentSessionId()
+        : deps.currentSessionId;
+    return typeof raw === "string" && raw.trim() ? raw : null;
+  };
+
+  const ready: Ready = () => {
+    if (deps.isActive && !deps.isActive()) {
+      throw new Error("Memory log plugin is inactive");
+    }
+    const scope = typeof deps.scope === "function" ? deps.scope() : deps.scope;
+    if (!scope || scope.scopes.length === 0) {
+      throw new Error("Memory access is outside authorized scope");
+    }
+    deps.sync();
+    return {
+      store: deps.store(),
+      scope,
+      currentSessionId: resolveCurrentSessionId(),
+    };
+  };
+
   return [
-    overview,
-    listSessions,
-    search,
-    read,
-    fileHistory,
-    failures,
-    query,
-    cacheSet,
-    cacheInvalidate,
+    ...sessionTools(ready),
+    eventTool(ready),
+    ...diagnosticTools(ready),
+    ...cacheTools(ready),
   ];
 }

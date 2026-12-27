@@ -1,3 +1,5 @@
+import { MemoryLogSource } from "./log-source";
+import type { ScopeStatsRow } from "../plugins/memory-log/types";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -6,23 +8,24 @@ import type {
   MemoryScopeOverview,
   MemorySettings,
   MemorySource,
+  MemoryEventEvidence,
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { Conversations, Timeline } from "../conversations/store";
 import { describeConversation, directRecipient } from "../conversations/scope";
-import type { Wire } from "../pipe/wire-service";
+import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import {
   type HostPluginManager,
   type SessionConversationId,
   type SessionMemoryScope,
 } from "../plugins";
 import { MEMORY_LOG_PLUGIN_ID, MemoryLogPlugin } from "../plugins/memory-log";
-import type { Projects } from "../projects";
+import type { Projects, ProjectRecord } from "../projects";
 import type { Sessions } from "../sessions";
 import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
-import type { Store } from "../store";
-import { op, Refusal } from "../wire";
+import type { Store } from "@yuki/host-core/store";
+import { op, Refusal } from "@yuki/host-core/wire";
 import { LeaderMemory, PERSONAL, preferenceText, projectScope } from "./index";
 
 interface MemoryHost {
@@ -89,7 +92,7 @@ export function productMemory({
   registerMemory: () => (() => void)[];
   disposeMemory: () => void;
 } {
-  const activeBrowserProjects = () =>
+  const activeBrowserProjects = (): ProjectRecord[] =>
     projects.list().filter((p) => p.kind === "project" && !p.archived);
 
   const allActiveProjectScopes = (): string[] =>
@@ -99,9 +102,13 @@ export function productMemory({
   // or currently active (unarchived, non-deleted) projects.
   const resolveBrowserScope = (rawScope: string): string | undefined => {
     const trimmed = rawScope.trim();
-    if (trimmed === PERSONAL) return PERSONAL;
+    if (trimmed === PERSONAL) {
+      return PERSONAL;
+    }
     for (const p of activeBrowserProjects()) {
-      if (projectScope(p.id) === trimmed) return trimmed;
+      if (projectScope(p.id) === trimmed) {
+        return trimmed;
+      }
     }
     return undefined;
   };
@@ -119,14 +126,16 @@ export function productMemory({
 
   const memoryLog = new MemoryLogPlugin({
     dataDir,
-    hostDb: store.db,
+    source: new MemoryLogSource(store.db),
     warn,
     resolvers: () => {
       // The leader can change between reads. Resolve it once for this synchronous pass.
       const globalLeaderId = globalLeader()?.conversationId;
       return {
         conversationScope: (row) => {
-          if (row.deletedAt !== null) return undefined;
+          if (row.deletedAt !== null) {
+            return undefined;
+          }
           const policy = describeConversation(
             {
               id: row.id,
@@ -193,7 +202,9 @@ export function productMemory({
     source?: MemorySource,
   ): string | undefined => {
     const chat = conversations.get(id);
-    if (!chat) return undefined;
+    if (!chat) {
+      return undefined;
+    }
     const project = projects.get(chat.projectId);
     const policy = describeConversation(chat, project, {
       globalLeaderId: globalLeader()?.conversationId,
@@ -206,7 +217,9 @@ export function productMemory({
       case "project_chat":
         // Mastra / EverOS only show project memory on historical main chats;
         // SQLite log index also exposes project memory on ordinary project chats.
-        if (source === "long_term") return undefined;
+        if (source === "long_term") {
+          return undefined;
+        }
         return project && memory.view().logIndex?.enabled === true
           ? projectScope(project.id)
           : undefined;
@@ -218,7 +231,9 @@ export function productMemory({
 
   const searchScopesFor = (id: string): string[] | undefined => {
     const scope = visibleMemoryScope(id, "log_index");
-    if (scope === undefined) return undefined;
+    if (scope === undefined) {
+      return undefined;
+    }
     if (scope === PERSONAL) {
       return [PERSONAL, ...allActiveProjectScopes()];
     }
@@ -243,9 +258,10 @@ export function productMemory({
       return undefined;
     }
     const resolvedProjectId = chat?.projectId ?? context.projectId;
-    const project = resolvedProjectId
-      ? projects.get(resolvedProjectId)
-      : undefined;
+    const project =
+      resolvedProjectId !== undefined && resolvedProjectId !== ""
+        ? projects.get(resolvedProjectId)
+        : undefined;
     const door = globalLeader();
     const policy = describeConversation(
       chat ?? { taskId: context.taskId },
@@ -257,19 +273,25 @@ export function productMemory({
       case "none":
         return undefined;
       case "task_worker": {
-        if (!project) return undefined;
+        if (!project) {
+          return undefined;
+        }
         const scope = projectScope(project.id);
         return { scopes: [scope], writeScope: scope, role: "task_worker" };
       }
       case "global_leader":
-        if (door?.agentId !== context.agentId) return undefined;
+        if (door?.agentId !== context.agentId) {
+          return undefined;
+        }
         return {
           scopes: [PERSONAL, ...allActiveProjectScopes()],
           writeScope: PERSONAL,
           role: "global_leader",
         };
       case "project_legacy_main": {
-        if (!project) return undefined;
+        if (!project) {
+          return undefined;
+        }
         const scope = projectScope(project.id);
         if (chat && directRecipient(chat) === context.agentId) {
           return {
@@ -281,7 +303,9 @@ export function productMemory({
         return { scopes: [scope], writeScope: scope, role: "project_chat" };
       }
       case "project_chat": {
-        if (!project) return undefined;
+        if (!project) {
+          return undefined;
+        }
         if (!chat || directRecipient(chat) === context.agentId) {
           const scope = projectScope(project.id);
           return { scopes: [scope], writeScope: scope, role: "project_chat" };
@@ -306,14 +330,19 @@ export function productMemory({
   ): string | undefined => {
     if (
       detail.archivedAt != null ||
-      !detail.executionConversationId ||
-      !detail.projectId ||
+      detail.executionConversationId === undefined ||
+      detail.executionConversationId === "" ||
+      detail.projectId === undefined ||
+      detail.projectId === null ||
+      detail.projectId === "" ||
       !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)
     ) {
       return undefined;
     }
     const execChat = conversations.get(detail.executionConversationId);
-    if (!execChat || execChat.archived) return undefined;
+    if (!execChat || execChat.archived) {
+      return undefined;
+    }
     const targetProject = projects.get(detail.projectId);
     if (
       !targetProject ||
@@ -323,7 +352,7 @@ export function productMemory({
       return undefined;
     }
     const callerScope = sessionMemoryScope(context);
-    if (!callerScope?.scopes.includes(projectScope(targetProject.id))) {
+    if (callerScope?.scopes.includes(projectScope(targetProject.id)) !== true) {
       return undefined;
     }
     return memoryLog.conversationSessionId(detail.executionConversationId);
@@ -332,7 +361,9 @@ export function productMemory({
   const memory: LeaderMemory = new LeaderMemory({
     settings,
     dir: dataDir,
-    changed: () => wire.pushNow("conversations"),
+    changed: () => {
+      wire.pushNow("conversations");
+    },
     warn,
     available: (id) => {
       const agent = agents.get(id);
@@ -340,9 +371,11 @@ export function productMemory({
         !agent ||
         agent.systemRole ||
         (agent.runtime !== "claude" && agent.runtime !== "codex")
-      )
+      ) {
         return "missing";
-      return agent.machineId &&
+      }
+      return agent.machineId !== null &&
+        agent.machineId !== "" &&
         agent.machineId !== primaryId &&
         !ssh.online(agent.machineId)
         ? "offline"
@@ -356,7 +389,7 @@ export function productMemory({
         conversationId: null,
         prompt,
         name: "Yuki memory",
-        timeoutMs: 90000,
+        timeoutMs: 90_000,
         restricted: true,
         signal,
       });
@@ -364,8 +397,9 @@ export function productMemory({
         answer.timedOut ||
         answer.end.status !== "completed" ||
         !answer.text.trim()
-      )
+      ) {
         throw new Error("Memory model unavailable");
+      }
       return answer.text;
     },
     entry: (id) => {
@@ -377,23 +411,28 @@ export function productMemory({
         row.status !== "done" ||
         row.data.channel ||
         !preferenceText(row.text)
-      )
+      ) {
         return;
+      }
       const chat = conversations.get(row.conversationId);
-      if (!chat) return;
+      if (!chat) {
+        return;
+      }
       const project = projects.get(chat.projectId);
       const policy = describeConversation(chat, project, {
         globalLeaderId: globalLeader()?.conversationId,
       });
       const entry = { id, text: row.text, at: row.createdAt };
-      if (policy.memoryMode === "global_leader")
+      if (policy.memoryMode === "global_leader") {
         return { ...entry, scope: PERSONAL };
+      }
       if (
         policy.memoryMode === "project_legacy_main" &&
         project !== undefined &&
         directRecipient(chat) !== null
-      )
+      ) {
         return { ...entry, scope: projectScope(project.id) };
+      }
       return;
     },
     sqlite: {
@@ -428,16 +467,24 @@ export function productMemory({
     const needLongTerm =
       view.enabled && (options?.fresh !== false || view.provider === "everos");
     const needLogIndex = view.logIndex?.enabled === true;
-    if (!needLongTerm && !needLogIndex) return "";
+    if (!needLongTerm && !needLogIndex) {
+      return "";
+    }
     const chat = conversations.get(conversationId);
-    if (!chat) return "";
+    if (!chat) {
+      return "";
+    }
     const project = projects.get(chat.projectId);
-    if (!project) return "";
+    if (!project) {
+      return "";
+    }
     const door = globalLeader();
     const policy = describeConversation(chat, project, {
       globalLeaderId: door?.conversationId,
     });
-    if (policy.memoryMode === "none") return "";
+    if (policy.memoryMode === "none") {
+      return "";
+    }
     if (
       !needLongTerm &&
       options?.fresh === false &&
@@ -446,15 +493,20 @@ export function productMemory({
     ) {
       return "";
     }
-    const row = messageId ? timeline.get(messageId) : undefined;
+    const row =
+      messageId !== undefined && messageId !== ""
+        ? timeline.get(messageId)
+        : undefined;
     if (
-      messageId &&
+      messageId !== undefined &&
+      messageId !== "" &&
       (!row ||
         row.author !== "user" ||
         row.data.channel ||
         row.conversationId !== chat.id)
-    )
+    ) {
       return "";
+    }
     const baseOptions = {
       excludeSessionId: memoryLog.conversationSessionId(conversationId),
       ...(options?.fresh === undefined ? {} : { fresh: options.fresh }),
@@ -520,7 +572,7 @@ export function productMemory({
     rawIds: unknown,
     offset: number | undefined,
     limit: number | undefined,
-  ) => {
+  ): { events: MemoryEventEvidence[] } => {
     if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 5) {
       throw new Refusal(
         "invalid_event",
@@ -633,7 +685,9 @@ export function productMemory({
         if (scopes === undefined) {
           throw new Refusal("memory_scope", "Open a Leader or project chat.");
         }
-        if (!query) return { hits: [] };
+        if (!query) {
+          return { hits: [] };
+        }
         return {
           hits: memoryLog.search(
             scopes,
@@ -714,8 +768,9 @@ export function productMemory({
         provider !== undefined &&
         provider !== "mastra" &&
         provider !== "everos"
-      )
+      ) {
         throw new Error("Unknown memory provider");
+      }
       const agentId = args.nullableString("agentId");
       const apiKey = args.optionalString("apiKey");
       const logIndexEnabled = args.optionalBoolean("logIndexEnabled");
@@ -752,7 +807,7 @@ export function productMemory({
           PERSONAL,
           ...activeProjects.map((p) => projectScope(p.id)),
         ]);
-        const statOf = (s: string) =>
+        const statOf = (s: string): ScopeStatsRow =>
           stats.get(s) ?? { notesCount: 0, sessionsCount: 0, updatedAt: null };
         const scopes: MemoryScopeOverview[] = [
           { scope: PERSONAL, kind: "personal", name: "", ...statOf(PERSONAL) },
@@ -866,13 +921,17 @@ export function productMemory({
     op(wire, "memory", "removeNote", (args) => {
       const scope = requireBrowserScope(args.string("scope"));
       const noteId = args.string("id").trim();
-      if (!noteId) throw new Refusal("invalid_note", "Choose a valid note.");
+      if (!noteId) {
+        throw new Refusal("invalid_note", "Choose a valid note.");
+      }
       return { removed: memoryLog.invalidateCache([scope], noteId) };
     }),
     op(wire, "memory", "restoreNote", (args) => {
       const scope = requireBrowserScope(args.string("scope"));
       const noteId = args.string("id").trim();
-      if (!noteId) throw new Refusal("invalid_note", "Choose a valid note.");
+      if (!noteId) {
+        throw new Refusal("invalid_note", "Choose a valid note.");
+      }
       const entry = memoryLog.restoreCache([scope], noteId);
       return { restored: entry !== null, entry };
     }),

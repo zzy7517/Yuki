@@ -1,5 +1,39 @@
+import {
+  sqlNumber,
+  sqlText,
+  sqlNullableText,
+  rowOf,
+} from "@yuki/host-core/store";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { MemorySearchHit } from "@yuki/client-contracts";
+
+const readRankedEvent = rowOf({
+  rank_bm25: sqlNumber,
+  id: sqlNumber,
+  session_id: sqlText,
+  scope: sqlText,
+  project_name: sqlNullableText,
+  seq: sqlNumber,
+  ts: sqlNumber,
+  role: sqlText,
+  kind: sqlText,
+  tool_name: sqlNullableText,
+  content: sqlText,
+  session_title: sqlText,
+});
+const readEvent = rowOf({
+  id: sqlNumber,
+  session_id: sqlText,
+  scope: sqlText,
+  project_name: sqlNullableText,
+  seq: sqlNumber,
+  ts: sqlNumber,
+  role: sqlText,
+  kind: sqlText,
+  tool_name: sqlNullableText,
+  content: sqlText,
+  session_title: sqlText,
+});
 
 export interface SearchOptions {
   limit?: number;
@@ -12,29 +46,15 @@ const DEFAULT_SEARCH_LIMIT = 15;
 const MAX_SEARCH_LIMIT = 50;
 const MAX_OR_QUERY_TERMS = 12;
 
-interface RawEventSelect {
-  id: number;
-  session_id: string;
-  scope: string;
-  project_name: string | null;
-  seq: number;
-  ts: number;
-  role: string;
-  kind: string;
-  tool_name: string | null;
-  content: string;
-  session_title: string;
-}
+type RawEventSelect = ReturnType<typeof readEvent>;
 
-interface RawRankedEventSelect extends RawEventSelect {
-  rank_bm25: number;
-}
+type RawRankedEventSelect = ReturnType<typeof readRankedEvent>;
 
 function buildFtsMatchTokens(query: string): string {
   const parts = query
     .trim()
     .split(/\s+/u)
-    .map((part) => part.replace(/"/gu, "").trim())
+    .map((part) => part.replaceAll('"', "").trim())
     .filter((part) => part.length > 0);
   return parts.map((part) => `"${part}"`).join(" ");
 }
@@ -60,7 +80,7 @@ function extractSearchOrTerms(query: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of query
-    .replace(/"/gu, "")
+    .replaceAll('"', "")
     .trim()
     .split(/[\s,，、;；|]+/u)) {
     const chunks = hasCjk(raw)
@@ -75,7 +95,9 @@ function extractSearchOrTerms(query: string): string[] {
         : [cleaned];
       for (const part of parts) {
         const term = part.trim();
-        if (!term || !/[\p{L}\p{N}]/u.test(term)) continue;
+        if (!term || !/[\p{L}\p{N}]/u.test(term)) {
+          continue;
+        }
         const lower = term.toLowerCase();
         if (
           hasCjk(term)
@@ -87,7 +109,9 @@ function extractSearchOrTerms(query: string): string[] {
         if (!seen.has(lower)) {
           seen.add(lower);
           out.push(term);
-          if (out.length >= MAX_OR_QUERY_TERMS) return out;
+          if (out.length >= MAX_OR_QUERY_TERMS) {
+            return out;
+          }
         }
       }
     }
@@ -104,8 +128,10 @@ export function makeSnippet(
   query: string,
   maxLen = 240,
 ): string {
-  const clean = content.replace(/\s+/gu, " ").trim();
-  if (clean.length <= maxLen) return clean;
+  const clean = content.replaceAll(/\s+/gu, " ").trim();
+  if (clean.length <= maxLen) {
+    return clean;
+  }
   const terms = query
     .trim()
     .toLowerCase()
@@ -119,7 +145,9 @@ export function makeSnippet(
       hitIdx = idx;
     }
   }
-  if (hitIdx < 0) return `${clean.slice(0, maxLen)}…`;
+  if (hitIdx < 0) {
+    return `${clean.slice(0, maxLen)}…`;
+  }
   const start = Math.max(0, hitIdx - 60);
   const end = Math.min(clean.length, start + maxLen);
   return `${start > 0 ? "…" : ""}${clean.slice(start, end)}${end < clean.length ? "…" : ""}`;
@@ -136,7 +164,9 @@ export function search(
   options?: SearchOptions,
 ): MemorySearchHit[] {
   const trimmed = query.trim();
-  if (scopes.length === 0 || !trimmed) return [];
+  if (scopes.length === 0 || !trimmed) {
+    return [];
+  }
   const limit = Math.max(
     1,
     Math.min(options?.limit ?? DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT),
@@ -144,15 +174,15 @@ export function search(
   const scopePlaceholders = scopes.map(() => "?").join(", ");
   const extraFilters: string[] = [];
   const extraParams: SQLInputValue[] = [];
-  if (options?.role) {
+  if (options?.role !== undefined && options?.role !== "") {
     extraFilters.push("e.role = ?");
     extraParams.push(options.role);
   }
-  if (options?.kind) {
+  if (options?.kind !== undefined && options?.kind !== "") {
     extraFilters.push("e.kind = ?");
     extraParams.push(options.kind);
   }
-  if (options?.sessionId) {
+  if (options?.sessionId !== undefined && options?.sessionId !== "") {
     extraFilters.push("e.session_id = ?");
     extraParams.push(options.sessionId);
   }
@@ -162,14 +192,18 @@ export function search(
   const hits = new Map<number, MemorySearchHit>();
   const addRows = (rows: readonly RawEventSelect[]): void => {
     for (const row of rows) {
-      if (hits.has(row.id)) continue;
+      if (hits.has(row.id)) {
+        continue;
+      }
       const projectName =
         row.scope !== "personal" ? row.project_name?.trim() : undefined;
       hits.set(row.id, {
         eventId: row.id,
         sessionId: row.session_id,
         scope: row.scope,
-        ...(projectName ? { projectName } : {}),
+        ...(projectName !== undefined && projectName !== ""
+          ? { projectName }
+          : {}),
         seq: row.seq,
         ts: row.ts,
         role: row.role,
@@ -190,7 +224,9 @@ export function search(
     matchExpr: string,
     rowLimit: number,
   ): RawRankedEventSelect[] => {
-    if (!matchExpr) return [];
+    if (!matchExpr) {
+      return [];
+    }
     try {
       return db
         .prepare(
@@ -202,12 +238,8 @@ export function search(
              ORDER BY rank_bm25 ASC, e.ts DESC
              LIMIT ?`,
         )
-        .all(
-          matchExpr,
-          ...scopes,
-          ...extraParams,
-          rowLimit,
-        ) as unknown as RawRankedEventSelect[];
+        .all(matchExpr, ...scopes, ...extraParams, rowLimit)
+        .map((row) => readRankedEvent(row));
     } catch {
       return [];
     }
@@ -217,15 +249,17 @@ export function search(
     terms: readonly string[],
     rowLimit: number,
   ): RawEventSelect[] => {
-    if (terms.length === 0) return [];
+    if (terms.length === 0) {
+      return [];
+    }
     const clauses = terms
       .map(
         () =>
-          "(e.content LIKE ? ESCAPE '\\' OR COALESCE(e.tool_name, '') LIKE ? ESCAPE '\\')",
+          String.raw`(e.content LIKE ? ESCAPE '\' OR COALESCE(e.tool_name, '') LIKE ? ESCAPE '\')`,
       )
       .join(" OR ");
     const likeParams = terms.flatMap((term) => {
-      const pat = `%${term.replace(/[%_\\]/gu, "\\$&")}%`;
+      const pat = `%${term.replaceAll(/[%_\\]/gu, String.raw`\$&`)}%`;
       return [pat, pat];
     });
     return db
@@ -237,12 +271,8 @@ export function search(
            ORDER BY e.ts DESC
            LIMIT ?`,
       )
-      .all(
-        ...likeParams,
-        ...scopes,
-        ...extraParams,
-        rowLimit,
-      ) as unknown as RawEventSelect[];
+      .all(...likeParams, ...scopes, ...extraParams, rowLimit)
+      .map((row) => readEvent(row));
   };
 
   const ftsQuery = buildFtsMatchTokens(trimmed);
@@ -264,7 +294,9 @@ export function search(
       rows: readonly (RawEventSelect & { rank_bm25?: number })[],
     ): void => {
       for (const row of rows) {
-        if (hits.has(row.id)) continue;
+        if (hits.has(row.id)) {
+          continue;
+        }
         const bm25Value =
           typeof row.rank_bm25 === "number" && Number.isFinite(row.rank_bm25)
             ? row.rank_bm25
@@ -306,14 +338,18 @@ export function search(
       const lowerTerms = orTerms.map((t) => t.toLowerCase());
       let maxTs = 0;
       for (const { row } of orCandidates.values()) {
-        if (row.ts > maxTs) maxTs = row.ts;
+        if (row.ts > maxTs) {
+          maxTs = row.ts;
+        }
       }
       const scored: { row: RawEventSelect; score: number }[] = [];
       for (const { row, bestBm25 } of orCandidates.values()) {
         const haystack = `${row.content}\n${row.tool_name ?? ""}`.toLowerCase();
         let matched = 0;
         for (const term of lowerTerms) {
-          if (haystack.includes(term)) matched += 1;
+          if (haystack.includes(term)) {
+            matched += 1;
+          }
         }
         const rawBm25 = Math.max(0, -bestBm25);
         const bm25Norm = rawBm25 / (rawBm25 + 5);

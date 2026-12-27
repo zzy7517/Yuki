@@ -139,4 +139,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 089  | 2026-12-27 | [客户端把不完整的下载当作成功](089-incomplete-client-download.md)                                                     | 本地排查          |
 | 091  | 2026-12-27 | [MCP 连接池漏掉初始化中的服务](091-mcp-backend-lifetime.md)                                                           | 本地排查          |
 | 092  | 2026-12-27 | [MCP 按块读取时误拒绝长度合规的消息](092-mcp-crlf-boundary.md)                                                        | 本地排查          |
+| 093  | 2026-12-27 | [历史日志补扫漏读保存的会话范围](093-memory-log-conversation-scope.md)                                                | 本地排查          |
 | 096  | 2026-12-27 | [升级核验期间新写的草稿未能阻止重启](096-draft-during-upgrade-verification.md)                                        | 本地排查          |

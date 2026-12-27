@@ -1,5 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { DB } from "../../db";
+import type {
+  LogConversation,
+  LogEventRows,
+  MemoryLogSource,
+} from "../../memory/log-source";
+import {
+  rowOf,
+  sqlNullableText,
+  sqlNumber,
+  sqlText,
+} from "@yuki/host-core/store";
+import { isRecord, parseJson } from "@yuki/json";
 import { extractSessionEntryEvents } from "./event-data";
 import type {
   AppendEventInput,
@@ -20,18 +31,19 @@ const INFLIGHT_MESSAGE_STATUSES = new Set([
   "stopping",
 ]);
 
-type SyncedSession = {
-  id: string;
-  scope: string;
-  project_id: string | null;
-  project_name: string | null;
-  task_id: string | null;
-  title: string;
-  updated_at: number;
-  archived: number;
-  deleted: number;
-  history_revision: number;
-};
+const readSyncedSession = rowOf({
+  id: sqlText,
+  scope: sqlText,
+  project_id: sqlNullableText,
+  project_name: sqlNullableText,
+  task_id: sqlNullableText,
+  title: sqlText,
+  updated_at: sqlNumber,
+  archived: sqlNumber,
+  deleted: sqlNumber,
+  history_revision: sqlNumber,
+});
+type SyncedSession = ReturnType<typeof readSyncedSession>;
 
 interface PendingSessionEvent {
   ts: number;
@@ -61,63 +73,6 @@ interface ConversationPlan {
 type QueueEvent = (sessionId: string, event: PendingSessionEvent) => void;
 type Append = (input: AppendEventInput) => void;
 
-function readConversations(hostDb: DB) {
-  const hasHostProjectName = (
-    hostDb.prepare("PRAGMA table_info(project)").all() as { name: string }[]
-  ).some((col) => col.name === "name");
-  const projectNameSelect = hasHostProjectName
-    ? "p.name AS project_name,"
-    : "NULL AS project_name,";
-  // Older sources have neither revision column. Read them with the original cursor.
-  const hasHistoryRevision = hostDb
-    .prepare("PRAGMA table_info(conversation)")
-    .all()
-    .some((column) => column.name === "history_revision");
-  const convRows = hostDb
-    .prepare(
-      `SELECT
-          c.id,
-          c.project_id,
-          c.task_id,
-          c.workspace_task_id,
-          c.name,
-          c.main,
-          c.archived,
-          c.deleted_at,
-          c.created_at,
-          c.updated_at,
-          ${hasHistoryRevision ? "c.history_revision" : "0"} AS history_revision,
-          ${projectNameSelect}
-          p.kind AS project_kind,
-          p.archived AS project_archived,
-          p.deleted_at AS project_deleted_at,
-          et.archived_at AS task_archived_at
-        FROM conversation c
-        JOIN project p ON p.id = c.project_id
-        LEFT JOIN task et ON et.id = c.task_id`,
-    )
-    .all() as {
-    id: string;
-    project_id: string;
-    task_id: string | null;
-    workspace_task_id: string | null;
-    name: string;
-    main: number;
-    archived: number;
-    deleted_at: number | null;
-    created_at: number;
-    updated_at: number;
-    history_revision: number;
-    project_name: string | null;
-    project_kind: string;
-    project_archived: number;
-    project_deleted_at: number | null;
-    task_archived_at: number | null;
-  }[];
-
-  return { convRows, hasHistoryRevision, projectNameSelect };
-}
-
 /** Read source rows from the host. All writes, including repair cursors, use the log transaction. */
 export class HostLogSync {
   readonly #db: DatabaseSync;
@@ -131,8 +86,10 @@ export class HostLogSync {
   #getMetaNumber(key: string): number {
     const row = this.#db
       .prepare("SELECT value FROM meta WHERE key = ?")
-      .get(key) as { value: string } | undefined;
-    if (!row) return 0;
+      .get(key);
+    if (typeof row?.value !== "string") {
+      return 0;
+    }
     const parsed = Number(row.value);
     return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
   }
@@ -140,8 +97,10 @@ export class HostLogSync {
   #getMetaNumberArray(key: string): number[] {
     const row = this.#db
       .prepare("SELECT value FROM meta WHERE key = ?")
-      .get(key) as { value: string } | undefined;
-    if (!row) return [];
+      .get(key);
+    if (typeof row?.value !== "string") {
+      return [];
+    }
     return parseJsonNumberArray(row.value).filter((n) => n > 0);
   }
 
@@ -163,19 +122,14 @@ export class HostLogSync {
    * live appends in parallel. Both cursors commit with the deduplicated events.
    */
   #sourceRows<T extends { row_id: number }>(
-    host: DB,
-    table: "session_entry" | "task_activity",
-    select: string,
-  ): { cursor: number; rows: T[] } {
+    source: LogEventRows<T>,
+    backfill: ReadonlySet<string>,
+  ): T[] {
+    const { table } = source;
     const key = `sync_cursor:${table}_rowid`;
     const cursor = this.#getMetaNumber(key);
-    const identity =
-      table === "session_entry"
-        ? "json_array(session_id, seq, entry_id)"
-        : "id";
-    const anchor = `SELECT rowid AS row_id, ${identity} AS token FROM ${table}`;
-    const tail = host.prepare(`${anchor} ORDER BY rowid DESC LIMIT 1`).get();
-    const last = Number(tail?.row_id ?? 0);
+    const tail = source.tail();
+    const last = tail?.row_id ?? 0;
     const throughKey = `${key}:repair_through`;
     const nextKey = `${key}:repair_next`;
     const tokenKey = `${key}:token`;
@@ -186,14 +140,12 @@ export class HostLogSync {
       const saved = this.#db
         .prepare("SELECT value FROM meta WHERE key = ?")
         .get(tokenKey);
-      const current =
-        last === cursor
-          ? tail
-          : host.prepare(`${anchor} WHERE rowid = ?`).get(cursor);
-      if (!saved || saved.value !== current?.token) {
+      const token = last === cursor ? tail?.token : source.tokenAt(cursor);
+      if (!saved || saved.value !== token) {
         const changed = Math.min(last, cursor);
-        if (through === 0) through = changed;
-        else if (changed > through) {
+        if (through === 0) {
+          through = changed;
+        } else if (changed > through) {
           // Never rewind the active pass. Coalesce changes above it into one
           // follow-up pass, and publish the replacement at the old tail now.
           next = Math.max(next, changed);
@@ -205,16 +157,14 @@ export class HostLogSync {
     const rows: T[] = [];
     if (through > 0) {
       const limit = REPAIR_PAGE_ROWS - Number(replacement > 0);
-      const page = host
-        .prepare(`${select} WHERE e.rowid <= ? ORDER BY e.rowid DESC LIMIT ?`)
-        .all(through, limit) as T[];
+      const page = source.page(through, limit);
       through = page.length === limit ? (page.at(-1)?.row_id ?? 1) - 1 : 0;
       rows.push(...page.reverse());
       if (replacement > 0) {
-        const row = host
-          .prepare(`${select} WHERE e.rowid = ?`)
-          .get(replacement);
-        if (row) rows.push(row as T);
+        const row = source.at(replacement);
+        if (row) {
+          rows.push(row);
+        }
       }
       if (through === 0) {
         through = next;
@@ -222,18 +172,25 @@ export class HostLogSync {
       }
     }
     if (last > cursor) {
-      const fresh = host
-        .prepare(
-          `${select} WHERE e.rowid > ? AND e.rowid <= ? ORDER BY e.rowid`,
-        )
-        .iterate(cursor, last);
-      for (const row of fresh) rows.push(row as T);
+      for (const row of source.appends(cursor, last)) {
+        rows.push(row);
+      }
+    }
+    const before = Math.min(last, cursor);
+    if (backfill.size > 0 && before > 0) {
+      const seen = new Set(rows.map((row) => row.row_id));
+      for (const row of source.backfill([...backfill], before)) {
+        if (!seen.has(row.row_id)) {
+          rows.push(row);
+          seen.add(row.row_id);
+        }
+      }
     }
     setMeta(this.#db, throughKey, String(through));
     setMeta(this.#db, nextKey, String(next));
     setMeta(this.#db, key, String(last));
-    setMeta(this.#db, tokenKey, String(tail?.token ?? ""));
-    return { cursor: Math.min(last, cursor), rows };
+    setMeta(this.#db, tokenKey, tail?.token ?? "");
+    return rows;
   }
 
   #syncedSessions(prefix: "conv" | "task"): Map<string, SyncedSession> {
@@ -242,7 +199,8 @@ export class HostLogSync {
         `SELECT id, scope, project_id, project_name, task_id, title, updated_at,
               archived, deleted, history_revision FROM sessions WHERE id LIKE ?`,
       )
-      .all(`${prefix}:%`) as SyncedSession[];
+      .all(`${prefix}:%`)
+      .map((row) => readSyncedSession(row));
     return new Map(rows.map((row) => [row.id, row]));
   }
 
@@ -260,8 +218,9 @@ export class HostLogSync {
       prev.task_id === input.taskId &&
       prev.title === input.title &&
       prev.updated_at >= (input.updatedAt ?? input.startedAt)
-    )
+    ) {
       return;
+    }
     this.#log.upsertSession(input);
   }
 
@@ -273,8 +232,9 @@ export class HostLogSync {
     if (
       !prev ||
       (prev.archived === Number(archived) && prev.deleted === Number(deleted))
-    )
+    ) {
       return;
+    }
     this.#db
       .prepare("UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?")
       .run(Number(archived), Number(deleted), prev.id);
@@ -285,7 +245,7 @@ export class HostLogSync {
    * using rowid cursors persisted in `meta`, and refresh L1 indexes for touched sessions.
    */
   syncFromHost(
-    hostDb: DB,
+    source: MemoryLogSource,
     resolvers: HostSyncResolvers,
   ): {
     syncedEvents: number;
@@ -294,24 +254,20 @@ export class HostLogSync {
     const touched = new Set<string>();
     let syncedEvents = 0;
 
-    const { convRows, hasHistoryRevision, projectNameSelect } =
-      readConversations(hostDb);
+    const convRows = source.conversations();
     const append: Append = (input) => {
-      if (this.#log.appendEvent(input) === null) return;
+      if (this.#log.appendEvent(input) === null) {
+        return;
+      }
       syncedEvents += 1;
       touched.add(input.sessionId);
     };
     this.#db.exec("BEGIN");
     try {
       const conversations = this.#syncConversations(convRows, resolvers);
-      this.#syncTimeline(hostDb, conversations, hasHistoryRevision, append);
-      const tasks = this.#syncTasks(
-        hostDb,
-        resolvers,
-        projectNameSelect,
-        append,
-      );
-      this.#syncActivity(hostDb, tasks, append);
+      this.#syncTimeline(source, conversations, append);
+      const tasks = this.#syncTasks(source, resolvers, append);
+      this.#syncActivity(source, tasks, append);
       for (const sessionId of touched) {
         this.#log.rebuildSessionIndex(sessionId);
       }
@@ -326,7 +282,7 @@ export class HostLogSync {
   }
 
   #syncConversations(
-    convRows: ReturnType<typeof readConversations>["convRows"],
+    convRows: readonly LogConversation[],
     resolvers: HostSyncResolvers,
   ): ConversationPlan {
     const convScopes = new Map<string, string>();
@@ -341,6 +297,7 @@ export class HostLogSync {
       hostConvSessionIds.add(sessionId);
       const scope = resolvers.conversationScope({
         id: c.id,
+        scope: c.scope,
         projectId: c.project_id,
         taskId: c.task_id,
         workspaceTaskId: c.workspace_task_id,
@@ -357,7 +314,7 @@ export class HostLogSync {
         c.deleted_at !== null ||
         c.project_archived === 1 ||
         c.project_deleted_at !== null;
-      if (scope && !hidden) {
+      if (scope !== undefined && scope !== "" && !hidden) {
         convScopes.set(c.id, scope);
         const prev = localConvs.get(sessionId);
         if (
@@ -379,7 +336,7 @@ export class HostLogSync {
           conversationId: c.id,
           taskId: c.task_id,
           title: c.name,
-          kind: c.task_id ? "task" : "chat",
+          kind: c.task_id !== null && c.task_id !== "" ? "task" : "chat",
           startedAt: c.created_at,
           updatedAt: c.updated_at,
           archived: false,
@@ -396,7 +353,10 @@ export class HostLogSync {
         this.#hideSession(
           localConvs.get(sessionId),
           c.archived === 1 || c.project_archived === 1 || taskArchived,
-          c.deleted_at !== null || c.project_deleted_at !== null || !scope,
+          c.deleted_at !== null ||
+            c.project_deleted_at !== null ||
+            scope === undefined ||
+            scope === "",
         );
       }
     }
@@ -414,9 +374,8 @@ export class HostLogSync {
   }
 
   #syncTimeline(
-    hostDb: DB,
+    source: MemoryLogSource,
     plan: ConversationPlan,
-    hasHistoryRevision: boolean,
     append: Append,
   ): void {
     const pendingBySession = new Map<string, PendingSessionEvent[]>();
@@ -432,8 +391,8 @@ export class HostLogSync {
       }
     };
 
-    this.#collectMessages(hostDb, plan, hasHistoryRevision, pushPending);
-    this.#collectToolEvents(hostDb, plan, pushPending);
+    this.#collectMessages(source, plan, pushPending);
+    this.#collectToolEvents(source, plan, pushPending);
     // Merge-sort per-session messages and tool entries by timestamp before assigning seq.
     for (const events of pendingBySession.values()) {
       events.sort(
@@ -444,74 +403,43 @@ export class HostLogSync {
           a.subIndex - b.subIndex,
       );
 
-      for (const event of events) append(event.input);
+      for (const event of events) {
+        append(event.input);
+      }
     }
   }
 
   #collectMessages(
-    hostDb: DB,
+    source: MemoryLogSource,
     { convScopes, backfillConvIds, replayMessages }: ConversationPlan,
-    hasHistoryRevision: boolean,
     pushPending: QueueEvent,
   ): void {
-    type HostMessageRow = {
-      row_id: number;
-      id: string;
-      text_revision: number;
-      conversation_id: string;
-      seq: number;
-      kind: string;
-      author: string;
-      text: string;
-      data: string;
-      status: string;
-      created_at: number;
-    };
-
-    const maxHostMsgRowid = (
-      hostDb
-        .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_id FROM message")
-        .get() as { max_id: number }
-    ).max_id;
+    const maxHostMsgRowid = source.lastMessageId();
+    const { hasHistoryRevision } = source;
     let msgCursor = this.#getMetaNumber(META_MSG_ROWID);
     let prevPendingRowids = this.#getMetaNumberArray(META_MSG_PENDING_ROWIDS);
     if (maxHostMsgRowid < msgCursor) {
       // Revision-aware hosts identify every chat that reused an old rowid.
       // Keep watching pending replies and continue from the shortened tail.
       msgCursor = hasHistoryRevision ? maxHostMsgRowid : 0;
-      if (!hasHistoryRevision) prevPendingRowids = [];
+      if (!hasHistoryRevision) {
+        prevPendingRowids = [];
+      }
     }
 
-    const revisionColumns = hasHistoryRevision
-      ? "text_revision, CASE WHEN text_revision > 0 THEN updated_at ELSE created_at END AS created_at"
-      : "0 AS text_revision, created_at";
-    const messages = `SELECT rowid AS row_id, id, conversation_id, seq, kind, author,
-                        text, data, status, ${revisionColumns} FROM message`;
-    const pending = prevPendingRowids.length
-      ? ` OR rowid IN (${prevPendingRowids.map(() => "?").join(", ")})`
-      : "";
-    const msgRows = hostDb
-      .prepare(`${messages} WHERE rowid > ?${pending} ORDER BY rowid ASC`)
-      .all(msgCursor, ...prevPendingRowids) as HostMessageRow[];
+    const msgRows = source.messagesAfter(msgCursor, prevPendingRowids);
 
-    for (const id of backfillConvIds) replayMessages.add(id);
+    for (const id of backfillConvIds) {
+      replayMessages.add(id);
+    }
     if (replayMessages.size > 0 && msgCursor > 0) {
       // A queued replacement can have an old rowid and no text yet. Track it until done.
       const seenMsgRowids = new Set(prevPendingRowids);
-      const convList = [...replayMessages];
-      const convPlaceholders = convList.map(() => "?").join(", ");
-      const backRows = hostDb
-        .prepare(
-          `${messages}
-             WHERE conversation_id IN (${convPlaceholders})
-               AND rowid <= ?
-               AND kind IN ('message', 'mention')
-               AND author IN ('user', 'agent')
-             ORDER BY rowid ASC`,
-        )
-        .all(...convList, msgCursor) as HostMessageRow[];
+      const backRows = source.replayMessages([...replayMessages], msgCursor);
       for (const r of backRows) {
-        if (seenMsgRowids.has(r.row_id)) continue;
+        if (seenMsgRowids.has(r.row_id)) {
+          continue;
+        }
         msgRows.push(r);
       }
     }
@@ -539,28 +467,25 @@ export class HostLogSync {
         continue;
       }
       const scope = convScopes.get(m.conversation_id);
-      if (!scope) continue;
+      if (scope === undefined || scope === "") {
+        continue;
+      }
       // Skip external channel messages per memory.md boundary (fail-closed on malformed metadata).
       if (m.data && m.data !== "{}") {
         let parsed: unknown;
         try {
-          parsed = JSON.parse(m.data);
+          parsed = parseJson(m.data);
         } catch {
           continue;
         }
-        if (
-          typeof parsed !== "object" ||
-          parsed === null ||
-          Array.isArray(parsed)
-        ) {
-          continue;
-        }
-        if ("channel" in parsed && Boolean(parsed.channel)) {
+        if (!isRecord(parsed) || Boolean(parsed.channel)) {
           continue;
         }
       }
       // Keep source_id stable so precheck can exclude all revisions of its trigger.
-      if (msgExistsStmt.get(m.id, m.text_revision)) continue;
+      if (msgExistsStmt.get(m.id, m.text_revision)) {
+        continue;
+      }
       const sessionId = `conv:${m.conversation_id}`;
       pushPending(sessionId, {
         ts: m.created_at,
@@ -596,63 +521,11 @@ export class HostLogSync {
   }
 
   #collectToolEvents(
-    hostDb: DB,
+    source: MemoryLogSource,
     { convScopes, backfillConvIds }: ConversationPlan,
     pushPending: QueueEvent,
   ): void {
-    type HostEntryRow = {
-      row_id: number;
-      rt_session_id: string;
-      seq: number;
-      entry_id: string;
-      message: string;
-      created_at: number;
-      conversation_id: string | null;
-      task_id: string | null;
-      purpose: string | null;
-    };
-
-    const { cursor: entryCursor, rows: entryRows } =
-      this.#sourceRows<HostEntryRow>(
-        hostDb,
-        "session_entry",
-        `SELECT e.rowid AS row_id, e.session_id AS rt_session_id, e.seq,
-                  e.entry_id, e.message, e.created_at, s.conversation_id,
-                  s.task_id, s.purpose
-           FROM session_entry e LEFT JOIN session s ON s.id = e.session_id`,
-      );
-
-    if (backfillConvIds.size > 0 && entryCursor > 0) {
-      const seenEntryRowids = new Set(entryRows.map((row) => row.row_id));
-      const convList = [...backfillConvIds];
-      const convPlaceholders = convList.map(() => "?").join(", ");
-      const backEntries = hostDb
-        .prepare(
-          `SELECT
-              e.rowid AS row_id,
-              e.session_id AS rt_session_id,
-              e.seq,
-              e.entry_id,
-              e.message,
-              e.created_at,
-              s.conversation_id,
-              s.task_id,
-              s.purpose
-            FROM session_entry e
-            JOIN session s ON s.id = e.session_id
-            WHERE s.conversation_id IN (${convPlaceholders})
-              AND s.purpose IN ('chat', 'task')
-              AND e.rowid <= ?
-            ORDER BY e.rowid ASC`,
-        )
-        .all(...convList, entryCursor) as HostEntryRow[];
-      for (const r of backEntries) {
-        if (seenEntryRowids.has(r.row_id)) continue;
-        seenEntryRowids.add(r.row_id);
-        entryRows.push(r);
-      }
-    }
-
+    const entryRows = this.#sourceRows(source.entries, backfillConvIds);
     const entryExistsStmt = this.#db.prepare(
       "SELECT id FROM events WHERE source_table = 'session_entry' AND source_id = ?",
     );
@@ -660,22 +533,31 @@ export class HostLogSync {
     for (const row of entryRows) {
       if (
         (row.purpose !== "chat" && row.purpose !== "task") ||
-        !row.conversation_id
+        row.conversation_id === null ||
+        row.conversation_id === ""
       ) {
         continue;
       }
       const scope = convScopes.get(row.conversation_id);
-      if (!scope) continue;
+      if (scope === undefined || scope === "") {
+        continue;
+      }
       const extracted = extractSessionEntryEvents(row.message);
       const sessionId = `conv:${row.conversation_id}`;
       for (let idx = 0; idx < extracted.length; idx += 1) {
         const item = extracted[idx];
-        if (!item) continue;
+        if (!item) {
+          continue;
+        }
         // Only ingest tool calls and tool results from session_entry;
         // assistant text is already stored cleanly in `message`.
-        if (item.kind === "assistant_msg") continue;
+        if (item.kind === "assistant_msg") {
+          continue;
+        }
         const sourceId = `${row.rt_session_id}:${row.seq}:${idx}`;
-        if (entryExistsStmt.get(sourceId)) continue;
+        if (entryExistsStmt.get(sourceId)) {
+          continue;
+        }
         pushPending(sessionId, {
           ts: row.created_at,
           orderGroup: item.kind === "tool_call" ? 1 : 2,
@@ -699,42 +581,11 @@ export class HostLogSync {
   }
 
   #syncTasks(
-    hostDb: DB,
+    source: MemoryLogSource,
     resolvers: HostSyncResolvers,
-    projectNameSelect: string,
     append: Append,
   ): TaskPlan {
-    const taskRows = hostDb
-      .prepare(
-        `SELECT
-            t.id,
-            t.project_id,
-            t.title,
-            t.description,
-            t.archived_at,
-            t.created_at,
-            t.updated_at,
-            ${projectNameSelect}
-            p.kind AS project_kind,
-            p.archived AS project_archived,
-            p.deleted_at AS project_deleted_at
-          FROM task t
-          JOIN project p ON p.id = t.project_id`,
-      )
-      .all() as {
-      id: string;
-      project_id: string;
-      title: string;
-      description: string;
-      archived_at: number | null;
-      created_at: number;
-      updated_at: number;
-      project_name: string | null;
-      project_kind: string;
-      project_archived: number;
-      project_deleted_at: number | null;
-    }[];
-
+    const taskRows = source.tasks();
     const localTasks = this.#syncedSessions("task");
 
     const taskScopes = new Map<string, string>();
@@ -757,7 +608,7 @@ export class HostLogSync {
       });
       const sessionId = `task:${t.id}`;
       hostTaskSessionIds.add(sessionId);
-      if (scope && !archived && !deleted) {
+      if (scope !== undefined && scope !== "" && !archived && !deleted) {
         taskScopes.set(t.id, scope);
         const prev = localTasks.get(sessionId);
         if (
@@ -799,7 +650,7 @@ export class HostLogSync {
         this.#hideSession(
           localTasks.get(sessionId),
           archived,
-          deleted || !scope,
+          deleted || scope === undefined || scope === "",
         );
       }
     }
@@ -817,51 +668,11 @@ export class HostLogSync {
   }
 
   #syncActivity(
-    hostDb: DB,
+    source: MemoryLogSource,
     { taskScopes, backfillTaskIds }: TaskPlan,
     append: Append,
   ): void {
-    type HostActivityRow = {
-      row_id: number;
-      id: string;
-      task_id: string;
-      kind: string;
-      actor: string;
-      body: string | null;
-      created_at: number;
-    };
-
-    const { cursor: actCursor, rows: activityRows } =
-      this.#sourceRows<HostActivityRow>(
-        hostDb,
-        "task_activity",
-        `SELECT e.rowid AS row_id, id, task_id, kind, actor, body, created_at
-           FROM task_activity e`,
-      );
-
-    if (backfillTaskIds.size > 0 && actCursor > 0) {
-      const seenActRowids = new Set(activityRows.map((row) => row.row_id));
-      const taskList = [...backfillTaskIds];
-      const taskPlaceholders = taskList.map(() => "?").join(", ");
-      const backActivities = hostDb
-        .prepare(
-          `SELECT rowid AS row_id, id, task_id, kind, actor, body, created_at
-             FROM task_activity
-             WHERE task_id IN (${taskPlaceholders})
-               AND rowid <= ?
-               AND kind IN ('comment', 'run_completed', 'run_failed')
-               AND body IS NOT NULL
-               AND TRIM(body) <> ''
-             ORDER BY rowid ASC`,
-        )
-        .all(...taskList, actCursor) as HostActivityRow[];
-      for (const r of backActivities) {
-        if (seenActRowids.has(r.row_id)) continue;
-        seenActRowids.add(r.row_id);
-        activityRows.push(r);
-      }
-    }
-
+    const activityRows = this.#sourceRows(source.activities, backfillTaskIds);
     const actExistsStmt = this.#db.prepare(
       "SELECT id FROM events WHERE source_table = 'task_activity' AND source_id = ?",
     );
@@ -877,8 +688,12 @@ export class HostLogSync {
         continue;
       }
       const scope = taskScopes.get(act.task_id);
-      if (!scope) continue;
-      if (actExistsStmt.get(act.id)) continue;
+      if (scope === undefined || scope === "") {
+        continue;
+      }
+      if (actExistsStmt.get(act.id)) {
+        continue;
+      }
       const sessionId = `task:${act.task_id}`;
       append({
         sessionId,

@@ -14,7 +14,7 @@ import type {
   MemorySource,
 } from "@yuki/client-contracts";
 import type { Settings } from "../settings";
-import { messageOf } from "../store";
+import { messageOf } from "@yuki/host-core/store";
 import {
   type Entry,
   type Provider,
@@ -122,9 +122,13 @@ function keptSecret(path: string): KeptKey {
 
 /** Keep the trailing lines of `text` within `maxChars` without splitting a line in half. */
 function tailLines(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
+  if (text.length <= maxChars) {
+    return text;
+  }
   const cut = text.slice(-maxChars);
-  if (text[text.length - maxChars - 1] === "\n") return cut;
+  if (text[text.length - maxChars - 1] === "\n") {
+    return cut;
+  }
   const nl = cut.indexOf("\n");
   return nl !== -1 && nl + 1 < cut.length ? cut.slice(nl + 1) : cut;
 }
@@ -282,8 +286,9 @@ export class LeaderMemory {
         );
       }
       // Asked to be on with a key that cannot be read: said so, for on it would only fail in use.
-      if (enabled && provider === "everos" && !key && input.enabled === true)
+      if (enabled && provider === "everos" && !key && input.enabled === true) {
         throw new Error(KEY_NOT_READ);
+      }
     }
     // Write the inactive slot first. The transaction selects the key and its
     // queue together, even when a crash leaves both files on disk.
@@ -307,20 +312,26 @@ export class LeaderMemory {
     };
     if (keyFile && keyFile !== previous) {
       const path = join(this.#deps.dir, keyFile);
-      const temp = path + "." + randomUUID();
+      const temp = `${path}.${randomUUID()}`;
       writeFileSync(temp, key, { mode: 0o600, flag: "wx", flush: true });
       renameSync(temp, path);
     }
     try {
       this.#deps.settings.transaction(() => {
         this.#deps.settings.set(SETTINGS, config);
-        if (longTermBackendChanged) this.#deps.settings.set(PENDING, []);
+        if (longTermBackendChanged) {
+          this.#deps.settings.set(PENDING, []);
+        }
       });
     } catch (error) {
-      if (keyFile && keyFile !== previous) this.#discardKey(keyFile);
+      if (keyFile && keyFile !== previous) {
+        this.#discardKey(keyFile);
+      }
       throw error;
     }
-    if (previous && previous !== keyFile) this.#discardKey(previous);
+    if (previous && previous !== keyFile) {
+      this.#discardKey(previous);
+    }
     if (longTermBackendChanged) {
       this.#queue = [];
     }
@@ -330,7 +341,9 @@ export class LeaderMemory {
     }
     this.#config = config;
     this.#key = key;
-    if (key) this.#keyUnreadable = false;
+    if (key) {
+      this.#keyUnreadable = false;
+    }
     this.#notReadSaid = this.#keyUnreadable;
     if (hasLongTermInput) {
       this.#status = "idle";
@@ -447,9 +460,11 @@ export class LeaderMemory {
   discardProject(id: string): void {
     const scope = projectScope(id);
     const remaining = this.#queue.filter(
-      (item) => item.extract || item.scope !== scope,
+      (item) => (item.extract ?? false) || item.scope !== scope,
     );
-    if (remaining.length === this.#queue.length) return;
+    if (remaining.length === this.#queue.length) {
+      return;
+    }
     this.#saveQueue(remaining);
     // The project update publishes the new queue count after commit.
   }
@@ -470,8 +485,12 @@ export class LeaderMemory {
    * the log, once for as long as it cannot be read).
    */
   #serviceKey(): string {
-    if (this.#key) return this.#key;
-    if (!this.#keyUnreadable) throw new KeyUnavailable("Memory unavailable");
+    if (this.#key) {
+      return this.#key;
+    }
+    if (!this.#keyUnreadable) {
+      throw new KeyUnavailable("Memory unavailable");
+    }
     const file = this.#config.keyFile;
     const kept =
       file === null ? "absent" : keptSecret(join(this.#deps.dir, file));
@@ -559,7 +578,9 @@ export class LeaderMemory {
       };
     }
     const { provider, enabled } = this.#config;
-    if (provider === "everos") this.#serviceKey();
+    if (provider === "everos") {
+      this.#serviceKey();
+    }
     if (
       provider === "mastra" &&
       !statSync(join(this.#deps.dir, "leader-memory.db"), {
@@ -720,7 +741,9 @@ export class LeaderMemory {
     const parts: string[] = [];
     if (includeLongTerm) {
       const longTerm = await this.#longTermNote(scopes, query);
-      if (longTerm) parts.push(longTerm);
+      if (longTerm) {
+        parts.push(longTerm);
+      }
     }
     if (includeLogIndex) {
       try {
@@ -752,7 +775,9 @@ export class LeaderMemory {
                 }
               : {}),
           }) ?? "";
-        if (text) parts.push(`${text}\n\n`);
+        if (text) {
+          parts.push(`${text}\n\n`);
+        }
       } catch {
         // SQLite log index errors must not block chat or long-term memory.
       }
@@ -821,7 +846,9 @@ export class LeaderMemory {
       const entries = extract
         ? []
         : batch.flatMap((item) => {
-            if (!this.#queue.includes(item)) return [];
+            if (!this.#queue.includes(item)) {
+              return [];
+            }
             const entry = this.#deps.entry(item.id);
             return entry?.scope === scope ? [entry] : [];
           });
