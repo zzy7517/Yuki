@@ -102,7 +102,7 @@ it.skipIf(process.platform === "win32")(
       expect(await world.call("layerfs", "guide", remote)).toMatchObject({
         status: await world.call("layerfs", "status", remote),
       });
-      const bytes = Buffer.alloc(333_333, 0x7f);
+      const bytes = Buffer.alloc(333_333, 127);
       const digest = createHash("sha256").update(bytes).digest("hex");
       const name = `${digest}.tar.gz`;
       writeFileSync(join(world.dataDir, name), bytes);

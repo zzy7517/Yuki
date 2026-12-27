@@ -53,7 +53,7 @@ export interface LayerInstallChatDeps {
 
 function readInstallChats(settings: Settings): Record<string, string> {
   const raw = settings.get(INSTALL_CHATS_KEY);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return {};
   }
   const result: Record<string, string> = {};
@@ -483,8 +483,13 @@ export function createLayerInstallChat(
       return;
     }
     const previous = verifying.get(machineId);
-    const check = (): Promise<void> => verify(machineId, conversationId);
-    const work = previous ? previous.then(check, check) : check();
+    const check = async (): Promise<void> => {
+      if (previous) {
+        await Promise.allSettled([previous]);
+      }
+      await verify(machineId, conversationId);
+    };
+    const work = check();
     verifying.set(machineId, work);
     try {
       await work;

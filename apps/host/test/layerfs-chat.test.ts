@@ -10,15 +10,26 @@ import { buildLayerInstallPrompt } from "../src/layerfs-chat";
 import { yard, usual } from "./sshyard";
 import { World, registryOf, runtimeOf, until, WAITING } from "./world";
 
-const mocked = vi.hoisted(() => ({
-  status: "noPackage" as LayerStatus,
-  installStatus: "enabled" as LayerStatus,
-  installDetail: undefined as string | undefined,
-  checks: undefined as LayerGuide["checks"] | undefined,
-  installCalls: 0,
-  nextStatus: undefined as (() => Promise<LayerStatus>) | undefined,
-  installing: undefined as (() => Promise<void>) | undefined,
-}));
+interface MockedLayer {
+  status: LayerStatus;
+  installStatus: LayerStatus;
+  installDetail: string | undefined;
+  checks: LayerGuide["checks"] | undefined;
+  installCalls: number;
+  nextStatus: (() => Promise<LayerStatus>) | undefined;
+  installing: (() => Promise<void>) | undefined;
+}
+const mocked = vi.hoisted(
+  (): MockedLayer => ({
+    status: "noPackage",
+    installStatus: "enabled",
+    installDetail: undefined,
+    checks: undefined,
+    installCalls: 0,
+    nextStatus: undefined,
+    installing: undefined,
+  }),
+);
 
 vi.mock("@yuki/reposcan", async (original) => ({
   ...(await original<typeof import("@yuki/reposcan")>()),

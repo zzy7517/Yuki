@@ -4,7 +4,14 @@ import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { toolsOf } from "./tools";
-import { World, registryOf, runtimeOf, section, until, WAITING } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  section,
+  until,
+  WAITING as waiting,
+} from "./world";
 
 it("offers only installation chats to new clients", async () => {
   const world = await World.start({ runtimes: registryOf() });
@@ -21,11 +28,12 @@ it("offers only installation chats to new clients", async () => {
 
 it("continues a historical installation task in its dedicated directory", async () => {
   const turns: string[] = [];
-  const directories: Array<string | undefined> = [];
+  const directories: (string | undefined)[] = [];
   const runtime = runtimeOf("claude", async (turn) => {
     const tools = await toolsOf(turn);
-    if ((await tools?.names())?.includes("finish_task") !== true) {
-      return WAITING(turn);
+    const toolNames = await tools?.names();
+    if (toolNames?.includes("finish_task") !== true) {
+      return waiting(turn);
     }
     turns.push(turn.input);
     directories.push(turn.options.cwd);
@@ -116,9 +124,8 @@ it("continues a historical installation task in its dedicated directory", async 
       "the Worker to receive the answer",
     );
     expect(turns[1]).toContain("stop here");
-    expect(directories).toEqual(
-      Array(2).fill(join(world.dataDir, "layerfs-tasks", id)),
-    );
+    const workspace = join(world.dataDir, "layerfs-tasks", id);
+    expect(directories).toEqual([workspace, workspace]);
   } finally {
     await world.stop();
   }
